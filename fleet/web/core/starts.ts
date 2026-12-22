@@ -89,6 +89,8 @@ export interface InspectedVmReceipt {
   startToPongUs: number;
   teardownUs: number;
   totalUs: number;
+  /** The audit endpoint of the host that produced this receipt; its NDJSON holds this receipt's record. */
+  auditOrigin: string;
 }
 
 export interface PendingEvent {
@@ -96,6 +98,9 @@ export interface PendingEvent {
   receipt: InspectedVmReceipt;
   rawFlags: number;
 }
+
+/** What the inspector shows for a lineage: nothing pinned (follow the live one), or pinned, with the lineage that belongs to the pinned receipt (null when its host has none here). */
+export type PinnedLineage = { held: false } | { held: true; lineage: LineageSummary | null };
 
 export interface StartsEngineState {
   mode: StartsSubMode;
@@ -125,6 +130,10 @@ export interface StartsEngineState {
   accumBySec: Map<number, { digest: bigint; count: number }>;
   /** Coordinator unix second when the client first connected (pre-connect/connect seconds are partial). */
   connectedCoordSec: number | null;
+  /** The audit endpoint of the host serving the stream now: receipts and summaries are stamped with it. */
+  auditOrigin: string;
+  /** The audit endpoint of the host that sent `lastSummary`. */
+  lastSummaryOrigin: string;
   /** True until the current WebSocket connection hydrates from its first keyframe. */
   needsHydration: boolean;
   /** True right after reconnect until the first broadcast frame rebases sequence tracking if the coordinator restarted. */
@@ -145,7 +154,7 @@ export interface StartsEngineState {
   /** Immutable receipt snapshot pinned on inspection so live flips do not mutate under the reader. */
   pinnedReceipt: InspectedVmReceipt | null;
   /** Immutable lineage snapshot pinned alongside `pinnedReceipt`. */
-  pinnedLineage: LineageSummary | null;
+  pinnedLineage: PinnedLineage;
   /** When true, inspector tracks the latest receipt on `selectedTile` instead of staying pinned. */
   followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
@@ -208,6 +217,8 @@ export function createStartsState(): StartsEngineState {
     digestsMismatched: 0,
     accumBySec: new Map(),
     connectedCoordSec: null,
+    auditOrigin: "",
+    lastSummaryOrigin: "",
     needsHydration: true,
     expectRebaseSeq: false,
     appliedBoardMode: null,
@@ -218,7 +229,7 @@ export function createStartsState(): StartsEngineState {
     waterfall: [],
     selectedTile: null,
     pinnedReceipt: null,
-    pinnedLineage: null,
+    pinnedLineage: { held: false },
     followSelectedTile: false,
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
@@ -229,7 +240,7 @@ export function createStartsState(): StartsEngineState {
 const SCRATCH_REC = new Uint8Array(VM_RECORD_LEN);
 const SCRATCH_VIEW = new DataView(SCRATCH_REC.buffer);
 
-function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
+function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): InspectedVmReceipt {
   const t = recordTimingsUs(rec);
   const tStartUs = baseUs + rec.tStartDu;
   const tPongUs = tStartUs + t.startToPongUs;
@@ -264,6 +275,7 @@ function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
     startToPongUs: t.startToPongUs,
     teardownUs: t.teardownUs,
     totalUs: t.totalUs,
+    auditOrigin,
   };
 }
 
@@ -356,11 +368,13 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   }
 
   if (frame.kind === "keyframe") {
-    if (state.holdIdentity !== null && (frame.mode !== state.holdIdentity.mode || frame.sceneId !== state.holdIdentity.sceneId)) {
-      return;
-    }
+    // The connection's partial second starts at its first keyframe, whether or not that keyframe
+    // may paint: the ticks that follow count toward the digest from here.
     if (state.connectedCoordSec === null && frame.baseUs > 0) {
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
+    }
+    if (state.holdIdentity !== null && (frame.mode !== state.holdIdentity.mode || frame.sceneId !== state.holdIdentity.sceneId)) {
+      return;
     }
     const boardIdentityChanged =
       state.appliedBoardMode !== frame.mode || state.appliedBoardSceneId !== frame.sceneId;
@@ -438,6 +452,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     const isConnectPartial =
       isFirstPartialSec || (state.connectedCoordSec !== null && s.secUnix <= state.connectedCoordSec);
     state.lastSummary = s;
+    state.lastSummaryOrigin = state.auditOrigin;
     if (!holding) state.sceneId = s.sceneId;
     state.rateHistory.push(s.verifiedCount);
     if (state.rateHistory.length > 60) {
@@ -462,7 +477,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   for (let i = 0; i < frame.records.length; i++) {
     const rec = frame.records[i]!;
     if (rec.tile >= BOARD_TILES) continue;
-    const receipt = toReceipt(frame.baseUs, rec);
+    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin);
     const sec = Math.floor(receipt.tPongUs / 1_000_000);
     if (receipt.verifiedMac && !receipt.failed) {
       let acc = state.accumBySec.get(sec);
@@ -621,6 +636,7 @@ export interface StartsHudSnapshot {
   selectedLineage: LineageSummary | null;
   followSelectedTile: boolean;
   lastSummarySec: number | null;
+  lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
 }
@@ -630,16 +646,27 @@ export function pinTileSelection(state: StartsEngineState, tile: number | null):
   if (tile === null || tile < 0 || tile >= BOARD_TILES) {
     state.selectedTile = null;
     state.pinnedReceipt = null;
-    state.pinnedLineage = null;
+    state.pinnedLineage = { held: false };
     state.followSelectedTile = false;
     return;
   }
   state.selectedTile = tile;
   state.followSelectedTile = false;
   const rec = state.tiles[tile]?.lastReceipt ?? null;
-  const lin = state.lineages.get(tile) ?? null;
   state.pinnedReceipt = rec ? { ...rec } : null;
-  state.pinnedLineage = lin ? { ...lin } : null;
+  state.pinnedLineage = pinLineageFor(state, tile, rec);
+}
+
+/** The serving host's lineage for `tile`, unless the receipt shown was produced by another host. */
+function liveLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmReceipt | null): LineageSummary | null {
+  if (rec !== null && rec.auditOrigin !== state.auditOrigin) return null;
+  return state.lineages.get(tile) ?? null;
+}
+
+/** A receipt's lineage is the serving host's: a receipt another host produced has none. */
+function pinLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmReceipt | null): PinnedLineage {
+  const lin = liveLineageFor(state, tile, rec);
+  return { held: true, lineage: lin ? { ...lin } : null };
 }
 
 /** Pin a specific historical receipt (e.g. from the rolling waterfall strip). */
@@ -647,8 +674,7 @@ export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedV
   state.selectedTile = receipt.tile;
   state.followSelectedTile = false;
   state.pinnedReceipt = { ...receipt };
-  const lin = state.lineages.get(receipt.tile) ?? null;
-  state.pinnedLineage = lin ? { ...lin } : null;
+  state.pinnedLineage = pinLineageFor(state, receipt.tile, receipt);
 }
 
 /** Toggle whether the inspector stays pinned to the clicked receipt or follows live updates on that tile. */
@@ -656,9 +682,8 @@ export function setFollowSelectedTile(state: StartsEngineState, follow: boolean)
   state.followSelectedTile = follow;
   if (!follow && state.selectedTile !== null) {
     const rec = state.tiles[state.selectedTile]?.lastReceipt ?? null;
-    const lin = state.lineages.get(state.selectedTile) ?? null;
     if (rec) state.pinnedReceipt = { ...rec };
-    state.pinnedLineage = lin ? { ...lin } : null;
+    state.pinnedLineage = pinLineageFor(state, state.selectedTile, state.pinnedReceipt);
   }
 }
 
@@ -701,9 +726,9 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const selectedLineage =
     tile === null
       ? null
-      : state.followSelectedTile || state.pinnedLineage === null
-        ? (state.lineages.get(tile) ?? null)
-        : state.pinnedLineage;
+      : state.followSelectedTile || !state.pinnedLineage.held
+        ? liveLineageFor(state, tile, selectedReceipt)
+        : state.pinnedLineage.lineage;
   return {
     mode: state.mode,
     sceneId: state.sceneId,
@@ -733,6 +758,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedLineage,
     followSelectedTile: state.followSelectedTile,
     lastSummarySec: s ? s.secUnix : null,
+    lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,
     scenes: SHOW_SCENES,
   };

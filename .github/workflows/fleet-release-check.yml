@@ -9,6 +9,15 @@ name: Fleet image release check
 
 on:
   workflow_call:
+    inputs:
+      # Set when the gate started this run to wake a sleeping fleet: for which generation, and which
+      # of that generation's wakes.
+      generation:
+        type: string
+        default: ''
+      wake:
+        type: string
+        default: ''
     outputs:
       # none, verified or rolled_back; empty when nothing asked for one or a job failed.
       verdict:
@@ -29,11 +38,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     outputs:
       status: ${{ steps.gate.outputs.status }}
+      smoke: ${{ steps.gate.outputs.smoke }}
       ready: ${{ steps.gate.outputs.ready }}
       unverified: ${{ steps.gate.outputs.unverified }}
-      waiting: ${{ steps.gate.outputs.waiting }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,15 +60,21 @@ jobs:
       - id: gate
         env:
           RELEASE_GATE: ${{ vars.RELEASE_GATE }}
-        run: python3 -B fleet/ami/release_gate.py status --settle-seconds 360
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WAKE: ${{ inputs.wake }}
+          GENERATION: ${{ inputs.generation }}
+        run: python3 -B fleet/ami/release_gate.py status --settle-seconds 360 --wake "$WAKE" --for-generation "$GENERATION"
 
   smoke:
     name: Staging smoke
     needs: placement
     # Not while the release is still reaching or settling on its placement: that smoke could decide
-    # nothing. A fleet that fell asleep while this check waited for its turn has no placement to
-    # decide on either, but the smoke wakes it, and the gate's next run finds it awake.
-    if: needs.placement.outputs.unverified == 'true' && needs.placement.outputs.waiting == 'false'
+    # nothing. A sleeping fleet has no placement to decide on either: the smoke wakes it only in a
+    # run started for that, within the generation's bounds (release_gate.py may_wake), and the
+    # gate's next run finds it awake. One that fell asleep while this check waited for its turn is
+    # left asleep; the gate's next run may start its wake.
+    if: needs.placement.outputs.unverified == 'true' && needs.placement.outputs.smoke == 'true'
     # A called workflow cannot raise its caller's permissions; the smoke's report job opens an issue.
     permissions:
       contents: read
@@ -107,9 +123,12 @@ jobs:
           mask-aws-account-id: true
       # Which hosts have an agent registered with the coordinator, after the probes (digests
       # only). A host image whose agent never starts gives the smoke no tile to probe; this is
-      # what lets the gate roll it back. A failure here leaves it empty, which decides nothing.
+      # what lets the gate roll it back. A failure here leaves it empty, which decides nothing. The
+      # reader joins as a viewer, which wakes a sleeping fleet: it runs only on a placement that
+      # was ready, the only one a verdict can be bound to.
       - name: Registered agents
         id: agents
+        if: needs.placement.outputs.ready == 'true'
         env:
           STAGING_API_URL: ${{ vars.STAGING_API_URL }}
           STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
