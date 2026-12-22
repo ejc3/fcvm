@@ -168,7 +168,7 @@ void AdmitKeys::on_mirror_keys(const PhoneScene& s) {
 }
 
 bool AdmitKeys::admits(const std::string& token, int64_t now_s) const {
-  return keys.empty() || admit_token_valid(keys, token, now_s);
+  return admit_token_valid(keys, token, now_s);
 }
 
 std::string app_clock_line(double unix_ms) {

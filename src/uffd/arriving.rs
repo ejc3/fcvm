@@ -72,9 +72,10 @@ pub(super) const LIMITS: Limits = Limits {
 };
 
 impl Limits {
-    /// How long after the VMM handed over its memory, or after the last fault it sent, the
-    /// server has given the VM up when the sender is not there, is silent, or does not send
-    /// that page: the longer of the two waits, and the tick that looks at them.
+    /// How long after the VMM handed over its memory, or after the first fault on a page that
+    /// is still missing, the server has given the VM up when the sender is not there, is
+    /// silent, or does not send that page: the longer of the two waits, and the tick that looks
+    /// at them.
     const fn give_up(&self) -> Duration {
         let longest = if self.silence.as_nanos() > self.page.as_nanos() {
             self.silence
@@ -82,6 +83,33 @@ impl Limits {
             self.page
         };
         longest.saturating_add(self.tick)
+    }
+}
+
+/// Where the time limits read the time: the real clock, except in a test, which moves its own.
+struct Clock {
+    origin: Instant,
+    /// Milliseconds a test has set. Without it the clock is the real one.
+    #[cfg(test)]
+    set: Option<Arc<AtomicU64>>,
+}
+
+impl Clock {
+    fn real() -> Self {
+        Self {
+            origin: Instant::now(),
+            #[cfg(test)]
+            set: None,
+        }
+    }
+
+    /// The time since the memory was made.
+    fn now(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(set) = &self.set {
+            return Duration::from_millis(set.load(SeqCst));
+        }
+        self.origin.elapsed()
     }
 }
 
@@ -157,7 +185,7 @@ pub(super) struct Memory {
     events: RwLock<()>,
     parts: Mutex<HashMap<u64, Parts>>,
     /// Pages a vCPU waits for, since when.
-    waiting: Mutex<HashMap<u64, Instant>>,
+    waiting: Mutex<HashMap<u64, Duration>>,
     control: Mutex<Control>,
     /// Pages still to come.
     left: AtomicU64,
@@ -165,8 +193,8 @@ pub(super) struct Memory {
     /// The sender was told so. Until then its control connection is accepted.
     said_done: AtomicBool,
     stopped: AtomicBool,
-    started: Instant,
-    /// When the last byte came, in milliseconds after `started`.
+    clock: Clock,
+    /// When the last byte came, in milliseconds on `clock`.
     heard: AtomicU64,
     /// Bytes of frames that came on the data connections.
     received: AtomicU64,
@@ -209,7 +237,7 @@ impl Memory {
             complete: AtomicBool::new(left == 0),
             said_done: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
-            started: Instant::now(),
+            clock: Clock::real(),
             heard: AtomicU64::new(0),
             received: AtomicU64::new(0),
             connected: AtomicBool::new(false),
@@ -295,7 +323,7 @@ impl Memory {
         }
         info!(
             target: "uffd",
-            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            elapsed_ms = self.clock.now().as_millis() as u64,
             data_mib = self.runs.data_len() >> 20,
             waits = self.waits.load(Relaxed),
             zeros = self.zeros.load(Relaxed),
@@ -422,20 +450,23 @@ impl Memory {
     fn read(&self, stream: &mut UnixStream, buffer: &mut [u8], frame: bool) -> Result<bool> {
         let mut have = 0;
         while have < buffer.len() {
+            let mut counted = 0;
             match stream.read(&mut buffer[have..]) {
                 Ok(0) if have == 0 => return Ok(false),
                 Ok(0) => return Err(self.closed_inside_a_frame()),
                 Ok(count) => {
                     have += count;
                     if frame {
-                        self.received.fetch_add(count as u64, Relaxed);
+                        counted = count as u64;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error).context("a data connection broke"),
             }
+            // Before `received`, so that a reader of `received` finds the time already set.
             self.heard
-                .store(self.started.elapsed().as_millis() as u64, Relaxed);
+                .store(self.clock.now().as_millis() as u64, Relaxed);
+            self.received.fetch_add(counted, Relaxed);
         }
         Ok(true)
     }
@@ -599,6 +630,15 @@ impl Memory {
         Ok(())
     }
 
+    /// Note that a vCPU waits for `page`. False if one did already: the page limit counts from
+    /// the first fault on it, until the page comes or is given back.
+    fn wait_for(&self, page: u64) -> bool {
+        let mut waiting = lock(&self.waiting);
+        let new = !waiting.contains_key(&page);
+        waiting.entry(page).or_insert_with(|| self.clock.now());
+        new
+    }
+
     fn answer(&self, address: u64) -> Result<Answer> {
         let offset = self
             .offset(address)
@@ -607,7 +647,7 @@ impl Memory {
         let given_back = self.removed.get(page);
         if !given_back && self.runs.covers(offset, PAGE) && !self.done.get(page) {
             // The copy that brings the page wakes the vCPU.
-            let new = lock(&self.waiting).insert(page, Instant::now()).is_none();
+            let new = self.wait_for(page);
             self.waits.fetch_add(u64::from(new), Relaxed);
             return Ok(if new {
                 Answer::Wanted(offset)
@@ -654,15 +694,16 @@ impl Memory {
         let mut waiting = lock(&self.waiting);
         waiting.retain(|page, _| !self.done.get(*page));
         if let Some((page, since)) = waiting.iter().min_by_key(|(_, since)| **since) {
+            let waited = self.clock.now().saturating_sub(*since);
             ensure!(
-                since.elapsed() < self.limits.page,
+                waited < self.limits.page,
                 "the VM has waited {} s for the page at {}",
-                since.elapsed().as_secs(),
+                waited.as_secs(),
                 page * PAGE
             );
         }
         let heard = Duration::from_millis(self.heard.load(Relaxed));
-        let silent = self.started.elapsed().saturating_sub(heard);
+        let silent = self.clock.now().saturating_sub(heard);
         if silent < self.limits.silence {
             Ok(())
         } else if self.connected.load(SeqCst) {
@@ -1108,6 +1149,9 @@ mod tests {
         from: PathBuf,
         _dir: tempfile::TempDir,
         done: Arc<AtomicUsize>,
+        /// The milliseconds on the memory's clock. It stands still until a test moves it, so
+        /// that no limit runs out because the host was slow.
+        time: Arc<AtomicU64>,
     }
 
     /// Make `dir` a directory the owner-record check takes: under umask 002 a new one is
@@ -1118,7 +1162,9 @@ mod tests {
 
     impl Vm {
         fn start(limits: Limits) -> Self {
-            let (base, memory, dir) = Self::memory(limits);
+            let (base, mut memory, dir) = Self::memory(limits);
+            let time = Arc::new(AtomicU64::new(0));
+            memory.clock.set = Some(Arc::clone(&time));
             only_ours(dir.path());
             let from = dir.path().join("sender.sock");
             Self {
@@ -1127,6 +1173,7 @@ mod tests {
                 from,
                 _dir: dir,
                 done: Arc::default(),
+                time,
             }
         }
 
@@ -1186,7 +1233,17 @@ mod tests {
         }
 
         fn sender(&self) -> Sender {
-            let mut control = UnixStream::connect(&self.from).unwrap();
+            Sender::open(
+                self.from.clone(),
+                Arc::clone(&self.time),
+                self.serving.memory.clone(),
+            )
+        }
+    }
+
+    impl Sender {
+        fn open(from: PathBuf, time: Arc<AtomicU64>, memory: Arc<Memory>) -> Sender {
+            let mut control = UnixStream::connect(&from).unwrap();
             control.write_all(b"C{\"hello\":1}\n").unwrap();
             control
                 .set_read_timeout(Some(Duration::from_secs(20)))
@@ -1194,7 +1251,9 @@ mod tests {
             Sender {
                 lines: BufReader::new(control.try_clone().unwrap()),
                 control,
-                from: self.from.clone(),
+                from,
+                time,
+                memory,
             }
         }
     }
@@ -1203,9 +1262,29 @@ mod tests {
         control: UnixStream,
         lines: BufReader<UnixStream>,
         from: PathBuf,
+        time: Arc<AtomicU64>,
+        memory: Arc<Memory>,
     }
 
     impl Sender {
+        /// Move the memory's clock on.
+        fn pass(&self, by: Duration) {
+            self.time.fetch_add(by.as_millis() as u64, SeqCst);
+        }
+
+        /// Wait until the server has taken `bytes` of frames off the data connections, and set
+        /// the time of the last byte.
+        fn wait_for_bytes(&self, bytes: usize) {
+            let until = Instant::now() + Duration::from_secs(120);
+            while self.memory.received.load(SeqCst) < bytes as u64 {
+                assert!(
+                    Instant::now() < until,
+                    "the server did not take {bytes} bytes off the data connections"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn data(&self) -> UnixStream {
             let mut data = UnixStream::connect(&self.from).unwrap();
             data.write_all(b"D").unwrap();
@@ -1433,12 +1512,15 @@ mod tests {
         const ALL_BUT_ONE_CLOSED: &str = "closed with all but one byte";
         const ALL_BUT_ONE_SILENT: &str = "silent after all but one byte";
         type End = fn(&mut Sender) -> Vec<UnixStream>;
+        /// The limit of the cases below, and how far they move the clock, after the event that
+        /// each of them waits for.
+        const SILENCE: Duration = Duration::from_millis(300);
         let quick_silence = Limits {
-            silence: Duration::from_millis(300),
+            silence: SILENCE,
             ..QUICK
         };
         let quick_page = Limits {
-            page: Duration::from_millis(300),
+            page: SILENCE,
             ..QUICK
         };
         /// Send all of the image but what `cut` leaves of the last frame's bytes.
@@ -1494,14 +1576,21 @@ mod tests {
             (
                 "the sender sent nothing for 0 s, after it sent 0 bytes, with 1 MiB missing",
                 quick_silence,
-                |_| vec![],
+                |s| {
+                    s.pass(SILENCE);
+                    vec![]
+                },
             ),
-            (ALL_BUT_ONE_SILENT, quick_silence, |s| vec![all_but(s, 1)]),
-            (
-                "has waited 0 s for the page at 4096",
-                quick_page,
-                |_| vec![],
-            ),
+            (ALL_BUT_ONE_SILENT, quick_silence, |s| {
+                let data = all_but(s, 1);
+                s.wait_for_bytes(whole().concat().len() - 1);
+                s.pass(SILENCE);
+                vec![data]
+            }),
+            ("has waited 0 s for the page at 4096", quick_page, |s| {
+                s.pass(SILENCE);
+                vec![]
+            }),
             ("said {\"what\":1}", QUICK, |s| {
                 s.control.write_all(b"{\"what\":1}\n").unwrap();
                 vec![]
@@ -1579,17 +1668,22 @@ mod tests {
             let mut vm = Vm::start(*limits);
             // The page whose last byte is the last that `whole` sends, and one before it.
             let waiting = [vm.touch(P), vm.touch(P)];
-            let mut sender = vm.sender();
+            let from = vm.from.clone();
+            let (time, memory) = (Arc::clone(&vm.time), Arc::clone(&vm.serving.memory));
             let end = *end;
             let (over, wait) = std::sync::mpsc::channel::<()>();
             let ended = beside(&mut vm, move || {
+                let mut sender = Sender::open(from, time, memory);
                 assert_eq!(sender.line(), serde_json::json!({ "want": [P] }));
                 let open = end(&mut sender);
                 let _ = wait.recv_timeout(Duration::from_secs(20));
                 drop(open);
             })
             .await;
-            let error = format!("{:#}", ended.expect_err("the server took it for whole"));
+            let error = format!(
+                "{:#}",
+                ended.expect_err(&format!("{at}: the server took {why:?} for whole"))
+            );
             assert!(error.contains(why), "{at}: {error:?} and not {why:?}");
             assert_eq!(vm.done.load(SeqCst), 0, "{at}: a page was read, {why}");
             drop(over);
@@ -1601,6 +1695,29 @@ mod tests {
         }
     }
 
+    /// The page limit counts from the first fault on a page, whichever vCPU faults later, and a
+    /// page that is waited for again after it came or was given back starts afresh.
+    #[test]
+    fn the_page_limit_counts_from_the_first_fault_on_the_page() {
+        let (_, mut memory, _dir) = Vm::memory(QUICK);
+        let time = Arc::new(AtomicU64::new(0));
+        memory.clock.set = Some(Arc::clone(&time));
+        let since = |page| lock(&memory.waiting)[&page];
+        assert!(memory.wait_for(1));
+        time.store(100, SeqCst);
+        assert!(!memory.wait_for(1), "a second vCPU is not a new wait");
+        assert_eq!(since(1), Duration::ZERO, "the second fault moved the time");
+        time.store(150, SeqCst);
+        assert!(memory.wait_for(2));
+        // The page came: the check drops it, and a later wait starts at its own time.
+        memory.done.set(1);
+        memory.check_time().unwrap();
+        time.store(200, SeqCst);
+        assert!(memory.wait_for(1));
+        assert_eq!(since(1), Duration::from_millis(200));
+        assert_eq!(since(2), Duration::from_millis(150));
+    }
+
     /// A VM whose sender never connects is given up with that reason, while a vCPU waits for a
     /// page (#2726).
     #[tokio::test]
@@ -1610,6 +1727,8 @@ mod tests {
             ..QUICK
         });
         let waiting = vm.touch(P);
+        // Nobody connects, so nothing the test waits for comes: the clock moves past the limit.
+        vm.time.fetch_add(300, SeqCst);
         let gone = std::future::pending::<()>();
         let error = format!("{:#}", vm.serving.watch(gone).await.unwrap_err());
         assert_eq!(error, "no sender connected in 0 s, with 1 MiB missing");

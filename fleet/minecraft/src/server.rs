@@ -453,6 +453,24 @@ mod tests {
         assert_eq!(hello["tile"], "mc-1");
     }
 
+    /// Anyone may read `/health`: it names no viewer.
+    #[tokio::test]
+    async fn health_names_no_viewer() {
+        let (addr, tile) = serve(true).await;
+        let named = scene(Some("viewer-42"));
+        assert_eq!(post_scene(addr, Some("tok"), named).await, 200);
+        assert_eq!(tile.scene.read().driver.as_deref(), Some("viewer-42"));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("\"tile\":\"mc-1\""), "{out}");
+        assert!(!out.contains("viewer-42"), "{out}");
+    }
+
     /// A fleet tile whose scene carries no keys admits nobody, whatever viewer a socket names.
     #[tokio::test]
     async fn a_fleet_scene_with_no_keys_admits_nobody() {
