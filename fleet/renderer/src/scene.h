@@ -55,7 +55,7 @@ struct Scene {
   bool has_previous_rect = false;
   Rect previous_rect;
   // The coordinator's admission keys (raw, newest first): with any, GET /frames needs a
-  // direct token made with one (admit.h). Empty: no check.
+  // direct token made with one (admit.h). Empty: a fleet renderer streams to nobody.
   std::vector<std::string> admit_keys;
 };
 

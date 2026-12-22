@@ -564,16 +564,15 @@ pub struct SharedScene {
     pub time_of_day: f64,
     pub words: Vec<Word>,
     pub lights: Vec<Light>,
-    /// The coordinator's admission keys (hex), newest first: a renderer that holds any
-    /// refuses `GET /frames` without a direct token made with one of them (PROTOCOL.md,
-    /// "admission"). Empty: no check. Never in a browser's snapshot.
+    /// The coordinator's admission keys (hex), newest first: `GET /frames` needs a direct token
+    /// made with one of them (PROTOCOL.md, "admission"). Empty: a fleet renderer streams to
+    /// nobody. Never in a browser's snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub admit_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weather: Vec<WeatherKey>,
-    /// The keys a phone streamer checks GPU mirror tokens with (hex, newest first), sent whether
-    /// or not `admit_keys` turns on the check of direct streams. The agent passes them to
-    /// phones only. Never in a browser's snapshot.
+    /// The keys a phone streamer checks GPU mirror tokens with (hex, newest first), which the
+    /// agent passes to phones only. Never in a browser's snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_keys: Vec<String>,
 }
