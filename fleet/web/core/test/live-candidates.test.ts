@@ -3,7 +3,7 @@ import type { AddressInfo, Socket } from "node:net";
 import { afterAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { WallClient } from "../../app/_wall/wall-client.ts";
-import { afterLiveFailure, FIRST_LIVE_TRY, LIVE_OPEN_DEADLINE_MS } from "../net.ts";
+import { afterLiveFailure, FIRST_LIVE_TRY, lastLiveOpenDeadlineMs, LIVE_OPEN_DEADLINE_MS } from "../net.ts";
 
 describe("afterLiveFailure", () => {
   it("tries the next URL at once until every URL has failed in a row", () => {
@@ -21,8 +21,8 @@ describe("afterLiveFailure", () => {
   });
 });
 
-/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on. */
-async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once"): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
+/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on, a number answers each upgrade after that many ms. */
+async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once" | number): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
   let upgrades = 0;
   const sockets = new Set<Socket>();
   const server: Server = createServer((_req, res) => res.writeHead(404).end());
@@ -38,7 +38,11 @@ async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once"): Promise<{ 
       return;
     }
     if (mode === "hang" || (mode === "hang-once" && upgrades === 1)) return;
-    wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: "hello", viewer: "v1" })));
+    const answer = () => {
+      if (!socket.destroyed) wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: "hello", viewer: "v1" })));
+    };
+    if (typeof mode === "number") setTimeout(answer, mode);
+    else answer();
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address() as AddressInfo;
@@ -105,6 +109,17 @@ describe("WallClient tries the direct URL first", () => {
     expect(client.url).toBe(proxied.url);
     expect(ms).toBeGreaterThanOrEqual(LIVE_OPEN_DEADLINE_MS - 50);
   });
+
+  it("opens when every answer takes longer than the first rounds allow, as 20 s did", async () => {
+    // The page's own deadlines and a little over the 20 s of #2936, both a hundredth as long.
+    const slow = await standIn(220);
+    cleanup.push(slow.close);
+    const client = new WallClient(slow.url, undefined, null, { lastOpenDeadlineMs: (round) => lastLiveOpenDeadlineMs(round) / 100 });
+    cleanup.push(() => client.stop());
+    client.start();
+    await openOn(client, 30_000);
+    expect(slow.upgrades()).toBeGreaterThanOrEqual(3);
+  }, 60_000);
 
   // Production has one URL, and staging's last is the page's Worker: #2936.
   for (const withDirect of [false, true]) {

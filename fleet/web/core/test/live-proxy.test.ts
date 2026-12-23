@@ -40,19 +40,30 @@ describe("liveProxy", () => {
 });
 
 describe("upstreamTiming", () => {
+  const answer = (receivedAt: string | null, more: Record<string, string> = {}) => new Headers({ ...(receivedAt === null ? {} : { "x-fleet-received-at": receivedAt }), ...more });
+
   it("splits the wait at the time the coordinator had the request", () => {
-    expect(upstreamTiming(1_000, 21_000, "20900")).toBe("upstream;dur=20000, to-coord;dur=19900");
-    expect(upstreamTiming(1_000, 21_000, "1100")).toBe("upstream;dur=20000, to-coord;dur=100");
+    expect(upstreamTiming(1_000, 21_000, answer("20900"))).toBe("upstream;dur=20000, to-coord;dur=19900");
+    expect(upstreamTiming(1_000, 21_000, answer("1100", { "cf-cache-status": "MISS" }))).toBe("upstream;dur=20000, to-coord;dur=100");
   });
 
-  it("keeps the split inside the wait when the clocks differ", () => {
-    expect(upstreamTiming(1_000, 1_200, "900")).toBe("upstream;dur=200, to-coord;dur=0");
-    expect(upstreamTiming(1_000, 1_200, "5000")).toBe("upstream;dur=200, to-coord;dur=200");
+  it("keeps the split inside the wait when the clocks differ a little", () => {
+    expect(upstreamTiming(1_000, 1_200, answer("900"))).toBe("upstream;dur=200, to-coord;dur=0");
+    expect(upstreamTiming(1_000, 1_200, answer("1500"))).toBe("upstream;dur=200, to-coord;dur=200");
   });
 
   it("gives no split for an answer the coordinator did not stamp", () => {
-    expect(upstreamTiming(1_000, 1_200, null)).toBe("upstream;dur=200");
-    expect(upstreamTiming(1_000, 1_200, "soon")).toBe("upstream;dur=200");
+    expect(upstreamTiming(1_000, 1_200, answer(null))).toBe("upstream;dur=200");
+    expect(upstreamTiming(1_000, 1_200, answer("soon"))).toBe("upstream;dur=200");
+  });
+
+  it("gives no split when the stamp is another request's", () => {
+    // From a cache, however recent.
+    expect(upstreamTiming(10_000, 30_000, answer("9900", { "cf-cache-status": "HIT" }))).toBe("upstream;dur=20000");
+    expect(upstreamTiming(10_000, 30_000, answer("9900", { age: "3" }))).toBe("upstream;dur=20000");
+    // Too far outside the wait for two clocks that differ.
+    expect(upstreamTiming(10_000, 30_000, answer("2000"))).toBe("upstream;dur=20000");
+    expect(upstreamTiming(10_000, 30_000, answer("40000"))).toBe("upstream;dur=20000");
   });
 });
 

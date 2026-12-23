@@ -100,6 +100,7 @@ if (mode === "serve") {
     expect(`${label}: /poster.jpg reached the coordinator`, r.status === 200 && s.path === "/poster.jpg", `${r.status} ${raw.slice(0, 200)}`);
     expect(`${label}: admitted by the Worker's service token`, s.admitted_by === "service-token", raw.slice(0, 200));
     expect(`${label}: Server-Timing gives the coordinator leg`, /upstream;dur=\d+, to-coord;dur=\d+/.test(r.headers.get("server-timing") ?? ""), r.headers.get("server-timing") ?? "none");
+    expect(`${label}: keeps the coordinator's stamp to itself`, !r.headers.has("x-fleet-received-at"), "the header reached the viewer");
     expect(`${label}: drops the viewer's Access credentials`, s.cookie === null && s.jwt === null, raw.slice(0, 200));
     expect(`${label}: carries the viewer's own address, not one it sent`, s.viewer_ip === "203.0.113.7", raw.slice(0, 200));
     expect(`${label}: strips the coordinator's Access response credentials`, !r.headers.has("set-cookie") && !r.headers.has("cf-access-jwt-assertion"), "unexpected authentication header");

@@ -95,21 +95,46 @@ export const RECEIVED_AT_HEADER = "x-fleet-received-at";
 
 /**
  * A forwarded request without an answer for this long is reported in the Worker's log. On
- * staging the answers of 12 to 22 December 2026 came within 0.56 s; on the 23rd some took 20 s (#2936).
+ * staging about 370 answers on ten days from 12 to 22 December 2026 came within 0.56 s, and 15
+ * on the 23rd took 19.45 to 19.91 s (#2936).
  */
 export const SLOW_ANSWER_MS = 3000;
+
+/** How far the coordinator's stamp may lie outside the Worker's wait and still be put down to the two hosts' clocks. */
+const CLOCK_TOLERANCE_MS = 1000;
+
+/** The part of an answer's Headers read here. */
+interface AnswerHeaders {
+  get(name: string): string | null;
+}
+
+/** An answer Cloudflare gave from its cache: its stamp is an earlier request's. */
+function fromCache(answer: AnswerHeaders): boolean {
+  const age = answer.get("age");
+  return (age !== null && age !== "0") || /^(HIT|STALE|UPDATING|REVALIDATED)$/i.test(answer.get("cf-cache-status") ?? "");
+}
 
 /**
  * Server-Timing for a forwarded request: `upstream`, the whole wait, and `to-coord`, the part
  * before the coordinator had the request (Cloudflare's front door, Access, the tunnel and its
- * connector). The two hosts' clocks can differ, so `to-coord` is held between 0 and the
- * whole. An answer that did not come from the coordinator (Cloudflare's own error page) has none.
+ * connector). The two hosts' clocks can differ a little, so `to-coord` is held between 0 and
+ * the whole. It is left out when the stamp is not this request's: an answer without one
+ * (Cloudflare's own error page), one from a cache, or a stamp too far outside the wait.
  */
-export function upstreamTiming(sentAt: number, answeredAt: number, receivedAt: string | null): string {
+export function upstreamTiming(sentAt: number, answeredAt: number, answer: AnswerHeaders): string {
   const whole = answeredAt - sentAt;
   const upstream = `upstream;dur=${whole}`;
-  if (receivedAt === null || !/^\d+$/.test(receivedAt)) return upstream;
-  return `${upstream}, to-coord;dur=${Math.min(whole, Math.max(0, Number(receivedAt) - sentAt))}`;
+  const stamp = answer.get(RECEIVED_AT_HEADER);
+  if (stamp === null || !/^\d+$/.test(stamp) || fromCache(answer)) return upstream;
+  const toCoord = Number(stamp) - sentAt;
+  if (toCoord < -CLOCK_TOLERANCE_MS || toCoord > whole + CLOCK_TOLERANCE_MS) return upstream;
+  return `${upstream}, to-coord;dur=${Math.min(whole, Math.max(0, toCoord))}`;
+}
+
+/** What `upstreamTiming` was worked out from, for the Worker's log. */
+export function timingSources(sentAt: number, answer: AnswerHeaders): string {
+  const of = (name: string) => answer.get(name) ?? "none";
+  return `sent at ${sentAt}, received at ${of(RECEIVED_AT_HEADER)}, age ${of("age")}, cache ${of("cf-cache-status")}`;
 }
 
 /**

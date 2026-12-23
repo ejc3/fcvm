@@ -52,13 +52,16 @@ export function frameOpenDeadlineMs(attempt: number): number {
 
 /**
  * How long the last (or only) /live URL may take to open on round `round` (0-based, since a
- * socket last opened) before it is closed and asked again: 5 s, then 10 s, then 20 s, as for a
- * frame socket. Without it a request that got stuck held the page at "Connecting to the fleet."
- * for as long as it was stuck: 15 requests from the staging Worker to the coordinator took 19.5
- * to 19.9 s within 14 minutes on 2026-12-23, while the ones between them were answered at once
- * (#2936). None of about 370 such requests on ten days before that took over 0.56 s.
+ * socket last opened) before it is closed and asked again: 5 s, then 10 s, then 30 s. Without
+ * it a request that got stuck held the page at "Connecting to the fleet." for as long as it was
+ * stuck: 15 requests from the staging Worker to the coordinator took 19.45 to 19.91 s within
+ * 14 minutes on 2026-12-23, and the ones between them were answered at once (#2936). About 370
+ * such requests on ten days from 12 to 22 December took 0.56 s at most. The last step is well
+ * over 20 s, so that a page opens even when every request is stuck for that long.
  */
-export const lastLiveOpenDeadlineMs = frameOpenDeadlineMs;
+export function lastLiveOpenDeadlineMs(round: number): number {
+  return [5_000, 10_000][round] ?? 30_000;
+}
 
 /** A frame socket URL: frame_url with h set, and q when it is not the default. */
 export function frameSocketUrl(frameUrl: string, height: number, quality: "hi" | "std" | "lo" = "std"): string {

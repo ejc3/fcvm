@@ -217,7 +217,9 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
 /// When the coordinator had a request's headers (unix milliseconds), on the answers the
 /// staging page's Worker forwards. The Worker subtracts the time it sent the request
 /// (fleet/web/core/live-proxy.ts), which tells a wait on the way here (Cloudflare, Access, the
-/// tunnel) from one in the coordinator, which `Server-Timing: coord` gives.
+/// tunnel) from one in the coordinator, which `Server-Timing: coord` gives. It is taken when the
+/// request is routed, so a wait before that in the coordinator's accept queue, or for its
+/// runtime to read the headers, counts as the way here.
 pub const RECEIVED_AT_HEADER: &str = "x-fleet-received-at";
 
 async fn say_when(req: Request, next: Next) -> Response {
