@@ -21,29 +21,31 @@
 //! image only for the grant its socket was sent with the render (`fleet::socket_content`).
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
 use fleet_core::renders::RendersPage;
 use fleet_core::renders_wall::SIDES;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
+use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
-use super::wire::{self, Admission, Peer, Places, Reads};
+use super::wire::{self, Admission, Inbound, Peer, Places};
 use crate::cli::FleetRendersFramesArgs;
 use crate::fleet::aggregate::{ADMIT_WAIT, REPLACED_CLOSE_WAIT};
 use crate::fleet::socket_content::{preflight, Admitted, Gate, Grants, Session};
@@ -422,13 +424,18 @@ impl Frames {
     }
 }
 
+/// The upgrade is taken here, not by axum's extractor, whose socket hides the stream it reads:
+/// the message deadline needs [`Inbound`] between the two.
 async fn frames_route(
-    ws: WebSocketUpgrade,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
-    Extension(reads): Extension<Reads>,
     Extension(connection): Extension<Arc<Places>>,
     State(frames): State<Arc<Frames>>,
+    mut request: Request,
 ) -> Response {
+    let response = match create_response_with_body(&request, axum::body::Body::empty) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
     if !frames.gate.ready() {
         return refused(NO_KEYS);
     }
@@ -439,22 +446,24 @@ async fn frames_route(
             return refused(why);
         }
     };
-    ws.max_message_size(MAX_VIEWER_MESSAGE)
-        .max_frame_size(MAX_VIEWER_MESSAGE)
-        .read_buffer_size(MAX_VIEWER_MESSAGE)
-        .write_buffer_size(WS_WRITE_BUFFER)
-        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
-        .on_upgrade(move |socket| async move {
-            // Held for the socket's life, the connection's places with them; an upgrade that
-            // never happens drops them.
-            let _held = (places, connection);
-            admitted(Axum(socket), &frames, reads).await;
-        })
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        // Held for the socket's life, the connection's places with them; an upgrade that never
+        // happens drops them.
+        let _held = (places, connection);
+        match upgrade.await {
+            Ok(io) => admitted(Socket::on(hyper_util::rt::TokioIo::new(io)).await, &frames).await,
+            Err(e) => {
+                tracing::debug!(target: "renders", %peer, error = %e, "frame socket not upgraded")
+            }
+        }
+    });
+    response
 }
 
 /// Serve the socket whose first message carries a valid admission, until it ends or a newer one of
 /// the same viewer takes its place; close any other with 1008.
-async fn admitted(mut socket: Axum, frames: &Arc<Frames>, reads: Reads) {
+async fn admitted<T: Stream>(mut socket: Socket<T>, frames: &Arc<Frames>) {
     let first = tokio::time::timeout(ADMIT_WAIT, socket.recv_text()).await;
     let named = match first {
         Ok(Some(Some(text))) => frames.gate.admit(&text),
@@ -466,7 +475,7 @@ async fn admitted(mut socket: Axum, frames: &Arc<Frames>, reads: Reads) {
     };
     let place = frames.place(named);
     let replaced = tokio::select! {
-        _ = viewer(&mut socket, frames.clone(), Some(reads)) => false,
+        _ = viewer(&mut socket, frames.clone()) => false,
         _ = place.replaced.cancelled() => true,
     };
     if replaced {
@@ -522,35 +531,47 @@ async fn shot_route(headers: HeaderMap, State(frames): State<Arc<Frames>>) -> Re
     response
 }
 
-/// What a viewer's loop needs of its socket: the server's side of a WebSocket.
-pub trait ViewerSocket: Send {
-    /// Send one text message; false when it could not be sent.
-    fn send_text(&mut self, text: &str) -> impl Future<Output = bool> + Send;
-    /// The next message: its text, `Some(None)` for one that is not text, `None` at the end.
-    fn recv_text(&mut self) -> impl Future<Output = Option<Option<String>>> + Send;
-}
+/// What a [`Socket`] runs over.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-/// The socket axum upgraded.
-pub struct Axum(pub WebSocket);
+/// The server's side of a viewer's WebSocket.
+pub struct Socket<T>(WebSocketStream<Inbound<T>>);
 
-impl Axum {
+impl<T: Stream> Socket<T> {
+    /// The socket on an upgraded connection.
+    pub async fn on(io: T) -> Self {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_VIEWER_MESSAGE))
+            .max_frame_size(Some(MAX_VIEWER_MESSAGE))
+            .read_buffer_size(MAX_VIEWER_MESSAGE)
+            .write_buffer_size(WS_WRITE_BUFFER)
+            .max_write_buffer_size(WS_MAX_WRITE_BUFFER);
+        Socket(WebSocketStream::from_raw_socket(Inbound::new(io), Role::Server, Some(config)).await)
+    }
+
+    /// When the first byte of an inbound message that is not whole yet was read.
+    fn arriving_since(&self) -> Option<Instant> {
+        self.0.get_ref().arriving_since()
+    }
+
     /// Close it with 1008, or drop it unclosed when its viewer does not read.
     async fn close(&mut self, reason: &'static str) {
         let close = Message::Close(Some(CloseFrame {
-            code: 1008,
+            code: 1008.into(),
             reason: reason.into(),
         }));
         let _ = tokio::time::timeout(REPLACED_CLOSE_WAIT, self.0.send(close)).await;
     }
-}
 
-impl ViewerSocket for Axum {
+    /// Send one text message; false when it could not be sent.
     async fn send_text(&mut self, text: &str) -> bool {
         self.0.send(Message::Text(text.into())).await.is_ok()
     }
 
+    /// The next message: its text, `Some(None)` for one that is not text, `None` at the end.
     async fn recv_text(&mut self) -> Option<Option<String>> {
-        match self.0.recv().await {
+        match self.0.next().await {
             Some(Ok(Message::Text(t))) => Some(Some(t.to_string())),
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => None,
             Some(Ok(_)) => Some(None),
@@ -577,7 +598,7 @@ fn rendering_message(side: &str, page: &str, since: Option<u64>) -> String {
 }
 
 /// Send `text` on `socket`; false when it was not sent within [`SEND_DEADLINE`].
-async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
+async fn send<T: Stream>(socket: &mut Socket<T>, text: &str) -> bool {
     matches!(
         tokio::time::timeout(SEND_DEADLINE, socket.send_text(text)).await,
         Ok(true)
@@ -585,9 +606,9 @@ async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
 }
 
 /// One connection: the hello, then each tile's latest render (the first with `skipped` 0) and
-/// the stats as they change. With the connection's `reads`, an inbound message that has begun
-/// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
-pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads: Option<Reads>) {
+/// the stats as they change. An inbound message that has begun and is not whole within
+/// [`wire::MESSAGE_DEADLINE`] ends it.
+pub async fn viewer<T: Stream>(socket: &mut Socket<T>, frames: Arc<Frames>) {
     // The images it is sent grants for are its own to fetch until it ends.
     let shots: Session<Shot> = frames.shots.open();
     let mut changed = frames.changed.subscribe();
@@ -609,32 +630,24 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
     let mut told: Vec<Option<u64>> = vec![None; sent.len()];
     let mut stats_sent = 0u64;
     let mut per_tile = Duration::from_millis(DEFAULT_PER_TILE_MS);
-    // The bytes read when the last whole message was, and since when more have been read.
-    let read_mark = |r: &Option<Reads>| r.as_ref().map_or(0, Reads::get);
-    let mut mark = read_mark(&reads);
-    let mut partial_since: Option<Instant> = None;
     loop {
         changed.borrow_and_update();
         let now = Instant::now();
-        if read_mark(&reads) > mark {
-            let since = *partial_since.get_or_insert(now);
-            if now.duration_since(since) >= frames.limits.deadlines.message {
-                // The rest may have arrived while this loop was busy (a send that waited): read
-                // once more before judging.
-                match futures_util::FutureExt::now_or_never(socket.recv_text()) {
-                    Some(Some(text)) => {
-                        mark = read_mark(&reads);
-                        partial_since = None;
-                        if let Some(ms) = text.as_deref().and_then(want) {
-                            per_tile = ms;
-                        }
-                        continue;
+        let late = |since| now.duration_since(since) >= frames.limits.deadlines.message;
+        if socket.arriving_since().is_some_and(late) {
+            // The rest may have arrived while this loop was busy (a send that waited): read once
+            // more before judging.
+            match futures_util::FutureExt::now_or_never(socket.recv_text()) {
+                Some(Some(text)) => {
+                    if let Some(ms) = text.as_deref().and_then(want) {
+                        per_tile = ms;
                     }
-                    Some(None) => return,
-                    None => {
-                        tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
-                        return;
-                    }
+                    continue;
+                }
+                Some(None) => return,
+                None => {
+                    tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
+                    return;
                 }
             }
         }
@@ -714,8 +727,6 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
             _ = tokio::time::sleep_until(wake) => {}
             msg = socket.recv_text() => match msg {
                 Some(text) => {
-                    mark = read_mark(&reads);
-                    partial_since = None;
                     if let Some(ms) = text.as_deref().and_then(want) {
                         per_tile = ms;
                     }
@@ -897,34 +908,10 @@ async fn apply_feed<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite;
 
     pub type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
-
-    /// The server's side of a WebSocket over any stream, for a viewer's loop in tests.
-    pub struct Tung<S>(pub tokio_tungstenite::WebSocketStream<S>);
-
-    impl<S> ViewerSocket for Tung<S>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
-    {
-        async fn send_text(&mut self, text: &str) -> bool {
-            self.0
-                .send(tungstenite::Message::Text(text.into()))
-                .await
-                .is_ok()
-        }
-
-        async fn recv_text(&mut self) -> Option<Option<String>> {
-            match self.0.next().await {
-                Some(Ok(tungstenite::Message::Text(t))) => Some(Some(t.to_string())),
-                Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => None,
-                Some(Ok(_)) => Some(None),
-            }
-        }
-    }
 
     /// A viewer's loop on the server's half of an in-memory pipe of `size` bytes; the client's
     /// half is returned unread.
@@ -933,14 +920,9 @@ pub(crate) mod tests {
         size: usize,
     ) -> (tokio::task::JoinHandle<()>, tokio::io::DuplexStream) {
         let (server, client) = tokio::io::duplex(size);
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            server,
-            tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
+        let mut socket = Socket::on(server).await;
         let frames = frames.clone();
-        let task = tokio::spawn(async move { viewer(&mut Tung(ws), frames, None).await });
+        let task = tokio::spawn(async move { viewer(&mut socket, frames).await });
         (task, client)
     }
 
@@ -1656,19 +1638,7 @@ pub(crate) mod tests {
     async fn a_message_whose_rest_arrived_while_the_loop_was_busy_is_read_first() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (frames, _store, _) = frames(14, LIMITS);
-        let (server, client) = tokio::io::duplex(4096);
-        let wire = wire::Wire::new(server, Duration::from_secs(3600));
-        let reads = wire.reads();
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            wire,
-            tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
-        let task = {
-            let (frames, reads) = (frames.clone(), reads.clone());
-            tokio::spawn(async move { viewer(&mut Tung(ws), frames, Some(reads)).await })
-        };
+        let (task, client) = piped_viewer(&frames, 4096).await;
         let (mut rd, mut wr) = tokio::io::split(client);
         let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
         // the hello, then the first part of the want, read by the viewer
@@ -1676,7 +1646,6 @@ pub(crate) mod tests {
         let _ = rd.read(&mut hello).await.unwrap();
         wr.write_all(&frame[..10]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(reads.get() >= 10);
         // a stats message the client does not read: the viewer waits in its send
         frames.apply(Feed::Stats {
             at: 1,

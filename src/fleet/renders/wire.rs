@@ -7,7 +7,7 @@
 //! | TLS handshake | [`HANDSHAKE_DEADLINE`] from accept | closed |
 //! | a request's headers, and a kept-alive connection's wait for its next request | [`HEADER_DEADLINE`] (hyper's own header timer) | closed |
 //! | any write (a response, an image, a WebSocket message) that makes no progress | [`WRITE_DEADLINE`] ([`Wire`]) | the write fails and the connection closes |
-//! | an inbound WebSocket message, from its first byte | [`MESSAGE_DEADLINE`] (the viewer's loop) | closed |
+//! | an inbound WebSocket message, from its first byte | [`MESSAGE_DEADLINE`] ([`Inbound`], judged by the viewer's loop) | closed |
 //!
 //! The caps come from the page: a viewer holds one WebSocket and at most six image connections
 //! (a browser's parallel HTTP/1.1 connections to one host), so 7 connections. The WebSocket
@@ -20,7 +20,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,7 +29,7 @@ use axum::extract::ConnectInfo;
 use axum::{Extension, Router};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 use crate::fleet::aggregate::tls::CertFile;
 use crate::network::source_limit::{Counts, Held, Source};
@@ -614,26 +614,149 @@ async fn proxy_source(
     }
 }
 
-/// Bytes read on one connection, for the inbound message deadline.
-#[derive(Debug, Clone, Default)]
-pub struct Reads(Arc<AtomicU64>);
+/// Where a WebSocket's inbound bytes stand in its frames (RFC 6455, 5.2). It reads the headers
+/// alone, for the message deadline; tungstenite reads the same bytes after it and refuses what is
+/// not allowed.
+#[derive(Debug, Default)]
+struct FrameState {
+    /// The header so far, 14 bytes at most.
+    head: [u8; 14],
+    have: usize,
+    /// The payload still to come of the frame whose header is whole.
+    left: u64,
+    /// The last data frame was not its message's final one.
+    fragmented: bool,
+}
 
-impl Reads {
-    pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+impl FrameState {
+    /// Whether a message has begun and is not whole.
+    fn open(&self) -> bool {
+        self.have > 0 || self.left > 0 || self.fragmented
+    }
+
+    /// The length of the header whose first two bytes are held.
+    fn head_len(&self) -> usize {
+        let length = match self.head[1] & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        2 + length + if self.head[1] & 0x80 != 0 { 4 } else { 0 }
+    }
+
+    /// Take the next `bytes`; whether no message was open at some point after the first of them,
+    /// so that one open now began in them.
+    fn take(&mut self, mut bytes: &[u8]) -> bool {
+        let mut whole = false;
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let n = self.left.min(bytes.len() as u64);
+                self.left -= n;
+                bytes = &bytes[n as usize..];
+            } else {
+                self.head[self.have] = bytes[0];
+                self.have += 1;
+                bytes = &bytes[1..];
+                if self.have < 2 || self.have < self.head_len() {
+                    continue;
+                }
+                self.have = 0;
+                self.left = match self.head[1] & 0x7f {
+                    126 => u16::from_be_bytes([self.head[2], self.head[3]]).into(),
+                    127 => {
+                        let mut n = [0; 8];
+                        n.copy_from_slice(&self.head[2..10]);
+                        u64::from_be_bytes(n)
+                    }
+                    n => n.into(),
+                };
+                // A control frame may come between a message's frames and ends none.
+                if self.head[0] & 0x08 == 0 {
+                    self.fragmented = self.head[0] & 0x80 == 0;
+                }
+            }
+            whole |= !self.open();
+        }
+        whole
+    }
+}
+
+/// An upgraded connection's stream, which knows since when a message of the peer has been
+/// arriving. It sees the WebSocket's own bytes: a TLS record that carries none of them (a key
+/// update) begins no message.
+pub struct Inbound<T> {
+    io: T,
+    frames: FrameState,
+    since: Option<Instant>,
+}
+
+impl<T> Inbound<T> {
+    pub fn new(io: T) -> Self {
+        Inbound {
+            io,
+            frames: FrameState::default(),
+            since: None,
+        }
+    }
+
+    /// When the first byte of the message that is not whole yet was read; None between messages.
+    pub fn arriving_since(&self) -> Option<Instant> {
+        self.since
+    }
+
+    fn took(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let whole = self.frames.take(bytes);
+        if !self.frames.open() {
+            self.since = None;
+        } else if whole || self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Inbound<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        self.took(&buf.filled()[before..]);
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Inbound<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
 /// A connection's stream with a deadline on its writes: a write (or flush) that makes no
 /// progress for `deadline` fails with `TimedOut` and resets the underlying socket when a reset
-/// hook is installed. It counts the bytes read.
+/// hook is installed.
 pub struct Wire<T> {
     io: T,
     /// Bytes read before the stream was wrapped (looking for a PROXY header), read first.
     prefix: Vec<u8>,
     deadline: Duration,
     stalled: Option<Pin<Box<Sleep>>>,
-    reads: Reads,
     on_reset: Option<fn(&T)>,
     reset_on_drop: Arc<AtomicBool>,
 }
@@ -645,7 +768,6 @@ impl<T> Wire<T> {
             prefix: Vec::new(),
             deadline,
             stalled: None,
-            reads: Reads::default(),
             on_reset: None,
             reset_on_drop: Arc::new(AtomicBool::new(false)),
         }
@@ -655,10 +777,6 @@ impl<T> Wire<T> {
         let mut wire = Self::new(io, deadline);
         wire.on_reset = Some(on_reset);
         wire
-    }
-
-    pub fn reads(&self) -> Reads {
-        self.reads.clone()
     }
 
     fn reset_flag(&self) -> Arc<AtomicBool> {
@@ -716,14 +834,9 @@ impl<T: AsyncRead + Unpin> AsyncRead for Wire<T> {
             let n = self.prefix.len().min(buf.remaining());
             buf.put_slice(&self.prefix[..n]);
             self.prefix.drain(..n);
-            self.reads.0.fetch_add(n as u64, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         }
-        let before = buf.filled().len();
-        let r = Pin::new(&mut self.io).poll_read(cx, buf);
-        let read = buf.filled().len().saturating_sub(before) as u64;
-        self.reads.0.fetch_add(read, Ordering::Relaxed);
-        r
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
@@ -763,7 +876,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Wire<T> {
 
 /// Accept on `listener` for as long as the task runs: admit each connection or close it at
 /// once, then serve `app` on it (with TLS when `tls` is given) under the deadlines above. The
-/// request's extensions carry [`ConnectInfo<Peer>`], the connection's [`Reads`] and its
+/// request's extensions carry [`ConnectInfo<Peer>`] and the connection's
 /// [`Places`], which an upgraded WebSocket holds for its life. A `proxied` listener (given the
 /// front's token) is the one the IPv4 front relays to: it takes connections only from this
 /// host's own address, each beginning with a PROXY header that names its viewer and carries
@@ -863,14 +976,12 @@ async fn connection(
         let _ = tcp.set_zero_linger();
     });
     wire.prefix = read;
-    let reads = wire.reads();
     let reset = wire.reset_flag();
     // Held until after the socket has been reset and closed (an upgraded WebSocket holds its
     // own clone for its life).
     let _places = places.clone();
     let app = app
         .layer(Extension(places))
-        .layer(Extension(reads))
         .layer(Extension(ConnectInfo(Peer(peer))));
     match tls {
         None => http(wire, app, deadlines.header, reset).await,
@@ -1133,27 +1244,7 @@ mod tests {
         let (frames, _store) = frames(limits);
 
         let dir = tempfile::tempdir().unwrap();
-        let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
-        let tls_file = dir.path().join("tls.json");
-        std::fs::write(
-            &tls_file,
-            serde_json::json!({
-                "cert": ck.cert.pem(),
-                "key": ck.signing_key.serialize_pem(),
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let certs = CertFile::load(&tls_file).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ck.cert.der().clone()).unwrap();
-        let client_tls = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_provider::provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let (certs, client_tls) = tls_pair(dir.path());
 
         for use_tls in [false, true] {
             let (_session, grant) = granted(&frames, &vec![0x5a; 32 << 20]);
@@ -1239,6 +1330,32 @@ mod tests {
         }
     }
 
+    /// A certificate for `frames.example.test` in a file in `dir`, and a client that trusts it.
+    fn tls_pair(dir: &std::path::Path) -> (Arc<CertFile>, Arc<rustls::ClientConfig>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
+        let tls_file = dir.join("tls.json");
+        std::fs::write(
+            &tls_file,
+            serde_json::json!({
+                "cert": ck.cert.pem(),
+                "key": ck.signing_key.serialize_pem(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let certs = CertFile::load(&tls_file).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_provider::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        (certs, client)
+    }
+
     /// The WebSocket upgrade with a raw socket: the request, the 101's head, then the admission.
     async fn upgraded(addr: SocketAddr) -> TcpStream {
         let mut c = tcp_from(addr, "127.0.0.1").await;
@@ -1299,6 +1416,145 @@ mod tests {
         // a connection that sends nothing stays (the module's stats wake it)
         let mut quiet = upgraded(addr).await;
         assert!(!closed_within(&mut quiet, Duration::from_secs(1)).await);
+    }
+
+    /// A message that follows a whole one in the same bytes has the deadline too.
+    #[tokio::test]
+    async fn a_message_begun_behind_a_whole_one_has_the_deadline_too() {
+        let (frames, _store) = frames(Limits {
+            deadlines: Deadlines {
+                header: Duration::from_secs(10),
+                ..SHORT
+            },
+            ..LIMITS
+        });
+        let addr = serve(&frames).await;
+        let mut c = upgraded(addr).await;
+        let mut bytes = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
+        bytes.extend_from_slice(&[0x81, 0x80 | 100, 1, 2, 3, 4, b'x']);
+        c.write_all(&bytes).await.unwrap();
+        assert!(
+            closed_within(&mut c, Duration::from_secs(20)).await,
+            "a message begun in the same bytes as a whole one was given no deadline"
+        );
+    }
+
+    /// A TLS record that carries no WebSocket byte (a key update) begins no message: the viewer
+    /// is still served past the message deadline.
+    #[tokio::test]
+    async fn a_tls_key_update_is_not_a_message() {
+        let deadlines = Deadlines {
+            message: SHORT.message,
+            ..DEADLINES
+        };
+        let (frames, _store) = frames(Limits {
+            deadlines,
+            ..LIMITS
+        });
+        serve(&frames).await; // gives the socket its admission key
+        let dir = tempfile::tempdir().unwrap();
+        let (certs, client) = tls_pair(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(super::serve(
+            listener,
+            Some(certs),
+            None,
+            Admission::new(8, 8),
+            frames.router(),
+            deadlines,
+        ));
+        let tls = tokio_rustls::TlsConnector::from(client)
+            .connect(
+                "frames.example.test".try_into().unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://frames.example.test/frames", tls)
+            .await
+            .unwrap();
+        use futures_util::{SinkExt, StreamExt};
+        ws.send(admission().into()).await.unwrap();
+        assert!(ws.next().await.unwrap().unwrap().is_text(), "the hello");
+        let stream = ws.get_mut();
+        stream.get_mut().1.refresh_traffic_keys().unwrap();
+        stream.flush().await.unwrap();
+        // Stats sent on either side of the deadline: the first has the loop look at what it read,
+        // the later ones are not sent on a connection the deadline ended.
+        for at in 1..=3 {
+            frames.apply(Feed::Stats {
+                at,
+                report: serde_json::json!({}),
+            });
+            let got = tokio::time::timeout(Duration::from_secs(20), ws.next())
+                .await
+                .expect("no stats");
+            assert!(
+                matches!(&got, Some(Ok(m)) if m.is_text()),
+                "the key update ended the connection: {got:?}"
+            );
+            tokio::time::sleep(SHORT.message * 2).await;
+        }
+    }
+
+    /// Where the bytes stand, for every way of cutting them in two, against the frames written.
+    #[test]
+    fn frame_state_follows_messages_through_any_cut() {
+        let frame = |first: u8, len: usize, mask: bool| {
+            let bit = if mask { 0x80 } else { 0 };
+            let mut f = vec![first];
+            match len {
+                0..=125 => f.push(bit | len as u8),
+                126..=0xffff => {
+                    f.push(bit | 126);
+                    f.extend_from_slice(&(len as u16).to_be_bytes());
+                }
+                _ => {
+                    f.push(bit | 127);
+                    f.extend_from_slice(&(len as u64).to_be_bytes());
+                }
+            }
+            if mask {
+                f.extend_from_slice(&[0x81; 4]);
+            }
+            f.resize(f.len() + len, 0x01);
+            f
+        };
+        // The frames, and whether a message is whole at the end of each.
+        let frames = [
+            (frame(0x81, 5, true), true),
+            (frame(0x81, 0, true), true),
+            (frame(0x89, 0, true), true),
+            (frame(0x01, 3, true), false), // a text's first fragment
+            (frame(0x89, 4, true), false), // a ping between its fragments
+            (frame(0x00, 0, true), false),
+            (frame(0x80, 2, true), true), // its last
+            (frame(0x82, 200, true), true),
+            (frame(0x81, 5, false), true),
+            (frame(0x82, 70_000, true), true),
+        ];
+        let bytes: Vec<u8> = frames.iter().flat_map(|(f, _)| f.clone()).collect();
+        let mut ends = vec![0];
+        let mut at = 0;
+        for (f, whole) in &frames {
+            at += f.len();
+            if *whole {
+                ends.push(at);
+            }
+        }
+        for cut in (0..1000).chain(bytes.len() - 20..=bytes.len()) {
+            let mut state = FrameState::default();
+            let first = state.take(&bytes[..cut]);
+            assert_eq!(state.open(), !ends.contains(&cut), "cut at {cut}");
+            assert_eq!(
+                first,
+                ends.iter().any(|e| (1..=cut).contains(e)),
+                "cut at {cut}"
+            );
+            assert!(state.take(&bytes[cut..]) || cut == bytes.len());
+            assert!(!state.open(), "cut at {cut}");
+        }
     }
 
     /// Every response the router makes may be read by a page of any origin: the 101, a
