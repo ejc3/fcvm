@@ -462,7 +462,9 @@ renderers' rate, not the display's.
 second (`STILL_RESEND_MS`), so a tile of those modes is dimmed only when its stream has sent no
 frame for two of those intervals (`STALLED_MS`, `core/separate.ts`). The desktops, and the
 phones apart or opened, are separate pictures: each tile draws its own newest frame, with no
-common T. The phones stitched into one picture are drawn at one common T, as the wall is.
+common T. The phones stitched into one picture are drawn at one common T, as the wall is, except
+that a phone without a frame at T whose stream still arrives is drawn at its own older t,
+undimmed: a lagging stream and a standing screen's repeated stamp look the same to the page.
 
 **Layout.** The image keeps the coordinator's `image_aspect` and is fitted inside the space
 the page has. Tile edges are snapped to device pixels from the image's own edges, so

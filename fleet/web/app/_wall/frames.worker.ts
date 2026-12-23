@@ -562,6 +562,13 @@ function fillEmpty(b: Box): void {
   else fillDark(b);
 }
 
+/** The schedules start over when the next plan chooses its frames another way than the one drawn. */
+function resetPacing(next: DrawPlan): void {
+  if (next.paced === plan.paced && next.separate === plan.separate) return;
+  pacer.reset();
+  separate.reset();
+}
+
 function applyPlan(p: DrawPlan): void {
   // A re-tile: keep drawing the tiles on screen until every tile of the new
   // generation has a frame at or after its first frame, then swap them all at once.
@@ -603,10 +610,7 @@ function applyPlan(p: DrawPlan): void {
     posterRetired = false;
     posterUrl = null;
   }
-  if (p.paced !== plan.paced || p.separate !== plan.separate) {
-    pacer.reset();
-    separate.reset();
-  }
+  resetPacing(p);
   const genChanged = p.gen !== plan.gen;
   plan = p;
   // The opened VM's frame told to the page is no longer what this plan draws there (closed, or another VM).
@@ -693,6 +697,7 @@ function tryRetile(): void {
     ready = c.T !== null && c.T >= n.atT - SAME_T_EPS && target.every((src) => c.show.get(src.id)?.kind === "sync");
   }
   if (!ready) return;
+  resetPacing(n);
   plan = n;
   nextPlan = null;
   pinT = null;

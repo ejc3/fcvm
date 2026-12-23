@@ -45,7 +45,8 @@ function stalled(tile: SeparateTile, now: number): boolean {
 /**
  * A common-t choice with its dimming decided by arrival: every tile keeps the frame chosen for
  * it, and is `behind` (dimmed) only once its stream has stopped. For one picture whose parts
- * may stand still.
+ * may stand still. A tile whose stream lags but still arrives is therefore drawn at its own
+ * older t, undimmed: to the page, a lag and a standing picture's repeated stamp look the same.
  */
 export function dimByArrival(choice: SyncChoice, tiles: readonly SeparateTile[], now: number): SyncChoice {
   const show = new Map(choice.show);

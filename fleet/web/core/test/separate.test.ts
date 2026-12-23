@@ -92,6 +92,13 @@ describe("tiles that are separate pictures", () => {
     expect(Object.fromEntries(c.show)).toEqual({ moving: { kind: "sync", t: 5 }, standing: { kind: "sync", t: 1 }, stopped: { kind: "behind", t: 5 } });
   });
 
+  it("the drawer starts its schedules over wherever it takes a plan that chooses another way", () => {
+    const worker = readFileSync(new URL("../../app/_wall/frames.worker.ts", import.meta.url), "utf8");
+    const body = (name: string) => worker.slice(worker.indexOf(`function ${name}(`)).split("\n}\n")[0]!;
+    expect(body("applyPlan")).toMatch(/resetPacing\(p\);[\s\S]*plan = p;/);
+    expect(body("tryRetile")).toMatch(/resetPacing\(n\);\s+plan = n;/);
+  });
+
   it("takes the repeat interval from the senders' source", () => {
     const source = (path: string) => readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
     expect(source("windows/bridge/bridge.cpp")).toContain(`mono - last_send < ${STILL_RESEND_MS}.0`);
