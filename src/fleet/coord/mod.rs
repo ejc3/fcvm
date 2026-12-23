@@ -2257,13 +2257,14 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         handle.snapshot.clone(),
         |line| println!("{line}"),
     ));
+    let mut agent_commands = agents::Commands::default();
     for cmd in args.agent_cmds {
         let argv =
             shell_words::split(&cmd).with_context(|| format!("splitting --agent-cmd {cmd:?}"))?;
         if argv.is_empty() {
             bail!("--agent-cmd is empty");
         }
-        tokio::spawn(agents::run_command(argv, handle.clone()));
+        agent_commands.start(argv, handle.clone());
     }
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -2352,8 +2353,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             bail!("another coordinator writes the state object ({})", store::LOST_WRITE_MARKER);
         }
     }
-    // The state file holds the last state before the process exits; the agents' commands
-    // are killed when their handles drop, and their VMs follow them (PR_SET_PDEATHSIG).
+    // The state file holds the last state before the process exits.
     let stored = handle.shutdown().await;
     if stored {
         tracing::info!("coordinator stopped; state written");
@@ -2392,6 +2392,8 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             Err(_) => tracing::warn!(backing, "tiles not removed within 20 s"),
         }
     }
+    // Last: neither the state nor what is billed waits for an agent to stop its VMs.
+    agent_commands.stop().await;
     anyhow::ensure!(
         stored,
         "the coordinator stopped without storing its last state"
