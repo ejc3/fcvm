@@ -301,6 +301,8 @@ no staging renders or Starts host is left on an earlier image, runs staging's Pa
 smokes over both families, and moves production's templates and pointer while production sleeps.
 The release function in ejc3/aws (`publish.py`, `ProdRendersPublisher`) checks staging's hosts
 again before it moves anything. A failed production smoke returns production to the release before.
+So does the request `back`, once: only one release before is kept, and a second `back` in a row fails
+rather than put production on the release it was returned from.
 
 The Starts host is spot only, so EC2 may have none to give. The coordinator says so in the state
 (`fleet.starts_shortage`), and only that report lets the production smoke pass without the host: it
@@ -313,8 +315,9 @@ While a class that production has is missing from that record, the renders promo
 production runs, daily, before it promotes another, and the pair's promotion leaves that class out of
 its smoke. The two promotions and the rollback run one at a time, each for its whole run, and none of
 the waiting ones is dropped. An automatic promotion that gets its turn ends at once, as superseded,
-when a rollback or a newer run of its own workflow is waiting. So a rollback waits for the run in
-progress, and for promotions that someone dispatched before it.
+when a rollback or a newer run of its own workflow is waiting. It goes on when GitHub does not say
+which runs are waiting. So a rollback waits for the run in progress, and for promotions that someone
+dispatched before it.
 
 Production gets the two classes in this order:
 

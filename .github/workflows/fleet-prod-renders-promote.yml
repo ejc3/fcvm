@@ -34,7 +34,8 @@ run-name: Fleet prod renders promote (${{ inputs.request || 'new' }})
 # own smoke (prod_release.py unproven), so a first check never rolls the pair back.
 #
 # By hand: `again` as above, also past a release that fails its check; `check` does 6 and 7 at once; `back`
-# returns prod to its previous renders release. `again` and `back` wait for prod to sleep.
+# returns prod to its previous renders release. `again` and `back` wait for prod to sleep. Only one previous
+# release is kept, so a second `back` fails and changes nothing: it would go forward to the release prod just left.
 
 on:
   schedule:
