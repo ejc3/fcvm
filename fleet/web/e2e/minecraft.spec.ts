@@ -474,6 +474,45 @@ test("a place and a dig change the world on the tile, timed to the delta that sh
   await expect(page.getByTestId("mc-panel")).toHaveCount(0);
 });
 
+test("at reduced detail the view keeps the driving pace while its viewer acts, and a place with nothing in reach says so", async ({ page }, info) => {
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-1").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  await expect.poll(async () => drivenBot(page, "mc:1")).not.toBeNull();
+  const st = (await stageNow(page))!;
+  test.skip(!st.software, "this renderer is not the slow one");
+  // the last level: one picture a second, one column for sixteen
+  await expect.poll(async () => { const s = (await stageNow(page))!; return [s.step, s.everyMs]; }).toEqual([4, 1000]);
+  const act = async (key: string, input: string) => {
+    if (!isPhone(info)) return page.keyboard.press(key);
+    const b = page.getByTestId(`mc-pad-${input}`);
+    await b.dispatchEvent("pointerdown", { pointerId: 3, pointerType: "touch", isPrimary: true });
+    await b.dispatchEvent("pointerup", { pointerId: 3, pointerType: "touch", isPrimary: true });
+  };
+  const dir = process.env.FLEET_SCREENSHOT_DIR;
+  const shot = async (name: string) => { if (dir) await page.screenshot({ path: `${dir}/minecraft-${name}-${isPhone(info) ? "phone" : "desktop"}.png` }); };
+  await shot("before-place");
+  await act("KeyE", "place");
+  await expect.poll(async () => (await stageNow(page))!.everyMs, { intervals: [20] }).toBe(100);
+  await expect(page.getByTestId("mc-first-change")).toHaveText(/\(1 key\)$/);
+  await expect(page.getByTestId("mc-missed")).toHaveCount(0);
+  // and back to the slow pace once the viewer rests
+  await expect.poll(async () => (await stageNow(page))!.everyMs).toBe(1000);
+  await shot("placed");
+  await admin("/mock/minecraft", { out_of_reach: true });
+  try {
+    await act("KeyQ", "dig");
+    await expect(page.getByTestId("mc-missed")).toHaveText("Nothing in reach to break.");
+    await expect(page.getByTestId("mc-first-change")).toHaveText(/\(1 key\)$/);
+    await shot("missed");
+  } finally {
+    await admin("/mock/minecraft", { out_of_reach: false });
+  }
+  await act("KeyQ", "dig");
+  await expect(page.getByTestId("mc-missed")).toHaveCount(0);
+  await expect(page.getByTestId("mc-first-change")).toHaveText(/\(2 keys\)$/);
+});
+
 test("a server lent to another viewer shows no panel and cannot be reset, forked into or taken", async ({ page, browser }) => {
   await openMinecraft(page);
   const other = await viewer(browser);

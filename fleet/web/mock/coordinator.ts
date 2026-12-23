@@ -1862,6 +1862,7 @@ export class MockCoordinator {
           // `servers` (and `per_host`): run that many servers in place of the ones there.
           if (typeof b["servers"] === "number") this.minecraft.resize(b["servers"], typeof b["per_host"] === "number" ? b["per_host"] : undefined);
           if (typeof b["status_off"] === "boolean") this.minecraft.statusOff = b["status_off"];
+          if (typeof b["out_of_reach"] === "boolean") this.minecraft.outOfReach = b["out_of_reach"];
           // `failed`: these servers' numbers, as failed in the hosts' status rows.
           if (Array.isArray(b["failed"])) this.minecraft.failed = new Set(b["failed"].map(Number));
           return { ok: true };

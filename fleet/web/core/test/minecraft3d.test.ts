@@ -13,6 +13,7 @@ import {
   figureBoxes,
   FLAG_DIFF,
   FLAG_RECENT,
+  ONE_BLOCK,
   FLIGHT_LAND_MS,
   flightBox,
   flightProgress,
@@ -207,6 +208,32 @@ describe("a world as columns", () => {
     expect(groundAt(half, 4.5, 6.5)).toBe(150);
     expect(sceneOf(w, null, { step: 4 }).tops.length / COLUMN_BYTES).toBe(16 + 4);
     expect(sceneOf(w, null, { step: 3 }).step).toBe(1);
+  });
+
+  it("draws the blocks round the viewer's bot one for one at the coarsest detail, so what it places or digs shows", () => {
+    // (18, 17) is not the first column of its 4 x 4 square, so the coarse picture leaves it out
+    // (the lowest column, elsewhere, keeps the world's floor where it is)
+    const low: Record<string, [number, number]> = { "1,1": [M("stone"), 120] };
+    const before = world(low, 48);
+    const after = world({ ...low, "18,17": [M("dirt"), 129] }, 48);
+    const near = { x: 4, z: 4 };
+    const draw = (w: McWorld, n: typeof near | null) => [...sceneOf(w, null, { step: 4, near: n }).tops].join();
+    expect(draw(after, null) === draw(before, null)).toBe(true);
+    expect(draw(after, near) === draw(before, near)).toBe(false);
+    const s = sceneOf(after, null, { step: 4, near, recent: new Set([17 * 48 + 18]) });
+    const fine = insts(s.tops).filter((q) => (q[0]! & ONE_BLOCK) !== 0);
+    // five squares of sixteen blocks each way, and every other square still one column
+    expect(fine.length).toBe(400);
+    expect(insts(s.tops).length).toBe(400 + 144 - 25);
+    const hole = fine.find((q) => (q[0]! & 1023) === 18 && q[1] === 17)!;
+    expect(hole.slice(2, 4)).toEqual([M("dirt"), 129]);
+    expect(fine.filter((q) => (q[5]! & FLAG_RECENT) !== 0)).toEqual([hole]);
+    // the block beside the hole is drawn down to its floor
+    expect(insts(s.sides).some((q) => (q[0]! & 1023) === 17 && q[1] === 17 && q[4] === 129)).toBe(true);
+    // a dug leaf shows too, and full detail has no use for it
+    const crown = (h: number) => sceneOf(world({ "18,17": [M("leaves"), h] }, 48), null, { step: 4, near });
+    expect(insts(crown(140).tops).some((q) => (q[5]! & FLAG_CANOPY) !== 0 && q[3] === 140)).toBe(true);
+    expect(insts(sceneOf(after, null, { near }).tops).every((q) => q[0]! < 1024)).toBe(true);
   });
 
   it("outlines a coarse cell when any column in it differs from the fork's source, so the outline agrees with the count", () => {
@@ -421,7 +448,7 @@ describe("the camera", () => {
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeLessThan(frame.indexOf("if (this.gl.busy(now)) return false;"));
     // a still view whose scene put a rebuild off (REBUILD_MIN_MS) is not yet the picture of its world
     expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed) return false;");
-    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(now - cur\.builtAt < REBUILD_MIN_MS\) \{\s+this\.owed = true;\s+return cur\.scene;/);
+    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS\) \{\s+this\.owed = true;\s+return cur\.scene;/);
   });
 
   it("a tile's socket remembers changed columns by what changed, forgets them with their grid, and counts bots only", () => {

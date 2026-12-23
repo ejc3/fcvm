@@ -37,7 +37,7 @@ describe("a tile's delta, as the page is told of it", () => {
   it("names the columns that changed, a ground-only change too, and no column that did not", () => {
     const tiles = new McTiles();
     const told: { x: number; z: number }[][] = [];
-    tiles.events = { status: () => {}, ack: () => {}, delta: (_id, _at, columns) => told.push([...columns]) };
+    tiles.events = { status: () => {}, ack: () => {}, action: () => {}, delta: (_id, _at, columns) => told.push([...columns]) };
     tiles.sync([{ id: "mc:1", socket: { url: "wss://tile.example.test/view", first: "{}", key: "k" } }]);
     const ws = FakeSocket.last!;
     ws.onopen!();

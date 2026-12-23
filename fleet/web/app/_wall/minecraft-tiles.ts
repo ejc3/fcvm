@@ -36,6 +36,8 @@ export interface TileEvents {
   /** A delta that changed at least one column: the changed columns, in block coordinates. */
   delta(id: string, at: number, columns: readonly { x: number; z: number }[]): void;
   ack(id: string, ack: AckMsg): void;
+  /** What a place or a break did, after the delta that shows it. */
+  action(id: string, at: number, m: Extract<ViewMsg, { type: "action" }>): void;
 }
 
 /** What the 3D view reads of a tile. */
@@ -266,6 +268,9 @@ class TileSocket {
       }
       case "drive_ack":
         this.owner.events?.ack(this.id, m);
+        return;
+      case "action":
+        this.owner.events?.action(this.id, at, m);
         return;
     }
   }

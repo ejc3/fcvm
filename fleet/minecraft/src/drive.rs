@@ -3,7 +3,10 @@
 //! bot looks and at most one action; the keys are a lease, dropped `LEASE_MS` after the last
 //! message, so a lost key-up never leaves the bot walking.
 
-use serde::Deserialize;
+use crate::map::Cell;
+use azalea::BlockPos;
+use azalea::block::BlockState;
+use serde::{Deserialize, Serialize};
 
 pub const LEASE_MS: u64 = 1_000;
 /// The most drive messages a socket may send a second; more are refused.
@@ -20,7 +23,7 @@ pub enum Key {
     Sprint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     /// Place the bot's block on the block it looks at.
@@ -65,6 +68,60 @@ impl DriveMsg {
     }
 }
 
+/// What an action did, as the page is told (the `action` view message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Its block changed, and so did what the map holds of that column.
+    Changed,
+    /// Its block changed under a top block the map draws instead.
+    Hidden,
+    /// Its block is what it was `ACTION_WAIT_MS` after.
+    Unchanged,
+    /// The bot looked at no block within its reach.
+    OutOfReach,
+}
+
+/// A place or a dig has this long to change its block: the server answers within a tick or two.
+pub const ACTION_WAIT_MS: u64 = 1_000;
+
+pub fn action_message(seq: u64, action: Action, result: Outcome) -> serde_json::Value {
+    serde_json::json!({"type": "action", "seq": seq, "action": action, "result": result})
+}
+
+/// A block an action may change: what it was, and what the map held of its column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aim {
+    pub pos: BlockPos,
+    pub was: Option<BlockState>,
+    pub shown: Option<(Cell, Cell)>,
+}
+
+/// An action sent to the server, until its outcome is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Watch {
+    pub seq: u64,
+    pub action: Action,
+    pub until: u64,
+    pub aims: Vec<Aim>,
+}
+
+impl Watch {
+    /// The outcome at `now`, once there is one, from the world's blocks and the map's columns.
+    pub fn outcome(
+        &self,
+        now: u64,
+        block: impl Fn(BlockPos) -> Option<BlockState>,
+        shown: impl Fn(BlockPos) -> Option<(Cell, Cell)>,
+    ) -> Option<Outcome> {
+        match self.aims.iter().find(|a| block(a.pos) != a.was) {
+            Some(a) if shown(a.pos) != a.shown => Some(Outcome::Changed),
+            Some(_) => Some(Outcome::Hidden),
+            None => (now > self.until).then_some(Outcome::Unchanged),
+        }
+    }
+}
+
 /// What the driven bot does now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Drive {
@@ -81,6 +138,8 @@ pub struct Drive {
     pub until: u64,
     /// Actions not yet carried out, oldest first, with their seq.
     pub actions: Vec<(u64, Action)>,
+    /// Actions carried out whose outcome the page has not been told.
+    pub watching: Vec<Watch>,
     /// The last message's arrival (unix ms) and the first status after it that saw the bot
     /// move or a block change, for the page's time to the first visible change.
     pub received_at: u64,

@@ -9,7 +9,9 @@ import {
   DRIVE_HEARTBEAT_MS,
   DRIVE_MIN_GAP_MS,
   driveInputOf,
+  ANSWER_MS,
   Driver,
+  missedText,
   FIRST_CHANGE_GIVE_UP_MS,
   EVENT_MS,
   MC_CONNECT_DEADLINE_MS,
@@ -27,6 +29,7 @@ import {
   FIELD_HEAD_H,
   FIELD_TILES_SHARE,
   parseViewMsg,
+  type ViewMsg,
   remapOf,
   shadeOf,
   shadeWorld,
@@ -444,6 +447,39 @@ describe("driving", () => {
     d.observeAck(false);
     expect(d.observeDelta(200, [{ x: 1, z: 1 }])).toBeNull();
     expect(d.samples).toEqual([]);
+  });
+
+  it("times a place by the tile's word for that very action, not by another bot's block beside it, and says what a miss was", () => {
+    const d = new Driver();
+    d.observeStatus([{ name: "b", x: 0.5, y: 70, z: 0.5, yaw: 0, bot: true, driven: true }], 0);
+    d.press("dig", 100);
+    const first = d.tick(100)!;
+    const miss = parseViewMsg(JSON.stringify({ type: "action", seq: first.seq, action: "dig", result: "out_of_reach" })) as Extract<ViewMsg, { type: "action" }>;
+    expect(d.observeAction(miss, 150)).toBeNull();
+    expect(missedText(miss)).toBe("Nothing in reach to break.");
+    d.press("place", 1000);
+    const seq = d.tick(1000)!.seq;
+    expect(d.observeDelta(1050, [{ x: 1, z: 0 }])).toBeNull();
+    expect(d.observeAction({ seq: seq - 1, result: "changed" }, 1060)).toBeNull();
+    expect(d.observeAction({ seq, result: "changed" }, 1120)).toBe(120);
+    expect(d.samples).toEqual([120]);
+    expect(missedText({ action: "place", result: "changed" })).toBeNull();
+    expect(missedText({ action: "place", result: "unchanged" })).toBe("The block was not placed.");
+    expect(missedText({ action: "dig", result: "hidden" })).toContain("does not show");
+    // a word this page does not know is no miss
+    expect(missedText({ action: "dig", result: "later" })).toBeNull();
+  });
+
+  it("asks for the driving pace while a key is held and for a moment after the last one", () => {
+    const d = new Driver();
+    expect(d.answering(0)).toBe(false);
+    d.press("place", 100);
+    expect(d.answering(100 + ANSWER_MS - 1)).toBe(true);
+    expect(d.answering(100 + ANSWER_MS)).toBe(false);
+    d.press("forward", 5000);
+    expect(d.answering(60_000)).toBe(true);
+    d.release("forward", 60_000);
+    expect(d.answering(60_000)).toBe(false);
   });
 
   it("starts from the bot's own facing, so the first message does not turn it", () => {

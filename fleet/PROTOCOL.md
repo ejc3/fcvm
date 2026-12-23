@@ -4464,7 +4464,7 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     block that is not leaves, a plant or water. The page reads it only under those three; without
     it the page guesses the forest floor and the lake's bed from the columns beside them.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms. Optional `"ground": [[index, material, height], ...]`, the
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
     ground that changed, read only by a page that holds a `map.ground`.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
@@ -4480,6 +4480,11 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,
     "reason": "..."}`, for each drive message.
+  - `{"type": "action", "seq": 12, "action": "place" | "dig", "result": "changed" | "hidden" |
+    "unchanged" | "out_of_reach"}`: what the action of drive message `seq` did, once it is known
+    and after the delta that shows it. `hidden`: a block changed in a column whose map entry did
+    not; `unchanged`: no block changed within 1 s; `out_of_reach`: the bot looked at no block in
+    reach. The page ends the key's time on `changed` and says the others in its panel.
 
   The page sends drive messages: `{"type": "drive", "seq": 12, "keys": ["forward", "left",
   "jump", "sprint", "back", "right"], "yaw": 90.0, "pitch": 45.0, "action": "place" | "dig" |

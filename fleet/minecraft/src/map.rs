@@ -109,6 +109,18 @@ impl Grid {
         changed(&self.ground, &next.ground)
     }
 
+    /// What the grid holds of the column at block (x, z), its top and its ground; `None` outside it.
+    pub fn at(&self, x: i32, z: i32) -> Option<(Cell, Cell)> {
+        let i = self.index(x, z)?;
+        Some((self.cells[i], self.ground[i]))
+    }
+
+    pub fn index(&self, x: i32, z: i32) -> Option<usize> {
+        let (i, j) = (x - self.region.x0, z - self.region.z0);
+        let (w, h) = (self.region.w as i32, self.region.h as i32);
+        (i >= 0 && j >= 0 && i < w && j < h).then(|| (j * w + i) as usize)
+    }
+
     /// The `delta` message from `self` to `next`: `None` when neither layer changed, and
     /// `ground` only when the ground did.
     pub fn delta_message(&self, next: &Grid, seq: u64) -> Option<serde_json::Value> {
