@@ -2220,13 +2220,15 @@ mod lock_file_for_all_users_tests {
             for case in ["delete while open", "replace while open"] {
                 let mut once = true;
                 let spare = dir.join("spare");
-                let _hook = lock_open_hook::set(move |p: &Path| {
+                // The opener can name the lock relative to an open directory.
+                let lock = path.clone();
+                let _hook = lock_open_hook::set(move |_: &Path| {
                     if std::mem::take(&mut once) {
                         if case == "delete while open" {
-                            std::fs::remove_file(p).unwrap();
+                            std::fs::remove_file(&lock).unwrap();
                         } else {
                             std::fs::write(&spare, b"").unwrap();
-                            std::fs::rename(&spare, p).unwrap();
+                            std::fs::rename(&spare, &lock).unwrap();
                         }
                     }
                 });

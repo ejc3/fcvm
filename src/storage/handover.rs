@@ -270,7 +270,14 @@ pub fn make_dir_for_with(
             None => 0o777 & !crate::utils::process_umask()? | (stat.st_mode & libc::S_ISGID),
         };
         nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(bits))?;
-        heir.hand_file(&dir)?;
+        heir.hand_file(&dir).map_err(|error| {
+            let errno = error.raw_os_error().map(nix::errno::Errno::from_raw);
+            let error = anyhow::Error::new(error);
+            match errno {
+                Some(errno) if refuses_chown(errno) => error.context(ChownRefused),
+                _ => error,
+            }
+        })?;
         publishing();
         match nix::fcntl::renameat2(
             parent,
@@ -442,19 +449,32 @@ pub fn hand_staged_dir(staging: &Path, final_dir: &Path) -> Result<()> {
     refused
 }
 
-/// Whether `error` is a filesystem's refusal to give a file or directory to another owner.
-pub(crate) fn is_chown_refused(error: &anyhow::Error) -> bool {
+/// Whether `errno`, from a chown, is a filesystem's refusal to give files to another owner.
+fn refuses_chown(errno: nix::errno::Errno) -> bool {
     use nix::errno::Errno;
+    matches!(
+        errno,
+        Errno::EPERM | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EINVAL
+    )
+}
+
+fn is_chown_refused(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        let errno = cause.downcast_ref::<Errno>().copied().or_else(|| {
-            let error = cause.downcast_ref::<std::io::Error>()?;
-            error.raw_os_error().map(Errno::from_raw)
-        });
-        matches!(
-            errno,
-            Some(Errno::EPERM | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EINVAL)
-        )
+        cause
+            .downcast_ref::<nix::errno::Errno>()
+            .is_some_and(|errno| refuses_chown(*errno))
     })
+}
+
+/// In the error of [`make_dir_for_with`] when it was the chown that the filesystem refused,
+/// and not another step that failed with the same errno. The next chown there will be too.
+#[derive(Debug)]
+pub(crate) struct ChownRefused;
+
+impl std::fmt::Display for ChownRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the filesystem refused to change its owner")
+    }
 }
 
 /// Hand the directory `name` of `parent`, at `dir`, and what is in it to `heir`, at any depth.

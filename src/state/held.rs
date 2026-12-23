@@ -112,6 +112,11 @@ impl HeldDir {
         &self.path
     }
 
+    /// Whether the directory has been removed since it was opened: nothing can be made in it.
+    pub(super) fn is_gone(&self) -> bool {
+        nix::sys::stat::fstat(&self.fd).is_ok_and(|stat| stat.st_nlink == 0)
+    }
+
     pub(super) fn file(&self) -> &File {
         &self.fd
     }
@@ -157,6 +162,13 @@ impl HeldDir {
             name,
             UnlinkatFlags::RemoveDir,
         )?)
+    }
+
+    /// Remove the directory `name` and everything in it. A link at any depth is not followed.
+    pub(super) fn remove_tree(&self, name: &str) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // The standard library has no `*at` form; this leads to the directory held.
+        std::fs::remove_dir_all(format!("/proc/self/fd/{}/{name}", self.fd.as_raw_fd()))
     }
 
     /// The names in this directory.
