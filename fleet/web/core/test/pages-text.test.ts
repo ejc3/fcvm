@@ -106,7 +106,9 @@ describe("Pages mode's words are TEXT.md's", () => {
   });
 
   it("lists the few strings TEXT.md does not give, and no more", () => {
-    expect(Object.keys(T.NOT_IN_TEXT)).toEqual(["ago", "justNow", "noHost", "connecting", "cannotReachFleet", "oneOfEachPage", "failedRow", "curveWaiting", "noPages"]);
+    expect(Object.keys(T.NOT_IN_TEXT)).toEqual(["ago", "justNow", "noHost", "connecting", "cannotReachFleet", "oneOfEachPage", "failedRow", "curveWaiting", "noPages", "renderingFor"]);
+    expect(T.NOT_IN_TEXT.renderingFor("4")).toBe("rendering 4 s");
+    expect([T.isPageText("rendering 4 s"), T.isPageText("rendering a while")]).toEqual([true, false]);
     expect([T.ROW_ONE_OF_EACH, T.ROW_FAILED]).toEqual(["One of each page", "Failed"]);
   });
 });

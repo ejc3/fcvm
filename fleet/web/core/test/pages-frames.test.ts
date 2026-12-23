@@ -33,13 +33,24 @@ describe("the frame socket's messages (contract v1)", () => {
   it("reads hello, render and stats", () => {
     expect(parse(HELLO)).toEqual({ type: "hello", v: 1, pages: HELLO.pages, sides: ["fcvm", "kitesurf"], shot: HELLO.shot, at: null });
     expect(parse({ ...HELLO, at: 9_000 })).toMatchObject({ type: "hello", at: 9_000 });
-    expect(parse(render())).toEqual({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, ok: true, sha256: SHA, grant: null, bytes: 17377, level: 15, skipped: 0, error: null });
+    expect(parse(render())).toEqual({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, restoreMs: null, ok: true, sha256: SHA, grant: null, bytes: 17377, level: 15, skipped: 0, error: null });
     expect(parse(render({ grant: "v1.9.image.1.2.mac" }))).toMatchObject({ grant: "v1.9.image.1.2.mac" });
     expect(parse(render({ grant: 7 }))).toMatchObject({ grant: null });
     const failed = parse(render({ ok: false, sha256: undefined, bytes: undefined, error: "timeout" }));
     expect(failed).toMatchObject({ ok: false, sha256: null, bytes: null, error: "timeout" });
     const st = parse({ type: "stats", at: 11_000, report: { at: 11_000, tiles: [], overlay_seq: 3 } });
     expect(st).toMatchObject({ type: "stats", at: 11_000, report: { at: 11_000, overlay_seq: 3 } });
+  });
+
+  it("reads a render's restore time, and a render without one or with one that is no time", () => {
+    expect(parse(render({ restore_ms: 96.4 }))).toMatchObject({ restoreMs: 96.4 });
+    for (const restore_ms of [undefined, null, "96", -1]) expect(parse(render({ restore_ms }))).toMatchObject({ seq: 1, restoreMs: null });
+  });
+
+  it("reads since when a tile has a render out, and that it has none", () => {
+    expect(parse({ type: "rendering", side: "fcvm", page: "example.com", since: 9_000 })).toEqual({ type: "rendering", side: "fcvm", page: "example.com", since: 9_000 });
+    expect(parse({ type: "rendering", side: "fcvm", page: "example.com", since: null })).toMatchObject({ since: null });
+    expect(() => parse({ type: "rendering", side: "fcvm", page: "example.com", since: "now" })).toThrow(ProtocolError);
   });
 
   it("ignores a type it does not know and fields it does not know", () => {
@@ -73,6 +84,17 @@ describe("the tile model", () => {
       [10_000, 288.8, "ok"],
       [10_400, 300, "ok"],
     ]);
+  });
+
+  it("holds since when each roster tile renders until the host says it is over or a new connection begins", () => {
+    const key = tileKey("fcvm", "example.com");
+    const roster = new Set([key]);
+    const out = (since: number | null, page = "example.com") => parse({ type: "rendering", side: "fcvm", page, since });
+    let s = framesReduce(s0, out(9_000), T0, roster);
+    s = framesReduce(s, out(9_000, "other.example"), T0, roster);
+    expect(s.rendering).toEqual({ [key]: 9_000 });
+    expect(framesReduce(s, out(null), T0, roster).rendering).toEqual({});
+    expect(framesReduce(s, parse(HELLO), T0, roster).rendering).toEqual({});
   });
 
   it("draws skipped renders as skipped marks, never as fewer renders", () => {

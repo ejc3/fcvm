@@ -3,8 +3,9 @@
 //! task that keeps the frame process (`fcvm fleet renders-frames`, [`super::frames`]) running
 //! and writes the cell's changes to it.
 //!
-//! The cell keeps, per tile, the latest render and the number of renders the tile has
-//! completed, and the latest report: nothing grows with the renders. The task writes only
+//! The cell keeps, per tile, the latest render, the number of renders the tile has completed
+//! and when its oldest render still out started, and the latest report: nothing grows with the
+//! renders. The task writes only
 //! what changed since its last write, so a frame process that reads slowly delays the task
 //! and nothing else, and still learns every tile's count, from which it says how many renders
 //! a viewer was not sent.
@@ -31,6 +32,8 @@ struct Latest {
     /// Per tile: its completed renders, and the latest of them.
     tiles: Vec<(u64, Option<Render>)>,
     changed: Vec<bool>,
+    /// Per tile: when its oldest render still out started (Unix ms), and whether that changed.
+    rendering: Vec<(Option<u64>, bool)>,
     stats: Option<(u64, serde_json::Value)>,
     stats_changed: bool,
 }
@@ -47,6 +50,7 @@ impl Cell {
             latest: Mutex::new(Latest {
                 tiles: vec![(0, None); tiles],
                 changed: vec![false; tiles],
+                rendering: vec![(None, false); tiles],
                 stats: None,
                 stats_changed: false,
             }),
@@ -62,6 +66,17 @@ impl Cell {
         *n += 1;
         *latest = Some(render);
         l.changed[tile] = true;
+        drop(l);
+        self.wake.notify_one();
+    }
+
+    /// When the oldest render of `tile` still out started; `None` with none out.
+    pub fn rendering(&self, tile: usize, since: Option<u64>) {
+        let mut l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if l.rendering[tile].0 == since {
+            return;
+        }
+        l.rendering[tile] = (since, true);
         drop(l);
         self.wake.notify_one();
     }
@@ -83,9 +98,21 @@ impl Cell {
         let Latest {
             tiles,
             changed,
+            rendering,
             stats,
             stats_changed,
         } = &mut *l;
+        // First, so that the render that ends one finds its end already applied when it wakes the
+        // viewers.
+        for (tile, (since, changed)) in rendering.iter_mut().enumerate() {
+            if *changed || (all && since.is_some()) {
+                out.push(Feed::Rendering {
+                    tile,
+                    since: *since,
+                });
+            }
+            *changed = false;
+        }
         for ((n, latest), changed) in tiles.iter().zip(changed.iter_mut()) {
             if let Some(render) = latest.as_ref().filter(|_| all || *changed) {
                 out.push(Feed::Render {
@@ -425,6 +452,30 @@ mod tests {
         // a process started again gets everything once more
         let again = cell.take(true);
         assert_eq!(again.len(), 3, "{again:?}");
+        // a tile's render under way goes with what changed, and to a process started again only
+        // while it is out
+        cell.rendering(3, Some(41));
+        let out = Feed::Rendering {
+            tile: 3,
+            since: Some(41),
+        };
+        assert_eq!(cell.take(false), std::slice::from_ref(&out));
+        cell.rendering(3, Some(41));
+        assert!(cell.take(false).is_empty());
+        assert!(cell.take(true).contains(&out));
+        cell.render(3, render(1, &p[1], 9, true));
+        cell.rendering(3, None);
+        let out = cell.take(false);
+        assert_eq!(out.len(), 2, "{out:?}");
+        let over = Feed::Rendering {
+            tile: 3,
+            since: None,
+        };
+        assert_eq!(
+            out[0], over,
+            "the end after the render that wakes the viewers"
+        );
+        assert_eq!(cell.take(true).len(), 4);
         assert!(cell.take(false).is_empty());
     }
 

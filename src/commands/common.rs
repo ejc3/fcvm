@@ -573,12 +573,24 @@ fn holder_wait_diagnosis(holder_pid: u32, step: HolderStep, waited: std::time::D
     )
 }
 
+/// How the attempts of one holder start that fail are logged. The error the start returns
+/// carries the last attempt's either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedAttempts {
+    /// Each one as a warning: a VM's own start, which makes one holder.
+    Warn,
+    /// Each one at debug: the namespace pool, whose slots go on trying for as long as builds
+    /// fail, and which reports that itself, once a minute (#2943).
+    Debug,
+}
+
 /// One attempt at a namespace holder: the agent process, its PID, and this process's end of
 /// its channel once the agent has said it is ready.
 async fn start_namespace_agent(
     executable: &Path,
     deadline: tokio::time::Instant,
     attempt: u32,
+    failed_attempts: FailedAttempts,
 ) -> anyhow::Result<(tokio::process::Child, u32)> {
     use crate::network::netns_agent;
     use std::os::fd::AsRawFd;
@@ -613,11 +625,19 @@ async fn start_namespace_agent(
     drop(agent_end);
     let holder_pid = child.id().context("getting holder process PID")?;
     // Its stderr from the first instant: a holder that dies later is
-    // reported with what it printed (#852).
-    crate::companion::register(
-        &mut child,
-        |line| tracing::warn!(target: "fcvm::holder", "{}", line),
-    );
+    // reported with what it printed (#852). What it prints once it is ready is a warning
+    // whoever started it.
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_ready = ready.clone();
+    crate::companion::register(&mut child, move |line| {
+        if failed_attempts == FailedAttempts::Warn
+            || is_ready.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(target: "fcvm::holder", "{}", line)
+        } else {
+            tracing::debug!(target: "fcvm::holder", "{}", line)
+        }
+    });
     if attempt > 1 {
         info!(holder_pid, attempt, "namespace holder started (retry)");
     } else {
@@ -646,6 +666,7 @@ async fn start_namespace_agent(
     };
     let started = match tokio::time::timeout_at(deadline, start).await {
         Ok(Ok(client)) => {
+            ready.store(true, std::sync::atomic::Ordering::Relaxed);
             netns_agent::register(holder_pid, std::sync::Arc::new(client));
             info!(
                 holder_pid,
@@ -684,14 +705,30 @@ async fn start_namespace_agent(
 /// until [`HOLDER_RETRY_TIMEOUT`] has passed since the first attempt.
 pub async fn spawn_namespace_holder() -> anyhow::Result<(tokio::process::Child, u32)> {
     let executable = crate::network::netns_agent::executable()?;
-    let deadline = tokio::time::Instant::now() + HOLDER_RETRY_TIMEOUT;
+    start_holder_within(&executable, HOLDER_RETRY_TIMEOUT, FailedAttempts::Warn).await
+}
+
+/// [`spawn_namespace_holder`] for the namespace pool: attempts that fail are logged at debug.
+pub(crate) async fn spawn_pooled_namespace_holder() -> anyhow::Result<(tokio::process::Child, u32)>
+{
+    let executable = crate::network::netns_agent::executable()?;
+    start_holder_within(&executable, HOLDER_RETRY_TIMEOUT, FailedAttempts::Debug).await
+}
+
+async fn start_holder_within(
+    executable: &Path,
+    within: std::time::Duration,
+    failed_attempts: FailedAttempts,
+) -> anyhow::Result<(tokio::process::Child, u32)> {
+    let deadline = tokio::time::Instant::now() + within;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let error = match start_namespace_agent(&executable, deadline, attempt).await {
-            Ok(holder) => return Ok(holder),
-            Err(error) => error,
-        };
+        let error =
+            match start_namespace_agent(executable, deadline, attempt, failed_attempts).await {
+                Ok(holder) => return Ok(holder),
+                Err(error) => error,
+            };
         if tokio::time::Instant::now() + HOLDER_RETRY_INTERVAL >= deadline {
             let max_user_ns = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
                 .unwrap_or_else(|_| "unknown".to_string());
@@ -701,7 +738,15 @@ pub async fn spawn_namespace_holder() -> anyhow::Result<(tokio::process::Child, 
                 max_user_ns.trim()
             )));
         }
-        warn!(attempt, error = %format!("{error:#}"), "namespace holder failed to start, retrying");
+        let failure = format!("{error:#}");
+        match failed_attempts {
+            FailedAttempts::Warn => {
+                warn!(attempt, error = %failure, "namespace holder failed to start, retrying")
+            }
+            FailedAttempts::Debug => {
+                debug!(attempt, error = %failure, "namespace holder failed to start, retrying")
+            }
+        }
         tokio::time::sleep(HOLDER_RETRY_INTERVAL).await;
     }
 }
@@ -17764,7 +17809,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
-        let error = start_namespace_agent(&silent, deadline, 1)
+        let error = start_namespace_agent(&silent, deadline, 1, FailedAttempts::Warn)
             .await
             .expect_err("a holder that never speaks was called ready");
         let text = format!("{error:#}");
@@ -17801,6 +17846,57 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             gone.contains("holder state unreadable (entity not found)"),
             "{gone}"
         );
+    }
+
+    /// A holder that cannot start is warned about at every attempt in a VM's own start, and at
+    /// no warning from the pool, whose slots try again for as long as builds fail and whose
+    /// own line sums them up (#2943). The error carries what the last attempt printed in both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_pools_failed_holder_attempts_are_not_warnings() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut warnings = Vec::new();
+        for failed_attempts in [FailedAttempts::Warn, FailedAttempts::Debug] {
+            let log = Log::default();
+            let writer = log.clone();
+            let logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            // `ls` takes the agent's arguments for file names: it prints that it cannot find
+            // them and exits, as an agent that may not unshare does.
+            let error = start_holder_within(
+                Path::new("/bin/ls"),
+                std::time::Duration::from_secs(1),
+                failed_attempts,
+            )
+            .await
+            .expect_err("ls became a namespace holder");
+            drop(logging);
+            let error = format!("{error:#}");
+            assert!(error.contains("__netns-agent"), "{error}");
+            warnings.push(String::from_utf8(log.0.lock().unwrap().clone()).unwrap());
+        }
+        let own_start = &warnings[0];
+        assert!(own_start.contains("fcvm::holder"), "{own_start}");
+        assert_eq!(warnings[1], "", "the pool's attempts were logged");
+        // The pool asks for the quiet start.
+        let pool = include_str!("../netpool/server.rs");
+        let build = &pool[pool.find("    async fn build_for(").unwrap()..];
+        let build = &build[..build.find("\n    }\n").unwrap()];
+        assert!(build.contains("spawn_pooled_namespace_holder()"), "{build}");
     }
 
     /// The queue is left open in a VMM only together with the lease: the pool lends a

@@ -70,6 +70,8 @@ export interface MarkView {
   x: number;
   w: number;
   lane: number;
+  /** How much of `w`, from `x`, is the restore; null when the host did not say. */
+  restore: number | null;
   kind: Mark["kind"];
 }
 
@@ -91,6 +93,8 @@ export interface PageTileView {
   /** What is happening, when the tile does not show a live image. */
   status: string | null;
   clock: string | null;
+  /** How long a render has been out, over the last image. */
+  rendering: string | null;
   /** The age of the report the numbers come from, when they are not the live ones. */
   age: string | null;
   img: string | null;
@@ -312,7 +316,7 @@ export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): Mar
     const tick = STRIP_WINDOW_MS / 100;
     for (let j = skippedRun; j > 0; j--) {
       const at = start - j * tick;
-      if (at >= from) out.push({ x: (at - from) / STRIP_WINDOW_MS, w: 0, lane: 0, kind: "skipped" });
+      if (at >= from) out.push({ x: (at - from) / STRIP_WINDOW_MS, w: 0, lane: 0, restore: null, kind: "skipped" });
     }
     skippedRun = 0;
     if (m.at < from) continue;
@@ -321,7 +325,8 @@ export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): Mar
     laneEnd[lane] = m.at;
     const x0 = Math.max(0, (start - from) / STRIP_WINDOW_MS);
     const x1 = Math.min(1, (m.at - from) / STRIP_WINDOW_MS);
-    out.push({ x: x0, w: Math.max(0, x1 - x0), lane, kind: m.kind });
+    const restored = m.restoreMs === null ? null : Math.min(x1, (start + m.restoreMs - from) / STRIP_WINDOW_MS);
+    out.push({ x: x0, w: Math.max(0, x1 - x0), lane, restore: restored === null ? null : Math.max(0, restored - x0), kind: m.kind });
   }
   return out;
 }
@@ -496,6 +501,10 @@ export function pagesView(inp: PagesInput): PagesView {
     const img = inp.images[key];
     const src = img?.loadedSrc ?? null;
     const lastMs = fr?.ms ?? rt?.last_ms ?? null;
+    // The host says so of a render that has been out for 2 s.
+    const since = reach === "open" ? inp.frames.rendering[key] : undefined;
+    const outFor = since !== undefined && hostNow !== null ? Math.floor((hostNow - since) / 1000) : 0;
+    const rendering = outFor >= 1 ? T.NOT_IN_TEXT.renderingFor(n0(outFor)) : null;
     let status: string | null = null;
     let tileClock: string | null = null;
     if (side === "kitesurf" && rt?.state === "unsupported" && rt.reason) status = T.unsupported(rt.reason);
@@ -507,8 +516,8 @@ export function pagesView(inp: PagesInput): PagesView {
       const since = rt.last_at ?? report?.sides[side]?.since ?? null;
       status = T.stoppedFor(n0(since !== null && hostNow !== null ? Math.max(0, (hostNow - since) / 1000) : 0));
     } else if (src === null) {
-      status = T.WAITING;
-      tileClock = waiting ? null : clock(inp.now - inp.link.since);
+      status = rendering ?? T.WAITING;
+      tileClock = waiting || rendering !== null ? null : clock(inp.now - inp.link.since);
     }
     const done = rt?.done ?? 0;
     const count = side === "fcvm" ? T.vmCount(n0(done)) : T.renderCount(n0(done));
@@ -529,6 +538,7 @@ export function pagesView(inp: PagesInput): PagesView {
       line: [count, ...(ms !== null ? [ms] : []), ...(failed !== null ? [failed] : [])],
       status,
       clock: tileClock,
+      rendering: status === null ? rendering : null,
       age: status !== null && reportAge !== null && rt ? ago(reportAge) : null,
       img: src,
       dim: (status === T.UNREACHABLE || status === NO_VIDEO_TILE) && src !== null,

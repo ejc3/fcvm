@@ -19,8 +19,9 @@ Lines out:  {"ready": true} once the harness modules are imported, then one
             {"seq", "page", "level", "ok", "ms", "error", "stage", "sha256",
              "bytes", "cpu_ms", "t0_ns", "t1_ns", "detail"} per job, in order.
             An fcvm job whose driver returned writes {"answered": true, "seq",
-            "ok", "ms", "error"} first, when the answer is in hand and before the
-            clone's teardown, so the module can start its next render then.
+            "ok", "ms", "restore_ms", "error"} first, when the answer is in hand
+            and before the clone's teardown, so the module can start its next
+            render then.
 
 With --shot-file PATH the worker asks the driver for the image's bytes and writes them to
 PATH (its own staging file) after the answer is in hand and before the line that answers:
@@ -32,7 +33,9 @@ lines are as above and nothing is written.
 "ms" is what the page shows: for fcvm the request's blocking_ms (from just
 before `fcvm snapshot run` is spawned until the driver returns; the teardown
 that follows is outside it and inside this worker's turn), for kitesurf the
-time of drive(). Clocks are time.monotonic_ns().
+time of drive(). "restore_ms" is the part of an fcvm render's "ms" until the
+clone's browser port accepted (reqbench's spawn_to_port_ms). Clocks are
+time.monotonic_ns().
 """
 
 import argparse
@@ -79,7 +82,8 @@ def fcvm_render(reqbench, args, job, rep, emit, shot_file=""):
 
     def answered(rec):
         line = {"answered": True, "seq": job["seq"], "ok": bool(rec.get("ok")),
-                "ms": rec.get("blocking_ms"), "error": rec.get("error")}
+                "ms": rec.get("blocking_ms"), "restore_ms": rec.get("spawn_to_port_ms"),
+                "error": rec.get("error")}
         render = rec.get("render") or {}
         if shot_file and line["ok"] and stage_shot(shot_file, render):
             line.update(sha256=render.get("image_sha256"), bytes=render.get("image_bytes"), shot=True)

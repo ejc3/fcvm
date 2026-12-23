@@ -55,6 +55,9 @@ pub enum ClientMsg {
         /// soon as there is room.
         #[serde(default)]
         waits: bool,
+        /// The page takes a [`ServerMsg::Patch`] in place of every snapshot after the first.
+        #[serde(default)]
+        patches: bool,
     },
     /// The viewer asked for the live video in this tab: a free seat, or the one another tab of
     /// the same browser holds, which loses it.
@@ -65,12 +68,28 @@ pub enum ClientMsg {
     Playback {},
 }
 
+/// One step of a path into the state: an array's index or an object's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PathPart {
+    Index(usize),
+    Key(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Snapshot {
         version: u64,
         state: serde_json::Value,
+    },
+    /// To a page whose `seat` said `patches`, in place of a snapshot: the values that changed
+    /// after version `since`, which is the one the page holds, each with its path in the state.
+    /// Every path is there already, and a value replaces the one at its path.
+    Patch {
+        version: u64,
+        since: u64,
+        set: Vec<(Vec<PathPart>, serde_json::Value)>,
     },
     Receipt {
         id: String,

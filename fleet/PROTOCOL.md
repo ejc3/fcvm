@@ -72,7 +72,7 @@ new connection of this page would be seated (the wall offers a reload), and `mov
 another tab of the same browser holds a seat.
 
 A page sends `{"type": "seat", "ticket": "<ticket>", "returning": false, "browser": "<id>",
-"waits": false}` as its first message (`ticket` null without one), so one that reconnects keeps
+"waits": false, "patches": true}` as its first message (`ticket` null without one), so one that reconnects keeps
 its seat if the ticket's connection closed less than 60 s before. `returning` is true when the
 page had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
 first message with a ticket or `returning` true is a reconnect, not an arrival
@@ -82,7 +82,8 @@ usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything e
 none) that every tab of one browser reads from its storage; it says which seats are one
 person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
 broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
-as there is room, without a reload.
+as there is room, without a reload. `patches` asks for `patch` messages in place of snapshots
+(below); a connection that does not say it is sent snapshots alone.
 
 A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
 a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
@@ -113,8 +114,33 @@ Sent on connect and whenever the version moves. The `state` is the full state, n
 diff. Versions only increase while the coordinator runs; a browser keeps the highest
 version it accepted and drops any snapshot older than that. A browser that reconnects
 starts again from the first snapshot it receives (a restarted coordinator without a state
-file starts counting again). Under load a socket may skip versions; it always receives
-the latest.
+file starts counting again, and one that died before it stored its last versions counts
+from less). Under load a socket may skip versions; it always receives the latest.
+
+```json
+{"type": "patch", "version": 43, "since": 42,
+ "set": [[["potato", "round", "seq"], 9], [["tiles", 3, "gpu_stats"], {"power_w": 31.2}]]}
+```
+
+To a connection whose `seat` said `patches`, in place of every snapshot after its first: what
+changed after version `since`, the last one this connection was sent. Each entry of `set` is a
+path into the `state` (object keys and array indexes) and the value that replaces the one
+there. Every path is already in the state the page holds. A path has at most three steps: a
+change below that sends the value at the third. An object whose keys changed and an array whose
+length changed are sent whole at their own path, so a patch never removes anything; when the
+state's own keys changed (a mode's part appeared or went), the message is a `snapshot`. A socket
+that skipped versions gets one patch over all of them. `set` can be empty: the version moved,
+which a receipt may wait for, and nothing a browser is sent did. A number that changes only from
+`0.0` to `-0.0` or back counts as unchanged, so the sign of zero is not carried.
+
+A page that is sent a patch whose `since` is not the version it holds, or a path that is not in
+its state, closes the socket and connects again. The coordinator and the page deploy
+separately: a coordinator that predates `patches` ignores the word and sends snapshots, which
+such a page takes as before. A reader that is not the page (the smokes, `fleet/tools`, the
+benches) does not ask, and reads snapshots.
+
+On staging with 14 tiles, 128 Minecraft servers and a potato ring playing, a minute of
+snapshots was 1.79 MB/s for each page, and the same minute as patches 18 KB/s.
 
 ```json
 {"type": "receipt", "id": "<client id>", "outcome": "committed", "version": 43}
@@ -1883,14 +1909,26 @@ not know and fields it does not know. Host to viewer:
 
 - `render`, one per completed render this connection is sent. `seq` counts the side's renders;
   `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
-  is the side's renders in flight then; `sha256` and `bytes` are the screenshot's (absent when
+  is the side's renders in flight then; `restore_ms`, on an fcvm render, is the part of `ms` until
+  the clone's browser port accepted (absent from a host that does not say, and then the page's
+  strip marks the restore with a fixed width); `sha256` and `bytes` are the screenshot's (absent when
   `ok` is false, which carries `error`, a short text, instead), and `grant` is what the image is
   fetched with; `skipped` is how many renders of
   this tile completed since the last one this connection was sent. Right after the hello, each
   tile that has rendered is sent its latest render, with `skipped` 0.
 
   ```json
-  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","grant":"v1.1795623590.image.4.812.<mac>","bytes":17377,"level":15,"skipped":0}
+  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"restore_ms":96.4,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","grant":"v1.1795623590.image.4.812.<mac>","bytes":17377,"level":15,"skipped":0}
+  ```
+
+- `rendering`, when a tile's oldest render still out has been out for 2 s: `since` is when that
+  render started (Unix ms, the host's clock). It is sent again when `since` changes, and with
+  `since` null once no render of the tile has been out that long, each within a second. A render
+  that answers sooner is never named. A new connection is told those under way; until then a viewer
+  holds none.
+
+  ```json
+  {"type":"rendering","side":"fcvm","page":"example.com","since":1795623530407}
   ```
 
 - `stats`, about once a second (and once right after the hello): `report` has the shape of
@@ -1926,7 +1964,8 @@ and no more often than its own cap for the tile.
 The host never waits on a viewer. The module publishes each completed render into a latest-value
 cell (per tile, the latest render and the count of the tile's renders) and a task of its own
 writes the changes to the frame process, which keeps the latest render of each tile and the
-latest stats. A connection holds, per tile, the count of the last render it was sent and when: a
+latest stats, and since when each tile has had a render out. A connection holds, per tile, the
+count of the last render it was sent and when, and what it was last told of a render under way: a
 newer render of the tile replaces the pending one and adds to `skipped`, so memory per connection
 is bounded by the roster's size, never by the renders. A message not sent within 20 s ends the
 connection.
