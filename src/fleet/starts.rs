@@ -2739,6 +2739,21 @@ fn ensure_store(store_dir: &Path) -> Result<crate::paths::DataDirKind> {
         .with_context(|| format!("create store {}", store_dir.display()))
 }
 
+/// Make each of the demo's `stores`, and Remember's store when that is one of its own, and say
+/// what kind each is, one line a store.
+fn ensure_stores<'a>(stores: impl Iterator<Item = &'a Path>, remember: &'a Path) -> Result<()> {
+    let mut seen = HashSet::new();
+    for store in stores.chain([remember]) {
+        let kind = ensure_store(store)?;
+        // By the directory, not its name, as in `start_store_pools`.
+        let dir = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
+        if seen.insert(dir) {
+            report_store(store, &kind);
+        }
+    }
+    Ok(())
+}
+
 /// The log target of [`report_store`], which `fcvm fleet starts-demo`'s default log filter
 /// raises to info (`cli::default_log_filter`).
 pub const STORE_LOG_TARGET: &str = "fcvm::fleet::starts::store";
@@ -3093,10 +3108,17 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         })
         .collect();
 
-    for (store_dir, _) in &stores {
-        let kind = ensure_store(store_dir)?;
-        report_store(store_dir, &kind);
-    }
+    let remember_store = args
+        .remember_store
+        .unwrap_or_else(|| stores.last().unwrap().0.clone());
+    let remember_store = if remember_store.is_absolute() {
+        remember_store
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory for remember store")?
+            .join(remember_store)
+    };
+    ensure_stores(stores.iter().map(|(dir, _)| dir.as_path()), &remember_store)?;
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
             .with_context(|| format!("create --remember-memory-dir {}", mem_dir.display()))?;
@@ -3109,16 +3131,6 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
                 })?;
         }
     }
-    let remember_store = args
-        .remember_store
-        .unwrap_or_else(|| stores.last().unwrap().0.clone());
-    let remember_store = if remember_store.is_absolute() {
-        remember_store
-    } else {
-        std::env::current_dir()
-            .context("resolve current directory for remember store")?
-            .join(remember_store)
-    };
     let remember_owner_dir = crate::reclaim::owner_dir_in(&remember_store)
         .with_context(|| format!("open reclaim owner dir in {}", remember_store.display()))?;
     // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
@@ -3949,7 +3961,7 @@ mod tests {
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("ensure_store(store_dir)?"));
+        assert!(body.contains("ensure_stores("));
         assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
     }
     #[test]
@@ -3965,6 +3977,51 @@ mod tests {
         assert!(crate::storage::disk::is_btrfs_subvolume(&store));
         assert!(store.join(crate::reclaim::AREA).is_dir());
         ensure_store(&store).unwrap();
+    }
+
+    /// Remember's store is one of `--stores` or a store of its own (`--remember-store`). Its own
+    /// is a subvolume too, and every store gets one line, whatever names it has.
+    #[test]
+    fn a_separate_remember_store_is_a_subvolume_and_every_store_is_logged_once() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let logged = |stores: &[&Path], remember: &Path| {
+            let out = Sink::default();
+            let writer = out.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                ensure_stores(stores.iter().copied(), remember).unwrap()
+            });
+            let out = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            out.lines().filter(|l| l.contains("starts store: ")).count()
+        };
+        let (a, b, own) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("own"),
+        );
+        assert_eq!(logged(&[&a, &b], &own), 3);
+        for store in [&a, &b, &own] {
+            assert!(crate::storage::disk::is_btrfs_subvolume(store), "{store:?}");
+        }
+        // The same directory under another name is the same store.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        assert_eq!(logged(&[&a, &b], &link), 2);
+        assert_eq!(logged(&[&a, &b], &b), 2);
     }
 
     #[tokio::test]
