@@ -6,6 +6,7 @@ import {
   afterLiveFailure,
   cameraTargets,
   FIRST_LIVE_TRY,
+  lastLiveOpenDeadlineMs,
   LIVE_OPEN_DEADLINE_MS,
   type LiveTry,
   FAMILY_PROBE_ATTEMPTS,
@@ -197,13 +198,14 @@ export class WallClient {
    * `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility.
    * `starts`: this page is the Starts page, which says so with its visibility (see `setStartsShown`).
    * `link`: how its streams' budget follows the link. `waits`: this page has no broadcast, so the
-   * coordinator seats it as soon as there is room.
+   * coordinator seats it as soon as there is room. `lastOpenDeadlineMs`: how long the last URL
+   * may take to open on a round (tests shorten it).
    */
   constructor(
     url: string,
     probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles,
     directUrl: string | null = null,
-    { minecraft = false, starts = false, link = WALL_LINK, waits = false }: { minecraft?: boolean; starts?: boolean; link?: LinkPolicy; waits?: boolean } = {},
+    { minecraft = false, starts = false, link = WALL_LINK, waits = false, lastOpenDeadlineMs = lastLiveOpenDeadlineMs }: { minecraft?: boolean; starts?: boolean; link?: LinkPolicy; waits?: boolean; lastOpenDeadlineMs?: (attempt: number) => number } = {},
   ) {
     this.link = new LinkBudget(link);
     this.linkBudgetBps = this.link.budgetBps;
@@ -212,10 +214,12 @@ export class WallClient {
     this.minecraft = minecraft;
     this.startsShown = starts ? true : null;
     this.waits = waits;
+    this.lastOpenDeadlineMs = lastOpenDeadlineMs;
   }
 
   private readonly minecraft: boolean;
   private readonly waits: boolean;
+  private readonly lastOpenDeadlineMs: (attempt: number) => number;
   /** Null on every page but the Starts page; there, whether it still shows Starts. */
   private startsShown: boolean | null;
 
@@ -477,13 +481,13 @@ export class WallClient {
       }
       this.reconnectTimer = setTimeout(() => this.connect(), reconnectDelayMs(this.attempt++));
     };
-    // A URL that is not the last gets a deadline: the next one is tried rather than waited on.
-    if (this.live.index < this.urls.length - 1) {
-      this.openDeadline = setTimeout(() => {
-        this.openDeadline = null;
-        if (!opened) end();
-      }, LIVE_OPEN_DEADLINE_MS);
-    }
+    // A URL that is not the last gives way to the next one; the last is asked again after the
+    // reconnect delay, with more time each round.
+    const last = this.live.index === this.urls.length - 1;
+    this.openDeadline = setTimeout(() => {
+      this.openDeadline = null;
+      if (!opened) end();
+    }, last ? this.lastOpenDeadlineMs(this.attempt) : LIVE_OPEN_DEADLINE_MS);
     ws.onopen = () => {
       if (ended) return;
       opened = true;

@@ -21,8 +21,8 @@ describe("afterLiveFailure", () => {
   });
 });
 
-/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers. */
-async function standIn(mode: "ok" | "refuse" | "hang"): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
+/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on. */
+async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once"): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
   let upgrades = 0;
   const sockets = new Set<Socket>();
   const server: Server = createServer((_req, res) => res.writeHead(404).end());
@@ -37,7 +37,7 @@ async function standIn(mode: "ok" | "refuse" | "hang"): Promise<{ url: string; u
       socket.end("HTTP/1.1 302 Found\r\nLocation: https://team.example.test/cdn-cgi/access/login\r\nContent-Length: 0\r\n\r\n");
       return;
     }
-    if (mode === "hang") return;
+    if (mode === "hang" || (mode === "hang-once" && upgrades === 1)) return;
     wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: "hello", viewer: "v1" })));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -105,6 +105,29 @@ describe("WallClient tries the direct URL first", () => {
     expect(client.url).toBe(proxied.url);
     expect(ms).toBeGreaterThanOrEqual(LIVE_OPEN_DEADLINE_MS - 50);
   });
+
+  // Production has one URL, and staging's last is the page's Worker: #2936.
+  for (const withDirect of [false, true]) {
+    it(`asks the last URL again when it does not answer (${withDirect ? "after a refused direct URL" : "the only URL"})`, async () => {
+      const last = await standIn("hang-once");
+      const direct = withDirect ? await standIn("refuse") : null;
+      cleanup.push(last.close);
+      if (direct) cleanup.push(direct.close);
+      const rounds: number[] = [];
+      const lastOpenDeadlineMs = (round: number) => {
+        rounds.push(round);
+        return round === 0 ? 50 : 60_000;
+      };
+      const client = new WallClient(last.url, undefined, direct?.url ?? null, { lastOpenDeadlineMs });
+      cleanup.push(() => client.stop());
+      client.start();
+      await openOn(client, 4000);
+      expect(client.url).toBe(last.url);
+      expect(last.upgrades()).toBe(2);
+      // The second round is given the second round's time.
+      expect(rounds).toEqual([0, 1]);
+    });
+  }
 
   it("reconnects to the direct URL that worked", async () => {
     const direct = await standIn("ok");

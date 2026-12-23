@@ -50,6 +50,16 @@ export function frameOpenDeadlineMs(attempt: number): number {
   return 5000 * 2 ** Math.max(0, Math.min(attempt, 2));
 }
 
+/**
+ * How long the last (or only) /live URL may take to open on round `round` (0-based, since a
+ * socket last opened) before it is closed and asked again: 5 s, then 10 s, then 20 s, as for a
+ * frame socket. Without it a request that got stuck held the page at "Connecting to the fleet."
+ * for as long as it was stuck: 15 requests from the staging Worker to the coordinator took 19.5
+ * to 19.9 s within 14 minutes on 2026-12-23, while the ones between them were answered at once
+ * (#2936). None of about 370 such requests on ten days before that took over 0.56 s.
+ */
+export const lastLiveOpenDeadlineMs = frameOpenDeadlineMs;
+
 /** A frame socket URL: frame_url with h set, and q when it is not the default. */
 export function frameSocketUrl(frameUrl: string, height: number, quality: "hi" | "std" | "lo" = "std"): string {
   const [base, query = ""] = frameUrl.split("?", 2) as [string, string?];
