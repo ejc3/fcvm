@@ -54,7 +54,19 @@ interface TileEntry {
   scene: (() => PatternScene) | null;
   /** A re-tile: the rectangle this stream draws from scene t `atT` on. */
   pending: { rect: Rect; atT: number } | null;
+  cadence: Cadence;
+  /** The scene t last drawn: a standing picture repeats it. */
+  lastT: number | null;
 }
+
+/**
+ * Tests: how often a stream sends. "moving" at the mock's rate; "still" once a second, stamped
+ * when sent, as a standing Windows desktop; "held" once a second with the stamp of the last
+ * picture, as a standing phone; "late" at the mock's rate, each frame 100 ms after it is drawn;
+ * "stopped" nothing, its sockets left open.
+ */
+export const CADENCES = ["moving", "still", "held", "late", "stopped"] as const;
+export type Cadence = (typeof CADENCES)[number];
 
 /** The renderer's q levels as libx264 quality: hi, std (the default), lo. */
 const CRF: Record<string, number> = { hi: 14, std: 18, lo: 26 };
@@ -93,7 +105,7 @@ export class MockRenderers {
   private tiles = new Map<string, TileEntry>();
   private subs = new Set<Sub>();
   /** Per stream key: frames being drawn, and the promise of the last one delivered. */
-  private lanes = new Map<string, { inflight: number; tail: Promise<void>; lastMs: number }>();
+  private lanes = new Map<string, { inflight: number; tail: Promise<void>; lastMs: number; lastN: number }>();
   private pool: RenderPool;
   private server: http.Server;
   private wss: WebSocketServer;
@@ -199,7 +211,7 @@ export class MockRenderers {
 
   setTile(id: string, rect: Rect, black: () => Rect[] = () => [], scene: (() => PatternScene) | null = null): void {
     const e = this.tiles.get(id);
-    this.tiles.set(id, { rect, available: e?.available ?? true, skew: e?.skew ?? 0, black, scene, pending: null });
+    this.tiles.set(id, { rect, available: e?.available ?? true, skew: e?.skew ?? 0, black, scene, pending: null, cadence: e?.cadence ?? "moving", lastT: e?.lastT ?? null });
     if (e && (e.rect.x !== rect.x || e.rect.y !== rect.y || e.rect.w !== rect.w || e.rect.h !== rect.h)) {
       for (const s of this.subs) if (s.tile === id) this.resize(s, s.reqH);
     }
@@ -259,6 +271,13 @@ export class MockRenderers {
   setSkew(id: string, seconds: number): void {
     const e = this.tiles.get(id);
     if (e) e.skew = seconds;
+  }
+
+  /** False when no renderer holds `id`. */
+  setCadence(id: string, cadence: Cadence): boolean {
+    const e = this.tiles.get(id);
+    if (e) e.cadence = cadence;
+    return e !== undefined;
   }
 
   private clampHeight(h: number): number {
@@ -405,7 +424,7 @@ export class MockRenderers {
       // to the encoder in frame order.
       // Only a stream whose frame takes longer to draw than a frame period gets
       // more than one in flight; the rest keep the shortest latency.
-      const lane = this.lanes.get(laneKey) ?? { inflight: 0, tail: Promise.resolve(), lastMs: 0 };
+      const lane = this.lanes.get(laneKey) ?? { inflight: 0, tail: Promise.resolve(), lastMs: 0, lastN: 0 };
       this.lanes.set(laneKey, lane);
       const allowed = Math.min(MAX_INFLIGHT, Math.max(1, Math.ceil(lane.lastMs / (1000 / fps))));
       if (lane.inflight >= allowed) {
@@ -414,18 +433,26 @@ export class MockRenderers {
       }
       const s0 = subs[0]!;
       const entry = this.tiles.get(s0.tile);
-      if (!entry || !entry.available) continue;
+      if (!entry || !entry.available || entry.cadence === "stopped") continue;
+      // A standing picture goes out once a second, and at once to a new stream.
+      const standing = entry.cadence === "still" || entry.cadence === "held";
+      if (standing && subs.every((s) => s.sentKey) && n - lane.lastN < fps) continue;
+      const stamp = entry.cadence === "held" ? (entry.lastT ?? t) : t;
+      lane.lastN = n;
+      entry.lastT = stamp;
       // The placement this frame is drawn for: a subscriber whose height or
       // rectangle changed while it was drawn has a new encoder and must not get it.
       const key = s0.geomKey;
       const geometry = s0.geometry!;
       lane.inflight++;
       const started = Date.now();
-      const drawn = this.pool.render({ geometry, drawT: t + entry.skew, scene: entry.scene ? entry.scene() : scene, black: entry.black() }).then((b) => {
+      const drawn = this.pool.render({ geometry, drawT: stamp + entry.skew, scene: entry.scene ? entry.scene() : scene, black: entry.black() });
+      const sent = entry.cadence === "late" ? drawn.then((b) => new Promise<typeof b>((r) => setTimeout(r, 100, b))) : drawn;
+      const done = sent.then((b) => {
         lane.lastMs = Date.now() - started;
         return b;
       });
-      lane.tail = Promise.all([drawn, lane.tail])
+      lane.tail = Promise.all([done, lane.tail])
         .then(async ([buf]) => {
           if (this.opts.holdMs) await new Promise((r) => setTimeout(r, this.opts.holdMs));
           for (const s of subs) {
@@ -434,7 +461,7 @@ export class MockRenderers {
               this.stats.framesSkipped++;
               continue;
             }
-            if (s.encoder.write(buf)) s.stamps.push({ t, frame: n });
+            if (s.encoder.write(buf)) s.stamps.push({ t: stamp, frame: n });
             else this.stats.framesSkipped++;
           }
         })

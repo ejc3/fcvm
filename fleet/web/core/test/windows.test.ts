@@ -541,6 +541,8 @@ describe("the draw plan", () => {
     expect(v.plan.mode).toBe("direct");
     expect(v.plan.image).toBeNull();
     expect(v.plan.direct.map((d) => d.id)).toEqual(["d:win:1", "d:win:3", "d:win:4"]);
+    // Separate pictures: none is dimmed for being behind another (core/separate.ts).
+    expect(v.plan.separate).toBe(true);
     const boxOf = new Map(v.cards.map((c) => [`d:${c.id}`, c.box]));
     for (const d of v.plan.direct) expect(d.box).toEqual(boxOf.get(d.id));
     expect(v.plan.tiles.map((t) => [t.id, t.dark])).toEqual([["win:1", false], ["win:2", true], ["win:3", false], ["win:4", false]]);
