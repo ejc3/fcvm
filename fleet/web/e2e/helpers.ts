@@ -389,11 +389,16 @@ export type Box = { x: number; y: number; width: number; height: number };
  * The element's box once it is visible. `Locator.boundingBox()` returns null for an element that
  * is not laid out yet, so a bare `boundingBox()!` turns a page that has not drawn it into a
  * TypeError. This waits for the element itself, then reads the rectangle in one task of the page.
+ * The page can replace the element between the two steps, and a removed element measures 0 by 0, so
+ * a read that finds no laid-out element on the page is made again on the one that is there now.
  */
 export async function visibleBox(locator: Locator): Promise<Box> {
-  await expect(locator).toBeVisible();
-  return locator.evaluate((e) => {
-    const r = e.getBoundingClientRect();
-    return { x: r.x, y: r.y, width: r.width, height: r.height };
-  });
+  for (;;) {
+    await expect(locator).toBeVisible();
+    const box = await locator.evaluate((e) => {
+      const r = e.getBoundingClientRect();
+      return e.isConnected && r.width > 0 && r.height > 0 ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+    });
+    if (box) return box;
+  }
 }
