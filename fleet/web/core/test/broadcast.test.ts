@@ -261,8 +261,8 @@ describe("frame URLs and the direct token", () => {
   });
 
   it("sends the seat ticket as the first /live message, and whether the page connected before", () => {
-    expect(JSON.parse(seatMessage("t-1", false, "b-1", true))).toEqual({ type: "seat", ticket: "t-1", returning: false, browser: "b-1", waits: true });
-    expect(JSON.parse(seatMessage(null, true, null, false))).toEqual({ type: "seat", ticket: null, returning: true, browser: null, waits: false });
+    expect(JSON.parse(seatMessage("t-1", false, "b-1", true))).toEqual({ type: "seat", ticket: "t-1", returning: false, browser: "b-1", waits: true, patches: true });
+    expect(JSON.parse(seatMessage(null, true, null, false))).toEqual({ type: "seat", ticket: null, returning: true, browser: null, waits: false, patches: true });
   });
 });
 

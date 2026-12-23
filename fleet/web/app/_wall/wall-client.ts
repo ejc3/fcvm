@@ -499,6 +499,7 @@ export class WallClient {
     };
     ws.onmessage = (e) => {
       if (typeof e.data === "string") this.dispatch({ type: "message", text: e.data, at: now() });
+      if (this.state.resync) ws.close();
     };
     ws.onclose = end;
     ws.onerror = () => {

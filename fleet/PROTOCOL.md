@@ -72,7 +72,7 @@ new connection of this page would be seated (the wall offers a reload), and `mov
 another tab of the same browser holds a seat.
 
 A page sends `{"type": "seat", "ticket": "<ticket>", "returning": false, "browser": "<id>",
-"waits": false}` as its first message (`ticket` null without one), so one that reconnects keeps
+"waits": false, "patches": true}` as its first message (`ticket` null without one), so one that reconnects keeps
 its seat if the ticket's connection closed less than 60 s before. `returning` is true when the
 page had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
 first message with a ticket or `returning` true is a reconnect, not an arrival
@@ -82,7 +82,8 @@ usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything e
 none) that every tab of one browser reads from its storage; it says which seats are one
 person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
 broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
-as there is room, without a reload.
+as there is room, without a reload. `patches` asks for `patch` messages in place of snapshots
+(below); a connection that does not say it is sent snapshots alone.
 
 A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
 a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
@@ -113,8 +114,32 @@ Sent on connect and whenever the version moves. The `state` is the full state, n
 diff. Versions only increase while the coordinator runs; a browser keeps the highest
 version it accepted and drops any snapshot older than that. A browser that reconnects
 starts again from the first snapshot it receives (a restarted coordinator without a state
-file starts counting again). Under load a socket may skip versions; it always receives
-the latest.
+file starts counting again, and one that died before it stored its last versions counts
+from less). Under load a socket may skip versions; it always receives the latest.
+
+```json
+{"type": "patch", "version": 43, "since": 42,
+ "set": [[["potato", "round", "seq"], 9], [["tiles", 3, "gpu_stats"], {"power_w": 31.2}]]}
+```
+
+To a connection whose `seat` said `patches`, in place of every snapshot after its first: what
+changed after version `since`, the last one this connection was sent. Each entry of `set` is a
+path into the `state` (object keys and array indexes) and the value that replaces the one
+there. Every path is already in the state the page holds. A path has at most three steps: a
+change below that sends the value at the third. An object whose keys changed and an array whose
+length changed are sent whole at their own path, so a patch never removes anything; when the
+state's own keys changed (a mode's part appeared or went), the message is a `snapshot`. A socket
+that skipped versions gets one patch over all of them. `set` can be empty: the version moved,
+which a receipt may wait for, and nothing a browser is sent did.
+
+A page that is sent a patch whose `since` is not the version it holds, or a path that is not in
+its state, closes the socket and connects again. The coordinator and the page deploy
+separately: a coordinator that predates `patches` ignores the word and sends snapshots, which
+such a page takes as before. A reader that is not the page (the smokes, `fleet/tools`, the
+benches) does not ask, and reads snapshots.
+
+On staging with 14 tiles, 128 Minecraft servers and a potato ring playing, a minute of
+snapshots was 1.79 MB/s for each page, and the same minute as patches 18 KB/s.
 
 ```json
 {"type": "receipt", "id": "<client id>", "outcome": "committed", "version": 43}

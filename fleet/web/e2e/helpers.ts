@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from "@playwright/test";
+import { expect, type Locator, type Page, type WebSocketRoute } from "@playwright/test";
 import { frameCtx, expectedRgb, type PatternScene } from "../mock/pattern.ts";
 import { SEAM_STOP, seamPoints, smoothAt } from "../mock/seam-pairs.ts";
 import { cameraAt } from "../core/scene.ts";
@@ -31,6 +31,17 @@ export async function openWall(page: Page, minSynced = 15, mode: "direct" | "agg
     console.log(`openWall: mock render stats at the timeout ${JSON.stringify(rs)}`);
     throw e;
   }
+}
+
+/**
+ * A relay's side to the coordinator that asks for whole snapshots, as a page built before patches
+ * did, for a test that changes or holds back the state on its way to the page: a patch is only
+ * right on top of the snapshot it was made from.
+ */
+export function wholeSnapshots(ws: WebSocketRoute): WebSocketRoute {
+  const server = ws.connectToServer();
+  ws.onMessage((m) => server.send(typeof m === "string" ? m.replace('"patches":true', '"patches":false') : m));
+  return server;
 }
 
 /**

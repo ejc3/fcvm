@@ -610,6 +610,7 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let mut returning = false;
     let mut browser = None;
     let mut waits = false;
+    let mut patches = false;
     match tokio::time::timeout(SEAT_WAIT, stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMsg>(&t) {
             Ok(ClientMsg::Seat {
@@ -617,11 +618,13 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                 returning: said,
                 browser: id,
                 waits: w,
+                patches: p,
             }) => {
                 returning = said || ticket.is_some();
                 seat = ticket;
                 browser = browser_id(id);
                 waits = w;
+                patches = p;
             }
             _ => pending = Some(Message::Text(t)),
         },
@@ -763,12 +766,14 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
         let mut status_sent = 0u64;
         loop {
             let snap = snapshots.borrow_and_update().clone();
-            if sent.is_none_or(|v| snap.version > v) && !snap.text.is_empty() {
-                if sink
-                    .send(Message::Text(snap.text.clone().into()))
-                    .await
-                    .is_err()
-                {
+            if sent.is_none_or(|v| snap.version > v) && !snap.is_none() {
+                // Always from the version this socket sent last, so one that reads slowly gets
+                // one patch over every version it missed.
+                let text = match sent {
+                    Some(v) if patches => snap.after(v),
+                    _ => snap.text().clone(),
+                };
+                if sink.send(Message::Text(text)).await.is_err() {
                     return;
                 }
                 sent = Some(snap.version);

@@ -11,8 +11,10 @@ import {
 } from "./clock.ts";
 import { addHistory, type HistoryEntry } from "./broadcast.ts";
 import {
-  parseServerMsg,
+  applyPatch,
+  parseState,
   ProtocolError,
+  readServerMsg,
   receiptApplied,
   type Admission,
   type CameraKey,
@@ -21,6 +23,7 @@ import {
   type IntentMsg,
   type IntentName,
   type MinecraftStatusMsg,
+  type ParsedState,
   type ReceiptMsg,
 } from "./protocol.ts";
 import type { Family, FamilyVia } from "./net.ts";
@@ -224,6 +227,15 @@ export interface ClientState {
   connection: "connecting" | "open" | "closed";
   accepted: FleetState | null;
   version: number;
+  /**
+   * What this connection has been sent: the state as it came, which the next patch changes, and
+   * its version. Null until the connection's first snapshot.
+   */
+  live: { version: number; raw: ParsedState["raw"] } | null;
+  /** What `accepted` was read from, so that a part no patch reached is not read again. */
+  parsed: ParsedState | null;
+  /** A patch did not fit what this page holds: connect again, which starts from a whole snapshot. */
+  resync: boolean;
   pending: PendingIntent[];
   /** Receipts already handled, so a repeated receipt does nothing. */
   handled: string[];
@@ -308,6 +320,9 @@ export function initialState(): ClientState {
     connection: "connecting",
     accepted: null,
     version: -1,
+    live: null,
+    parsed: null,
+    resync: false,
     pending: [],
     handled: [],
     notices: [],
@@ -388,6 +403,37 @@ function resolveWatches(watches: readonly CameraWatch[], keys: readonly CameraKe
     if (w.tEff !== null) last = i;
   });
   return resolved.filter((w, i) => w.tEff !== null || i > last);
+}
+
+function protocolError(s: ClientState, err: unknown): ClientState {
+  return { ...s, protocolErrors: s.protocolErrors + 1, lastProtocolError: err instanceof ProtocolError ? err.message : "unreadable message" };
+}
+
+/** The coordinator's state is now `live`. One the page cannot read leaves the last it could on screen, and the next patch still applies. */
+function accept(s: ClientState, live: NonNullable<ClientState["live"]>, at: number): ClientState {
+  let accepted: FleetState;
+  try {
+    accepted = parseState(live.raw, s.parsed);
+  } catch (err) {
+    return { ...protocolError(s, err), live };
+  }
+  // The same generation (or the first): overlays follow it at once. A newer one
+  // waits until the frame drawer has swapped to it.
+  const shownLayout =
+    s.shownLayout === null || accepted.layout.generation <= s.shownLayout.gen
+      ? { gen: accepted.layout.generation, tiles: accepted.tiles, aggregates: accepted.aggregates }
+      : s.shownLayout;
+  return {
+    ...s,
+    live,
+    parsed: { raw: live.raw, state: accepted },
+    accepted,
+    shownLayout,
+    version: live.version,
+    pending: settle(s.pending, live.version),
+    gpuHistory: appendGpu(s.gpuHistory, accepted, at),
+    history: s.admission?.broadcast != null ? addHistory(s.history, { at: serverNow(s.clock, at), version: live.version, state: accepted }) : s.history,
+  };
 }
 
 export function reduce(s: ClientState, e: ClientEvent): ClientState {
@@ -484,13 +530,9 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
     case "message": {
       let msg;
       try {
-        msg = parseServerMsg(e.text);
+        msg = readServerMsg(e.text);
       } catch (err) {
-        return {
-          ...s,
-          protocolErrors: s.protocolErrors + 1,
-          lastProtocolError: err instanceof ProtocolError ? err.message : "unreadable message",
-        };
+        return protocolError(s, err);
       }
       switch (msg.type) {
         case "clock":
@@ -530,6 +572,10 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
           return {
             ...s,
             you: msg.viewer,
+            // The connection's first snapshot is taken whatever its version: a coordinator that
+            // restarted may count from less than this page saw.
+            live: null,
+            resync: false,
             own,
             turnstile: { ...s.turnstile, sitekey: msg.turnstile, verified: false, verifying: false, error: null },
           };
@@ -567,27 +613,16 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
           return { ...s, own, cameraWatches };
         }
         case "snapshot": {
-          if (msg.version <= s.version) return s; // older or repeated: dropped
-          const accepted = msg.state;
-          // The same generation (or the first): overlays follow it at once. A newer one
-          // waits until the frame drawer has swapped to it.
-          const shownLayout =
-            s.shownLayout === null || accepted.layout.generation <= s.shownLayout.gen
-              ? { gen: accepted.layout.generation, tiles: accepted.tiles, aggregates: accepted.aggregates }
-              : s.shownLayout;
-          const history =
-            s.admission?.broadcast != null
-              ? addHistory(s.history, { at: serverNow(s.clock, e.at), version: msg.version, state: accepted })
-              : s.history;
-          return {
-            ...s,
-            accepted,
-            shownLayout,
-            version: msg.version,
-            pending: settle(s.pending, msg.version),
-            gpuHistory: appendGpu(s.gpuHistory, accepted, e.at),
-            history,
-          };
+          if (s.live !== null && msg.version <= s.version) return s; // older or repeated: dropped
+          return accept(s, { version: msg.version, raw: msg.raw }, e.at);
+        }
+        case "patch": {
+          try {
+            if (s.live?.version !== msg.since) throw new ProtocolError(`a patch from version ${msg.since}, and the page holds ${s.live?.version ?? "none"}`);
+            return accept(s, { version: msg.version, raw: applyPatch(s.live.raw, msg.set) }, e.at);
+          } catch (err) {
+            return { ...protocolError(s, err), live: null, resync: true };
+          }
         }
         case "receipt": {
           if (s.handled.includes(msg.id)) return s; // a repeated receipt

@@ -207,6 +207,8 @@ struct Viewer {
     ws: Ws,
     snapshots: BTreeMap<u64, Value>,
     order: Vec<u64>,
+    /// Messages that carried state, by kind ("snapshot", "patch").
+    kinds: Vec<&'static str>,
     receipts: Vec<Value>,
     other: Vec<Value>,
 }
@@ -279,6 +281,7 @@ impl Viewer {
             ws,
             snapshots: BTreeMap::new(),
             order: Vec::new(),
+            kinds: Vec::new(),
             receipts: Vec::new(),
             other: Vec::new(),
         }
@@ -309,7 +312,26 @@ impl Viewer {
                     "snapshot" => {
                         let version = v["version"].as_u64().unwrap();
                         self.order.push(version);
+                        self.kinds.push("snapshot");
                         self.snapshots.insert(version, v["state"].clone());
+                    }
+                    "patch" => {
+                        let version = v["version"].as_u64().unwrap();
+                        let mut state = self.snapshots[&v["since"].as_u64().unwrap()].clone();
+                        for set in v["set"].as_array().unwrap() {
+                            let mut at = &mut state;
+                            for step in set[0].as_array().unwrap() {
+                                at = match step.as_u64() {
+                                    Some(i) => at.get_mut(i as usize),
+                                    None => at.get_mut(step.as_str().unwrap()),
+                                }
+                                .expect("a patch's path is in the state");
+                            }
+                            *at = set[1].clone();
+                        }
+                        self.order.push(version);
+                        self.kinds.push("patch");
+                        self.snapshots.insert(version, state);
                     }
                     "receipt" => self.receipts.push(v.clone()),
                     _ => self.other.push(v.clone()),
@@ -577,6 +599,54 @@ async fn two_viewers_see_the_same_state_at_every_version_both_saw() {
     for v in [&a, &b] {
         assert!(v.order.windows(2).all(|w| w[0] < w[1]), "{:?}", v.order);
     }
+}
+
+/// A page that asks for patches holds what one that does not is sent, at every version both
+/// saw, and starts from a whole snapshot on every connection. One that never asks gets
+/// snapshots alone, as a page built before patches does.
+#[tokio::test]
+async fn a_page_that_asks_for_patches_holds_the_state_a_page_of_snapshots_is_sent() {
+    let (url, _h) = coordinator(allow_all()).await;
+    let ask = json!({"type": "seat", "ticket": null, "patches": true});
+    let mut whole = Viewer::connect_from(&url, Some("198.51.100.1")).await;
+    let mut patched = Viewer::connect_raw(&url, Some("198.51.100.2")).await;
+    patched.send(ask.clone()).await;
+    whole.until(|s| s["viewers"]["count"] == 2).await;
+    for i in 0..12 {
+        // A light grows a list, a word a list of its own, a nudge changes values in place.
+        whole
+            .intent(&format!("l-{i}"), "light", light(i as f64))
+            .await;
+        whole
+            .intent(&format!("n-{i}"), "nudge", json!({"target": "coast"}))
+            .await;
+        whole.receipt(&format!("n-{i}")).await;
+    }
+    let end = whole.receipt("n-11").await["version"].as_u64().unwrap();
+    whole.at_least(end).await;
+    patched.at_least(end).await;
+    let mut common = 0;
+    for (v, s) in &whole.snapshots {
+        if let Some(p) = patched.snapshots.get(v) {
+            assert_eq!(p, s, "version {v}");
+            common += 1;
+        }
+    }
+    assert!(common >= 1);
+    assert!(
+        whole.kinds.iter().all(|k| *k == "snapshot"),
+        "{:?}",
+        whole.kinds
+    );
+    assert_eq!(patched.kinds[0], "snapshot");
+    assert!(patched.kinds[1..].contains(&"patch"), "{:?}", patched.kinds);
+
+    drop(patched);
+    let mut again = Viewer::connect_raw(&url, Some("198.51.100.2")).await;
+    again.send(ask).await;
+    let s = again.until(|_| true).await;
+    assert_eq!(again.kinds, ["snapshot"]);
+    assert_eq!(s["scene"]["lights"], whole.latest().1["scene"]["lights"]);
 }
 
 #[tokio::test]
@@ -927,7 +997,7 @@ fn turnstile_fake() -> Arc<dyn Verifier> {
 
 /// The latest published state, as a page would read it.
 fn published(handle: &Handle) -> Value {
-    let text = handle.snapshot.borrow().text.clone();
+    let text = handle.snapshot.borrow().text().clone();
     serde_json::from_str::<Value>(&text).unwrap()["state"].clone()
 }
 
@@ -2255,7 +2325,7 @@ async fn minecraft_status_rows_reach_the_pages_that_asked_and_move_no_version() 
                 .is_some_and(|a| a.iter().any(|x| x["id"] == "after-visibility"))
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !settled(&handle.snapshot.borrow().text) {
+        while !settled(handle.snapshot.borrow().text()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -3162,7 +3232,7 @@ async fn an_ec2_tile_whose_instance_is_reclaimed_is_launched_again() {
     let mut snaps = handle.snapshot.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let v: Value = serde_json::from_str(&snaps.borrow_and_update().text).unwrap();
+            let v: Value = serde_json::from_str(snaps.borrow_and_update().text()).unwrap();
             let t = &v["state"]["tiles"][1];
             if t["phase"] == "running" && t["vm"] == "i-test-1" {
                 return;
@@ -3371,11 +3441,7 @@ fn recorder() -> (
             }
         }
     });
-    let snapshot = tokio::sync::watch::channel(Arc::new(fcvm::fleet::coord::Snapshot {
-        version: 0,
-        text: String::new(),
-    }))
-    .1;
+    let snapshot = tokio::sync::watch::channel(Arc::new(fcvm::fleet::coord::Snapshot::none())).1;
     let ec2_layout = tokio::sync::watch::channel(None).1;
     (
         Handle {
@@ -4227,10 +4293,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
     // The actor alone, on a clock that stands still and with no tick task, so nothing
     // changes the state after the intent below.
     let (snapshot, snapshot_rx) =
-        tokio::sync::watch::channel(Arc::new(fcvm::fleet::coord::Snapshot {
-            version: 0,
-            text: String::new(),
-        }));
+        tokio::sync::watch::channel(Arc::new(fcvm::fleet::coord::Snapshot::none()));
     let (ec2_layout, ec2_layout_rx) = tokio::sync::watch::channel(None);
     let state = State::new(
         Config {
@@ -4388,7 +4451,7 @@ async fn an_ec2_tile_that_never_gets_ready_is_terminated_and_launched_again() {
     let mut snaps = handle.snapshot.clone();
     let s = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let v: Value = serde_json::from_str(&snaps.borrow_and_update().text).unwrap();
+            let v: Value = serde_json::from_str(snaps.borrow_and_update().text()).unwrap();
             let s = v["state"].clone();
             if s["tiles"][1]["phase"] == "running" {
                 return s;
@@ -4481,7 +4544,7 @@ async fn an_ec2_capacity_wait_is_kept_out_of_the_race_time() {
     agent.report("slot-1", "running", 1);
     let snaps = handle.snapshot.clone();
     let state = |s: &Arc<fcvm::fleet::coord::Snapshot>| -> Value {
-        serde_json::from_str::<Value>(&s.text).unwrap()["state"].clone()
+        serde_json::from_str::<Value>(s.text()).unwrap()["state"].clone()
     };
     let wait = |f: Box<dyn Fn(&Value) -> bool>| {
         let mut snaps = snaps.clone();
@@ -4651,7 +4714,7 @@ async fn a_quarantined_gpu_returns_only_by_the_operator() {
     assert_eq!(slots[0].id, "slot-2");
     assert!(!slots[0].standby && slots[0].rect.is_some(), "{slots:?}");
     let snap = |h: &Handle| -> Value {
-        serde_json::from_str::<Value>(&h.snapshot.borrow().text).unwrap()["state"].clone()
+        serde_json::from_str::<Value>(h.snapshot.borrow().text()).unwrap()["state"].clone()
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while snap(&handle)["failures"][0]["kind"] != "gpu_quarantined" {
@@ -4724,7 +4787,7 @@ async fn a_replayed_quarantine_does_not_undo_an_operators_release() {
         }
     }
     let quarantined = |h: &Handle| -> bool {
-        let v: Value = serde_json::from_str(&h.snapshot.borrow().text).unwrap();
+        let v: Value = serde_json::from_str(h.snapshot.borrow().text()).unwrap();
         v["state"]["failures"]
             .as_array()
             .unwrap()
@@ -6060,7 +6123,7 @@ async fn a_page_shown_again_near_the_limit_launches_no_host_and_its_wake_does() 
     let s = v.until(|s| s["viewers"]["active"] == 1).await;
     assert_eq!(s["fleet"]["power"]["state"], "asleep", "{s}");
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let power = serde_json::from_str::<Value>(&handle.snapshot.borrow().text).unwrap()["state"]
+    let power = serde_json::from_str::<Value>(handle.snapshot.borrow().text()).unwrap()["state"]
         ["fleet"]["power"]
         .clone();
     assert_eq!(power["state"], "asleep", "{power}");
@@ -6631,7 +6694,7 @@ async fn a_poster_plan_names_only_placed_aggregators() {
     let mut snaps = handle.snapshot.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let v: Value = serde_json::from_str(&snaps.borrow_and_update().text).unwrap();
+            let v: Value = serde_json::from_str(snaps.borrow_and_update().text()).unwrap();
             if v["state"]["counters"]["scrubs"] == 1 {
                 return;
             }
@@ -9203,7 +9266,7 @@ async fn published_urls(
 ) -> (String, String, Arc<fcvm::fleet::coord::authority::Zone>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let tile = serde_json::from_str::<Value>(&handle.snapshot.borrow().text).unwrap()["state"]
+        let tile = serde_json::from_str::<Value>(handle.snapshot.borrow().text()).unwrap()["state"]
             ["tiles"][0]
             .clone();
         let z = zone.borrow().clone();
@@ -9288,7 +9351,7 @@ async fn a_new_address_at_the_same_generation_gets_new_names() {
 
 /// The aggregate `id` in the latest snapshot (`agg:gpu-a`, `agg:ec2`), or null.
 fn aggregate_of(handle: &Handle, id: &str) -> Value {
-    let state = &serde_json::from_str::<Value>(&handle.snapshot.borrow().text).unwrap()["state"];
+    let state = &serde_json::from_str::<Value>(handle.snapshot.borrow().text()).unwrap()["state"];
     state["aggregates"]
         .as_array()
         .unwrap()
@@ -10838,7 +10901,7 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
         body.mirror_keys.is_empty(),
         "a renderer's body never carries them"
     );
-    let text = handle.snapshot.borrow().text.clone();
+    let text = handle.snapshot.borrow().text().clone();
     assert!(!text.contains(&key), "a snapshot carries the mirror's key");
 }
 
@@ -10910,7 +10973,7 @@ async fn admission_keys_reach_renderers_and_layouts_but_no_browser() {
     .clone()
     .unwrap();
     assert_eq!(l.admit_keys, vec![key.clone()]);
-    let text = handle.snapshot.borrow().text.clone();
+    let text = handle.snapshot.borrow().text().clone();
     assert!(!text.is_empty());
     assert!(!text.contains(&key), "a snapshot carries an admission key");
 }
