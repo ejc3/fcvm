@@ -4238,11 +4238,7 @@ mod tests {
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
             let handle = Handle {
                 cmds,
-                snapshot: watch::channel(Arc::new(super::super::Snapshot {
-                    version: 0,
-                    text: String::new(),
-                }))
-                .1,
+                snapshot: watch::channel(Arc::new(super::super::Snapshot::none())).1,
                 lambda: watch::channel(Vec::new()).1,
                 ec2_layout: watch::channel(None).1,
                 broadcast_layout: watch::channel(None).1,

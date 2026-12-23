@@ -14,9 +14,10 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { DEFAULT_IMAGE_ASPECT, FRAME_RATE, type Half, type Rect } from "../core/protocol.ts";
 import { cameraAt, poseAt, projectPoint, sceneT, type Vec3 } from "../core/scene.ts";
-import type { MockRenderers } from "./renderer.ts";
+import { CADENCES, type MockRenderers } from "./renderer.ts";
 import type { PatternScene } from "./pattern.ts";
 import { mockLayout } from "./layout.ts";
+import { patchOf } from "./patch.ts";
 import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
@@ -162,6 +163,9 @@ interface Client {
   moved: boolean;
   browser: string | null;
   waits: boolean;
+  /** Its first message asked for patches, and the version it was sent last. */
+  patches: boolean;
+  holds: number | null;
   /** Its visibility said `minecraft`: it is sent the servers' status rows. */
   minecraft?: boolean;
   /** What its last visibility message said about Starts: absent, true or false. */
@@ -651,7 +655,7 @@ export class MockCoordinator {
 
   private connect(ws: WebSocket): void {
     const k = this.nextViewer++;
-    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false, seat: null, moved: false, browser: null, waits: false };
+    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false, seat: null, moved: false, browser: null, waits: false, patches: false, holds: null };
     this.clients.add(client);
     this.sendTo(client, { type: "hello", viewer: client.viewer, ...(this.sitekey ? { turnstile: this.sitekey } : {}) });
     // The coordinator sends every connection its admission; the mock sends one when a test asks
@@ -700,6 +704,7 @@ export class MockCoordinator {
         client.returning = typeof m["ticket"] === "string" || m["returning"] === true;
         client.browser = typeof m["browser"] === "string" ? m["browser"] : null;
         client.waits = m["waits"] === true;
+        client.patches = m["patches"] === true;
         if (this.seats !== null) {
           if (client.verified && this.seated().length < this.seats) this.seat(client);
           this.sendTo(client, this.admissionFor(client));
@@ -840,9 +845,23 @@ export class MockCoordinator {
     if (!this.dirty) return;
     this.dirty = false;
     this.version += 1;
-    const msg = JSON.stringify({ type: "snapshot", version: this.version, state: this.fleetState() });
-    for (const c of this.clients) if (c.ws.readyState === c.ws.OPEN) c.ws.send(msg);
+    // As it goes over the wire: no `undefined`, and nothing a later change could reach into.
+    const state = JSON.parse(JSON.stringify(this.fleetState())) as Record<string, unknown>;
+    const version = this.version;
+    const whole = JSON.stringify({ type: "snapshot", version, state });
+    const patch = this.sent === null ? null : patchOf(this.sent.state, state);
+    const patched = patch === null || this.sent === null ? whole : JSON.stringify({ type: "patch", version, since: this.sent.version, set: patch });
+    for (const c of this.clients) {
+      if (c.ws.readyState !== c.ws.OPEN) continue;
+      // Every client open at the last flush was sent that version.
+      c.ws.send(c.patches && c.holds === this.sent?.version ? patched : whole);
+      c.holds = version;
+    }
+    this.sent = { version, state };
   }
+
+  /** The version every open client was sent last, for the patch to the next. */
+  private sent: { version: number; state: Record<string, unknown> } | null = null;
 
   // ---- intents ----------------------------------------------------------------
 
@@ -1890,6 +1909,13 @@ export class MockCoordinator {
       case "/mock/fault":
         body((b) => {
           if (typeof b["skew"] === "number" && typeof b["tile"] === "string") this.opts.renderers.setSkew(b["tile"], b["skew"]);
+          if (typeof b["cadence"] === "object" && b["cadence"] !== null) {
+            for (const [slot, value] of Object.entries(b["cadence"] as Record<string, unknown>)) {
+              const cadence = CADENCES.find((c) => c === value);
+              if (!cadence) throw new Error(`cadence.${slot} must be one of ${CADENCES.join(", ")}`);
+              if (!this.opts.renderers.setCadence(slot, cadence)) throw new Error(`cadence.${slot}: no renderer holds it`);
+            }
+          }
           if (b["mirror_overflow"] === true) this.opts.renderers.setMirrorOverflow();
           if (typeof b["phone_offers"] === "object" && b["phone_offers"] !== null) {
             if (!this.phones) throw new Error("the mock runs no phones (FLEET_MOCK_PHONES)");
