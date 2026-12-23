@@ -1215,11 +1215,7 @@ mod tests {
         });
         super::super::Handle {
             cmds: tx,
-            snapshot: watch::channel(Arc::new(super::super::Snapshot {
-                version: 0,
-                text: String::new(),
-            }))
-            .1,
+            snapshot: watch::channel(Arc::new(super::super::Snapshot::none())).1,
             lambda: watch::channel(Vec::new()).1,
             ec2_layout: watch::channel(None).1,
             broadcast_layout: watch::channel(None).1,

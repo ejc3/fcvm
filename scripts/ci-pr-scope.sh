@@ -211,6 +211,8 @@ while IFS= read -r f; do
     fleet/web/*) web=true; echo "fleet web path: $f" ;;
     # The mock's shape test reads fleet/PROTOCOL.md's example.
     fleet/PROTOCOL.md) web=true; fleet=true; echo "fleet web reads it: $f" ;;
+    # fleet/web/core/test/separate.test.ts reads the senders' repeat interval from these.
+    fleet/windows/bridge/bridge.cpp|fleet/phone/streamer/source.cpp) web=true; fleet=true; echo "fleet web reads it: $f" ;;
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
     .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;

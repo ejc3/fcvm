@@ -314,6 +314,18 @@ describe("the draw plan", () => {
     expect(plan.tiles.map((x) => [x.id, x.dark])).toEqual([["phone:1", false], ["phone:2", true], ["phone:3", false]]);
   });
 
+  it("draws the stitched phones at one t, and as separate pictures apart or opened", () => {
+    const flags = (over: Parameters<typeof input>[1]) => {
+      const { separate, dimByArrival } = phonesView(input(stateWith(phonesOf(4)), over)).plan;
+      return { separate, dimByArrival };
+    };
+    // Stitched into one picture, they keep the common t; a standing screen is not dimmed for it.
+    expect(flags({ progress: 0 })).toEqual({ separate: false, dimByArrival: true });
+    for (const over of [{ progress: 0.5 }, { progress: 1 }, { openId: "phone:2" }]) {
+      expect(flags(over), JSON.stringify(over)).toEqual({ separate: true, dimByArrival: false });
+    }
+  });
+
   it("opens each phone stream with the direct seat's admission token, as the wall does", () => {
     const st = stateWith(phonesOf(2));
     const admitted = {

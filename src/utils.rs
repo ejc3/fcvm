@@ -185,7 +185,8 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
                 .write(true)
                 .open(path);
         };
-        match create_lock_file_staged(path, libc::O_NOFOLLOW, 0o644, true) {
+        let here = nix::fcntl::AT_FDCWD;
+        match create_lock_file_staged(&here, path, libc::O_NOFOLLOW, 0o644, true) {
             Ok(file) => return Ok(file),
             // Made by another process between the two opens: open what it made.
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -277,6 +278,7 @@ enum OpenedLock {
 /// the path, was removed or replaced under the open, which is the ordinary end of a state
 /// lock (`delete_state` unlinks it), not an attack.
 fn check_opened_lock_file(
+    dir: &impl std::os::fd::AsFd,
     file: &std::fs::File,
     path: &std::path::Path,
 ) -> std::io::Result<OpenedLock> {
@@ -295,19 +297,33 @@ fn check_opened_lock_file(
     if meta.nlink() == 0 {
         return Ok(OpenedLock::Gone);
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(now) if now.dev() == meta.dev() && now.ino() == meta.ino() => Ok(OpenedLock::Current),
-        Ok(_) => Ok(OpenedLock::Gone),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(OpenedLock::Gone),
-        Err(error) => Err(error),
+    let now = nix::sys::stat::fstatat(dir, path, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW);
+    match now {
+        Ok(now) if now.st_dev == meta.dev() && now.st_ino == meta.ino() => Ok(OpenedLock::Current),
+        Ok(_) | Err(nix::errno::Errno::ENOENT) => Ok(OpenedLock::Gone),
+        Err(errno) => Err(errno.into()),
     }
+}
+
+/// Open `path` in the open directory `dir` for writing, with `flags` (and `mode`, for a file
+/// that `flags` makes).
+fn open_at(
+    dir: &impl std::os::fd::AsFd,
+    path: &std::path::Path,
+    flags: i32,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
+    use nix::fcntl::OFlag;
+    let flags = OFlag::from_bits_retain(flags) | OFlag::O_WRONLY | OFlag::O_CLOEXEC;
+    let mode = nix::sys::stat::Mode::from_bits_truncate(mode);
+    Ok(nix::fcntl::openat(dir, path, flags, mode)?.into())
 }
 
 /// Opens of a lock that may each find it removed or replaced by another process's cleanup
 /// before the opener gives up.
 const LOCK_OPEN_ATTEMPTS: usize = 64;
 
-/// Makes the lock `path`, which does not exist, with mode `mode` (and, with `hand_over`,
+/// Makes the lock `path` in the open directory `dir`, which does not exist, with mode `mode` (and, with `hand_over`,
 /// the owner of its directory as its owner) from the moment it has its name. A file created at `path` has the creator's umask mode until an fchmod, and a
 /// second user opening it in between gets EACCES. So the file is made under a private name
 /// in the same directory, given its mode, and renamed to `path` with
@@ -318,16 +334,16 @@ const LOCK_OPEN_ATTEMPTS: usize = 64;
 /// refuses the owner (a fuse-pipe mapped store refuses chown) leaves the lock root's, with a
 /// warning: the owner's open of it then fails with EACCES, as it did before.
 fn create_lock_file_staged(
+    dir: &impl std::os::fd::AsFd,
     path: &std::path::Path,
     flags: i32,
     mode: u32,
     hand_over: bool,
 ) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let name = path.file_name().ok_or_else(|| {
         Error::new(
             ErrorKind::InvalidInput,
@@ -341,13 +357,9 @@ fn create_lock_file_staged(
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let temp = dir.join(temp_name);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(flags)
-        .open(&temp)?;
+    let temp = path.with_file_name(temp_name);
+    let new = flags | libc::O_CREAT | libc::O_EXCL;
+    let file = open_at(dir, &temp, new, 0o600)?;
     // The private name leaves in the same step the lock's name appears, so no opener sees
     // the file with two links (`check_opened_lock_file` refuses one).
     if hand_over {
@@ -355,7 +367,7 @@ fn create_lock_file_staged(
     }
     let placed = file
         .set_permissions(std::fs::Permissions::from_mode(mode))
-        .and_then(|()| match rename_noreplace(&temp, path) {
+        .and_then(|()| match rename_noreplace(dir, &temp, path) {
             // The filesystem or kernel has no RENAME_NOREPLACE: link, and unlink after.
             Err(error)
                 if matches!(
@@ -363,7 +375,8 @@ fn create_lock_file_staged(
                     Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
                 ) =>
             {
-                std::fs::hard_link(&temp, path)
+                nix::unistd::linkat(dir, &temp, dir, path, nix::fcntl::AtFlags::empty())
+                    .map_err(Error::from)
             }
             renamed => renamed,
         });
@@ -371,18 +384,13 @@ fn create_lock_file_staged(
     if placed.is_ok() {
         lock_open_hook::run_published(path);
     }
-    let _ = std::fs::remove_file(&temp);
+    let _ = nix::unistd::unlinkat(dir, &temp, nix::unistd::UnlinkatFlags::NoRemoveDir);
     match placed {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
         // The last resort: the name first, the mode and the owner after.
         Err(_) => {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .custom_flags(flags)
-                .open(path)?;
+            let file = open_at(dir, path, new, mode)?;
             if hand_over {
                 crate::storage::handover::hand_new_file(&file, path);
             }
@@ -391,27 +399,13 @@ fn create_lock_file_staged(
     }
 }
 
-fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = |p: &std::path::Path| {
-        std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
-    };
-    let (from, to) = (c(from)?, c(to)?);
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+fn rename_noreplace(
+    dir: &impl std::os::fd::AsFd,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    let flags = nix::fcntl::RenameFlags::RENAME_NOREPLACE;
+    Ok(nix::fcntl::renameat2(dir, from, dir, to, flags)?)
 }
 
 /// Open or create a lock file that root and the store's owner both open, whichever of them
@@ -434,19 +428,23 @@ fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
 /// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
 /// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
 pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_lock_file_for_all_users_at(&nix::fcntl::AT_FDCWD, path)
+}
+
+/// [`open_lock_file_for_all_users`] of `path` in the open directory `dir`.
+pub(crate) fn open_lock_file_for_all_users_at(
+    dir: &impl std::os::fd::AsFd,
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     for _ in 0..LOCK_OPEN_ATTEMPTS {
-        let file = match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(flags)
-            .open(path)
-        {
+        let file = match open_at(dir, path, flags, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                match create_lock_file_staged(path, flags, 0o666, false) {
+                match create_lock_file_staged(dir, path, flags, 0o666, false) {
                     Ok(file) => file,
                     // Made by another process between the two opens: open what it made.
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -457,7 +455,7 @@ pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<s
         };
         #[cfg(test)]
         lock_open_hook::run(path);
-        match check_opened_lock_file(&file, path)? {
+        match check_opened_lock_file(dir, &file, path)? {
             OpenedLock::Gone => continue,
             OpenedLock::Current => {
                 // Back to blocking I/O: O_NONBLOCK was only for the open.
@@ -562,7 +560,22 @@ pub fn thread_sample(pid: u32) -> String {
 /// identity: the state manager persists it as `VmState::pid_start_time`, and the
 /// UFFD server pins the VMM on the other end of a connection with it before ever
 /// signalling that PID.
+///
+/// This process's own is read once: a start asks for it at each write of its whole state.
 pub fn process_start_time(pid: u32) -> Option<u64> {
+    static OWN: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    match OWN.get() {
+        Some((own, start)) if *own == pid && pid == std::process::id() => return Some(*start),
+        _ => {}
+    }
+    let start = read_process_start_time(pid)?;
+    if pid == std::process::id() {
+        let _ = OWN.set((pid, start));
+    }
+    Some(start)
+}
+
+fn read_process_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
     // The comm field (field 2) may contain spaces and parentheses; everything
     // after the last ')' is space-separated starting at field 3 (state), so
@@ -2207,13 +2220,15 @@ mod lock_file_for_all_users_tests {
             for case in ["delete while open", "replace while open"] {
                 let mut once = true;
                 let spare = dir.join("spare");
-                let _hook = lock_open_hook::set(move |p: &Path| {
+                // The opener can name the lock relative to an open directory.
+                let lock = path.clone();
+                let _hook = lock_open_hook::set(move |_: &Path| {
                     if std::mem::take(&mut once) {
                         if case == "delete while open" {
-                            std::fs::remove_file(p).unwrap();
+                            std::fs::remove_file(&lock).unwrap();
                         } else {
                             std::fs::write(&spare, b"").unwrap();
-                            std::fs::rename(&spare, p).unwrap();
+                            std::fs::rename(&spare, &lock).unwrap();
                         }
                     }
                 });

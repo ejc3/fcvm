@@ -3368,6 +3368,12 @@ both.
   out and the write is the rename alone (`rename_replaces`): two directory operations a
   write, not three.
 - `list_vms()` opens and reads the buckets and the state files on up to 8 threads.
+- **A manager works in the directories it opened** (`src/state/held.rs`): it opens the state
+  directory once and keeps it with one bucket of each kind, opens a bucket from there without
+  following a link, reads its owner from that descriptor, and names every file it makes,
+  renames or removes relative to it, the conversion of older layouts included. A held
+  directory that is removed is not looked for again: that manager's writes fail with ENOENT.
+  What only reads by path: the listings of every VM (`list_vms`) and the states of layouts 2 and 3.
 - Root and the state directory's owner share one state directory (privileged tests run as
   root beside unprivileged ones), so a directory root makes (`shared_dir`, a claim
   directory) is handed to the state directory's owner before it appears, and `sweep.stamp`
