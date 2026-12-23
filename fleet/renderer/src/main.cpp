@@ -389,11 +389,18 @@ static int cmd_bench(int argc, char** argv) {
   r.set_budget(envd("BUDGET", 2.5e5));
   std::string err;
   if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  int min_w = 0, min_h = 0;
+  if (!H264Encoder::min_size(r.cu_context(), &min_w, &min_h, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+  int rows = 0;
   printf("height,width,spp,render_ms_mean,encode_ms_mean,fps_capacity,mode\n");
   for (int h : hs) {
     for (int mode = 0; mode < 2; mode++) {  // 0: moving camera, 1: held camera
       sc.rect = h >= 720 ? Rect{} : wall;
       Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
+      if (tl.w < min_w || tl.h < min_h) {
+        fprintf(stderr, "skipped --h %d: %dx%d is under this GPU's smallest H.264 frame, %dx%d\n", h, tl.w, tl.h, min_w, min_h);
+        break;
+      }
       size_t pitch = 0;
       void* nv = r.alloc_nv12(tl.w, tl.h, &pitch);
       H264Encoder enc;
@@ -418,8 +425,9 @@ static int cmd_bench(int argc, char** argv) {
       double rm = rsum / n, em = esum / n;
       printf("%d,%d,%d,%.2f,%.2f,%.1f,%s\n", tl.h, tl.w, spp, rm, em, 1000.0 / (rm + em), mode ? "held" : "moving");
       fflush(stdout);
+      rows++;
       r.free_dev(nv);
     }
   }
-  return 0;
+  return rows ? 0 : 1;  // every size skipped is not a result
 }
