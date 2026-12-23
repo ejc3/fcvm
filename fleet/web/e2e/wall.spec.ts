@@ -4,7 +4,7 @@ import { DETAIL_TILE_PX, layoutMosaic, neighbour, readingOrder, streamHeightFor,
 import { ZOOM_DIM_NEAR, ZOOM_SHEET_W, zoomInsetsFor } from "../core/view.ts";
 import { IVS_PLAYER_URL } from "../core/broadcast.ts";
 import { streamBitrate } from "../core/bandwidth.ts";
-import { COORD, SEAM_MIN_PAIRS, admin, expectLanding, fleetNow, focusError, holdSeamCamera, mockState, openWall, raceOver, seamReport, setSkew, setTimeOfDay } from "./helpers.ts";
+import { COORD, SEAM_MIN_PAIRS, admin, expectLanding, fleetNow, focusError, holdSeamCamera, mockState, openWall, raceOver, seamReport, setSkew, setTimeOfDay, wholeSnapshots } from "./helpers.ts";
 
 const view = (page: Page) =>
   page.evaluate(() => {
@@ -401,8 +401,7 @@ test("a re-tile the page hears of after its frame has passed still draws nothing
   // mock's half-second lead: frames of the new tiling arrive before the page knows.
   let late: number | null = null;
   await page.routeWebSocket(/\/live$/, (ws) => {
-    const server = ws.connectToServer();
-    server.onMessage((m) => {
+    wholeSnapshots(ws).onMessage((m) => {
       const text = String(m);
       if (late !== null && text.includes('"type":"snapshot"') && (JSON.parse(text) as { state: { layout: { generation: number } } }).state.layout.generation >= late) {
         setTimeout(() => ws.send(text), 1500);
@@ -410,7 +409,6 @@ test("a re-tile the page hears of after its frame has passed still draws nothing
       }
       ws.send(m);
     });
-    ws.onMessage((m) => server.send(m));
   });
   await openWall(page, 15);
   late = (await page.evaluate(() => window.__fleet!.client.getState().accepted!.layout.generation)) + 1;

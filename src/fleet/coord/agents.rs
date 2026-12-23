@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
@@ -312,6 +312,8 @@ where
         _ => unreachable!("the first message is a hello"),
     };
     let (tx, writer) = spawn_writer::<CoordMsg, _>(output, "agent");
+    // It holds the agent's input, so it ends with this call, a cancelled one included.
+    let _writer = AbortOnDrop(writer);
     let (reply, accepted) = oneshot::channel();
     handle
         .cmds
@@ -351,17 +353,62 @@ where
     };
     let _ = handle.cmds.send(Cmd::AgentClosed { conn }).await;
     handle.minecraft_status.forget(&host_name, conn);
-    writer.abort();
     result
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long an agent command may take to exit once its input has closed: the agent stops its
+/// VMs in that time, each within a grace of its own.
+const EXIT_WITHIN: Duration = Duration::from_secs(90);
+
+/// The coordinator's agent commands (`--agent-cmd`).
+pub struct Commands {
+    stopping: watch::Sender<bool>,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        Self {
+            stopping: watch::channel(false).0,
+            tasks: Default::default(),
+        }
+    }
+}
+
+impl Commands {
+    pub fn start(&mut self, argv: Vec<String>, handle: Handle) {
+        let stopping = self.stopping.subscribe();
+        self.tasks.spawn(run_command(argv, handle, stopping));
+    }
+
+    /// Close every agent's input and wait until all have exited or, after [`EXIT_WITHIN`],
+    /// been killed. An agent whose input closes stops its VMs and removes what it loaded on
+    /// its host (the guests' nftables table), which a killed one leaves behind.
+    pub async fn stop(mut self) {
+        self.stopping.send_replace(true);
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stop| *stop).await;
 }
 
 /// Keep one agent command running: start it, serve its connection, and when it ends,
 /// start it again after a backoff of 1 s doubling to 30 s (reset after a minute up).
-pub async fn run_command(argv: Vec<String>, handle: Handle) {
+async fn run_command(argv: Vec<String>, handle: Handle, mut stopping: watch::Receiver<bool>) {
     let mut backoff = Duration::from_secs(1);
-    loop {
+    while !*stopping.borrow() {
         let started = Instant::now();
-        match run_once(&argv, &handle).await {
+        match run_once(&argv, &handle, &mut stopping).await {
             Ok(()) => tracing::warn!(cmd = ?argv, "agent connection ended"),
             Err(e) => {
                 tracing::warn!(cmd = ?argv, error = %format!("{e:#}"), "agent connection failed")
@@ -370,12 +417,19 @@ pub async fn run_command(argv: Vec<String>, handle: Handle) {
         if started.elapsed() >= Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = stopped(&mut stopping) => {}
+        }
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
-async fn run_once(argv: &[String], handle: &Handle) -> Result<()> {
+async fn run_once(
+    argv: &[String],
+    handle: &Handle,
+    stopping: &mut watch::Receiver<bool>,
+) -> Result<()> {
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(Stdio::piped())
@@ -386,20 +440,24 @@ async fn run_once(argv: &[String], handle: &Handle) -> Result<()> {
     let mut child = cmd.spawn().with_context(|| format!("starting {argv:?}"))?;
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = child.stdout.take().context("agent stdout")?;
-    let result = serve_connection(stdout, stdin, handle).await;
+    let result = tokio::select! {
+        result = serve_connection(stdout, stdin, handle) => result,
+        _ = stopped(stopping) => Ok(()),
+    };
     // The writer task held the agent's stdin and is gone, so the agent reads EOF and stops
     // its VMs; give it time to, then make sure it is gone.
-    match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+    match tokio::time::timeout(EXIT_WITHIN, child.wait()).await {
         Ok(status) => tracing::info!(cmd = ?argv, status = ?status, "agent exited"),
         Err(_) => {
-            tracing::warn!(cmd = ?argv, "agent did not exit 90 s after its input closed; killing it");
+            tracing::warn!(cmd = ?argv, "agent did not exit within {EXIT_WITHIN:?} of its input closing; killing it");
             let _ = child.kill().await;
         }
     }
     result
 }
 
-/// The coordinator's agents die with it: a local agent then tears its VMs down, and an
+/// The agents of a coordinator that is killed die with it (one that stops closes their input,
+/// [`Commands::stop`]): a local agent then tears its VMs down, and an
 /// ssh client's exit closes the remote agent's input, which does the same.
 fn arm_pdeathsig(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;

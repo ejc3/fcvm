@@ -1365,6 +1365,7 @@ mod ensure_dir_tests {
             ("store_buckets.rs", include_str!("store_buckets.rs")),
             ("reclaim.rs", include_str!("reclaim.rs")),
             ("state/manager.rs", include_str!("state/manager.rs")),
+            ("state/held.rs", include_str!("state/held.rs")),
             ("runtime_dir.rs", include_str!("runtime_dir.rs")),
             ("uffd/server.rs", include_str!("uffd/server.rs")),
             ("utils.rs", include_str!("utils.rs")),

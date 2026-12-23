@@ -1224,6 +1224,10 @@ export interface DrawPlan {
   estimatedBps: number;
   /** What they would cost with every stream at its best, where the page fits them to the link in steps (the phones). */
   bestBps?: number;
+  /** The tiles are separate pictures, each drawing its own newest frame (core/separate.ts). */
+  separate?: boolean;
+  /** One picture at a common t, a tile dimmed only when its stream has stopped (core/separate.ts). */
+  dimByArrival?: boolean;
   /** Draw frames on an even schedule, a little later than they arrive (core/pace.ts). */
   paced?: boolean;
   /** The poster drawn where no stream has shown a frame yet. */
