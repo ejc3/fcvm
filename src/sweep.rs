@@ -333,10 +333,15 @@ pub fn open_dir(path: &Path) -> Result<File> {
     .with_context(|| format!("opening {}", path.display()))
 }
 
-fn boot_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|id| id.trim().to_string())
-        .unwrap_or_default()
+/// The boot's id, read once: a start asks at each of its sweeps.
+pub(crate) fn boot_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|id| id.trim().to_string())
+            .unwrap_or_default()
+    })
+    .clone()
 }
 
 /// Nanoseconds since boot, suspend included (`CLOCK_BOOTTIME`).
