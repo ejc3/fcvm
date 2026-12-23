@@ -442,19 +442,18 @@ pub fn hand_staged_dir(staging: &Path, final_dir: &Path) -> Result<()> {
     refused
 }
 
-fn is_chown_refused(error: &anyhow::Error) -> bool {
+/// Whether `error` is a filesystem's refusal to give a file or directory to another owner.
+pub(crate) fn is_chown_refused(error: &anyhow::Error) -> bool {
+    use nix::errno::Errno;
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<nix::errno::Errno>()
-            .is_some_and(|errno| {
-                matches!(
-                    errno,
-                    nix::errno::Errno::EPERM
-                        | nix::errno::Errno::ENOSYS
-                        | nix::errno::Errno::EOPNOTSUPP
-                        | nix::errno::Errno::EINVAL
-                )
-            })
+        let errno = cause.downcast_ref::<Errno>().copied().or_else(|| {
+            let error = cause.downcast_ref::<std::io::Error>()?;
+            error.raw_os_error().map(Errno::from_raw)
+        });
+        matches!(
+            errno,
+            Some(Errno::EPERM | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EINVAL)
+        )
     })
 }
 
@@ -777,6 +776,7 @@ mod tests {
         let mut by_path = Vec::new();
         for file in [
             "src/state/manager.rs",
+            "src/state/held.rs",
             "src/runtime_dir.rs",
             "src/store_buckets.rs",
         ] {

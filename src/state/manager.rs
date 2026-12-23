@@ -1,8 +1,11 @@
 use crate::storage::handover::{write_new_file, STAGED_PREFIX};
 use anyhow::{bail, Context, Result};
-use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{Flock, FlockArg, RenameFlags};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use super::held::{read_at, remove_at, HeldDir};
 use super::types::VmState;
 
 /// The abstract socket name that leases loopback address `ip` (`allocate_loopback_ip`).
@@ -94,54 +97,51 @@ const SWEEP_EVERY: std::time::Duration = crate::sweep::STATE.every;
 /// (`StateManager::index_dir`).
 const INDEX_STAGING_PREFIX: &str = ".index-staging.";
 
-/// Whether `entry` was last changed longer ago than a sweep's interval, so that nobody is still
-/// making it.
-fn is_old(entry: &std::fs::DirEntry) -> bool {
-    entry
-        .metadata()
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > SWEEP_EVERY)
+/// Whether what is at `name` in `dir` was last changed longer ago than a sweep's interval, so
+/// that nobody is still making it.
+fn is_old(dir: &HeldDir, name: &str) -> bool {
+    let Ok(stat) = dir.stat(name) else {
+        return false;
+    };
+    let now = crate::utils::host_clock_now().as_secs();
+    u64::try_from(stat.st_mtime).is_ok_and(|changed| {
+        now.checked_sub(changed)
+            .is_some_and(|age| age > SWEEP_EVERY.as_secs())
+    })
 }
 
-/// Make the directory `dir`, in the state directory or below it, mode 0755 for the owner of the
-/// directory it is in, when this process is root and the owner is not. That is the state
-/// directory's owner, whom every directory below it was made for. It is theirs before it has
-/// its name, and nothing they put at the private name or at `dir` is given away
-/// (`storage::handover::make_dir_for_with`): what is already at `dir` stands as it is, for the
+/// Make the directory `name` in `parent`, the state directory or one below it, mode 0755 for
+/// `parent`'s owner, `heir`, who is not this process. That is the state directory's owner,
+/// whom every directory below it was made for. It is theirs before it has its name, and
+/// nothing they put at the private name or at `name` is given away
+/// (`storage::handover::make_dir_for_with`): what is already at `name` stands as it is, for the
 /// caller to look at.
 ///
-/// False when it is not this function's to make, or could not be made that way (a fuse-pipe
-/// mapped store refuses chown, an NFS client RENAME_NOREPLACE), which is logged. The caller
-/// then makes a plain one: root's, where the owner's next write fails with a clear EACCES.
-fn make_dir_for_owner(dir: &Path) -> bool {
-    use crate::storage::handover::{make_dir_for_with, OwnedDir};
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return false;
-    };
-    let Some(owned) = OwnedDir::open(parent) else {
-        return false;
-    };
+/// An error when it could not be made that way: a fuse-pipe mapped store refuses chown, an NFS
+/// client RENAME_NOREPLACE.
+fn make_dir_for_owner(
+    parent: &HeldDir,
+    name: &str,
+    heir: crate::storage::handover::Heir,
+) -> Result<()> {
+    let path = parent.path().join(name);
     let made = |_staged: &str| {
         #[cfg(all(test, feature = "privileged-tests"))]
-        crate::storage::handover::made_dir_hook::run(&parent.join(_staged));
+        crate::storage::handover::made_dir_hook::run(&parent.path().join(_staged));
     };
-    match make_dir_for_with(&owned.dir, name, dir, owned.heir, Some(0o755), made, || {}) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(
-                dir = %dir.display(),
-                error = %format!("{error:#}"),
-                "cannot make an index directory for the state directory's owner, so it is root's"
-            );
-            false
-        }
-    }
+    crate::storage::handover::make_dir_for_with(
+        parent,
+        name.as_ref(),
+        &path,
+        heir,
+        Some(0o755),
+        made,
+        || {},
+    )
 }
 
-/// Publish the state written at `temp` as `state`, atomically: a reader of `state` gets the
-/// state before this write or the one after it, whole.
+/// Publish the state written at `temp` as `state`, both in `dir`, atomically: a reader of
+/// `state` gets the state before this write or the one after it, whole.
 ///
 /// On tmpfs (`rename_replaces`) that is a rename over the old state: one
 /// directory operation, and nothing to write out.
@@ -165,15 +165,20 @@ fn make_dir_for_owner(dir: &Path) -> bool {
 /// Nothing here is synced: a state is rewritten within seconds for as long as its VM runs,
 /// and no VM outlives a host crash. What a crash can leave is a state file that is empty or
 /// cut short, which the sweep removes once it predates the boot (`cleanup_stale_state`).
-fn publish_state(temp: &Path, state: &Path, rename_replaces: bool) -> std::io::Result<()> {
+fn publish_state(
+    dir: &impl AsFd,
+    temp: &Path,
+    state: &Path,
+    rename_replaces: bool,
+) -> std::io::Result<()> {
     if rename_replaces {
-        return std::fs::rename(temp, state);
+        return Ok(nix::fcntl::renameat(dir, temp, dir, state)?);
     }
-    let exchanged = exchange_or_rename(temp, state, |temp, state| {
-        rename_with_flags(temp, state, libc::RENAME_EXCHANGE)
+    let exchanged = exchange_or_rename(dir, temp, state, || {
+        rename_with_flags(dir, temp, state, RenameFlags::RENAME_EXCHANGE)
     })?;
     if exchanged {
-        if let Err(error) = remove_if_exists(temp) {
+        if let Err(error) = remove_at(dir, temp) {
             tracing::warn!(
                 path = %temp.display(),
                 %error,
@@ -196,11 +201,12 @@ fn rename_replaces(dir: &Path) -> bool {
 /// exchange. `Ok(true)` when the names were exchanged, so `temp` now holds the state that
 /// was replaced. `exchange` is `RENAME_EXCHANGE`; a test passes one that fails.
 fn exchange_or_rename(
+    dir: &impl AsFd,
     temp: &Path,
     state: &Path,
-    exchange: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    exchange: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    match exchange(temp, state) {
+    match exchange() {
         Ok(()) => Ok(true),
         Err(error)
             if matches!(
@@ -211,14 +217,15 @@ fn exchange_or_rename(
                     | Some(libc::EOPNOTSUPP)
             ) =>
         {
-            std::fs::rename(temp, state).map(|()| false)
+            nix::fcntl::renameat(dir, temp, dir, state)?;
+            Ok(false)
         }
         Err(error) => Err(error),
     }
 }
 
-/// Make the claim directory `claim` with its token in it, for the owner of the bucket it is
-/// in when this process is root and the owner is not: they must be able to remove the token
+/// Make the claim directory `claim` in `bucket` with its token in it, for the owner of the
+/// bucket when this process is root and the owner is not: they must be able to remove the token
 /// once this process is gone, as root can remove the owner's. The token is in the claim
 /// before the claim changes hands (`storage::handover::make_dir_with_file`).
 ///
@@ -226,74 +233,55 @@ fn exchange_or_rename(
 /// other process has this PID, start time and vm_id. That, and a link, is removed and the
 /// claim made once more. Nothing that is there is written to, and what cannot be removed
 /// fails the claim.
-fn make_claim_dir(claim: &Path, token: &NameToken, contents: &[u8]) -> std::io::Result<()> {
-    use crate::storage::handover::{make_dir_with_file, OwnedDir};
-    use std::os::fd::AsFd;
-    let bucket = claim.parent().and_then(OwnedDir::open);
-    let (dir, name, heir) = match (&bucket, claim.file_name()) {
-        (Some(bucket), Some(name)) => (bucket.dir.as_fd(), Path::new(name), Some(bucket.heir)),
-        _ => (nix::fcntl::AT_FDCWD, claim, None),
-    };
+fn make_claim_dir(
+    bucket: &HeldDir,
+    claim: &str,
+    token: &NameToken,
+    contents: &[u8],
+) -> std::io::Result<()> {
     let make = || {
-        make_dir_with_file(
-            &dir,
-            name,
-            heir,
+        crate::storage::handover::make_dir_with_file(
+            bucket,
+            Path::new(claim),
+            bucket.heir(),
             Path::new(&token.file_name()),
             contents,
             || {
                 #[cfg(all(test, feature = "privileged-tests"))]
-                crate::storage::handover::made_dir_hook::run(claim);
+                crate::storage::handover::made_dir_hook::run(&bucket.path().join(claim));
             },
         )
     };
     match make() {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            remove_claim_dir(claim);
+            remove_claim_dir(bucket, claim);
             make()
         }
         made => made,
     }
 }
 
-/// Write `contents` to a new file at `path`, mode 0644 whatever the umask, in place of what a
-/// killed writer left there. Whatever is at the name is unlinked, never written to.
-fn write_fresh(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let write = || write_new_file(&nix::fcntl::AT_FDCWD, path, contents).map(drop);
+/// Write `contents` to a new file `name` in `dir`, mode 0644 whatever the umask, in place of
+/// what a killed writer left there. Whatever is at the name is unlinked, never written to.
+fn write_fresh(dir: &HeldDir, name: &str, contents: &[u8]) -> std::io::Result<()> {
+    let write = || write_new_file(dir, Path::new(name), contents).map(drop);
     match write() {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            remove_if_exists(path)?;
+            dir.remove_file(name)?;
             write()
         }
         written => written,
     }
 }
 
-/// `rename(from, to)` that fails with EEXIST instead of replacing what is at `to`.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    rename_with_flags(from, to, libc::RENAME_NOREPLACE)
-}
-
-/// `renameat2(from, to, flags)`.
-fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both are NUL-terminated paths that outlive the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            flags,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+/// `renameat2(dir, from, dir, to, flags)`.
+fn rename_with_flags(
+    dir: &impl AsFd,
+    from: &Path,
+    to: &Path,
+    flags: RenameFlags,
+) -> std::io::Result<()> {
+    Ok(nix::fcntl::renameat2(dir, from, dir, to, flags)?)
 }
 
 /// The token of the VM that holds a name: the one file in the name's slot. Its file name
@@ -342,8 +330,10 @@ fn slot_name(name: &str) -> String {
 /// removed. The undo is a few unlinks and an rmdir, blocking calls made from `drop`, as
 /// the error path made them before.
 struct ClaimUndo {
-    claim: PathBuf,
-    token: PathBuf,
+    bucket: Arc<HeldDir>,
+    claim: String,
+    slot: String,
+    token: String,
     armed: bool,
 }
 
@@ -352,35 +342,30 @@ impl Drop for ClaimUndo {
         if !self.armed {
             return;
         }
-        remove_claim_dir(&self.claim);
-        let _ = remove_if_exists(&self.token);
-        if let Some(slot) = self.token.parent() {
-            let _ = std::fs::remove_dir(slot);
-        }
+        remove_claim_dir(&self.bucket, &self.claim);
+        remove_dir_with(&self.bucket, &self.slot, &self.token);
     }
 }
 
-/// Remove a claim directory and the token in it, which has the claim's own name less
-/// [`CLAIM_PREFIX`]. A link at the claim's name is unlinked and not followed. Best effort:
-/// what a failure leaves names its owner, and the sweep removes it once that process is gone.
-fn remove_claim_dir(claim: &Path) {
-    use nix::fcntl::OFlag;
-    let token = claim
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(CLAIM_PREFIX));
-    let dir = nix::fcntl::open(
-        claim,
-        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    );
-    if let (Some(token), Ok(dir)) = (token, dir) {
-        let _ = nix::unistd::unlinkat(&dir, token, nix::unistd::UnlinkatFlags::NoRemoveDir);
-    }
-    if std::fs::remove_dir(claim).is_err() {
+/// Remove the claim directory `claim` of `bucket` and the token in it, which has the claim's
+/// own name less [`CLAIM_PREFIX`]. A link at the claim's name is unlinked and not followed.
+/// Best effort: what a failure leaves names its owner, and the sweep removes it once that
+/// process is gone.
+fn remove_claim_dir(bucket: &HeldDir, claim: &str) {
+    let token = claim.strip_prefix(CLAIM_PREFIX).unwrap_or_default();
+    if !remove_dir_with(bucket, claim, token) {
         // Not a directory, or one that is not empty, which this leaves.
-        let _ = std::fs::remove_file(claim);
+        let _ = bucket.remove_file(claim);
     }
+}
+
+/// Unlink `file` in the directory `name` of `parent`, then remove that directory, which
+/// succeeds only if it is empty. Whether it is gone.
+fn remove_dir_with(parent: &HeldDir, name: &str, file: &str) -> bool {
+    if let Ok(Some(dir)) = parent.below(name) {
+        let _ = dir.remove_file(file);
+    }
+    parent.remove_dir(name).is_ok()
 }
 
 /// The loopback addresses this process's VMs lease, by vm_id, each an abstract Unix socket
@@ -429,85 +414,99 @@ fn lease_prefix() -> String {
 #[cfg(test)]
 static TEST_LEASE_PREFIX: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The state files' locks, which root and the store's owner both take
-/// ([`crate::utils::open_lock_file_for_all_users`]).
-fn open_lock_file(path: &Path) -> Result<std::fs::File> {
-    Ok(crate::utils::open_lock_file_for_all_users(path)?)
+/// The lock of a state file by its path, for a caller that holds no descriptor of its
+/// directory.
+#[cfg(test)]
+pub(crate) fn lock_state_file(path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
+    lock_state_file_at(&nix::fcntl::AT_FDCWD, path, arg)
 }
 
-pub(crate) fn lock_state_file(path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
-    lock_opened_state_file(path, open_lock_file(path)?, arg)
+/// Lock the state file's lock at `path` in the open directory `dir`, made when missing. Root
+/// and the store's owner both take these locks
+/// ([`crate::utils::open_lock_file_for_all_users`]).
+fn lock_state_file_at(dir: &impl AsFd, path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
+    let file = crate::utils::open_lock_file_for_all_users_at(dir, path)?;
+    lock_opened_state_file(dir, path, file, arg)
+}
+
+/// The device and inode of what is at `path` in `dir` now, a link itself. None when nothing is.
+fn identity_at(dir: &impl AsFd, path: &Path) -> Result<Option<(u64, u64)>> {
+    match nix::sys::stat::fstatat(dir, path, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(std::io::Error::from(errno)).context("reading state lock path identity"),
+    }
+}
+
+/// Lock `file`, which was opened at `path`, waiting when `arg` says so. Returned with the
+/// device and inode that are held.
+fn flock_state_lock(
+    path: &Path,
+    file: std::fs::File,
+    arg: FlockArg,
+) -> Result<(Flock<std::fs::File>, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let guard = match Flock::lock(file, nonblocking(arg)) {
+        Ok(guard) => guard,
+        Err((file, nix::errno::Errno::EWOULDBLOCK)) if nonblocking(arg) != arg => {
+            failpoint::note("lock.wait", path.display());
+            Flock::lock(file, arg)
+                .map_err(|(_, error)| error)
+                .context("acquiring state lock")?
+        }
+        Err((_, error)) => return Err(error).context("acquiring state lock"),
+    };
+    let held = guard
+        .metadata()
+        .context("reading held state lock identity")?;
+    Ok((guard, (held.dev(), held.ino())))
 }
 
 fn lock_opened_state_file(
+    dir: &impl AsFd,
     path: &Path,
     mut file: std::fs::File,
     arg: FlockArg,
 ) -> Result<Flock<std::fs::File>> {
-    use std::os::unix::fs::MetadataExt;
-
     loop {
-        let guard = match Flock::lock(file, nonblocking(arg)) {
-            Ok(guard) => guard,
-            Err((file, nix::errno::Errno::EWOULDBLOCK)) if nonblocking(arg) != arg => {
-                failpoint::note("lock.wait", path.display());
-                Flock::lock(file, arg)
-                    .map_err(|(_, error)| error)
-                    .context("acquiring state lock")?
-            }
-            Err((_, error)) => return Err(error).context("acquiring state lock"),
-        };
-        let held = guard
-            .metadata()
-            .context("reading held state lock identity")?;
-        let current = match std::fs::metadata(path) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("reading state lock path identity"),
-        };
-        if current.is_some_and(|current| current.dev() == held.dev() && current.ino() == held.ino())
-        {
+        let (guard, held) = flock_state_lock(path, file, arg)?;
+        if identity_at(dir, path)? == Some(held) {
             return Ok(guard);
         }
         // Cleanup can unlink a lock after this waiter opened it. No payload
         // may be touched until we hold the inode now published at the path.
         drop(guard);
-        file = open_lock_file(path)?;
+        file = crate::utils::open_lock_file_for_all_users_at(dir, path)?;
     }
 }
 
 /// Lock a state file's existing lock, never creating one. `Ok(None)` when there is no lock
-/// at `path`: every saved state has one until `delete_state` removes it, so its absence
-/// means the state is gone. A reader that created the lock instead would leave a lock for a
-/// deleted state behind.
-fn lock_existing_state_file(path: &Path, arg: FlockArg) -> Result<Option<Flock<std::fs::File>>> {
-    use std::os::unix::fs::MetadataExt;
+/// at `path` in `dir`: every saved state has one until `delete_state` removes it, so its
+/// absence means the state is gone. A reader that created the lock instead would leave a lock
+/// for a deleted state behind.
+fn lock_existing_state_file(
+    dir: &impl AsFd,
+    path: &Path,
+    arg: FlockArg,
+) -> Result<Option<Flock<std::fs::File>>> {
+    use nix::fcntl::OFlag;
+    // An NFS client grants an exclusive lock on a file open for writing only.
+    let access = match nonblocking(arg) {
+        FlockArg::LockExclusiveNonblock => OFlag::O_WRONLY | OFlag::O_NONBLOCK,
+        _ => OFlag::O_RDONLY,
+    };
+    let flags = access | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     loop {
-        let file = match std::fs::OpenOptions::new().read(true).open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("opening state lock"),
+        let file = match nix::fcntl::openat(dir, path, flags, nix::sys::stat::Mode::empty()) {
+            Ok(file) => file.into(),
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(errno) => return Err(std::io::Error::from(errno)).context("opening state lock"),
         };
-        let guard = match Flock::lock(file, nonblocking(arg)) {
-            Ok(guard) => guard,
-            Err((file, nix::errno::Errno::EWOULDBLOCK)) if nonblocking(arg) != arg => {
-                failpoint::note("lock.wait", path.display());
-                Flock::lock(file, arg)
-                    .map_err(|(_, error)| error)
-                    .context("acquiring state lock")?
-            }
-            Err((_, error)) => return Err(error).context("acquiring state lock"),
-        };
-        let held = guard
-            .metadata()
-            .context("reading held state lock identity")?;
-        match std::fs::metadata(path) {
-            Ok(current) if current.dev() == held.dev() && current.ino() == held.ino() => {
-                return Ok(Some(guard))
-            }
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("reading state lock path identity"),
+        let (guard, held) = flock_state_lock(path, file, arg)?;
+        match identity_at(dir, path)? {
+            Some(current) if current == held => return Ok(Some(guard)),
+            Some(_) => continue,
+            None => return Ok(None),
         }
     }
 }
@@ -551,9 +550,9 @@ struct Published {
 }
 
 impl Published {
-    /// The flags of the state file at `path`; None when there is none or it does not parse.
-    fn read(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    /// The flags of the state file `name` in `dir`; None when there is none or it does not parse.
+    fn read(dir: &HeldDir, name: &str) -> Option<Self> {
+        serde_json::from_str(&dir.read_to_string(name).ok()?).ok()
     }
 
     /// What `state` says of itself, to carry over a write of it.
@@ -676,11 +675,16 @@ fn boot_time() -> Option<std::time::SystemTime> {
 /// Whether `path` was last written before this boot. No VM outlives a boot, so a state
 /// file that old belongs to none that is running. False when either time cannot be read.
 pub(crate) fn written_before_this_boot(path: &Path) -> bool {
-    match (
-        std::fs::metadata(path).and_then(|metadata| metadata.modified()),
-        boot_time(),
-    ) {
-        (Ok(modified), Some(boot)) => modified < boot,
+    written_before_this_boot_at(&nix::fcntl::AT_FDCWD, path)
+}
+
+/// [`written_before_this_boot`] of `path` in the open directory `dir`.
+fn written_before_this_boot_at(dir: &impl AsFd, path: &Path) -> bool {
+    let written = nix::sys::stat::fstatat(dir, path, nix::fcntl::AtFlags::empty());
+    match (written, boot_time()) {
+        (Ok(stat), Some(boot)) => boot
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|boot| stat.st_mtime < boot.as_secs() as i64),
         _ => false,
     }
 }
@@ -757,20 +761,27 @@ fn flock_holder_in(locks: &str, inode: u64) -> Option<u32> {
 /// and not left to the umask of whichever user wrote it first. It is the one file on the
 /// state path that is synced: it is written once per store, and an empty marker after a
 /// host crash would have every command refuse the store until someone removed it.
-fn write_layout_marker(state_dir: &Path) -> std::io::Result<()> {
-    let temp = state_dir.join(format!(
+fn write_layout_marker(state_dir: &HeldDir) -> std::io::Result<()> {
+    let temp = format!(
         "{INDEX_STAGING_PREFIX}{LAYOUT_FILE}.{}",
         uuid::Uuid::new_v4()
-    ));
+    );
     let written = (|| {
         let marker = format!("{LAYOUT}\n");
-        let file = write_new_file(&nix::fcntl::AT_FDCWD, &temp, marker.as_bytes())?;
+        let file = write_new_file(state_dir, Path::new(&temp), marker.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temp, state_dir.join(LAYOUT_FILE))?;
-        std::fs::File::open(state_dir)?.sync_all()
+        nix::fcntl::renameat(state_dir, temp.as_str(), state_dir, LAYOUT_FILE)?;
+        // The descriptor held can be `O_PATH`, which cannot be synced.
+        let listed = nix::fcntl::openat(
+            state_dir,
+            ".",
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        std::fs::File::from(listed).sync_all()
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = state_dir.remove_file(&temp);
     }
     written
 }
@@ -788,7 +799,7 @@ fn write_layout_marker(state_dir: &Path) -> std::io::Result<()> {
 /// - `names/<b>`: a token whose process is gone, then its slot when that left it empty;
 ///   a claim directory of a process that is gone.
 /// - `pids/<b>`: an entry whose VM has no state that is running.
-fn remove_what_layout_2_left(buckets: &[PathBuf]) {
+fn remove_what_layout_2_left(state_dir: &HeldDir, buckets: &[LayoutBucket]) {
     let live = |pid: &str, start: Option<&str>| {
         let Ok(pid) = pid.parse::<u32>() else {
             return true;
@@ -802,7 +813,7 @@ fn remove_what_layout_2_left(buckets: &[PathBuf]) {
     };
     // A token or claim name: `<pid>.<start time>.<vm_id>`, with `.claim.` before a claim's.
     let token_is_live = |name: &str| {
-        let mut parts = name.trim_start_matches(".claim.").splitn(3, '.');
+        let mut parts = name.trim_start_matches(CLAIM_PREFIX).splitn(3, '.');
         match (parts.next(), parts.next()) {
             (Some(pid), Some(start)) => live(pid, Some(start)),
             _ => true,
@@ -810,89 +821,104 @@ fn remove_what_layout_2_left(buckets: &[PathBuf]) {
     };
     let state_is_running = |vm_id: &str| {
         let bucket = &crate::store_buckets::name(vm_id)[..1];
-        let parent = buckets.iter().find_map(|path| {
-            (path.parent()?.file_name()? == VMS_DIR).then(|| path.parent().unwrap().to_path_buf())
-        });
-        let Some(vms) = parent else {
-            return false;
-        };
-        !matches!(
-            older_state_running(&vms.join(bucket).join(format!("{vm_id}.json"))),
-            Ok(None)
-        )
+        match state_dir.below(&format!("{VMS_DIR}/{bucket}")) {
+            Ok(Some(vms)) => !matches!(
+                older_state_running(&vms, Path::new(&format!("{vm_id}.json")), vms.path()),
+                Ok(None)
+            ),
+            Ok(None) => false,
+            Err(_) => true,
+        }
     };
-    for bucket in buckets {
-        let Some(family) = bucket.parent().and_then(|family| family.file_name()) else {
+    for (family, bucket_name) in buckets {
+        let Ok(Some(family_dir)) = state_dir.below(family) else {
             continue;
         };
-        let Ok(entries) = std::fs::read_dir(bucket) else {
+        let Ok(Some(bucket)) = family_dir.below(bucket_name) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let Ok(names) = bucket.names() else {
+            continue;
+        };
+        for name in names {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            if family == VMS_DIR {
+            if *family == VMS_DIR {
                 if let Some(vm_id) = name.strip_suffix(".json") {
-                    if matches!(older_state_running(&path), Ok(None)) {
-                        let _ = remove_if_exists(&path);
-                        let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.tmp")));
-                        let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.lock")));
+                    if matches!(
+                        older_state_running(&bucket, Path::new(name), bucket.path()),
+                        Ok(None)
+                    ) {
+                        let _ = bucket.remove_file(name);
+                        let _ = bucket.remove_file(&format!("{vm_id}.json.tmp"));
+                        let _ = bucket.remove_file(&format!("{vm_id}.json.lock"));
                     }
                 } else if let Some(vm_id) = name.strip_suffix(".json.lock") {
-                    let state = bucket.join(format!("{vm_id}.json"));
                     // The lock now at the path: one another converter unlinked can be
                     // held here while a launch saves under its replacement.
-                    if let Ok(Some(_held)) =
-                        lock_existing_state_file(&path, FlockArg::LockExclusiveNonblock)
-                    {
-                        if std::fs::symlink_metadata(&state).is_err() {
-                            let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.tmp")));
-                            let _ = remove_if_exists(&path);
+                    if let Ok(Some(_held)) = lock_existing_state_file(
+                        &bucket,
+                        Path::new(name),
+                        FlockArg::LockExclusiveNonblock,
+                    ) {
+                        if !bucket.exists(&format!("{vm_id}.json")) {
+                            let _ = bucket.remove_file(&format!("{vm_id}.json.tmp"));
+                            let _ = bucket.remove_file(name);
                         }
                     }
                 }
-            } else if family == NAMES_DIR {
-                if name.starts_with(".claim.") {
-                    if !token_is_live(&name) {
-                        let _ = std::fs::remove_dir_all(&path);
+            } else if *family == NAMES_DIR {
+                if name.starts_with(CLAIM_PREFIX) {
+                    if !token_is_live(name) {
+                        remove_claim_dir(&bucket, name);
                     }
                     continue;
                 }
-                let Ok(tokens) = std::fs::read_dir(&path) else {
-                    continue;
-                };
-                for token in tokens.flatten() {
-                    if token
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| !token_is_live(name))
-                    {
-                        let _ = remove_if_exists(&token.path());
-                    }
-                }
-                let _ = std::fs::remove_dir(&path);
-            } else if family == PIDS_DIR {
+                let _ = remove_tokens(&bucket, name, |token| !token_is_live(token));
+            } else if *family == PIDS_DIR {
                 let vm_id = name.split_once('.').map(|(_, vm_id)| vm_id);
                 if vm_id.is_some_and(|vm_id| !state_is_running(vm_id)) {
-                    let _ = remove_if_exists(&path);
+                    let _ = bucket.remove_file(name);
                 }
             }
         }
-        let _ = std::fs::remove_dir(bucket);
+        let _ = family_dir.remove_dir(bucket_name);
     }
 }
 
-/// Whether the VM of `path`, a state of an older layout, is running: `Some` with its name
+/// Unlink every token of the name slot `slot` in `bucket` that `goes` says of, by its own
+/// name, then remove the slot if that left it empty. A failure other than a token already
+/// gone is passed to the caller, after the rest was tried.
+fn remove_tokens(bucket: &HeldDir, slot: &str, goes: impl Fn(&str) -> bool) -> std::io::Result<()> {
+    let (dir, tokens) = bucket.list(slot)?;
+    let mut removed = Ok(());
+    for token in tokens {
+        if token.to_str().is_some_and(&goes) {
+            removed = removed.and(remove_at(&dir, Path::new(&token)));
+        }
+    }
+    // Fails while a token is in it.
+    let _ = bucket.remove_dir(slot);
+    removed
+}
+
+/// A bucket of layout 2: its family (`VMS_DIR`, `NAMES_DIR` or `PIDS_DIR`) and its name.
+type LayoutBucket = (&'static str, String);
+
+/// Whether the VM of the state `name` in `dir`, of an older layout, is running (`at` is the
+/// path of `dir`, for the errors): `Some` with its name
 /// and PID when it is, `None` when it is not or the file is gone, and an error when that
 /// cannot be told.
-fn older_state_running(path: &Path) -> Result<Option<String>> {
+fn older_state_running(dir: &impl AsFd, name: &Path, at: &Path) -> Result<Option<String>> {
+    let path = &at.join(name);
     // A state whose liveness cannot be established is not skipped: a running older VM's
     // state is whole, so a file that cannot be read or parsed is either a leftover of a
     // host crash (written before this boot) or a state this build must not convert over.
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let text = match read_at(dir, name) {
+        Ok(text) => text,
+        // Not text, so not a state that parses.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => String::new(),
         // Removed between the scan and this read: its VM has finished.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -905,9 +931,9 @@ fn older_state_running(path: &Path) -> Result<Option<String>> {
             })
         }
     };
-    let state = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    let state = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(state) => state,
-        Err(_) if written_before_this_boot(path) => return Ok(None),
+        Err(_) if written_before_this_boot_at(dir, name) => return Ok(None),
         Err(error) => bail!(
             "{}, a state of an older fcvm, does not parse ({error}), so whether its VM is \
              running is not known and this store is not converted. When no fcvm VM is \
@@ -959,7 +985,7 @@ struct LayoutScan {
     /// as itself, which `refuse_other_layouts` then cannot read and so takes for running.
     layout_2_states: Vec<PathBuf>,
     /// Layout 2: its buckets of `vms/`, `names/` and `pids/` that are there.
-    layout_2_buckets: Vec<PathBuf>,
+    layout_2_buckets: Vec<LayoutBucket>,
     /// Layout 3: the states in `vms/` of a store marked `3`, and a bucket that cannot be
     /// listed, which `refuse_other_layouts` then takes for running.
     layout_3_states: Vec<PathBuf>,
@@ -1024,6 +1050,121 @@ impl StateWatch {
     }
 }
 
+/// A bucket a manager holds open: its kind, its name and the directory.
+type KeptBucket = (&'static str, String, Arc<HeldDir>);
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// One VM's files in its bucket, which is held open.
+struct VmFiles {
+    bucket: Arc<HeldDir>,
+    state: String,
+    temp: String,
+    lock: String,
+}
+
+impl VmFiles {
+    fn new(bucket: Arc<HeldDir>, vm_id: &str) -> Self {
+        Self {
+            bucket,
+            state: format!("{vm_id}.json"),
+            temp: format!("{vm_id}.json.tmp"),
+            lock: format!("{vm_id}.json.lock"),
+        }
+    }
+
+    /// The state's path, for messages.
+    fn path(&self) -> PathBuf {
+        self.bucket.path().join(&self.state)
+    }
+
+    /// Take the VM's lock, made when missing.
+    fn lock(&self, arg: FlockArg) -> Result<Flock<std::fs::File>> {
+        lock_state_file_at(&self.bucket, Path::new(&self.lock), arg)
+    }
+
+    /// Write `json` as the VM's state, whole (`publish_state`), under its lock. The file is
+    /// world-readable, so that non-root can list VMs.
+    fn write(&self, json: &str, rename_replaces: bool) -> Result<()> {
+        write_fresh(&self.bucket, &self.temp, json.as_bytes())
+            .context("writing temp state file")?;
+        publish_state(
+            &self.bucket,
+            Path::new(&self.temp),
+            Path::new(&self.state),
+            rename_replaces,
+        )
+        .context("renaming temp state file")
+    }
+
+    /// Remove the VM's state, its temporary file and its lock, under that lock, which goes
+    /// last: if a payload stays, so does its lock, for a later sweep.
+    fn remove_all(&self) -> std::io::Result<()> {
+        [&self.state, &self.temp, &self.lock]
+            .into_iter()
+            .try_for_each(|name| self.bucket.remove_file(name))
+    }
+}
+
+/// Remove the state of `files` if the process it names is gone, with its lock and temporary
+/// file, and a temporary file with no state. `None` when that could not be told, or the state
+/// is locked: it stays. Otherwise whether it was removed.
+fn sweep_state(files: &VmFiles) -> Option<bool> {
+    let _guard = match files.lock(FlockArg::LockExclusiveNonblock) {
+        Ok(guard) => guard,
+        Err(error) => {
+            if error.downcast_ref::<nix::errno::Errno>() != Some(&nix::errno::Errno::EWOULDBLOCK) {
+                tracing::warn!(path = %files.path().display(), %error, "cleanup_stale_state: lock failed");
+            }
+            return None;
+        }
+    };
+    // Read identity only after acquiring the writer's lock. A missing
+    // sibling makes a temp orphaned; an unreadable sibling proves nothing.
+    let stale = match files.bucket.read_to_string(&files.state) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return None,
+        Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+            // Empty or cut short: a host crash caught a write. One written
+            // before this boot belongs to no running VM and goes, with its
+            // lock and temporary file here and its PID entry in the index
+            // sweep. A younger one may be a VM's and stays.
+            Err(_) => {
+                if !written_before_this_boot_at(&files.bucket, Path::new(&files.state)) {
+                    return None;
+                }
+                true
+            }
+            Ok(state) => {
+                let pid = state.get("pid").and_then(|p| p.as_u64())?;
+                let pid = u32::try_from(pid).ok()?;
+                let exists = Path::new(&format!("/proc/{pid}")).try_exists().ok()?;
+                let replaced = state
+                    .get("pid_start_time")
+                    .and_then(|t| t.as_u64())
+                    .zip(process_start_time(pid))
+                    .is_some_and(|(recorded, current)| recorded != current);
+                !exists || replaced
+            }
+        },
+    };
+    if !stale {
+        return Some(false);
+    }
+    // The guard is kept through the final unlink.
+    match files.remove_all() {
+        Ok(()) => Some(true),
+        Err(error) => {
+            tracing::warn!(path = %files.path().display(), %error, "cleanup_stale_state: removal failed");
+            Some(false)
+        }
+    }
+}
+
 /// Manages VM state persistence
 ///
 /// PID Tracking Note:
@@ -1047,6 +1188,16 @@ pub struct StateManager {
     /// Whether a state is replaced by a plain rename here (`rename_replaces`), read at the
     /// first write.
     rename_replaces: std::sync::OnceLock<bool>,
+    /// The state directory, held open from its first use after the layout check
+    /// (`StateManager::held`).
+    held: std::sync::OnceLock<Arc<HeldDir>>,
+    /// The bucket each kind was last used in, held open (`StateManager::bucket`). A start
+    /// works in one bucket of each, so it opens each once; one per kind is kept, so a manager
+    /// that goes through many VMs holds no more.
+    buckets: std::sync::Mutex<Vec<KeptBucket>>,
+    /// Set once the state directory's filesystem has refused to give a directory to its owner
+    /// (`StateManager::shared_dir`): the next one is not tried.
+    refuses_owner: std::sync::atomic::AtomicBool,
 }
 
 /// The most threads a listing reads on.
@@ -1150,7 +1301,75 @@ impl StateManager {
             layout_readable: std::sync::OnceLock::new(),
             layout_written: std::sync::OnceLock::new(),
             rename_replaces: std::sync::OnceLock::new(),
+            held: std::sync::OnceLock::new(),
+            buckets: std::sync::Mutex::new(Vec::new()),
+            refuses_owner: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The state directory, held open. Opened once; until this manager knows which directory
+    /// the store is bound to, every call opens it again. NotFound when there is none yet.
+    fn held(&self) -> std::io::Result<Arc<HeldDir>> {
+        if let Some(held) = self.held.get() {
+            return Ok(held.clone());
+        }
+        Ok(self.hold(HeldDir::open(self.dir())?))
+    }
+
+    /// Keep `held`, the state directory just opened, for [`Self::held`].
+    fn hold(&self, held: HeldDir) -> Arc<HeldDir> {
+        let held = Arc::new(held);
+        if !self.of_store || self.bound_dir.get().is_some() {
+            let _ = self.held.set(held.clone());
+        }
+        held
+    }
+
+    /// The bucket `bucket` of `kind` (`VMS_DIR`, `NAMES_DIR` or `PIDS_DIR`), held open and
+    /// looked at ([`Self::look_below`]). `None` when there is none, which is also so when
+    /// there is no state directory.
+    fn bucket(&self, kind: &'static str, bucket: &str) -> Result<Option<Arc<HeldDir>>> {
+        let known = |(of, name, _): &&KeptBucket| *of == kind && name == bucket;
+        if let Some((.., held)) = self.kept_buckets().iter().find(known) {
+            return Ok(Some(held.clone()));
+        }
+        let state_dir = match self.held() {
+            Ok(held) => held,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("opening {}", self.dir().display()))
+            }
+        };
+        let held = self.look_below(&state_dir, &format!("{kind}/{bucket}"))?;
+        Ok(held.map(|held| self.keep_bucket(kind, bucket, held)))
+    }
+
+    /// Keep `held`, the bucket `bucket` of `kind` just opened, for [`Self::bucket`].
+    fn keep_bucket(&self, kind: &'static str, bucket: &str, held: HeldDir) -> Arc<HeldDir> {
+        let held = Arc::new(held);
+        let mut buckets = self.kept_buckets();
+        buckets.retain(|(of, ..)| *of != kind);
+        buckets.push((kind, bucket.to_string(), held.clone()));
+        held
+    }
+
+    fn kept_buckets(&self) -> std::sync::MutexGuard<'_, Vec<KeptBucket>> {
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// [`Self::bucket`], made when missing along with `kind` itself.
+    fn bucket_to_write(&self, kind: &'static str, bucket: &str) -> Result<Arc<HeldDir>> {
+        if let Some(held) = self.bucket(kind, bucket)? {
+            return Ok(held);
+        }
+        let state_dir = self
+            .held()
+            .with_context(|| format!("opening {}", self.dir().display()))?;
+        let kind_dir = self.shared_dir(&state_dir, kind)?;
+        let held = self.shared_dir(&kind_dir, bucket)?;
+        Ok(self.keep_bucket(kind, bucket, held))
     }
 
     /// The state directory: the one given, except that the manager of this process's own
@@ -1159,11 +1378,6 @@ impl StateManager {
     /// first writer chose another place (`crate::runtime_dir::bind`).
     fn dir(&self) -> &Path {
         self.bound_dir.get().unwrap_or(&self.state_dir)
-    }
-
-    /// Publish the state written at `temp` as `state` (`publish_state`).
-    fn publish(&self, temp: &Path, state: &Path) -> std::io::Result<()> {
-        publish_state(temp, state, self.on_tmpfs())
     }
 
     /// Whether the states are on tmpfs (`rename_replaces`), where no write waits for a disk.
@@ -1199,12 +1413,20 @@ impl StateManager {
         self.dir().join(VMS_DIR).join(bucket_of(vm_id))
     }
 
+    /// The bucket of VM `vm_id`, held open, and its files' names there. `None` when no VM of
+    /// that bucket was ever saved.
+    fn vm_files(&self, vm_id: &str) -> Result<Option<VmFiles>> {
+        let bucket = self.bucket(VMS_DIR, &bucket_of(vm_id))?;
+        Ok(bucket.map(|bucket| VmFiles::new(bucket, vm_id)))
+    }
+
     /// Where VM `vm_id`'s state file is, whether or not it exists. For a caller that
     /// watches the file; everything else goes through `load_state` and `update_state`.
     pub fn state_file(&self, vm_id: &str) -> PathBuf {
         self.vm_bucket(vm_id).join(format!("{vm_id}.json"))
     }
 
+    #[cfg(test)]
     fn temp_file(&self, vm_id: &str) -> PathBuf {
         self.vm_bucket(vm_id).join(format!("{vm_id}.json.tmp"))
     }
@@ -1234,8 +1456,8 @@ impl StateManager {
     /// refuses the store while it runs. Its buckets of `names/` and `pids/` are looked up
     /// only when there is something of layout 2 to convert.
     fn scan_layout(&self) -> Result<Option<LayoutScan>> {
-        let entries = match std::fs::read_dir(self.dir()) {
-            Ok(entries) => entries,
+        let (held, names) = match HeldDir::open_and_list(self.dir()) {
+            Ok((held, names)) => (self.hold(held), names),
             // Nothing was ever written here; the first write makes it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -1245,43 +1467,45 @@ impl StateManager {
             }
         };
         let mut scan = LayoutScan::default();
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
+        for name in names {
+            let Ok(name) = name.into_string() else {
                 continue;
             };
+            let path = self.dir().join(&name);
             if name == LAYOUT_FILE {
-                let marker = std::fs::read_to_string(entry.path()).with_context(|| {
-                    format!("reading the layout marker {}", entry.path().display())
-                })?;
+                let marker = held
+                    .read_to_string(&name)
+                    .with_context(|| format!("reading the layout marker {}", path.display()))?;
                 scan.marker = Some(marker);
             } else if name.ends_with(".json") {
-                scan.old_states.push(entry.path());
+                scan.old_states.push(path);
             } else if name.ends_with(".json.lock") || name.ends_with(".json.tmp") {
-                scan.old_files.push(entry.path());
+                scan.old_files.push(path);
             } else if name == "name" || name == "pid" {
-                scan.old_dirs.push(entry.path());
+                scan.old_dirs.push(path);
             }
         }
         // Only "no such file" means a bucket is absent: any other error could hide a
         // layout 2 VM from the refusal, and the launch would then mark the store converted.
-        let layout_2_buckets = |kind: &str| -> Result<Vec<PathBuf>> {
+        let layout_2_buckets = |kind: &'static str| -> Result<Vec<LayoutBucket>> {
             let mut found = Vec::new();
             for bucket in LAYOUT_2_BUCKETS.chars() {
-                let bucket = self.dir().join(kind).join(bucket.to_string());
-                match std::fs::symlink_metadata(&bucket) {
-                    Ok(_) => found.push(bucket),
+                match held.stat(&format!("{kind}/{bucket}")) {
+                    Ok(_) => found.push((kind, bucket.to_string())),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
+                        let bucket = self.dir().join(kind).join(bucket.to_string());
                         return Err(error).with_context(|| {
                             format!("looking for the layout 2 bucket {}", bucket.display())
-                        })
+                        });
                     }
                 }
             }
             Ok(found)
         };
         let vms = layout_2_buckets(VMS_DIR)?;
-        for bucket in &vms {
+        for (kind, bucket) in &vms {
+            let bucket = &self.dir().join(kind).join(bucket);
             match std::fs::read_dir(bucket) {
                 Ok(entries) => {
                     for entry in entries {
@@ -1389,7 +1613,7 @@ impl StateManager {
             .chain(&scan.layout_2_states)
             .chain(&scan.layout_3_states)
         {
-            if let Some(vm) = older_state_running(path)? {
+            if let Some(vm) = older_state_running(&nix::fcntl::AT_FDCWD, path, Path::new(""))? {
                 running.push(vm);
             }
         }
@@ -1485,7 +1709,8 @@ impl StateManager {
             self.refuse_other_layouts(&scan)?;
         }
         if scan.marked() != Some(LAYOUT) {
-            write_layout_marker(self.dir())
+            self.held()
+                .and_then(|state_dir| write_layout_marker(&state_dir))
                 .with_context(|| format!("marking the layout of {}", self.dir().display()))?;
         }
         if scan.has_old_entries() {
@@ -1493,7 +1718,10 @@ impl StateManager {
                 remove_if_exists(path)
                     .with_context(|| format!("removing {} of an older layout", path.display()))?;
             }
-            remove_what_layout_2_left(&scan.layout_2_buckets);
+            let state_dir = self
+                .held()
+                .with_context(|| format!("opening {}", self.dir().display()))?;
+            remove_what_layout_2_left(&state_dir, &scan.layout_2_buckets);
             for path in &scan.old_dirs {
                 match std::fs::remove_dir_all(path) {
                     // Another converter of this build removed it at the same time.
@@ -1520,7 +1748,8 @@ impl StateManager {
     async fn lock_old_names(&self) -> Result<Flock<std::fs::File>> {
         let path = self.dir().join("names.lock");
         let try_lock = |path: &Path| -> Result<Option<Flock<std::fs::File>>> {
-            let file = open_lock_file(path).context("opening the older layout's name lock")?;
+            let file = crate::utils::open_lock_file_for_all_users(path)
+                .context("opening the older layout's name lock")?;
             match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
                 Ok(lock) => Ok(Some(lock)),
                 Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(None),
@@ -1600,11 +1829,10 @@ impl StateManager {
             "save_state: starting save"
         );
 
-        self.bucket_dir(VMS_DIR, &bucket_of(&state.vm_id))
+        let bucket = self
+            .bucket_to_write(VMS_DIR, &bucket_of(&state.vm_id))
             .context("making the VM's state bucket")?;
-        let state_file = self.state_file(&state.vm_id);
-        let temp_file = self.temp_file(&state.vm_id);
-        let lock_file = self.lock_file(&state.vm_id);
+        let files = VmFiles::new(bucket, &state.vm_id);
 
         // Acquire exclusive lock (blocks if another process has lock).
         // NOTE: Flock::lock() is technically blocking I/O in an async context, but
@@ -1612,11 +1840,12 @@ impl StateManager {
         // process writes its own state file). Using spawn_blocking would add more
         // overhead than the lock itself. If contention becomes an issue, switch to
         // FlockArg::LockExclusiveNonblock with retry + tokio::task::yield_now().
-        let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
+        let flock = files
+            .lock(FlockArg::LockExclusive)
             .context("acquiring exclusive lock on state file")?;
 
         // Now we have exclusive access, perform the write
-        let result = (|| {
+        let result = (|| -> Result<()> {
             // Update last_updated timestamp before saving
             let mut state = state.clone();
             state.last_updated = jiff::Timestamp::now();
@@ -1625,18 +1854,13 @@ impl StateManager {
             state.pid_start_time = state.pid.and_then(process_start_time);
             // What this process has published stays published: a save from a copy made
             // before the publication must not take it back (`Published`).
-            if let Some(published) = Published::read(&state_file) {
+            if let Some(published) = Published::read(&files.bucket, &files.state) {
                 published.keep(&mut state);
             }
 
             let state_json = serde_json::to_string_pretty(&state)?;
 
-            // Written to a temporary file first, world-readable, so non-root can list VMs.
-            write_fresh(&temp_file, state_json.as_bytes()).context("writing temp state file")?;
-
-            // Published whole (`publish_state`).
-            self.publish(&temp_file, &state_file)
-                .context("renaming temp state file")?;
+            files.write(&state_json, self.on_tmpfs())?;
 
             // The state is published; the index only speeds up `load_state_by_pid`, which
             // scans when it finds nothing, so a failure to index is logged and the save
@@ -1655,7 +1879,7 @@ impl StateManager {
             tracing::debug!(
                 vm_id = %state.vm_id,
                 pid = ?state.pid,
-                path = %state_file.display(),
+                path = %files.path().display(),
                 "save_state: successfully saved state"
             );
 
@@ -1750,19 +1974,21 @@ impl StateManager {
             vm_id: vm_state.vm_id.clone(),
         };
         let bucket = self
-            .bucket_dir(NAMES_DIR, &bucket_of(&name))
+            .bucket_to_write(NAMES_DIR, &bucket_of(&name))
             .context("making the name's bucket")?;
-        let slot = bucket.join(slot_name(&name));
-        let claim = bucket.join(format!("{CLAIM_PREFIX}{}", token.file_name()));
+        let slot = slot_name(&name);
+        let claim = format!("{CLAIM_PREFIX}{}", token.file_name());
 
         // From here until the state is published, an error return or a drop of this future
         // gives back what the claim made.
         let mut undo = ClaimUndo {
+            bucket: bucket.clone(),
             claim: claim.clone(),
-            token: slot.join(token.file_name()),
+            slot: slot.clone(),
+            token: token.file_name(),
             armed: true,
         };
-        self.rename_claim_onto_slot(&name, &token, &claim, &slot, before_rename)?;
+        self.rename_claim_onto_slot(&name, &token, &bucket, &claim, &slot, before_rename)?;
         after_rename();
 
         vm_state.pid = Some(pid);
@@ -1776,63 +2002,62 @@ impl StateManager {
         Ok(())
     }
 
-    /// Build `claim` with `token` in it and rename it onto `slot`, removing a dead holder
-    /// first. `Ok` means `slot` holds `token`.
+    /// Build `claim` with `token` in it and rename it onto `slot`, both in `bucket`,
+    /// removing a dead holder first. `Ok` means `slot` holds `token`.
     fn rename_claim_onto_slot(
         &self,
         name: &str,
         token: &NameToken,
-        claim: &Path,
-        slot: &Path,
+        bucket: &HeldDir,
+        claim: &str,
+        slot: &str,
         before_rename: impl FnOnce(),
     ) -> Result<()> {
+        let slot_path = || bucket.path().join(slot).display().to_string();
         let content = serde_json::json!({
             "name": name,
             "vm_id": token.vm_id,
             "pid": token.pid,
             "pid_start_time": token.start,
         });
-        make_claim_dir(claim, token, &serde_json::to_vec(&content)?)
-            .with_context(|| format!("making the claim directory {}", claim.display()))?;
+        make_claim_dir(bucket, claim, token, &serde_json::to_vec(&content)?).with_context(
+            || {
+                let claim = bucket.path().join(claim);
+                format!("making the claim directory {}", claim.display())
+            },
+        )?;
         before_rename();
 
         for _ in 0..CLAIM_ATTEMPTS {
-            match std::fs::rename(claim, slot) {
+            match nix::fcntl::renameat(bucket, claim, bucket, slot) {
                 Ok(()) => return Ok(()),
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
-                    ) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("renaming the claim onto the name slot {}", slot.display())
+                Err(nix::errno::Errno::ENOTEMPTY | nix::errno::Errno::EEXIST) => {}
+                Err(errno) => {
+                    return Err(std::io::Error::from(errno)).with_context(|| {
+                        format!("renaming the claim onto the name slot {}", slot_path())
                     })
                 }
             }
-            let holders: Vec<std::ffi::OsString> = match std::fs::read_dir(slot) {
-                Ok(entries) => entries
-                    .map(|entry| entry.map(|entry| entry.file_name()))
-                    .collect::<std::io::Result<_>>()
-                    .with_context(|| format!("reading the name slot {}", slot.display()))?,
+            let (slot_dir, holders) = match bucket.list(slot) {
+                Ok(listed) => listed,
                 // Released between the rename and this read.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(error)
-                        .with_context(|| format!("reading the name slot {}", slot.display()))
+                        .with_context(|| format!("reading the name slot {}", slot_path()))
                 }
             };
             for file_name in holders {
                 let Some(holder) = file_name.to_str().and_then(NameToken::parse) else {
                     bail!(
                         "the name slot {} holds {:?}, which is not a name token",
-                        slot.display(),
+                        slot_path(),
                         file_name
                     );
                 };
                 if holder == *token {
                     // An earlier attempt of this claim already holds the slot.
-                    remove_claim_dir(claim);
+                    remove_claim_dir(bucket, claim);
                     return Ok(());
                 }
                 if holder.vm_id != token.vm_id {
@@ -1883,7 +2108,7 @@ impl StateManager {
                 }
                 // A dead holder's token, or this VM's own from another process of it. By
                 // its own name: a token put there since has another.
-                remove_if_exists(&slot.join(&file_name)).with_context(|| {
+                remove_at(&slot_dir, Path::new(&file_name)).with_context(|| {
                     format!("removing the name token of exited VM {}", holder.vm_id)
                 })?;
             }
@@ -1903,49 +2128,33 @@ impl StateManager {
         let Some(name) = state.name.as_deref() else {
             return;
         };
-        let slot = self.name_slot(name);
-        let Ok(tokens) = std::fs::read_dir(&slot) else {
+        let Ok(Some(bucket)) = self.bucket(NAMES_DIR, &bucket_of(name)) else {
             return;
         };
-        for token in tokens.flatten() {
-            let mine = token
-                .file_name()
-                .to_str()
-                .and_then(NameToken::parse)
-                .is_some_and(|token| token.vm_id == state.vm_id);
-            if mine {
-                if let Err(error) = remove_if_exists(&token.path()) {
-                    tracing::warn!(
-                        vm_id = %state.vm_id,
-                        slot = %slot.display(),
-                        %error,
-                        "cannot remove the VM's name token; the sweep removes it once its \
-                         owner is gone"
-                    );
-                }
-            }
+        let mine =
+            |token: &str| NameToken::parse(token).is_some_and(|token| token.vm_id == state.vm_id);
+        match remove_tokens(&bucket, &slot_name(name), mine) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                vm_id = %state.vm_id,
+                slot = %self.name_slot(name).display(),
+                %error,
+                "cannot remove the VM's name token; the sweep removes it once its owner is gone"
+            ),
+            _ => {}
         }
-        let _ = std::fs::remove_dir(&slot);
-    }
-
-    /// The PID index entry of VM `vm_id`, owned by process `pid`.
-    fn pid_entry(&self, pid: u32, vm_id: &str) -> PathBuf {
-        self.dir()
-            .join(PIDS_DIR)
-            .join(bucket_of(&pid.to_string()))
-            .join(format!("{pid}.{vm_id}"))
     }
 
     /// Enter VM `vm_id` of process `pid` in the PID index. An entry that exists is never
     /// reopened: it may be another user's file.
     fn enter_pid_index(&self, pid: u32, vm_id: &str) -> Result<()> {
-        let entry = self.pid_entry(pid, vm_id);
-        self.bucket_dir(PIDS_DIR, &bucket_of(&pid.to_string()))?;
-        if std::fs::symlink_metadata(&entry).is_err() {
-            match write_new_file(&nix::fcntl::AT_FDCWD, &entry, b"") {
+        let bucket = self.bucket_to_write(PIDS_DIR, &bucket_of(&pid.to_string()))?;
+        let entry = format!("{pid}.{vm_id}");
+        if !bucket.exists(&entry) {
+            match write_new_file(&bucket, Path::new(&entry), b"") {
                 Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    let entry = bucket.path().join(entry);
                     return Err(error)
-                        .with_context(|| format!("entering {} in the PID index", entry.display()))
+                        .with_context(|| format!("entering {} in the PID index", entry.display()));
                 }
                 _ => {}
             }
@@ -1953,16 +2162,17 @@ impl StateManager {
         Ok(())
     }
 
-    /// The bucket `bucket` of `kind` (`VMS_DIR`, `NAMES_DIR` or `PIDS_DIR`), made when
-    /// missing along with `kind` itself.
-    fn bucket_dir(&self, kind: &str, bucket: &str) -> Result<PathBuf> {
-        let dir = self.dir().join(kind).join(bucket);
-        // The common case, one stat: the bucket exists.
-        if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
-            return Ok(dir);
-        }
-        self.shared_dir(self.dir(), kind)?;
-        self.shared_dir(&self.dir().join(kind), bucket)
+    /// Where VM `vm_id` of process `pid` is entered in the PID index.
+    #[cfg(test)]
+    fn pid_entry(&self, pid: u32, vm_id: &str) -> PathBuf {
+        let bucket = self.dir().join(PIDS_DIR).join(bucket_of(&pid.to_string()));
+        bucket.join(format!("{pid}.{vm_id}"))
+    }
+
+    /// [`Self::bucket_to_write`], as a path.
+    #[cfg(test)]
+    fn bucket_dir(&self, kind: &'static str, bucket: &str) -> Result<PathBuf> {
+        Ok(self.bucket_to_write(kind, bucket)?.path().to_path_buf())
     }
 
     /// The directory `name` in `parent`, made when missing.
@@ -1975,75 +2185,88 @@ impl StateManager {
     /// away, and renamed into place without replacing one another process made first, which
     /// is then looked at. A name claim and its token are handed too (`make_claim_dir`); no
     /// other file here is, and no directory is made world-writable.
-    fn shared_dir(&self, parent: &Path, name: &str) -> Result<PathBuf> {
-        let dir = parent.join(name);
-        if self.shared_dir_is_there(&dir)? {
+    ///
+    /// A filesystem that refuses to give a directory away gets a plain one: root's, where the
+    /// owner's next write fails with a clear EACCES. That is logged once, and this manager does
+    /// not try again: each try makes a directory and removes it.
+    fn shared_dir(&self, parent: &HeldDir, name: &str) -> Result<HeldDir> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(dir) = self.look_below(parent, name)? {
             return Ok(dir);
         }
-        if make_dir_for_owner(&dir) {
-            // Made, or another process was first and what it put there stands.
-            anyhow::ensure!(
-                self.shared_dir_is_there(&dir)?,
-                "{} was removed while it was being made",
-                dir.display()
-            );
-            return Ok(dir);
-        }
-        let staging = parent.join(format!(
-            "{INDEX_STAGING_PREFIX}{name}.{}",
-            uuid::Uuid::new_v4()
-        ));
-        // 0755 whatever the umask: under 077 the other of the two users was shut out.
-        crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, staging.as_os_str(), 0o755, || {})
-            .with_context(|| format!("making the directory {}", dir.display()))?;
-        let published = rename_noreplace(&staging, &dir);
-        // Gone after a rename; left when another process published the directory first.
-        let _ = std::fs::remove_dir(&staging);
-        match published {
-            Ok(()) => Ok(dir),
-            Err(error)
-                if error.raw_os_error() == Some(libc::EEXIST)
-                    && self.shared_dir_is_there(&dir)? =>
-            {
-                Ok(dir)
+        let path = parent.path().join(name);
+        // Made, or another process was first and what it put there stands.
+        let made = || {
+            self.look_below(parent, name)?
+                .with_context(|| format!("{} was removed while it was being made", path.display()))
+        };
+        if let Some(heir) = parent.heir().filter(|_| !self.refuses_owner.load(Relaxed)) {
+            match make_dir_for_owner(parent, name, heir) {
+                Ok(()) => return made(),
+                Err(error) => {
+                    if crate::storage::handover::is_chown_refused(&error) {
+                        self.refuses_owner.store(true, Relaxed);
+                    }
+                    tracing::warn!(
+                        dir = %path.display(),
+                        error = %format!("{error:#}"),
+                        "cannot make an index directory for the state directory's owner, so it \
+                         is root's"
+                    );
+                }
             }
-            Err(error) => Err(error).with_context(|| format!("publishing {}", dir.display())),
+        }
+        let staging = format!("{INDEX_STAGING_PREFIX}{name}.{}", uuid::Uuid::new_v4());
+        // 0755 whatever the umask: under 077 the other of the two users was shut out.
+        crate::paths::mkdir_exact_at(parent, staging.as_ref(), 0o755, || {})
+            .with_context(|| format!("making the directory {}", path.display()))?;
+        let published = rename_with_flags(
+            parent,
+            Path::new(&staging),
+            Path::new(name),
+            RenameFlags::RENAME_NOREPLACE,
+        );
+        // Gone after a rename; left when another process published the directory first.
+        let _ = parent.remove_dir(&staging);
+        match published {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                Err(error).with_context(|| format!("publishing {}", path.display()))
+            }
+            _ => made(),
         }
     }
 
-    /// Whether there is a directory at `dir`, for root and the state directory's owner to share.
-    /// An error when something else is there: a link, which is not followed, or, to root, a
-    /// directory that is neither root's nor that owner's. This is a look at the name: the
-    /// callers use the directory by its path afterwards.
-    fn shared_dir_is_there(&self, dir: &Path) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        let found = match std::fs::symlink_metadata(dir) {
-            Ok(found) => found,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspecting {}", dir.display()))
-            }
+    /// The directory at `names` below `parent`, held open, for root and the state directory's
+    /// owner to share. `None` when there is none. An error when something else is there: a link,
+    /// which is not followed, or, to root, a directory that is neither root's nor that owner's.
+    /// What is looked at is the open directory, and the callers work in that one.
+    fn look_below(&self, parent: &HeldDir, names: &str) -> Result<Option<HeldDir>> {
+        let path = || parent.path().join(names).display().to_string();
+        let dir = match parent.below(names) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => bail!(
+                "{} is not a directory. fcvm keeps VM states in one there: remove what is at that \
+                 name, then run this command again",
+                path()
+            ),
+            Err(error) => return Err(error).with_context(|| format!("opening {}", path())),
         };
-        anyhow::ensure!(
-            found.is_dir(),
-            "{} is not a directory. fcvm keeps VM states in one there: remove what is at that \
-             name, then run this command again",
-            dir.display()
-        );
-        if nix::unistd::geteuid().is_root() && found.uid() != 0 {
-            let owner = std::fs::metadata(self.dir())
-                .with_context(|| format!("inspecting {}", self.dir().display()))?
-                .uid();
+        if let Some(found) = dir.heir() {
+            let state_dir = self
+                .held()
+                .with_context(|| format!("opening {}", self.dir().display()))?;
+            let owner = state_dir.owner().map_or(0, |owner| owner.uid);
             anyhow::ensure!(
-                found.uid() == owner,
+                found.uid == owner,
                 "{} is uid {}'s, not the state directory's owner's (uid {owner}) or root's, so \
                  root does not write in it. fcvm did not make it so: look at what is in it, \
                  then remove it or give it to uid {owner} (chown -R), and run this command again",
-                dir.display(),
-                found.uid()
+                path(),
+                found.uid
             );
         }
-        Ok(true)
+        Ok(Some(dir))
     }
 
     /// Sweep the state directory (`cleanup_stale_state`) at most once an interval per
@@ -2075,10 +2298,11 @@ impl StateManager {
     /// owner both launch in it, so its files are everyone's to rewrite
     /// (`crate::sweep::Place::shared`).
     fn with_sweep_place<R>(&self, f: impl FnOnce(&crate::sweep::Place) -> Result<R>) -> Result<R> {
-        let dir = std::fs::File::open(self.dir())
+        let dir = self
+            .held()
             .with_context(|| format!("opening {}", self.dir().display()))?;
         f(&crate::sweep::Place::shared(
-            &dir,
+            dir.file(),
             self.dir(),
             "sweep.stamp",
             "sweep.lock",
@@ -2099,8 +2323,12 @@ impl StateManager {
 
     fn load_state_sync(&self, vm_id: &str) -> Result<VmState> {
         self.check_layout_for_read()?;
-        let state_file = self.state_file(vm_id);
-        let state_json = std::fs::read_to_string(&state_file).context("reading VM state")?;
+        let state_json = match self.vm_files(vm_id)? {
+            Some(files) => files.bucket.read_to_string(&files.state),
+            // No VM of its bucket was ever saved.
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+        .context("reading VM state")?;
         let state: VmState = serde_json::from_str(&state_json).context("parsing VM state")?;
         Ok(state)
     }
@@ -2127,69 +2355,68 @@ impl StateManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(id, _)| id != vm_id);
-        let state_file = self.state_file(vm_id);
-        let lock_file = self.lock_file(vm_id);
-        let temp_file = self.temp_file(vm_id);
-        if !self.vm_bucket(vm_id).is_dir() {
+        let Some(files) = self.vm_files(vm_id)? else {
             // No state was ever saved in this bucket, so this VM has none, and no lock to
             // retire.
             return Ok(());
-        }
+        };
 
         // Who the VM is, for its index entries. A VM's name and PID are set by its claim
         // and never change, so this read needs no lock. With no readable state there is
         // nothing to look up by; the sweep removes any entry left behind.
-        let known = std::fs::read_to_string(&state_file)
+        let known = files
+            .bucket
+            .read_to_string(&files.state)
             .ok()
             .and_then(|json| serde_json::from_str::<VmState>(&json).ok());
         tracing::debug!(
             vm_id = vm_id,
-            path = %state_file.display(),
+            path = %files.path().display(),
             "delete_state: deleting state file"
         );
 
         // Acquire the per-VM lock so deletion is serialized against in-flight
         // locked writes (save_state / update_state / update_health_status).
-        let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
-            .context("acquiring exclusive lock for state delete")?;
+        let flock = match files.lock(FlockArg::LockExclusive) {
+            // The bucket itself was removed since it was opened, and its states with it.
+            Err(error) if is_not_found(&error) => return Ok(()),
+            locked => locked.context("acquiring exclusive lock for state delete")?,
+        };
 
-        let result = (|| {
-            // Delete state file - ignore NotFound (concurrent cleanup)
-            match std::fs::remove_file(&state_file) {
-                Ok(()) => {
-                    tracing::debug!(
-                        vm_id = vm_id,
-                        path = %state_file.display(),
-                        "delete_state: successfully deleted state file"
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!(
-                        vm_id = vm_id,
-                        path = %state_file.display(),
-                        "delete_state: state file already gone (NotFound)"
-                    );
-                }
-                Err(e) => return Err(e).context("deleting VM state"),
-            }
-
-            remove_if_exists(&temp_file).context("deleting temporary VM state")?;
+        let result = (|| -> Result<()> {
+            // Gone already is not an error (concurrent cleanup).
+            files
+                .bucket
+                .remove_file(&files.state)
+                .context("deleting VM state")?;
+            files
+                .bucket
+                .remove_file(&files.temp)
+                .context("deleting temporary VM state")?;
             // Independent of what follows: a failure is logged and the sweep retries it,
             // since the lock and the name entry must still go.
             if let Some(pid) = known.as_ref().and_then(|state| state.pid) {
-                let entry = self.pid_entry(pid, vm_id);
-                if let Err(error) = remove_if_exists(&entry) {
+                let removed = self
+                    .bucket(PIDS_DIR, &bucket_of(&pid.to_string()))
+                    .and_then(|bucket| match bucket {
+                        Some(bucket) => Ok(bucket.remove_file(&format!("{pid}.{vm_id}"))?),
+                        None => Ok(()),
+                    });
+                if let Err(error) = removed {
                     tracing::warn!(
                         vm_id,
-                        path = %entry.display(),
-                        %error,
+                        pid,
+                        error = %format!("{error:#}"),
                         "delete_state: cannot remove the VM's PID index entry"
                     );
                 }
             }
             // Retire the lock while still holding it, after the last payload
             // operation. Waiters must validate their inode before proceeding.
-            remove_if_exists(&lock_file).context("deleting VM state lock")?;
+            files
+                .bucket
+                .remove_file(&files.lock)
+                .context("deleting VM state lock")?;
 
             Ok(())
         })();
@@ -2254,82 +2481,27 @@ impl StateManager {
         let mut examined = 0;
         let mut removed = 0;
 
-        let mut seen = std::collections::HashSet::new();
-        'entries: for entry in self.bucket_entries(VMS_DIR) {
-            let mut path = entry.path();
-            if path.extension().is_some_and(|extension| extension == "tmp") {
-                path = path.with_extension("");
-            }
-            if path.extension().is_none_or(|extension| extension != "json")
-                || !seen.insert(path.clone())
-            {
-                continue;
-            }
-            let lock_path = path.with_extension("json.lock");
-            let _guard = match lock_state_file(&lock_path, FlockArg::LockExclusiveNonblock) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    if error.downcast_ref::<nix::errno::Errno>()
-                        != Some(&nix::errno::Errno::EWOULDBLOCK)
-                    {
-                        tracing::warn!(path = %path.display(), %error, "cleanup_stale_state: lock failed");
+        self.for_each_bucket(VMS_DIR, |bucket, names| {
+            let vm_ids: std::collections::BTreeSet<&str> = names
+                .iter()
+                .filter_map(|name| {
+                    let name = name.to_str()?;
+                    name.strip_suffix(".tmp")
+                        .unwrap_or(name)
+                        .strip_suffix(".json")
+                })
+                .collect();
+            for vm_id in vm_ids {
+                let files = VmFiles::new(bucket.clone(), vm_id);
+                match sweep_state(&files) {
+                    None => {}
+                    Some(gone) => {
+                        examined += 1;
+                        removed += usize::from(gone);
                     }
-                    continue;
-                }
-            };
-
-            // Read identity only after acquiring the writer's lock. A missing
-            // sibling makes a temp orphaned; an unreadable sibling proves nothing.
-            let stale = match std::fs::read_to_string(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => continue,
-                Ok(content) => 'stale: {
-                    let Ok(state) = serde_json::from_str::<serde_json::Value>(&content) else {
-                        // Empty or cut short: a host crash caught a write. One written
-                        // before this boot belongs to no running VM and goes, with its
-                        // lock and temporary file here and its PID entry in the index
-                        // sweep below. A younger one may be a VM's and stays.
-                        if written_before_this_boot(&path) {
-                            break 'stale true;
-                        }
-                        continue 'entries;
-                    };
-                    let Some(pid) = state
-                        .get("pid")
-                        .and_then(|p| p.as_u64())
-                        .and_then(|p| u32::try_from(p).ok())
-                    else {
-                        continue 'entries;
-                    };
-                    let Ok(exists) = Path::new(&format!("/proc/{pid}")).try_exists() else {
-                        continue 'entries;
-                    };
-                    let replaced = state
-                        .get("pid_start_time")
-                        .and_then(|t| t.as_u64())
-                        .zip(process_start_time(pid))
-                        .is_some_and(|(recorded, current)| recorded != current);
-                    !exists || replaced
-                }
-            };
-            examined += 1;
-            if !stale {
-                continue;
-            }
-
-            let temp_path = path.with_extension("json.tmp");
-            // Keep the guard through the final unlink. If removing either
-            // payload fails, retain the lock and retry on a later sweep.
-            let result = [&path, &temp_path, &lock_path]
-                .into_iter()
-                .try_for_each(|path| remove_if_exists(path));
-            match result {
-                Ok(()) => removed += 1,
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "cleanup_stale_state: removal failed")
                 }
             }
-        }
+        });
 
         tracing::debug!(
             examined = examined,
@@ -2351,21 +2523,27 @@ impl StateManager {
     /// them into place. Only ones older than a sweep interval: a younger one may be about
     /// to be renamed. They are empty, and `remove_dir` removes nothing else.
     fn sweep_index_staging(&self) {
-        let mut dirs = vec![self.dir().to_path_buf()];
-        dirs.extend([VMS_DIR, NAMES_DIR, PIDS_DIR].map(|kind| self.dir().join(kind)));
-        for dir in dirs {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let is_staging = entry.file_name().to_str().is_some_and(|name| {
-                    name.starts_with(INDEX_STAGING_PREFIX) || name.starts_with(STAGED_PREFIX)
-                });
-                if is_staging && is_old(&entry) {
-                    // A directory being made, or the layout marker's temporary file.
-                    if std::fs::remove_dir(entry.path()).is_err() {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
+        let Ok(state_dir) = self.held() else {
+            return;
+        };
+        let kinds = [VMS_DIR, NAMES_DIR, PIDS_DIR]
+            .into_iter()
+            .filter_map(|kind| {
+                self.look_below(&state_dir, kind)
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            });
+        for dir in std::iter::once(state_dir.clone()).chain(kinds) {
+            for name in dir.names().unwrap_or_default() {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let is_staging =
+                    name.starts_with(INDEX_STAGING_PREFIX) || name.starts_with(STAGED_PREFIX);
+                // A directory being made, or the layout marker's temporary file.
+                if is_staging && is_old(&dir, name) && dir.remove_dir(name).is_err() {
+                    let _ = dir.remove_file(name);
                 }
             }
         }
@@ -2380,7 +2558,7 @@ impl StateManager {
     /// (`bucket_entries`), since they run again.
     #[doc(hidden)]
     pub fn state_files(&self) -> Result<Vec<PathBuf>> {
-        let vms = self.state_dir.join(VMS_DIR);
+        let vms = self.dir().join(VMS_DIR);
         let buckets = match std::fs::read_dir(&vms) {
             Ok(buckets) => buckets,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2413,18 +2591,36 @@ impl StateManager {
         Ok(files)
     }
 
-    /// The entries of every bucket of `kind`. A bucket that cannot be read is passed over:
-    /// the sweeps that use this run again.
-    fn bucket_entries(&self, kind: &str) -> Vec<std::fs::DirEntry> {
-        let Ok(buckets) = std::fs::read_dir(self.dir().join(kind)) else {
-            return Vec::new();
+    /// Run `work` with every bucket of `kind`, held open, and the names in it, one bucket at a
+    /// time. A bucket that cannot be read is passed over: the sweeps that use this run again.
+    fn for_each_bucket(
+        &self,
+        kind: &str,
+        mut work: impl FnMut(Arc<HeldDir>, Vec<std::ffi::OsString>),
+    ) {
+        let Ok(Some(kind_dir)) = self
+            .held()
+            .map_err(anyhow::Error::from)
+            .and_then(|state_dir| self.look_below(&state_dir, kind))
+        else {
+            return;
         };
-        buckets
-            .flatten()
-            .filter(|bucket| bucket.file_name().to_str().is_some_and(is_bucket))
-            .filter_map(|bucket| std::fs::read_dir(bucket.path()).ok())
-            .flat_map(|entries| entries.flatten())
-            .collect()
+        for bucket in kind_dir.names().unwrap_or_default() {
+            let Some(bucket) = bucket.to_str().filter(|name| is_bucket(name)) else {
+                continue;
+            };
+            match self.look_below(&kind_dir, bucket) {
+                Ok(Some(bucket)) => {
+                    if let Ok(names) = bucket.names() {
+                        work(Arc::new(bucket), names);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "the sweep passes a bucket over")
+                }
+            }
+        }
     }
 
     /// Remove PID index entries whose state is gone or names another PID. Each is checked
@@ -2432,46 +2628,47 @@ impl StateManager {
     /// entry of a state being saved is never removed. A lock held by someone else skips
     /// that entry until the next sweep.
     fn sweep_pid_index(&self) {
-        for entry in self.bucket_entries(PIDS_DIR) {
-            let file_name = entry.file_name();
-            let Some((pid, vm_id)) = file_name.to_str().and_then(|name| name.split_once('.'))
-            else {
-                continue;
-            };
-            let Ok(pid) = pid.parse::<u32>() else {
-                continue;
-            };
-            let state_path = self.state_file(vm_id);
-            let lock_path = self.lock_file(vm_id);
-            if !self.vm_bucket(vm_id).is_dir() {
-                // No VM of that bucket was ever saved, so there is no state for the entry.
-                let _ = remove_if_exists(&entry.path());
-                continue;
-            }
-            let Ok(_guard) = lock_state_file(&lock_path, FlockArg::LockExclusiveNonblock) else {
-                continue;
-            };
-            let current = match std::fs::read_to_string(&state_path) {
-                Ok(json) => match serde_json::from_str::<VmState>(&json) {
-                    Ok(state) => Some(state.pid),
+        self.for_each_bucket(PIDS_DIR, |bucket, names| {
+            for name in names {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some((pid, vm_id)) = name.split_once('.') else {
+                    continue;
+                };
+                let Ok(pid) = pid.parse::<u32>() else {
+                    continue;
+                };
+                let files = match self.vm_files(vm_id) {
+                    Ok(Some(files)) => files,
+                    Ok(None) => {
+                        // No VM of that bucket was ever saved, so there is no state for the
+                        // entry.
+                        let _ = bucket.remove_file(name);
+                        continue;
+                    }
                     Err(_) => continue,
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => continue,
-            };
-            match current {
-                Some(owner) if owner == Some(pid) => {}
-                Some(_) => {
-                    let _ = remove_if_exists(&entry.path());
-                }
-                None => {
-                    // No state: the lock is this sweep's own (or an orphan); retire it with
-                    // the entry, still under the guard, as `cleanup_stale_state` does.
-                    let _ = remove_if_exists(&entry.path());
-                    let _ = remove_if_exists(&lock_path);
+                };
+                let Ok(_guard) = files.lock(FlockArg::LockExclusiveNonblock) else {
+                    continue;
+                };
+                match files.bucket.read_to_string(&files.state) {
+                    Ok(json) => match serde_json::from_str::<VmState>(&json) {
+                        Ok(state) if state.pid != Some(pid) => {
+                            let _ = bucket.remove_file(name);
+                        }
+                        _ => {}
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // No state: the lock is this sweep's own (or an orphan); retire it with
+                        // the entry, still under the guard, as `cleanup_stale_state` does.
+                        let _ = bucket.remove_file(name);
+                        let _ = files.bucket.remove_file(&files.lock);
+                    }
+                    Err(_) => {}
                 }
             }
-        }
+        });
     }
 
     /// Remove what dead processes left in the name slots: the token of an owner that is
@@ -2479,38 +2676,23 @@ impl StateManager {
     /// removal is one a claim of that name could make itself: a token by its own name, and
     /// a directory only if empty, so a sweep and a claim never undo each other.
     fn sweep_name_index(&self) {
-        for entry in self.bucket_entries(NAMES_DIR) {
-            let path = entry.path();
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if let Some(builder) = name.strip_prefix(CLAIM_PREFIX) {
-                if NameToken::parse(builder)
-                    .is_some_and(|builder| matches!(builder.owner_liveness(), Ok(false)))
-                {
-                    remove_claim_dir(&path);
-                }
-                continue;
-            }
-            if name.starts_with(INDEX_STAGING_PREFIX) {
-                continue;
-            }
-            let Ok(tokens) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for token in tokens.flatten() {
-                let dead = token
-                    .file_name()
-                    .to_str()
-                    .and_then(NameToken::parse)
-                    .is_some_and(|token| matches!(token.owner_liveness(), Ok(false)));
-                if dead {
-                    let _ = remove_if_exists(&token.path());
+        let dead = |token: &str| {
+            NameToken::parse(token).is_some_and(|token| matches!(token.owner_liveness(), Ok(false)))
+        };
+        self.for_each_bucket(NAMES_DIR, |bucket, names| {
+            for name in names {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if let Some(builder) = name.strip_prefix(CLAIM_PREFIX) {
+                    if dead(builder) {
+                        remove_claim_dir(&bucket, name);
+                    }
+                } else if !name.starts_with(INDEX_STAGING_PREFIX) {
+                    let _ = remove_tokens(&bucket, name, dead);
                 }
             }
-            // Fails while a token is in it.
-            let _ = std::fs::remove_dir(&path);
-        }
+        });
     }
 
     /// Load VM state by name
@@ -2659,19 +2841,15 @@ impl StateManager {
             return Vec::new();
         }
         let prefix = format!("{pid}.");
-        let bucket = self
-            .state_dir
-            .join(PIDS_DIR)
-            .join(bucket_of(&pid.to_string()));
-        let Ok(entries) = std::fs::read_dir(bucket) else {
+        let Ok(Some(bucket)) = self.bucket(PIDS_DIR, &bucket_of(&pid.to_string())) else {
             return Vec::new();
         };
-        let mut vm_ids: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
+        let mut vm_ids: Vec<String> = bucket
+            .names()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| {
+                name.to_str()
                     .and_then(|name| name.strip_prefix(&prefix))
                     .map(str::to_string)
             })
@@ -2807,43 +2985,49 @@ impl StateManager {
         F: FnOnce(&mut VmState) + Send + 'static,
     {
         self.check_layout_for_read()?;
-        let state_file = self.state_file(vm_id);
-        let temp_file = self.temp_file(vm_id);
-        let lock_file = self.lock_file(vm_id);
-
-        // Fast path: if the state file is already gone (VM deleted), don't
-        // recreate a lock file just to discover that under the lock.
-        if !state_file.exists() {
+        let gone = |path: &Path| {
             tracing::debug!(
-                vm_id = vm_id,
-                path = %state_file.display(),
+                path = %path.display(),
                 "update_state: state file does not exist, skipping update"
             );
-            return Ok(None);
-        }
+            Ok(None)
+        };
+        let Some(files) = self.vm_files(vm_id)? else {
+            return gone(&self.state_file(vm_id));
+        };
 
         let on_tmpfs = self.on_tmpfs();
         let vm_id = vm_id.to_string();
         let update = move || -> Result<Option<VmState>> {
             // Acquire exclusive lock (blocks if another process has lock)
-            let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
-                .context("acquiring exclusive lock for state update")?;
+            // A saved state has its lock until it is deleted, so no lock is made here for a
+            // VM that is gone, unless its state is there after all.
+            let lock = Path::new(&files.lock);
+            let locked = lock_existing_state_file(&files.bucket, lock, FlockArg::LockExclusive);
+            let flock = match locked.context("acquiring exclusive lock for state update")? {
+                Some(flock) => flock,
+                None if !files.bucket.exists(&files.state) => return gone(&files.path()),
+                None => files
+                    .lock(FlockArg::LockExclusive)
+                    .context("acquiring exclusive lock for state update")?,
+            };
 
             // CRITICAL: Hold lock across entire read-modify-write
             let result: Result<Option<VmState>> = (|| {
                 // Load current state. The file may have been deleted while we
                 // waited for the lock (delete_state holds the same lock) - treat
                 // that as "nothing to update" rather than recreating it.
-                let state_json = match std::fs::read_to_string(&state_file) {
+                let state_json = match files.bucket.read_to_string(&files.state) {
                     Ok(json) => json,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         // We may have reopened the lock after a deleter retired
                         // its inode. Retire this no-op lock under the same guard.
-                        remove_if_exists(&temp_file).context("deleting orphan temporary state")?;
-                        remove_if_exists(&lock_file).context("deleting unused state lock")?;
+                        files
+                            .remove_all()
+                            .context("deleting an orphan temporary state and its lock")?;
                         tracing::debug!(
                             vm_id,
-                            path = %state_file.display(),
+                            path = %files.path().display(),
                             "update_state: state file deleted concurrently, skipping update"
                         );
                         return Ok(None);
@@ -2862,14 +3046,7 @@ impl StateManager {
                 before.keep(&mut state);
                 state.last_updated = jiff::Timestamp::now();
 
-                // Written to a temporary file first, world-readable so non-root can list VMs.
-                let state_json = serde_json::to_string_pretty(&state)?;
-                write_fresh(&temp_file, state_json.as_bytes())
-                    .context("writing temp state file for update")?;
-
-                // Published whole (`publish_state`).
-                publish_state(&temp_file, &state_file, on_tmpfs)
-                    .context("renaming temp state file for update")?;
+                files.write(&serde_json::to_string_pretty(&state)?, on_tmpfs)?;
 
                 Ok(Some(state))
             })();
@@ -2905,15 +3082,17 @@ impl StateManager {
         F: FnOnce(&VmState) -> T,
     {
         self.check_layout_for_read()?;
-        let state_file = self.state_file(vm_id);
-        let lock_file = self.lock_file(vm_id);
-        let Some(flock) = lock_existing_state_file(&lock_file, FlockArg::LockShared)
+        let Some(files) = self.vm_files(vm_id)? else {
+            return Ok(None);
+        };
+        let lock = Path::new(&files.lock);
+        let Some(flock) = lock_existing_state_file(&files.bucket, lock, FlockArg::LockShared)
             .context("acquiring shared lock to read VM state")?
         else {
             return Ok(None);
         };
         let result: Result<Option<T>> = (|| {
-            let state_json = match std::fs::read_to_string(&state_file) {
+            let state_json = match files.bucket.read_to_string(&files.state) {
                 Ok(json) => json,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e).context("reading VM state under its lock"),
@@ -2939,15 +3118,18 @@ impl StateManager {
     /// first state is written.
     pub fn watch_state(&self, vm_id: &str) -> Result<StateWatch> {
         use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
-        let bucket = self.bucket_dir(VMS_DIR, &bucket_of(vm_id))?;
+        let bucket = self.bucket_to_write(VMS_DIR, &bucket_of(vm_id))?;
         let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
             .context("creating an inotify instance for the state directory")?;
         inotify
             .add_watch(
-                &bucket,
-                AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_DELETE,
+                bucket.path(),
+                AddWatchFlags::IN_MOVED_TO
+                    | AddWatchFlags::IN_DELETE
+                    | AddWatchFlags::IN_ONLYDIR
+                    | AddWatchFlags::IN_DONT_FOLLOW,
             )
-            .with_context(|| format!("watching {}", bucket.display()))?;
+            .with_context(|| format!("watching {}", bucket.path().display()))?;
         // SAFETY: `WatchFd` owns the inotify descriptor and returns that same open
         // descriptor from every `as_raw_fd` for as long as the `AsyncFd` holds it.
         let inotify = unsafe { tokio::io::unix::AsyncFd::register(WatchFd(inotify)) }
@@ -3236,11 +3418,12 @@ mod tests {
         let holder = lock_state_file(&path, FlockArg::LockExclusive).unwrap();
         // A waiter has opened A but has not acquired its lock when cleanup
         // unlinks it. A new writer then opens and locks B at the same path.
-        let waiter = open_lock_file(&path).unwrap();
+        let waiter = crate::utils::open_lock_file_for_all_users(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let replacement = lock_state_file(&path, FlockArg::LockExclusive).unwrap();
         drop(holder);
-        let result = lock_opened_state_file(&path, waiter, FlockArg::LockExclusiveNonblock);
+        let cwd = nix::fcntl::AT_FDCWD;
+        let result = lock_opened_state_file(&cwd, &path, waiter, FlockArg::LockExclusiveNonblock);
         assert!(
             result.is_err(),
             "waiter acquired retired inode A while B was held"
@@ -4263,7 +4446,9 @@ mod tests {
     fn a_claim_takes_no_lock_for_the_name() {
         let dir = tempfile::tempdir().unwrap();
         let manager = StateManager::new(dir.path().to_path_buf());
-        let bucket = manager.bucket_dir(NAMES_DIR, &bucket_of("held")).unwrap();
+        let bucket = manager
+            .bucket_to_write(NAMES_DIR, &bucket_of("held"))
+            .unwrap();
         let me = std::process::id();
         let token = |pid: u32, vm_id: &str| NameToken {
             pid,
@@ -4271,9 +4456,15 @@ mod tests {
             vm_id: vm_id.to_string(),
         };
         let claim = |token: &NameToken| {
-            let claim = bucket.join(format!("{CLAIM_PREFIX}{}", token.file_name()));
-            let slot = manager.name_slot("held");
-            manager.rename_claim_onto_slot("held", token, &claim, &slot, || {})
+            let claim = format!("{CLAIM_PREFIX}{}", token.file_name());
+            manager.rename_claim_onto_slot(
+                "held",
+                token,
+                &bucket,
+                &claim,
+                &slot_name("held"),
+                || {},
+            )
         };
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -4571,7 +4762,7 @@ mod tests {
     /// the held lock.
     fn old_launch_in_progress(dir: &Path) -> Flock<std::fs::File> {
         let names = Flock::lock(
-            open_lock_file(&dir.join("names.lock")).unwrap(),
+            crate::utils::open_lock_file_for_all_users(&dir.join("names.lock")).unwrap(),
             FlockArg::LockExclusive,
         )
         .unwrap();
@@ -5106,7 +5297,7 @@ mod tests {
         for path in &written[1..] {
             std::fs::write(path, "").unwrap();
         }
-        remove_what_layout_2_left(&scan.layout_2_buckets);
+        remove_what_layout_2_left(&manager.held().unwrap(), &scan.layout_2_buckets);
 
         for path in &written {
             assert!(path.exists(), "the conversion removed {}", path.display());
@@ -5602,8 +5793,9 @@ mod tests {
         let mut newer = vm.clone();
         newer.exit_code = Some(7);
         std::fs::write(&temp, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
-        let exchanged = exchange_or_rename(&temp, &state, |temp, state| {
-            rename_with_flags(temp, state, libc::RENAME_EXCHANGE)
+        let cwd = nix::fcntl::AT_FDCWD;
+        let exchanged = exchange_or_rename(&cwd, &temp, &state, || {
+            rename_with_flags(&cwd, &temp, &state, RenameFlags::RENAME_EXCHANGE)
         })
         .unwrap();
         assert!(exchanged);
@@ -5660,10 +5852,11 @@ mod tests {
     fn a_state_is_published_by_rename_where_there_is_no_exchange() {
         let dir = tempfile::tempdir().unwrap();
         let (state, temp) = (dir.path().join("vm.json"), dir.path().join("vm.json.tmp"));
+        let cwd = nix::fcntl::AT_FDCWD;
         for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOENT] {
             std::fs::write(&state, "old").unwrap();
             std::fs::write(&temp, format!("new after {errno}")).unwrap();
-            let exchanged = exchange_or_rename(&temp, &state, |_, _| {
+            let exchanged = exchange_or_rename(&cwd, &temp, &state, || {
                 Err(std::io::Error::from_raw_os_error(errno))
             })
             .unwrap();
@@ -5677,7 +5870,7 @@ mod tests {
         for errno in [libc::EACCES, libc::EIO, libc::ENOSPC] {
             std::fs::write(&state, "old").unwrap();
             std::fs::write(&temp, "new").unwrap();
-            let error = exchange_or_rename(&temp, &state, |_, _| {
+            let error = exchange_or_rename(&cwd, &temp, &state, || {
                 Err(std::io::Error::from_raw_os_error(errno))
             })
             .unwrap_err();
@@ -5687,14 +5880,79 @@ mod tests {
         // The real exchange, on this filesystem, and the first write of a state.
         std::fs::write(&state, "old").unwrap();
         std::fs::write(&temp, "new").unwrap();
-        publish_state(&temp, &state, false).unwrap();
+        publish_state(&cwd, &temp, &state, false).unwrap();
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "new");
         assert!(!temp.exists());
         std::fs::remove_file(&state).unwrap();
         std::fs::write(&temp, "first").unwrap();
-        publish_state(&temp, &state, false).unwrap();
+        publish_state(&cwd, &temp, &state, false).unwrap();
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "first");
         assert!(!temp.exists());
+    }
+
+    /// Everything a claim does is in the bucket it opened. Its bucket is moved away and a link
+    /// to another directory put at its name while the claim is under way: the claim changes
+    /// nothing there. RED BEFORE THE FIX: it renamed that directory's entry of its claim's name.
+    #[tokio::test]
+    async fn a_bucket_swapped_during_a_claim_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let bucket = dir.path().join(NAMES_DIR).join(bucket_of("swapped"));
+        let elsewhere = dir.path().join("elsewhere");
+        let names = |of: &Path| -> Vec<std::ffi::OsString> {
+            let entries = std::fs::read_dir(of).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        let mut claim = Vec::new();
+        let mut vm = named_state("vm-swapped", "swapped");
+        let claimed = manager
+            .claim_name_with_hooks(
+                &mut vm,
+                || {
+                    claim = names(&bucket);
+                    std::fs::create_dir_all(elsewhere.join(&claim[0])).unwrap();
+                    std::fs::rename(&bucket, dir.path().join("moved")).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, &bucket).unwrap();
+                },
+                || {},
+            )
+            .await;
+        assert_eq!(claim.len(), 1, "the claim's directory alone: {claim:?}");
+        assert_eq!(names(&elsewhere), claim, "{claimed:?}");
+    }
+
+    /// A lookup by PID and a listing read the state directory the store is bound to, wherever
+    /// that is. RED BEFORE THE FIX: they read the one this process would have made, and found
+    /// nothing.
+    #[tokio::test]
+    async fn the_pid_index_and_the_listing_are_the_bound_directorys() {
+        let (made, bound) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let me = std::process::id();
+        let mut vm = named_state("vm-bound", "bound");
+        vm.pid = Some(me);
+        StateManager::new(bound.path().to_path_buf())
+            .save_state(&vm)
+            .await
+            .unwrap();
+        let manager = StateManager::new(made.path().to_path_buf());
+        manager.bound_dir.set(bound.path().to_path_buf()).unwrap();
+        let indexed = manager.indexed_states_of_pid(me).await;
+        assert_eq!(indexed.len(), 1, "by PID");
+        assert_eq!(manager.state_files().unwrap().len(), 1, "the listing");
+    }
+
+    /// A state directory removed under a manager that has it open has no state to delete.
+    #[tokio::test]
+    async fn a_delete_after_the_state_directory_is_gone_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let manager = StateManager::new(dir.clone());
+        let mut vm = named_state("vm-gone", "gone");
+        manager.init().await.unwrap();
+        manager.claim_name(&mut vm).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        manager.delete_state("vm-gone").await.unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -5927,6 +6185,7 @@ mod tests {
 /// Root in a state directory that another user owns.
 #[cfg(all(test, feature = "privileged-tests"))]
 mod planted_link_tests {
+    use super::tests::forbid_with_eperm;
     use super::*;
     use crate::storage::handover::made_dir_hook;
     use std::os::fd::AsRawFd;
@@ -5944,6 +6203,13 @@ mod planted_link_tests {
         (root, state, manager)
     }
 
+    /// `dir`, held open as the manager holds a bucket.
+    fn held(dir: &Path) -> HeldDir {
+        HeldDir::open(dir).unwrap()
+    }
+
+    const CLAIM: &str = ".claim.1.1.vm-1";
+
     fn token() -> NameToken {
         NameToken {
             pid: 1,
@@ -5953,33 +6219,74 @@ mod planted_link_tests {
     }
 
     /// The state directory's owner can put a link to a directory of root's where root is about
-    /// to make a bucket or a name claim. What root makes through it stays root's. RED BEFORE
-    /// THE FIX: both were given to the state directory's owner, where the link leads.
-    #[test]
-    fn a_link_in_the_state_directory_gives_nothing_of_roots_away() {
-        let (root, state, manager) = owners_state();
-        let victim = root.path().join("victim");
-        std::fs::create_dir(&victim).unwrap();
+    /// to look for a bucket or for the directory above it. Root refuses it and writes nothing
+    /// behind it. RED BEFORE THE FIX: with the link above the bucket, root found the bucket
+    /// through it, took it for its own and made the claim there.
+    #[tokio::test]
+    async fn root_writes_nothing_behind_a_link_in_the_state_directory() {
         let uid = |path: &Path| std::fs::symlink_metadata(path).unwrap().uid();
-        let claim_in = |bucket: &Path| {
-            let (claim, slot) = (bucket.join(".claim.1.1.vm-1"), bucket.join("slot"));
-            manager
-                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
-                .unwrap();
-            uid(&slot)
-        };
-
+        let bucket = bucket_of("shared");
+        let mut vm = VmState::new("vm-linked".into(), "image".into(), 1, 128);
+        vm.name = Some("shared".to_string());
         // Control: what root makes in directories of the owner's is the owner's.
-        let names = manager.shared_dir(&state, NAMES_DIR).unwrap();
-        let bucket = manager.shared_dir(&names, "ab").unwrap();
-        assert_eq!((uid(&names), uid(&bucket)), (OWNER, OWNER));
-        assert_eq!(claim_in(&bucket), OWNER);
+        let (_root, state, manager) = owners_state();
+        manager.claim_name(&mut vm.clone()).await.unwrap();
+        for made in [state.join(NAMES_DIR), manager.name_slot("shared")] {
+            assert_eq!(uid(&made), OWNER, "{}", made.display());
+        }
 
-        let link = state.join("link");
-        symlink(&victim, &link).unwrap();
-        manager.shared_dir(&link, "ab").unwrap();
-        let made = (uid(&victim.join("ab")), claim_in(&link));
-        assert_eq!(made, (0, 0), "uids of the bucket and of the claim");
+        for planted in [NAMES_DIR.to_string(), format!("{NAMES_DIR}/{bucket}")] {
+            let (root, state, manager) = owners_state();
+            let victim = root.path().join("victim");
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::create_dir(victim.join(&bucket)).unwrap();
+            if planted != NAMES_DIR {
+                manager.bucket_dir(NAMES_DIR, "other").unwrap();
+            }
+            symlink(&victim, state.join(&planted)).unwrap();
+            let claimed = manager.claim_name(&mut vm.clone()).await;
+            for dir in [victim.clone(), victim.join(&bucket)] {
+                let names = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name());
+                let names: Vec<_> = names.filter(|name| *name != *bucket).collect();
+                assert!(names.is_empty(), "{planted}: {names:?}");
+            }
+            let refused = format!("{:#}", claimed.unwrap_err());
+            assert!(refused.contains("run this command again"), "{refused}");
+        }
+    }
+
+    /// A filesystem that refuses to give a directory away is asked once: the directories after
+    /// the first are made root's at once, not made, refused, removed and made again.
+    #[test]
+    fn a_refused_owner_is_remembered() {
+        let (_root, state, manager) = owners_state();
+        let names = state.join(NAMES_DIR);
+        std::fs::create_dir(&names).unwrap();
+        chown(&names, Some(OWNER), Some(OWNER)).unwrap();
+        let tried = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    forbid_with_eperm(&[libc::SYS_fchown, libc::SYS_fchownat]);
+                    let mut tried = Vec::new();
+                    for bucket in ["aa", "ab", "ac"] {
+                        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let run = ran.clone();
+                        made_dir_hook::set(move |_| run.set(true));
+                        manager.bucket_dir(NAMES_DIR, bucket).unwrap();
+                        tried.push(ran.get());
+                    }
+                    tried
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(tried, [true, false, false]);
+        for bucket in ["aa", "ab", "ac"] {
+            let meta = std::fs::metadata(names.join(bucket)).unwrap();
+            assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o755), "{bucket}");
+        }
     }
 
     /// The state directory's owner can remove the empty directory root has just made for them
@@ -5997,7 +6304,7 @@ mod planted_link_tests {
             std::fs::remove_dir(staged).unwrap();
             std::fs::rename(&from, staged).unwrap();
         });
-        manager.shared_dir(&state, NAMES_DIR).unwrap();
+        manager.shared_dir(&held(&state), NAMES_DIR).unwrap();
         assert!(!root.path().join("one").exists(), "the step did not run");
         assert_eq!(victim.metadata().unwrap().uid(), 0);
     }
@@ -6021,8 +6328,8 @@ mod planted_link_tests {
             std::fs::create_dir(&victim).unwrap();
             std::fs::write(&kept, "root's").unwrap();
             std::fs::set_permissions(&kept, PermissionsExt::from_mode(0o600)).unwrap();
-            let held = std::fs::File::open(&victim).unwrap();
-            let claim = state.join(".claim.1.1.vm-1");
+            let kept_open = std::fs::File::open(&victim).unwrap();
+            let claim = state.join(CLAIM);
             match plant {
                 "a link" => symlink(&victim, &claim).unwrap(),
                 "a directory of root's" => std::fs::rename(&victim, &claim).unwrap(),
@@ -6034,10 +6341,10 @@ mod planted_link_tests {
             }
             let slot = state.join("slot");
             let claimed = manager
-                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
+                .rename_claim_onto_slot("name", &token(), &held(&state), CLAIM, "slot", || {})
                 .is_ok();
             // Wherever it is now.
-            let victim = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+            let victim = PathBuf::from(format!("/proc/self/fd/{}", kept_open.as_raw_fd()));
             let kept = victim.join("kept");
             let meta = std::fs::metadata(&kept).unwrap();
             let found = (
@@ -6045,7 +6352,7 @@ mod planted_link_tests {
                 std::fs::read_dir(&victim).unwrap().count(),
                 std::fs::read_to_string(&kept).unwrap(),
                 (meta.uid(), meta.mode() & 0o7777),
-                held.metadata().unwrap().uid(),
+                kept_open.metadata().unwrap().uid(),
             );
             let expected = (
                 plant != "a directory of root's",
@@ -6073,10 +6380,10 @@ mod planted_link_tests {
     #[test]
     fn a_claim_root_makes_changes_hands_with_its_token() {
         let (root, state, manager) = owners_state();
-        let (claim, slot) = (state.join(".claim.1.1.vm-1"), state.join("slot"));
+        let (claim, slot) = (state.join(CLAIM), state.join("slot"));
         let mut seen = Vec::new();
         manager
-            .rename_claim_onto_slot("name", &token(), &claim, &slot, || {
+            .rename_claim_onto_slot("name", &token(), &held(&state), CLAIM, "slot", || {
                 for path in [claim.clone(), claim.join("1.1.vm-1")] {
                     let meta = std::fs::symlink_metadata(path).unwrap();
                     seen.push((meta.uid(), meta.gid(), meta.mode() & 0o7777));
@@ -6090,7 +6397,7 @@ mod planted_link_tests {
             let victim = root.path().join(plant);
             std::fs::create_dir(&victim).unwrap();
             std::fs::write(victim.join("kept"), "").unwrap();
-            let held = std::fs::File::open(&victim).unwrap();
+            let kept_open = std::fs::File::open(&victim).unwrap();
             made_dir_hook::set(move |made| {
                 std::fs::remove_dir(made).unwrap();
                 match plant {
@@ -6099,10 +6406,10 @@ mod planted_link_tests {
                 }
             });
             manager
-                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
+                .rename_claim_onto_slot("name", &token(), &held(&state), CLAIM, "slot", || {})
                 .expect_err(plant);
-            assert_eq!(held.metadata().unwrap().uid(), 0, "{plant}");
-            let inside = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+            assert_eq!(kept_open.metadata().unwrap().uid(), 0, "{plant}");
+            let inside = PathBuf::from(format!("/proc/self/fd/{}", kept_open.as_raw_fd()));
             assert_eq!(std::fs::read_dir(inside).unwrap().count(), 1, "{plant}");
             if claim.is_symlink() {
                 std::fs::remove_file(&claim).unwrap();
@@ -6119,19 +6426,23 @@ mod planted_link_tests {
         let (root, state, manager) = owners_state();
         std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o755)).unwrap();
         let slot = manager.name_slot("shared");
-        let bucket = manager.bucket_dir(NAMES_DIR, &bucket_of("shared")).unwrap();
+        let held = manager
+            .bucket_to_write(NAMES_DIR, &bucket_of("shared"))
+            .unwrap();
         // No process has these PIDs.
         let dead = |pid: u32| NameToken {
             pid,
             start: 1,
             vm_id: format!("vm-{pid}"),
         };
-        let claim = |pid| bucket.join(format!("{CLAIM_PREFIX}{}", dead(pid).file_name()));
+        let claim_name = |pid| format!("{CLAIM_PREFIX}{}", dead(pid).file_name());
+        let claim = |pid| held.path().join(claim_name(pid));
         let (holder, handed, unhanded) = (4_000_000_000, 4_000_000_001, 4_000_000_002);
+        let (name, claimed) = (slot_name("shared"), claim_name(holder));
         manager
-            .rename_claim_onto_slot("shared", &dead(holder), &claim(holder), &slot, || {})
+            .rename_claim_onto_slot("shared", &dead(holder), &held, &claimed, &name, || {})
             .unwrap();
-        make_claim_dir(&claim(handed), &dead(handed), b"").unwrap();
+        make_claim_dir(&held, &claim_name(handed), &dead(handed), b"").unwrap();
         // Killed before the claim changed hands.
         std::fs::create_dir(claim(unhanded)).unwrap();
         std::fs::write(claim(unhanded).join(dead(unhanded).file_name()), "").unwrap();
@@ -6185,7 +6496,7 @@ mod planted_link_tests {
                 };
                 chown(&names, Some(uid), Some(uid)).unwrap();
             });
-            match manager.shared_dir(&state, NAMES_DIR) {
+            match manager.shared_dir(&held(&state), NAMES_DIR) {
                 Ok(_) => taken.push(first),
                 Err(error) => {
                     let error = format!("{error:#}");
