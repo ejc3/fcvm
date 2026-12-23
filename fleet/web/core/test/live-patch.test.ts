@@ -124,6 +124,20 @@ describe("a page that takes patches", () => {
     expect(feed(s, patch(3, 4, [[["viewers", "count"], 2]])).accepted!.viewers.count).toBe(2);
   });
 
+  it("takes the snapshots after one it could not read, from a coordinator that counts from less", () => {
+    const tiles = fleet().tiles.map((t, i) => (i === 1 ? { ...t, half: "gcp" } : t));
+    const bad = feed(feed(first(), HELLO), snapshotText(2, { ...fleet(), tiles } as unknown as ReturnType<typeof fleet>));
+    expect(bad.protocolErrors).toBe(1);
+    expect(bad.version).toBe(5);
+    // An old coordinator sends another snapshot; version 3 is still under this page's last.
+    const s = feed(bad, snapshotText(3, fleet(2, 2, { viewers: { count: 7, active: 7 } })));
+    expect(s.version).toBe(3);
+    expect(s.accepted!.viewers.count).toBe(7);
+    const on = feed(s, patch(3, 4, [[["viewers", "count"], 8]]));
+    expect(on.resync).toBe(false);
+    expect(on.accepted!.viewers.count).toBe(8);
+  });
+
   it("keeps a change that came with a part it could not read", () => {
     // Tile 2 says something unreadable while the viewers change; then the tile is mended.
     const bad = feed(first(), patch(5, 6, [[["viewers", "count"], 9], [["tiles", 1, "half"], "gcp"]]));

@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// How deep a patch looks: `tiles` / 3 / `gpu_stats` is three steps. A value below that is sent
 /// with the one that holds it.
 const DEPTH: usize = 3;
-/// Patches kept per snapshot, one for each version they start from. Readers that keep up all
-/// start from the last one or two; a patch from any other version is made for its reader alone.
+/// Patches kept per snapshot besides the one from the snapshot before it, which every reader that
+/// keeps up shares. One for each version they start from; a patch from any other version is made
+/// for its reader alone.
 const PATCHES_KEPT: usize = 8;
 
 /// When a value last changed. `kids` are an object's values or an array's elements in their
@@ -123,6 +124,9 @@ pub struct Snapshot {
     state: Value,
     stamp: Arc<Stamp>,
     text: OnceLock<Utf8Bytes>,
+    /// The version of the snapshot before this one, and the patch from it.
+    prev: Option<u64>,
+    from_prev: OnceLock<Utf8Bytes>,
     patches: Mutex<Vec<(u64, Utf8Bytes)>>,
 }
 
@@ -148,6 +152,8 @@ impl Snapshot {
             state,
             stamp,
             text: OnceLock::new(),
+            prev: prev.map(|p| p.version),
+            from_prev: OnceLock::new(),
             patches: Mutex::default(),
         }
     }
@@ -167,23 +173,32 @@ impl Snapshot {
         if self.stamp.whole > since || since > self.version {
             return self.text().clone();
         }
-        // Held while the patch is made, so the sockets that wait for the same one share it.
-        let mut patches = self.patches.lock().unwrap();
-        if let Some((_, t)) = patches.iter().find(|(v, _)| *v == since) {
-            return t.clone();
+        if Some(since) == self.prev {
+            return self.from_prev.get_or_init(|| self.patch(since)).clone();
         }
-        let mut set = Vec::new();
-        self.stamp
-            .patch(&self.state, since, &mut Vec::new(), &mut set);
-        let t = text(&ServerMsg::Patch {
-            version: self.version,
-            since,
-            set,
-        });
-        if patches.len() < PATCHES_KEPT {
+        let kept =
+            |p: &[(u64, Utf8Bytes)]| p.iter().find(|(v, _)| *v == since).map(|p| p.1.clone());
+        if let Some(t) = kept(&self.patches.lock().unwrap()) {
+            return t;
+        }
+        // Made outside the lock: two readers may both make it, and none waits for another's.
+        let t = self.patch(since);
+        let mut patches = self.patches.lock().unwrap();
+        if patches.len() < PATCHES_KEPT && kept(&patches).is_none() {
             patches.push((since, t.clone()));
         }
         t
+    }
+
+    fn patch(&self, since: u64) -> Utf8Bytes {
+        let mut set = Vec::new();
+        self.stamp
+            .patch(&self.state, since, &mut Vec::new(), &mut set);
+        text(&ServerMsg::Patch {
+            version: self.version,
+            since,
+            set,
+        })
     }
 }
 
@@ -238,11 +253,12 @@ mod tests {
     }
 
     fn random_value(r: &mut Rng, depth: u64) -> Value {
-        match r.below(if depth == 0 { 3 } else { 5 }) {
+        match r.below(if depth == 0 { 4 } else { 6 }) {
             0 => Value::Null,
             1 => json!(r.below(4)),
             2 => json!(format!("s{}", r.below(4))),
-            3 => (0..r.below(4))
+            3 => json!([-0.0, 0.0, 0.5, 1.0][r.below(4) as usize]),
+            4 => (0..r.below(4))
                 .map(|_| random_value(r, depth - 1))
                 .collect(),
             _ => Value::Object(
@@ -371,5 +387,20 @@ mod tests {
         more["windows"] = json!({});
         let five = Snapshot::new(Some(&four), 8, more);
         assert_eq!(v(five.after(7))["type"], "snapshot");
+    }
+    /// Readers behind by many different amounts do not take the place of the patch that every
+    /// reader which keeps up is sent.
+    #[test]
+    fn the_patch_from_the_snapshot_before_is_made_once() {
+        let mut snap = Snapshot::new(None, 1, json!({"n": 1}));
+        for version in 2..30 {
+            snap = Snapshot::new(Some(&snap), version * 3, json!({"n": version}));
+        }
+        for since in 1..20 {
+            snap.after(since);
+        }
+        assert_eq!(snap.after(84).as_ptr(), snap.after(84).as_ptr());
+        // One of the others that has a place is shared too.
+        assert_eq!(snap.after(3).as_ptr(), snap.after(3).as_ptr());
     }
 }

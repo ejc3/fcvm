@@ -765,18 +765,24 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
         let mut sent: Option<u64> = None;
         let mut status_sent = 0u64;
         loop {
-            let snap = snapshots.borrow_and_update().clone();
-            if sent.is_none_or(|v| snap.version > v) && !snap.is_none() {
-                // Always from the version this socket sent last, so one that reads slowly gets
-                // one patch over every version it missed.
-                let text = match sent {
-                    Some(v) if patches => snap.after(v),
-                    _ => snap.text().clone(),
-                };
+            // The text and its version alone, so a socket that stalls does not hold the state too.
+            let next = {
+                let snap = snapshots.borrow_and_update().clone();
+                (sent.is_none_or(|v| snap.version > v) && !snap.is_none()).then(|| {
+                    // Always from the version this socket sent last, so one that reads slowly
+                    // gets one patch over every version it missed.
+                    let text = match sent {
+                        Some(v) if patches => snap.after(v),
+                        _ => snap.text().clone(),
+                    };
+                    (text, snap.version)
+                })
+            };
+            if let Some((text, version)) = next {
                 if sink.send(Message::Text(text)).await.is_err() {
                     return;
                 }
-                sent = Some(snap.version);
+                sent = Some(version);
             }
             tokio::select! {
                 biased;

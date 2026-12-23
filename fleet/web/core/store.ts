@@ -613,7 +613,7 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
           return { ...s, own, cameraWatches };
         }
         case "snapshot": {
-          if (s.live !== null && msg.version <= s.version) return s; // older or repeated: dropped
+          if (s.live !== null && msg.version <= s.live.version) return s; // older or repeated: dropped
           return accept(s, { version: msg.version, raw: msg.raw }, e.at);
         }
         case "patch": {

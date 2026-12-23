@@ -625,21 +625,20 @@ async fn a_page_that_asks_for_patches_holds_the_state_a_page_of_snapshots_is_sen
     let end = whole.receipt("n-11").await["version"].as_u64().unwrap();
     whole.at_least(end).await;
     patched.at_least(end).await;
-    let mut common = 0;
-    for (v, s) in &whole.snapshots {
-        if let Some(p) = patched.snapshots.get(v) {
-            assert_eq!(p, s, "version {v}");
-            common += 1;
+    let mut by_patch = 0;
+    for (v, kind) in patched.order.iter().zip(&patched.kinds) {
+        if let Some(s) = whole.snapshots.get(v) {
+            assert_eq!(&patched.snapshots[v], s, "version {v}");
+            by_patch += usize::from(*kind == "patch");
         }
     }
-    assert!(common >= 1);
+    assert!(by_patch >= 1, "{:?}", patched.kinds);
     assert!(
         whole.kinds.iter().all(|k| *k == "snapshot"),
         "{:?}",
         whole.kinds
     );
     assert_eq!(patched.kinds[0], "snapshot");
-    assert!(patched.kinds[1..].contains(&"patch"), "{:?}", patched.kinds);
 
     drop(patched);
     let mut again = Viewer::connect_raw(&url, Some("198.51.100.2")).await;

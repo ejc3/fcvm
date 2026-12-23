@@ -130,7 +130,8 @@ change below that sends the value at the third. An object whose keys changed and
 length changed are sent whole at their own path, so a patch never removes anything; when the
 state's own keys changed (a mode's part appeared or went), the message is a `snapshot`. A socket
 that skipped versions gets one patch over all of them. `set` can be empty: the version moved,
-which a receipt may wait for, and nothing a browser is sent did.
+which a receipt may wait for, and nothing a browser is sent did. A number that changes only from
+`0.0` to `-0.0` or back counts as unchanged, so the sign of zero is not carried.
 
 A page that is sent a patch whose `since` is not the version it holds, or a path that is not in
 its state, closes the socket and connects again. The coordinator and the page deploy
