@@ -44,7 +44,8 @@ STAND_IN_REQBENCH = textwrap.dedent('''
             error = SurvivedTeardown("firecracker outlived the kill")
             error.record = {"teardown": {"survivors": ["firecracker"]}}
             raise error
-        rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "log": None,
+        rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "spawn_to_port_ms": 4.5,
+               "log": None,
                "render": {"image_sha256": "abc", "image_bytes": 7, "viewport": args.viewport,
                           "width": 1280, "height": 720}}
         if getattr(args, "keep_image", False):
@@ -135,7 +136,8 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual([("answered" in row, row.get("seq")) for row in lines[1:]],
                          [(True, 1), (False, 1), (True, 2), (False, 2)])
         answered, row = lines[1], lines[2]
-        self.assertEqual((answered["ok"], answered["ms"]), (True, 12.5))
+        self.assertEqual((answered["ok"], answered["ms"], answered["restore_ms"]),
+                         (True, 12.5, 4.5))
         self.assertEqual((row["ok"], row["ms"], row["page"], row["level"]), (True, 12.5, 0, 4))
         self.assertEqual((row["sha256"], row["bytes"]), ("abc", 7))
         # the clone's processes, those it reaped, and the memory the kernel freed for it
@@ -248,7 +250,7 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual(reqbench.kept + cdpdrive.kept, [False, False])
         for row in lines + kite:
             self.assertNotIn("shot", row)
-        self.assertEqual(sorted(lines[1]), ["answered", "error", "ms", "ok", "seq"])
+        self.assertEqual(sorted(lines[1]), ["answered", "error", "ms", "ok", "restore_ms", "seq"])
 
     def test_with_a_shot_file_the_image_is_written_before_the_line_that_answers(self):
         shot = os.path.join(self.dir.name, "fcvm-3.jpg")

@@ -39,6 +39,7 @@ export const every = (s: string) => `every ${s} s`;
 export const vmCount = (n: string) => `VM ${n}`;
 export const renderCount = (n: string) => `render ${n}`;
 export const msText = (ms: string) => `${ms} ms`;
+export const renderingFor = (s: string) => `rendering ${s} s`;
 export const failedCount = (n: string) => `${n} failed`;
 export const KEY_FCVM = "One mark, one VM. Length is render time; the tall start is the restore.";
 export const KEY_KITESURF = "One mark, one render. No restore.";
@@ -257,6 +258,7 @@ const TEMPLATES: RegExp[] = [
   pattern(vmCount, ["n"]),
   pattern(renderCount, ["n"]),
   pattern(msText, ["n"]),
+  pattern(renderingFor, ["n"]),
   pattern(failedCount, ["n"]),
   pattern(stoppedFor, ["n"]),
   pattern(unsupported, ["t"]),

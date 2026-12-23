@@ -125,7 +125,8 @@ describe("the mock's frame socket speaks the contract", () => {
 
   it("reads the contract's fields", () => {
     expect([...fields["hello"]!].sort()).toEqual(["at", "id", "pages", "shot", "sides", "type", "url", "v"]);
-    expect([...fields["render"]!].sort()).toEqual(["at", "bytes", "error", "grant", "level", "ms", "ok", "page", "seq", "sha256", "side", "skipped", "type"]);
+    expect([...fields["render"]!].sort()).toEqual(["at", "bytes", "error", "grant", "level", "ms", "ok", "page", "restore_ms", "seq", "sha256", "side", "skipped", "type"]);
+    expect([...fields["rendering"]!].sort()).toEqual(["page", "side", "since", "type"]);
     expect([...fields["stats"]!].sort()).toEqual(["at", "report", "type"]);
     expect([...fields["want"]!].sort()).toEqual(["per_tile_ms", "type"]);
   });
@@ -249,6 +250,35 @@ describe("the mock's faults", () => {
     expect((await res).status).toBe(200);
     ws.terminate();
     r.fault({ reset: true });
+  });
+
+  it("a slow tile's render is said to be out since it started, and to be over at a reset", async () => {
+    const ws = new WebSocket(r.frameUrlV4());
+    const said: Record<string, unknown>[] = [];
+    let heard = () => {};
+    ws.on("open", () => ws.send(admission()));
+    ws.on("message", (d) => {
+      const m = JSON.parse(String(d)) as Record<string, unknown>;
+      if (m["type"] !== "rendering") return;
+      said.push(m);
+      heard();
+    });
+    const nth = (n: number) => new Promise<void>((res) => {
+      heard = () => {
+        if (said.length >= n) res();
+      };
+      heard();
+    });
+    const from = host.now();
+    r.fault({ slow: "fcvm/example.com" });
+    await nth(1);
+    expect(said[0]).toMatchObject({ type: "rendering", side: "fcvm", page: "example.com" });
+    const since = said[0]!["since"] as number;
+    expect([since >= from, host.now() - since >= 2000]).toEqual([true, true]);
+    r.fault({ reset: true });
+    await nth(2);
+    expect(said[1]).toEqual({ type: "rendering", side: "fcvm", page: "example.com", since: null });
+    ws.terminate();
   });
 
   it("hang holds every handshake unanswered until reset", async () => {

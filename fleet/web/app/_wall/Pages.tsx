@@ -44,7 +44,7 @@ function Strip({ marks, side }: { marks: MarkView[]; side: string }) {
         ) : (
           <g key={i} className="ok">
             <rect x={m.x * 100} y={lane(m.lane)} width={Math.max(0.4, m.w * 100 - 0.3)} height={3} />
-            {side === "fcvm" ? <rect className="peg" x={m.x * 100} y={0} width={0.6} height={14} /> : null}
+            {side === "fcvm" && m.restore !== 0 ? <rect className="peg" x={m.x * 100} y={0} width={m.restore === null ? 0.6 : Math.max(0.4, m.restore * 100)} height={14} /> : null}
           </g>
         ),
       )}
@@ -75,6 +75,11 @@ function Tile({ t }: { t: PageTileView }) {
         {t.meter ? (
           <span className={`pg-meter${t.filled ? " filled" : ""}`} data-testid="pg-meter" data-pt="">
             {t.meter}
+          </span>
+        ) : null}
+        {t.rendering ? (
+          <span className="pg-rendering" data-testid="pg-rendering" data-pt="">
+            {t.rendering}
           </span>
         ) : null}
         {t.status ? (

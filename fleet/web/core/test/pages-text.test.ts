@@ -28,6 +28,8 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.renderCount("6,000")).toBe("render 6,000");
     expect(T.msText("283")).toBe("283 ms");
     expect(T.failedCount("1")).toBe("1 failed");
+    expect(T.renderingFor("4")).toBe("rendering 4 s");
+    expect([T.isPageText("rendering 4 s"), T.isPageText("rendering a while")]).toEqual([true, false]);
     expect(T.KEY_FCVM).toBe("One mark, one VM. Length is render time; the tall start is the restore.");
     expect(T.KEY_KITESURF).toBe("One mark, one render. No restore.");
     expect(T.WAITING).toBe("Waiting for the first render");

@@ -31,10 +31,14 @@ Host to viewer:
 - `render`, one per completed render that this connection is sent:
   `{"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,
   "ok":true,"sha256":"75d7…","grant":"v1.…","bytes":17377,"level":15,"skipped":0}`.
-  `seq` counts the side's renders; `at` is when the answer arrived (Unix ms, the host's clock); `ms`
+  `"restore_ms":96.4` (added for #2160) is the part of an fcvm render's `ms` until the clone's
+  browser port accepted. `seq` counts the side's renders; `at` is when the answer arrived (Unix ms, the host's clock); `ms`
   is the render's time; `level` is the side's renders in flight then; `sha256` and `bytes` are the
   screenshot's, and `grant` what it is fetched with (all absent when `ok` is false, which carries `"error"`, a short text, instead);
   `skipped` is how many renders of this tile completed since the last one this connection was sent.
+- `rendering` (added for #2160): `{"type":"rendering","side":"fcvm","page":"example.com","since":1795623530407}`,
+  once a tile's oldest render still out has been out for 2 s: when that render started. Sent again
+  with another `since`, or null once it is over.
 - `stats`, about once a second: `{"type":"stats","at":…,"report":{…}}` where `report` has the shape
   of `state.renders.report` (sides, tiles, search state, `overlay_seq`).
 
