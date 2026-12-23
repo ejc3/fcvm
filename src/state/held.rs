@@ -4,6 +4,8 @@
 //! anything at any name in it at any time. So the state directory is opened once, a directory
 //! in it is opened from there without following a link, who owns it is read from that
 //! descriptor, and what is made, renamed or removed in it is named relative to that descriptor.
+//! A held directory that is removed is not looked for again: what is made in it fails with
+//! ENOENT, and nothing is made in what is at its path by then.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -112,11 +114,6 @@ impl HeldDir {
         &self.path
     }
 
-    /// Whether the directory has been removed since it was opened: nothing can be made in it.
-    pub(super) fn is_gone(&self) -> bool {
-        nix::sys::stat::fstat(&self.fd).is_ok_and(|stat| stat.st_nlink == 0)
-    }
-
     pub(super) fn file(&self) -> &File {
         &self.fd
     }
@@ -164,7 +161,8 @@ impl HeldDir {
         )?)
     }
 
-    /// Remove the directory `name` and everything in it. A link at any depth is not followed.
+    /// Remove the directory `name` and everything in it. That no link is followed, at `name` or
+    /// below it, rests on the standard library's `remove_dir_all`.
     pub(super) fn remove_tree(&self, name: &str) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         // The standard library has no `*at` form; this leads to the directory held.

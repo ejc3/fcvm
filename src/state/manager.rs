@@ -1191,9 +1191,9 @@ pub struct StateManager {
     /// Whether a state is replaced by a plain rename here (`rename_replaces`), read at the
     /// first write.
     rename_replaces: std::sync::OnceLock<bool>,
-    /// The state directory, held open from its first use after the layout check
-    /// (`StateManager::held`) for as long as it is there.
-    kept: std::sync::Mutex<Option<Arc<HeldDir>>>,
+    /// The state directory, held open for good from the layout check, which is its first use
+    /// (`StateManager::held`).
+    kept: std::sync::OnceLock<Arc<HeldDir>>,
     /// The bucket each kind was last used in, held open (`StateManager::bucket`). A start
     /// works in one bucket of each, so it opens each once; one per kind is kept, so a manager
     /// that goes through many VMs holds no more.
@@ -1304,26 +1304,19 @@ impl StateManager {
             layout_readable: std::sync::OnceLock::new(),
             layout_written: std::sync::OnceLock::new(),
             rename_replaces: std::sync::OnceLock::new(),
-            kept: std::sync::Mutex::new(None),
+            kept: std::sync::OnceLock::new(),
             buckets: std::sync::Mutex::new(Vec::new()),
             refuses_owner: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// The state directory, held open. Opened once, and again when it has been removed since;
-    /// until this manager knows which directory the store is bound to, every call opens it.
-    /// NotFound when there is none yet.
+    /// The state directory, held open. Opened once; until this manager knows which directory
+    /// the store is bound to, every call opens it again. NotFound when there is none yet.
     fn held(&self) -> std::io::Result<Arc<HeldDir>> {
-        match self.kept() {
-            Some(kept) => Ok(kept),
+        match self.kept.get() {
+            Some(kept) => Ok(kept.clone()),
             None => Ok(self.hold(HeldDir::open(self.dir())?)),
         }
-    }
-
-    /// The state directory this manager keeps open, unless that one has been removed.
-    fn kept(&self) -> Option<Arc<HeldDir>> {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        kept.clone().filter(|kept| !kept.is_gone())
     }
 
     /// Keep `held`, the state directory just opened, for [`Self::held`], once it is known to
@@ -1331,26 +1324,18 @@ impl StateManager {
     fn hold(&self, held: HeldDir) -> Arc<HeldDir> {
         let held = Arc::new(held);
         if (!self.of_store || self.bound_dir.get().is_some()) && held.path() == self.dir() {
-            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            *kept = Some(held.clone());
-            self.kept_buckets().clear();
+            let _ = self.kept.set(held.clone());
         }
         held
     }
 
     /// The bucket `bucket` of `kind` (`VMS_DIR`, `NAMES_DIR` or `PIDS_DIR`), held open and
     /// looked at ([`Self::look_below`]). `None` when there is none, which is also so when
-    /// there is no state directory. One that was removed since it was opened is looked for
-    /// again.
+    /// there is no state directory.
     fn bucket(&self, kind: &'static str, bucket: &str) -> Result<Option<Arc<HeldDir>>> {
         let known = |(of, name, _): &&KeptBucket| *of == kind && name == bucket;
-        let kept = self
-            .kept_buckets()
-            .iter()
-            .find(known)
-            .map(|(.., held)| held.clone());
-        if let Some(held) = kept.filter(|held| !held.is_gone()) {
-            return Ok(Some(held));
+        if let Some((.., held)) = self.kept_buckets().iter().find(known) {
+            return Ok(Some(held.clone()));
         }
         let state_dir = match self.held() {
             Ok(held) => held,
@@ -1374,11 +1359,8 @@ impl StateManager {
         held: HeldDir,
     ) -> Arc<HeldDir> {
         let held = Arc::new(held);
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if kept
-            .as_ref()
-            .is_some_and(|kept| Arc::ptr_eq(kept, state_dir))
-        {
+        let kept = self.kept.get();
+        if kept.is_some_and(|kept| Arc::ptr_eq(kept, state_dir)) {
             let mut buckets = self.kept_buckets();
             buckets.retain(|(of, ..)| *of != kind);
             buckets.push((kind, bucket.to_string(), held.clone()));
@@ -1490,8 +1472,8 @@ impl StateManager {
     /// only when there is something of layout 2 to convert.
     fn scan_layout(&self) -> Result<Option<LayoutScan>> {
         // The directory kept, once there is one: what is refused, removed and marked is in it.
-        let listed = match self.kept() {
-            Some(kept) => kept.names().map(|names| (kept, names)),
+        let listed = match self.kept.get() {
+            Some(kept) => kept.names().map(|names| (kept.clone(), names)),
             None => HeldDir::open_and_list(self.dir()).map(|(dir, names)| (self.hold(dir), names)),
         };
         let (held, names) = match listed {
@@ -5997,37 +5979,28 @@ mod tests {
         }
     }
 
-    /// A manager outlives the directories it holds: a claim, a save and a read work in what is
-    /// at the path once those are removed. RED BEFORE THE FIX: each failed with ENOENT.
+    /// The state directory's owner can remove it and put a link to another directory at its
+    /// path. A manager that has it open makes nothing behind the link. RED BEFORE THE FIX: it
+    /// opened the path again and wrote the claim and the state there.
     #[tokio::test]
-    async fn a_removed_directory_is_opened_again() {
+    async fn a_removed_state_directory_is_not_looked_for_again() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("state");
+        let [dir, victim] = ["state", "victim"].map(|n| root.path().join(n));
+        std::fs::create_dir(&victim).unwrap();
         let manager = StateManager::new(dir.clone());
         manager.init().await.unwrap();
         let mut vm = named_state("vm-again", "again");
         manager.claim_name(&mut vm).await.unwrap();
-        for what in ["the buckets", "the state directory"] {
-            if what == "the buckets" {
-                for kind in [VMS_DIR, NAMES_DIR, PIDS_DIR] {
-                    std::fs::remove_dir_all(dir.join(kind)).unwrap();
-                }
-            } else {
-                std::fs::remove_dir_all(&dir).unwrap();
-                std::fs::create_dir(&dir).unwrap();
-            }
-            let claimed = manager.claim_name(&mut vm).await;
-            assert!(claimed.is_ok(), "a claim without {what}: {claimed:?}");
-            std::fs::remove_dir_all(dir.join(VMS_DIR)).unwrap();
-            let saved = manager.save_state(&vm).await;
-            assert!(saved.is_ok(), "a save without {what}: {saved:?}");
-            assert!(manager.state_file("vm-again").exists(), "{what}");
-            // Another process made the bucket and the state in it.
-            std::fs::remove_dir_all(dir.join(VMS_DIR)).unwrap();
-            let other = StateManager::new(dir.clone());
-            other.save_state(&vm).await.unwrap();
-            let loaded = manager.load_state("vm-again").await;
-            assert!(loaded.is_ok(), "a read without {what}: {loaded:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&victim, &dir).unwrap();
+        let claimed = manager.claim_name(&mut vm).await;
+        let saved = manager.save_state(&vm).await;
+        assert_eq!(top_level(&victim), [""; 0], "{claimed:?} {saved:?}");
+        for error in [claimed.unwrap_err(), saved.unwrap_err()] {
+            assert!(
+                format!("{error:#}").contains("ENOENT") || is_not_found(&error),
+                "{error:#}"
+            );
         }
     }
 
