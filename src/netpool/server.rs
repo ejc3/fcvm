@@ -279,7 +279,7 @@ impl Namespace {
             .with_context(|| format!("creating {}", pid_dir.display()))?;
         let mut network = slot_network(vm_id, pid_dir.clone(), stack, host_ipv6);
         network.setup().await.context("configuring the network")?;
-        let (mut holder, holder_pid) = crate::commands::common::spawn_namespace_holder()
+        let (mut holder, holder_pid) = crate::commands::common::spawn_pooled_namespace_holder()
             .await
             .context("starting the holder")?;
         let built = async {

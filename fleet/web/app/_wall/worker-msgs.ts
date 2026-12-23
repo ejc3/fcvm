@@ -6,7 +6,7 @@ import type { Box, DrawPlan, FrameStats, StreamMode } from "../../core/index.ts"
 export interface DrawSettings {
   /** Page background under the image (mosaic: black; an opened tile: the panel colour). */
   background: string;
-  /** Dim factor for a tile that fell behind the common t. */
+  /** Dim factor for a tile that fell behind the common t, or a separate picture whose stream stopped. */
   dimAlpha: number;
   fadeInMs: number;
 }
