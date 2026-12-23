@@ -14,9 +14,11 @@ on:
 permissions:
   contents: read
 
+# The promotions' group (fleet-prod-promote.yml): cancel the run that holds it to roll back at once.
 concurrency:
   group: fleet-prod-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   rollback:

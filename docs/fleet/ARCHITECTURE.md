@@ -308,6 +308,20 @@ then requires verified starts from the GPU host's board and prints that the host
 spot shortage does not roll back an unrelated release. A renders promotion in that state keeps the
 image, since Pages passed on it, but its run fails, because Starts never ran on that image there.
 
+The release function records, for each renders release, the classes that production's smoke passed on.
+While a class that production has is missing from that record, the renders promotion checks the release
+production runs, daily, before it promotes another, and the pair's promotion leaves that class out of
+its smoke. The two promotions and the rollback run one at a time, each for its whole run.
+
+Production gets the two classes in this order:
+
+1. ejc3/fcvm#2933, and its coordinator in production.
+2. ejc3/aws#1504: production's empty renders pointer. Neither class exists.
+3. The renders promotion, by hand or daily: staging's smokes, then the pointer names an image.
+4. The change in ejc3/aws that turns the classes on (`fcvm_fleet_prod_classes`). It restarts
+   production's coordinator.
+5. Right after it, the renders promotion with request `check`. A daily run does the same if nobody asks.
+
 ### EC2 tiles (the comparison)
 
 An EC2 tile is one spot instance with one GPU: g4dn.xlarge (x86, one T4) or g5g.xlarge

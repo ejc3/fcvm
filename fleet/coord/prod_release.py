@@ -24,6 +24,8 @@ fleet-prod-renders-promote.yml through IMAGE_RELEASE's renders actions (ProdRend
     prod_release.py renders-hold                    as hold --image true, for the renders hosts too
     prod_release.py renders-promote RECEIPT         move prod's renders templates to staging's release
     prod_release.py renders-rollback RECEIPT PRIOR  return them to the release before
+    prod_release.py renders-record RECEIPT PAGES_V4 PAGES_V6 STARTS_V4 STARTS_V6
+                                                    record what prod's smoke checked on the release
 
 Each subcommand writes its results to $GITHUB_OUTPUT. Exit 3 means held: nothing changed.
 Output carries commits, digests, generations, build ids and run ids: no host, address or account.
@@ -62,6 +64,8 @@ SKEW_SECONDS = 60
 # IMAGE_RELEASE's actions for each track: its status, promotion and rollback.
 PAIR = ("prod-status", "promote-prod", "rollback-prod")
 RENDERS = ("renders-status", "promote-renders", "rollback-renders")
+# Prod's two CPU host classes, as the release function names them, and the variable that says prod has each.
+CLASSES = {"renders": "PROD_PAGES_HOST", "starts": "PROD_STARTS_HOST"}
 # One GitHub-hosted job runs at most 6 hours; the hold leaves the rest of it for the release.
 HOLD_SECONDS = 350 * 60
 POLL_SECONDS = 60
@@ -265,10 +269,45 @@ def decide():
     return target, prior, changes, prior_lane
 
 
+def classes_on():
+    return [kind for kind, name in CLASSES.items() if os.environ.get(name) == "true"]
+
+
+def unproven():
+    """The host classes that prod's smoke has not passed on yet, on the renders release prod runs. The pair's promotion
+    leaves them out of its smoke: their first check is the renders promotion's, and must not roll the pair back. A
+    renders track that is not there, or refuses to say, proves nothing and does not stop the pair either."""
+    if os.environ.get("PROD_PAGES_HOST") not in ("true", "false"):
+        return list(CLASSES)
+    status = lambda_result("IMAGE_RELEASE", {"action": RENDERS[0]})
+    left = [kind for kind in CLASSES if status.get("status") != "ok" or kind not in status["smoked"]]
+    if set(left) & set(classes_on()):
+        notice(f"this run does not check prod's own hosts for {', '.join(left)}: no smoke has passed on them yet "
+               "(fleet-prod-renders-promote.yml checks them)")
+    return left
+
+
+def renders_record(receipt, pages, starts):
+    """Record the classes that a passed smoke checked on `receipt` over both families; whether that is every class prod
+    has. The Starts host is not checked while EC2 has none to give, and such a smoke passes."""
+    checked = [kind for kind, results, word in (("renders", pages, "success"), ("starts", starts, "passed"))
+               if kind in classes_on() and set(results) == {word}]
+    if checked:
+        result = lambda_result("IMAGE_RELEASE", {"action": "record-renders", "receipt": receipt, "classes": checked})
+        if result.get("status") != "recorded":
+            raise RuntimeError(f"what prod's smoke checked was not recorded ({result.get('status')})")
+    missing = [kind for kind in classes_on() if kind not in checked]
+    if missing or not checked:
+        print(f"::error::renders release {receipt['generation']} is NOT verified on prod for {', '.join(missing) or 'any class'}. "
+              "Prod keeps it, and the next run checks it again", flush=True)
+    return bool(checked) and not missing
+
+
 def renders_decide(request):
     """Staging's renders release and prod's, as (action, receipt, prior): "promote" prod from `prior` to staging's
     `receipt`, or, asked to go `back`, "return" prod from its `receipt` to its `prior`, or, asked to `check`, smoke the
-    `receipt` prod runs. Skip when nothing should.
+    `receipt` prod runs. Skip when nothing should. A `new` run checks the release prod runs first, while prod has a class
+    that no smoke has passed on with it: the class was just created, a run was cancelled, or EC2 had no Starts host.
 
     A smoke proves the release staging runs only while no staging host is left on an earlier image, which the release
     function says here and checks again before it moves prod. A release prod was returned from is promoted `again` only
@@ -284,8 +323,10 @@ def renders_decide(request):
             raise RuntimeError("prod has no earlier renders release to return to")
         return "return", prod, previous
     if request == "check":
-        if not prod["generation"] or "true" not in (os.environ.get("PROD_PAGES_HOST"), os.environ.get("PROD_STARTS_HOST")):
+        if not prod["generation"] or not classes_on():
             raise RuntimeError("prod has no renders release, or no host class to check it on")
+        return "check", prod, previous
+    if request == "new" and prod["generation"] and not set(classes_on()) <= set(status["smoked"]):
         return "check", prod, previous
     if not stage["generation"]:
         raise Skip("staging has no renders release")
@@ -452,7 +493,7 @@ def main(argv):
                    coordinator=str(changes["coordinator"]).lower(), web=str(changes["web"]).lower(),
                    lane=str(changes.get("lane", False)).lower(),
                    # The lane image prod ran before (empty: none), for a rollback; set only with the prod lane on.
-                   **({"prior_lane": prior_lane} if prior_lane is not None else {}))
+                   **({"prior_lane": prior_lane} if prior_lane is not None else {}), unproven=",".join(unproven()))
         elif action == "hold":
             if rest[:1] != ["--image"] or rest[1:] not in (["true"], ["false"]):
                 raise ValueError("hold --image true|false")
@@ -471,15 +512,15 @@ def main(argv):
                 output(action="none")
                 return 0
             # Prod's smoke has something to check only once a class exists there.
-            classes = "true" in (os.environ.get("PROD_PAGES_HOST"), os.environ.get("PROD_STARTS_HOST"))
-            output(action=what, receipt=receipt, prior=prior, classes=str(classes).lower(),
-                   starts=str(os.environ.get("PROD_STARTS_HOST") == "true").lower())
+            output(action=what, receipt=receipt, prior=prior, classes=str(bool(classes_on())).lower())
         elif action == "renders-hold":
             output(free="true" if hold(True, track=RENDERS) else "false")
         elif action == "renders-promote":
             output(image=image_promote(receipt_of(json.loads(rest[0])), track=RENDERS))
         elif action == "renders-rollback":
             output(image=image_rollback(receipt_of(json.loads(rest[0])), receipt_of(json.loads(rest[1])), track=RENDERS))
+        elif action == "renders-record":
+            return 0 if renders_record(receipt_of(json.loads(rest[0])), rest[1:3], rest[3:5]) else 1
         elif action == "record":
             output(record=record(json.loads(rest[0]), rest[1] or None, json.loads(rest[2])))
         elif action == "current":

@@ -41,10 +41,13 @@ on:
 permissions:
   contents: read
 
-# One promotion or rollback at a time; a newer pending run replaces an older pending one.
+# One promotion or rollback at a time, the renders image's included (fleet-prod-renders-promote.yml): the
+# whole run holds the group, so none releases between another's release and its smoke's verdict. queue: max
+# keeps every waiting run; each reads what to do only once it has the group. Every member needs it.
 concurrency:
   group: fleet-prod-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   enabled:
@@ -91,6 +94,7 @@ jobs:
       web: ${{ steps.decide.outputs.web }}
       lane: ${{ steps.decide.outputs.lane }}
       prior_lane: ${{ steps.decide.outputs.prior_lane }}
+      unproven: ${{ steps.decide.outputs.unproven }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -125,6 +129,8 @@ jobs:
           # With the prod lane on (repository variable), the set carries staging's lane image.
           FLEET_LAMBDA_LANE_PROD: ${{ vars.FLEET_LAMBDA_LANE_PROD }}
           LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
+          PROD_PAGES_HOST: ${{ vars.PROD_PAGES_HOST }}
+          PROD_STARTS_HOST: ${{ vars.PROD_STARTS_HOST }}
         run: python3 -B fleet/coord/prod_release.py decide
 
   hold:
@@ -274,12 +280,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   smoke:
-    needs: release
+    needs: [candidate, release]
     if: needs.release.result == 'success' && needs.release.outputs.held != 'true'
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/fleet-prod-smoke.yml
+    with:
+      unproven: ${{ needs.candidate.outputs.unproven }}
     # The smoke's jobs read fleet-prod-deploy's Access token; a called workflow sees secrets only when passed.
     secrets: inherit
 

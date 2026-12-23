@@ -17,17 +17,21 @@ name: Fleet prod renders promote
 # 5. release: the prod image release function (ejc3/aws, ProdRendersPublisher) checks again, under
 #    Terraform's lock, that staging runs this release on every host and that prod sleeps, then moves
 #    prod's templates and pointer. The first promotion finds no template: it writes the pointer, and
-#    the next Terraform apply creates the classes from it.
+#    a change in ejc3/aws then creates the classes from it.
 # 6. smoke: fleet-prod-smoke.yml's Pages and Starts checks alone, once prod has a class.
-# 7. starts-checked: the smoke passes without the Starts host while EC2 has none to give; each viewer
-#    waits 10 minutes for one, and the coordinator asks EC2 every minute. An image whose Starts role
-#    never ran on prod is not verified there. So then this job fails the run and says so, and nothing is
-#    returned, because Pages runs the image and passed. `check` runs 6 and 7 again for what prod runs.
+# 7. record: which classes the smoke passed on, for this release. The smoke also passes without the
+#    Starts host while EC2 has none to give (each viewer waits 10 minutes, and the coordinator asks EC2
+#    every minute). Then this job records Pages alone and fails the run, and nothing is returned.
 # 8. return: after a failed release or smoke, prod goes back to the release before. That release is
 #    then not promoted again on its own; dispatch with `again` to retry it.
 #
-# By hand: `again` and `check` as above, and `back` to return prod to its previous renders release.
-# `again` and `back` wait for prod to sleep.
+# While prod has a class with no such record for the release it runs, a run does 6 and 7 for that
+# release and nothing else, daily until it passes: after the classes are created, after a run that was
+# cancelled, and after one that had no Starts host. The pair's promotion leaves such a class out of its
+# own smoke (prod_release.py unproven), so a first check never rolls the pair back.
+#
+# By hand: `again` as above, also past a release that fails its check; `check` does 6 and 7 at once; `back`
+# returns prod to its previous renders release. `again` and `back` wait for prod to sleep.
 
 on:
   schedule:
@@ -44,11 +48,11 @@ on:
 permissions:
   contents: read
 
-# Not fleet-prod-release: a pending run there replaces another, and this one waits for hours. The two
-# promotions meet at Terraform's lock and at the group fleet-prod-viewer-smoke.
+# The host and tile pair's promotion and rollback share this group (fleet-prod-promote.yml).
 concurrency:
-  group: fleet-prod-renders-release
+  group: fleet-prod-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   enabled:
@@ -83,7 +87,6 @@ jobs:
       receipt: ${{ steps.decide.outputs.receipt }}
       prior: ${{ steps.decide.outputs.prior }}
       classes: ${{ steps.decide.outputs.classes }}
-      starts: ${{ steps.decide.outputs.starts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -205,27 +208,37 @@ jobs:
       scope: classes
     secrets: inherit
 
-  starts-checked:
-    name: Starts was checked on prod's own host
+  record:
+    name: Record what prod's smoke checked
     needs: [decide, smoke]
-    if: ${{ !cancelled() && needs.smoke.result == 'success' && needs.decide.outputs.starts == 'true' }}
+    if: ${{ !cancelled() && needs.smoke.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    environment: fleet-prod-deploy
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          role-session-name: fcvm-prod-renders-record-${{ github.run_id }}
+          mask-aws-account-id: true
       - env:
-          V4: ${{ needs.smoke.outputs.starts_v4 }}
-          V6: ${{ needs.smoke.outputs.starts_v6 }}
+          IMAGE_RELEASE: ${{ vars.IMAGE_RELEASE }}
+          PROD_PAGES_HOST: ${{ vars.PROD_PAGES_HOST }}
+          PROD_STARTS_HOST: ${{ vars.PROD_STARTS_HOST }}
           RECEIPT: ${{ needs.decide.outputs.receipt }}
-        run: |
-          generation=$(jq -r .generation <<<"$RECEIPT")
-          if [ "$V4" = passed ] && [ "$V6" = passed ]; then
-            echo "renders release $generation: the Starts host passed on prod over both families"
-            exit 0
-          fi
-          text="renders release $generation is NOT verified on prod for Starts (IPv4: ${V4:-no result}, IPv6: ${V6:-no result}). Prod keeps it: Pages passed. Dispatch this workflow with request check once EC2 has the host."
-          echo "::error::$text"
-          echo "$text" >> "$GITHUB_STEP_SUMMARY"
-          exit 1
+          PAGES_V4: ${{ needs.smoke.outputs.pages_v4 }}
+          PAGES_V6: ${{ needs.smoke.outputs.pages_v6 }}
+          STARTS_V4: ${{ needs.smoke.outputs.starts_v4 }}
+          STARTS_V6: ${{ needs.smoke.outputs.starts_v6 }}
+        run: python3 -B fleet/coord/prod_release.py renders-record "$RECEIPT" "$PAGES_V4" "$PAGES_V6" "$STARTS_V4" "$STARTS_V6"
 
   return:
     name: Return prod to the release before
@@ -266,7 +279,7 @@ jobs:
         run: python3 -B fleet/coord/prod_release.py renders-rollback "$RECEIPT" "$PRIOR"
       - name: What is left to do by hand
         if: needs.decide.outputs.action == 'return'
-        run: echo "::notice::prod's renders templates are back on the release before; run Fleet prod smoke with scope classes"
+        run: echo "::notice::prod's renders templates are back on the release before; dispatch this workflow with request check to smoke it"
       - name: The promotion failed
         if: needs.decide.outputs.action == 'promote'
         run: |

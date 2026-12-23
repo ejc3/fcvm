@@ -25,9 +25,19 @@ on:
       scope:
         type: string
         default: all
+      # Host classes (renders, starts) to leave out: no smoke has passed on them yet, and their first
+      # check is not the caller's (prod_release.py unproven).
+      unproven:
+        type: string
+        default: ''
     # Whether each viewer checked prod's own Starts host: "passed", "not run" (EC2 had none to give, and
     # the GPU host's board was checked), or empty (no such class, or the check failed).
+    # pages_*: "success" when the viewer checked Pages on its own host.
     outputs:
+      pages_v4:
+        value: ${{ jobs.ipv4.outputs.pages_host }}
+      pages_v6:
+        value: ${{ jobs.ipv6.outputs.pages_host }}
       starts_v4:
         value: ${{ jobs.ipv4.outputs.starts_host }}
       starts_v6:
@@ -75,6 +85,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     outputs:
+      pages_host: ${{ steps.pages.outcome }}
       starts_host: ${{ steps.starts.outputs.host }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -109,7 +120,8 @@ jobs:
       # coordinator itself says that EC2 has none to give (fleet.starts_shortage), the GPU host's board,
       # which viewers then get, is checked in its place, and the run says that the host was not.
       - name: Pages on its own host over IPv4
-        if: vars.PROD_PAGES_HOST == 'true'
+        id: pages
+        if: vars.PROD_PAGES_HOST == 'true' && !contains(inputs.unproven, 'renders')
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
@@ -120,7 +132,7 @@ jobs:
           set -o pipefail
           python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --modes pages | tee -a "$RUNNER_TEMP/smoke.jsonl"
       - name: Starts on its own host over IPv4
-        if: vars.PROD_STARTS_HOST == 'true'
+        if: vars.PROD_STARTS_HOST == 'true' && !contains(inputs.unproven, 'starts')
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
@@ -187,6 +199,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     outputs:
+      pages_host: ${{ steps.pages.outcome }}
       starts_host: ${{ steps.starts.outputs.host }}
     steps:
       - name: Fix workspace permissions (pre-checkout)
@@ -223,7 +236,8 @@ jobs:
       # coordinator itself says that EC2 has none to give (fleet.starts_shortage), the GPU host's board,
       # which viewers then get, is checked in its place, and the run says that the host was not.
       - name: Pages on its own host over IPv6
-        if: vars.PROD_PAGES_HOST == 'true'
+        id: pages
+        if: vars.PROD_PAGES_HOST == 'true' && !contains(inputs.unproven, 'renders')
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
@@ -234,7 +248,7 @@ jobs:
           set -o pipefail
           python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --modes pages | tee -a "$RUNNER_TEMP/smoke.jsonl"
       - name: Starts on its own host over IPv6
-        if: vars.PROD_STARTS_HOST == 'true'
+        if: vars.PROD_STARTS_HOST == 'true' && !contains(inputs.unproven, 'starts')
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}

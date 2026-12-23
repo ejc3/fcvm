@@ -5277,9 +5277,9 @@ class ProdClassSmokeTests(unittest.TestCase):
         for job, family, label in (("ipv4", "v4 --single-family", "IPv4"), ("ipv6", "v6", "IPv6")):
             steps = self.steps(job)
             self.assertEqual(steps[f"Pages on its own host over {label}"],
-                             (f"{self.PAGES} == 'true'", f"--target prod --family {family} --modes pages"))
+                             (f"{self.PAGES} == 'true' && !contains(inputs.unproven, 'renders')", f"--target prod --family {family} --modes pages"))
             self.assertEqual(steps[f"Starts on its own host over {label}"],
-                             (f"{self.STARTS} == 'true'", f"--target prod --family {family} --starts-host --require-starts-class --gpu-board-on-shortage"))
+                             (f"{self.STARTS} == 'true' && !contains(inputs.unproven, 'starts')", f"--target prod --family {family} --starts-host --require-starts-class --gpu-board-on-shortage"))
             # The modes the GPU hosts serve do not wait for either variable, and a run of the classes alone leaves them out.
             self.assertEqual(steps[f"Every mode and the broadcast over {label}"][0], "inputs.scope != 'classes'")
             self.assertEqual(steps[f"The page at fcvm.dev over {label}"][0], "vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'")
@@ -5333,11 +5333,23 @@ class ProdClassSmokeTests(unittest.TestCase):
                         self.assertIn("was NOT checked", out.stdout)
         text = self.text("fleet-prod-smoke.yml")
         for family, job in (("v4", "ipv4"), ("v6", "ipv6")):
-            self.assertIn(f"      starts_{family}:\n        value: ${{{{ jobs.{job}.outputs.starts_host }}}}\n", text)
+            for kind in ("pages", "starts"):
+                self.assertIn(f"      {kind}_{family}:\n        value: ${{{{ jobs.{job}.outputs.{kind}_host }}}}\n", text)
 
-    def test_a_promotion_of_the_pair_runs_every_check(self):
+    def test_a_promotion_of_the_pair_runs_every_check_but_a_class_not_yet_proven(self):
         for name in ("fleet-prod-promote.yml", "fleet-prod-rollback.yml"):
             self.assertNotIn("scope:", self.jobs(name)["smoke"])
+        promote = self.jobs("fleet-prod-promote.yml")
+        self.assertIn("    with:\n      unproven: ${{ needs.candidate.outputs.unproven }}\n", promote["smoke"])
+        self.assertIn("needs: [candidate, release]\n", promote["smoke"])
+        self.assertIn("      unproven: ${{ steps.decide.outputs.unproven }}\n", promote["candidate"])
+        for name in ("PROD_PAGES_HOST", "PROD_STARTS_HOST"):
+            self.assertIn("%s: ${{ vars.%s }}" % (name, name), promote["candidate"])
+        for name in ("fleet-prod-renders-promote.yml", "fleet-prod-rollback.yml"):
+            self.assertNotIn("unproven", self.jobs(name)["smoke"])
+        for job in ("ipv4", "ipv6"):
+            self.assertIn("      pages_host: ${{ steps.pages.outcome }}\n", self.jobs("fleet-prod-smoke.yml")[job])
+            self.assertRegex(self.jobs("fleet-prod-smoke.yml")[job], r"- name: Pages on its own host over IPv.\n        id: pages\n")
         on = self.text("fleet-prod-smoke.yml").split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(on.count("default: all"), 2)
 
@@ -5352,7 +5364,8 @@ class ProdRendersDecideTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("GITHUB_OUTPUT", None)
-        self.status = {"status": "ok", "stage": self.NEW, "stage_on_release": True, "prod": self.OLD, "previous": self.NONE, "asleep": True, "reason": None}
+        self.status = {"status": "ok", "stage": self.NEW, "stage_on_release": True, "prod": self.OLD, "previous": self.NONE,
+                       "smoked": ["renders", "starts"], "asleep": True, "reason": None}
         self.calls = []
         def invoke(function, payload):
             self.calls.append((function, payload["action"]))
@@ -5414,13 +5427,75 @@ class ProdRendersDecideTests(unittest.TestCase):
 
     def test_a_check_smokes_what_prod_runs_whatever_staging_runs(self):
         values, _ = self.decide("check")
-        self.assertEqual((values["action"], json.loads(values["receipt"]), values["classes"], values["starts"]), ("check", self.OLD, "true", "true"))
+        self.assertEqual((values["action"], json.loads(values["receipt"]), values["classes"]), ("check", self.OLD, "true"))
         os.environ["PROD_STARTS_HOST"] = "false"
-        self.assertEqual({k: self.decide("check")[0][k] for k in ("classes", "starts")}, {"classes": "true", "starts": "false"})
+        self.assertEqual(self.decide("check")[0]["classes"], "true")
         os.environ["PROD_PAGES_HOST"] = "false"
         self.assertEqual(self.run_main("renders-decide", "check")[0], 1)
         os.environ["PROD_PAGES_HOST"], self.status["prod"] = "true", self.NONE
         self.assertEqual(self.run_main("renders-decide", "check")[0], 1)
+
+    def test_a_release_prods_smoke_has_not_passed_on_is_checked_before_anything_else(self):
+        # Classes just created, a run cancelled in its smoke, or no Starts host to check: the next run does not end green
+        # on "prod already runs staging's release", nor promote another first.
+        for smoked, pages, starts, action in ((["renders", "starts"], "true", "true", "promote"), ([], "true", "true", "check"),
+                                              (["renders"], "true", "true", "check"), (["renders"], "true", "false", "promote"),
+                                              ([], "false", "true", "check"), (["starts"], "false", "true", "promote"),
+                                              ([], "false", "false", "promote")):
+            with self.subTest(smoked=smoked, pages=pages, starts=starts):
+                os.environ.update(PROD_PAGES_HOST=pages, PROD_STARTS_HOST=starts)
+                with patch.dict(self.status, smoked=smoked):
+                    values, _ = self.decide()
+                    self.assertEqual(values["action"], action)
+                    if action == "check":
+                        self.assertEqual((json.loads(values["receipt"]), values["classes"]), (self.OLD, "true"))
+                        for change in ({"stage": self.OLD}, {"previous": self.NEW}, {"stage_on_release": False}):
+                            with patch.dict(self.status, change):
+                                self.assertEqual(self.decide()[0]["action"], "check")
+                        # By hand, a new release can still go past one that fails its check.
+                        self.assertEqual(self.decide("again")[0]["action"], "promote")
+        # Nothing promoted yet: there is no release to check.
+        with patch.dict(self.status, prod=self.NONE, smoked=[]):
+            os.environ.update(PROD_PAGES_HOST="true")
+            self.assertEqual(self.decide()[0]["action"], "promote")
+
+    def test_only_what_both_families_checked_is_recorded_and_the_rest_fails_the_run(self):
+        sent = []
+        self.answer = {"status": "recorded"}
+        def record(*results):
+            sent.clear()
+            with patch.object(prod.publish, "invoke", lambda f, payload: sent.append(payload) or self.answer):
+                return self.run_main("renders-record", json.dumps(self.OLD), *results)
+        ok = ("success", "success")
+        for results, classes, code in (((*ok, "passed", "passed"), ["renders", "starts"], 0), ((*ok, "not run", "passed"), ["renders"], 1),
+                                       ((*ok, "passed", "not run"), ["renders"], 1), ((*ok, "", ""), ["renders"], 1),
+                                       (("success", "skipped", "passed", "passed"), ["starts"], 1), (("", "", "", ""), None, 1)):
+            with self.subTest(results=results):
+                got, out = record(*results)
+                self.assertEqual(got, code, out)
+                self.assertEqual(sent, [] if classes is None else [{"action": "record-renders", "receipt": self.OLD, "classes": classes}])
+                self.assertEqual("release 5 is NOT verified on prod" in out, code == 1)
+        os.environ["PROD_STARTS_HOST"] = "false"
+        self.assertEqual(record(*ok, "", "")[0], 0)
+        self.answer = {"status": "refused", "reason": "x"}
+        self.assertEqual(record(*ok, "", "")[0], 1)
+
+    def test_a_pair_promotion_leaves_the_first_check_of_a_class_to_the_renders_promotion(self):
+        for smoked, left in ((["renders", "starts"], []), (["renders"], ["starts"]), ([], ["renders", "starts"])):
+            with self.subTest(smoked=smoked), patch.dict(self.status, smoked=smoked), contextlib.redirect_stdout(io.StringIO()) as out:
+                # Whether the class exists now does not matter: it may by the time the smoke runs.
+                for on in ("true", "false"):
+                    os.environ.update(PROD_PAGES_HOST=on, PROD_STARTS_HOST=on)
+                    self.assertEqual(prod.unproven(), left)
+        # A renders track that is not there, or refuses to say, never stops the pair, and never counts as proof.
+        self.status = {"status": "refused", "reason": "x"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(prod.unproven(), ["renders", "starts"])
+        self.calls.clear()
+        del os.environ["PROD_PAGES_HOST"]
+        self.assertEqual((prod.unproven(), self.calls), (["renders", "starts"], []))
+        with patch.object(prod, "decide", lambda: ({}, {}, {"image": True, "coordinator": True, "web": True}, None)):
+            self.assertIn("unproven=renders,starts\n", self.run_main("decide")[1])
 
     def test_going_back_names_the_release_before_and_refuses_without_one(self):
         self.assertEqual(self.run_main("renders-decide", "back")[0], 1)
@@ -5472,7 +5547,7 @@ class ProdRendersWorkflowTests(unittest.TestCase):
         """Whether the job runs, from its own condition with these results."""
         condition = re.search(r"if: (?:>-\n\s+)?\$\{\{ (.*?) \}\}\n", self.job[job], re.S)[1]
         values = {"needs.decide.outputs.action": "promote", "needs.decide.outputs.classes": "true", "needs.release.result": "success",
-                  "needs.release.outputs.held": "", "needs.smoke.result": "success", "needs.decide.outputs.starts": "true"}
+                  "needs.release.outputs.held": "", "needs.smoke.result": "success"}
         values.update({"needs." + k.replace("__", "."): v for k, v in results.items()})
         expression = condition.replace("always()", "True").replace("!cancelled()", "True").replace("&&", " and ").replace("||", " or ")
         for name in sorted(values, key=len, reverse=True):
@@ -5493,23 +5568,17 @@ class ProdRendersWorkflowTests(unittest.TestCase):
         self.assertFalse(self.returns(decide__outputs__action="none", release__result="skipped", smoke__result="skipped"))
         self.assertTrue(self.returns(decide__outputs__action="return", release__result="skipped", smoke__result="skipped"))
 
-    def test_an_image_whose_starts_host_never_ran_on_prod_is_not_verified_and_not_returned(self):
-        self.assertTrue(self.returns("starts-checked"))
-        self.assertFalse(self.returns("starts-checked", smoke__result="failure"))
-        self.assertFalse(self.returns("starts-checked", smoke__result="skipped"))
-        self.assertFalse(self.returns("starts-checked", decide__outputs__starts="false"))
-        self.assertIn("V4: ${{ needs.smoke.outputs.starts_v4 }}", self.job["starts-checked"])
-        self.assertIn("V6: ${{ needs.smoke.outputs.starts_v6 }}", self.job["starts-checked"])
-        [script] = ProdWorkflowTests.run_blocks(self.job["starts-checked"])
-        for v4, v6, code in (("passed", "passed", 0), ("not run", "passed", 1), ("passed", "not run", 1), ("not run", "not run", 1),
-                             ("", "passed", 1), ("", "", 1)):
-            with self.subTest(v4=v4, v6=v6), tempfile.TemporaryDirectory() as tmp:
-                out = subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], capture_output=True, text=True, env={
-                    "PATH": os.environ["PATH"], "V4": v4, "V6": v6, "RECEIPT": '{"generation": 6}', "GITHUB_STEP_SUMMARY": tmp + "/s"})
-                self.assertEqual(out.returncode, code, out.stderr)
-                self.assertEqual("release 6 is NOT verified on prod for Starts" in out.stdout, code == 1)
+    def test_what_prods_smoke_checked_is_recorded_and_never_returns_prod(self):
+        record = self.job["record"]
+        self.assertTrue(self.returns("record"))
+        self.assertFalse(self.returns("record", smoke__result="failure"))
+        self.assertFalse(self.returns("record", smoke__result="skipped"))
+        for name in ("pages_v4", "pages_v6", "starts_v4", "starts_v6"):
+            self.assertIn("%s: ${{ needs.smoke.outputs.%s }}" % (name.upper(), name), record)
+        [command] = ProdWorkflowTests.run_blocks(record)
+        self.assertEqual(command, 'python3 -B fleet/coord/prod_release.py renders-record "$RECEIPT" "$PAGES_V4" "$PAGES_V6" "$STARTS_V4" "$STARTS_V6"')
         # The run fails there, and prod keeps the image: the return reads the smoke, never this job.
-        self.assertNotIn("starts-checked", self.job["return"])
+        self.assertIn("needs: [decide, release, smoke]\n", self.job["return"])
         self.assertFalse(self.returns())
 
     def test_a_check_runs_the_smoke_alone(self):
@@ -5523,9 +5592,21 @@ class ProdRendersWorkflowTests(unittest.TestCase):
         for job in ("stage-pages", "stage-starts", "hold"):
             self.assertIn("needs.decide.outputs.action == 'promote'", self.job[job])
 
-    def test_it_never_replaces_a_pending_pair_release_and_never_changes_prod_during_a_smoke(self):
+    def test_the_two_promotions_and_the_rollback_run_one_at_a_time_and_none_is_dropped(self):
+        # The whole run holds the group, so neither promotion releases between the other's release and its smoke's
+        # verdict. Every member needs queue: max: with GitHub's default, one that starts to wait cancels the one waiting.
+        members = [p.name for p in self.WORKFLOWS.glob("*.yml") if "group: fleet-prod-release\n" in p.read_text()]
+        self.assertEqual(sorted(members), ["fleet-prod-promote.yml", "fleet-prod-renders-promote.yml", "fleet-prod-rollback.yml"])
+        for name in members:
+            top, jobs = self.text(name).split("\njobs:\n", 1)
+            self.assertIn("\nconcurrency:\n  group: fleet-prod-release\n  cancel-in-progress: false\n  queue: max\n", top, name)
+            # No job waits for the group its own run holds, nor for another run of a member.
+            self.assertNotIn("group: fleet-prod-release\n", jobs, name)
+        for name in ("fleet-prod-smoke.yml", "fleet-pages-smoke.yml", "fleet-starts-smoke.yml"):
+            self.assertNotIn("fleet-prod-release", self.text(name), name)
+
+    def test_it_is_never_run_for_a_pull_request_and_never_changes_prod_during_a_smoke(self):
         top = self.text(self.NAME).split("\njobs:\n", 1)[0]
-        self.assertIn("group: fleet-prod-renders-release\n  cancel-in-progress: false", top)
         self.assertNotIn("pull_request", top)
         for job in ("release", "return"):
             self.assertIn("group: fleet-prod-viewer-smoke\n      cancel-in-progress: false\n      queue: max", self.job[job])
