@@ -145,6 +145,9 @@ pub struct FleetView {
     /// Whether this coordinator has a Starts host class (`--starts-template`): `false` means no
     /// Starts host can launch. Always present.
     pub starts_class: bool,
+    /// While EC2 has no Starts host to give (`crate::state::StartsShortage`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts_shortage: Option<crate::state::StartsShortage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -884,6 +887,7 @@ pub fn view(state: &State) -> View {
                 .collect(),
             power: power_view(&f.power, &state.config),
             starts_class: state.config.starts_class,
+            starts_shortage: f.starts_shortage.clone(),
             spend: spend_view(&f.spend, &state.config),
             agents: AgentsView {
                 since: f.registrations.since,

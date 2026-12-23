@@ -144,6 +144,12 @@ pub enum Event {
         class: String,
         region: String,
     },
+    /// EC2 refused the Starts host's last launch for want of capacity or for its price alone, with
+    /// these codes; none: that is no longer so (`Fleet::starts_shortage`).
+    StartsShortage {
+        at: u64,
+        codes: Vec<String>,
+    },
     /// A launch's or an aggregator's DNS names were minted; the coordinator's subzone
     /// answers them from the state this event is applied to.
     Published {
@@ -184,6 +190,7 @@ impl Event {
             | Event::HostsExpected { at, .. }
             | Event::HostLaunched { at, .. }
             | Event::HostsRetired { at, .. }
+            | Event::StartsShortage { at, .. }
             | Event::Published { at, .. } => *at,
         }
     }

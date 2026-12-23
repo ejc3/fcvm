@@ -1116,6 +1116,7 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::HostsExpected { at, .. }
         | Event::HostLaunched { at, .. }
         | Event::HostsRetired { at, .. }
+        | Event::StartsShortage { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
         | Event::Published { at, .. } => *at = t,

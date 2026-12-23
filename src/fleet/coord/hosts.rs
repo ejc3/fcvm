@@ -568,6 +568,12 @@ struct Watch {
     /// pass, including the polls between attempts, until an attempt is refused for something
     /// else or the listed regions hold the awake hosts.
     quota: Option<String>,
+    /// EC2 refused the last launch attempt for want of capacity or for its price alone
+    /// ([`shortage`]), kept as `quota` is.
+    shortage: Option<Vec<String>>,
+    /// A host was terminated because its agent never said hello, so a refused replacement is not
+    /// the whole reason that there is none.
+    silent: bool,
     /// Hosts terminated before their agent deadline because their console showed
     /// [`NO_NIC`]: at most `awake_hosts` in a wake, so a fault that every host shows costs
     /// the deadline per host again rather than a launch every console read.
@@ -816,6 +822,8 @@ pub async fn run_from(
     let mut drained: BTreeSet<String> = BTreeSet::new();
     // A degraded `scale` was reported and not cleared yet.
     let mut reported = false;
+    // What the state was last told of a shortage of the Starts host.
+    let mut told_shortage: Option<Vec<String>> = None;
     // Every host whose agent said hello in this process, with when a list last named it (or
     // the hello, if later): kept while lists name it, so one hello is enough, and dropped once
     // no list has named it for the agent deadline (hellos of other groups' hosts included).
@@ -862,6 +870,8 @@ pub async fn run_from(
                 since: (want > 0).then_some(unix_ms()),
                 next_launch: None,
                 quota: None,
+                shortage: None,
+                silent: false,
                 no_nic_replaced: if started_awake { cfg.awake_hosts } else { 0 },
             };
             last_want = Some(want);
@@ -1213,12 +1223,14 @@ pub async fn run_from(
                         })
                         .collect();
                     let mut quota = None;
+                    let mut short_of = None;
                     let mut pass = Pass {
                         on_demand: &mut on_demand,
                         recent: &mut recent,
                         tokens: &mut tokens,
                         errors: &mut errors,
                         quota: &mut quota,
+                        shortage: &mut short_of,
                     };
                     let (launched, retry) =
                         launch_regions(&cfg, &mut targets, short, &mut pass).await;
@@ -1226,10 +1238,12 @@ pub async fn run_from(
                         (launched < short && retry).then(|| now + cfg.capacity_retry);
                     // This attempt's answer replaces the last one's.
                     watch.quota = quota;
+                    watch.shortage = short_of;
                 }
             }
             if live >= want {
                 watch.quota = None;
+                watch.shortage = None;
             }
             // A pass that listed no region asked nothing: its listing errors say why.
             if let (Some(q), true) = (&watch.quota, serving_of.iter().any(Option::is_some)) {
@@ -1292,6 +1306,7 @@ pub async fn run_from(
                 &mut errors,
             )
             .await;
+            watch.silent |= unheard.values().any(|u| u.terminated);
             let gone = |id: &String| unheard.get(id).is_some_and(|u| u.terminated);
             for cached in &mut last_serving {
                 cached.retain(|id| !gone(id));
@@ -1329,6 +1344,20 @@ pub async fn run_from(
                     instances: report,
                 })
                 .await;
+        }
+        // The state says that EC2 is short of the Starts host, which the GPU hosts stand in for.
+        if cfg.class == HostClass::Starts {
+            let known = errors.is_empty() && !watch.silent;
+            let now_short = watch.shortage.clone().filter(|_| known);
+            if now_short != told_shortage {
+                handle
+                    .send(Event::StartsShortage {
+                        at: 0,
+                        codes: now_short.clone().unwrap_or_default(),
+                    })
+                    .await;
+                told_shortage = now_short;
+            }
         }
         if !errors.is_empty() {
             reported = true;
@@ -1897,6 +1926,8 @@ struct Pass<'a> {
     errors: &'a mut Vec<String>,
     /// Set when a launch is left short by the account's quota (see [`QUOTA_CODES`]).
     quota: &'a mut Option<String>,
+    /// Set when a launch is left short and every refusal is a [`shortage`].
+    shortage: &'a mut Option<Vec<String>>,
 }
 
 /// The hosts the lost launches of `region` may have launched: the count of each token not
@@ -2073,9 +2104,11 @@ async fn launch_tier(
         tokens,
         errors,
         quota: quota_refusal,
+        shortage: short_of,
     } = pass;
     // Only this attempt's answer counts.
     **quota_refusal = None;
+    **short_of = None;
     // Each region's refusals by the last market it was asked.
     let mut last: Vec<(String, Market, Vec<String>)> = Vec::new();
     // Spot's refusals for capacity, which on demand falls back on.
@@ -2226,6 +2259,7 @@ async fn launch_tier(
             let zones: Vec<&Vec<String>> = asked.iter().map(|(_, z)| z).collect();
             tracing::warn!(region = %region_names(&asked), launched = tier.launched, short = count, zones = ?zones, reason = %reason.join("; "),
                 "{}s still short; asking again after the capacity retry", cfg.class.noun());
+            **short_of = shortage(&reason);
         }
         // A quota refusal is this account's limit, not EC2's capacity: it holds until the
         // quota is raised or the account's other hosts finish shutting down. It is reported
@@ -2367,6 +2401,32 @@ pub const CAPACITY_CODES: &[&str] = &[
 /// The [`CAPACITY_CODES`] that are this account's quotas rather than EC2's capacity: a pass
 /// left short by one of them marks the coordinator degraded.
 pub const QUOTA_CODES: &[&str] = &["VcpuLimitExceeded", "MaxSpotInstanceCountExceeded"];
+
+/// The [`CAPACITY_CODES`] that say EC2 has no such instance to give, or none at the price: neither
+/// a quota nor `Unsupported`, which is a type its zones do not offer.
+pub const SHORTAGE_CODES: &[&str] = &[
+    "InsufficientInstanceCapacity",
+    "InsufficientCapacity",
+    "InsufficientHostCapacity",
+    "UnfulfillableCapacity",
+    "SpotMaxPriceTooLow",
+];
+
+/// The codes of `refusals` (each `<code>: <message>`), without repeats, when every one of them is
+/// a shortage; `None` with any other among them, or with none at all.
+fn shortage(refusals: &[&str]) -> Option<Vec<String>> {
+    let mut codes: Vec<String> = Vec::new();
+    for r in refusals {
+        let code = r.split(':').next().unwrap_or_default();
+        if !SHORTAGE_CODES.contains(&code) {
+            return None;
+        }
+        if !codes.iter().any(|c| c == code) {
+            codes.push(code.to_string());
+        }
+    }
+    (!codes.is_empty()).then_some(codes)
+}
 
 /// EC2 on AWS: `CreateFleet` (type `instant`) over the region's host templates and
 /// subnets, `DescribeInstances` by tag, `TerminateInstances`.
@@ -3498,14 +3558,21 @@ mod tests {
             console_probe: None,
             hello_failures: Default::default(),
         };
-        let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
-            (Some(0), HashMap::new(), HashMap::new(), Vec::new(), None);
+        let (mut on_demand, mut recent, mut tokens, mut errors, mut quota, mut shortage) = (
+            Some(0),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            None,
+            None,
+        );
         let mut pass = Pass {
             on_demand: &mut on_demand,
             recent: &mut recent,
             tokens: &mut tokens,
             errors: &mut errors,
             quota: &mut quota,
+            shortage: &mut shortage,
         };
         let none = BTreeSet::new();
         let mut targets = [
@@ -3526,6 +3593,28 @@ mod tests {
             quota.contains("b spot: MaxSpotInstanceCountExceeded"),
             "{quota}"
         );
+    }
+
+    /// A shortage is one only when every zone's refusal says so, and its codes are capacity codes
+    /// that are no quota's.
+    #[test]
+    fn only_refusals_for_capacity_or_price_are_a_shortage() {
+        let (none, price) = ("InsufficientInstanceCapacity", "SpotMaxPriceTooLow");
+        let said = |codes: &[&str]| {
+            let lines: Vec<String> = codes.iter().map(|c| format!("{c}: in a zone")).collect();
+            shortage(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            said(&[none, price, none]),
+            Some(vec![none.into(), price.into()])
+        );
+        assert_eq!(said(&[]), None);
+        for other in QUOTA_CODES.iter().chain(&["Unsupported", "Other", ""]) {
+            assert_eq!(said(&[none, other]), None, "{other}");
+        }
+        for code in SHORTAGE_CODES {
+            assert!(CAPACITY_CODES.contains(code) && !QUOTA_CODES.contains(code));
+        }
     }
 
     /// A token whose last ask launched a host just before its time ran out is held, not
@@ -3612,14 +3701,21 @@ mod tests {
             console_probe: None,
             hello_failures: Default::default(),
         };
-        let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
-            (Some(0), HashMap::new(), HashMap::new(), Vec::new(), None);
+        let (mut on_demand, mut recent, mut tokens, mut errors, mut quota, mut shortage) = (
+            Some(0),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            None,
+            None,
+        );
         let mut pass = Pass {
             on_demand: &mut on_demand,
             recent: &mut recent,
             tokens: &mut tokens,
             errors: &mut errors,
             quota: &mut quota,
+            shortage: &mut shortage,
         };
         let mut targets = [Target::new("r", &[], &BTreeSet::new(), &HashMap::new())];
         let (launched, retry) = launch_regions(&cfg, &mut targets, 1, &mut pass).await;

@@ -17,6 +17,9 @@ paths:
   .github/workflows/fleet-prod-promote.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/fleet-prod-renders-promote.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/fleet-prod-rollback.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'

@@ -1219,6 +1219,14 @@ def verified_second(connection, deadline):
                 return max(0, base_us + start_du + ready_us + ping_us + pong_us) // 1_000_000
 
 
+def outlast_grant(connection):
+    """Read an open socket until a grant it gave before this has ended."""
+    until = time.monotonic() + GRANT_SECONDS + GRANT_PAST_SECONDS
+    while time.monotonic() < until:
+        with contextlib.suppress(TimeoutError):
+            connection.message(until)
+
+
 def refused_admissions(connect, admit, probe):
     """The host's socket opens to nobody without a valid admission: none at all, another first
     message, a forged one, and one whose viewer or expiry was changed are each refused."""
@@ -1288,10 +1296,7 @@ def prove_grants(connection, probe, connect, fetch, path, admit, grant, one_a_vi
     if expiry:
         probe.step = "content with an expired grant"
         late = grant(left)
-        until = time.monotonic() + GRANT_SECONDS + GRANT_PAST_SECONDS
-        while time.monotonic() < until:
-            with contextlib.suppress(TimeoutError):
-                left.message(until)
+        outlast_grant(left)
         refused_content(fetch, path, late, probe)
         # The socket is open still: it was the grant that ended.
         opened(left)
@@ -1699,13 +1704,33 @@ def probe_all(jobs):
 # 2026-11-21 to 11-24 were one of these, and each line said only "the tile is not running" or
 # "the coordinator reports no tiles of this mode"; the cause was in the coordinator's log.
 @functools.lru_cache(maxsize=None)
-def quota_codes():
-    # The coordinator's own list (src/fleet/coord/hosts.rs QUOTA_CODES), from the same commit.
+def coordinator_codes(name):
+    # The coordinator's own list (src/fleet/coord/hosts.rs), from the same commit.
     source = (Path(__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
-    value = re.search(r"pub const QUOTA_CODES: &\[&str\] = &\[([^\]]*)\];", source)
+    value = re.search(r"pub const " + name + r": &\[&str\] = &\[([^\]]*)\];", source)
     if value is None:
-        raise ValueError("coordinator quota codes unavailable")
+        raise ValueError("coordinator EC2 codes unavailable")
     return tuple(re.findall(r'"([A-Za-z]+)"', value[1]))
+
+
+def quota_codes():
+    return coordinator_codes("QUOTA_CODES")
+
+
+def starts_shortage(state):
+    """EC2's codes, when the coordinator says that the one reason there is no Starts host is that EC2
+    refused it for want of capacity or for its price (`fleet.starts_shortage`); None otherwise: no
+    such report, a host of the class listed in any condition, or another reason beside it (a failure of
+    the class's scaling, the day's budget)."""
+    fleet = state.get("fleet") if isinstance(state.get("fleet"), dict) else {}
+    short = fleet.get("starts_shortage")
+    codes = short.get("codes") if isinstance(short, dict) else None
+    if not isinstance(codes, list) or not codes or not all(c in coordinator_codes("SHORTAGE_CODES") for c in codes):
+        return None
+    view = state.get("starts") if isinstance(state.get("starts"), dict) else {}
+    if any(not isinstance(h, dict) or h.get("kind") != "gpu" for h in view.get("hosts") or []):
+        return None
+    return None if fleet_cause(state, mode="starts-host") else codes
 
 
 # The coordinator component that scales the hosts serving a mode, and the hosts' name
@@ -2302,7 +2327,8 @@ def plain(host, port):
 
 def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, agents=False,
          settle_seconds=SETTLE_SECONDS, target="stage", unverified=False, broadcast=False, hold_seconds=0,
-         soak=None, starts_host=False):
+         soak=None, starts_host=False, require_starts_class=False,
+         gpu_board_on_shortage=False):
     """The smoke. With no `modes` it is the deploy probe alone (Access, the relaunch and fresh
     names); `modes` adds the viewer path over `family` for every tile of each mode. `soak` (a
     Soak) measures every Minecraft server while the seat is held. `starts_host` is the viewer of
@@ -2528,7 +2554,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
                                         lambda: (state, admission, viewer), settle_seconds, watchers)
         if starts_host:
-            failures += starts_host_path(family, resolvers, until, lambda: (state, admission, viewer), settle_seconds)
+            failures += starts_host_path(family, resolvers, until, lambda: (state, admission, viewer), settle_seconds,
+                                         require_starts_class, gpu_board_on_shortage)
         if broadcast:
             step("broadcast: a fresh playback token")
             before, errors_before = admission, len(errors)
@@ -2807,16 +2834,35 @@ STARTS_CLASS_SECONDS = 30
 STARTS_KEEP_SECONDS = 5
 
 
-def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECONDS):
+def while_seated(until, probe):
+    """What `probe()` returns, with the viewer's seat held meanwhile: /live is read, and its replies
+    handled, while the stream is measured."""
+    result = []
+    worker = threading.Thread(target=lambda: result.append(probe()), name="starts-probe")
+    worker.start()
+    while worker.is_alive():
+        until(lambda s: not worker.is_alive(), by=time.monotonic() + STARTS_KEEP_SECONDS)
+    worker.join()
+    return result[0]
+
+
+def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECONDS, required=False,
+                     gpu_board_on_shortage=False):
     """The Starts host as a viewer that shows Starts mode gets it: wait up to `settle_seconds` for a
     host of its own that publishes both names, then prove its stream and rate over `family` while
-    /live is still read. Prints the probe and a summary line; returns how many failed (0 or 1)."""
+    /live is still read. Prints the probe and a summary line; returns how many failed (0 or 1).
+    `required`: the caller knows that the class exists, or needs it proven, so its absence fails.
+    `gpu_board_on_shortage`: where the coordinator itself says that EC2 has no such host to give
+    (`starts_shortage`), the viewer must get verified starts from the GPU host's board instead. The
+    last line says which of the two was checked, as `startsOwnHost`: "passed" or "not run"."""
     step("/live: the coordinator's Starts class")
     # Staging may have no Starts class yet (fleet.starts_class, from --starts-template). Only a
     # definite false skips: a missing, null or other value, or an unreadable state, goes on to fail.
     state = until(lambda s: isinstance(s, dict) and s.get("fleet") is not None, by=time.monotonic() + STARTS_CLASS_SECONDS)
     fleet = state.get("fleet") if isinstance(state, dict) else None
     if isinstance(fleet, dict) and fleet.get("starts_class") is False:
+        if required:
+            raise AssertionError("the coordinator has no Starts host class, which this run requires")
         print(json.dumps({"family": family, "skipped": True,
                           "reason": "the coordinator has no Starts host class (fleet.starts_class is false)"}), flush=True)
         return 0
@@ -2824,6 +2870,25 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
     until(lambda s: starts_host_entry(s) is not None, by=time.monotonic() + settle_seconds)
     state, admission, viewer = now()
     entry = starts_host_entry(state)
+    short = starts_shortage(state) if entry is None and gpu_board_on_shortage else None
+    if short:
+        board = tiles_of(state, "starts")
+        step("viewer path")
+        token = (admission.get("direct") or {}).get("value")
+        if board is None:
+            probe = Probe("starts", None, family)
+            probe.step, probe.error = "coordinator state", ("AssertionError", "EC2 has no Starts host to give, and no GPU host serves the mode")
+        else:
+            probe = while_seated(until, lambda: probe_tile("starts", board[0][0], board[0][1], family, token, viewer, resolvers))
+        print(json.dumps(probe.line()), flush=True)
+        failed = int(not probe.ok)
+        print(json.dumps({"family": family, "modes": ["starts"], "probes": 1, "failed": failed,
+                          "attribution": [probe.attributed()]}), flush=True)
+        print(json.dumps({"family": family, "startsOwnHost": "not run", "ec2Refused": short,
+                          "gpuBoard": "failed" if failed else "passed",
+                          "reason": "EC2 had no Starts host to give, by the coordinator's own record, so the host was not "
+                                    "checked; the GPU host's board was"}), flush=True)
+        return failed
     if entry is None:
         probe = Probe("starts", "starts-host", family)
         probe.step, probe.error = "coordinator state", ("AssertionError", "the coordinator lists no Starts host with both names")
@@ -2833,20 +2898,13 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
                 "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
         step("viewer path")
         token = (admission.get("direct") or {}).get("value")
-        result = []
-        worker = threading.Thread(
-            target=lambda: result.append(probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True)),
-            name="starts-rate")
-        worker.start()
-        while worker.is_alive():
-            # The seat stays held: /live is read, and its replies handled, while the stream is measured.
-            until(lambda s: not worker.is_alive(), by=time.monotonic() + STARTS_KEEP_SECONDS)
-        worker.join()
-        probe = result[0]
+        probe = while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
     print(json.dumps(probe.line()), flush=True)
     failed = int(not probe.ok)
     print(json.dumps({"family": family, "modes": ["starts-host"], "probes": 1, "failed": failed,
                       "attribution": [probe.attributed()]}), flush=True)
+    if not failed:
+        print(json.dumps({"family": family, "startsOwnHost": "passed"}), flush=True)
     return failed
 
 
@@ -2978,7 +3036,12 @@ def arguments(argv):
                         help="prod only: a visitor without Turnstile on the public /live, and nothing else")
     parser.add_argument("--broadcast", action="store_true", help="play the broadcast over the family")
     parser.add_argument("--starts-host", action="store_true",
-                        help="staging's own Starts host: a viewer that shows Starts mode, the host's names and its rate")
+                        help="Starts' own host: a viewer that shows Starts mode, the host's names and its rate")
+    parser.add_argument("--require-starts-class", action="store_true",
+                        help="with --starts-host: fail, not skip, when the coordinator has no Starts host class")
+    parser.add_argument("--gpu-board-on-shortage", action="store_true",
+                        help="prod only, with --starts-host: while the coordinator says that EC2 has no Starts host to give, "
+                             "require the GPU host's board instead, and say that the host was not checked")
     parser.add_argument("--settle-seconds", type=int, default=SETTLE_SECONDS,
                         help=f"how long to wait for every mode's tiles to run (1 to {SETTLE_SECONDS})")
     parser.add_argument("--hold-seconds", type=int, default=0,
@@ -3002,8 +3065,13 @@ def arguments(argv):
     if args.soak_servers < 0 or args.soak_servers and (not args.hold_seconds or "minecraft" not in modes or "wall" not in modes):
         parser.error("--soak-servers needs --hold-seconds and --modes with wall and minecraft")
     if args.starts_host and (modes or args.relaunch or args.takeover or args.agents or args.unverified
-                             or args.broadcast or args.hold_seconds or args.target != "stage"):
-        parser.error("--starts-host is staging's Starts host check, alone")
+                             or args.broadcast or args.hold_seconds):
+        parser.error("--starts-host is the Starts host's check, alone")
+    # Prod's smoke asks only where Terraform says that prod has the class, so there an absent class is a failure.
+    if args.require_starts_class and not args.starts_host or args.starts_host and args.target == "prod" and not args.require_starts_class:
+        parser.error("--require-starts-class goes with --starts-host, and --target prod --starts-host needs it")
+    if args.gpu_board_on_shortage and not (args.starts_host and args.target == "prod"):
+        parser.error("--gpu-board-on-shortage is for prod's Starts host check")
     if args.agents and (modes or args.relaunch or args.takeover):
         parser.error("--agents reads the coordinator's agents and nothing else")
     if args.unverified and (args.target != "prod" or modes or args.relaunch or args.takeover
@@ -3016,6 +3084,7 @@ def arguments(argv):
                 relaunch=args.relaunch, takeover=args.takeover, agents=args.agents,
                 settle_seconds=args.settle_seconds, target=args.target, unverified=args.unverified,
                 broadcast=args.broadcast, hold_seconds=args.hold_seconds, starts_host=args.starts_host,
+                require_starts_class=args.require_starts_class, gpu_board_on_shortage=args.gpu_board_on_shortage,
                 soak=Soak(args.soak_servers, args.soak_min_tps, args.soak_max_busy, args.soak_max_memory_percent,
                           args.soak_min_fps) if args.soak_servers else None)
 

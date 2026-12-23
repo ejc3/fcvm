@@ -294,6 +294,37 @@ on-demand rates only while the group is configured, because they are dearer than
 type: in the table they would raise what a fleet without the group is charged for an unlisted
 region or an unpriced type.
 
+Both hosts boot the renders image, which reaches production by a promotion of its own
+(`.github/workflows/fleet-prod-renders-promote.yml`). Staging runs each renders release as soon as
+the image factory publishes it, and no release gate reads that track. So the promotion waits until
+no staging renders or Starts host is left on an earlier image, runs staging's Pages and Starts
+smokes over both families, and moves production's templates and pointer while production sleeps.
+The release function in ejc3/aws (`publish.py`, `ProdRendersPublisher`) checks staging's hosts
+again before it moves anything. A failed production smoke returns production to the release before.
+
+The Starts host is spot only, so EC2 may have none to give. The coordinator says so in the state
+(`fleet.starts_shortage`), and only that report lets the production smoke pass without the host: it
+then requires verified starts from the GPU host's board and prints that the host was not checked. So a
+spot shortage does not roll back an unrelated release. A renders promotion in that state keeps the
+image, since Pages passed on it, but its run fails, because Starts never ran on that image there.
+
+The release function records, for each renders release, the classes that production's smoke passed on.
+While a class that production has is missing from that record, the renders promotion checks the release
+production runs, daily, before it promotes another, and the pair's promotion leaves that class out of
+its smoke. The two promotions and the rollback run one at a time, each for its whole run, and none of
+the waiting ones is dropped. An automatic promotion that gets its turn ends at once, as superseded,
+when a rollback or a newer run of its own workflow is waiting. So a rollback waits for the run in
+progress, and for promotions that someone dispatched before it.
+
+Production gets the two classes in this order:
+
+1. ejc3/fcvm#2933, and its coordinator in production.
+2. ejc3/aws#1504: production's empty renders pointer. Neither class exists.
+3. The renders promotion, by hand or daily: staging's smokes, then the pointer names an image.
+4. ejc3/aws#1507, which turns the classes on (`fcvm_fleet_prod_classes`). It restarts production's
+   coordinator.
+5. Right after it, the renders promotion with request `check`. A daily run does the same if nobody asks.
+
 ### EC2 tiles (the comparison)
 
 An EC2 tile is one spot instance with one GPU: g4dn.xlarge (x86, one T4) or g5g.xlarge

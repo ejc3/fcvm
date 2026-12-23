@@ -602,6 +602,13 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   flags' answer, never the stored state's: a restart with other flags reports the new ones. The Starts
   host smoke (`fleet/coord/stage-smoke.py --starts-host`) skips, saying so, only on `false`; a missing,
   null or other value, or an unreadable state, fails it.
+- `fleet.starts_shortage` is there only while EC2 has no Starts host to give: `codes`, EC2's error codes
+  from its last answer, and `since` (Unix ms), when the first such answer in a row was reported. Every
+  code is one of `SHORTAGE_CODES` (`src/fleet/coord/hosts.rs`: no capacity, or a Spot price above the
+  limit). A quota, a type the zones do not offer, a permission or a failed request is never a shortage,
+  alone or beside one, and neither is a refusal after a host whose agent never said hello. It goes when a
+  host is launched or none is wanted, and with a restart. The GPU hosts serve the mode meanwhile. The
+  prod smoke then checks their board and says that the Starts host was not checked.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
   hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
   (`--starts-template`), or with

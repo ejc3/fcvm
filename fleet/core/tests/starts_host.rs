@@ -261,6 +261,30 @@ fn a_restart_keeps_the_demand_for_the_pages_that_reconnect() {
     )));
 }
 
+/// `fleet.starts_shortage` is there only while the launcher says EC2 is short of the host, since
+/// when it first said so, and not after a restart: the next coordinator asks EC2 itself.
+#[test]
+fn the_view_says_that_ec2_is_short_of_the_starts_host_only_while_it_is() {
+    let shortage = |at, codes: &[&str]| Event::StartsShortage {
+        at,
+        codes: codes.iter().map(|c| c.to_string()).collect(),
+    };
+    let shown =
+        |s: &State| serde_json::to_value(view(s)).unwrap()["fleet"]["starts_shortage"].take();
+    let s = watched_wall();
+    assert_eq!(shown(&s), Value::Null);
+    let s = apply(s, &shortage(T + 80_000, &["InsufficientInstanceCapacity"]));
+    let since = |codes: Value| json!({"since": T + 80_000, "codes": codes});
+    assert_eq!(shown(&s), since(json!(["InsufficientInstanceCapacity"])));
+    let s = apply(s, &shortage(T + 140_000, &["SpotMaxPriceTooLow"]));
+    assert_eq!(shown(&s), since(json!(["SpotMaxPriceTooLow"])));
+    let stored = serde_json::to_vec(&s).unwrap();
+    let resumed = serde_json::from_slice::<State>(&stored).unwrap();
+    assert_eq!(shown(&resumed.resumed(config(), T + 150_000)), Value::Null);
+    let s = apply(s, &shortage(T + 200_000, &[]));
+    assert_eq!(shown(&s), Value::Null);
+}
+
 /// `fleet.starts_class` says whether this coordinator is configured with a Starts host class
 /// (`--starts-template`). It is always present, so a smoke can tell false from a coordinator
 /// that predates the field.
