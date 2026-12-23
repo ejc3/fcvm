@@ -58,6 +58,7 @@ if (mode === "serve") {
       "set-cookie": a.cookie,
       "cf-access-jwt-assertion": backendJwtHeader,
       "x-coordinator-test": backendMarker,
+      "x-fleet-received-at": String(Date.now()),
     }).end(seen("/poster.jpg", req.headers, a.by));
   });
   const wss = new WebSocketServer({ noServer: true });
@@ -71,6 +72,7 @@ if (mode === "serve") {
       `Set-Cookie: ${a.cookie}`,
       `CF-Access-Jwt-Assertion: ${backendJwtHeader}`,
       `X-Coordinator-Test: ${backendMarker}`,
+      `X-Fleet-Received-At: ${Date.now()}`,
     ));
     wss.handleUpgrade(req, socket, head, (ws) => ws.send(seen("/live", req.headers, a.by)));
   });
@@ -97,7 +99,7 @@ if (mode === "serve") {
     const s = parse(raw);
     expect(`${label}: /poster.jpg reached the coordinator`, r.status === 200 && s.path === "/poster.jpg", `${r.status} ${raw.slice(0, 200)}`);
     expect(`${label}: admitted by the Worker's service token`, s.admitted_by === "service-token", raw.slice(0, 200));
-    expect(`${label}: Server-Timing gives the coordinator leg`, /upstream;dur=\d+/.test(r.headers.get("server-timing") ?? ""), r.headers.get("server-timing") ?? "none");
+    expect(`${label}: Server-Timing gives the coordinator leg`, /upstream;dur=\d+, to-coord;dur=\d+/.test(r.headers.get("server-timing") ?? ""), r.headers.get("server-timing") ?? "none");
     expect(`${label}: drops the viewer's Access credentials`, s.cookie === null && s.jwt === null, raw.slice(0, 200));
     expect(`${label}: carries the viewer's own address, not one it sent`, s.viewer_ip === "203.0.113.7", raw.slice(0, 200));
     expect(`${label}: strips the coordinator's Access response credentials`, !r.headers.has("set-cookie") && !r.headers.has("cf-access-jwt-assertion"), "unexpected authentication header");
@@ -121,7 +123,7 @@ if (mode === "serve") {
       expect("/live strips the coordinator's Access response credentials",
         !response.headers["set-cookie"] && !response.headers["cf-access-jwt-assertion"], "unexpected authentication header");
       expect("/live keeps safe upgrade headers", response.headers["x-coordinator-test"] === backendMarker, "missing test header");
-      expect("/live carries Server-Timing", /upstream;dur=\d+/.test(String(response.headers["server-timing"] ?? "")), String(response.headers["server-timing"] ?? "none"));
+      expect("/live carries Server-Timing", /upstream;dur=\d+, to-coord;dur=\d+/.test(String(response.headers["server-timing"] ?? "")), String(response.headers["server-timing"] ?? "none"));
     });
     ws.once("message", (data) => {
       clearTimeout(timer);

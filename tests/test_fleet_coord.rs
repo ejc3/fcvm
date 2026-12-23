@@ -2609,6 +2609,21 @@ async fn the_poster_sends_its_token_as_the_first_message() {
     ));
 }
 
+/// The answer says when the coordinator had the request, between `asked` and now, and how long
+/// it took over it: the page's Worker tells the way here from the coordinator with these.
+fn assert_says_when(headers: &reqwest::header::HeaderMap, asked: u64) {
+    let at: u64 = headers
+        .get(live::RECEIVED_AT_HEADER)
+        .expect("the answer says when the request arrived")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((asked..=now_ms()).contains(&at), "arrived at {at}");
+    let timing = headers["server-timing"].to_str().unwrap();
+    assert!(timing.starts_with("coord;dur="), "{timing}");
+}
+
 /// At a camera hold the coordinator takes the whole image from every aggregator (a host's
 /// band and the EC2 half), places each region and serves it at `/poster.jpg`, briefly
 /// cacheable. Before the first hold has converged there is no poster.
@@ -2677,9 +2692,11 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
     let http = fcvm::tls_provider::client_builder()
         .build()
         .expect("http client");
+    let asked = now_ms();
     let r = http.get(format!("{base}/poster.jpg")).send().await.unwrap();
     assert_eq!(r.status(), 404, "no poster before the first hold converged");
     assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_says_when(r.headers(), asked);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let r = loop {
         let r = http.get(format!("{base}/poster.jpg")).send().await.unwrap();

@@ -90,6 +90,28 @@ export function isStartsProxiedPath(pathname: string): boolean {
  */
 export const VIEWER_ADDRESS_HEADER = "x-fleet-viewer-ip";
 
+/** When the coordinator had the request (unix ms), on its answers to PROXIED_PATHS (src/fleet/coord/live.rs). */
+export const RECEIVED_AT_HEADER = "x-fleet-received-at";
+
+/**
+ * A forwarded request without an answer for this long is reported in the Worker's log. On
+ * staging the answers of 12 to 22 December 2026 came within 0.56 s; on the 23rd some took 20 s (#2936).
+ */
+export const SLOW_ANSWER_MS = 3000;
+
+/**
+ * Server-Timing for a forwarded request: `upstream`, the whole wait, and `to-coord`, the part
+ * before the coordinator had the request (Cloudflare's front door, Access, the tunnel and its
+ * connector). The two hosts' clocks can differ, so `to-coord` is held between 0 and the
+ * whole. An answer that did not come from the coordinator (Cloudflare's own error page) has none.
+ */
+export function upstreamTiming(sentAt: number, answeredAt: number, receivedAt: string | null): string {
+  const whole = answeredAt - sentAt;
+  const upstream = `upstream;dur=${whole}`;
+  if (receivedAt === null || !/^\d+$/.test(receivedAt)) return upstream;
+  return `${upstream}, to-coord;dur=${Math.min(whole, Math.max(0, Number(receivedAt) - sentAt))}`;
+}
+
 /**
  * Request headers the Worker drops: the viewer's Access credentials for the page host (the
  * coordinator's application has its own, the service token), any Access token or service

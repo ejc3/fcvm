@@ -9,6 +9,7 @@ import {
   pageLiveUrl,
   pageStartsUrl,
   startsProxy,
+  upstreamTiming,
   VIEWER_ADDRESS_HEADER,
 } from "../live-proxy.ts";
 
@@ -35,6 +36,23 @@ describe("liveProxy", () => {
     for (const p of ["/live", "/poster.jpg", "/agent", "/starts/v2"]) {
       expect(isStartsProxiedPath(p)).toBe(false);
     }
+  });
+});
+
+describe("upstreamTiming", () => {
+  it("splits the wait at the time the coordinator had the request", () => {
+    expect(upstreamTiming(1_000, 21_000, "20900")).toBe("upstream;dur=20000, to-coord;dur=19900");
+    expect(upstreamTiming(1_000, 21_000, "1100")).toBe("upstream;dur=20000, to-coord;dur=100");
+  });
+
+  it("keeps the split inside the wait when the clocks differ", () => {
+    expect(upstreamTiming(1_000, 1_200, "900")).toBe("upstream;dur=200, to-coord;dur=0");
+    expect(upstreamTiming(1_000, 1_200, "5000")).toBe("upstream;dur=200, to-coord;dur=200");
+  });
+
+  it("gives no split for an answer the coordinator did not stamp", () => {
+    expect(upstreamTiming(1_000, 1_200, null)).toBe("upstream;dur=200");
+    expect(upstreamTiming(1_000, 1_200, "soon")).toBe("upstream;dur=200");
   });
 });
 

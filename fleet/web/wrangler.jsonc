@@ -26,6 +26,8 @@
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "workers_dev": false,
   "preview_urls": false,
+  // Keeps what worker.ts logs (a coordinator answer that is late or refused). Not a record per request.
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
   "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
   "vars": { "FLEET_COORD_URL": "wss://fleet-api-stage.fcvm.dev/live", "FLEET_DIRECT_COORD_URL": "wss://fleet-api-direct-stage.fcvm.dev/live" },
   "env": {
@@ -33,6 +35,7 @@
       "name": "fcvm-fleet",
       "workers_dev": false,
       "preview_urls": false,
+      "observability": { "enabled": false }, // forwards nothing, so it has none of those to keep
       "vars": {
         "FLEET_COORD_URL": "wss://fleet-api.fcvm.dev/live",
         "FLEET_TILES_SUBZONE": "tiles.fcvm.dev",
