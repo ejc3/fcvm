@@ -2268,13 +2268,14 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         handle.snapshot.clone(),
         |line| println!("{line}"),
     ));
+    let mut agent_commands = agents::Commands::default();
     for cmd in args.agent_cmds {
         let argv =
             shell_words::split(&cmd).with_context(|| format!("splitting --agent-cmd {cmd:?}"))?;
         if argv.is_empty() {
             bail!("--agent-cmd is empty");
         }
-        tokio::spawn(agents::run_command(argv, handle.clone()));
+        agent_commands.start(argv, handle.clone());
     }
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -2360,15 +2361,17 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                 marker = store::LOST_WRITE_MARKER,
                 "another coordinator writes the state object; stopping without writing or sweeping"
             );
+            agent_commands.stop(agents::STOP_WITHIN).await;
             bail!("another coordinator writes the state object ({})", store::LOST_WRITE_MARKER);
         }
     }
-    // The state file holds the last state before the process exits; the agents' commands
-    // are killed when their handles drop, and their VMs follow them (PR_SET_PDEATHSIG).
+    // The state file holds the last state before the process exits.
     let stored = handle.shutdown().await;
     if stored {
         tracing::info!("coordinator stopped; state written");
     }
+    // After the state, which may not wait for an agent to stop its VMs.
+    agent_commands.stop(agents::STOP_WITHIN).await;
     // Another coordinator may have taken the state object while this one stopped (its
     // shutdown write answered 412): the EC2 sweep below would terminate that one's tiles.
     if store_lost(&lost) {
