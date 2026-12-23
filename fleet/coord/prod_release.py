@@ -19,7 +19,8 @@ COORDINATOR_RELEASE (release.py, STACK=prod) and IMAGE_RELEASE (publish.py, Prod
 The renders image (Pages' and Starts' own hosts) is a track of its own, promoted by
 fleet-prod-renders-promote.yml through IMAGE_RELEASE's renders actions (ProdRendersPublisher):
 
-    prod_release.py renders-decide new|again|back   staging's renders release and prod's, and what to do
+    prod_release.py renders-decide new|again|check|back
+                                                    staging's renders release and prod's, and what to do
     prod_release.py renders-hold                    as hold --image true, for the renders hosts too
     prod_release.py renders-promote RECEIPT         move prod's renders templates to staging's release
     prod_release.py renders-rollback RECEIPT PRIOR  return them to the release before
@@ -266,7 +267,8 @@ def decide():
 
 def renders_decide(request):
     """Staging's renders release and prod's, as (action, receipt, prior): "promote" prod from `prior` to staging's
-    `receipt`, or, asked to go `back`, "return" prod from its `receipt` to its `prior`. Skip when nothing should.
+    `receipt`, or, asked to go `back`, "return" prod from its `receipt` to its `prior`, or, asked to `check`, smoke the
+    `receipt` prod runs. Skip when nothing should.
 
     A smoke proves the release staging runs only while no staging host is left on an earlier image, which the release
     function says here and checks again before it moves prod. A release prod was returned from is promoted `again` only
@@ -281,6 +283,10 @@ def renders_decide(request):
         if not previous.get("generation"):
             raise RuntimeError("prod has no earlier renders release to return to")
         return "return", prod, previous
+    if request == "check":
+        if not prod["generation"] or "true" not in (os.environ.get("PROD_PAGES_HOST"), os.environ.get("PROD_STARTS_HOST")):
+            raise RuntimeError("prod has no renders release, or no host class to check it on")
+        return "check", prod, previous
     if not stage["generation"]:
         raise Skip("staging has no renders release")
     if stage == prod:
@@ -456,8 +462,8 @@ def main(argv):
         elif action == "image-rollback":
             output(image=image_rollback(receipt_of(json.loads(rest[0])), receipt_of(json.loads(rest[1]))))
         elif action == "renders-decide":
-            if rest not in (["new"], ["again"], ["back"]):
-                raise ValueError("renders-decide new|again|back")
+            if rest not in (["new"], ["again"], ["check"], ["back"]):
+                raise ValueError("renders-decide new|again|check|back")
             try:
                 what, receipt, prior = renders_decide(*rest)
             except Skip as skip:
@@ -466,7 +472,8 @@ def main(argv):
                 return 0
             # Prod's smoke has something to check only once a class exists there.
             classes = "true" in (os.environ.get("PROD_PAGES_HOST"), os.environ.get("PROD_STARTS_HOST"))
-            output(action=what, receipt=receipt, prior=prior, classes=str(classes).lower())
+            output(action=what, receipt=receipt, prior=prior, classes=str(classes).lower(),
+                   starts=str(os.environ.get("PROD_STARTS_HOST") == "true").lower())
         elif action == "renders-hold":
             output(free="true" if hold(True, track=RENDERS) else "false")
         elif action == "renders-promote":

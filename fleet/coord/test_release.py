@@ -12,6 +12,7 @@ import ipaddress
 import json
 import types
 import re
+import select
 import os
 import socket
 import ssl
@@ -1056,7 +1057,12 @@ class FakeRendersHost:
     `hold`, nothing more is sent until that image has been requested. `hello_at=False` leaves `at`
     out of the hello. A socket needs ADMISSION as its first message, and an image the unused grant of
     an open socket; `holes` names the checks this host does not make. Once a socket was refused the
-    open ones are sent renders all the time, for the grants the probe then asks with."""
+    open ones are sent renders all the time, for the grants the probe then asks with.
+
+    Nothing here depends on how long anything takes. Its grants end by `clock`, which only the test
+    moves (`outlast_grant`). It refuses a socket that sends nothing once `silent` says that nothing
+    will come. After each write of renders an `idle` message says that no more follow, or none until
+    the held image has been asked for, so a probe that `socket_class` made waits for no deadline."""
 
     ADMISSION = "v1.9.v-1.mac"
 
@@ -1071,6 +1077,7 @@ class FakeRendersHost:
         self.not_found, self.hold = {sha(b) for b in not_found}, {sha(b) for b in hold}
         self.by_sha = {sha(body): body for bodies in self.images.values() for body in bodies}
         self.requested, self.changed = set(), threading.Condition()
+        self.clock, self.silent = 0.0, threading.Event()
         # Of each grant given and unused: its socket, side, page and sha256, and when it ends.
         self.holes, self.grants, self.given, self.open = holes, grants, {}, None
         self.checking = threading.Event()
@@ -1111,7 +1118,7 @@ class FakeRendersHost:
             if given and "used" not in self.holes:
                 del self.given[grant]
             if given and not (given[0] is self.open or "ended" in self.holes) or given and (
-                    time.time() > given[4] and "expired" not in self.holes):
+                    self.clock > given[4] and "expired" not in self.holes):
                 given = None
             sha = given[3] if given else None
             if given:
@@ -1120,23 +1127,23 @@ class FakeRendersHost:
                 sha = next(iter(self.by_sha))
             body = self.by_sha[sha] if sha and sha not in self.not_found else b""
             status = b"200 OK" if body else b"404 Not Found" if sha else b"401 Unauthorized"
-            s.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                      + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
             if sha:
                 with self.changed:
                     self.requested.add(sha)
                     self.changed.notify_all()
+            s.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                      + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
             return
         key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
         accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
         s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
-        s.settimeout(0.3)
+        while not (s.pending() or select.select([s], [], [], 0.05)[0] or self.silent.is_set()):
+            pass
         try:
-            first = read_client_message(s)
-        except (TimeoutError, IndexError):
+            first = None if self.silent.is_set() else read_client_message(s)
+        except IndexError:
             first = None
-        s.settimeout(None)
         if first != {"admit": self.ADMISSION} and "socket" not in self.holes:
             self.checking.set()
             s.sendall(b"\x88\x02" + struct.pack(">H", 1008))
@@ -1152,7 +1159,7 @@ class FakeRendersHost:
             if not self.grants:
                 return {}
             grant = "v1.%d.image.%d.%s" % (time.time() + smoke.GRANT_SECONDS, len(self.given), os.urandom(32).hex())
-            self.given[grant] = (me, side, page, sha, time.time() + smoke.GRANT_SECONDS)
+            self.given[grant] = (me, side, page, sha, self.clock + smoke.GRANT_SECONDS)
             return {"grant": grant}
         now = int(time.time() * 1000)
         hello = {"type": "hello", "v": 1, "at": now, "sides": ["fcvm", "kitesurf"],
@@ -1173,18 +1180,60 @@ class FakeRendersHost:
                                     "ms": 288.8, "ok": True, "sha256": sha, "bytes": len(body), "level": 1, "skipped": 0,
                                     **granted(side, page, sha)})
                 if sha in self.hold:
+                    send_server(batch, {"type": "idle", "until": sha})
                     s.sendall(b"".join(batch.data))
                     batch.data.clear()
                     with self.changed:
-                        self.changed.wait_for(lambda: sha in self.requested, timeout=10)
+                        self.changed.wait_for(lambda: sha in self.requested, timeout=120)
+        send_server(batch, {"type": "idle", "until": None})
         s.sendall(b"".join(batch.data))
-        self.checking.wait(5)
+        self.checking.wait(120)
         while self.checking.is_set() and self.open is me:
             (side, page), bodies = next(iter(self.images.items()))
             sha = hashlib.sha256(bodies[-1]).hexdigest()
             send_server(s, {"type": "render", "side": side, "page": page, "ok": True, "sha256": sha,
                             "at": int(time.time() * 1000), **granted(side, page, sha)})
             time.sleep(0.02)
+
+
+    def outlast_grant(self, connection):
+        """Ends every grant given so far, and reads on to a render whose grant came after that."""
+        self.clock += smoke.GRANT_SECONDS + smoke.GRANT_PAST_SECONDS
+        while True:
+            opcode, payload = connection.message(time.monotonic() + 120)
+            given = self.given.get(json.loads(payload).get("grant")) if opcode == 1 else None
+            if given and given[4] > self.clock:
+                return
+
+    def refused_socket(self, real):
+        """The probe's own check, telling the host when its socket will send nothing."""
+        def check(connect, first, probe):
+            if first is not None:
+                return real(connect, first, probe)
+            self.silent.set()
+            try:
+                real(connect, first, probe)
+            finally:
+                self.silent.clear()
+        return check
+
+    def socket_class(host, real):
+        """`real`, whose reads end at once, as at their deadline, while the host has said that nothing
+        more comes, and otherwise wait for what does."""
+        class Told(real):
+            idle = ()
+
+            def message(self, deadline):
+                if self.idle:
+                    until = self.idle[0]
+                    if until not in host.requested if until else not host.checking.is_set():
+                        raise TimeoutError("the host sends nothing more")
+                    self.idle = ()
+                opcode, payload = super().message(max(deadline, time.monotonic() + 120))
+                if opcode == 1 and payload.startswith(b'{"type": "idle"'):
+                    self.idle = (json.loads(payload)["until"],)
+                return opcode, payload
+        return Told
 
 
 class PagesProbeTests(unittest.TestCase):
@@ -1226,8 +1275,11 @@ class PagesProbeTests(unittest.TestCase):
         with patch.object(smoke, "lookup", lambda host, fam, r: [addr]), \
                 patch.dict(os.environ, {"SMOKE_CA_FILE": CERTS["ca"]}), \
                 patch.object(smoke, "declared_ports", lambda m, f, h="fcvm": {server.port}), \
-                patch.object(smoke, "PAGES_PROBE_SECONDS", 4), patch.object(smoke, "GRANT_SECONDS", 1), \
-                patch.object(smoke, "GRANT_PAST_SECONDS", 0.2), patch.object(smoke, "ADMISSION_CHECK_SECONDS", 3):
+                contextlib.ExitStack() as stack:
+            if isinstance(server, FakeRendersHost):
+                stack.enter_context(patch.object(smoke, "Socket", server.socket_class(smoke.Socket)))
+                stack.enter_context(patch.object(smoke, "refused_socket", server.refused_socket(smoke.refused_socket)))
+                stack.enter_context(patch.object(smoke, "outlast_grant", server.outlast_grant))
             return smoke.probe_tile("pages", half, tile, family, "v1.9.v-1.mac", "v-1", ["192.0.2.53"])
 
     def test_pages_is_a_mode_the_smoke_can_be_asked_for(self):
@@ -1261,6 +1313,35 @@ class PagesProbeTests(unittest.TestCase):
         # A host that gives no grants fails: the checks cannot run on it.
         p = self.probe(FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), grants=False))
         self.assertEqual((p.ok, p.error[1]), (False, "a render carries no grant for its image"))
+
+    def test_a_probe_slower_than_a_grants_life_still_passes_on_a_host_that_serves(self):
+        # A full run on a busy machine failed eight of these tests with "the renders host did not serve
+        # an image its socket named", page 1 of kitesurf: the fake host ended its grants one second of
+        # wall clock after it gave them, all at once, and the last of the four tiles was asked for later
+        # than that. Here an hour passes at the first picture.
+        real, now, decode = time.time, [0], smoke.decode_picture
+        def slow(body):
+            now[0] = 3600
+            return decode(body)
+        server = FakeRendersHost(self, "v4", self.PAGES, self.every_tile())
+        with patch.object(time, "time", lambda: real() + now[0]), patch.object(smoke, "decode_picture", slow):
+            p = self.probe(server)
+        self.assertTrue(p.ok, p.line())
+        self.assertEqual(p.detail["tiles"], 4)
+
+    def test_the_expiry_check_holds_a_grant_past_its_life(self):
+        # What the fake's clock stands in for: the socket is read, and kept, until the grant has ended.
+        now, reads = [100.0], []
+        class Connection:
+            def message(self, deadline):
+                reads.append(deadline)
+                now[0] += 7
+                if len(reads) % 2:
+                    raise TimeoutError()
+        with patch.object(smoke.time, "monotonic", lambda: now[0]):
+            smoke.outlast_grant(Connection())
+        self.assertGreaterEqual(now[0], 100 + smoke.GRANT_SECONDS + smoke.GRANT_PAST_SECONDS)
+        self.assertEqual(set(reads), {100 + smoke.GRANT_SECONDS + smoke.GRANT_PAST_SECONDS})
 
     def test_no_renders_host_fails_the_mode(self):
         for state in ({}, {"renders": {"host": "i-0example0renders", "pages": []}}):
@@ -5198,7 +5279,7 @@ class ProdClassSmokeTests(unittest.TestCase):
             self.assertEqual(steps[f"Pages on its own host over {label}"],
                              (f"{self.PAGES} == 'true'", f"--target prod --family {family} --modes pages"))
             self.assertEqual(steps[f"Starts on its own host over {label}"],
-                             (f"{self.STARTS} == 'true'", f"--target prod --family {family} --starts-host --require-starts-class"))
+                             (f"{self.STARTS} == 'true'", f"--target prod --family {family} --starts-host --require-starts-class --gpu-board-on-shortage"))
             # The modes the GPU hosts serve do not wait for either variable, and a run of the classes alone leaves them out.
             self.assertEqual(steps[f"Every mode and the broadcast over {label}"][0], "inputs.scope != 'classes'")
             self.assertEqual(steps[f"The page at fcvm.dev over {label}"][0], "vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'")
@@ -5220,8 +5301,39 @@ class ProdClassSmokeTests(unittest.TestCase):
     def test_the_failing_checks_of_every_step_reach_the_summary(self):
         # The class steps append to the file the summary reads; without -a the last would hide the others.
         for job in ("ipv4", "ipv6"):
-            writes = re.findall(r"\| tee (-a )?\"\$RUNNER_TEMP/smoke\.jsonl\"", self.jobs("fleet-prod-smoke.yml")[job])
-            self.assertEqual(writes, ["", "-a ", "-a "])
+            body = self.jobs("fleet-prod-smoke.yml")[job]
+            writes = re.findall(r"\| tee (-a )?\"\$RUNNER_TEMP/(\w+)\.jsonl\"", body)
+            self.assertEqual(writes, [("", "smoke"), ("-a ", "smoke"), ("", "starts")])
+            self.assertIn('cat "$RUNNER_TEMP/starts.jsonl" >> "$RUNNER_TEMP/smoke.jsonl"', body)
+
+    def test_the_run_says_whether_the_starts_host_was_checked(self):
+        passed = {"family": "v4", "startsOwnHost": "passed"}
+        absent = {"family": "v4", "startsOwnHost": "not run", "ec2Refused": ["SpotMaxPriceTooLow"], "gpuBoard": "passed",
+                  "reason": "EC2 had none, so the host was not checked"}
+        for job in ("ipv4", "ipv6"):
+            body = self.jobs("fleet-prod-smoke.yml")[job]
+            self.assertIn("starts_host: ${{ steps.starts.outputs.host }}", body)
+            [script] = [b for b in self.run_blocks(body) if "startsOwnHost" in b]
+            for lines, host, summary in (([{"ok": True}, passed], "passed", ""), ([{"ok": True}, absent], "not run", "NOT checked"),
+                                         ([{"ok": False}], "", ""), (None, None, "")):
+                with self.subTest(job=job, lines=lines), tempfile.TemporaryDirectory() as tmp:
+                    if lines is not None:
+                        Path(tmp, "starts.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+                    Path(tmp, "smoke.jsonl").write_text("{}\n")
+                    out = subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], capture_output=True, text=True, env={
+                        "PATH": os.environ["PATH"], "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": tmp + "/out", "GITHUB_STEP_SUMMARY": tmp + "/summary"})
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    read = lambda name: Path(tmp, name).read_text() if Path(tmp, name).exists() else ""
+                    self.assertEqual(read("out"), "" if host is None else f"host={host}\n")
+                    self.assertEqual(summary in read("summary"), True)
+                    self.assertEqual(bool(read("summary")), bool(summary))
+                    self.assertEqual(len(read("smoke.jsonl").splitlines()), 1 + len(lines or []))
+                    if summary:
+                        self.assertIn("SpotMaxPriceTooLow", read("summary"))
+                        self.assertIn("was NOT checked", out.stdout)
+        text = self.text("fleet-prod-smoke.yml")
+        for family, job in (("v4", "ipv4"), ("v6", "ipv6")):
+            self.assertIn(f"      starts_{family}:\n        value: ${{{{ jobs.{job}.outputs.starts_host }}}}\n", text)
 
     def test_a_promotion_of_the_pair_runs_every_check(self):
         for name in ("fleet-prod-promote.yml", "fleet-prod-rollback.yml"):
@@ -5297,8 +5409,18 @@ class ProdRendersDecideTests(unittest.TestCase):
         os.environ["PROD_PAGES_HOST"] = "false"
         self.status = {"status": "refused", "reason": "x"}
         self.assertEqual(self.run_main("renders-decide", "new")[0], 1)
-        for argv in (("renders-decide",), ("renders-decide", "x"), ("renders-decide", "")):
+        for argv in (("renders-decide",), ("renders-decide", "x"), ("renders-decide", ""), ("renders-decide", "check")):
             self.assertEqual(self.run_main(*argv)[0], 1)
+
+    def test_a_check_smokes_what_prod_runs_whatever_staging_runs(self):
+        values, _ = self.decide("check")
+        self.assertEqual((values["action"], json.loads(values["receipt"]), values["classes"], values["starts"]), ("check", self.OLD, "true", "true"))
+        os.environ["PROD_STARTS_HOST"] = "false"
+        self.assertEqual({k: self.decide("check")[0][k] for k in ("classes", "starts")}, {"classes": "true", "starts": "false"})
+        os.environ["PROD_PAGES_HOST"] = "false"
+        self.assertEqual(self.run_main("renders-decide", "check")[0], 1)
+        os.environ["PROD_PAGES_HOST"], self.status["prod"] = "true", self.NONE
+        self.assertEqual(self.run_main("renders-decide", "check")[0], 1)
 
     def test_going_back_names_the_release_before_and_refuses_without_one(self):
         self.assertEqual(self.run_main("renders-decide", "back")[0], 1)
@@ -5346,13 +5468,13 @@ class ProdRendersWorkflowTests(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/fleet-prod-smoke.yml\n    with:\n      scope: classes\n", self.job["smoke"])
         self.assertIn("needs.decide.outputs.classes == 'true'", self.job["smoke"])
 
-    def returns(self, **results):
-        """Whether the return job runs, from its own condition with these results."""
-        condition = re.search(r"if: >-\n\s+\$\{\{ (.*?) \}\}\n", self.job["return"], re.S)[1]
+    def returns(self, job="return", **results):
+        """Whether the job runs, from its own condition with these results."""
+        condition = re.search(r"if: (?:>-\n\s+)?\$\{\{ (.*?) \}\}\n", self.job[job], re.S)[1]
         values = {"needs.decide.outputs.action": "promote", "needs.decide.outputs.classes": "true", "needs.release.result": "success",
-                  "needs.release.outputs.held": "", "needs.smoke.result": "success"}
+                  "needs.release.outputs.held": "", "needs.smoke.result": "success", "needs.decide.outputs.starts": "true"}
         values.update({"needs." + k.replace("__", "."): v for k, v in results.items()})
-        expression = condition.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
+        expression = condition.replace("always()", "True").replace("!cancelled()", "True").replace("&&", " and ").replace("||", " or ")
         for name in sorted(values, key=len, reverse=True):
             expression = expression.replace(name, repr(values[name]))
         self.assertNotIn("needs.", expression)
@@ -5370,6 +5492,36 @@ class ProdRendersWorkflowTests(unittest.TestCase):
         self.assertFalse(self.returns(decide__outputs__classes="false", smoke__result="skipped"))
         self.assertFalse(self.returns(decide__outputs__action="none", release__result="skipped", smoke__result="skipped"))
         self.assertTrue(self.returns(decide__outputs__action="return", release__result="skipped", smoke__result="skipped"))
+
+    def test_an_image_whose_starts_host_never_ran_on_prod_is_not_verified_and_not_returned(self):
+        self.assertTrue(self.returns("starts-checked"))
+        self.assertFalse(self.returns("starts-checked", smoke__result="failure"))
+        self.assertFalse(self.returns("starts-checked", smoke__result="skipped"))
+        self.assertFalse(self.returns("starts-checked", decide__outputs__starts="false"))
+        self.assertIn("V4: ${{ needs.smoke.outputs.starts_v4 }}", self.job["starts-checked"])
+        self.assertIn("V6: ${{ needs.smoke.outputs.starts_v6 }}", self.job["starts-checked"])
+        [script] = ProdWorkflowTests.run_blocks(self.job["starts-checked"])
+        for v4, v6, code in (("passed", "passed", 0), ("not run", "passed", 1), ("passed", "not run", 1), ("not run", "not run", 1),
+                             ("", "passed", 1), ("", "", 1)):
+            with self.subTest(v4=v4, v6=v6), tempfile.TemporaryDirectory() as tmp:
+                out = subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], capture_output=True, text=True, env={
+                    "PATH": os.environ["PATH"], "V4": v4, "V6": v6, "RECEIPT": '{"generation": 6}', "GITHUB_STEP_SUMMARY": tmp + "/s"})
+                self.assertEqual(out.returncode, code, out.stderr)
+                self.assertEqual("release 6 is NOT verified on prod for Starts" in out.stdout, code == 1)
+        # The run fails there, and prod keeps the image: the return reads the smoke, never this job.
+        self.assertNotIn("starts-checked", self.job["return"])
+        self.assertFalse(self.returns())
+
+    def test_a_check_runs_the_smoke_alone(self):
+        check = {"decide__outputs__action": "check", "release__result": "skipped"}
+        self.assertTrue(self.returns("smoke", **check))
+        self.assertFalse(self.returns("return", **check, smoke__result="failure"))
+        for results in ({"release__result": "failure"}, {"release__result": "skipped"}, {"release__outputs__held": "true"},
+                        {"decide__outputs__classes": "false"}):
+            self.assertFalse(self.returns("smoke", **results), results)
+        self.assertTrue(self.returns("smoke"))
+        for job in ("stage-pages", "stage-starts", "hold"):
+            self.assertIn("needs.decide.outputs.action == 'promote'", self.job[job])
 
     def test_it_never_replaces_a_pending_pair_release_and_never_changes_prod_during_a_smoke(self):
         top = self.text(self.NAME).split("\njobs:\n", 1)[0]
@@ -5600,7 +5752,8 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(args[2]["frame_url"], self.entry()["url"])
         self.assertEqual(args[2]["frame_url_v4"], self.entry()["v4_url"])
         self.assertEqual(lines[0]["meanPerS"], 1100)
-        self.assertEqual(lines[-1]["failed"], 0)
+        self.assertEqual(lines[-2]["failed"], 0)
+        self.assertEqual(lines[-1], {"family": "v6", "startsOwnHost": "passed"})
 
     def test_a_missing_family_fails_and_probes_nothing(self):
         for missing in ("v4_url", "url"):
@@ -5645,6 +5798,97 @@ class StartsHostTests(unittest.TestCase):
             self.path({"fleet": {"starts_class": False}, "starts": {"hosts": [self.gpu()]}}, required=True)
         failed, lines, probes = self.path({"fleet": {"starts_class": True}, "starts": {"hosts": [self.entry()]}}, self.passing(), required=True)
         self.assertEqual((failed, len(probes)), (0, 1))
+
+    SHORT = {"since": 1, "codes": ["InsufficientInstanceCapacity"]}
+
+    def short(self, hosts=None, fleet=None, failures=()):
+        """What the viewer is told while EC2 has no Starts host to give."""
+        return {"fleet": {"starts_class": True, "starts_shortage": self.SHORT, **(fleet or {})},
+                "starts": {"hosts": [self.gpu()] if hosts is None else hosts}, "failures": list(failures)}
+
+    def board(self, ok=True):
+        probe = smoke.Probe("starts", "starts", "v6")
+        if ok:
+            probe.ok, probe.detail = True, {"verifiedRecords": 3, "admissionChecks": "passed"}
+        else:
+            probe.step, probe.error = "starts", ("TimeoutError", "the starts stream sent no verified VM receipt in time")
+        return probe
+
+    def prod(self, state, probe=None, **options):
+        return self.path(state, probe, **{"family": "v6", "required": True, "gpu_board_on_shortage": True, **options})
+
+    def test_a_shortage_with_a_serving_gpu_board_passes_and_says_the_host_was_not_checked(self):
+        failed, lines, probes = self.prod(self.short(), self.board())
+        self.assertEqual(failed, 0)
+        # The GPU host's board, to this viewer over its family: verified starts, not the own host's rate.
+        (args, kw), = probes
+        self.assertEqual((args[0], args[1], args[2]["host"], args[3], kw), ("starts", "fcvm", self.gpu()["host"], "v6", {}))
+        self.assertEqual(lines[-1], {"family": "v6", "startsOwnHost": "not run", "ec2Refused": ["InsufficientInstanceCapacity"],
+                                     "gpuBoard": "passed", "reason": lines[-1]["reason"]})
+        self.assertIn("the host was not checked", lines[-1]["reason"])
+        # No line can be read as a pass of the host itself.
+        self.assertNotIn("starts-host", json.dumps(lines))
+        self.assertFalse([l for l in lines if l.get("startsOwnHost") == "passed"])
+
+    def test_a_shortage_with_a_gpu_board_that_does_not_serve_fails(self):
+        failed, lines, probes = self.prod(self.short(), self.board(ok=False))
+        self.assertEqual((failed, len(probes), lines[0]["ok"]), (1, 1, False))
+        self.assertEqual((lines[-1]["startsOwnHost"], lines[-1]["gpuBoard"]), ("not run", "failed"))
+        # And with no GPU host's board at all.
+        failed, lines, probes = self.prod(self.short(hosts=[]))
+        self.assertEqual((failed, probes), (1, []))
+        self.assertEqual(lines[0]["error"], "EC2 has no Starts host to give, and no GPU host serves the mode")
+
+    def test_an_absent_host_without_the_coordinators_word_for_a_shortage_fails(self):
+        # Nothing said, or something that is not such a report.
+        for name, said in (("nothing", None), ("no codes", {"since": 1, "codes": []}), ("not a list", {"codes": "InsufficientInstanceCapacity"}),
+                           ("true", True), ("another code", {"codes": ["Unsupported"]}),
+                           ("a quota", {"codes": ["MaxSpotInstanceCountExceeded"]}),
+                           ("a quota beside a shortage", {"codes": ["InsufficientInstanceCapacity", "VcpuLimitExceeded"]})):
+            with self.subTest(name):
+                failed, lines, probes = self.prod(self.short(fleet={"starts_shortage": said}))
+                self.assertEqual((failed, probes), (1, []))
+                self.assertEqual(lines[0]["error"], "the coordinator lists no Starts host with both names")
+                self.assertNotIn("startsOwnHost", json.dumps(lines))
+
+    def test_a_quota_refusal_a_permission_error_or_a_spent_budget_fails_whatever_else_is_said(self):
+        def failure(reason):
+            return {"kind": "coordinator_degraded", "component": "scale-starts", "reason": reason}
+        for state, cause in ((self.short(failures=[failure("us-east-1 spot: MaxSpotInstanceCountExceeded: x")]), "EC2 refused a Starts host launch for the account's quota"),
+                             (self.short(failures=[failure("us-east-1 spot: UnauthorizedOperation: x")]), "the coordinator's Starts host scaling is degraded"),
+                             (self.short(fleet={"power": {"reason": "budget"}}), "the day's spend ceiling holds the fleet asleep")):
+            with self.subTest(cause):
+                failed, lines, probes = self.prod(state)
+                self.assertEqual((failed, probes, lines[0]["cause"]), (1, [], cause))
+
+    def test_a_starts_host_that_is_there_is_never_excused(self):
+        # Listed without its names, a shortage said or not: it is up and does not serve.
+        failed, lines, probes = self.prod(self.short(hosts=[self.entry(v4_url=None), self.gpu()]))
+        self.assertEqual((failed, probes), (1, []))
+        # Listed with them: the host itself is checked, and a bad or slow one fails.
+        slow = smoke.Probe("starts", "starts-host", "v6")
+        slow.step, slow.error = "starts rate", ("AssertionError", "x")
+        failed, lines, probes = self.prod(self.short(hosts=[self.entry(), self.gpu()]), slow)
+        self.assertEqual((failed, probes[0][1]), (1, {"rate": True}))
+        self.assertNotIn("startsOwnHost", json.dumps(lines))
+        failed, lines, probes = self.prod(self.short(hosts=[self.entry(), self.gpu()]), self.passing())
+        self.assertEqual((failed, lines[-1]), (0, {"family": "v6", "startsOwnHost": "passed"}))
+
+    def test_staging_stays_strict_in_a_shortage(self):
+        failed, lines, probes = self.prod(self.short(), gpu_board_on_shortage=False)
+        self.assertEqual((failed, probes), (1, []))
+        self.assertFalse(smoke.arguments(["--starts-host"])["gpu_board_on_shortage"])
+        for name in ("fleet-starts-smoke.yml", "fleet-viewer-smoke.yml", "fleet-pages-smoke.yml"):
+            self.assertNotIn("--gpu-board-on-shortage", (HERE.parent.parent / ".github/workflows" / name).read_text())
+        for argv in (["--starts-host", "--gpu-board-on-shortage"], ["--modes", "wall", "--target", "prod", "--gpu-board-on-shortage"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                smoke.arguments(argv)
+        self.assertTrue(smoke.arguments(["--target", "prod", "--starts-host", "--require-starts-class", "--gpu-board-on-shortage"])["gpu_board_on_shortage"])
+
+    def test_the_shortage_codes_are_the_coordinators_and_no_quotas(self):
+        codes = smoke.coordinator_codes("SHORTAGE_CODES")
+        self.assertIn("InsufficientInstanceCapacity", codes)
+        self.assertFalse(set(codes) & set(smoke.quota_codes()))
 
     def test_only_a_definite_false_skips(self):
         # Missing, null, any other value, a state with no readable fleet part: all fail as no host.
@@ -5724,8 +5968,8 @@ class StartsHostTests(unittest.TestCase):
     def test_the_run_passes_on_whether_the_class_is_required(self):
         for required in (False, True):
             given = []
-            self.run_main(lambda *a: given.append(a[-1]) or 0, require_starts_class=required)
-            self.assertEqual(given, [required])
+            self.run_main(lambda *a: given.append(a[-2:]) or 0, require_starts_class=required, gpu_board_on_shortage=not required)
+            self.assertEqual(given, [(required, not required)])
 
     def test_the_viewer_withdraws_when_the_run_fails_too(self):
         def broken(*a, **k):

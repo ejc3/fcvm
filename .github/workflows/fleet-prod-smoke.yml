@@ -25,6 +25,13 @@ on:
       scope:
         type: string
         default: all
+    # Whether each viewer checked prod's own Starts host: "passed", "not run" (EC2 had none to give, and
+    # the GPU host's board was checked), or empty (no such class, or the check failed).
+    outputs:
+      starts_v4:
+        value: ${{ jobs.ipv4.outputs.starts_host }}
+      starts_v6:
+        value: ${{ jobs.ipv6.outputs.starts_host }}
   workflow_dispatch:
     inputs:
       scope:
@@ -67,6 +74,8 @@ jobs:
       group: fleet-prod-viewer-smoke
       cancel-in-progress: false
       queue: max
+    outputs:
+      starts_host: ${{ steps.starts.outputs.host }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -96,7 +105,9 @@ jobs:
             --hold-seconds "$((10#$HOLD_MINUTES * 60))" --soak-servers "$((10#$SOAK_SERVERS))" | tee "$RUNNER_TEMP/smoke.jsonl"
       # Prod's two CPU host classes, each checked once ejc3/aws gives prod's coordinator the class
       # (fcvm-fleet-prod-renders.tf sets these variables from the coordinator's own list). From then on
-      # an absent host fails the smoke: nothing here skips.
+      # an absent host fails the smoke. One exception: the Starts host is spot only, so while the
+      # coordinator itself says that EC2 has none to give (fleet.starts_shortage), the GPU host's board,
+      # which viewers then get, is checked in its place, and the run says that the host was not.
       - name: Pages on its own host over IPv4
         if: vars.PROD_PAGES_HOST == 'true'
         env:
@@ -118,7 +129,22 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           set -o pipefail
-          python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --starts-host --require-starts-class | tee -a "$RUNNER_TEMP/smoke.jsonl"
+          python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --starts-host --require-starts-class --gpu-board-on-shortage | tee "$RUNNER_TEMP/starts.jsonl"
+      # "passed", or "not run" while EC2 has no such host to give: then the GPU host's board was checked.
+      - name: Whether the Starts host was checked over IPv4
+        id: starts
+        if: ${{ !cancelled() && vars.PROD_STARTS_HOST == 'true' }}
+        run: |
+          test -s "$RUNNER_TEMP/starts.jsonl" || exit 0
+          cat "$RUNNER_TEMP/starts.jsonl" >> "$RUNNER_TEMP/smoke.jsonl"
+          said=$(jq -c 'select(.startsOwnHost)' "$RUNNER_TEMP/starts.jsonl" | tail -1)
+          echo "host=$(jq -r '.startsOwnHost // empty' <<<"$said")" >> "$GITHUB_OUTPUT"
+          if [ "$(jq -r '.startsOwnHost // empty' <<<"$said")" = "not run" ]; then
+            echo "::warning::prod v4 viewer: the Starts host was NOT checked, EC2 had none to give"
+            { echo "### prod v4 viewer: the Starts host was NOT checked"; echo
+              jq -r '"\(.reason). EC2 refused it: \(.ec2Refused | join(", ")). GPU host board: \(.gpuBoard)."' <<<"$said"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: A run of the classes alone checked one
         if: ${{ inputs.scope == 'classes' && vars.PROD_PAGES_HOST != 'true' && vars.PROD_STARTS_HOST != 'true' }}
         run: |
@@ -160,6 +186,8 @@ jobs:
       group: fleet-prod-viewer-smoke
       cancel-in-progress: false
       queue: max
+    outputs:
+      starts_host: ${{ steps.starts.outputs.host }}
     steps:
       - name: Fix workspace permissions (pre-checkout)
         run: |
@@ -191,7 +219,9 @@ jobs:
           python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --modes "$MODES" --broadcast | tee "$RUNNER_TEMP/smoke.jsonl"
       # Prod's two CPU host classes, each checked once ejc3/aws gives prod's coordinator the class
       # (fcvm-fleet-prod-renders.tf sets these variables from the coordinator's own list). From then on
-      # an absent host fails the smoke: nothing here skips.
+      # an absent host fails the smoke. One exception: the Starts host is spot only, so while the
+      # coordinator itself says that EC2 has none to give (fleet.starts_shortage), the GPU host's board,
+      # which viewers then get, is checked in its place, and the run says that the host was not.
       - name: Pages on its own host over IPv6
         if: vars.PROD_PAGES_HOST == 'true'
         env:
@@ -213,7 +243,22 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           set -o pipefail
-          python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --starts-host --require-starts-class | tee -a "$RUNNER_TEMP/smoke.jsonl"
+          python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --starts-host --require-starts-class --gpu-board-on-shortage | tee "$RUNNER_TEMP/starts.jsonl"
+      # "passed", or "not run" while EC2 has no such host to give: then the GPU host's board was checked.
+      - name: Whether the Starts host was checked over IPv6
+        id: starts
+        if: ${{ !cancelled() && vars.PROD_STARTS_HOST == 'true' }}
+        run: |
+          test -s "$RUNNER_TEMP/starts.jsonl" || exit 0
+          cat "$RUNNER_TEMP/starts.jsonl" >> "$RUNNER_TEMP/smoke.jsonl"
+          said=$(jq -c 'select(.startsOwnHost)' "$RUNNER_TEMP/starts.jsonl" | tail -1)
+          echo "host=$(jq -r '.startsOwnHost // empty' <<<"$said")" >> "$GITHUB_OUTPUT"
+          if [ "$(jq -r '.startsOwnHost // empty' <<<"$said")" = "not run" ]; then
+            echo "::warning::prod v6 viewer: the Starts host was NOT checked, EC2 had none to give"
+            { echo "### prod v6 viewer: the Starts host was NOT checked"; echo
+              jq -r '"\(.reason). EC2 refused it: \(.ec2Refused | join(", ")). GPU host board: \(.gpuBoard)."' <<<"$said"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: A run of the classes alone checked one
         if: ${{ inputs.scope == 'classes' && vars.PROD_PAGES_HOST != 'true' && vars.PROD_STARTS_HOST != 'true' }}
         run: |

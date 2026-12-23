@@ -775,6 +775,16 @@ pub struct StartsDemand {
     pub idle_since: Option<u64>,
 }
 
+/// EC2 has no Starts host to give: it refused the last launch, every zone of it, for want of spot
+/// capacity or for its price. Not a fault of the fleet's, and the GPU hosts serve the mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartsShortage {
+    /// When the first of these refusals in a row was reported (Unix ms).
+    pub since: u64,
+    /// EC2's error codes.
+    pub codes: Vec<String>,
+}
+
 /// How long an instance EC2 launched may be missing from its lists, which are eventually
 /// consistent: until then the launch's own answer counts it (`Fleet::host_launches`).
 pub const HOST_LAUNCH_KEEP_MS: u64 = 60_000;
@@ -877,6 +887,9 @@ pub struct Fleet {
     /// Whether the fleet should run a host for the Starts demo alone.
     #[serde(default)]
     pub starts_demand: StartsDemand,
+    /// Set by the launcher (`Event::StartsShortage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_shortage: Option<StartsShortage>,
     /// fcvm slots whose VM is starting before they join the wall.
     #[serde(default)]
     pub warming: std::collections::BTreeSet<u32>,
@@ -1075,6 +1088,7 @@ impl State {
                 hidden: Default::default(),
                 starts_viewers: Default::default(),
                 starts_demand: StartsDemand::default(),
+                starts_shortage: None,
                 warming: Default::default(),
                 power: Power {
                     last_arrival_at: Some(now_ms),
@@ -1208,6 +1222,8 @@ impl State {
         if f.starts_demand.wanted {
             f.starts_demand.idle_since = Some(now_ms);
         }
+        // Each is what the previous process was told; this one asks for itself.
+        f.starts_shortage = None;
         f.degraded.clear();
         // The hour without a new viewer runs on across a restart: the pages that reconnect
         // to the new process are not arrivals.

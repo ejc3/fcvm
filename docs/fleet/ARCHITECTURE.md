@@ -302,6 +302,12 @@ smokes over both families, and moves production's templates and pointer while pr
 The release function in ejc3/aws (`publish.py`, `ProdRendersPublisher`) checks staging's hosts
 again before it moves anything. A failed production smoke returns production to the release before.
 
+The Starts host is spot only, so EC2 may have none to give. The coordinator says so in the state
+(`fleet.starts_shortage`), and only that report lets the production smoke pass without the host: it
+then requires verified starts from the GPU host's board and prints that the host was not checked. So a
+spot shortage does not roll back an unrelated release. A renders promotion in that state keeps the
+image, since Pages passed on it, but its run fails, because Starts never ran on that image there.
+
 ### EC2 tiles (the comparison)
 
 An EC2 tile is one spot instance with one GPU: g4dn.xlarge (x86, one T4) or g5g.xlarge

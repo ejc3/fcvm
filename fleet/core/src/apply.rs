@@ -509,6 +509,15 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             }
             None
         }
+        Event::StartsShortage { codes, .. } => {
+            let short = &mut state.fleet.starts_shortage;
+            let since = short.as_ref().map_or(at, |s| s.since);
+            *short = (!codes.is_empty()).then(|| StartsShortage {
+                since,
+                codes: codes.clone(),
+            });
+            None
+        }
         Event::ScaleInstances { instances, .. } => {
             let p = &mut state.fleet.power;
             if wake_open(p) {

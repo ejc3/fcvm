@@ -19,11 +19,15 @@ name: Fleet prod renders promote
 #    prod's templates and pointer. The first promotion finds no template: it writes the pointer, and
 #    the next Terraform apply creates the classes from it.
 # 6. smoke: fleet-prod-smoke.yml's Pages and Starts checks alone, once prod has a class.
-# 7. return: after a failed release or smoke, prod goes back to the release before. That release is
+# 7. starts-checked: the smoke passes without the Starts host while EC2 has none to give; each viewer
+#    waits 10 minutes for one, and the coordinator asks EC2 every minute. An image whose Starts role
+#    never ran on prod is not verified there. So then this job fails the run and says so, and nothing is
+#    returned, because Pages runs the image and passed. `check` runs 6 and 7 again for what prod runs.
+# 8. return: after a failed release or smoke, prod goes back to the release before. That release is
 #    then not promoted again on its own; dispatch with `again` to retry it.
 #
-# By hand: `again` as above, `back` to return prod to its previous renders release, both once prod
-# sleeps.
+# By hand: `again` and `check` as above, and `back` to return prod to its previous renders release.
+# `again` and `back` wait for prod to sleep.
 
 on:
   schedule:
@@ -32,9 +36,9 @@ on:
   workflow_dispatch:
     inputs:
       request:
-        description: "new: promote a new release. again: also one prod was returned from. back: return prod to the release before"
+        description: "new: promote a new release. again: also one prod was returned from. check: smoke what prod runs. back: return prod to the release before"
         type: choice
-        options: [new, again, back]
+        options: [new, again, check, back]
         default: new
 
 permissions:
@@ -79,6 +83,7 @@ jobs:
       receipt: ${{ steps.decide.outputs.receipt }}
       prior: ${{ steps.decide.outputs.prior }}
       classes: ${{ steps.decide.outputs.classes }}
+      starts: ${{ steps.decide.outputs.starts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -189,7 +194,9 @@ jobs:
   smoke:
     name: Pages and Starts on prod
     needs: [decide, release]
-    if: needs.release.result == 'success' && needs.release.outputs.held != 'true' && needs.decide.outputs.classes == 'true'
+    if: >-
+      ${{ !cancelled() && needs.decide.outputs.classes == 'true' && (needs.decide.outputs.action == 'check' ||
+        (needs.release.result == 'success' && needs.release.outputs.held != 'true')) }}
     permissions:
       contents: read
       issues: write
@@ -197,6 +204,28 @@ jobs:
     with:
       scope: classes
     secrets: inherit
+
+  starts-checked:
+    name: Starts was checked on prod's own host
+    needs: [decide, smoke]
+    if: ${{ !cancelled() && needs.smoke.result == 'success' && needs.decide.outputs.starts == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          V4: ${{ needs.smoke.outputs.starts_v4 }}
+          V6: ${{ needs.smoke.outputs.starts_v6 }}
+          RECEIPT: ${{ needs.decide.outputs.receipt }}
+        run: |
+          generation=$(jq -r .generation <<<"$RECEIPT")
+          if [ "$V4" = passed ] && [ "$V6" = passed ]; then
+            echo "renders release $generation: the Starts host passed on prod over both families"
+            exit 0
+          fi
+          text="renders release $generation is NOT verified on prod for Starts (IPv4: ${V4:-no result}, IPv6: ${V6:-no result}). Prod keeps it: Pages passed. Dispatch this workflow with request check once EC2 has the host."
+          echo "::error::$text"
+          echo "$text" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   return:
     name: Return prod to the release before

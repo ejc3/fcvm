@@ -273,6 +273,140 @@ async fn a_refused_starts_launch_waits_for_spot_and_never_goes_on_demand() {
     assert!(w.starts_launches().iter().all(|l| *l == ask));
 }
 
+impl World {
+    /// EC2 has no Starts host to give, and says `refusal`.
+    fn refuse(&self, refusal: &str) {
+        let spot = (REGION.to_string(), Market::Spot);
+        self.starts.capacity.lock().unwrap().insert(spot, 0);
+        let mut said = self.starts.refusal.lock().unwrap();
+        said.insert(Market::Spot, refusal.into());
+    }
+
+    /// The next `n` lists of the Starts hosts fail.
+    fn fail_lists(&self, n: u32) {
+        let mut lists = self.starts.fail_lists.lock().unwrap();
+        lists.insert(REGION.into(), n);
+    }
+
+    fn allow(&self) {
+        self.starts.capacity.lock().unwrap().clear();
+        self.starts.refusal.lock().unwrap().clear();
+    }
+}
+
+const NO_CAPACITY: &str = "InsufficientInstanceCapacity: no Spot capacity in the zones asked";
+
+/// The prod smoke takes the GPU hosts' board for the Starts host's only on the coordinator's word
+/// that EC2 is short of the host (`fleet.starts_shortage`). It is there through the minute
+/// between two asks, and gone once a host is launched or none is wanted.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_for_capacity_or_price_is_in_the_state_until_a_host_is_launched_or_unwanted() {
+    for (refusal, code) in [
+        (NO_CAPACITY, "InsufficientInstanceCapacity"),
+        (
+            "SpotMaxPriceTooLow: your price is below the Spot price",
+            "SpotMaxPriceTooLow",
+        ),
+        ("UnfulfillableCapacity: x", "UnfulfillableCapacity"),
+    ] {
+        let w = World::new();
+        w.refuse(refusal);
+        let c = w.coordinator();
+        c.page("v1", true, true).await;
+        let short = || c.view()["fleet"]["starts_shortage"].take();
+        until("the shortage", || !short().is_null()).await;
+        assert_eq!(short()["codes"], json!([code]));
+        for _ in 0..90 {
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(short()["codes"], json!([code]), "between two asks");
+        }
+        // No degraded component: a shortage is no fault of the fleet's.
+        assert_eq!(c.view()["failures"], json!([]));
+        w.allow();
+        until("spot again", || w.starts_ids().len() == 1).await;
+        until("the shortage's end", || short().is_null()).await;
+    }
+    let w = World::new();
+    w.refuse(NO_CAPACITY);
+    let c = w.coordinator();
+    c.page("wall", true, false).await;
+    c.page("v1", true, true).await;
+    let short = || c.view()["fleet"]["starts_shortage"].take();
+    until("the shortage", || !short().is_null()).await;
+    c.leaves("v1").await;
+    sleep(Duration::from_secs(125)).await;
+    assert_eq!(short(), Value::Null, "nobody wants a host");
+}
+
+/// Nothing else a launch can answer reads as a shortage: the account's quota, a type its zones do
+/// not offer, no permission, or a shortage beside one of those.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_for_anything_else_is_not_a_shortage() {
+    for refusal in [
+        "MaxSpotInstanceCountExceeded: Max spot instance count exceeded",
+        "VcpuLimitExceeded: more vCPU capacity than your limit allows",
+        "Unsupported: the type is not supported in the zone",
+        "no code at all",
+    ] {
+        let w = World::new();
+        w.refuse(refusal);
+        let c = w.coordinator();
+        c.page("v1", true, true).await;
+        until("two asks", || w.starts_launches().len() > 1).await;
+        assert_eq!(
+            c.view()["fleet"]["starts_shortage"],
+            Value::Null,
+            "{refusal}"
+        );
+    }
+    let w = World::new();
+    w.refuse(NO_CAPACITY);
+    let c = w.coordinator();
+    c.page("v1", true, true).await;
+    let short = || c.view()["fleet"]["starts_shortage"].take();
+    until("the shortage", || !short().is_null()).await;
+    // Between two asks the hosts cannot be listed: the failure is said, not the shortage.
+    let failures = || c.view()["failures"] != json!([]);
+    w.fail_lists(3);
+    until("the listing's failure", failures).await;
+    assert_eq!(short(), Value::Null);
+    until("the shortage again", || !short().is_null() && !failures()).await;
+    // The next ask fails for another reason: the shortage is not what is known any more.
+    let denied = "UnauthorizedOperation: not authorized to perform this operation";
+    *w.starts.fail_launch.lock().unwrap() = Some(denied.into());
+    until("the failure", failures).await;
+    assert_eq!(short(), Value::Null);
+}
+
+/// A host that came and never said hello is a fault, which a refusal of its replacement must not
+/// hide: the shortage is not said again until the demand starts anew.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_silent_host_is_not_a_shortage() {
+    let w = World::new();
+    let c = w.coordinator();
+    c.page("v1", true, true).await;
+    until("the Starts host", || w.starts_ids().len() == 1).await;
+    w.refuse(NO_CAPACITY);
+    until("the end of the silent host", || w.starts_ids().is_empty()).await;
+    until("a refusal", || w.starts_launches().len() > 1).await;
+    for _ in 0..200 {
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(c.view()["fleet"]["starts_shortage"], Value::Null);
+    }
+    // A host that EC2 takes back is a shortage when EC2 has no other.
+    let w = World::new();
+    let c = w.coordinator();
+    c.page("v1", true, true).await;
+    until("the Starts host", || w.starts_ids().len() == 1).await;
+    let id = w.starts_ids().remove(0);
+    let agent = c.starts_agent(&id).await;
+    w.refuse(NO_CAPACITY);
+    w.starts.set_state(REGION, "running", "terminated");
+    drop(agent);
+    let short = || c.view()["fleet"]["starts_shortage"].take();
+    until("the shortage", || !short().is_null()).await;
+}
+
 /// The spend ceiling puts the fleet to sleep, and the Starts host goes with it at once,
 /// watched or not.
 #[tokio::test(start_paused = true)]
