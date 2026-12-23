@@ -80,7 +80,8 @@ def stage_shot(path, render):
 def restore_ms(rec):
     """The time from the clone's start until its browser first answered, or None when it
     never did. The accept of its port is earlier: the host's forwarder can accept for a
-    clone that is still being restored."""
+    clone that is still being restored. The harness's own step between the accept and the
+    driver's start is not in it."""
     port = rec.get("spawn_to_port_ms")
     stages = (rec.get("render") or {}).get("stages") or {}
     if port is None:

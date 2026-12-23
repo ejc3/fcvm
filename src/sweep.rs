@@ -904,8 +904,6 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
 
-    /// A stamp is fresh only when it is this boot's, parses, and names a time at or before
-    /// now and less than the interval ago.
     #[test]
     fn a_boot_id_that_could_not_be_read_is_read_again() {
         let kept = std::sync::OnceLock::new();
@@ -915,6 +913,8 @@ mod tests {
         assert_eq!(boot_id_kept_in(&kept, failed), "boot-1", "read once");
     }
 
+    /// A stamp is fresh only when it is this boot's, parses, and names a time at or before
+    /// now and less than the interval ago.
     #[test]
     fn a_stamp_is_fresh_only_within_the_interval_of_this_boot() {
         let second = Duration::from_secs(1);

@@ -1640,7 +1640,9 @@ def prove_pages_grants(connection, probe, connect, fetch, admit):
 # (RECORD_TTL in src/fleet/coord/authority.rs), after which no resolver may hold it either.
 WITHDRAWN_WITHIN = 60
 # How long the check of withdrawn names may take in all, those withdrawn while it runs included: a
-# host that stops, serves and stops again without end would hold the smoke otherwise.
+# host that stops, serves and stops again without end would hold the smoke otherwise. Counted from the
+# first check, with the check of a host that serves again in it, and read between two withdrawals, so
+# the one being checked is finished first.
 WITHDRAWALS_WITHIN = 240
 # How long the coordinator may take to say that a host which served again has stopped once more:
 # the module reports a change at its next one-second tick, and otherwise every five seconds.
