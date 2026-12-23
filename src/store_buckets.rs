@@ -162,6 +162,8 @@ fn make_with(parent: &impl AsFd, name: &str, uid: u32, gid: u32, mode: u32) -> R
     let staged = format!(".{name}.{}", uuid::Uuid::new_v4().simple());
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::from_bits_truncate(0o700))
         .with_context(|| format!("creating {staged}"))?;
+    #[cfg(all(test, feature = "privileged-tests"))]
+    crate::storage::handover::made_dir_hook::run(Path::new(&staged));
     let made = (|| -> Result<bool> {
         // Changed through a descriptor of the directory just made: the parent's owner can put
         // something else at its name.
@@ -241,6 +243,33 @@ mod tests {
         assert_eq!(parent_meta.mode() & 0o7777, 0o755);
         let bucket = std::fs::metadata(parent.join("20")).unwrap();
         assert_eq!(bucket.uid(), 54321, "bucket owner");
+    }
+
+    /// The parent's owner can remove the empty directory root has just made for a bucket and put
+    /// a directory of root's at its name. That one keeps its owner and its mode, and no bucket
+    /// is made of it.
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn a_directory_put_where_root_made_a_bucket_stays_roots() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        let (root, parent) = store();
+        chown(&parent, Some(54321), Some(54321)).unwrap();
+        let from = root.path().join("one");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("kept"), "").unwrap();
+        std::fs::set_permissions(&from, PermissionsExt::from_mode(0o700)).unwrap();
+        // A descriptor finds it wherever it is moved.
+        let victim = std::fs::File::open(&from).unwrap();
+        let (moved, inside) = (from.clone(), parent.clone());
+        crate::storage::handover::made_dir_hook::set(move |staged| {
+            std::fs::remove_dir(inside.join(staged)).unwrap();
+            std::fs::rename(&moved, inside.join(staged)).unwrap();
+        });
+        ensure(&parent, "7f").expect_err("a bucket was made of root's directory");
+        assert!(!from.exists(), "the step did not run");
+        let found = victim.metadata().unwrap();
+        assert_eq!((found.uid(), found.mode() & 0o7777), (0, 0o700));
+        assert!(!parent.join("7f").exists());
     }
 
     fn buckets_in(parent: &Path) -> (usize, Vec<String>) {

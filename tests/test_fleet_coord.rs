@@ -1730,6 +1730,48 @@ async fn pings_get_the_server_clock_and_garbage_gets_an_error() {
     assert!(a.other.iter().any(|m| m["type"] == "error"));
 }
 
+/// A stopping coordinator closes its agent commands' input and waits for them: an agent then
+/// removes what it loaded on its host, which one that is killed leaves behind (#2940). Both an
+/// agent whose hello was taken and one that has said nothing yet.
+#[tokio::test]
+async fn a_stopping_coordinator_lets_its_agent_commands_exit() {
+    let (_, handle) = coordinator(allow_all()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let hello = serde_json::to_string(&bare_hello("local")).unwrap();
+    let mut commands = agents::Commands::default();
+    let agents = [("quiet", ""), ("joined", hello.as_str())];
+    for (name, says) in agents {
+        // It ends only at the end of its input, and says so.
+        let script = r#"echo "$1"; : > "$2.up"; cat > /dev/null; : > "$2.cleaned""#;
+        let path = dir.path().join(name).display().to_string();
+        let argv = ["sh", "-c", script, "agent", says, &path];
+        commands.start(argv.map(String::from).to_vec(), handle.clone());
+    }
+    let mut snapshot = handle.snapshot.clone();
+    let ready = async {
+        while agents
+            .iter()
+            .any(|(name, _)| !dir.path().join(format!("{name}.up")).exists())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        snapshot
+            .wait_for(|s| s.text.contains(r#""local""#))
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(120), ready)
+        .await
+        .expect("both agents run and the second one's host is in the state");
+    tokio::time::timeout(Duration::from_secs(120), commands.stop())
+        .await
+        .expect("the agents exited");
+    for (name, _) in agents {
+        let cleaned = dir.path().join(format!("{name}.cleaned"));
+        assert!(cleaned.exists(), "the {name} agent was killed");
+    }
+}
+
 /// The agent drops a connection that delivers nothing for 15 s and pings it every 5 s, so
 /// the coordinator's agent socket must answer a ping while it has nothing else to send.
 #[tokio::test]
