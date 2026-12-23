@@ -364,8 +364,9 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// How long a stopping coordinator waits for its agent commands to exit.
-pub const STOP_WITHIN: Duration = Duration::from_secs(30);
+/// How long an agent command may take to exit once its input has closed: the agent stops its
+/// VMs in that time, each within a grace of its own.
+const EXIT_WITHIN: Duration = Duration::from_secs(90);
 
 /// The coordinator's agent commands (`--agent-cmd`).
 pub struct Commands {
@@ -388,19 +389,12 @@ impl Commands {
         self.tasks.spawn(run_command(argv, handle, stopping));
     }
 
-    /// Close every agent's input and wait until all have exited, at most `within`; one still
-    /// running then is killed. An agent whose input closes stops its VMs and removes what it
-    /// loaded on its host (the guests' nftables table), which a killed one leaves behind.
-    pub async fn stop(mut self, within: Duration) {
+    /// Close every agent's input and wait until all have exited or, after [`EXIT_WITHIN`],
+    /// been killed. An agent whose input closes stops its VMs and removes what it loaded on
+    /// its host (the guests' nftables table), which a killed one leaves behind.
+    pub async fn stop(mut self) {
         self.stopping.send_replace(true);
-        let all = async { while self.tasks.join_next().await.is_some() {} };
-        if tokio::time::timeout(within, all).await.is_err() {
-            tracing::warn!(
-                agents = self.tasks.len(),
-                "agent commands did not exit within {within:?} of their input closing; killing them"
-            );
-            self.tasks.shutdown().await;
-        }
+        while self.tasks.join_next().await.is_some() {}
     }
 }
 
@@ -452,10 +446,10 @@ async fn run_once(
     };
     // The writer task held the agent's stdin and is gone, so the agent reads EOF and stops
     // its VMs; give it time to, then make sure it is gone.
-    match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+    match tokio::time::timeout(EXIT_WITHIN, child.wait()).await {
         Ok(status) => tracing::info!(cmd = ?argv, status = ?status, "agent exited"),
         Err(_) => {
-            tracing::warn!(cmd = ?argv, "agent did not exit 90 s after its input closed; killing it");
+            tracing::warn!(cmd = ?argv, "agent did not exit within {EXIT_WITHIN:?} of its input closing; killing it");
             let _ = child.kill().await;
         }
     }

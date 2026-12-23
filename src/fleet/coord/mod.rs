@@ -2361,7 +2361,6 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                 marker = store::LOST_WRITE_MARKER,
                 "another coordinator writes the state object; stopping without writing or sweeping"
             );
-            agent_commands.stop(agents::STOP_WITHIN).await;
             bail!("another coordinator writes the state object ({})", store::LOST_WRITE_MARKER);
         }
     }
@@ -2370,8 +2369,6 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     if stored {
         tracing::info!("coordinator stopped; state written");
     }
-    // After the state, which may not wait for an agent to stop its VMs.
-    agent_commands.stop(agents::STOP_WITHIN).await;
     // Another coordinator may have taken the state object while this one stopped (its
     // shutdown write answered 412): the EC2 sweep below would terminate that one's tiles.
     if store_lost(&lost) {
@@ -2406,6 +2403,8 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             Err(_) => tracing::warn!(backing, "tiles not removed within 20 s"),
         }
     }
+    // Last: neither the state nor what is billed waits for an agent to stop its VMs.
+    agent_commands.stop().await;
     anyhow::ensure!(
         stored,
         "the coordinator stopped without storing its last state"

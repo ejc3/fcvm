@@ -1763,7 +1763,9 @@ async fn a_stopping_coordinator_lets_its_agent_commands_exit() {
     tokio::time::timeout(Duration::from_secs(120), ready)
         .await
         .expect("both agents run and the second one's host is in the state");
-    commands.stop(Duration::from_secs(120)).await;
+    tokio::time::timeout(Duration::from_secs(120), commands.stop())
+        .await
+        .expect("the agents exited");
     for (name, _) in agents {
         let cleaned = dir.path().join(format!("{name}.cleaned"));
         assert!(cleaned.exists(), "the {name} agent was killed");
