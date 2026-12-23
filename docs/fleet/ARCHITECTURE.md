@@ -311,7 +311,10 @@ image, since Pages passed on it, but its run fails, because Starts never ran on 
 The release function records, for each renders release, the classes that production's smoke passed on.
 While a class that production has is missing from that record, the renders promotion checks the release
 production runs, daily, before it promotes another, and the pair's promotion leaves that class out of
-its smoke. The two promotions and the rollback run one at a time, each for its whole run.
+its smoke. The two promotions and the rollback run one at a time, each for its whole run, and none of
+the waiting ones is dropped. An automatic promotion that gets its turn ends at once, as superseded,
+when a rollback or a newer run of its own workflow is waiting. So a rollback waits for the run in
+progress, and for promotions that someone dispatched before it.
 
 Production gets the two classes in this order:
 

@@ -1,4 +1,6 @@
 name: Fleet prod renders promote
+# The request, for the runs that let a waiting `back` go first (prod_release.py RENDERS_BACK).
+run-name: Fleet prod renders promote (${{ inputs.request || 'new' }})
 
 # Promotes the renders image, which Pages' and Starts' own hosts boot, from staging to production.
 # The image factory's publisher moves staging to each renders image as soon as it is built, and no
@@ -6,14 +8,15 @@ name: Fleet prod renders promote
 # this workflow is where staging verifies it, and prod's pointer (ejc3/aws
 # fcvm-fleet-prod-renders.tf) moves nowhere else.
 #
-# 1. enabled: nothing runs while the prod stack is off.
+# 1. enabled: nothing runs while the prod stack is off. A scheduled run also ends here, as superseded,
+#    when a rollback or a newer run of this workflow waits.
 # 2. decide (prod_release.py renders-decide): staging's renders release and prod's. Nothing to do when
 #    they are the same, or while a staging renders or Starts host is still on an earlier image: with
 #    none left, every host that staging starts from here on boots the release's image, so the two
 #    smokes below prove exactly that image.
 # 3. stage-pages, stage-starts: staging's own smokes, both families, one after the other. A staging
 #    coordinator without the Starts class fails here instead of skipping.
-# 4. hold: until prod sleeps, up to 350 minutes. Then nothing changes and a later run tries again.
+# 4. hold: until prod sleeps, up to 60 minutes in a scheduled run and 350 in one by hand. Then nothing changes and a later run tries again.
 # 5. release: the prod image release function (ejc3/aws, ProdRendersPublisher) checks again, under
 #    Terraform's lock, that staging runs this release on every host and that prod sleeps, then moves
 #    prod's templates and pointer. The first promotion finds no template: it writes the pointer, and
@@ -60,6 +63,9 @@ jobs:
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
@@ -70,7 +76,8 @@ jobs:
       - id: check
         env:
           ENABLED: ${{ vars.FLEET_PROD_ENABLED }}
-        run: python3 -B fleet/coord/prod_release.py enabled
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B fleet/coord/prod_release.py enabled fleet-prod-renders-promote.yml
 
   decide:
     name: Staging's renders release

@@ -8,7 +8,7 @@ finished, and after the gate verified the generation (or it is the gate's own ve
 and staging still runs all three. The release functions are ejc3/aws fcvm-fleet-prod-ci.tf's:
 COORDINATOR_RELEASE (release.py, STACK=prod) and IMAGE_RELEASE (publish.py, ProdPublisher).
 
-    prod_release.py enabled                 is the prod stack on, and is there anything new to look at
+    prod_release.py enabled WORKFLOW        is the prod stack on, and does no waiting run go before this one
     prod_release.py decide                  the staging set, prod's current release, what changes
     prod_release.py hold --image BOOL       wait (up to HOLD_SECONDS) until prod may change
     prod_release.py image-promote RECEIPT   move prod's templates to a gate-verified receipt
@@ -21,7 +21,8 @@ fleet-prod-renders-promote.yml through IMAGE_RELEASE's renders actions (ProdRend
 
     prod_release.py renders-decide new|again|check|back
                                                     staging's renders release and prod's, and what to do
-    prod_release.py renders-hold                    as hold --image true, for the renders hosts too
+    prod_release.py renders-hold                    as hold --image true, for the renders hosts too; an hour
+                                                    at most in a scheduled run
     prod_release.py renders-promote RECEIPT         move prod's renders templates to staging's release
     prod_release.py renders-rollback RECEIPT PRIOR  return them to the release before
     prod_release.py renders-record RECEIPT PAGES_V4 PAGES_V6 STARTS_V4 STARTS_V6
@@ -66,8 +67,13 @@ PAIR = ("prod-status", "promote-prod", "rollback-prod")
 RENDERS = ("renders-status", "promote-renders", "rollback-renders")
 # Prod's two CPU host classes, as the release function names them, and the variable that says prod has each.
 CLASSES = {"renders": "PROD_PAGES_HOST", "starts": "PROD_STARTS_HOST"}
+# The workflows of the group fleet-prod-release, and how a renders `back` reads in the list of its runs.
+ROLLBACK_WORKFLOW, RENDERS_WORKFLOW = "fleet-prod-rollback.yml", "fleet-prod-renders-promote.yml"
+RENDERS_BACK = "Fleet prod renders promote (back)"
 # One GitHub-hosted job runs at most 6 hours; the hold leaves the rest of it for the release.
 HOLD_SECONDS = 350 * 60
+# The daily renders promotion is never urgent: it gives the group back sooner.
+SCHEDULED_RENDERS_HOLD_SECONDS = 60 * 60
 POLL_SECONDS = 60
 
 
@@ -276,11 +282,18 @@ def classes_on():
 def unproven():
     """The host classes that prod's smoke has not passed on yet, on the renders release prod runs. The pair's promotion
     leaves them out of its smoke: their first check is the renders promotion's, and must not roll the pair back. A
-    renders track that is not there, or refuses to say, proves nothing and does not stop the pair either."""
+    renders track that is not there, or cannot say, proves nothing and does not stop the pair either."""
     if os.environ.get("PROD_PAGES_HOST") not in ("true", "false"):
         return list(CLASSES)
-    status = lambda_result("IMAGE_RELEASE", {"action": RENDERS[0]})
-    left = [kind for kind in CLASSES if status.get("status") != "ok" or kind not in status["smoked"]]
+    try:
+        status = lambda_result("IMAGE_RELEASE", {"action": RENDERS[0]})
+        if status.get("status") != "ok":
+            raise RuntimeError("refused")
+        left = [kind for kind in CLASSES if kind not in status["smoked"]]
+    except Exception as error:
+        print("::warning::the release function did not say what prod's smoke has passed on "
+              f"({type(error).__name__}): this run checks none of prod's own hosts for Pages and Starts", flush=True)
+        return list(CLASSES)
     if set(left) & set(classes_on()):
         notice(f"this run does not check prod's own hosts for {', '.join(left)}: no smoke has passed on them yet "
                "(fleet-prod-renders-promote.yml checks them)")
@@ -357,6 +370,11 @@ def hold(image, deadline=None, clock=time.time, sleep=time.sleep, track=PAIR):
                    "nothing changed, and the next promotion run tries again")
             return False
         sleep(POLL_SECONDS)
+
+
+def renders_hold(clock=time.time, sleep=time.sleep):
+    seconds = SCHEDULED_RENDERS_HOLD_SECONDS if os.environ.get("GITHUB_EVENT_NAME") == "schedule" else HOLD_SECONDS
+    return hold(True, deadline=clock() + seconds, clock=clock, sleep=sleep, track=RENDERS)
 
 
 def receipt_of(value):
@@ -477,11 +495,48 @@ def enabled():
     return True
 
 
+def waiting(workflow):
+    """Its runs that wait. This run holds the group, so a run of a member that has neither started nor ended waits for it."""
+    return [r for r in runs(workflow) if r.get("status") not in ("in_progress", "completed")]
+
+
+def superseded(workflow):
+    """Why this run of `workflow` ends now that it has the group, or None. Every waiting run keeps its place, so an
+    automatic run ends for a waiting rollback, and for a newer run of its own, which decides afresh. A run someone
+    dispatched never does; the image release gate's dispatch is automatic. No answer from GitHub ends nothing."""
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_ACTOR") != "github-actions[bot]":
+        return None
+    try:
+        waits = {name: waiting(name) for name in {ROLLBACK_WORKFLOW, RENDERS_WORKFLOW, workflow}}
+        if waits[ROLLBACK_WORKFLOW] or any(r.get("display_title") == RENDERS_BACK for r in waits[RENDERS_WORKFLOW]):
+            return "a rollback is waiting"
+        if any(r["run_number"] > int(os.environ["GITHUB_RUN_NUMBER"]) for r in waits[workflow]):
+            return "a newer run of this workflow is waiting"
+    except Exception as error:
+        print(f"::warning::GitHub did not say which prod releases are waiting ({type(error).__name__}): this run goes on", flush=True)
+    return None
+
+
+def go_on(workflow):
+    if not enabled():
+        return False
+    reason = superseded(workflow)
+    if reason is None:
+        return True
+    text = f"Superseded: {reason}. This run ended before it looked at staging or prod, and changed nothing."
+    notice(text)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as handle:
+            handle.write(text + "\n")
+    return False
+
+
 def main(argv):
     action, rest = argv[0], argv[1:]
     try:
         if action == "enabled":
-            output(run="true" if enabled() else "false")
+            output(run="true" if go_on(rest[0]) else "false")
         elif action == "decide":
             try:
                 target, prior, changes, prior_lane = decide()
@@ -514,7 +569,7 @@ def main(argv):
             # Prod's smoke has something to check only once a class exists there.
             output(action=what, receipt=receipt, prior=prior, classes=str(bool(classes_on())).lower())
         elif action == "renders-hold":
-            output(free="true" if hold(True, track=RENDERS) else "false")
+            output(free="true" if renders_hold() else "false")
         elif action == "renders-promote":
             output(image=image_promote(receipt_of(json.loads(rest[0])), track=RENDERS))
         elif action == "renders-rollback":

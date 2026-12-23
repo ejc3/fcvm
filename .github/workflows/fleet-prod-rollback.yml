@@ -14,8 +14,9 @@ on:
 permissions:
   contents: read
 
-# The promotions' group (fleet-prod-promote.yml). Runs in it start in turn, and one can hold it for hours
-# waiting for a quiet prod: to roll back at once, cancel the runs ahead of this one.
+# The promotions' group (fleet-prod-promote.yml). This run waits for the one in progress, which can hold the
+# group for hours waiting for a quiet prod: cancel that one to roll back at once. The automatic runs waiting
+# in front end in their first job. One that someone dispatched does not: cancel it too, if it is in the way.
 concurrency:
   group: fleet-prod-release
   cancel-in-progress: false

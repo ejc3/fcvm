@@ -5459,6 +5459,16 @@ class ProdRendersDecideTests(unittest.TestCase):
             os.environ.update(PROD_PAGES_HOST="true")
             self.assertEqual(self.decide()[0]["action"], "promote")
 
+    def test_a_scheduled_renders_run_waits_an_hour_for_prod_to_sleep_and_one_by_hand_the_whole_hold(self):
+        self.status["asleep"] = False
+        for event, minutes in (("schedule", 60), ("workflow_dispatch", 350)):
+            clock = [0.0]
+            def sleep(seconds): clock[0] += seconds
+            with self.subTest(event=event), patch.dict(os.environ, GITHUB_EVENT_NAME=event):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertFalse(prod.renders_hold(clock=lambda: clock[0], sleep=sleep))
+            self.assertEqual(clock[0], minutes * 60)
+
     def test_only_what_both_families_checked_is_recorded_and_the_rest_fails_the_run(self):
         sent = []
         self.answer = {"status": "recorded"}
@@ -5487,10 +5497,14 @@ class ProdRendersDecideTests(unittest.TestCase):
                 for on in ("true", "false"):
                     os.environ.update(PROD_PAGES_HOST=on, PROD_STARTS_HOST=on)
                     self.assertEqual(prod.unproven(), left)
-        # A renders track that is not there, or refuses to say, never stops the pair, and never counts as proof.
-        self.status = {"status": "refused", "reason": "x"}
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(prod.unproven(), ["renders", "starts"])
+        # A renders track that is not there, or cannot say, never stops the pair, and never counts as proof.
+        def fails(function, payload): raise RuntimeError("private text")
+        for invoke in (lambda *a: {"status": "refused", "reason": "x"}, lambda *a: {"status": "ok"}, lambda *a: None, fails):
+            with self.subTest(invoke=invoke), patch.object(prod.publish, "invoke", invoke), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(prod.unproven(), ["renders", "starts"])
+                self.assertIn("::warning::", out.getvalue())
+                self.assertNotIn("private text", out.getvalue())
         self.calls.clear()
         del os.environ["PROD_PAGES_HOST"]
         self.assertEqual((prod.unproven(), self.calls), (["renders", "starts"], []))
@@ -5513,6 +5527,95 @@ class ProdRendersDecideTests(unittest.TestCase):
         self.status["prod"], self.answer = self.NEW, {"status": "rolled_back", **self.OLD}
         self.assertEqual(self.run_main("renders-rollback", json.dumps(self.NEW), json.dumps(self.OLD))[0], 0)
         self.assertEqual({action for _, action in self.calls}, {"renders-status", "promote-renders", "rollback-renders"})
+
+
+class ProdTurnTests(unittest.TestCase):
+    """prod_release.py enabled: whether a promotion that got its turn in the group goes on, or ends for a waiting run."""
+
+    PAIR, RENDERS, ROLLBACK = "fleet-prod-promote.yml", "fleet-prod-renders-promote.yml", "fleet-prod-rollback.yml"
+    BACK = "Fleet prod renders promote (back)"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.summary = Path(folder.name) / "summary"
+        env = patch.dict(os.environ, {"ENABLED": "true", "GITHUB_REPOSITORY": "ejc3/fcvm", "GH_TOKEN": "t", "GITHUB_RUN_NUMBER": "40",
+                                      "GITHUB_EVENT_NAME": "schedule", "GITHUB_ACTOR": "someone", "GITHUB_STEP_SUMMARY": str(self.summary)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GITHUB_OUTPUT", None)
+
+    def ask(self, workflow, listed, fails=()):
+        """The first job's answer, with these runs listed as (workflow, number, status, title)."""
+        self.asked = []
+        self.summary.write_text("")
+        def api(path):
+            name = path.split("/")[2]
+            self.asked.append(name)
+            if name in fails:
+                raise OSError("private text")
+            return {"workflow_runs": [{"id": n, "run_number": n, "status": status, "display_title": title, "event": "schedule",
+                                       "head_branch": "main", "head_sha": "a" * 40, "head_repository": {"full_name": "ejc3/fcvm"}}
+                                      for w, n, status, title in listed if w == name]}
+        out = io.StringIO()
+        with patch.object(prod, "api", api), contextlib.redirect_stdout(out):
+            self.assertEqual(prod.main(["enabled", workflow]), 0, out.getvalue())
+        self.assertNotIn("private text", out.getvalue())
+        return re.search(r"^run=(.*)$", out.getvalue(), re.M)[1], out.getvalue()
+
+    def test_an_automatic_run_ends_for_a_waiting_rollback_or_a_newer_run_of_its_own(self):
+        mine = [(self.PAIR, 40, "in_progress", "x"), (self.RENDERS, 40, "in_progress", "x")]
+        for workflow in (self.PAIR, self.RENDERS):
+            other = self.RENDERS if workflow == self.PAIR else self.PAIR
+            for listed, run in (([], "true"),
+                                ([(self.ROLLBACK, 3, "pending", "x")], "false"), ([(self.ROLLBACK, 3, "queued", "x")], "false"),
+                                # The run that just let go of the group may still read in progress.
+                                ([(self.ROLLBACK, 3, "in_progress", "x"), (self.ROLLBACK, 2, "completed", "x")], "true"),
+                                ([(self.RENDERS, 39, "pending", self.BACK)], "false"), ([(self.RENDERS, 38, "completed", self.BACK)], "true"),
+                                ([(workflow, 41, "pending", "x")], "false"), ([(workflow, 39, "pending", "x")], "true"),
+                                ([(workflow, 41, "completed", "x")], "true"), ([(other, 99, "pending", "x")], "true")):
+                with self.subTest(workflow=workflow, listed=listed):
+                    got, out = self.ask(workflow, mine + listed)
+                    self.assertEqual(got, run)
+                    self.assertEqual("superseded" in self.summary.read_text().lower(), run == "false")
+                    # Asked once, never polled.
+                    self.assertEqual(len(self.asked), len(set(self.asked)))
+
+    def test_only_a_run_someone_dispatched_is_never_dropped(self):
+        waiting = [(self.ROLLBACK, 3, "pending", "x"), (self.PAIR, 41, "pending", "x")]
+        for event, actor, run in (("workflow_dispatch", "someone", "true"), ("workflow_run", "someone", "false"), ("schedule", "someone", "false"),
+                                  # The image release gate's dispatch (fleet-release-gate.yml, promote).
+                                  ("workflow_dispatch", "github-actions[bot]", "false")):
+            with self.subTest(event=event, actor=actor), patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_ACTOR=actor):
+                self.assertEqual(self.ask(self.PAIR, waiting)[0], run)
+                self.assertEqual(bool(self.asked), run == "false")
+
+    def test_a_question_that_gets_no_answer_does_not_stop_the_promotion(self):
+        got, out = self.ask(self.PAIR, [], fails=(self.ROLLBACK, self.RENDERS, self.PAIR))
+        self.assertEqual(got, "true")
+        self.assertIn("::warning::", out)
+        # A stack that is off asks nothing.
+        with patch.dict(os.environ, ENABLED="false"):
+            self.assertEqual((self.ask(self.PAIR, [(self.ROLLBACK, 3, "pending", "x")])[0], self.asked), ("false", []))
+
+    def test_both_workflows_ask_in_their_first_job_and_start_nothing_when_superseded(self):
+        for name in (self.PAIR, self.RENDERS):
+            jobs = ProdWorkflowTests.jobs(self, name)
+            first = jobs["enabled"]
+            self.assertIn(f"run: python3 -B fleet/coord/prod_release.py enabled {name}\n", first)
+            self.assertIn("          GH_TOKEN: ${{ github.token }}\n", first)
+            self.assertIn("    permissions:\n      contents: read\n      actions: read\n    outputs:\n", first)
+            self.assertNotIn("environment:", first)
+            second = jobs["candidate" if name == self.PAIR else "decide"]
+            self.assertIn("    needs: enabled\n    if: needs.enabled.outputs.run == 'true'\n", second)
+            for job, body in jobs.items():
+                if job not in ("enabled", "candidate", "decide"):
+                    self.assertRegex(body, r"(?m)^    needs: (\[)?(candidate|decide)\b|^    needs: hold$", job)
+        # A `back` shows in the run's name, which is all the list of runs says about a request.
+        self.assertIn("\nrun-name: Fleet prod renders promote (${{ inputs.request || 'new' }})\n", self.text(self.RENDERS))
+        self.assertEqual(prod.RENDERS_BACK, self.BACK)
+
+    text, WORKFLOWS = ProdWorkflowTests.text, ProdWorkflowTests.WORKFLOWS
 
 
 class ProdRendersWorkflowTests(unittest.TestCase):
