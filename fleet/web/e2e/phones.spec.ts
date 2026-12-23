@@ -3,7 +3,7 @@
 // phone, taking it over and its fixed actions. The wall at `/` keeps its own suite.
 
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { COORD, admin, mockState, expectLanding } from "./helpers.ts";
+import { COORD, admin, mockState, expectLanding, expectStillTileLit, expectStoppedTileDimmed } from "./helpers.ts";
 
 const PHONES = 4;
 
@@ -55,6 +55,17 @@ test("shows the four phones seamless: one picture, every phone drawn at the comm
   );
   for (let i = 1; i <= PHONES; i++) expect(shot.shown[`d:phone:${i}`], `phone ${i}`).toMatch(/^(fade@)?sync@/);
   expect(shot.pixels.some((px) => px[0] + px[1] + px[2] > 60)).toBe(true);
+});
+
+test("a phone whose screen stands still beside moving ones is drawn at full brightness", async ({ page }) => {
+  // A standing phone repeats one stamped picture once a second (#2937).
+  await openPhones(page);
+  await expectStillTileLit(page, "__phones", "d:phone:2", "phone-2", "held");
+});
+
+test("a phone whose stream stops sending is dimmed, and lit again when it sends", async ({ page }) => {
+  await openPhones(page);
+  await expectStoppedTileDimmed(page, "__phones", "d:phone:2", "phone-2", (await view(page)).layout!.phones[1]!.box!);
 });
 
 test("the phones stream at lo first, then all at std once the link has carried lo, and none loses its picture on the way", async ({ page }) => {

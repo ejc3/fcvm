@@ -433,6 +433,7 @@ export function directPlan(inp: DirectPlanInput): DrawPlan {
     focus: null,
     zoom: null,
     image: null,
+    separate: true,
     dpr,
     darkFill: "#06080B",
     estimatedBps: bps,

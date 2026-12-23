@@ -300,6 +300,8 @@ describe("the draw plan", () => {
     const v = phonesView(input(stateWith(p)));
     const plan = v.plan;
     expect(plan.image).toBeNull();
+    // Separate pictures: none is dimmed for being behind another (core/separate.ts).
+    expect(plan.separate).toBe(true);
     expect(plan.mode).toBe("direct");
     expect(plan.aggregated).toEqual([]);
     expect(plan.focus).toBeNull();

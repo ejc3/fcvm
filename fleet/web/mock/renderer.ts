@@ -54,7 +54,19 @@ interface TileEntry {
   scene: (() => PatternScene) | null;
   /** A re-tile: the rectangle this stream draws from scene t `atT` on. */
   pending: { rect: Rect; atT: number } | null;
+  cadence: Cadence;
+  /** The frame number and scene t last drawn: a standing picture repeats from them. */
+  lastN: number;
+  lastT: number | null;
 }
+
+/**
+ * Tests: how often a stream sends. "moving" at the mock's rate; "still" once a second, stamped
+ * when sent, as a standing Windows desktop; "held" once a second with the stamp of the last
+ * picture, as a standing phone; "stopped" nothing, its sockets left open.
+ */
+export const CADENCES = ["moving", "still", "held", "stopped"] as const;
+export type Cadence = (typeof CADENCES)[number];
 
 /** The renderer's q levels as libx264 quality: hi, std (the default), lo. */
 const CRF: Record<string, number> = { hi: 14, std: 18, lo: 26 };
@@ -199,7 +211,7 @@ export class MockRenderers {
 
   setTile(id: string, rect: Rect, black: () => Rect[] = () => [], scene: (() => PatternScene) | null = null): void {
     const e = this.tiles.get(id);
-    this.tiles.set(id, { rect, available: e?.available ?? true, skew: e?.skew ?? 0, black, scene, pending: null });
+    this.tiles.set(id, { rect, available: e?.available ?? true, skew: e?.skew ?? 0, black, scene, pending: null, cadence: e?.cadence ?? "moving", lastN: e?.lastN ?? 0, lastT: e?.lastT ?? null });
     if (e && (e.rect.x !== rect.x || e.rect.y !== rect.y || e.rect.w !== rect.w || e.rect.h !== rect.h)) {
       for (const s of this.subs) if (s.tile === id) this.resize(s, s.reqH);
     }
@@ -259,6 +271,11 @@ export class MockRenderers {
   setSkew(id: string, seconds: number): void {
     const e = this.tiles.get(id);
     if (e) e.skew = seconds;
+  }
+
+  setCadence(id: string, cadence: Cadence): void {
+    const e = this.tiles.get(id);
+    if (e) e.cadence = cadence;
   }
 
   private clampHeight(h: number): number {
@@ -414,14 +431,19 @@ export class MockRenderers {
       }
       const s0 = subs[0]!;
       const entry = this.tiles.get(s0.tile);
-      if (!entry || !entry.available) continue;
+      if (!entry || !entry.available || entry.cadence === "stopped") continue;
+      // A standing picture goes out once a second, and at once to a new stream.
+      if (entry.cadence !== "moving" && subs.every((s) => s.sentKey) && n - entry.lastN < fps) continue;
+      const stamp = entry.cadence === "held" ? (entry.lastT ?? t) : t;
+      entry.lastN = n;
+      entry.lastT = stamp;
       // The placement this frame is drawn for: a subscriber whose height or
       // rectangle changed while it was drawn has a new encoder and must not get it.
       const key = s0.geomKey;
       const geometry = s0.geometry!;
       lane.inflight++;
       const started = Date.now();
-      const drawn = this.pool.render({ geometry, drawT: t + entry.skew, scene: entry.scene ? entry.scene() : scene, black: entry.black() }).then((b) => {
+      const drawn = this.pool.render({ geometry, drawT: stamp + entry.skew, scene: entry.scene ? entry.scene() : scene, black: entry.black() }).then((b) => {
         lane.lastMs = Date.now() - started;
         return b;
       });
@@ -434,7 +456,7 @@ export class MockRenderers {
               this.stats.framesSkipped++;
               continue;
             }
-            if (s.encoder.write(buf)) s.stamps.push({ t, frame: n });
+            if (s.encoder.write(buf)) s.stamps.push({ t: stamp, frame: n });
             else this.stats.framesSkipped++;
           }
         })

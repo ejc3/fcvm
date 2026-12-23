@@ -14,7 +14,7 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { DEFAULT_IMAGE_ASPECT, FRAME_RATE, type Half, type Rect } from "../core/protocol.ts";
 import { cameraAt, poseAt, projectPoint, sceneT, type Vec3 } from "../core/scene.ts";
-import type { MockRenderers } from "./renderer.ts";
+import { CADENCES, type MockRenderers } from "./renderer.ts";
 import type { PatternScene } from "./pattern.ts";
 import { mockLayout } from "./layout.ts";
 import { MockPhones, type MockPhonesOptions } from "./phones.ts";
@@ -1890,6 +1890,13 @@ export class MockCoordinator {
       case "/mock/fault":
         body((b) => {
           if (typeof b["skew"] === "number" && typeof b["tile"] === "string") this.opts.renderers.setSkew(b["tile"], b["skew"]);
+          if (typeof b["cadence"] === "object" && b["cadence"] !== null) {
+            for (const [slot, value] of Object.entries(b["cadence"] as Record<string, unknown>)) {
+              const cadence = CADENCES.find((c) => c === value);
+              if (!cadence) throw new Error(`cadence.${slot} must be one of ${CADENCES.join(", ")}`);
+              this.opts.renderers.setCadence(slot, cadence);
+            }
+          }
           if (b["mirror_overflow"] === true) this.opts.renderers.setMirrorOverflow();
           if (typeof b["phone_offers"] === "object" && b["phone_offers"] !== null) {
             if (!this.phones) throw new Error("the mock runs no phones (FLEET_MOCK_PHONES)");

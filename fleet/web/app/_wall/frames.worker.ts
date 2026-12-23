@@ -7,6 +7,8 @@
 import {
   BORROW_FADE_MS,
   chooseCommonT,
+  SeparatePictures,
+  type SeparateTile,
   holdFrame,
   codecFromSps,
   admitChunk,
@@ -89,6 +91,8 @@ class TileStream {
   openDeadline: ReturnType<typeof setTimeout> | null = null;
   closed = false;
   decodedTimes: number[] = [];
+  /** Local ms at which the newest frame was decoded. */
+  decodedLast: number | null = null;
   decodeStart = new Map<number, number>();
   /** The header in force when each chunk went to the decoder: its frame is placed by it, not by a newer header. */
   decodeMeta = new Map<number, { crop: Crop; grid: Grid | null }>();
@@ -283,7 +287,8 @@ class TileStream {
     this.lastW = frame.displayWidth - crop.left - crop.right;
     this.lastH = frame.displayHeight - crop.top - crop.bottom;
     this.lastFullH = frame.displayHeight;
-    this.decodedTimes.push(now());
+    this.decodedLast = now();
+    this.decodedTimes.push(this.decodedLast);
     // While a re-tile waits, the frame on screen is kept: the old tiles are drawn from it.
     // While paused, so is the frame the frozen choice shows for this stream: a resize or a new plan redraws from it.
     const heldT = plan.paused ? shownT(lastChoice.show.get(this.id)) : null;
@@ -434,6 +439,8 @@ const newTimes: number[] = [];
 let lastFrameAt: number | null = null;
 /** The even schedule of a paced plan, and the display's refresh interval as measured (report). */
 const pacer = new FramePacer();
+/** The choice for tiles that are separate pictures (core/separate.ts). */
+const separate = new SeparatePictures();
 let refreshMs = 1000 / 60;
 /** Slower than this is a throttled tab, not a display. */
 const MAX_REFRESH_MS = 1000 / 24;
@@ -595,7 +602,10 @@ function applyPlan(p: DrawPlan): void {
     posterRetired = false;
     posterUrl = null;
   }
-  if (p.paced !== plan.paced) pacer.reset();
+  if (p.paced !== plan.paced) {
+    pacer.reset();
+    separate.reset();
+  }
   const genChanged = p.gen !== plan.gen;
   plan = p;
   // The opened VM's frame told to the page is no longer what this plan draws there (closed, or another VM).
@@ -787,6 +797,14 @@ function buffersOf(shown: DrawSource[]): { id: string; ts: number[] }[] {
     .map((src) => ({ id: src.id, ts: streamOf(src)!.frames.filter((h) => fitsPlan(h, src, plan)).map((h) => h.t) }));
 }
 
+/** Each shown source's frames, for tiles that are separate pictures. */
+function separateTiles(drawable: DrawSource[]): SeparateTile[] {
+  return buffersOf(drawable).map((b, i) => {
+    const st = streamOf(drawable[i]!)!;
+    return { id: b.id, ts: b.ts, freshAt: st.decodedLast, decodedAt: (t: number) => st.log.decodedAt(t) };
+  });
+}
+
 /** When the last of the sources in step at a choice's t had its frame decoded, local Unix ms. */
 function readyMs(c: SyncChoice, sources: DrawSource[]): number | null {
   let ms: number | null = null;
@@ -867,7 +885,9 @@ function draw(): void {
   const choice =
     plan.paused && !unfrozen
       ? (acquired ?? lastChoice)
-      : plan.paced
+      : plan.separate
+        ? separate.choose({ tiles: separateTiles(drawable), prev: lastChoice, now: now(), refreshMs, paced: plan.paced === true })
+        : plan.paced
         ? pacer.choose({ now: now(), refreshMs, prevT, maxT: cap, pick, readyMs: (c) => readyMs(c, drawable) })
         : pick(cap);
   if (resuming) {

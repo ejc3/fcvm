@@ -402,3 +402,80 @@ export async function visibleBox(locator: Locator): Promise<Box> {
     if (box) return box;
   }
 }
+
+/** A mode whose tiles are separate pictures, as its page exposes it to a test. */
+export type SeparatePage = "__windows" | "__phones";
+
+/** What one tile's draw showed and the colours at `points`, waiting for no part of it to be fading in. */
+async function drawnAt(page: Page, mode: SeparatePage, id: string, points: { x: number; y: number }[]) {
+  return page.evaluate(
+    async ([mode, id, points]) => {
+      const r = await window[mode]!.client.capture(points);
+      return { shown: r.shown[id] ?? "", sum: r.pixels.reduce((n, p) => n + p[0] + p[1] + p[2], 0) };
+    },
+    [mode, id, points] as const,
+  );
+}
+
+/**
+ * One tile's picture stands still (the mock repeats it once a second) beside moving ones: it is
+ * never drawn dimmed, over `repeats` of those sends.
+ */
+export async function expectStillTileLit(page: Page, mode: SeparatePage, id: string, slot: string, cadence: "still" | "held", repeats = 4): Promise<void> {
+  const bytes = () => page.evaluate(([mode, id]) => window[mode]!.client.getState().frames?.tiles[id]?.bytes ?? 0, [mode, id] as const);
+  await admin("/mock/fault", { cadence: { [slot]: cadence } });
+  try {
+    const shown = new Set<string>();
+    let seen = await bytes();
+    let sends = 0;
+    await expect
+      .poll(
+        async () => {
+          shown.add((await drawnAt(page, mode, id, [])).shown.replace(/@.*/, ""));
+          const now = await bytes();
+          if (now > seen) sends++;
+          seen = now;
+          return sends;
+        },
+        { timeout: 120_000, intervals: [50], message: `${slot} sends its standing picture` },
+      )
+      .toBeGreaterThanOrEqual(repeats);
+    expect([...shown], `${slot} while it stands still`).toEqual(["sync"]);
+  } finally {
+    await admin("/mock/fault", { cadence: { [slot]: "moving" } });
+  }
+}
+
+/** One tile's stream stops sending, its socket open: it is drawn at half brightness, and at full again when it sends. */
+export async function expectStoppedTileDimmed(page: Page, mode: SeparatePage, id: string, slot: string, box: { x: number; y: number; w: number; h: number }): Promise<void> {
+  const points = [1, 2, 3].flatMap((i) => [1, 2, 3].map((j) => ({ x: box.x + (box.w * i) / 4, y: box.y + (box.h * j) / 4 })));
+  const kind = async () => (await drawnAt(page, mode, id, [])).shown.replace(/@.*/, "");
+  // A held picture repeats itself, so the colours before and after it stops are of one frame.
+  await admin("/mock/fault", { cadence: { [slot]: "held" } });
+  try {
+    let lit = { shown: "", sum: 0 };
+    let last = -1;
+    await expect
+      .poll(
+        async () => {
+          lit = await drawnAt(page, mode, id, points);
+          // Each repeat is encoded again, so the colours of one picture differ a little.
+          const same = lit.shown.startsWith("sync@") && Math.abs(lit.sum - last) <= 0.03 * lit.sum;
+          last = lit.sum;
+          return same;
+        },
+        { timeout: 120_000, intervals: [1500], message: `${slot} holds one picture` },
+      )
+      .toBe(true);
+    expect(lit.sum).toBeGreaterThan(0);
+    await admin("/mock/fault", { cadence: { [slot]: "stopped" } });
+    await expect.poll(kind, { timeout: 120_000, message: `${slot} is marked stopped` }).toBe("behind");
+    const dim = await drawnAt(page, mode, id, points);
+    expect(dim.sum / lit.sum).toBeGreaterThan(0.4);
+    expect(dim.sum / lit.sum).toBeLessThan(0.6);
+    await admin("/mock/fault", { cadence: { [slot]: "moving" } });
+    await expect.poll(kind, { timeout: 120_000, message: `${slot} is at full brightness again` }).toBe("sync");
+  } finally {
+    await admin("/mock/fault", { cadence: { [slot]: "moving" } });
+  }
+}
