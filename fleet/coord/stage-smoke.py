@@ -1668,8 +1668,6 @@ class RendersNames:
         self.broken = None
         # By host: the names it was last published under; those withdrawn, and when that was seen.
         self._named, self._down = {}, set()
-        # How often a host that served was then seen not serving.
-        self.stops, self._serves = 0, False
         self.withdrawn = []
 
     def see(self, state):
@@ -1680,14 +1678,11 @@ class RendersNames:
         host, report = view.get("host"), view.get("report")
         names = {k: view[k] for k in ("frame_url", "frame_url_v4") if view.get(k)}
         if not isinstance(report, dict) or report.get("serving") is not False:
-            self._serves = True
             if names:
                 self._named[host] = names
             return False
         self.not_serving += 1
         self._down.add(host)
-        self.stops += self._serves
-        self._serves = False
         if names:
             at = view.get("report_at")
             self.broken = self.broken or {"reportAt": at if type(at) is int else None, "fields": sorted(names)}
@@ -1738,8 +1733,6 @@ class RendersNames:
         zone's nameservers, and a socket that says hello. False when `state()`, the latest
         snapshot, shows no such host, or when a check failed and the host has since stopped
         serving once more, gone, or been given other names: what was checked is over."""
-        # Before the snapshot is read: a stop seen after that is one of what was checked.
-        stops = self.stops
         tile = self._running(state())
         if tile is None or tile["host"] not in self._down:
             return False
@@ -1751,8 +1744,9 @@ class RendersNames:
             while True:
                 latest = state()
                 now = self._running(latest)
-                # An empty state is /live connecting again: it says nothing of the host.
-                if self.stops != stops or latest and (
+                # A host that stopped has no names, and new ones once it serves again. An empty
+                # state is /live connecting again: it says nothing of the host.
+                if latest and (
                         now is None or any(now.get(k) != tile.get(k) for k in published)):
                     return False
                 if time.monotonic() >= by:
@@ -1833,10 +1827,12 @@ class RendersNames:
                 self._check_unbroken(probe)
             except AssertionError as error:
                 probe.error = fixed(error)
-        unseen = self._probe(family)
-        line = {"mode": unseen.mode, "tile": unseen.tile, "family": family} if probe is None else probe.line()
+        blank = self._probe(family)
+        line = {"mode": blank.mode, "tile": blank.tile, "family": family} if probe is None else probe.line()
         line["check"] = "frame names while not serving"
-        line["result"] = "not observed" if probe is None else "passed" if probe.ok else "failed"
+        # A host may stop after `prove` found none that had: its names were not followed.
+        unseen = "not observed before the check" if self.not_serving else "not observed"
+        line["result"] = unseen if probe is None else "passed" if probe.ok else "failed"
         line.update(snapshots=self.states, notServingSnapshots=self.not_serving)
         print(json.dumps(line), flush=True)
         return int(probe is not None and not probe.ok)
@@ -2597,6 +2593,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
     step("/live connect")
     connection = live()
     failures = 0
+    names = verdict = None
     showing_starts = False
     def join(ticket):
         """A connection's first message, a page's seat ticket; a soak then asks for the
@@ -2762,7 +2759,6 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 print(json.dumps({"held": hold_seconds, "reconnects": reconnects}), flush=True)
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
                                         lambda: (state, admission, viewer), settle_seconds, watchers)
-        verdict = None
         if names is not None:
             step("the frame names of a renders host that is not serving")
             token = (admission.get("direct") or {}).get("value")
@@ -2827,6 +2823,10 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         # Last: every wait above reads /live too.
         if names is not None:
             failures += names.report(verdict, family)
+    except Exception:
+        if names is not None:
+            names.report(verdict, family)
+        raise
     finally:
         # The seat is given back whatever happened: a viewer left showing Starts keeps the Starts
         # host up for its linger, and a failed run's viewer is the one that must not.
