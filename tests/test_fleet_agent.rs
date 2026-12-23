@@ -2906,8 +2906,8 @@ async fn a_starts_only_agent_refuses_the_walls_and_a_rate_must_be_given() {
         .expect("the image writes the agent's Starts words")
         .0;
     let agent = parse(words).unwrap_or_else(|e| panic!("{words}: {e}"));
-    // The Starts board runs here only while its own host boots or EC2 has none to give. At 300 the
-    // host's CPUs are 87 to 91% busy and every Potato ring drops on its first lap (#2913).
+    // The board runs here while no Starts host serves. At 300 this host's CPUs were 87 to 91% busy
+    // and every Potato ring dropped on its first lap (#2913).
     assert_eq!(agent.starts_rate, Some(150));
     assert!(!agent.starts_only);
 }
