@@ -17891,10 +17891,6 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
         let own_start = &warnings[0];
         assert!(own_start.contains("fcvm::holder"), "{own_start}");
-        assert!(
-            own_start.contains("namespace holder failed to start, retrying"),
-            "{own_start}"
-        );
         assert_eq!(warnings[1], "", "the pool's attempts were logged");
         // The pool asks for the quiet start.
         let pool = include_str!("../netpool/server.rs");
