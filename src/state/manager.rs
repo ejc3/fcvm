@@ -2281,8 +2281,9 @@ impl StateManager {
             anyhow::ensure!(
                 found.uid == owner,
                 "{} is uid {}'s, not the state directory's owner's (uid {owner}) or root's, so \
-                 root does not write in it. fcvm did not make it so: look at what is in it, \
-                 then remove it or give it to uid {owner} (chown -R), and run this command again",
+                 root does not write in it. fcvm did not make it so: stop this store's VMs (it \
+                 can hold their name claims), look at what is in it, then remove it or give it \
+                 to uid {owner} (chown -R), and run this command again",
                 path(),
                 found.uid
             );
