@@ -307,7 +307,7 @@ impl Frames {
     }
 
     /// Take one line of the feed. Never waits: the board is replaced under its lock and every
-    /// connection is woken.
+    /// connection is woken, except for a `rendering` line.
     pub fn apply(&self, feed: Feed) {
         let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
         match feed {
@@ -1639,33 +1639,45 @@ pub(crate) mod tests {
 
     /// A `want` whose first part was read, and whose rest arrived while the loop waited in a
     /// send past the message deadline, is read before the deadline is judged: the viewer stays.
+    /// After the send the loop's `select!` takes its timer or the message at random, and only
+    /// the timer leads to the judgement, so it runs 32 times.
     #[tokio::test(start_paused = true)]
     async fn a_message_whose_rest_arrived_while_the_loop_was_busy_is_read_first() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (frames, _store, _) = frames(14, LIMITS);
-        let (task, client) = piped_viewer(&frames, 4096).await;
-        let (mut rd, mut wr) = tokio::io::split(client);
-        let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
-        // the hello, then the first part of the want, read by the viewer
-        let mut hello = vec![0u8; 512];
-        let _ = rd.read(&mut hello).await.unwrap();
-        wr.write_all(&frame[..10]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        // a stats message the client does not read: the viewer waits in its send
-        frames.apply(Feed::Stats {
-            at: 1,
-            report: json!({"pad": "x".repeat(8000)}),
-        });
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        assert!(!task.is_finished());
-        wr.write_all(&frame[10..]).await.unwrap();
-        tokio::spawn(async move {
-            let mut sink = vec![0u8; 65536];
-            while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
-        });
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!task.is_finished(), "a whole message was judged incomplete");
-        drop(wr);
+        for run in 0..32 {
+            let (frames, _store, _) = frames(14, LIMITS);
+            let (server, client) = tokio::io::duplex(4096);
+            let (mut rd, mut wr) = tokio::io::split(client);
+            let mut socket = Socket::on(server).await;
+            // the first part of the want, read
+            let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
+            wr.write_all(&frame[..10]).await.unwrap();
+            assert!(futures_util::FutureExt::now_or_never(socket.recv_text()).is_none());
+            assert!(socket.arriving_since().is_some(), "the first part unread");
+            let task = {
+                let frames = frames.clone();
+                tokio::spawn(async move { viewer(&mut socket, frames).await })
+            };
+            let mut hello = vec![0u8; 512];
+            let _ = rd.read(&mut hello).await.unwrap();
+            // a stats message the client does not read: the viewer waits in its send
+            frames.apply(Feed::Stats {
+                at: 1,
+                report: json!({"pad": "x".repeat(8000)}),
+            });
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert!(!task.is_finished());
+            wr.write_all(&frame[10..]).await.unwrap();
+            tokio::spawn(async move {
+                let mut sink = vec![0u8; 65536];
+                while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !task.is_finished(),
+                "run {run}: a whole message was judged incomplete"
+            );
+            drop(wr);
+        }
     }
 
     /// The frame process's loop as the module runs it: lines on its input, a plain listener and

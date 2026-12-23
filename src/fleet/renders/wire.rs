@@ -1555,6 +1555,49 @@ mod tests {
             assert!(state.take(&bytes[cut..]) || cut == bytes.len());
             assert!(!state.open(), "cut at {cut}");
         }
+        // One byte at a time.
+        let mut state = FrameState::default();
+        for (i, byte) in bytes.iter().enumerate() {
+            let whole = state.take(std::slice::from_ref(byte));
+            assert_eq!(whole, ends.contains(&(i + 1)), "byte {i}");
+            assert_eq!(state.open(), !whole, "byte {i}");
+        }
+        // The longest length a header can declare, and little of it.
+        let mut state = FrameState::default();
+        let mut huge = vec![0x82, 0x80 | 127];
+        huge.extend_from_slice(&[0xff; 8]);
+        huge.extend_from_slice(&[0x81; 4]);
+        assert!(!state.take(&huge));
+        assert!(!state.take(&[0x81; 100]));
+        assert_eq!((state.open(), state.left), (true, u64::MAX - 100));
+    }
+
+    /// The time held is of the message that is open now: a read with the end of one and the
+    /// start of the next restarts it, and one with a ping between two fragments does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_messages_time_is_from_its_own_first_byte() {
+        let step = Duration::from_secs(1);
+        let mut inbound = Inbound::new(tokio::io::empty());
+        assert_eq!(inbound.arriving_since(), None);
+        let a = masked_text("one");
+        inbound.took(&a[..4]);
+        let first = Instant::now();
+        assert_eq!(inbound.arriving_since(), Some(first));
+        tokio::time::advance(step).await;
+        inbound.took(&a[4..6]);
+        assert_eq!(inbound.arriving_since(), Some(first), "more of the same");
+        // the end of it, and the start of a fragmented one
+        let mut bytes = a[6..].to_vec();
+        let fragment = [0x01, 0x81, 0, 0, 0, 0, b'x'];
+        bytes.extend_from_slice(&fragment);
+        inbound.took(&bytes);
+        let second = Instant::now();
+        assert_eq!(inbound.arriving_since(), Some(second), "the next one's");
+        tokio::time::advance(step).await;
+        inbound.took(&[0x89, 0x80, 0, 0, 0, 0]);
+        assert_eq!(inbound.arriving_since(), Some(second), "a ping between");
+        inbound.took(&[0x80, 0x80, 0, 0, 0, 0]);
+        assert_eq!(inbound.arriving_since(), None, "its last fragment");
     }
 
     /// Every response the router makes may be read by a page of any origin: the 101, a
