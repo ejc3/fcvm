@@ -135,6 +135,8 @@ export class WallClient {
   private listeners = new Set<() => void>();
   private ws: WebSocket | null = null;
   private attempt = 0;
+  /** Rounds over every URL without a socket open, since one last was. */
+  private unopened = 0;
   /** A socket of this page has opened before: the next one is a reconnect, not a new viewer. */
   private opened = false;
   private stopped = false;
@@ -205,7 +207,7 @@ export class WallClient {
     url: string,
     probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles,
     directUrl: string | null = null,
-    { minecraft = false, starts = false, link = WALL_LINK, waits = false, lastOpenDeadlineMs = lastLiveOpenDeadlineMs }: { minecraft?: boolean; starts?: boolean; link?: LinkPolicy; waits?: boolean; lastOpenDeadlineMs?: (attempt: number) => number } = {},
+    { minecraft = false, starts = false, link = WALL_LINK, waits = false, lastOpenDeadlineMs = lastLiveOpenDeadlineMs }: { minecraft?: boolean; starts?: boolean; link?: LinkPolicy; waits?: boolean; lastOpenDeadlineMs?: (round: number) => number } = {},
   ) {
     this.link = new LinkBudget(link);
     this.linkBudgetBps = this.link.budgetBps;
@@ -219,7 +221,7 @@ export class WallClient {
 
   private readonly minecraft: boolean;
   private readonly waits: boolean;
-  private readonly lastOpenDeadlineMs: (attempt: number) => number;
+  private readonly lastOpenDeadlineMs: (round: number) => number;
   /** Null on every page but the Starts page; there, whether it still shows Starts. */
   private startsShown: boolean | null;
 
@@ -478,6 +480,7 @@ export class WallClient {
           this.connect();
           return;
         }
+        this.unopened++;
       }
       this.reconnectTimer = setTimeout(() => this.connect(), reconnectDelayMs(this.attempt++));
     };
@@ -487,12 +490,13 @@ export class WallClient {
     this.openDeadline = setTimeout(() => {
       this.openDeadline = null;
       if (!opened) end();
-    }, last ? this.lastOpenDeadlineMs(this.attempt) : LIVE_OPEN_DEADLINE_MS);
+    }, last ? this.lastOpenDeadlineMs(this.unopened) : LIVE_OPEN_DEADLINE_MS);
     ws.onopen = () => {
       if (ended) return;
       opened = true;
       this.clearOpenDeadline();
       this.attempt = 0;
+      this.unopened = 0;
       this.live = { index: this.live.index, failedInRow: 0 };
       this.dispatch({ type: "socket", status: "open", at: now() });
       ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits));

@@ -21,8 +21,8 @@ describe("afterLiveFailure", () => {
   });
 });
 
-/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on, a number answers each upgrade after that many ms. */
-async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once" | number): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
+/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on, "drop-once" ends the first socket after its hello, a number answers each upgrade after that many ms. */
+async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once" | "drop-once" | number): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
   let upgrades = 0;
   const sockets = new Set<Socket>();
   const server: Server = createServer((_req, res) => res.writeHead(404).end());
@@ -39,7 +39,10 @@ async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once" | number): P
     }
     if (mode === "hang" || (mode === "hang-once" && upgrades === 1)) return;
     const answer = () => {
-      if (!socket.destroyed) wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: "hello", viewer: "v1" })));
+      if (!socket.destroyed) wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.send(JSON.stringify({ type: "hello", viewer: "v1" }));
+        if (mode === "drop-once" && upgrades === 1) ws.close();
+      });
     };
     if (typeof mode === "number") setTimeout(answer, mode);
     else answer();
@@ -120,6 +123,23 @@ describe("WallClient tries the direct URL first", () => {
     await openOn(client, 30_000);
     expect(slow.upgrades()).toBeGreaterThanOrEqual(3);
   }, 60_000);
+
+  it("gives the first try after an open socket closes the first round's time", async () => {
+    const last = await standIn("drop-once");
+    cleanup.push(last.close);
+    const rounds: number[] = [];
+    const client = new WallClient(last.url, undefined, null, {
+      lastOpenDeadlineMs: (round) => {
+        rounds.push(round);
+        return 60_000;
+      },
+    });
+    cleanup.push(() => client.stop());
+    const reopened = new Promise<void>((resolve) => client.subscribe(() => last.upgrades() === 2 && client.getState().connection === "open" && resolve()));
+    client.start();
+    await reopened;
+    expect(rounds).toEqual([0, 0]);
+  });
 
   // Production has one URL, and staging's last is the page's Worker: #2936.
   for (const withDirect of [false, true]) {
