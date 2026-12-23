@@ -77,11 +77,15 @@ pub enum Outcome {
     /// Its block changed and the map holds no trace of it: the block is under the column's top
     /// one, outside the map, or above the heights the map tells apart (`Cell`).
     Hidden,
-    /// The server gave no new state for its block within `ACTION_WAIT_MS`.
+    /// The server refused it or gave no new state for its block within `ACTION_WAIT_MS`, or
+    /// `MAX_ACTIONS` were waiting before it.
     Unchanged,
     /// The bot looked at no block within its reach.
     OutOfReach,
 }
+
+/// The most actions waiting to be carried out, one a control tick.
+pub const MAX_ACTIONS: usize = 8;
 
 /// How long an action waits for the server to name a new state for its block. The client's own
 /// world is no evidence before that: it shows a dug block gone at once and puts it back when the
@@ -125,8 +129,8 @@ pub struct Drive {
     pub pitch: f32,
     /// Unix ms: the keys are dropped after it.
     pub until: u64,
-    /// Actions not yet carried out, oldest first, with their seq.
-    pub actions: Vec<(u64, Action)>,
+    /// Actions not yet carried out, oldest first: seq, action, and the yaw and pitch sent with it.
+    pub actions: Vec<(u64, Action, (f32, f32))>,
     /// Actions carried out whose outcome the page has not been told.
     pub watching: Vec<Watch>,
     /// The last message's arrival (unix ms) and the first status after it that saw the bot
@@ -136,7 +140,8 @@ pub struct Drive {
 
 impl Drive {
     /// Take a message from `viewer`; refused unless it is the driver's, and newer than the last.
-    pub fn take(&mut self, viewer: &str, m: &DriveMsg, now: u64) -> Result<(), String> {
+    /// Returns its action when too many wait already: it is not carried out.
+    pub fn take(&mut self, viewer: &str, m: &DriveMsg, now: u64) -> Result<Option<Action>, String> {
         m.check()?;
         match &self.driver {
             Some(d) if d == viewer => {}
@@ -155,12 +160,21 @@ impl Drive {
         self.pitch = m.pitch;
         self.until = now + LEASE_MS;
         self.received_at = now;
-        if let Some(a) = m.action
-            && self.actions.len() < 8
-        {
-            self.actions.push((m.seq, a));
+        if self.actions.len() >= MAX_ACTIONS {
+            return Ok(m.action);
         }
-        Ok(())
+        self.actions
+            .extend(m.action.map(|a| (m.seq, a, (m.yaw, m.pitch))));
+        Ok(None)
+    }
+
+    /// The action to carry out now. One a tick: the client keeps one use and one dig at a time,
+    /// so a second would replace it. None is left once the borrow has ended.
+    pub fn next_action(&mut self, now: u64) -> Option<(u64, Action, (f32, f32))> {
+        if !self.driving(now) {
+            self.actions.clear();
+        }
+        (!self.actions.is_empty()).then(|| self.actions.remove(0))
     }
 
     /// Whether a viewer holds the tile at `now`: not after the borrow's end.
@@ -176,7 +190,9 @@ impl Drive {
             waiting.find(|a| a.pos == pos).cloned()
         };
         for a in &mut w.aims {
-            *a = before(a.pos).unwrap_or_else(|| a.clone());
+            if let Some(b) = before(a.pos) {
+                (a.was, a.shown) = (b.was, b.shown);
+            }
         }
         self.watching.push(w);
     }
@@ -207,17 +223,23 @@ impl Drive {
             let late = now > w.until;
             for a in &mut w.aims {
                 if let Some(&(_, is)) = spent.iter().find(|s| s.0 == a.pos) {
-                    (a.was, a.shown) = (is, shown(a.pos));
+                    (a.was, a.shown, a.said) = (is, shown(a.pos), None);
                 }
             }
             let changed = w
                 .aims
                 .iter()
                 .find(|a| a.said.is_some() && a.said != a.was && (late || block(a.pos) == a.said));
+            // The server names a block it refuses to break, and the client puts it back. For a
+            // refused place it names nothing.
+            let refused = w.action == Action::Dig
+                && w.aims
+                    .iter()
+                    .any(|a| a.said.is_some() && a.said == a.was && block(a.pos) == a.said);
             let outcome = match changed {
                 Some(a) if shown(a.pos) != a.shown => Outcome::Changed,
                 Some(_) => Outcome::Hidden,
-                None if late => Outcome::Unchanged,
+                None if late || refused => Outcome::Unchanged,
                 None => {
                     self.watching.push(w);
                     continue;
@@ -312,6 +334,20 @@ mod tests {
             d.take("v-1", &msg(2, &[Key::Forward]), 5_001),
             Err("the borrow has ended".to_string())
         );
+    }
+
+    #[test]
+    fn an_action_keeps_the_look_it_was_sent_with_and_ends_with_the_borrow() {
+        let mut d = Drive::default();
+        d.set_driver(Some("v-1".into()), Some(5_000));
+        for (seq, yaw) in [(1, 10.0), (2, 20.0)] {
+            let mut m = msg(seq, &[]);
+            (m.yaw, m.action) = (yaw, Some(Action::Dig));
+            d.take("v-1", &m, 4_900).unwrap();
+        }
+        assert_eq!(d.next_action(4_950), Some((1, Action::Dig, (10.0, 45.0))));
+        assert_eq!(d.next_action(5_001), None);
+        assert!(d.actions.is_empty(), "kept for a later borrow");
     }
 
     #[test]

@@ -4489,8 +4489,11 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     server answers and comes back when it refuses: a `delta` can show that for a moment.
     `changed`: the server gave the block a new state and the map's entry for its column changed;
     `hidden`: a new state, and the entry did not change (a block under the top one, outside the
-    region, or above y 191); `unchanged`: no new state within 1 s; `out_of_reach`: the bot looked
-    at no block in reach. One change answers one action. The server does not say who made a
+    region, or above y 191); `unchanged`: the server refused a dig, or
+    gave no new state within 1 s, or 8 actions were already waiting (the tile carries out one
+    each 100 ms, aimed by the `yaw` and `pitch` of its own message); `out_of_reach`: the bot
+    looked at no block in reach. Every action accepted by a `drive_ack` is answered while the
+    borrow lasts. One change answers one action. The server does not say who made a
     change, so another bot's on that very block in that second counts as the action's. The page
     ends the key's time on `changed` and says the others in its panel until the next key.
 

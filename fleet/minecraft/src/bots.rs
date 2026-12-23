@@ -285,9 +285,10 @@ pub async fn control(tile: Arc<Tile>) {
 fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
     let (driver, keys, yaw, pitch, action) = {
         let mut d = tile.drive.lock();
-        // One a tick: the client keeps one use and one dig at a time, so a second would replace it.
-        let a = (!d.actions.is_empty()).then(|| d.actions.remove(0));
-        (d.driver.clone(), d.held(now).to_vec(), d.yaw, d.pitch, a)
+        let a = d.next_action(now);
+        // An action is aimed as the viewer looked when they sent it.
+        let (yaw, pitch) = a.map_or((d.yaw, d.pitch), |a| a.2);
+        (d.driver.clone(), d.held(now).to_vec(), yaw, pitch, a)
     };
     let _ = bot.set_direction(yaw, pitch);
     let (f, s) = drive::axes(&keys);
@@ -313,7 +314,9 @@ fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
         bot.walk(dir);
     }
     let _ = bot.set_jumping(keys.contains(&Key::Jump));
-    let Some((seq, action)) = action else { return };
+    let Some((seq, action, _)) = action else {
+        return;
+    };
     let aims = aim(tile, bot, action).unwrap_or_default();
     let Some(first) = aims.first().map(|a| a.pos) else {
         tile.send(&drive::action_message(seq, action, Outcome::OutOfReach));
@@ -413,19 +416,18 @@ fn reread(
 /// Every tick while a viewer drives: the columns the bot can reach go to the page as soon as they
 /// change, under leaves and water too, and then what each action did.
 fn reach_tick(tile: &Tile, bot: &Client, now: u64) {
-    if !tile.drive.lock().driving(now) {
-        return;
-    }
     let (Some((x, z)), Ok(world)) = (column_of(bot), bot.world()) else {
         return;
     };
     let world = world.read();
     let mut cur = tile.grid.write();
     let Some(g) = cur.as_mut() else { return };
-    let (cells, ground) = reread(&world, g, x, z);
-    if !cells.is_empty() || !ground.is_empty() {
-        let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        tile.send(&map::delta_message(&cells, &ground, seq));
+    if tile.drive.lock().driving(now) {
+        let (cells, ground) = reread(&world, g, x, z);
+        if !cells.is_empty() || !ground.is_empty() {
+            let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            tile.send(&map::delta_message(&cells, &ground, seq));
+        }
     }
     let told = tile
         .drive
@@ -1060,8 +1062,9 @@ mod tests {
         assert_eq!(told(&mut refused, &world, &map, 200), []);
         world.set_block_state(pos, leaves);
         assert_eq!(
-            told(&mut refused, &world, &map, 1_001),
-            [(1, Outcome::Unchanged)]
+            told(&mut refused, &world, &map, 200),
+            [(1, Outcome::Unchanged)],
+            "without waiting out the second"
         );
 
         world.set_block_state(pos, BlockState::AIR);
@@ -1137,11 +1140,44 @@ mod tests {
         d.server_said(pos, leaves);
         world.set_block_state(pos, leaves);
         reread(&world, &mut map, 8, 8);
-        assert_eq!(told(&mut d, &world, &map, 200), []);
-        assert_eq!(
-            told(&mut d, &world, &map, 1_001),
-            [(1, Outcome::Unchanged), (2, Outcome::Unchanged)]
-        );
+        assert_eq!(told(&mut d, &world, &map, 200), [(1, Outcome::Unchanged)]);
+        assert_eq!(told(&mut d, &world, &map, 1_001), [(2, Outcome::Unchanged)]);
+    }
+
+    /// The refused dig is not told of the change the next one makes.
+    #[test]
+    fn a_refused_dig_and_the_accepted_one_after_it_keep_their_own_outcomes() {
+        let (world, _chunk) = grove();
+        let old = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let leaves = world.get_block_state(pos).unwrap();
+        let dig = |seq| driven(&world, &old, seq, Action::Dig, &[pos]);
+        let mut d = dig(1);
+        // refused, and pressed again before the refusal is told
+        d.server_said(pos, leaves);
+        d.watch(dig(2).watching.remove(0));
+        assert_eq!(told(&mut d, &world, &old, 100), [(1, Outcome::Unchanged)]);
+        d.server_said(pos, BlockState::AIR);
+        world.set_block_state(pos, BlockState::AIR);
+        let new = whole_map(&world);
+        assert_eq!(told(&mut d, &world, &new, 200), [(2, Outcome::Changed)]);
+    }
+
+    /// The server names a placed block's state twice. The repeat can come after a dig of that
+    /// block, whose hole the client already shows: it is no refusal.
+    #[test]
+    fn a_repeat_of_the_placed_state_does_not_refuse_the_dig_after_it() {
+        let (world, _chunk) = grove();
+        let map = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let mut d = driven(&world, &map, 1, Action::Dig, &[pos]);
+        let placed = world.get_block_state(pos).unwrap();
+        world.set_block_state(pos, BlockState::AIR);
+        d.server_said(pos, placed);
+        assert_eq!(told(&mut d, &world, &map, 100), []);
+        d.server_said(pos, BlockState::AIR);
+        let new = whole_map(&world);
+        assert_eq!(told(&mut d, &world, &new, 200), [(1, Outcome::Changed)]);
     }
 
     /// A block placed under leaves leaves the column's top as it was, and the map kept its ground
@@ -1193,10 +1229,12 @@ mod tests {
         let turn = &src[src.find("            if driven {").unwrap()..];
         let turn = &turn[..turn.find("} else {").unwrap()];
         assert!(turn.contains("reach_tick(&tile, bot, now);"));
-        // and not after the borrow's end, when no new scene has come
+        // and not after the borrow's end, when no new scene has come: what is watched is still told
         let reach = &src[src.find("fn reach_tick(").unwrap()..];
-        let gate = reach.find(".driving(now)").unwrap();
-        assert!(gate < reach.find("reread(").unwrap());
+        let reach = &reach[..reach.find("\n}\n").unwrap()];
+        assert!(reach.contains(
+            "if tile.drive.lock().driving(now) {\n        let (cells, ground) = reread("
+        ));
     }
 
     #[test]
