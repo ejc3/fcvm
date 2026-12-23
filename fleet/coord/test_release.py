@@ -4050,6 +4050,142 @@ class NameserverAttributionTests(unittest.TestCase):
             smoke.read_name(b"\x00" * 12 + b"\xc0\x0c", 12)
 
 
+class RendersNamesTests(unittest.TestCase):
+    """#2193 from the viewer's side: a renders host whose report says `serving: false` has no
+    published frame names (stage-smoke.py RendersNames). The states are built as
+    fleet/core/src/view.rs makes them; the zone and its nameserver are one loopback server."""
+
+    OLD, NEW = "renders-h1-aaaa2222", "renders-h1-bbbb3333"
+
+    def state(self, label=None, serving=True):
+        report = {} if serving is None else {"serving": serving}
+        view = {"host": "i-0example0renders", "pages": [{"id": "example.com"}], "report": report, "report_at": 1700}
+        if label:
+            view.update(frame_url=f"wss://{label}.{smoke.ZONE}/frames",
+                        frame_url_v4=f"wss://{label}-v4.{smoke.ZONE}/frames")
+        return {"renders": view}
+
+    def judge(self, states, records=(), hello=None, rcode=3, within=0.0):
+        """The verdict line and the failures of a run that read `states`. `records` are the labels
+        the zone still answers; every other name gets `rcode`."""
+        def answer(query):
+            name, i = smoke.read_name(query, 12)
+            kind = struct.unpack(">H", query[i:i + 2])[0]
+            reply = NameserverAttributionTests.reply
+            if kind == 2:
+                return reply(query, [(2, b"\x03ns1\xc0\x0c")])
+            if name.startswith("ns1."):
+                return reply(query, [(1, bytes([127, 0, 0, 1]))])
+            label = name.split(".")[0]
+            if label.removesuffix("-v4") in records:
+                return reply(query, [(kind, bytes(4 if kind == 1 else 16))])
+            out = bytearray(reply(query, []))
+            out[3] |= rcode
+            return bytes(out)
+        port = NameserverAttributionTests.serve(self, answer)
+        sockets = []
+        class Frames:
+            def __init__(self, url, opener=None):
+                sockets.append(url)
+            def send(self, message): pass
+            def message(self, deadline): return 1, json.dumps(hello).encode()
+            def close(self): pass
+        names, out = smoke.RendersNames(), io.StringIO()
+        for s in states:
+            names.see(s)
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "WITHDRAWN_WITHIN", within), patch.object(smoke, "CONNECT_SECONDS", 0), \
+                patch.object(smoke, "REPORTED_WITHIN", 0), patch.object(smoke, "Socket", Frames), \
+                contextlib.redirect_stdout(out):
+            failed = names.report(names.prove(lambda: states[-1], "v4", "v1.9.v-1.mac", []), "v4")
+        self.assertNotIn(smoke.ZONE, out.getvalue())
+        self.assertNotIn("i-0example", out.getvalue())
+        return failed, json.loads(out.getvalue()), sockets
+
+    def test_a_host_not_serving_that_still_has_frame_names_fails(self):
+        for field in ("frame_url", "frame_url_v4"):
+            bad = self.state(self.OLD, serving=False)
+            del bad["renders"][field]
+            left = "frame_url_v4" if field == "frame_url" else "frame_url"
+            # Broken in one snapshot of the run, and right in the next: still a failure.
+            for states in ([bad], [self.state(self.OLD), bad, self.state(serving=False)]):
+                with self.subTest(left=left, states=len(states)):
+                    failed, line, _ = self.judge(states)
+                    self.assertEqual((failed, line["ok"], line["result"]), (1, False, "failed"))
+                    self.assertEqual(line["error"], "the coordinator publishes frame names of a renders host that is not serving")
+                    self.assertEqual(line["seen"], {"reportAt": 1700, "fields": [left]})
+
+    def test_a_run_that_never_sees_a_host_not_serving_is_not_observed_and_no_pass(self):
+        for states in ([{}], [self.state(self.OLD)], [self.state(self.OLD, serving=None)]):
+            with self.subTest(states=states):
+                failed, line, _ = self.judge(states)
+                self.assertEqual((failed, line["result"], line["notServingSnapshots"]), (0, "not observed", 0))
+                self.assertNotIn("ok", line)
+
+    def test_withdrawn_names_must_leave_the_zone(self):
+        states = [self.state(self.OLD), self.state(serving=False)]
+        failed, line, _ = self.judge(states)
+        self.assertEqual((failed, line["withdrawnNames"], line["servedAgain"]), (0, "passed", "not observed"))
+        failed, line, _ = self.judge(states, records=(self.OLD,))
+        self.assertEqual((failed, line["error"]), (1, "a withdrawn frame name still resolves at the zone's own nameserver"))
+        # SERVFAIL says nothing of the name: no pass.
+        failed, line, _ = self.judge(states, rcode=2)
+        self.assertEqual((failed, line["error"]),
+                         (1, "a nameserver of the zone did not say whether a withdrawn frame name is gone"))
+        # The run began with the host not serving: there were no names to follow.
+        failed, line, _ = self.judge([self.state(serving=False)])
+        self.assertEqual((failed, line["withdrawnNames"]), (0, "not observed"))
+
+    def test_a_host_that_serves_again_has_new_names_and_a_socket_that_says_hello(self):
+        states = [self.state(self.OLD), self.state(serving=False), self.state(self.NEW)]
+        failed, line, sockets = self.judge(states, records=(self.NEW,), hello={"type": "hello"})
+        self.assertEqual((failed, line["withdrawnNames"], line["servedAgain"]), (0, "passed", "passed"))
+        self.assertEqual(sockets, [states[-1]["renders"]["frame_url_v4"]])
+        for records, hello, error in (
+                ((), {"type": "hello"}, "a new frame name does not resolve at the zone's own nameserver"),
+                ((self.NEW,), {"type": "render"}, "the frame socket's first message is not its hello")):
+            failed, line, _ = self.judge(states, records=records, hello=hello)
+            self.assertEqual((failed, line["error"]), (1, error))
+        failed, line, _ = self.judge([self.state(self.OLD), self.state(serving=False), self.state(self.OLD)])
+        self.assertEqual((failed, line["error"]), (1, "a renders host that serves again reuses a withdrawn frame name"))
+
+    def test_a_host_that_stops_again_while_it_is_checked_is_not_a_failure(self):
+        names = smoke.RendersNames()
+        for s in (self.state(self.OLD), self.state(serving=False), self.state(self.NEW)):
+            names.see(s)
+        def stopped(*a):
+            names.see(self.state(serving=False))
+            raise AssertionError("a new frame name does not resolve at the zone's own nameserver")
+        probe = smoke.Probe("pages", "renders", "v4")
+        with patch.object(names, "_served_again", stopped):
+            self.assertFalse(names.prove_served_again(probe, self.state(self.NEW), "v4", None, []))
+
+    def test_only_a_pages_run_reads_it_and_reads_every_snapshot(self):
+        bad = self.state(self.OLD, serving=False)
+        def watched(modes):
+            queue = [{"type": "hello", "viewer": "v-1"}, {"type": "admission", "capacity": 5},
+                     {"type": "snapshot", "state": bad}, {"type": "snapshot", "state": self.state(self.OLD)}]
+            class Live:
+                def __init__(self, *a, **k): pass
+                def send(self, m): pass
+                def message(self, deadline):
+                    if not queue:
+                        raise TimeoutError()
+                    return 1, json.dumps(queue.pop(0)).encode()
+                def close(self): pass
+            def path(family, modes, takeover, resolvers, until, *a):
+                until(lambda s: not queue)
+                return 0
+            out = io.StringIO()
+            with patch.object(smoke, "live_target", lambda t: (None, "ws://127.0.0.1:1/live", {})), \
+                    patch.object(smoke, "Socket", Live), patch.object(smoke, "prove_viewer", lambda *a: None), \
+                    patch.object(smoke, "viewer_path", path), contextlib.redirect_stdout(out):
+                failed = smoke.main(family="v4", modes=modes, relaunch=False)
+            return failed, "frame names while not serving" in out.getvalue()
+        self.assertEqual(watched(("pages",)), (1, True))
+        self.assertEqual(watched(("wall",)), (0, False))
+
+
 class SettleBoundTests(unittest.TestCase):
     """How long the viewer path waits for every mode's tiles to run. Generation 21 (2026-11-18)
     never registered an agent, so its tiles never came and each family waited the whole 600 s;
