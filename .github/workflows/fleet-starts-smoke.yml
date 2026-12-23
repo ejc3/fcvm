@@ -6,9 +6,19 @@ name: Fleet Starts smoke
 # starts from the tick records over a window (stage-smoke.py --starts-host). The viewer withdraws
 # at the end, so the host goes after its linger. It is its own workflow because the Starts host
 # sits outside the GPU image release's placement, as the Pages host does.
-# Staging only: prod runs no Starts host yet.
+# Staging only (prod's own Starts host is checked in fleet-prod-smoke.yml);
+# fleet-prod-renders-promote.yml calls it before a renders image goes to prod.
 
 on:
+  workflow_call:
+    inputs:
+      settle_seconds:
+        type: string
+        default: "600"
+      # The caller needs the host proven: a coordinator without the class fails instead of skipping.
+      require_class:
+        type: boolean
+        default: false
   schedule:
     - cron: '41 16 * * *'
   workflow_dispatch:
@@ -47,10 +57,11 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+          REQUIRE: ${{ inputs.require_class || '' }}
         run: |
           set -o pipefail
           case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
-          python3 -B fcvm/fleet/coord/stage-smoke.py --family v6 --starts-host --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+          python3 -B fcvm/fleet/coord/stage-smoke.py --family v6 --starts-host ${REQUIRE:+--require-starts-class} --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
       - name: Failing checks to the job summary
         if: ${{ failure() }}
         run: |
@@ -81,10 +92,11 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+          REQUIRE: ${{ inputs.require_class || '' }}
         run: |
           set -o pipefail
           case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
-          python3 -B fleet/coord/stage-smoke.py --family v4 --single-family --starts-host --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+          python3 -B fleet/coord/stage-smoke.py --family v4 --single-family --starts-host ${REQUIRE:+--require-starts-class} --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
       - name: Failing checks to the job summary
         if: ${{ failure() }}
         run: |

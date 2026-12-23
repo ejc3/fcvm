@@ -5,10 +5,16 @@ name: Fleet Pages smoke
 # anyone without a viewer's own admission and grants (prove_pages_grants). It is its own workflow
 # because the renders host sits outside the GPU image release's placement: the image release gate
 # (fleet-release-gate.yml) reads fleet-viewer-smoke.yml's summaries and cannot attribute a Pages
-# probe to the release, so Pages never enters that summary. Prod runs no renders host, so this
-# workflow checks staging only.
+# probe to the release, so Pages never enters that summary. It checks staging only (prod's Pages
+# host is checked in fleet-prod-smoke.yml), and fleet-prod-renders-promote.yml calls it before a
+# renders image goes to prod.
 
 on:
+  workflow_call:
+    inputs:
+      settle_seconds:
+        type: string
+        default: "600"
   schedule:
     - cron: '11 16 * * *'
   workflow_dispatch:

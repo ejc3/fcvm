@@ -294,6 +294,14 @@ on-demand rates only while the group is configured, because they are dearer than
 type: in the table they would raise what a fleet without the group is charged for an unlisted
 region or an unpriced type.
 
+Both hosts boot the renders image, which reaches production by a promotion of its own
+(`.github/workflows/fleet-prod-renders-promote.yml`). Staging runs each renders release as soon as
+the image factory publishes it, and no release gate reads that track. So the promotion waits until
+no staging renders or Starts host is left on an earlier image, runs staging's Pages and Starts
+smokes over both families, and moves production's templates and pointer while production sleeps.
+The release function in ejc3/aws (`publish.py`, `ProdRendersPublisher`) checks staging's hosts
+again before it moves anything. A failed production smoke returns production to the release before.
+
 ### EC2 tiles (the comparison)
 
 An EC2 tile is one spot instance with one GPU: g4dn.xlarge (x86, one T4) or g5g.xlarge

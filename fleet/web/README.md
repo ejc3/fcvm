@@ -254,11 +254,13 @@ URL.
 |---|---|---|
 | `scripts/worker-smoke.sh` | CI and before each staging deploy | the built Worker, under `wrangler dev --local`, serves the page; it forwards `/live` and `/poster.jpg` to a stand-in coordinator with the service token and without the viewer's cookies; every `/media` file is served |
 | `fleet-viewer-smoke.yml` (`fleet/coord/stage-smoke.py`) | after every staging web and coordinator deploy, and daily | from an IPv4-only viewer and an IPv6 viewer, every tile of the wall, phones, Windows, Minecraft, potato and Starts through public DNS and its published port to a real payload (a decoded picture, a map, a catch) |
-| `fleet-prod-smoke.yml` | after each promotion | the same against production, the broadcast, an unverified visitor getting no seat, and `fleet/coord/prod-page-check.sh`: the page and its `/media` files over each family |
+| `fleet-prod-smoke.yml` | after each promotion | the same against production, the broadcast, an unverified visitor getting no seat, and `fleet/coord/prod-page-check.sh`: the page and its `/media` files over each family; and Pages and Starts on their own hosts, once production has them (ejc3/aws `fcvm-fleet-prod-renders.tf`) |
+| `fleet-pages-smoke.yml`, `fleet-starts-smoke.yml` | daily on staging, and before a renders image goes to production | from both viewers, every page's pictures from the Pages host, and the Starts host's stream and rate |
 
 A view is up only when the viewer-path smoke passes for it from both families
 (ARCHITECTURE.md, "When a mode counts as working"); tiles the coordinator reports running are
-not enough. Pages is not in the smoke's modes (`MODES` in `fleet/coord/stage-smoke.py`).
+not enough. Pages is not in the viewer smoke's modes: the image release gate reads that smoke,
+and Pages' host is not on the image it decides (`fleet-pages-smoke.yml`).
 
 **Reaching the coordinator on staging.** Access gates the page host and the coordinator host as
 separate applications, and an Access session cookie belongs to one host, so a browser signed in

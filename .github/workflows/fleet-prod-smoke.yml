@@ -10,6 +10,10 @@ name: Fleet prod smoke
 # seat and no direct token, and its wake must be refused without waking the fleet. Once the page is
 # live (PROD_SITE_LIVE, ejc3/aws plan A6), fcvm.dev must serve it over both families.
 #
+# Pages and Starts also have hosts of their own (ejc3/aws fcvm-fleet-prod-renders.tf). Once prod has
+# a class, each viewer checks its host as staging's own smokes do (fleet-pages-smoke.yml,
+# fleet-starts-smoke.yml). fleet-prod-renders-promote.yml runs these checks alone (scope: classes).
+#
 # No relaunch and no take-over: either would replace or borrow a tile a real viewer may be using.
 # fleet-prod-promote.yml calls it after each promotion and rolls the set back when it fails; it can
 # also be run by hand. The jobs read fleet-prod-deploy, which exists only while the prod stack does
@@ -17,8 +21,17 @@ name: Fleet prod smoke
 
 on:
   workflow_call:
+    inputs:
+      scope:
+        type: string
+        default: all
   workflow_dispatch:
     inputs:
+      scope:
+        description: "all: every mode, the broadcast and the page. classes: only Pages and Starts on their own hosts"
+        type: choice
+        options: [all, classes]
+        default: all
       hold_minutes:
         description: "IPv4 viewer: keep its seat this many minutes after the viewer path, then check again (0 to 30; a drill runs meanwhile)"
         required: false
@@ -31,7 +44,7 @@ on:
 permissions:
   contents: read
 
-# Every mode is public in prod (owner, 2026-11-19).
+# Every mode is public in prod (owner, 2026-11-19). Pages is a step of its own, below: only its host serves it.
 env:
   MODES: wall,phones,windows,minecraft,potato,starts
 
@@ -46,8 +59,9 @@ jobs:
     runs-on: ubuntu-24.04
     environment: fleet-prod-deploy
     # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold; a held seat
-    # (hold_minutes, up to 30), the second viewer path and a soak's waits need up to 95 more.
-    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}
+    # (hold_minutes, up to 30), the second viewer path and a soak's waits need up to 95 more. Pages
+    # has the same deadline again and Starts' own host 30 minutes, which a pass does not come near.
+    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 240 || 145 }}
     # A prod coordinator release (fleet-prod-promote.yml, fleet-prod-rollback.yml) takes this group too.
     concurrency:
       group: fleet-prod-viewer-smoke
@@ -65,6 +79,7 @@ jobs:
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
         run: python3 -B fleet/coord/stage-smoke.py --target prod --unverified --family v4 --single-family
       - name: Every mode and the broadcast over IPv4
+        if: inputs.scope != 'classes'
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
@@ -79,13 +94,43 @@ jobs:
           case "$SOAK_SERVERS" in ''|*[!0-9]*) echo "soak_servers must be a whole number" >&2; exit 2;; esac
           python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --modes "$MODES" --broadcast \
             --hold-seconds "$((10#$HOLD_MINUTES * 60))" --soak-servers "$((10#$SOAK_SERVERS))" | tee "$RUNNER_TEMP/smoke.jsonl"
+      # Prod's two CPU host classes, each checked once ejc3/aws gives prod's coordinator the class
+      # (fcvm-fleet-prod-renders.tf sets these variables from the coordinator's own list). From then on
+      # an absent host fails the smoke: nothing here skips.
+      - name: Pages on its own host over IPv4
+        if: vars.PROD_PAGES_HOST == 'true'
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -o pipefail
+          python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --modes pages | tee -a "$RUNNER_TEMP/smoke.jsonl"
+      - name: Starts on its own host over IPv4
+        if: vars.PROD_STARTS_HOST == 'true'
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -o pipefail
+          python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --starts-host --require-starts-class | tee -a "$RUNNER_TEMP/smoke.jsonl"
+      - name: A run of the classes alone checked one
+        if: ${{ inputs.scope == 'classes' && vars.PROD_PAGES_HOST != 'true' && vars.PROD_STARTS_HOST != 'true' }}
+        run: |
+          echo "::error::prod has neither CPU host class, so this run checked nothing"
+          exit 1
       # prod-page-check.sh also runs fleet/web/scripts/media-check.ts, which needs Node 22.18 or later.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        if: vars.PROD_SITE_LIVE == 'true'
+        if: vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'
         with:
           node-version: '22'
       - name: The page at fcvm.dev over IPv4
-        if: vars.PROD_SITE_LIVE == 'true'
+        if: vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'
         env:
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
         run: fleet/coord/prod-page-check.sh -4 "$PROD_ORIGIN"
@@ -108,8 +153,9 @@ jobs:
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && vars.FLEET_PROD_ENABLED == 'true'
     runs-on: [self-hosted, Linux, ARM64]
     environment: fleet-prod-deploy
-    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold.
-    timeout-minutes: 60
+    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold; Pages has the
+    # same again, and Starts' own host 30 minutes.
+    timeout-minutes: 145
     concurrency:
       group: fleet-prod-viewer-smoke
       cancel-in-progress: false
@@ -133,6 +179,7 @@ jobs:
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
         run: python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --unverified --family v6
       - name: Every mode and the broadcast over IPv6
+        if: inputs.scope != 'classes'
         env:
           PROD_API_URL: ${{ vars.PROD_API_URL }}
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
@@ -142,13 +189,43 @@ jobs:
         run: |
           set -o pipefail
           python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --modes "$MODES" --broadcast | tee "$RUNNER_TEMP/smoke.jsonl"
+      # Prod's two CPU host classes, each checked once ejc3/aws gives prod's coordinator the class
+      # (fcvm-fleet-prod-renders.tf sets these variables from the coordinator's own list). From then on
+      # an absent host fails the smoke: nothing here skips.
+      - name: Pages on its own host over IPv6
+        if: vars.PROD_PAGES_HOST == 'true'
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -o pipefail
+          python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --modes pages | tee -a "$RUNNER_TEMP/smoke.jsonl"
+      - name: Starts on its own host over IPv6
+        if: vars.PROD_STARTS_HOST == 'true'
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -o pipefail
+          python3 -B fcvm/fleet/coord/stage-smoke.py --target prod --family v6 --starts-host --require-starts-class | tee -a "$RUNNER_TEMP/smoke.jsonl"
+      - name: A run of the classes alone checked one
+        if: ${{ inputs.scope == 'classes' && vars.PROD_PAGES_HOST != 'true' && vars.PROD_STARTS_HOST != 'true' }}
+        run: |
+          echo "::error::prod has neither CPU host class, so this run checked nothing"
+          exit 1
       # prod-page-check.sh also runs fleet/web/scripts/media-check.ts, which needs Node 22.18 or later.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        if: vars.PROD_SITE_LIVE == 'true'
+        if: vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'
         with:
           node-version: '22'
       - name: The page at fcvm.dev over IPv6
-        if: vars.PROD_SITE_LIVE == 'true'
+        if: vars.PROD_SITE_LIVE == 'true' && inputs.scope != 'classes'
         env:
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
         run: fcvm/fleet/coord/prod-page-check.sh -6 "$PROD_ORIGIN"

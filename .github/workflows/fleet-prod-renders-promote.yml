@@ -1,0 +1,245 @@
+name: Fleet prod renders promote
+
+# Promotes the renders image, which Pages' and Starts' own hosts boot, from staging to production.
+# The image factory's publisher moves staging to each renders image as soon as it is built, and no
+# release gate covers that track (fleet-release-gate.yml verifies the host and tile pair only). So
+# this workflow is where staging verifies it, and prod's pointer (ejc3/aws
+# fcvm-fleet-prod-renders.tf) moves nowhere else.
+#
+# 1. enabled: nothing runs while the prod stack is off.
+# 2. decide (prod_release.py renders-decide): staging's renders release and prod's. Nothing to do when
+#    they are the same, or while a staging renders or Starts host is still on an earlier image: with
+#    none left, every host that staging starts from here on boots the release's image, so the two
+#    smokes below prove exactly that image.
+# 3. stage-pages, stage-starts: staging's own smokes, both families, one after the other. A staging
+#    coordinator without the Starts class fails here instead of skipping.
+# 4. hold: until prod sleeps, up to 350 minutes. Then nothing changes and a later run tries again.
+# 5. release: the prod image release function (ejc3/aws, ProdRendersPublisher) checks again, under
+#    Terraform's lock, that staging runs this release on every host and that prod sleeps, then moves
+#    prod's templates and pointer. The first promotion finds no template: it writes the pointer, and
+#    the next Terraform apply creates the classes from it.
+# 6. smoke: fleet-prod-smoke.yml's Pages and Starts checks alone, once prod has a class.
+# 7. return: after a failed release or smoke, prod goes back to the release before. That release is
+#    then not promoted again on its own; dispatch with `again` to retry it.
+#
+# By hand: `again` as above, `back` to return prod to its previous renders release, both once prod
+# sleeps.
+
+on:
+  schedule:
+    # After staging's daily Pages and Starts smokes (16:11 and 16:41).
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+    inputs:
+      request:
+        description: "new: promote a new release. again: also one prod was returned from. back: return prod to the release before"
+        type: choice
+        options: [new, again, back]
+        default: new
+
+permissions:
+  contents: read
+
+# Not fleet-prod-release: a pending run there replaces another, and this one waits for hours. The two
+# promotions meet at Terraform's lock and at the group fleet-prod-viewer-smoke.
+concurrency:
+  group: fleet-prod-renders-release
+  cancel-in-progress: false
+
+jobs:
+  enabled:
+    name: Prod enabled
+    if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - id: check
+        env:
+          ENABLED: ${{ vars.FLEET_PROD_ENABLED }}
+        run: python3 -B fleet/coord/prod_release.py enabled
+
+  decide:
+    name: Staging's renders release
+    needs: enabled
+    if: needs.enabled.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    environment: fleet-prod-deploy
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      receipt: ${{ steps.decide.outputs.receipt }}
+      prior: ${{ steps.decide.outputs.prior }}
+      classes: ${{ steps.decide.outputs.classes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          role-session-name: fcvm-prod-renders-${{ github.run_id }}
+          mask-aws-account-id: true
+      - id: decide
+        env:
+          IMAGE_RELEASE: ${{ vars.IMAGE_RELEASE }}
+          PROD_PAGES_HOST: ${{ vars.PROD_PAGES_HOST }}
+          PROD_STARTS_HOST: ${{ vars.PROD_STARTS_HOST }}
+          REQUEST: ${{ inputs.request || 'new' }}
+        run: python3 -B fleet/coord/prod_release.py renders-decide "$REQUEST"
+
+  stage-pages:
+    name: Pages on staging
+    needs: decide
+    if: needs.decide.outputs.action == 'promote'
+    uses: ./.github/workflows/fleet-pages-smoke.yml
+    # The smokes' jobs read their own environment's Access token; a called workflow sees secrets only when passed.
+    secrets: inherit
+
+  stage-starts:
+    name: Starts on staging
+    needs: [decide, stage-pages]
+    if: needs.decide.outputs.action == 'promote' && needs.stage-pages.result == 'success'
+    uses: ./.github/workflows/fleet-starts-smoke.yml
+    with:
+      require_class: true
+    secrets: inherit
+
+  hold:
+    name: Wait for prod to sleep
+    needs: [decide, stage-pages, stage-starts]
+    if: needs.decide.outputs.action == 'promote' && needs.stage-pages.result == 'success' && needs.stage-starts.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: fleet-prod-deploy
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      free: ${{ steps.hold.outputs.free }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          role-session-name: fcvm-prod-renders-hold-${{ github.run_id }}
+          role-duration-seconds: 21600
+          mask-aws-account-id: true
+      - id: hold
+        env:
+          IMAGE_RELEASE: ${{ vars.IMAGE_RELEASE }}
+        run: python3 -B fleet/coord/prod_release.py renders-hold
+
+  release:
+    name: Release to prod
+    needs: [decide, hold]
+    if: needs.hold.outputs.free == 'true'
+    runs-on: ubuntu-24.04
+    environment: fleet-prod-deploy
+    timeout-minutes: 30
+    # Never while a prod smoke reads /live, as the pair's release.
+    concurrency:
+      group: fleet-prod-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      held: ${{ steps.release.outputs.held }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          role-session-name: fcvm-prod-renders-release-${{ github.run_id }}
+          mask-aws-account-id: true
+      - id: release
+        env:
+          IMAGE_RELEASE: ${{ vars.IMAGE_RELEASE }}
+          RECEIPT: ${{ needs.decide.outputs.receipt }}
+        run: |
+          rc=0
+          python3 -B fleet/coord/prod_release.py renders-promote "$RECEIPT" || rc=$?
+          if [ "$rc" = 3 ]; then
+            echo "::notice::held: prod woke, staging moved on or put a host on an earlier image, or Terraform's lock stayed held. Nothing changed"
+            echo "held=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$rc"
+
+  smoke:
+    name: Pages and Starts on prod
+    needs: [decide, release]
+    if: needs.release.result == 'success' && needs.release.outputs.held != 'true' && needs.decide.outputs.classes == 'true'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/fleet-prod-smoke.yml
+    with:
+      scope: classes
+    secrets: inherit
+
+  return:
+    name: Return prod to the release before
+    needs: [decide, release, smoke]
+    # A failed release or smoke of this run, or a dispatch that asked for it. A held release changed nothing.
+    if: >-
+      ${{ always() && (needs.decide.outputs.action == 'return' ||
+        (needs.decide.outputs.action == 'promote' && (needs.release.result == 'failure' ||
+          (needs.release.result == 'success' && needs.release.outputs.held != 'true'
+           && needs.decide.outputs.classes == 'true' && needs.smoke.result != 'success')))) }}
+    runs-on: ubuntu-24.04
+    environment: fleet-prod-deploy
+    timeout-minutes: 360
+    concurrency:
+      group: fleet-prod-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/coord
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          role-session-name: fcvm-prod-renders-return-${{ github.run_id }}
+          role-duration-seconds: 21600
+          mask-aws-account-id: true
+      - name: Renders image
+        env:
+          IMAGE_RELEASE: ${{ vars.IMAGE_RELEASE }}
+          RECEIPT: ${{ needs.decide.outputs.receipt }}
+          PRIOR: ${{ needs.decide.outputs.prior }}
+        run: python3 -B fleet/coord/prod_release.py renders-rollback "$RECEIPT" "$PRIOR"
+      - name: What is left to do by hand
+        if: needs.decide.outputs.action == 'return'
+        run: echo "::notice::prod's renders templates are back on the release before; run Fleet prod smoke with scope classes"
+      - name: The promotion failed
+        if: needs.decide.outputs.action == 'promote'
+        run: |
+          echo "::error::the renders promotion failed; prod was returned to its previous renders release"
+          exit 1

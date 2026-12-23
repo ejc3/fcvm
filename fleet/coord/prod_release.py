@@ -16,6 +16,14 @@ COORDINATOR_RELEASE (release.py, STACK=prod) and IMAGE_RELEASE (publish.py, Prod
     prod_release.py record RELEASE          write /fcvm-fleet/prod/release
     prod_release.py current                 the release record, for a manual rollback
 
+The renders image (Pages' and Starts' own hosts) is a track of its own, promoted by
+fleet-prod-renders-promote.yml through IMAGE_RELEASE's renders actions (ProdRendersPublisher):
+
+    prod_release.py renders-decide new|again|back   staging's renders release and prod's, and what to do
+    prod_release.py renders-hold                    as hold --image true, for the renders hosts too
+    prod_release.py renders-promote RECEIPT         move prod's renders templates to staging's release
+    prod_release.py renders-rollback RECEIPT PRIOR  return them to the release before
+
 Each subcommand writes its results to $GITHUB_OUTPUT. Exit 3 means held: nothing changed.
 Output carries commits, digests, generations, build ids and run ids: no host, address or account.
 """
@@ -50,6 +58,9 @@ VIEWERS = ("IPv4-only viewer", "IPv6 viewer")
 RUNS = 30
 # The gate writes its record inside its verify job; the two clocks are AWS's and GitHub's.
 SKEW_SECONDS = 60
+# IMAGE_RELEASE's actions for each track: its status, promotion and rollback.
+PAIR = ("prod-status", "promote-prod", "rollback-prod")
+RENDERS = ("renders-status", "promote-renders", "rollback-renders")
 # One GitHub-hosted job runs at most 6 hours; the hold leaves the rest of it for the release.
 HOLD_SECONDS = 350 * 60
 POLL_SECONDS = 60
@@ -253,13 +264,41 @@ def decide():
     return target, prior, changes, prior_lane
 
 
-def hold(image, deadline=None, clock=time.time, sleep=time.sleep):
+def renders_decide(request):
+    """Staging's renders release and prod's, as (action, receipt, prior): "promote" prod from `prior` to staging's
+    `receipt`, or, asked to go `back`, "return" prod from its `receipt` to its `prior`. Skip when nothing should.
+
+    A smoke proves the release staging runs only while no staging host is left on an earlier image, which the release
+    function says here and checks again before it moves prod. A release prod was returned from is promoted `again` only
+    by hand."""
+    if os.environ.get("PROD_PAGES_HOST") not in ("true", "false"):
+        raise Skip("prod has no renders track yet (ejc3/aws fcvm-fleet-prod-renders.tf)")
+    status = lambda_result("IMAGE_RELEASE", {"action": RENDERS[0]})
+    if status.get("status") != "ok":
+        raise RuntimeError("the release function refused to describe the renders releases")
+    stage, prod, previous = status["stage"], status["prod"], status["previous"]
+    if request == "back":
+        if not previous.get("generation"):
+            raise RuntimeError("prod has no earlier renders release to return to")
+        return "return", prod, previous
+    if not stage["generation"]:
+        raise Skip("staging has no renders release")
+    if stage == prod:
+        raise Skip("prod already runs staging's renders release")
+    if stage == previous and request != "again":
+        raise Skip("prod was returned from staging's renders release; dispatch this workflow with request again to retry it")
+    if status["stage_on_release"] is not True:
+        raise Skip("a staging renders or Starts host still runs an earlier image: no smoke can prove the release yet")
+    return "promote", stage, prod
+
+
+def hold(image, deadline=None, clock=time.time, sleep=time.sleep, track=PAIR):
     """Wait until prod may change: asleep when its images change, else no active viewer for 5 minutes.
     Returns whether it may; never changes anything."""
     deadline = deadline or clock() + HOLD_SECONDS
     while True:
         if image:
-            status = lambda_result("IMAGE_RELEASE", {"action": "prod-status"})
+            status = lambda_result("IMAGE_RELEASE", {"action": track[0]})
             ok, reason = status.get("asleep") is True, status.get("reason")
         else:
             status = lambda_result("COORDINATOR_RELEASE", {"action": "quiet"})
@@ -307,15 +346,15 @@ def image_call(payload, sleep=None, deadline=None, clock=time.time):
     raise LockHeld("Terraform's lock stayed held: the image release did not run")
 
 
-def image_prod():
+def image_prod(track=PAIR):
     """The receipt prod's image pointer names (prod-status takes no lock)."""
-    return lambda_result("IMAGE_RELEASE", {"action": "prod-status"}).get("prod")
+    return lambda_result("IMAGE_RELEASE", {"action": track[0]}).get("prod")
 
 
-def image_promote(receipt, sleep=None):
-    before = image_prod()
+def image_promote(receipt, sleep=None, track=PAIR):
+    before = image_prod(track)
     try:
-        result = image_call({"action": "promote-prod", "receipt": receipt}, sleep)
+        result = image_call({"action": track[1], "receipt": receipt}, sleep)
     except LockHeld:
         # Busy every time is not proof that nothing moved: publish.invoke retries a call that ended without a result
         # while the function went on, and that first call may have completed (or been killed holding the lock).
@@ -325,7 +364,7 @@ def image_promote(receipt, sleep=None):
         # what prod ran before the call is held: no rollback, and the next promotion tries again. Anything else is
         # a failure, and the rollback runs; that includes a prod-status that named no receipt (refused), because
         # two unreadable answers are not "nothing moved".
-        now = image_prod()
+        now = image_prod(track)
         if now is not None and now == receipt:
             return "unchanged"
         if before is not None and now == before:
@@ -334,18 +373,19 @@ def image_promote(receipt, sleep=None):
                            "promoted one") from None
     status = result.get("status")
     if status == "held":
-        raise publish.Held("prod woke before its images moved")
+        # Prod woke; or, for the renders image, staging moved on or put a host on an earlier image.
+        raise publish.Held("prod's images could not move yet")
     if status not in ("promoted", "unchanged") or receipt_of(result) != receipt:
         raise RuntimeError(f"the prod image promotion did not complete ({status})")
     return status
 
 
-def image_rollback(receipt, want, deadline=None, clock=time.time, sleep=None):
+def image_rollback(receipt, want, deadline=None, clock=time.time, sleep=None, track=PAIR):
     """Return prod's images from `receipt` to their previous release, which must be `want`; waits for
     prod to sleep (the templates change only then) until the deadline."""
     sleep = sleep or time.sleep
     deadline = deadline or clock() + HOLD_SECONDS
-    current = image_prod()
+    current = image_prod(track)
     if current == want:
         return "unchanged"  # the promotion never moved them
     if current != receipt:
@@ -354,7 +394,7 @@ def image_rollback(receipt, want, deadline=None, clock=time.time, sleep=None):
         # Terraform's lock held: keep asking every minute until the rollback's own deadline, as for a prod that is
         # awake. A rollback that could not run by then fails (LockHeld is a RuntimeError, never held).
         try:
-            result = image_call({"action": "rollback-prod", "receipt": receipt}, sleep, deadline, clock)
+            result = image_call({"action": track[2], "receipt": receipt}, sleep, deadline, clock)
         except LockHeld:
             if clock() >= deadline:
                 raise
@@ -415,6 +455,24 @@ def main(argv):
             output(image=image_promote(receipt_of(json.loads(rest[0]))))
         elif action == "image-rollback":
             output(image=image_rollback(receipt_of(json.loads(rest[0])), receipt_of(json.loads(rest[1]))))
+        elif action == "renders-decide":
+            if rest not in (["new"], ["again"], ["back"]):
+                raise ValueError("renders-decide new|again|back")
+            try:
+                what, receipt, prior = renders_decide(*rest)
+            except Skip as skip:
+                notice(f"no renders image promoted: {skip}")
+                output(action="none")
+                return 0
+            # Prod's smoke has something to check only once a class exists there.
+            classes = "true" in (os.environ.get("PROD_PAGES_HOST"), os.environ.get("PROD_STARTS_HOST"))
+            output(action=what, receipt=receipt, prior=prior, classes=str(classes).lower())
+        elif action == "renders-hold":
+            output(free="true" if hold(True, track=RENDERS) else "false")
+        elif action == "renders-promote":
+            output(image=image_promote(receipt_of(json.loads(rest[0])), track=RENDERS))
+        elif action == "renders-rollback":
+            output(image=image_rollback(receipt_of(json.loads(rest[0])), receipt_of(json.loads(rest[1])), track=RENDERS))
         elif action == "record":
             output(record=record(json.loads(rest[0]), rest[1] or None, json.loads(rest[2])))
         elif action == "current":
