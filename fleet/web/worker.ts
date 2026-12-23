@@ -27,16 +27,16 @@ export default {
     // Said while it waits too: a viewer who gives up ends this invocation before any answer.
     const waiting = setTimeout(() => console.warn(`coordinator ${url.pathname}: no answer after ${SLOW_ANSWER_MS} ms`), SLOW_ANSWER_MS);
     const response = await fetch(fwd.url, { method: request.method, headers: fwd.headers, redirect: "manual" }).finally(() => clearTimeout(waiting));
-    if (response.status >= 300 && response.status < 400) {
-      // Access refused the token: say so in the Worker's log rather than hand the page a login redirect.
-      console.error(`coordinator ${url.pathname} answered ${response.status}: the Worker's Access service token was not admitted`);
-      return new Response("the coordinator refused the page's service token", { status: 502 });
-    }
     // How long the coordinator leg took, and how much of it was before the coordinator had the request.
     const answered = Date.now();
     const timing = upstreamTiming(started, answered, response.headers);
     if (answered - started >= SLOW_ANSWER_MS) {
       console.warn(`coordinator ${url.pathname} answered ${response.status} late: ${timing}, ${response.headers.get("server-timing") ?? "no coordinator timing"}, ${timingSources(started, response.headers)}, ray ${response.headers.get("cf-ray") ?? "none"}`);
+    }
+    if (response.status >= 300 && response.status < 400) {
+      // Access refused the token: say so in the Worker's log rather than hand the page a login redirect.
+      console.error(`coordinator ${url.pathname} answered ${response.status}: the Worker's Access service token was not admitted`);
+      return new Response("the coordinator refused the page's service token", { status: 502 });
     }
     // Access can issue an API session cookie in response to the service token. Returning
     // it under the page's host would overwrite the viewer's different Access session.

@@ -306,7 +306,7 @@ mod tests {
     fn random_changes_applied_as_patches_equal_the_whole_state_at_every_step() {
         let (mut patched, mut whole, mut parts_gone) = (0, 0, 0);
         for seed in 1..=200u64 {
-            let mut r = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut state =
                 json!({"tiles": [{"id": "a", "gpu": {"w": 1}}, {"id": "b"}], "k0": {}, "k1": 1});
             let mut snap = Snapshot::new(None, 1, state.clone());

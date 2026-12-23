@@ -28,7 +28,6 @@ import {
   type SampleSlot,
   type WaveFrozen,
   Driver,
-  missedText,
   minecraftView,
   type Box,
   type DriveInput,
@@ -541,7 +540,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         const d = driverRef.current;
         if (!d || d.id !== id) return;
         if (d.driver.observeAction(m, t) !== null) setSamples([...d.driver.samples]);
-        setMissed(missedText(m));
+        setMissed(d.driver.missed);
       },
     };
     return () => {
@@ -568,7 +567,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
       if (down) {
         d.driver.press(inp, t);
         // what the last action missed is not what this key does
-        setMissed(null);
+        setMissed(d.driver.missed);
       } else d.driver.release(inp, t);
       pump();
     },

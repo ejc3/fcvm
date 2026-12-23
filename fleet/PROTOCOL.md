@@ -1910,7 +1910,7 @@ not know and fields it does not know. Host to viewer:
 - `render`, one per completed render this connection is sent. `seq` counts the side's renders;
   `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
   is the side's renders in flight then; `restore_ms`, on an fcvm render, is the part of `ms` until
-  the clone's browser port accepted (absent from a host that does not say, and then the page's
+  the clone's browser first answered (absent from a host that does not say, and then the page's
   strip marks the restore with a fixed width); `sha256` and `bytes` are the screenshot's (absent when
   `ok` is false, which carries `error`, a short text, instead), and `grant` is what the image is
   fetched with; `skipped` is how many renders of

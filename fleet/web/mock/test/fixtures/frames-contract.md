@@ -32,7 +32,7 @@ Host to viewer:
   `{"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,
   "ok":true,"sha256":"75d7…","grant":"v1.…","bytes":17377,"level":15,"skipped":0}`.
   `"restore_ms":96.4` (added for #2160) is the part of an fcvm render's `ms` until the clone's
-  browser port accepted. `seq` counts the side's renders; `at` is when the answer arrived (Unix ms, the host's clock); `ms`
+  browser first answered. `seq` counts the side's renders; `at` is when the answer arrived (Unix ms, the host's clock); `ms`
   is the render's time; `level` is the side's renders in flight then; `sha256` and `bytes` are the
   screenshot's, and `grant` what it is fetched with (all absent when `ok` is false, which carries `"error"`, a short text, instead);
   `skipped` is how many renders of this tile completed since the last one this connection was sent.

@@ -493,16 +493,26 @@ fn lock_existing_state_file(
     use nix::fcntl::OFlag;
     // An NFS client grants an exclusive lock on a file open for writing only.
     let access = match nonblocking(arg) {
-        FlockArg::LockExclusiveNonblock => OFlag::O_WRONLY | OFlag::O_NONBLOCK,
+        FlockArg::LockExclusiveNonblock => OFlag::O_WRONLY,
         _ => OFlag::O_RDONLY,
     };
-    let flags = access | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    // Nonblocking: the open of a FIFO at the lock's name would wait for its other end.
+    let flags = access | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     loop {
-        let file = match nix::fcntl::openat(dir, path, flags, nix::sys::stat::Mode::empty()) {
-            Ok(file) => file.into(),
-            Err(nix::errno::Errno::ENOENT) => return Ok(None),
-            Err(errno) => return Err(std::io::Error::from(errno)).context("opening state lock"),
-        };
+        let file: std::fs::File =
+            match nix::fcntl::openat(dir, path, flags, nix::sys::stat::Mode::empty()) {
+                Ok(file) => file.into(),
+                Err(nix::errno::Errno::ENOENT) => return Ok(None),
+                Err(errno) => {
+                    return Err(std::io::Error::from(errno)).context("opening state lock")
+                }
+            };
+        if !file.metadata().context("looking at state lock")?.is_file() {
+            bail!(
+                "the state lock {} is not a regular file",
+                dir.path().join(path).display()
+            );
+        }
         let (guard, held) = flock_state_lock(dir, path, file, arg)?;
         match identity_at(dir, path)? {
             Some(current) if current == held => return Ok(Some(guard)),
@@ -1320,11 +1330,12 @@ impl StateManager {
     }
 
     /// Keep `held`, the state directory just opened, for [`Self::held`], once it is known to
-    /// be the one the store is bound to.
+    /// be the one the store is bound to. When another thread kept one first, that one is
+    /// returned: a manager works in one directory.
     fn hold(&self, held: HeldDir) -> Arc<HeldDir> {
         let held = Arc::new(held);
         if (!self.of_store || self.bound_dir.get().is_some()) && held.path() == self.dir() {
-            let _ = self.kept.set(held.clone());
+            return self.kept.get_or_init(|| held).clone();
         }
         held
     }
@@ -3143,13 +3154,13 @@ impl StateManager {
         let bucket = self.bucket_to_write(VMS_DIR, &bucket_of(vm_id))?;
         let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
             .context("creating an inotify instance for the state directory")?;
+        use std::os::fd::AsRawFd;
+        // Through the held descriptor, which is where the writes go, whatever is at the path.
+        let held = format!("/proc/self/fd/{}", bucket.as_fd().as_raw_fd());
         inotify
             .add_watch(
-                bucket.path(),
-                AddWatchFlags::IN_MOVED_TO
-                    | AddWatchFlags::IN_DELETE
-                    | AddWatchFlags::IN_ONLYDIR
-                    | AddWatchFlags::IN_DONT_FOLLOW,
+                held.as_str(),
+                AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_DELETE | AddWatchFlags::IN_ONLYDIR,
             )
             .with_context(|| format!("watching {}", bucket.path().display()))?;
         // SAFETY: `WatchFd` owns the inotify descriptor and returns that same open
@@ -3332,6 +3343,72 @@ fn loopback_candidates(vm_id: &str) -> impl Iterator<Item = String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A lock file is a regular file. The owner of a state directory can put a FIFO at a
+    /// lock's name, and opening one to read waits for a writer: a locked read by another
+    /// user would never return.
+    #[tokio::test]
+    async fn a_fifo_at_a_locks_name_fails_a_locked_read_and_does_not_hold_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        manager.init().await.unwrap();
+        let state = VmState::new("vm-fifo".to_string(), "alpine".to_string(), 1, 128);
+        write_state_file(dir.path(), &state);
+        let lock = manager.lock_file("vm-fifo");
+        nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        let (sent, answer) = std::sync::mpsc::channel();
+        for arg in [FlockArg::LockShared, FlockArg::LockExclusive] {
+            let (sent, path) = (sent.clone(), lock.clone());
+            std::thread::spawn(move || {
+                let bucket = HeldDir::open(path.parent().unwrap()).unwrap();
+                let name = Path::new(path.file_name().unwrap());
+                let _ = sent.send(lock_existing_state_file(&bucket, name, arg).map(|_| ()));
+            });
+            let result = answer
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the open of a FIFO at the lock's name did not return");
+            assert!(result.is_err(), "a FIFO was taken for a state lock");
+        }
+    }
+
+    /// Writes go through the bucket this manager holds open, so the watch is on that
+    /// directory too, not on whatever is at its path now.
+    #[tokio::test]
+    async fn a_watch_sees_a_write_to_a_held_bucket_whose_path_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        manager.init().await.unwrap();
+        let state = VmState::new("vm-watch".to_string(), "alpine".to_string(), 1, 128);
+        manager.save_state(&state).await.unwrap();
+        let bucket = manager
+            .lock_file("vm-watch")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&bucket, &moved).unwrap();
+        std::fs::create_dir(&bucket).unwrap();
+        let mut watch = manager.watch_state("vm-watch").unwrap();
+        // What a write through the held bucket does to the directory it holds.
+        std::fs::write(moved.join("next"), "{}").unwrap();
+        std::fs::rename(moved.join("next"), moved.join("vm-watch.json")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), watch.changed())
+            .await
+            .expect("the watch did not see a write to the bucket the manager holds");
+    }
+
+    /// Two first users that opened the state directory at once go on with one directory.
+    #[test]
+    fn a_state_directory_opened_twice_at_once_is_kept_once_and_both_get_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let (first, second) = (
+            HeldDir::open(dir.path()).unwrap(),
+            HeldDir::open(dir.path()).unwrap(),
+        );
+        let (first, second) = (manager.hold(first), manager.hold(second));
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 
     /// A locked read creates no lock. A state deleted between a reader's look and its
     /// lock used to leave the reader's freshly created lock behind for good; with no lock

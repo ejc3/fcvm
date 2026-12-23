@@ -465,8 +465,8 @@ describe("driving", () => {
     d.press("place", 1000);
     const seq = d.tick(1000)!.seq;
     expect(d.observeDelta(1050, [{ x: 1, z: 0 }], true)).toBeNull();
-    expect(d.observeAction({ seq: seq - 1, result: "changed" }, 1060)).toBeNull();
-    expect(d.observeAction({ seq, result: "changed" }, 1120)).toBe(120);
+    expect(d.observeAction({ seq: seq - 1, action: "place", result: "changed" }, 1060)).toBeNull();
+    expect(d.observeAction({ seq, action: "place", result: "changed" }, 1120)).toBe(120);
     expect(d.samples).toEqual([120]);
     expect(missedText({ action: "place", result: "changed" })).toBeNull();
     expect(missedText({ action: "place", result: "unchanged" })).toBe("The block was not placed.");
@@ -474,6 +474,42 @@ describe("driving", () => {
     expect(missedText({ action: "dig", result: "hidden" })).toBe("Broke a block the map does not show.");
     // a word this page does not know is no miss
     expect(missedText({ action: "dig", result: "later" })).toBeNull();
+  });
+
+  it("shows a miss only while no later press has superseded the action it answers", () => {
+    const d = new Driver();
+    const miss = (seq: number, action: "place" | "dig", result = "out_of_reach") => d.observeAction({ seq, action, result }, 5000);
+    d.press("dig", 100);
+    const dig = d.tick(100)!.seq;
+    d.release("dig", 150);
+    // letting go is no press
+    miss(dig, "dig");
+    expect(d.missed).toBe("Nothing in reach to break.");
+    d.press("sprint", 200);
+    expect(d.missed).toBeNull();
+    // answered late, after the other key
+    miss(dig, "dig");
+    expect(d.missed).toBeNull();
+    d.release("sprint", 250);
+    miss(dig, "dig");
+    expect(d.missed).toBeNull();
+    // two actions waiting to be sent: only the last one's word is shown, and an older one's does not replace it
+    d.press("dig", 1000);
+    d.press("place", 1010);
+    const first = d.tick(1010)!;
+    const second = d.tick(1050)!;
+    expect([first.action, second.action]).toEqual(["dig", "place"]);
+    miss(first.seq, "dig");
+    expect(d.missed).toBeNull();
+    miss(second.seq, "place", "unchanged");
+    expect(d.missed).toBe("The block was not placed.");
+    miss(first.seq, "dig");
+    expect(d.missed).toBe("The block was not placed.");
+    // a key pressed while the action still waits to be sent supersedes it too
+    d.press("dig", 2000);
+    d.press("forward", 2001);
+    miss(d.tick(2001)!.seq, "dig");
+    expect(d.missed).toBeNull();
   });
 
   it("times a queued action from its own press and by its own message", () => {
@@ -490,11 +526,11 @@ describe("driving", () => {
     const place = d.tick(180)!;
     expect([dig.action, place.action]).toEqual(["dig", "place"]);
     // the dig's word ends the dig's time, from the dig's press
-    expect(d.observeAction({ seq: dig.seq, result: "changed" }, 200)).toBe(90);
-    expect(d.observeAction({ seq: place.seq, result: "changed" }, 260)).toBeNull();
+    expect(d.observeAction({ seq: dig.seq, action: "dig", result: "changed" }, 200)).toBe(90);
+    expect(d.observeAction({ seq: place.seq, action: "place", result: "changed" }, 260)).toBeNull();
     d.press("place", 1000);
     const next = d.tick(1030)!;
-    expect(d.observeAction({ seq: next.seq, result: "changed" }, 1100)).toBe(100);
+    expect(d.observeAction({ seq: next.seq, action: "place", result: "changed" }, 1100)).toBe(100);
   });
 
   it("keeps the driving pace after a long hold ends, for the landing", () => {

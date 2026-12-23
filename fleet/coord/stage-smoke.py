@@ -1639,6 +1639,9 @@ def prove_pages_grants(connection, probe, connect, fetch, admit):
 # How long the subzone may go on answering a name the coordinator withdrew: a record's TTL
 # (RECORD_TTL in src/fleet/coord/authority.rs), after which no resolver may hold it either.
 WITHDRAWN_WITHIN = 60
+# How long the check of withdrawn names may take in all, those withdrawn while it runs included: a
+# host that stops, serves and stops again without end would hold the smoke otherwise.
+WITHDRAWALS_WITHIN = 240
 # How long the coordinator may take to say that a host which served again has stopped once more:
 # the module reports a change at its next one-second tick, and otherwise every five seconds.
 REPORTED_WITHIN = 10
@@ -1669,6 +1672,8 @@ class RendersNames:
         # By host: the names it was last published under; those withdrawn, and when that was seen.
         self._named, self._down = {}, set()
         self.withdrawn = []
+        # How many of `withdrawn` were checked, oldest first, and when that check must be over.
+        self._checked, self._check_by = 0, None
 
     def see(self, state):
         view = state.get("renders")
@@ -1697,9 +1702,16 @@ class RendersNames:
 
     def prove_withdrawn(self, probe):
         """Every withdrawn name is gone from each of the zone's own nameservers within
-        WITHDRAWN_WITHIN of the snapshot that withdrew it."""
+        WITHDRAWN_WITHIN of the snapshot that withdrew it. `see` may add more meanwhile: returns
+        when none is left unchecked, and raises when some still are after WITHDRAWALS_WITHIN."""
         probe.step = "the withdrawn frame names at the zone's nameservers"
-        for since, names in list(self.withdrawn):
+        if self._check_by is None:
+            self._check_by = time.monotonic() + WITHDRAWALS_WITHIN
+        while self._checked < len(self.withdrawn):
+            if time.monotonic() >= self._check_by:
+                probe.seen = {"checked": self._checked, "unchecked": len(self.withdrawn) - self._checked}
+                raise RuntimeError("the renders host kept withdrawing frame names: not all of them were checked")
+            since, names = self.withdrawn[self._checked]
             for key, url in names.items():
                 host, qtype = self._host(key, url), 28 if key == "frame_url" else 1
                 servers = zone_nameservers(host)
@@ -1721,6 +1733,7 @@ class RendersNames:
                         if answered is None and now >= max(since + WITHDRAWN_WITHIN, asked + CONNECT_SECONDS):
                             raise RuntimeError("a nameserver of the zone did not say whether a withdrawn frame name is gone")
                         time.sleep(1)
+            self._checked += 1
 
     @staticmethod
     def _running(state):
@@ -1809,7 +1822,9 @@ class RendersNames:
             self._check_unbroken(probe)
             self.prove_withdrawn(probe)
             again = self.prove_served_again(probe, state, family, admit, resolvers)
-            probe.detail = {"withdrawnNames": "passed" if self.withdrawn else "not observed",
+            # The names withdrawn during the socket check.
+            self.prove_withdrawn(probe)
+            probe.detail = {"withdrawnNames": "passed" if self._checked else "not observed",
                             "servedAgain": "passed" if again else "not observed"}
             # /live was read all the while.
             self._check_unbroken(probe)

@@ -336,12 +336,25 @@ pub fn open_dir(path: &Path) -> Result<File> {
 /// The boot's id, read once: a start asks at each of its sweeps.
 pub(crate) fn boot_id() -> String {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
+    boot_id_kept_in(&ID, || {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map(|id| id.trim().to_string())
-            .unwrap_or_default()
     })
-    .clone()
+}
+
+/// The boot id in `kept`, from `read` the first time. A read that fails (no descriptor
+/// left) gives an empty id to this call and is not kept: `reclaim` takes a record whose
+/// boot id differs for one of another boot, and leaves its kernel objects behind.
+fn boot_id_kept_in(
+    kept: &std::sync::OnceLock<String>,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> String {
+    if let Some(id) = kept.get() {
+        return id.clone();
+    }
+    match read() {
+        Ok(id) => kept.get_or_init(|| id.trim().to_string()).clone(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Nanoseconds since boot, suspend included (`CLOCK_BOOTTIME`).
@@ -893,6 +906,15 @@ mod tests {
 
     /// A stamp is fresh only when it is this boot's, parses, and names a time at or before
     /// now and less than the interval ago.
+    #[test]
+    fn a_boot_id_that_could_not_be_read_is_read_again() {
+        let kept = std::sync::OnceLock::new();
+        let failed = || Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        assert_eq!(boot_id_kept_in(&kept, failed), "");
+        assert_eq!(boot_id_kept_in(&kept, || Ok("boot-1\n".into())), "boot-1");
+        assert_eq!(boot_id_kept_in(&kept, failed), "boot-1", "read once");
+    }
+
     #[test]
     fn a_stamp_is_fresh_only_within_the_interval_of_this_boot() {
         let second = Duration::from_secs(1);

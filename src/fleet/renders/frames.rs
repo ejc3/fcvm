@@ -115,7 +115,7 @@ pub struct Render {
     /// When the answer arrived (Unix ms, the host's clock).
     pub at: u64,
     pub ms: f64,
-    /// Of `ms`, the time from its start until the clone's browser port accepted: the restore.
+    /// Of `ms`, the time from its start until the clone's browser first answered: the restore.
     /// Absent for a render with no restore, and from a worker that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_ms: Option<f64>,

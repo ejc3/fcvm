@@ -602,14 +602,20 @@ export class Driver {
   private seq = 0;
   private lastSentAt = Number.NEGATIVE_INFINITY;
   private dirty = false;
-  /** Places and digs not yet sent, with when each was pressed. */
-  private actions: { action: DriveAction; at: number }[] = [];
+  /** How many times a key or button went down. */
+  private presses = 0;
+  /** Places and digs not yet sent, with when each was pressed and which press it was. */
+  private actions: { action: DriveAction; at: number; press: number }[] = [];
   yaw = 0;
   private yawKnown = false;
   /** The driven bot as the last status showed it. */
   private last: McPlayer | null = null;
   private pending: { at: number; kind: "move"; base: McPlayer | null } | { at: number; kind: "action"; seq: number } | null = null;
   private pressedAt = Number.NEGATIVE_INFINITY;
+  /** The message that carried the action of the latest press; null when that press was no action, or its action is not sent yet. */
+  private answers: number | null = null;
+  /** What the latest press's action missed (`missedText`); null once another key goes down. */
+  missed: string | null = null;
   /** Key to first visible change, ms, oldest first. */
   readonly samples: number[] = [];
 
@@ -635,8 +641,11 @@ export class Driver {
   /** A key or button went down. Returns whether it is one the take-over uses. */
   press(input: DriveInput, now: number): boolean {
     this.pressedAt = now;
+    this.presses++;
+    this.answers = null;
+    this.missed = null;
     if (input === "place" || input === "dig") {
-      this.actions.push({ action: input, at: now });
+      this.actions.push({ action: input, at: now, press: this.presses });
       return true;
     }
     if (input === "turn_left" || input === "turn_right") {
@@ -707,6 +716,7 @@ export class Driver {
     this.dirty = false;
     const next = this.actions.shift() ?? null;
     const seq = ++this.seq;
+    if (next?.press === this.presses) this.answers = seq;
     // Timed from its press, by the message that carries it.
     if (next !== null && !this.timing(now)) this.pending = { at: next.at, kind: "action", seq };
     return { type: "drive", seq, keys: this.keys(), yaw: Math.round(this.yaw * 10) / 10, pitch: DRIVE_PITCH, action: next?.action ?? null };
@@ -774,9 +784,11 @@ export class Driver {
 
   /**
    * What the tile says an action did, at `now`. It follows the delta that shows the change, so a
-   * change on the map ends the measurement; anything else ends it with no sample.
+   * change on the map ends the measurement; anything else ends it with no sample. A refusal can
+   * take a second: `missed` is only of the latest press's action.
    */
-  observeAction(m: { seq: number; result: string }, now: number): number | null {
+  observeAction(m: { seq: number; action: DriveAction; result: string }, now: number): number | null {
+    if (m.seq === this.answers) this.missed = missedText(m);
     if (this.pending?.kind !== "action" || this.pending.seq !== m.seq) return null;
     if (m.result === "changed") return this.finish(now);
     this.pending = null;

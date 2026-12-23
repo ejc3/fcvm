@@ -4244,6 +4244,48 @@ class RendersNamesTests(unittest.TestCase):
         self.assertEqual(asked, [asked[0], asked[0], asked[2]])
         self.assertNotEqual(asked[0], asked[2])
 
+    def follow(self, during_dns=lambda names: None, during_socket=lambda names: None, bound=240):
+        """The verdict of a run that saw OLD withdrawn, whose host withdraws more while a name is
+        asked for or while its socket is checked, and the labels the nameserver was asked."""
+        names, asked, clock = smoke.RendersNames(), [], [1000.0]
+        for s in (self.state(self.OLD), self.state(serving=False)):
+            names.see(s)
+        def answered(server, host, qtype):
+            asked.append(host.split(".")[0].removesuffix("-v4"))
+            clock[0] += 10
+            if len(asked) > 100:
+                self.fail("the check has no bound")
+            during_dns(names)
+            return False
+        def served(*a):
+            during_socket(names)
+            return True
+        with patch.object(smoke, "zone_nameservers", lambda host: ["ns"]), patch.object(smoke, "name_answered", answered), \
+                patch.object(smoke.time, "monotonic", lambda: clock[0]), patch.object(smoke.time, "sleep", lambda s: None), \
+                patch.object(smoke, "WITHDRAWALS_WITHIN", bound, create=True), patch.object(names, "prove_served_again", served):
+            return names.prove(lambda: {}, "v4", None, []), asked
+
+    def test_names_withdrawn_while_the_check_runs_are_checked_before_a_pass(self):
+        def again(names):
+            if len(names.withdrawn) == 1:
+                names.see(self.state(self.NEW))
+                names.see(self.state(serving=False))
+        for during in ("during_dns", "during_socket"):
+            with self.subTest(during=during):
+                probe, asked = self.follow(**{during: again})
+                self.assertEqual((probe.ok, probe.detail["withdrawnNames"]), (True, "passed"))
+                self.assertEqual(asked, [self.OLD, self.OLD, self.NEW, self.NEW])
+
+    def test_a_host_that_goes_on_withdrawing_names_ends_the_check_without_a_pass(self):
+        def flap(names):
+            names.see(self.state(f"renders-h1-n{len(names.withdrawn)}"))
+            names.see(self.state(serving=False))
+        probe, asked = self.follow(during_dns=flap)
+        self.assertFalse(probe.ok)
+        self.assertEqual(probe.line()["error"], "the renders host kept withdrawing frame names: not all of them were checked")
+        self.assertEqual(probe.seen["checked"], len(asked) // 2)
+        self.assertGreater(probe.seen["unchecked"], 0)
+
     def test_only_a_pages_run_reads_it_and_reads_every_snapshot(self):
         bad = self.state(self.OLD, serving=False)
         def watched(modes):
