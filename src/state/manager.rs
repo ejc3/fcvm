@@ -125,7 +125,7 @@ fn make_dir_for_owner(dir: &Path) -> bool {
     };
     let made = |_staged: &str| {
         #[cfg(all(test, feature = "privileged-tests"))]
-        made_dir_hook::run(&parent.join(_staged));
+        crate::storage::handover::made_dir_hook::run(&parent.join(_staged));
     };
     match make_dir_for_with(&owned.dir, name, dir, owned.heir, Some(0o755), made, || {}) {
         Ok(()) => true,
@@ -136,25 +136,6 @@ fn make_dir_for_owner(dir: &Path) -> bool {
                 "cannot make an index directory for the state directory's owner, so it is root's"
             );
             false
-        }
-    }
-}
-
-/// Tests run a step right after root has made a directory for the state directory's owner
-/// under its private name, where that user can put another directory there.
-#[cfg(all(test, feature = "privileged-tests"))]
-mod made_dir_hook {
-    use std::cell::RefCell;
-    use std::path::Path;
-    type Step = Box<dyn FnOnce(&Path)>;
-    thread_local!(static STEP: RefCell<Option<Step>> = const { RefCell::new(None) });
-    /// Run `step` once, with the private path of the next directory this thread makes.
-    pub(super) fn set(step: impl FnOnce(&Path) + 'static) {
-        STEP.with(|s| *s.borrow_mut() = Some(Box::new(step)));
-    }
-    pub(super) fn run(staged: &Path) {
-        if let Some(step) = STEP.with(|s| s.borrow_mut().take()) {
-            step(staged);
         }
     }
 }
@@ -177,7 +158,7 @@ mod made_dir_hook {
 /// writeback, or never, when the state is replaced or its VM exits first.
 ///
 /// A kill between the exchange and the unlink leaves the new state published and the old
-/// one at `temp`. No reader opens that name; the next write truncates it, `delete_state`
+/// one at `temp`. No reader opens that name; the next write replaces it, `delete_state`
 /// removes it, and the sweep removes it with the state of a VM whose owner is gone. A
 /// filesystem without `RENAME_EXCHANGE` gets the plain rename.
 ///
@@ -196,7 +177,7 @@ fn publish_state(temp: &Path, state: &Path, rename_replaces: bool) -> std::io::R
             tracing::warn!(
                 path = %temp.display(),
                 %error,
-                "cannot remove the state a write replaced; the next write overwrites it"
+                "cannot remove the state a write replaced; the next write replaces it"
             );
         }
     }
@@ -262,7 +243,7 @@ fn make_claim_dir(claim: &Path, token: &NameToken, contents: &[u8]) -> std::io::
             contents,
             || {
                 #[cfg(all(test, feature = "privileged-tests"))]
-                made_dir_hook::run(claim);
+                crate::storage::handover::made_dir_hook::run(claim);
             },
         )
     };
@@ -2043,14 +2024,21 @@ impl StateManager {
                 return Err(error).with_context(|| format!("inspecting {}", dir.display()))
             }
         };
-        anyhow::ensure!(found.is_dir(), "{} is not a directory", dir.display());
+        anyhow::ensure!(
+            found.is_dir(),
+            "{} is not a directory. fcvm keeps VM states in one there: remove what is at that \
+             name, then run this command again",
+            dir.display()
+        );
         if nix::unistd::geteuid().is_root() && found.uid() != 0 {
             let owner = std::fs::metadata(self.dir())
                 .with_context(|| format!("inspecting {}", self.dir().display()))?
                 .uid();
             anyhow::ensure!(
                 found.uid() == owner,
-                "{} is uid {}'s, not the state directory's owner's (uid {owner}) or root's",
+                "{} is uid {}'s, not the state directory's owner's (uid {owner}) or root's, so \
+                 root does not write in it. fcvm did not make it so: look at what is in it, \
+                 then remove it or give it to uid {owner} (chown -R), and run this command again",
                 dir.display(),
                 found.uid()
             );
@@ -4268,40 +4256,43 @@ mod tests {
     }
 
     /// The claim takes no file lock for the name: a flock is granted per kernel, and a store
-    /// mapped into guests through fuse-pipe is written from several. What decides a claim
-    /// is the rename of a directory onto the slot.
+    /// mapped into guests through fuse-pipe is written from several. With every flock of the
+    /// thread refused, a claim takes a free name, a dead holder's name and not a live one's,
+    /// and a release and a sweep of the names do their work.
     #[test]
     fn a_claim_takes_no_lock_for_the_name() {
-        let source = include_str!("manager.rs");
-        let body = |function: &str| {
-            let start = source
-                .find(&format!("    async fn {function}("))
-                .or_else(|| source.find(&format!("    pub async fn {function}(")))
-                .or_else(|| source.find(&format!("    fn {function}(")))
-                .unwrap_or_else(|| panic!("no {function}"));
-            let end = source[start..]
-                .find("\n    }\n")
-                .unwrap_or_else(|| panic!("no end of {function}"));
-            &source[start..start + end]
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let bucket = manager.bucket_dir(NAMES_DIR, &bucket_of("held")).unwrap();
+        let me = std::process::id();
+        let token = |pid: u32, vm_id: &str| NameToken {
+            pid,
+            start: process_start_time(pid).unwrap_or(1),
+            vm_id: vm_id.to_string(),
         };
-        for function in [
-            "claim_name_with_hooks",
-            "rename_claim_onto_slot",
-            "release_name",
-            "sweep_name_index",
-        ] {
-            let body = body(function);
-            for lock in ["Flock", "flock", "lock_state_file", "open_lock_file"] {
-                assert!(
-                    !body.contains(lock),
-                    "{function} uses {lock}, which does not hold across a fuse-pipe mount"
-                );
-            }
-        }
-        assert!(
-            body("rename_claim_onto_slot").contains("std::fs::rename(claim, slot)"),
-            "the claim no longer rests on renaming a directory onto the slot"
-        );
+        let claim = |token: &NameToken| {
+            let claim = bucket.join(format!("{CLAIM_PREFIX}{}", token.file_name()));
+            let slot = manager.name_slot("held");
+            manager.rename_claim_onto_slot("held", token, &claim, &slot, || {})
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                forbid_with_eperm(&[libc::SYS_flock]);
+                let file = std::fs::File::open(dir.path()).unwrap();
+                assert!(Flock::lock(file, FlockArg::LockShared).is_err(), "control");
+
+                // No process has this PID.
+                claim(&token(4_000_000_000, "vm-dead")).unwrap();
+                claim(&token(me, "vm-live")).unwrap();
+                claim(&token(me, "vm-late")).unwrap_err();
+                assert_eq!(tokens_of(&manager, "held").len(), 1);
+                manager.release_name(&named_state("vm-live", "held"));
+                assert_eq!(tokens_of(&manager, "held"), Vec::<String>::new());
+                claim(&token(4_000_000_000, "vm-dead")).unwrap();
+                manager.sweep_name_index();
+                assert!(!manager.name_slot("held").exists());
+            });
+        });
     }
 
     /// A store written by the layout before this one, with a VM of it still running, is
@@ -5144,7 +5135,8 @@ mod tests {
         let body = &source[start..];
         let body = &body[..body.find("\n}\n").expect("the end of the function")];
         assert!(
-            body.contains("lock_existing_state_file(&path, FlockArg::LockExclusiveNonblock)"),
+            body.contains("lock_existing_state_file(")
+                && body.contains("FlockArg::LockExclusiveNonblock"),
             "remove_what_layout_2_left does not lock through lock_existing_state_file"
         );
         assert!(
@@ -5294,14 +5286,12 @@ mod tests {
         let source = include_str!("manager.rs");
         let start = source.find("\nfn write_layout_marker(").unwrap();
         let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
-        let file_sync = body
-            .find("file.sync_all()?;")
-            .expect("the temporary is not synced");
-        let rename = body.find("std::fs::rename(&temp").expect("no rename");
-        let dir_sync = body
-            .find("std::fs::File::open(state_dir)?.sync_all()")
-            .expect("the directory is not synced");
-        assert!(file_sync < rename && rename < dir_sync, "{body}");
+        let syncs: Vec<usize> = body.match_indices(".sync_all()").map(|at| at.0).collect();
+        let renames: Vec<usize> = body.match_indices("rename").map(|at| at.0).collect();
+        let ([file, dir], [rename]) = (&syncs[..], &renames[..]) else {
+            panic!("not two syncs and one rename: {body}");
+        };
+        assert!(file < rename && rename < dir, "{body}");
     }
 
     /// An older fcvm that is stopped or hung while holding `names.lock` does not hang a
@@ -5751,7 +5741,8 @@ mod tests {
         filter: *const SockFilter,
     }
 
-    fn forbid_thread_creation_with_eperm() {
+    /// Fail each of `syscalls` with EPERM on this thread, and on what it starts, from here on.
+    pub(super) fn forbid_with_eperm(syscalls: &[libc::c_long]) {
         const BPF_LD: u16 = 0x00;
         const BPF_W: u16 = 0x00;
         const BPF_ABS: u16 = 0x20;
@@ -5763,38 +5754,18 @@ mod tests {
         const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
         const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-        let filter = [
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: libc::SYS_clone3 as u32,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 1,
-                k: libc::SYS_clone as u32,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-        ];
+        let op = |code, jf, k| SockFilter { code, jt: 0, jf, k };
+        let mut filter = vec![op(BPF_LD | BPF_W | BPF_ABS, 0, 0)];
+        for syscall in syscalls {
+            // Another syscall skips the refusal that follows.
+            filter.push(op(BPF_JMP | BPF_JEQ | BPF_K, 1, *syscall as u32));
+            filter.push(op(
+                BPF_RET | BPF_K,
+                0,
+                SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+            ));
+        }
+        filter.push(op(BPF_RET | BPF_K, 0, SECCOMP_RET_ALLOW));
         let prog = SockFprog {
             len: filter.len() as u16,
             filter: filter.as_ptr(),
@@ -5841,7 +5812,7 @@ mod tests {
             ])
             .expect("parse snapshot run CLI");
 
-            forbid_thread_creation_with_eperm();
+            forbid_with_eperm(&[libc::SYS_clone3, libc::SYS_clone]);
 
             let rt = crate::cli::build_runtime(&cli.cmd)
                 .expect("build_runtime for snapshot run must not spawn OS worker threads");
@@ -5957,6 +5928,7 @@ mod tests {
 #[cfg(all(test, feature = "privileged-tests"))]
 mod planted_link_tests {
     use super::*;
+    use crate::storage::handover::made_dir_hook;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
 
@@ -6138,6 +6110,59 @@ mod planted_link_tests {
         }
     }
 
+    /// What a root killed in the middle of a claim leaves does not stop the state directory's
+    /// owner: their sweep removes the claim that was already theirs, and one that was still
+    /// root's holds no name and waits for a sweep of root's. A name a killed root holds is
+    /// the owner's to take over.
+    #[test]
+    fn the_owner_sweeps_and_claims_after_a_killed_root() {
+        let (root, state, manager) = owners_state();
+        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        let slot = manager.name_slot("shared");
+        let bucket = manager.bucket_dir(NAMES_DIR, &bucket_of("shared")).unwrap();
+        // No process has these PIDs.
+        let dead = |pid: u32| NameToken {
+            pid,
+            start: 1,
+            vm_id: format!("vm-{pid}"),
+        };
+        let claim = |pid| bucket.join(format!("{CLAIM_PREFIX}{}", dead(pid).file_name()));
+        let (holder, handed, unhanded) = (4_000_000_000, 4_000_000_001, 4_000_000_002);
+        manager
+            .rename_claim_onto_slot("shared", &dead(holder), &claim(holder), &slot, || {})
+            .unwrap();
+        make_claim_dir(&claim(handed), &dead(handed), b"").unwrap();
+        // Killed before the claim changed hands.
+        std::fs::create_dir(claim(unhanded)).unwrap();
+        std::fs::write(claim(unhanded).join(dead(unhanded).file_name()), "").unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The system call changes this thread alone, which the libc function does not.
+                // SAFETY: it takes three integers.
+                let changed = unsafe { libc::syscall(libc::SYS_setresuid, -1, OWNER, -1) };
+                assert_eq!(changed, 0);
+                let owners = StateManager::new(state.clone());
+                owners.sweep_name_index();
+                assert!(!slot.exists(), "the name of the killed holder");
+                assert!(!claim(handed).exists(), "the claim that was the owner's");
+                assert!(claim(unhanded).exists(), "the claim that was still root's");
+                let mut vm = VmState::new("vm-owners".into(), "image".into(), 1, 128);
+                vm.name = Some("shared".to_string());
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(owners.claim_name(&mut vm))
+                    .unwrap();
+            });
+        });
+        assert_eq!(std::fs::metadata(&slot).unwrap().uid(), OWNER);
+        manager.sweep_name_index();
+        assert!(!claim(unhanded).exists(), "root's sweep left root's claim");
+        assert!(slot.exists(), "root's sweep took a live VM's name");
+    }
+
     /// A directory of the state directory that another process made first is used only when it
     /// is a directory, of the state directory's owner or root. RED BEFORE THE FIX: whatever was
     /// at the name was returned.
@@ -6160,8 +6185,12 @@ mod planted_link_tests {
                 };
                 chown(&names, Some(uid), Some(uid)).unwrap();
             });
-            if manager.shared_dir(&state, NAMES_DIR).is_ok() {
-                taken.push(first);
+            match manager.shared_dir(&state, NAMES_DIR) {
+                Ok(_) => taken.push(first),
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    assert!(error.contains("run this command again"), "{first}: {error}");
+                }
             }
         }
         assert_eq!(taken, ["the owner's", "root's"]);
