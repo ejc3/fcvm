@@ -381,6 +381,8 @@ describe("the one button", () => {
     expect(v.banners[0]!.text).toBe("Reconnecting to the coordinator. The picture still streams straight from the VMs; the controls are paused until it is back.");
     // The streams are still planned: the picture keeps playing.
     expect(v.plan.direct.length).toBe(8);
+    // The wall's tiles are parts of one picture: they are drawn at one common t.
+    expect(v.plan.separate).toBeUndefined();
     expect(v.play!.disabled).toBe(true);
   });
 });

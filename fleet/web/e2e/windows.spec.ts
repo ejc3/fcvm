@@ -4,7 +4,7 @@
 // fixed actions, and that nothing on the page sends anything but the four Windows intents.
 
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { COORD, admin, mockState, expectLanding } from "./helpers.ts";
+import { COORD, admin, mockState, expectLanding, expectStillTileLit, expectStoppedTileDimmed } from "./helpers.ts";
 
 const SANDBOXES = 4;
 const SLOTS = ["win-1", "win-2", "win-3", "win-4"];
@@ -90,6 +90,17 @@ test("shows the sandboxes, each drawing frames, says each one's slot and time to
   await expect(page.getByTestId("win-warning")).toHaveCount(0);
   await expect(page.getByTestId("win-refused")).toHaveCount(0);
   await expect(page.getByTestId("win-panel")).toHaveCount(0);
+});
+
+test("an idle desktop beside moving ones is drawn at full brightness", async ({ page }) => {
+  // Staging, 2026-12-23: idle desktops, sent once a second, were drawn at half brightness (#2937).
+  await openWindows(page);
+  await expectStillTileLit(page, "__windows", "d:win:2", "win-2", "still");
+});
+
+test("a desktop whose stream stops sending is dimmed, and lit again when it sends", async ({ page }) => {
+  await openWindows(page);
+  await expectStoppedTileDimmed(page, "__windows", "d:win:2", "win-2", (await view(page)).cards[1]!.box!);
 });
 
 test("the wall at / has no sandboxes in it, and the mode switch reaches Windows from both", async ({ page }) => {
