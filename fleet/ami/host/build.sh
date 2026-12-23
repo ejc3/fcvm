@@ -377,8 +377,10 @@ build)
   as_user "podman save --format oci-archive localhost/fcvm-starts:fleet -o /mnt/fcvm-btrfs/starts.oci.tar"
   podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
   rm -f /mnt/fcvm-btrfs/starts.oci.tar
-  # The rate is this host's: it shares its cores with the wall and the other modes.
-  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet --starts-rate 300"\n' > /etc/fcvm-fleet/starts.env
+  # The rate is this host's: it shares its cores with the wall and the other modes, and shows the
+  # board only while the Starts host boots or EC2 has none to give. At 300 the CPUs are full and
+  # every Potato ring drops on its first lap (#2913).
+  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet --starts-rate 150"\n' > /etc/fcvm-fleet/starts.env
   step minecraft-image
   # Minecraft mode: the tile image, in root's store for the agent (--minecraft), started after
   # the checkout. The agent makes its gold snapshot when it starts.
