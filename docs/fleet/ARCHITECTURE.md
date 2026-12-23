@@ -318,8 +318,8 @@ Production gets the two classes in this order:
 1. ejc3/fcvm#2933, and its coordinator in production.
 2. ejc3/aws#1504: production's empty renders pointer. Neither class exists.
 3. The renders promotion, by hand or daily: staging's smokes, then the pointer names an image.
-4. The change in ejc3/aws that turns the classes on (`fcvm_fleet_prod_classes`). It restarts
-   production's coordinator.
+4. ejc3/aws#1507, which turns the classes on (`fcvm_fleet_prod_classes`). It restarts production's
+   coordinator.
 5. Right after it, the renders promotion with request `check`. A daily run does the same if nobody asks.
 
 ### EC2 tiles (the comparison)
