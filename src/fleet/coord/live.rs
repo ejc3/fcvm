@@ -26,8 +26,9 @@ use super::{Handle, Submitted};
 use crate::fleet::now_ms;
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -197,9 +198,12 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
         open: Mutex::default(),
     });
     Router::new()
-        .route("/live", get(live))
+        .route("/live", get(live).layer(middleware::from_fn(say_when)))
         .route("/agent", get(agent_socket))
-        .route("/poster.jpg", get(poster))
+        .route(
+            "/poster.jpg",
+            get(poster).layer(middleware::from_fn(say_when)),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/version", get(version))
         .with_state(App {
@@ -208,6 +212,26 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
             sockets,
             next_viewer: Arc::new(AtomicU64::new(1)),
         })
+}
+
+/// When the coordinator had a request's headers (unix milliseconds), on the answers the
+/// staging page's Worker forwards. The Worker subtracts the time it sent the request
+/// (fleet/web/core/live-proxy.ts), which tells a wait on the way here (Cloudflare, Access, the
+/// tunnel) from one in the coordinator, which `Server-Timing: coord` gives. It is taken when the
+/// request is routed, so a wait before that in the coordinator's accept queue, or for its
+/// runtime to read the headers, counts as the way here.
+pub const RECEIVED_AT_HEADER: &str = "x-fleet-received-at";
+
+async fn say_when(req: Request, next: Next) -> Response {
+    let (at, began) = (now_ms(), std::time::Instant::now());
+    let mut r = next.run(req).await;
+    let took = format!("coord;dur={}", began.elapsed().as_millis());
+    let headers = r.headers_mut();
+    headers.insert(RECEIVED_AT_HEADER, HeaderValue::from(at));
+    if let Ok(took) = HeaderValue::from_str(&took) {
+        headers.append("server-timing", took);
+    }
+    r
 }
 
 pub async fn serve(
