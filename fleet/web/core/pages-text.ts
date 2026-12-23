@@ -39,7 +39,6 @@ export const every = (s: string) => `every ${s} s`;
 export const vmCount = (n: string) => `VM ${n}`;
 export const renderCount = (n: string) => `render ${n}`;
 export const msText = (ms: string) => `${ms} ms`;
-export const renderingFor = (s: string) => `rendering ${s} s`;
 export const failedCount = (n: string) => `${n} failed`;
 export const KEY_FCVM = "One mark, one VM. Length is render time; the tall start is the restore.";
 export const KEY_KITESURF = "One mark, one render. No restore.";
@@ -166,6 +165,8 @@ export const NOT_IN_TEXT = {
   curveWaiting: "Waiting for two levels to be measured.",
   /** A host that runs the mode and lists no pages yet. */
   noPages: "Waiting for the host's list of pages.",
+  /** How long a tile's render has been out (#2160). */
+  renderingFor: (s: string) => `rendering ${s} s`,
 } as const;
 
 /** The table's row labels: the centre's labels for the same figures, and two TEXT.md does not give. */
@@ -258,7 +259,7 @@ const TEMPLATES: RegExp[] = [
   pattern(vmCount, ["n"]),
   pattern(renderCount, ["n"]),
   pattern(msText, ["n"]),
-  pattern(renderingFor, ["n"]),
+  pattern(NOT_IN_TEXT.renderingFor, ["n"]),
   pattern(failedCount, ["n"]),
   pattern(stoppedFor, ["n"]),
   pattern(unsupported, ["t"]),

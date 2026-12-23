@@ -102,20 +102,22 @@ impl Cell {
             stats,
             stats_changed,
         } = &mut *l;
-        for ((n, latest), changed) in tiles.iter().zip(changed.iter_mut()) {
-            if let Some(render) = latest.as_ref().filter(|_| all || *changed) {
-                out.push(Feed::Render {
-                    n: *n,
-                    render: render.clone(),
-                });
-            }
-            *changed = false;
-        }
+        // First, so that the render that ends one finds its end already applied when it wakes the
+        // viewers.
         for (tile, (since, changed)) in rendering.iter_mut().enumerate() {
             if *changed || (all && since.is_some()) {
                 out.push(Feed::Rendering {
                     tile,
                     since: *since,
+                });
+            }
+            *changed = false;
+        }
+        for ((n, latest), changed) in tiles.iter().zip(changed.iter_mut()) {
+            if let Some(render) = latest.as_ref().filter(|_| all || *changed) {
+                out.push(Feed::Render {
+                    n: *n,
+                    render: render.clone(),
                 });
             }
             *changed = false;
@@ -457,19 +459,23 @@ mod tests {
             tile: 3,
             since: Some(41),
         };
-        assert_eq!(cell.take(false), [out.clone()]);
+        assert_eq!(cell.take(false), std::slice::from_ref(&out));
         cell.rendering(3, Some(41));
         assert!(cell.take(false).is_empty());
         assert!(cell.take(true).contains(&out));
+        cell.render(3, render(1, &p[1], 9, true));
         cell.rendering(3, None);
+        let out = cell.take(false);
+        assert_eq!(out.len(), 2, "{out:?}");
+        let over = Feed::Rendering {
+            tile: 3,
+            since: None,
+        };
         assert_eq!(
-            cell.take(false),
-            [Feed::Rendering {
-                tile: 3,
-                since: None
-            }]
+            out[0], over,
+            "the end after the render that wakes the viewers"
         );
-        assert_eq!(cell.take(true).len(), 3);
+        assert_eq!(cell.take(true).len(), 4);
         assert!(cell.take(false).is_empty());
     }
 

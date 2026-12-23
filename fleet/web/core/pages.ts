@@ -504,7 +504,7 @@ export function pagesView(inp: PagesInput): PagesView {
     // The host says so of a render that has been out for 2 s.
     const since = reach === "open" ? inp.frames.rendering[key] : undefined;
     const outFor = since !== undefined && hostNow !== null ? Math.floor((hostNow - since) / 1000) : 0;
-    const rendering = outFor >= 1 ? T.renderingFor(n0(outFor)) : null;
+    const rendering = outFor >= 1 ? T.NOT_IN_TEXT.renderingFor(n0(outFor)) : null;
     let status: string | null = null;
     let tileClock: string | null = null;
     if (side === "kitesurf" && rt?.state === "unsupported" && rt.reason) status = T.unsupported(rt.reason);

@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { parseFrameMsg } from "../../core/pages-frames.ts";
 import { parseRenders, parseRendersReport } from "../../core/protocol.ts";
-import { MOCK_PAGES, MockRenders } from "../renders.ts";
+import { MOCK_PAGES, MockRenders, RENDERING_TOLD_MS } from "../renders.ts";
 
 /** A Rust struct's field names, from the coordinator's source: the view the page reads. */
 function rustFields(struct: string): { all: string[]; optional: string[] } {
@@ -252,6 +252,11 @@ describe("the mock's faults", () => {
     r.fault({ reset: true });
   });
 
+  it("tells of a render out as long as the frame process does", () => {
+    const src = readFileSync(new URL("../../../../src/fleet/renders/frames.rs", import.meta.url), "utf8");
+    expect(/pub const RENDERING_TOLD_MS: u64 = (\d+);/.exec(src)?.[1]).toBe(String(RENDERING_TOLD_MS));
+  });
+
   it("a slow tile's render is said to be out since it started, and to be over at a reset", async () => {
     const ws = new WebSocket(r.frameUrlV4());
     const said: Record<string, unknown>[] = [];
@@ -274,7 +279,7 @@ describe("the mock's faults", () => {
     await nth(1);
     expect(said[0]).toMatchObject({ type: "rendering", side: "fcvm", page: "example.com" });
     const since = said[0]!["since"] as number;
-    expect([since >= from, host.now() - since >= 2000]).toEqual([true, true]);
+    expect([since >= from, host.now() - since >= RENDERING_TOLD_MS]).toEqual([true, true]);
     r.fault({ reset: true });
     await nth(2);
     expect(said[1]).toEqual({ type: "rendering", side: "fcvm", page: "example.com", since: null });

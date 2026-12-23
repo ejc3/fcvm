@@ -332,6 +332,9 @@ impl Frames {
                     return;
                 };
                 *held = since;
+                // Every render makes two of these, so no viewer's loop is woken for one: the end
+                // comes with the render, which wakes it, and it looks once a second anyway.
+                return;
             }
             Feed::Stats { at, report } => {
                 let version = board.stats.as_ref().map_or(1, |(v, _)| v + 1);
@@ -1182,11 +1185,13 @@ pub(crate) mod tests {
         let addr = serve(&frames).await;
         let mut ws = connect(addr, None, None).await.unwrap();
         assert_eq!(next(&mut ws).await["type"], "hello");
+        let woken = frames.changed.subscribe();
         let started = crate::fleet::now_ms();
         // tile 0's is over before that; tile 3 is Kitesurf's second page
         for (tile, since) in [(0, Some(started)), (3, Some(started)), (0, None), (9, None)] {
             frames.apply(Feed::Rendering { tile, since });
         }
+        assert!(!woken.has_changed().unwrap(), "it woke every viewer");
         let said =
             json!({"type": "rendering", "side": "kitesurf", "page": p[1].id, "since": started});
         assert_eq!(next(&mut ws).await, said);

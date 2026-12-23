@@ -50,7 +50,7 @@ const MAX_OVERLAY_CHARS = 40;
 /** What the mock's fcvm renders say of their restore, at most half of the render: a made-up figure. */
 const MOCK_RESTORE_MS = 90;
 /** A render out this long is told to the viewers (src/fleet/renders/frames.rs, RENDERING_TOLD_MS). */
-const RENDERING_TOLD_MS = 2000;
+export const RENDERING_TOLD_MS = 2000;
 /** A slow tile's render (`slow`). */
 const SLOW_MS = 30_000;
 /** Renders a tile fails in a row before the host says it stopped (fleet/core/src/renders_wall.rs, STOPPED_AFTER). */

@@ -1897,8 +1897,9 @@ not know and fields it does not know. Host to viewer:
 
 - `rendering`, when a tile's oldest render still out has been out for 2 s: `since` is when that
   render started (Unix ms, the host's clock). It is sent again when `since` changes, and with
-  `since` null once no render of the tile has been out that long. A render that answers
-  sooner is never named. A new connection is told those under way; until then a viewer holds none.
+  `since` null once no render of the tile has been out that long, each within a second. A render
+  that answers sooner is never named. A new connection is told those under way; until then a viewer
+  holds none.
 
   ```json
   {"type":"rendering","side":"fcvm","page":"example.com","since":1795623530407}

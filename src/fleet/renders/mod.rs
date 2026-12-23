@@ -1149,13 +1149,13 @@ impl Module {
     }
 
     /// Tell the wall a render's answer, once, and the frame socket when the module serves one.
+    /// `ms` is the render's time and `restore_ms` the part of it that was the restore.
     fn answer(
         &mut self,
         side: usize,
         index: usize,
         ok: bool,
-        ms: f64,
-        restore_ms: Option<f64>,
+        (ms, restore_ms): (f64, Option<f64>),
         error: Option<String>,
         image: Option<Image>,
     ) {
@@ -1245,8 +1245,8 @@ impl Module {
             }
             let ms = row["ms"].as_f64().unwrap_or(0.0);
             let error = row["error"].as_str().map(str::to_string);
-            let restore_ms = restore_ms_of(&row);
-            self.answer(side, index, ok, ms, restore_ms, error, image_of(&row));
+            let times = (ms, restore_ms_of(&row));
+            self.answer(side, index, ok, times, error, image_of(&row));
             if row["answered"] != json!(true) {
                 if let Some(job) = self.sides[side].workers[index].job.take() {
                     self.record(side, &job, &row);
@@ -1271,8 +1271,7 @@ impl Module {
             side,
             index,
             false,
-            0.0,
-            None,
+            (0.0, None),
             Some("the worker exited".to_string()),
             None,
         );
@@ -2887,11 +2886,19 @@ mod tests {
         // The socket is told when a job goes out and when it is answered.
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
-        for start in ["    async fn dispatch(&mut self", "    fn answer(\n"] {
+        // After the state it reads has changed.
+        for (start, state) in [
+            ("    async fn dispatch(&mut self", "w.job = Some(job);"),
+            ("    fn answer(\n", "job.answered = true;"),
+        ] {
             let body = &source[source.find(start).unwrap()..];
             let body = &body[..body.find("\n    }\n").unwrap()];
+            let at = |text| {
+                body.find(text)
+                    .unwrap_or_else(|| panic!("no {text} in {start}"))
+            };
             assert!(
-                body.contains("self.publish_rendering(side, page)"),
+                at(state) < at("self.publish_rendering(side, page);"),
                 "{start}"
             );
         }
