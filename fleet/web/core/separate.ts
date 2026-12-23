@@ -1,7 +1,8 @@
-// Tiles that are separate pictures (the phones, the Windows desktops): each shows its own newest
-// frame. The common t (sync.ts) is for the wall, whose tiles are parts of one picture. A desktop
-// or a screen that stands still is sent once a second, so how far one tile's frame is behind
-// another's says nothing here; only a stream that has stopped sending dims its tile.
+// Screens that stand still: a Windows desktop or a phone is then sent once a second, so how far
+// one tile's frame is behind another's does not say its stream has stopped. Its tile is dimmed
+// only when nothing has arrived for two of those sends. Tiles that are separate pictures (the
+// desktops, the phones apart or opened) each draw their own newest frame. The phones stitched
+// into one picture keep the common t (sync.ts), as the wall does.
 
 import { FramePacer } from "./pace.ts";
 import { SAME_T_EPS, type SyncChoice, type TileShow } from "./sync.ts";
@@ -34,6 +35,25 @@ export interface SeparateInput {
   refreshMs: number;
   /** Draw each tile on an even schedule (pace.ts). */
   paced: boolean;
+}
+
+/** Whether a tile's stream has stopped: no frame of it has arrived for STALLED_MS. */
+function stalled(tile: SeparateTile, now: number): boolean {
+  return tile.freshAt !== null && now - tile.freshAt > STALLED_MS;
+}
+
+/**
+ * A common-t choice with its dimming decided by arrival: every tile keeps the frame chosen for
+ * it, and is `behind` (dimmed) only once its stream has stopped. For one picture whose parts
+ * may stand still.
+ */
+export function dimByArrival(choice: SyncChoice, tiles: readonly SeparateTile[], now: number): SyncChoice {
+  const show = new Map(choice.show);
+  for (const tile of tiles) {
+    const was = show.get(tile.id);
+    if (was?.kind === "sync" || was?.kind === "behind") show.set(tile.id, { kind: stalled(tile, now) ? "behind" : "sync", t: was.t });
+  }
+  return { T: choice.T, show };
 }
 
 /**
@@ -70,8 +90,7 @@ export class SeparatePictures {
       } else {
         t = pick(Infinity).T!;
       }
-      const stalled = tile.freshAt !== null && i.now - tile.freshAt > STALLED_MS;
-      show.set(tile.id, { kind: stalled ? "behind" : "sync", t });
+      show.set(tile.id, { kind: stalled(tile, i.now) ? "behind" : "sync", t });
       if (T === null || t > T) T = t;
     }
     return { T: T ?? i.prev.T, show };

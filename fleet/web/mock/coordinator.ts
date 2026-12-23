@@ -1894,7 +1894,7 @@ export class MockCoordinator {
             for (const [slot, value] of Object.entries(b["cadence"] as Record<string, unknown>)) {
               const cadence = CADENCES.find((c) => c === value);
               if (!cadence) throw new Error(`cadence.${slot} must be one of ${CADENCES.join(", ")}`);
-              this.opts.renderers.setCadence(slot, cadence);
+              if (!this.opts.renderers.setCadence(slot, cadence)) throw new Error(`cadence.${slot}: no renderer holds it`);
             }
           }
           if (b["mirror_overflow"] === true) this.opts.renderers.setMirrorOverflow();

@@ -458,10 +458,11 @@ back. A decoder holding more than eight undecoded chunks drops input until the n
 undimmed. Draws happen only when T or the plan changes, so the canvas redraws at the
 renderers' rate, not the display's.
 
-**Separate pictures.** The phones and the Windows desktops are not parts of one picture, so
-there is no common T for them (`core/separate.ts`): each tile draws its own newest frame. A
-screen or desktop that stands still is sent once a second (`STILL_RESEND_MS`), and a tile is
-dimmed only when its stream has sent no frame for two of those intervals (`STALLED_MS`).
+**Standing screens.** A phone screen or a Windows desktop that stands still is sent once a
+second (`STILL_RESEND_MS`), so a tile of those modes is dimmed only when its stream has sent no
+frame for two of those intervals (`STALLED_MS`, `core/separate.ts`). The desktops, and the
+phones apart or opened, are separate pictures: each tile draws its own newest frame, with no
+common T. The phones stitched into one picture are drawn at one common T, as the wall is.
 
 **Layout.** The image keeps the coordinator's `image_aspect` and is fitted inside the space
 the page has. Tile edges are snapped to device pixels from the image's own edges, so

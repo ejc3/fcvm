@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { SeparatePictures, STALLED_MS, STILL_RESEND_MS, type SeparateTile } from "../separate.ts";
+import { dimByArrival, SeparatePictures, STALLED_MS, STILL_RESEND_MS, type SeparateTile } from "../separate.ts";
 import type { SyncChoice } from "../sync.ts";
 
 const NONE: SyncChoice = { T: null, show: new Map() };
@@ -75,6 +75,21 @@ describe("tiles that are separate pictures", () => {
     const c = new SeparatePictures().choose({ tiles: [tile("a", [], null)], prev: NONE, now: 0, refreshMs: 16, paced: false });
     expect(kinds(c)).toEqual({ a: "empty" });
     expect(c.T).toBeNull();
+  });
+
+  it("one picture keeps each tile's frame at the common t and dims only a stopped stream", () => {
+    const choice: SyncChoice = {
+      T: 5,
+      show: new Map([
+        ["moving", { kind: "sync", t: 5 }],
+        ["standing", { kind: "behind", t: 1 }],
+        ["stopped", { kind: "sync", t: 5 }],
+      ]),
+    };
+    const now = 10_000;
+    const c = dimByArrival(choice, [tile("moving", [5], now), tile("standing", [1], now - STILL_RESEND_MS), tile("stopped", [5], now - STALLED_MS - 1)], now);
+    expect(c.T).toBe(5);
+    expect(Object.fromEntries(c.show)).toEqual({ moving: { kind: "sync", t: 5 }, standing: { kind: "sync", t: 1 }, stopped: { kind: "behind", t: 5 } });
   });
 
   it("takes the repeat interval from the senders' source", () => {

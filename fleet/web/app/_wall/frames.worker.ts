@@ -8,6 +8,7 @@ import {
   BORROW_FADE_MS,
   chooseCommonT,
   SeparatePictures,
+  dimByArrival,
   type SeparateTile,
   holdFrame,
   codecFromSps,
@@ -602,7 +603,7 @@ function applyPlan(p: DrawPlan): void {
     posterRetired = false;
     posterUrl = null;
   }
-  if (p.paced !== plan.paced) {
+  if (p.paced !== plan.paced || p.separate !== plan.separate) {
     pacer.reset();
     separate.reset();
   }
@@ -880,16 +881,18 @@ function draw(): void {
   // While a re-tile waits, the old tiles show only frames from before its first frame.
   const cap = nextPlan ? Math.min(switchCap(), nextPlan.atT - SAME_T_EPS) : switchCap();
   // The tiles in step on the previous draw may lag a little more before they stop holding the image (sync.ts).
-  const inStep = new Set([...lastChoice.show].filter(([, sh]) => sh.kind === "sync").map(([id]) => id));
+  const inStep = new Set([...lastChoice.show].filter(([, sh]) => sh.kind === "sync" && Math.abs(sh.t - lastChoice.T!) <= SAME_T_EPS).map(([id]) => id));
   const pick = (maxT: number) => chooseCommonT(buffers, prevT, undefined, maxT, inStep);
+  const common = () => {
+    const c = plan.paced ? pacer.choose({ now: now(), refreshMs, prevT, maxT: cap, pick, readyMs: (x) => readyMs(x, drawable) }) : pick(cap);
+    return plan.dimByArrival ? dimByArrival(c, separateTiles(drawable), now()) : c;
+  };
   const choice =
     plan.paused && !unfrozen
       ? (acquired ?? lastChoice)
       : plan.separate
         ? separate.choose({ tiles: separateTiles(drawable), prev: lastChoice, now: now(), refreshMs, paced: plan.paced === true })
-        : plan.paced
-        ? pacer.choose({ now: now(), refreshMs, prevT, maxT: cap, pick, readyMs: (c) => readyMs(c, drawable) })
-        : pick(cap);
+        : common();
   if (resuming) {
     // Back from hidden: the picture holds until every region has a frame at one
     // t (the mode switch's rule), then the live image fades in over it.

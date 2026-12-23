@@ -474,8 +474,12 @@ export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
   });
   const n = plan.direct.length;
   const quality = phonesQuality(n, inp.budgetBps ?? PHONES_LINK.startBps);
+  // Stitched (no zoom, none opened), the phones are one picture and keep the common t.
+  const stitched = inp.layout.eased === 0;
   return {
     ...plan,
+    separate: !stitched,
+    dimByArrival: stitched,
     direct: plan.direct.map((d) => ({ ...d, url: d.url === null ? null : frameSocketUrl(d.url, d.height, quality) })),
     estimatedBps: n * phoneBitrate(quality),
     bestBps: n * phoneBitrate("std"),

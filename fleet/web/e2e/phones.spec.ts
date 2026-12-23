@@ -57,6 +57,24 @@ test("shows the four phones seamless: one picture, every phone drawn at the comm
   expect(shot.pixels.some((px) => px[0] + px[1] + px[2] > 60)).toBe(true);
 });
 
+test("the seamless phones are drawn at one t when one phone's frames arrive late", async ({ page }) => {
+  await admin("/mock/fault", { cadence: { "phone-2": "late" } });
+  try {
+    await openPhones(page);
+    await expect
+      .poll(
+        async () => {
+          const shown = await page.evaluate(async () => Object.values((await window.__phones!.client.capture([])).shown));
+          return shown.length === 4 && new Set(shown).size === 1 && shown[0]!.startsWith("sync@");
+        },
+        { timeout: 45_000, intervals: [100], message: "all four phones show one t" },
+      )
+      .toBe(true);
+  } finally {
+    await admin("/mock/fault", { cadence: { "phone-2": "moving" } });
+  }
+});
+
 test("a phone whose screen stands still beside moving ones is drawn at full brightness", async ({ page }) => {
   // A standing phone repeats one stamped picture once a second (#2937).
   await openPhones(page);
