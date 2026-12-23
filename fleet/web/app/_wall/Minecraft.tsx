@@ -526,10 +526,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         if (!d || d.id !== id) return;
         if (d.driver.observeStatus(players, t) !== null) setSamples([...d.driver.samples]);
       },
-      delta: (id, t, columns) => {
+      delta: (id, t, columns, tells) => {
         const d = driverRef.current;
         if (!d || d.id !== id) return;
-        if (d.driver.observeDelta(t, columns) !== null) setSamples([...d.driver.samples]);
+        if (d.driver.observeDelta(t, columns, tells) !== null) setSamples([...d.driver.samples]);
       },
       ack: (id, ack) => {
         const d = driverRef.current;
@@ -565,8 +565,11 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
       const d = driverRef.current;
       if (!d) return;
       const t = localNow();
-      if (down) d.driver.press(inp, t);
-      else d.driver.release(inp, t);
+      if (down) {
+        d.driver.press(inp, t);
+        // what the last action missed is not what this key does
+        setMissed(null);
+      } else d.driver.release(inp, t);
       pump();
     },
     [pump],

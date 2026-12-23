@@ -1034,7 +1034,7 @@ export class MockMinecraft {
         }
         v = { ws, viewer, sent: [] };
         s.sockets.add(v);
-        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null }));
+        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null, actions: true }));
         ws.send(this.mapOf(s));
         ws.send(this.status(s, this.host.now()));
         return;

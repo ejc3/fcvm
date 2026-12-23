@@ -74,27 +74,32 @@ impl DriveMsg {
 pub enum Outcome {
     /// Its block changed, and so did what the map holds of that column.
     Changed,
-    /// Its block changed under a top block the map draws instead.
+    /// Its block changed and the map holds no trace of it: the block is under the column's top
+    /// one, outside the map, or above the heights the map tells apart (`Cell`).
     Hidden,
-    /// Its block is what it was `ACTION_WAIT_MS` after.
+    /// The server gave no new state for its block within `ACTION_WAIT_MS`.
     Unchanged,
     /// The bot looked at no block within its reach.
     OutOfReach,
 }
 
-/// A place or a dig has this long to change its block: the server answers within a tick or two.
+/// How long an action waits for the server to name a new state for its block. The client's own
+/// world is no evidence before that: it shows a dug block gone at once and puts it back when the
+/// server refuses the dig.
 pub const ACTION_WAIT_MS: u64 = 1_000;
 
 pub fn action_message(seq: u64, action: Action, result: Outcome) -> serde_json::Value {
     serde_json::json!({"type": "action", "seq": seq, "action": action, "result": result})
 }
 
-/// A block an action may change: what it was, and what the map held of its column.
+/// A block an action may change: what it was, what the map held of its column, and the state the
+/// server has given for it since.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Aim {
     pub pos: BlockPos,
     pub was: Option<BlockState>,
     pub shown: Option<(Cell, Cell)>,
+    pub said: Option<BlockState>,
 }
 
 /// An action sent to the server, until its outcome is known.
@@ -104,22 +109,6 @@ pub struct Watch {
     pub action: Action,
     pub until: u64,
     pub aims: Vec<Aim>,
-}
-
-impl Watch {
-    /// The outcome at `now`, once there is one, from the world's blocks and the map's columns.
-    pub fn outcome(
-        &self,
-        now: u64,
-        block: impl Fn(BlockPos) -> Option<BlockState>,
-        shown: impl Fn(BlockPos) -> Option<(Cell, Cell)>,
-    ) -> Option<Outcome> {
-        match self.aims.iter().find(|a| block(a.pos) != a.was) {
-            Some(a) if shown(a.pos) != a.shown => Some(Outcome::Changed),
-            Some(_) => Some(Outcome::Hidden),
-            None => (now > self.until).then_some(Outcome::Unchanged),
-        }
-    }
 }
 
 /// What the driven bot does now.
@@ -174,10 +163,75 @@ impl Drive {
         Ok(())
     }
 
+    /// Whether a viewer holds the tile at `now`: not after the borrow's end.
+    pub fn driving(&self, now: u64) -> bool {
+        self.driver.is_some() && self.driver_until.is_none_or(|u| now <= u)
+    }
+
+    /// Wait for an action's outcome. A block another action still waits on starts from what that
+    /// one started from: the client's world may hold only its guess.
+    pub fn watch(&mut self, mut w: Watch) {
+        let before = |pos| {
+            let mut waiting = self.watching.iter().rev().flat_map(|w| &w.aims);
+            waiting.find(|a| a.pos == pos).cloned()
+        };
+        for a in &mut w.aims {
+            *a = before(a.pos).unwrap_or_else(|| a.clone());
+        }
+        self.watching.push(w);
+    }
+
+    /// The server gave `state` for the block at `pos`.
+    pub fn server_said(&mut self, pos: BlockPos, state: BlockState) {
+        for a in self.watching.iter_mut().flat_map(|w| &mut w.aims) {
+            if a.pos == pos {
+                a.said = Some(state);
+            }
+        }
+    }
+
+    /// The actions whose outcome is known at `now`, oldest first, from the server's states, the
+    /// client's blocks (which hold a state a moment after the server gave it) and the map's
+    /// columns. One change answers one action: the others waiting on that block start from what
+    /// it is now. A change another bot makes to that very block meanwhile is taken for the
+    /// action's, because the server does not say whose a change is.
+    pub fn settle(
+        &mut self,
+        now: u64,
+        block: impl Fn(BlockPos) -> Option<BlockState>,
+        shown: impl Fn(BlockPos) -> Option<(Cell, Cell)>,
+    ) -> Vec<(u64, Action, Outcome)> {
+        let mut told = Vec::new();
+        let mut spent: Vec<(BlockPos, Option<BlockState>)> = Vec::new();
+        for mut w in std::mem::take(&mut self.watching) {
+            let late = now > w.until;
+            for a in &mut w.aims {
+                if let Some(&(_, is)) = spent.iter().find(|s| s.0 == a.pos) {
+                    (a.was, a.shown) = (is, shown(a.pos));
+                }
+            }
+            let changed = w
+                .aims
+                .iter()
+                .find(|a| a.said.is_some() && a.said != a.was && (late || block(a.pos) == a.said));
+            let outcome = match changed {
+                Some(a) if shown(a.pos) != a.shown => Outcome::Changed,
+                Some(_) => Outcome::Hidden,
+                None if late => Outcome::Unchanged,
+                None => {
+                    self.watching.push(w);
+                    continue;
+                }
+            };
+            spent.extend(changed.map(|a| (a.pos, a.said)));
+            told.push((w.seq, w.action, outcome));
+        }
+        told
+    }
+
     /// The keys held at `now`: none once the lease ran out or nobody drives.
     pub fn held(&self, now: u64) -> &[Key] {
-        if self.driver.is_some() && now <= self.until && self.driver_until.is_none_or(|u| now <= u)
-        {
+        if self.driving(now) && now <= self.until {
             &self.keys
         } else {
             &[]
@@ -253,6 +307,7 @@ mod tests {
         d.take("v-1", &msg(1, &[Key::Forward]), 4_500).unwrap();
         assert_eq!(d.held(4_900), &[Key::Forward]);
         assert!(d.held(5_001).is_empty(), "keys held past the borrow's end");
+        assert!(d.driving(5_000) && !d.driving(5_001));
         assert_eq!(
             d.take("v-1", &msg(2, &[Key::Forward]), 5_001),
             Err("the borrow has ended".to_string())

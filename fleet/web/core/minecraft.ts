@@ -187,7 +187,7 @@ export interface McPlayer {
 }
 
 export type ViewMsg =
-  | { type: "hello"; tile: string; generation: number; viewer: string | null; materials: string[]; bots: number; bot_names: string[]; driver: string | null }
+  | { type: "hello"; tile: string; generation: number; viewer: string | null; materials: string[]; bots: number; bot_names: string[]; driver: string | null; actions: boolean }
   | { type: "map"; seq: number; region: McRegion; cells: Uint8Array; ground?: Uint8Array | null }
   | { type: "delta"; seq: number; cells: [number, number, number][]; ground?: [number, number, number][] }
   | { type: "status"; t: number; tps: number | null; players: McPlayer[]; drive: { seq: number; moved_at: number } | null; day_time: number | null }
@@ -278,6 +278,7 @@ export function parseViewMsg(text: string): ViewMsg | null {
         bots: n(v, "bots", w),
         bot_names: names,
         driver: sOrNull(v, "driver", w),
+        actions: v["actions"] === true,
       };
     }
     case "map": {
@@ -601,14 +602,13 @@ export class Driver {
   private seq = 0;
   private lastSentAt = Number.NEGATIVE_INFINITY;
   private dirty = false;
-  private actions: DriveAction[] = [];
+  /** Places and digs not yet sent, with when each was pressed. */
+  private actions: { action: DriveAction; at: number }[] = [];
   yaw = 0;
   private yawKnown = false;
   /** The driven bot as the last status showed it. */
   private last: McPlayer | null = null;
-  private pending: { at: number; kind: "move" | "action"; base: McPlayer | null; seq: number | null } | null = null;
-  /** The tile says what each action did, so a changed column near the bot is no longer taken for it. */
-  private told = false;
+  private pending: { at: number; kind: "move"; base: McPlayer | null } | { at: number; kind: "action"; seq: number } | null = null;
   private pressedAt = Number.NEGATIVE_INFINITY;
   /** Key to first visible change, ms, oldest first. */
   readonly samples: number[] = [];
@@ -622,18 +622,21 @@ export class Driver {
     return this.held.size > 0 || this.turn.left || this.turn.right;
   }
 
+  /** A key is being timed: another does not restart the clock. */
+  private timing(now: number): boolean {
+    return this.pending !== null && now - this.pending.at < FIRST_CHANGE_GIVE_UP_MS;
+  }
+
   private measure(input: DriveInput, now: number): void {
-    if (this.pending !== null && now - this.pending.at < FIRST_CHANGE_GIVE_UP_MS) return;
-    if (input === "sprint") return;
-    this.pending = { at: now, kind: input === "place" || input === "dig" ? "action" : "move", base: this.last, seq: null };
+    if (this.timing(now) || input === "sprint") return;
+    this.pending = { at: now, kind: "move", base: this.last };
   }
 
   /** A key or button went down. Returns whether it is one the take-over uses. */
   press(input: DriveInput, now: number): boolean {
     this.pressedAt = now;
     if (input === "place" || input === "dig") {
-      this.actions.push(input);
-      this.measure(input, now);
+      this.actions.push({ action: input, at: now });
       return true;
     }
     if (input === "turn_left" || input === "turn_right") {
@@ -653,7 +656,9 @@ export class Driver {
     return true;
   }
 
+  /** A key or button came up. A held jump lands, and a turn ends, a moment after: `answering`. */
   release(input: DriveInput, now: number): void {
+    if (input === "turn_left" ? this.turn.left : input === "turn_right" ? this.turn.right : isKey(input) && this.held.has(input)) this.pressedAt = now;
     if (input === "turn_left" || input === "turn_right") {
       this.integrate(now);
       this.turn[input === "turn_left" ? "left" : "right"] = false;
@@ -700,13 +705,14 @@ export class Driver {
     if (!this.dirty && this.actions.length === 0 && !heartbeat) return null;
     this.lastSentAt = now;
     this.dirty = false;
-    const action = this.actions.shift() ?? null;
+    const next = this.actions.shift() ?? null;
     const seq = ++this.seq;
-    if (action !== null && this.pending?.kind === "action") this.pending.seq ??= seq;
-    return { type: "drive", seq, keys: this.keys(), yaw: Math.round(this.yaw * 10) / 10, pitch: DRIVE_PITCH, action };
+    // Timed from its press, by the message that carries it.
+    if (next !== null && !this.timing(now)) this.pending = { at: next.at, kind: "action", seq };
+    return { type: "drive", seq, keys: this.keys(), yaw: Math.round(this.yaw * 10) / 10, pitch: DRIVE_PITCH, action: next?.action ?? null };
   }
 
-  /** Whether the view owes the viewer an answer: a key is held, or one was pressed a moment ago. */
+  /** Whether the view owes the viewer an answer: a key is held, or one was pressed or let go a moment ago. */
   answering(now: number): boolean {
     return this.active() || now - this.pressedAt < ANSWER_MS;
   }
@@ -750,12 +756,12 @@ export class Driver {
 
   /**
    * A delta arrived at `now`: the first change of a place or a dig when one of its columns is
-   * within reach of the driven bot. Another bot's tower elsewhere on the map is not it. Only for
-   * a tile that does not say what an action did (`observeAction`).
+   * within reach of the driven bot. Another bot's tower elsewhere on the map is not it. Not for a
+   * tile that `tells` what each action did (its hello says so): `observeAction` is its word.
    */
-  observeDelta(now: number, columns: readonly { x: number; z: number }[]): number | null {
+  observeDelta(now: number, columns: readonly { x: number; z: number }[], tells: boolean): number | null {
     const m = this.pending;
-    if (m === null || m.kind !== "action" || this.told) return null;
+    if (tells || m === null || m.kind !== "action") return null;
     if (now - m.at > FIRST_CHANGE_GIVE_UP_MS) {
       this.pending = null;
       return null;
@@ -771,7 +777,6 @@ export class Driver {
    * change on the map ends the measurement; anything else ends it with no sample.
    */
   observeAction(m: { seq: number; result: string }, now: number): number | null {
-    this.told = true;
     if (this.pending?.kind !== "action" || this.pending.seq !== m.seq) return null;
     if (m.result === "changed") return this.finish(now);
     this.pending = null;
@@ -801,7 +806,7 @@ export function missedText(m: { action: DriveAction; result: string }): string |
     case "unchanged":
       return dig ? "The block did not break." : "The block was not placed.";
     case "hidden":
-      return dig ? "Broke a block below the top one, which the map does not show." : "Placed a block below the top one, which the map does not show.";
+      return dig ? "Broke a block the map does not show." : "Placed a block the map does not show.";
     default:
       return null;
   }

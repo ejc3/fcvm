@@ -263,6 +263,8 @@ async fn view_socket(app: App, mut socket: WebSocket) {
             "materials": crate::palette::MATERIALS.to_vec(), "bots": tile.cfg.bots,
             "bot_names": (0..tile.cfg.bots).map(|n| crate::bots::name(tile, n)).collect::<Vec<_>>(),
             "driver": s.driver,
+            // This tile sends an `action` message for each place and dig.
+            "actions": true,
         })
     };
     let map = tile
@@ -501,6 +503,8 @@ mod tests {
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["viewer"], "v-1");
         assert_eq!(hello["tile"], "mc-1");
+        // the page times its first action by the tile's word, not by a nearby change
+        assert_eq!(hello["actions"], true);
     }
 
     /// Anyone may read `/health`: it names no viewer.

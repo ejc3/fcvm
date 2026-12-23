@@ -37,7 +37,8 @@ describe("a tile's delta, as the page is told of it", () => {
   it("names the columns that changed, a ground-only change too, and no column that did not", () => {
     const tiles = new McTiles();
     const told: { x: number; z: number }[][] = [];
-    tiles.events = { status: () => {}, ack: () => {}, action: () => {}, delta: (_id, _at, columns) => told.push([...columns]) };
+    const tells: boolean[] = [];
+    tiles.events = { status: () => {}, ack: () => {}, action: () => {}, delta: (_id, _at, columns, says) => (told.push([...columns]), tells.push(says)) };
     tiles.sync([{ id: "mc:1", socket: { url: "wss://tile.example.test/view", first: "{}", key: "k" } }]);
     const ws = FakeSocket.last!;
     ws.onopen!();
@@ -50,6 +51,10 @@ describe("a tile's delta, as the page is told of it", () => {
     // column 2's top changes; column 6 is sent as it already is, and index 99 is outside the grid: one column
     ws.say({ type: "delta", seq: 3, cells: [[2, 7, 65], [6, 1, 64], [99, 7, 65]] });
     expect(told[1]).toEqual([{ x: -6, z: -8 }]);
+    // a tile that says in its hello that it tells what each action did
+    ws.say({ type: "hello", tile: "mc-1", generation: 1, viewer: "v-1", materials: [], bots: 1, bot_names: ["b"], driver: null, actions: true });
+    ws.say({ type: "delta", seq: 4, cells: [[2, 7, 66]] });
+    expect(tells).toEqual([false, false, true]);
     tiles.sync([]);
   });
 });

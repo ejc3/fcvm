@@ -116,8 +116,9 @@ fcvm's lockfile.
   held, where the bot looks and at most one action (place or break); the keys are a lease that
   ends 1 s after the last message, so a lost key-up never leaves a bot walking. No message
   carries text or a command. The tile says what each place or break did (the `action` message),
-  and the panel says so when the map shows no change for it: nothing in reach, a block that did
-  not change within 1 s, or one under the top block the map draws.
+  and the panel says so when the map shows no change for it: nothing in reach, a block the
+  server gave no new state for within 1 s, or one the map does not show (under the column's top
+  block, outside the map or above y 191).
 
 ## The wall mode
 
@@ -391,7 +392,7 @@ guard; pure and unit-tested) and `fleet/web/app/_wall/minecraft-gl.ts` and `mine
   "Reduced detail" on its tile, and a coarse column is outlined when any column it stands for
   differs from the fork's source, so the outline agrees with the count. Whatever the level,
   the squares round the viewer's own bot (two each way) are drawn block for block, and while the
-  viewer holds a key, and for 1.5 s after the last one, the page draws up to 10 times a second,
+  viewer holds a key, and for 1.5 s after it is let go, the page draws up to 10 times a second,
   so what they place or break shows when the tile sends it; with reduced motion it is up to 4
   times a second. After 20 s of frames
   that keep up with the display (done by its next tick, whatever its rate) the page tries one

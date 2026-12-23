@@ -505,6 +505,9 @@ test("at reduced detail the view keeps the driving pace while its viewer acts, a
     await expect(page.getByTestId("mc-missed")).toHaveText("Nothing in reach to break.");
     await expect(page.getByTestId("mc-first-change")).toHaveText(/\(1 key\)$/);
     await shot("missed");
+    // the next key, whatever it is, clears it (sprint is not timed, so the dig below is)
+    await act("ShiftLeft", "sprint");
+    await expect(page.getByTestId("mc-missed")).toHaveCount(0);
   } finally {
     await admin("/mock/minecraft", { out_of_reach: false });
   }

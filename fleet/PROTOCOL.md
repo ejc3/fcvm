@@ -4455,7 +4455,9 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
   run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Then the
   tile sends text messages:
   - `{"type": "hello", "tile": "mc-2", "generation": 7, "viewer": "v-12", "materials": [...48
-    names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null}`
+    names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null, "actions": true}`.
+    `actions`: this tile sends an `action` message for each place and dig. Without it the page
+    takes the first change near the driven bot for the action's.
   - `{"type": "map", "seq": 41, "region": {"x0", "z0", "w", "h"}, "cells": "<base64>"}`: every
     column, row by row (z then x), two bytes each: its top block's material (an index into
     `materials`) and its height (`y + 64`, held to 0..255). Sent on connect, when the region
@@ -4482,9 +4484,15 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     "reason": "..."}`, for each drive message.
   - `{"type": "action", "seq": 12, "action": "place" | "dig", "result": "changed" | "hidden" |
     "unchanged" | "out_of_reach"}`: what the action of drive message `seq` did, once it is known
-    and after the delta that shows it. `hidden`: a block changed in a column whose map entry did
-    not; `unchanged`: no block changed within 1 s; `out_of_reach`: the bot looked at no block in
-    reach. The page ends the key's time on `changed` and says the others in its panel.
+    and after the delta that shows it. It goes by the state the server gives for the action's
+    block (a block update), not by the client's own world, where a dug block is gone before the
+    server answers and comes back when it refuses: a `delta` can show that for a moment.
+    `changed`: the server gave the block a new state and the map's entry for its column changed;
+    `hidden`: a new state, and the entry did not change (a block under the top one, outside the
+    region, or above y 191); `unchanged`: no new state within 1 s; `out_of_reach`: the bot looked
+    at no block in reach. One change answers one action. The server does not say who made a
+    change, so another bot's on that very block in that second counts as the action's. The page
+    ends the key's time on `changed` and says the others in its panel until the next key.
 
   The page sends drive messages: `{"type": "drive", "seq": 12, "keys": ["forward", "left",
   "jump", "sprint", "back", "right"], "yaw": 90.0, "pitch": 45.0, "action": "place" | "dig" |
