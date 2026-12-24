@@ -2069,7 +2069,7 @@ test("asleep, the still under the video is its first frame, with or without a co
   await expect(still).toHaveAttribute("src", /\/poster\.jpg$/);
 });
 
-test("a rendered video is badged pre-rendered, and the tier follows the picture's size", async ({ page }) => {
+test("a rendered video is badged pre-rendered, and the tier follows the picture's size", { tag: "@engines" }, async ({ page }) => {
   const at = Date.UTC(2026, 11, 24, 12, 0);
   const mp4 = { src: "wall-reel.mp4", type: 'video/mp4; codecs="avc1.42c01f"' };
   const webm = { src: "wall-reel.webm", type: 'video/webm; codecs="vp09.00.31.08"' };

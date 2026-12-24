@@ -67,7 +67,7 @@ e2e/       Playwright tests against the mock (Chromium; a tagged subset in WebKi
 scripts/   dev-mock.ts (run the page on the mock), measure.ts (decode and draw cost),
            slow-link.ts (tiles after a race over a throttled link), coordinator-fixture.ts
            (the coordinator's snapshot states for the contract tests), worker-smoke.sh and
-           media-check.ts (the deploy checks below), record-reel.ts (the asleep recording)
+           media-check.ts (the deploy checks below)
 worker.ts  the Worker entry: OpenNext, plus the coordinator forwarding on staging
 ```
 
@@ -345,11 +345,10 @@ once the GPUs are awake, and the scores keep their last numbers, labelled with t
 were measured. Once the fleet is awake and every region of the live image has a frame, the
 recording fades out over it, so nothing blank is shown. The page reads the media from
 `FLEET_MEDIA_URL` (default `/media` on its own origin, the Worker's static assets); the mock
-serves a generated test clip. The reel in `public/media` is 26 s at 1280x720
-(`wall-reel.json`, `scripts/record-reel.ts`): the staging wall's image alone, since the page
-draws its overlays over the reel. `node scripts/record-reel.ts` redoes it by hand; it hides the
-selectors listed in `scripts/reel-overlays.ts`, which `core/test/reel-overlays.test.ts` pins
-against the components in `app/_wall`, so a new overlay has to be added there.
+serves a generated test clip. The video in `public/media` is a 21.2 s loop of four camera moves
+over the wall's world, drawn ahead of time by the wall's own renderer at 3840x2160 and 128
+samples a pixel, with no clock or words in it. `fleet/tools/render-reel.sh` makes it from
+`fleet/media/shots`.
 
 **The video's sizes.** `wall-reel.json`, every field required:
 
