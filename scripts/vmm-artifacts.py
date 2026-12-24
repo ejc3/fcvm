@@ -2,11 +2,17 @@
 """Publish the VMM builds `fcvm setup --vmm-artifacts` wrote, and record their digests.
 
 usage:
-  vmm-artifacts.py publish <dir>             each <dir>/**/manifest.json entry becomes the asset of
+  vmm-artifacts.py publish <dir> <config>    each <dir>/**/manifest.json entry becomes the asset of
                                              release vmm-<name without .bin>; a release that exists
-                                             must already hold the same bytes, or this fails
+                                             is never changed (see below)
   vmm-artifacts.py record <dir> <config>     rewrite <config>'s [[vmm_artifacts.files]] entries to
                                              the manifests' entries (src/setup/vmm_artifacts.rs)
+
+A release that exists must hold the same bytes, or the build <config> pins under that name. A
+name covers the sources and the toolchain, not the Ubuntu packages a build installs, so a package
+update can change a rebuild's bytes: new kernel headers moved two line numbers in crun's debug
+info (#2963). `publish` then puts the pinned build in the rebuild's place in <dir>, which is what
+`record` reads. Other bytes that <config> does not pin are refused.
 
 `publish` needs gh with a token that may create releases. `record` changes nothing else in the
 config: the entries sit right after the [vmm_artifacts] table's own keys.
@@ -15,8 +21,11 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 FIELDS = ("name", "commit", "arch", "libc", "sha256")
 
@@ -71,7 +80,20 @@ def gh(*args, check=True):
     return subprocess.run(["gh", *args], check=check, capture_output=True, text=True)
 
 
-def publish(entries):
+def pinned(config):
+    """The digest of each [[vmm_artifacts.files]] entry of `config`, by name."""
+    return {f["name"]: f["sha256"] for f in tomllib.loads(config)["vmm_artifacts"].get("files", [])}
+
+
+def replace_build(entry, path, published, sha256):
+    """Make the build at `path`, and its manifest entry, the published one."""
+    shutil.copyfile(published, path)
+    manifest = path.parent / "manifest.json"
+    listed = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps([{**e, "sha256": sha256} if e == entry else e for e in listed]))
+
+
+def publish(entries, pins):
     for name, (entry, path) in sorted(entries.items()):
         tag = "vmm-" + name.removesuffix(".bin")
         view = gh("release", "view", tag, "--json", "assets", check=False)
@@ -79,12 +101,18 @@ def publish(entries):
             assets = [a["name"] for a in json.loads(view.stdout)["assets"]]
             if name not in assets:
                 raise SystemExit(f"release {tag} exists without {name}: refusing to add to it")
-            download = pathlib.Path("/tmp") / f"{tag}-published"
-            download.mkdir(exist_ok=True)
-            gh("release", "download", tag, "-p", name, "-D", str(download), "--clobber")
-            got = hashlib.sha256((download / name).read_bytes()).hexdigest()
-            if got != entry["sha256"]:
-                raise SystemExit(f"release {tag} holds {name} with sha256 {got}, this build is {entry['sha256']}")
+            with tempfile.TemporaryDirectory() as download:
+                published = pathlib.Path(download) / name
+                gh("release", "download", tag, "-p", name, "-D", download)
+                got = hashlib.sha256(published.read_bytes()).hexdigest()
+                if got != entry["sha256"]:
+                    if got != pins.get(name):
+                        raise SystemExit(f"release {tag} holds {name} with sha256 {got}, this build is {entry['sha256']}")
+                    replace_build(entry, path, published, got)
+                    # an annotation on the run: a rebuild no longer gives the published bytes
+                    print(f"::warning::{tag}: kept the published build the config pins ({got});"
+                          f" this rebuild has other bytes ({entry['sha256']})")
+                    continue
             print(f"{tag}: already published with this digest")
             continue
         if "release not found" not in (view.stderr + view.stdout).lower():
@@ -95,8 +123,8 @@ def publish(entries):
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "publish":
-        publish(manifests(argv[2]))
+    if len(argv) == 4 and argv[1] == "publish":
+        publish(manifests(argv[2]), pinned(pathlib.Path(argv[3]).read_text()))
     elif len(argv) == 4 and argv[1] == "record":
         config = pathlib.Path(argv[3])
         entries = {name: entry for name, (entry, _) in manifests(argv[2]).items()}
