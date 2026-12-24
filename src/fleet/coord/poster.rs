@@ -8,8 +8,12 @@
 //! the first frame at or after that scene time, places each part at its spot in the whole
 //! image and encodes one JPEG. Every stream draws the same frame times, so the parts are one
 //! frame; the camera moves slowly at a stop, so a part that skipped that frame and gave the
-//! next one is off by one frame of a slow move. A stop whose capture does not finish before
-//! the flight starts keeps the previous poster.
+//! next one is off by one frame of a slow move. A source that fails is read once more.
+//!
+//! The poster is the page's first paint, so only a whole one is published. A stop keeps the
+//! previous poster when a place of the wall has no picture to give (its tile is lent, not
+//! running or dark: [`Plan::missing`]), when a source fails twice, when the parts leave part
+//! of the image uncovered, or when the capture does not finish before the flight starts.
 //!
 //! A stop that gets no capture says why (`poster skipped`), once each time the reason
 //! changes ([`Skips`]): every skip was silent while the poster had no source on any deployed
@@ -94,6 +98,9 @@ pub struct Plan {
     /// Frame WebSockets reachable from the coordinator: each region's aggregator, or the
     /// tile renderers of a region with none ([`tile_source`]).
     pub sources: Vec<String>,
+    /// Places of the wall with no picture: tiles lent or not running, and dark places. An
+    /// aggregator draws these black inside its own region, so they are counted here.
+    pub missing: usize,
     /// A direct token each source is sent as its first message, when the coordinator holds
     /// admission keys (never in the URL).
     pub admit: Option<String>,
@@ -280,8 +287,16 @@ pub async fn compose(
     codec: &dyn Codec,
     at: f64,
 ) -> Result<Picture> {
-    let grabs =
-        futures_util::future::join_all(sources.iter().map(|u| grab(u, admit, codec, at))).await;
+    let grabs = futures_util::future::join_all(sources.iter().map(|u| async move {
+        match grab(u, admit, codec, at).await {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                tracing::info!(url = %u, error = %format!("{e:#}"), "poster: reading a region again");
+                grab(u, admit, codec, at).await
+            }
+        }
+    }))
+    .await;
     let mut parts = Vec::new();
     for (u, g) in sources.iter().zip(grabs) {
         match g {
@@ -290,6 +305,10 @@ pub async fn compose(
                 tracing::info!(url = %u, error = %format!("{e:#}"), "poster: a region is missing")
             }
         }
+    }
+    let failed = sources.len() - parts.len();
+    if failed > 0 {
+        bail!("{failed} of {} regions are missing", sources.len());
     }
     assemble(&parts)
 }
@@ -319,10 +338,45 @@ fn assemble(parts: &[(Header, Picture)]) -> Result<Picture> {
         height: fh,
     };
     let mut canvas = Picture::filled(fw, fh, BLACK);
+    // What the parts draw: the same blits, of white pictures on a zero canvas.
+    let mut drawn = Picture::filled(fw, fh, [0; 3]);
     for (h, pic) in parts {
         blit(&mut canvas, &g, h, pic);
+        let white = Picture::filled(pic.width, pic.height, [255; 3]);
+        blit(&mut drawn, &g, h, &white);
+    }
+    let luma = &drawn.data[..fw as usize * fh as usize];
+    if has_hole(luma, fw as usize) {
+        bail!("the parts do not cover the whole image");
     }
     Ok(canvas)
+}
+
+/// The widest gap between neighbouring parts that is rounding: each renderer rounds its
+/// edges in its own grid, so two of them can miss each other by a few lines. A missing tile
+/// is far larger.
+const SEAM: u16 = 4;
+
+/// Whether some square wider than [`SEAM`] has no pixel drawn (zero in `luma`).
+fn has_hole(luma: &[u8], width: usize) -> bool {
+    // `side[x]`: the largest undrawn square ending at this row's pixel `x`.
+    let mut side = vec![0u16; width + 1];
+    for row in luma.chunks_exact(width) {
+        let mut diagonal = 0;
+        for (x, &v) in row.iter().enumerate() {
+            let above = side[x + 1];
+            side[x + 1] = if v == 0 {
+                above.min(side[x]).min(diagonal) + 1
+            } else {
+                0
+            };
+            if side[x + 1] > SEAM {
+                return true;
+            }
+            diagonal = above;
+        }
+    }
+    false
 }
 
 /// Take one poster per stop, for as long as the coordinator runs.
@@ -348,6 +402,14 @@ pub async fn run(
         let key = (plan.step, plan.arrive_t.to_bits());
         // A stop already handled logged its outcome or its skip.
         if done == Some(key) {
+            continue;
+        }
+        // Not marked done: a place that fills while the stop holds is captured.
+        if plan.missing > 0 {
+            skips.say(format!(
+                "{} regions are missing: lent, not running or dark",
+                plan.missing
+            ));
             continue;
         }
         if plan.sources.is_empty() {
@@ -380,7 +442,7 @@ pub async fn run(
         .await;
         // A tile lent during the capture drew its visitor's private camera into what was read.
         let unchanged = match handle.poster_plan().await {
-            Some(p) => p.lent == plan.lent,
+            Some(p) => p.lent == plan.lent && p.missing == 0,
             None => false,
         };
         match r {
@@ -481,6 +543,27 @@ mod tests {
             .filter(|&&y| y == BLACK[0])
             .count();
         assert_eq!(black, 0, "pixels of the poster no tile covers");
+    }
+
+    #[test]
+    fn parts_that_leave_a_region_uncovered_are_no_poster() {
+        let top = part(1920, 1080, 0, 1920, 540, 100);
+        assert!(
+            assemble(std::slice::from_ref(&top)).is_err(),
+            "half the poster is uncovered"
+        );
+        // One tile of eight columns missing from the bottom half.
+        let bottom = part(1920, 1080, 540, 1680, 540, 200);
+        assert!(assemble(&[top, bottom]).is_err(), "a corner is uncovered");
+    }
+
+    #[test]
+    fn a_rounding_seam_is_not_a_hole() {
+        let parts = vec![
+            part(1920, 1080, 0, 1920, 539, 100),
+            part(1920, 1080, 540, 1918, 540, 200),
+        ];
+        assemble(&parts).expect("a line and two columns are rounding");
     }
 
     #[test]

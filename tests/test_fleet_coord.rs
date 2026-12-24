@@ -2745,8 +2745,10 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
     let blue = [32, 240, 118];
     let host_agg = fake_aggregate(epoch, 0, red).await;
     let ec2_agg = fake_aggregate(epoch, 4, blue).await;
-    // One EC2 tile, so the EC2 side has its half of the image and its aggregator a region.
+    // One EC2 tile, so the EC2 side has its half of the image and its aggregator a region,
+    // and one fcvm place, so the layout has no dark place.
     let config = Config {
+        fcvm_tiles: 1,
         ec2_max: 1,
         ..Config::default()
     };
@@ -3008,8 +3010,9 @@ async fn the_poster_reads_the_tiles_when_no_aggregator_runs() {
 }
 
 /// A tile lent to a visitor during a capture draws that visitor's private camera, which
-/// must not reach the public poster: the capture is thrown away and the next stop's is
-/// published. The renderers hold their frames until the claim has committed, so the claim
+/// must not reach the public poster: the capture is thrown away. Later stops get none while
+/// the tile is lent (it would be black), and the first stop after it is back does. The
+/// renderers hold their frames until the claim has committed, so the claim
 /// lands between the poster's subscription and its frame.
 #[tokio::test]
 async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
@@ -3019,9 +3022,11 @@ async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
     let sending = Arc::new(AtomicBool::new(false));
     let left = fake_renderer(epoch, 0, [63, 102, 240], asked.clone(), sending.clone()).await;
     let right = fake_renderer(epoch, 4, [32, 240, 118], asked.clone(), sending.clone()).await;
+    // The claim outlasts the test unless it is released.
     let config = Config {
         max_tiles: 2,
         fcvm_tiles: 2,
+        claim_secs: 600,
         ..Config::default()
     };
     let (handle, _actor) = start(State::new(config, epoch), None, None, None, None, None);
@@ -3092,21 +3097,234 @@ async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
         .expect("a receipt");
     assert_eq!(r.outcome, fleet_core::state::Outcome::Committed, "{r:?}");
     sending.store(true, Ordering::SeqCst);
-    // A later stop's poster is the definite event; the first stop's must never appear.
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    // Once the director is two stops on, a whole stop has passed with the tile lent.
+    past_stop(&handle, first.step + 1).await;
+    assert!(
+        poster.latest().is_none(),
+        "a poster was published with a tile lent: it has a hole"
+    );
+    let released = handle
+        .apply(Event::Intent {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            id: "r1".into(),
+            name: "release_gpu".into(),
+            args: json!({}),
+            check: None,
+            secret: None,
+        })
+        .await
+        .expect("a receipt");
+    assert_eq!(
+        released.outcome,
+        fleet_core::state::Outcome::Committed,
+        "{released:?}"
+    );
+    // The claim and the return each relaunched the lent tile, so it reports its third
+    // generation; the other tile's report changes nothing.
+    for (id, url) in [("slot-1", &left), ("slot-2", &right)] {
+        agent
+            .to_coord
+            .send(AgentMsg::Slot(SlotReport {
+                id: id.into(),
+                phase: "running".into(),
+                generation: 3,
+                vm: Some(format!("fleet-{id}")),
+                frame_url: Some(url.clone()),
+                timings: BTreeMap::new(),
+                error: None,
+                retry_in_ms: None,
+                ipv6: None,
+                ipv4: None,
+                v4_port: None,
+                place: None,
+                desktop_at: None,
+                first_chunk_at: None,
+            }))
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     let still = loop {
         if let Some(s) = poster.latest() {
             break s;
         }
-        assert!(std::time::Instant::now() < deadline, "no poster after 90 s");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no poster once the tile was back"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert!(
         still.t > first_at,
-        "the stop whose capture a tile was lent during was published (t={}, that stop's capture time {first_at})",
+        "t={}, first capture {first_at}",
         still.t
     );
     drop(agent);
+}
+
+/// Waits until the director is past stop `step`.
+async fn past_stop(handle: &Handle, step: u64) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while handle.poster_plan().await.is_none_or(|p| p.step <= step) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the director did not move on");
+}
+
+/// Forwards to the stream at `url`, closing the first `refuse` connections.
+async fn refusing(url: &str, refuse: usize) -> String {
+    let upstream = url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/frames")
+        .to_string();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/frames", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        for n in 0usize.. {
+            let Ok((mut tcp, _)) = l.accept().await else {
+                return;
+            };
+            if n < refuse {
+                continue;
+            }
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(mut to) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut to).await;
+            });
+        }
+    });
+    url
+}
+
+/// Two renderers, the two halves of an 8 x 2 image.
+async fn two_halves() -> (String, String) {
+    let epoch = now_ms();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let left = fake_renderer(epoch, 0, [63, 102, 240], asked.clone(), on.clone()).await;
+    let right = fake_renderer(epoch, 4, [32, 240, 118], asked, on).await;
+    (left, right)
+}
+
+/// A source that fails twice is a region missing, so the capture is no poster.
+#[tokio::test]
+async fn a_capture_with_a_failed_source_is_no_poster() {
+    let (left, right) = two_halves().await;
+    let dead = refusing(&right, usize::MAX).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(120),
+        poster::compose(&[left, dead], None, &Raw, 0.0),
+    )
+    .await
+    .expect("compose");
+    let e = format!("{:#}", got.expect_err("a poster with a region missing"));
+    assert!(e.contains("1 of 2 regions are missing"), "{e}");
+}
+
+/// One failed stream does not cost the stop: it is read once more.
+#[tokio::test]
+async fn a_source_that_fails_once_is_read_again() {
+    let (left, right) = two_halves().await;
+    let flaky = refusing(&right, 1).await;
+    let pic = tokio::time::timeout(
+        Duration::from_secs(120),
+        poster::compose(&[left, flaky], None, &Raw, 0.0),
+    )
+    .await
+    .expect("compose")
+    .expect("a whole picture");
+    assert_eq!((pic.width, pic.height), (8, 2));
+    assert_eq!((pic.data[0], pic.data[7]), (63, 32), "both halves");
+}
+
+/// A host's aggregator draws a lent tile black inside its own region, so what the parts
+/// cover does not show the hole: the stop gets no poster for the tile being lent.
+#[tokio::test]
+async fn a_lent_tile_behind_an_aggregator_keeps_the_previous_poster() {
+    let epoch = now_ms();
+    let host_agg = fake_aggregate(epoch, 0, [63, 102, 240]).await;
+    let ec2_agg = fake_aggregate(epoch, 4, [32, 240, 118]).await;
+    let config = Config {
+        fcvm_tiles: 2,
+        ec2_max: 1,
+        claim_secs: 600,
+        ..Config::default()
+    };
+    let ec2: Arc<dyn ec2::Ec2Driver> = Arc::new(ec2::FakeEc2::new(
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+    ));
+    let (handle, _actor) = start(
+        State::new(config, epoch),
+        None,
+        Some(ec2),
+        Some(ec2_agg),
+        None,
+        None,
+    );
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
+    agent.assign().await;
+    agent
+        .to_coord
+        .send(AgentMsg::Aggregate {
+            frame_url: host_agg,
+            ipv6: None,
+            ipv4: None,
+            v4_port: None,
+        })
+        .unwrap();
+    agent.report("slot-1", "running", 1);
+    agent.report("slot-2", "running", 1);
+    let first = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match handle.poster_plan().await {
+                Some(p) if p.sources.len() == 2 => return p,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a plan with both aggregators");
+    handle
+        .apply(Event::ViewerJoined {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            returning: false,
+        })
+        .await;
+    let r = handle
+        .apply(Event::Intent {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            id: "c1".into(),
+            name: "claim_gpu".into(),
+            args: claim_args(),
+            check: None,
+            secret: Some("session-token".into()),
+        })
+        .await
+        .expect("a receipt");
+    assert_eq!(r.outcome, fleet_core::state::Outcome::Committed, "{r:?}");
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+    ));
+    past_stop(&handle, first.step).await;
+    assert!(
+        poster.latest().is_none(),
+        "a poster was published with a tile lent: it has a hole"
+    );
 }
 
 /// A cross-origin browser is refused unless its origin is configured; same-origin pages

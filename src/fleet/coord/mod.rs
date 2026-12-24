@@ -791,7 +791,7 @@ impl Actor {
                 // first), or with no published names (a local run) at the URL its agent
                 // reported, which only that host reaches. A region with no aggregator to read
                 // is read from its placed tiles, at their published IPv6 names first, as the
-                // broadcast reads them; a lent tile is left black.
+                // broadcast reads them; a lent tile is not read, and counts as missing.
                 let tile = |s: &fleet_core::state::Slot| {
                     let rect = s.rect?;
                     if s.claim.is_some() {
@@ -848,7 +848,16 @@ impl Actor {
                     .map(|s| s.id.clone())
                     .collect();
                 lent.sort();
+                let unfilled = f
+                    .slots
+                    .values()
+                    .chain(f.ec2.values())
+                    .chain(f.lambda.values())
+                    .filter(|s| s.rect.is_some())
+                    .filter(|s| s.claim.is_some() || s.observed.phase != "running")
+                    .count();
                 let plan = poster::Plan {
+                    missing: unfilled + f.fcvm_dark.len(),
                     step: d.step,
                     arrive_t: d.arrive_t,
                     hold_until_t: d.hold_until(),

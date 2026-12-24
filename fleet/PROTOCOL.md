@@ -782,12 +782,19 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A stop that gets no capture says why in the coordinator's log
+(through the `ffmpeg` CLI). A source that fails is read once more.
+
+The poster is the page's first paint, so only a whole one is published. A stop keeps the
+previous poster when a place of the wall has no picture to give (its tile is lent to a
+visitor or not running, or the place is dark; an aggregator draws these black inside its own
+region), when a source fails twice, or when the parts leave part of the image uncovered (a
+gap of up to 4 pixels between parts is rounding). Standby GPUs have no place on the wall and
+do not count. A stop that gets no capture says why in the coordinator's log
 (`poster skipped` with its `reason`), once each time the reason changes.
 Served with `Cache-Control: public, max-age=10` and `Access-Control-Allow-Origin: *` (the
 page reads it from its own origin); `404` with `no-store` until the first poster exists. A stop whose capture does not finish before the flight keeps the previous
 poster, and so does a stop while a race runs or any placed tile is starting or
-relaunching (its region would be black; claimed GPUs and dark tiles do not count). Borrowed tiles are black in it, as on the wall.
+relaunching.
 
 ### Running it
 
