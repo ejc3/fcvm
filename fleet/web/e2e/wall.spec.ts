@@ -2069,6 +2069,20 @@ test("asleep, the still under the video is its first frame, with or without a co
   await expect(still).toHaveAttribute("src", /\/poster\.jpg$/);
 });
 
+test("before the fleet's state arrives, a missing coordinator poster gives way to the video's first frame", { tag: "@engines" }, async ({ page }) => {
+  await admin("/mock/fault", { no_poster: true });
+  try {
+    // The coordinator's socket opens and never says anything.
+    await page.routeWebSocket(/\/live/, () => {});
+    await page.goto("/");
+    const still = page.getByTestId("poster");
+    await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    await expect.poll(() => still.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBe(1280);
+  } finally {
+    await admin("/mock/fault", { no_poster: false });
+  }
+});
+
 test("a rendered video is badged pre-rendered, and the tier follows the picture's size", { tag: "@engines" }, async ({ page }) => {
   const at = Date.UTC(2026, 11, 24, 12, 0);
   const mp4 = { src: "wall-reel.mp4", type: 'video/mp4; codecs="avc1.42c01f"' };

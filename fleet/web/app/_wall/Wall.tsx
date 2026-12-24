@@ -445,24 +445,25 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   viewRef.current = view;
 
   // The still under everything: the coordinator's poster, or the video's first frame while the fleet
-  // sleeps. One that does not load (a coordinator just restarted answers 404) is not shown, rather
-  // than the browser's broken-image icon.
+  // sleeps. Where the coordinator's does not load (one just restarted answers 404) the video's frame
+  // stands in. One that does not load either is not shown, rather than the browser's broken-image icon.
   const still = view.plan.poster;
-  const [failedStill, setFailedStill] = useState<string | null>(null);
+  const [failedStills, setFailedStills] = useState<readonly string[]>([]);
   // A failure holds only while that still is the one wanted: back from the video's frame, the
   // coordinator's poster is asked for again.
   const [wantedStill, setWantedStill] = useState(still);
   if (wantedStill !== still) {
     setWantedStill(still);
-    setFailedStill(null);
+    setFailedStills([]);
   }
+  const shownStill = [still, reelMeta ? reelStill(mediaUrl, reelMeta) : null].find((u) => u !== null && !failedStills.includes(u)) ?? null;
   // The server-rendered <img> can fail before React attaches onError, so also check it once
   // mounted: a finished load with no picture is a failure.
   const posterRef = useRef<HTMLImageElement>(null);
   useEffect(() => {
     const el = posterRef.current;
-    if (el && el.complete && el.naturalWidth === 0) setFailedStill(still);
-  }, [still]);
+    if (el && shownStill && el.complete && el.naturalWidth === 0) setFailedStills((f) => [...f, shownStill]);
+  }, [shownStill]);
 
   // The recording stays on screen from the moment the fleet sleeps until the live image has replaced it.
   const sleeping = view.sleep !== null;
@@ -767,12 +768,12 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
       onPointerLeave={onPointerLeave}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {still && still !== failedStill ? (
+      {shownStill ? (
         <img
           className={`poster${painted ? " gone" : ""}`}
           ref={posterRef}
-          src={still}
-          onError={(e) => setFailedStill(e.currentTarget.getAttribute("src"))}
+          src={shownStill}
+          onError={() => setFailedStills((f) => [...f, shownStill])}
           alt=""
           aria-hidden="true"
           data-testid="poster"

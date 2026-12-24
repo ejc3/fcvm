@@ -406,8 +406,9 @@ the new rectangles. A side with no GPUs gives the other the full width and says 
 live right now" (or fcvm).
 
 **First load.** The page paints the coordinator's `/poster.jpg` (the last whole image) in the
-HTML, before any script runs. The canvas then draws the same poster under every region
-without a frame yet and fades each tile in as its stream arrives.
+HTML, before any script runs, or the asleep video's first frame once that poster has failed to
+load. The canvas then draws the coordinator's poster under every region without a frame yet and
+fades each tile in as its stream arrives.
 
 **Failure states.** A VM that did not come back shows its error and when the coordinator
 retries it. A host AWS reclaimed shows its tiles as reclaimed, with a banner, while the image
