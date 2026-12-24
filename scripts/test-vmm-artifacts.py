@@ -4,9 +4,11 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("vmm_artifacts", ROOT / "scripts" / "vmm-artifacts.py")
@@ -66,6 +68,55 @@ class Manifests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit):
                 vmm.manifests(tmp)
+
+
+class Publish(unittest.TestCase):
+    """`publish` against a release that already holds the name, with gh replaced by a fake."""
+
+    name = "container-runtime-0123456789ab-aarch64.tar.xz"
+    tag = "vmm-" + name
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        self.builds = self.tmp / "builds"
+        leg = self.builds / "leg"
+        leg.mkdir(parents=True)
+        (leg / self.name).write_bytes(b"rebuilt")
+        self.rebuilt = entry(self.name, hashlib.sha256(b"rebuilt").hexdigest())
+        (leg / "manifest.json").write_text(json.dumps([self.rebuilt]))
+        self.published = entry(self.name, hashlib.sha256(b"published").hexdigest())
+
+    def publish(self, recorded):
+        config = self.tmp / "rootfs-config.toml"
+        config.write_text(vmm.record(Record.bare, {e["name"]: e for e in recorded}))
+        calls = []
+
+        def gh(*args, check=True):
+            calls.append(args[:3])
+            out = ""
+            if args[:2] == ("release", "view"):
+                out = json.dumps({"assets": [{"name": self.name}]})
+            elif args[:2] == ("release", "download"):
+                (pathlib.Path(args[args.index("-D") + 1]) / self.name).write_bytes(b"published")
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        with mock.patch.object(vmm, "gh", gh):
+            vmm.main(["vmm-artifacts.py", "publish", str(self.builds), str(config)])
+        self.assertEqual(calls, [("release", "view", self.tag), ("release", "download", self.tag)])
+        vmm.main(["vmm-artifacts.py", "record", str(self.builds), str(config)])
+        return tomllib.loads(config.read_text())["vmm_artifacts"]["files"]
+
+    def test_a_rebuild_with_other_bytes_leaves_the_build_the_config_pins(self):
+        self.assertEqual(self.publish([self.published]), [self.published])
+
+    def test_a_rebuild_with_other_bytes_is_refused_unless_the_config_pins_the_published_build(self):
+        for recorded in ([], [self.rebuilt], [entry(self.name, "0" * 64)]):
+            with self.subTest(recorded=recorded), self.assertRaises(SystemExit) as refused:
+                self.publish(recorded)
+            self.assertIn(self.published["sha256"], str(refused.exception))
+            self.assertIn(self.rebuilt["sha256"], str(refused.exception))
 
 
 if __name__ == "__main__":
