@@ -75,11 +75,12 @@ def own_messages():
 
 def describe(error):
     """Fixed text for an exception: one of this file's own messages, or an OS error's errno
-    name; None for anything else (its text could name an endpoint)."""
+    name; None for anything else (its text could name an endpoint). An SSLError's errno is
+    OpenSSL's own number, not the system's: `fixed` names its reason."""
     message = str(error)
     if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
         return message
-    if isinstance(error, OSError) and error.errno in errno.errorcode:
+    if isinstance(error, OSError) and not isinstance(error, ssl.SSLError) and error.errno in errno.errorcode:
         return errno.errorcode[error.errno]
     return None
 
