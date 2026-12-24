@@ -16,7 +16,8 @@ permissions:
 
 # The promotions' group (fleet-prod-promote.yml). This run waits for the one in progress, which can hold the
 # group for hours waiting for a quiet prod: cancel that one to roll back at once. The automatic runs waiting
-# in front end in their first job. One that someone dispatched does not: cancel it too, if it is in the way.
+# in front end in their first job, unless GitHub does not tell them which runs wait: then they go on. One that
+# someone dispatched does not end either. Cancel whichever is in the way.
 concurrency:
   group: fleet-prod-release
   cancel-in-progress: false
