@@ -20,6 +20,8 @@ function sweep(page: Page, size: number, cause_ms: number, version: number): Pro
   return page.evaluate(
     async ({ size, cause_ms, version }) => {
       const { client } = window.__potato!;
+      // The rings below are this test's own: nothing more from the coordinator.
+      client.stop();
       const frames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
       const out: { tile: number; late: string | null; problems: string[] }[] = [];
       const stageEl = document.querySelector('[data-testid="potato-stage"]')!;

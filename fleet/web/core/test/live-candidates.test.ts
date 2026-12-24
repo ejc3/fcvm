@@ -3,7 +3,7 @@ import type { AddressInfo, Socket } from "node:net";
 import { afterAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { WallClient } from "../../app/_wall/wall-client.ts";
-import { afterLiveFailure, FIRST_LIVE_TRY, LIVE_OPEN_DEADLINE_MS } from "../net.ts";
+import { afterLiveFailure, FIRST_LIVE_TRY, lastLiveOpenDeadlineMs, LIVE_OPEN_DEADLINE_MS } from "../net.ts";
 
 describe("afterLiveFailure", () => {
   it("tries the next URL at once until every URL has failed in a row", () => {
@@ -21,8 +21,8 @@ describe("afterLiveFailure", () => {
   });
 });
 
-/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers. */
-async function standIn(mode: "ok" | "refuse" | "hang"): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
+/** A /live stand-in: "ok" sends a hello, "refuse" answers the upgrade with Access's 302, "hang" never answers, "hang-once" answers from the second upgrade on, "drop-once" ends the first socket after its hello, a number answers each upgrade after that many ms. */
+async function standIn(mode: "ok" | "refuse" | "hang" | "hang-once" | "drop-once" | number): Promise<{ url: string; upgrades: () => number; close: () => Promise<void> }> {
   let upgrades = 0;
   const sockets = new Set<Socket>();
   const server: Server = createServer((_req, res) => res.writeHead(404).end());
@@ -37,8 +37,15 @@ async function standIn(mode: "ok" | "refuse" | "hang"): Promise<{ url: string; u
       socket.end("HTTP/1.1 302 Found\r\nLocation: https://team.example.test/cdn-cgi/access/login\r\nContent-Length: 0\r\n\r\n");
       return;
     }
-    if (mode === "hang") return;
-    wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: "hello", viewer: "v1" })));
+    if (mode === "hang" || (mode === "hang-once" && upgrades === 1)) return;
+    const answer = () => {
+      if (!socket.destroyed) wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.send(JSON.stringify({ type: "hello", viewer: "v1" }));
+        if (mode === "drop-once" && upgrades === 1) ws.close();
+      });
+    };
+    if (typeof mode === "number") setTimeout(answer, mode);
+    else answer();
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address() as AddressInfo;
@@ -105,6 +112,57 @@ describe("WallClient tries the direct URL first", () => {
     expect(client.url).toBe(proxied.url);
     expect(ms).toBeGreaterThanOrEqual(LIVE_OPEN_DEADLINE_MS - 50);
   });
+
+  it("opens when every answer takes longer than the first rounds allow, as 20 s did", async () => {
+    // The page's own deadlines and a little over the 20 s of #2936, both a hundredth as long.
+    const slow = await standIn(220);
+    cleanup.push(slow.close);
+    const client = new WallClient(slow.url, undefined, null, { lastOpenDeadlineMs: (round) => lastLiveOpenDeadlineMs(round) / 100 });
+    cleanup.push(() => client.stop());
+    client.start();
+    await openOn(client, 30_000);
+    expect(slow.upgrades()).toBeGreaterThanOrEqual(3);
+  }, 60_000);
+
+  it("gives the first try after an open socket closes the first round's time", async () => {
+    const last = await standIn("drop-once");
+    cleanup.push(last.close);
+    const rounds: number[] = [];
+    const client = new WallClient(last.url, undefined, null, {
+      lastOpenDeadlineMs: (round) => {
+        rounds.push(round);
+        return 60_000;
+      },
+    });
+    cleanup.push(() => client.stop());
+    const reopened = new Promise<void>((resolve) => client.subscribe(() => last.upgrades() === 2 && client.getState().connection === "open" && resolve()));
+    client.start();
+    await reopened;
+    expect(rounds).toEqual([0, 0]);
+  });
+
+  // Production has one URL, and staging's last is the page's Worker: #2936.
+  for (const withDirect of [false, true]) {
+    it(`asks the last URL again when it does not answer (${withDirect ? "after a refused direct URL" : "the only URL"})`, async () => {
+      const last = await standIn("hang-once");
+      const direct = withDirect ? await standIn("refuse") : null;
+      cleanup.push(last.close);
+      if (direct) cleanup.push(direct.close);
+      const rounds: number[] = [];
+      const lastOpenDeadlineMs = (round: number) => {
+        rounds.push(round);
+        return round === 0 ? 50 : 60_000;
+      };
+      const client = new WallClient(last.url, undefined, direct?.url ?? null, { lastOpenDeadlineMs });
+      cleanup.push(() => client.stop());
+      client.start();
+      await openOn(client, 4000);
+      expect(client.url).toBe(last.url);
+      expect(last.upgrades()).toBe(2);
+      // The second round is given the second round's time.
+      expect(rounds).toEqual([0, 1]);
+    });
+  }
 
   it("reconnects to the direct URL that worked", async () => {
     const direct = await standIn("ok");

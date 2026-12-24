@@ -168,7 +168,7 @@ impl Coordinator {
     }
 
     fn view(&self) -> Value {
-        let text = self.handle.snapshot.borrow().text.clone();
+        let text = self.handle.snapshot.borrow().text().clone();
         serde_json::from_str::<Value>(&text).unwrap()["state"].take()
     }
 

@@ -738,6 +738,8 @@ struct Job {
     page: usize,
     level: u32,
     epoch: u64,
+    /// When it was given to its worker (Unix ms).
+    started_at: u64,
     /// Whether the wall was told its answer (an fcvm worker says so before its teardown).
     answered: bool,
     /// When the wall was told (ms), which is what the job's record is stamped with.
@@ -750,6 +752,20 @@ impl Job {
     fn recorded_at(&self, now: u64) -> u64 {
         self.answered_at.unwrap_or(now)
     }
+}
+
+/// When the oldest of `jobs` that renders `page` and is not answered started.
+fn oldest_start<'a>(jobs: impl Iterator<Item = &'a Job>, page: usize) -> Option<u64> {
+    jobs.filter(|j| j.page == page && !j.answered)
+        .map(|j| j.started_at)
+        .min()
+}
+
+/// The restore's time in a worker's row: the fcvm side's answers carry it.
+fn restore_ms_of(row: &Value) -> Option<f64> {
+    row["restore_ms"]
+        .as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
 }
 
 /// Whether a worker's output line is its ready line, `{"ready": true, ...}`.
@@ -1089,6 +1105,7 @@ impl Module {
                 page,
                 level: s.level,
                 epoch: s.epoch,
+                started_at: now_ms(),
                 answered: false,
                 answered_at: None,
                 inject,
@@ -1116,16 +1133,29 @@ impl Module {
             }
             w.job = Some(job);
             s.in_flight += 1;
+            self.publish_rendering(side, page);
+        }
+    }
+
+    /// Tell the frame socket since when the tile has a render out.
+    fn publish_rendering(&self, side: usize, page: usize) {
+        if let Some(cell) = &self.frames {
+            let jobs = self.sides[side]
+                .workers
+                .iter()
+                .filter_map(|w| w.job.as_ref());
+            cell.rendering(side * self.pages.len() + page, oldest_start(jobs, page));
         }
     }
 
     /// Tell the wall a render's answer, once, and the frame socket when the module serves one.
+    /// `ms` is the render's time and `restore_ms` the part of it that was the restore.
     fn answer(
         &mut self,
         side: usize,
         index: usize,
         ok: bool,
-        ms: f64,
+        (ms, restore_ms): (f64, Option<f64>),
         error: Option<String>,
         image: Option<Image>,
     ) {
@@ -1156,6 +1186,7 @@ impl Module {
             epoch,
             error: error.clone(),
         });
+        self.publish_rendering(side, page);
         let Some(cell) = &self.frames else {
             return;
         };
@@ -1168,6 +1199,7 @@ impl Module {
                 seq,
                 at,
                 ms,
+                restore_ms,
                 ok,
                 bytes: image.as_ref().and_then(|i| i.bytes),
                 sha256: image.map(|i| i.sha256),
@@ -1213,7 +1245,8 @@ impl Module {
             }
             let ms = row["ms"].as_f64().unwrap_or(0.0);
             let error = row["error"].as_str().map(str::to_string);
-            self.answer(side, index, ok, ms, error, image_of(&row));
+            let times = (ms, restore_ms_of(&row));
+            self.answer(side, index, ok, times, error, image_of(&row));
             if row["answered"] != json!(true) {
                 if let Some(job) = self.sides[side].workers[index].job.take() {
                     self.record(side, &job, &row);
@@ -1238,7 +1271,7 @@ impl Module {
             side,
             index,
             false,
-            0.0,
+            (0.0, None),
             Some("the worker exited".to_string()),
             None,
         );
@@ -2816,6 +2849,61 @@ fn frame_url(args: &FleetRendersBenchArgs) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A tile renders since its oldest render still out started; one that is answered (its clone
+    /// in teardown) or of another page does not count. A row says its restore's time or none.
+    #[test]
+    fn a_tile_renders_since_its_oldest_render_out() {
+        let job = |page, started_at, answered| Job {
+            seq: started_at,
+            page,
+            level: 3,
+            epoch: 0,
+            started_at,
+            answered,
+            answered_at: None,
+            inject: None,
+        };
+        let jobs = [
+            job(0, 10, true),
+            job(1, 20, false),
+            job(0, 40, false),
+            job(0, 30, false),
+        ];
+        assert_eq!(oldest_start(jobs.iter(), 0), Some(30));
+        assert_eq!(oldest_start(jobs.iter(), 1), Some(20));
+        assert_eq!(oldest_start(jobs[..1].iter(), 0), None);
+        assert_eq!(
+            restore_ms_of(&json!({"answered": true, "restore_ms": 96.4})),
+            Some(96.4)
+        );
+        for row in [
+            json!({"answered": true}),
+            json!({"restore_ms": null}),
+            json!({"restore_ms": -1.0}),
+        ] {
+            assert_eq!(restore_ms_of(&row), None, "{row}");
+        }
+        // The socket is told when a job goes out and when it is answered.
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        // After the state it reads has changed.
+        for (start, state) in [
+            ("    async fn dispatch(&mut self", "w.job = Some(job);"),
+            ("    fn answer(\n", "job.answered = true;"),
+        ] {
+            let body = &source[source.find(start).unwrap()..];
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            let at = |text| {
+                body.find(text)
+                    .unwrap_or_else(|| panic!("no {text} in {start}"))
+            };
+            assert!(
+                at(state) < at("self.publish_rendering(side, page);"),
+                "{start}"
+            );
+        }
+    }
+
     /// The releases the design's rule names, and the ones around them.
     #[test]
     fn the_kernel_rule_refuses_7_0_0_1013() {
@@ -3510,6 +3598,7 @@ mod tests {
             page: 0,
             level: 1,
             epoch: 0,
+            started_at: 0,
             answered: false,
             answered_at: None,
             inject: None,

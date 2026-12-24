@@ -202,6 +202,33 @@ test("an image that does not load says so; a slow one waits with the clock", asy
   await expect(tile(page, "fcvm", id)).toHaveAttribute("data-status", "");
 });
 
+test("a render out for two seconds says so, over the image it has and over a tile with none", async ({ page }) => {
+  const r = (await mockRenders())!;
+  const id = r.pages[0]!.id;
+  const slow = tile(page, "fcvm", id);
+  await openPages(page);
+  await expect(slow.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await admin("/mock/renders", { slow: `fcvm/${id}` });
+  await expect(slow.getByTestId("pg-rendering")).toHaveText(/^rendering \d+ s$/, { timeout: 20_000 });
+  await expect(slow).toHaveAttribute("data-status", "");
+  // a page opened now is told too, and its image is slow to come
+  await admin("/mock/renders", { shots_slow_ms: 20_000 });
+  await openPages(page);
+  await expect(slow).toHaveAttribute("data-status", /^rendering \d+ s$/, { timeout: 20_000 });
+  await expect(slow.locator(".pg-status .clock")).toHaveCount(0);
+  await admin("/mock/renders", { reset: true });
+  await expect(slow).toHaveAttribute("data-status", "", { timeout: 20_000 });
+  await expect(slow.getByTestId("pg-rendering")).toHaveCount(0);
+});
+
+test("the strip's tall start is as wide as the restore", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  // the mock's restore: 90 ms of the strip's 10 s, on a strip 100 wide
+  const widths = () => tile(page, "fcvm", r.pages[0]!.id).locator(".pg-strip .peg").evaluateAll((xs) => xs.map((x) => Number(x.getAttribute("width")).toFixed(2)));
+  await expect.poll(widths, { timeout: 20_000 }).toContain("0.90");
+});
+
 test("the recorded table: RENDERS_REFERENCE's held regime, and the one line under it", async ({ page }) => {
   await openPages(page);
   const ref = page.getByTestId("pg-reference");

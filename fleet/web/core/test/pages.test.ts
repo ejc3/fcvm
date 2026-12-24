@@ -168,6 +168,31 @@ describe("the tiles", () => {
     expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", meter: "every 2.5 s" });
   });
 
+  it("says how long a tile's render has been out, over an empty tile and over its image", () => {
+    const out = (ago: number) => framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg(), { type: "rendering", side: "fcvm", page: "example.com", since: T0 + HOST_AHEAD - ago });
+    const images = { [tileKey("fcvm", "example.com")]: loaded(SHA) };
+    const at = (ago: number, over: Partial<PagesInput> = {}) => tile(pagesView(input({ frames: out(ago), ...over })), "fcvm", "example.com");
+    expect(at(4_700)).toMatchObject({ status: "rendering 4 s", clock: null, rendering: null, ms: "289 ms" });
+    expect(at(4_700, { images })).toMatchObject({ status: null, rendering: "rendering 4 s", ms: "289 ms" });
+    // once the socket is gone, nothing is said of it
+    expect(at(4_700, { images, link: linkInit() }).rendering).toBeNull();
+    // a host that says nothing of renders under way
+    expect(tile(pagesView(input({ frames: framesWith(hello, renderMsg()), images })), "fcvm", "example.com").rendering).toBeNull();
+  });
+
+  it("a mark's restore is the host's time for it, cut at the strip's start, and null when the host did not say", () => {
+    const now = T0 + HOST_AHEAD;
+    const f = framesWith(
+      hello,
+      renderMsg({ at: now - STRIP_WINDOW_MS + 500, ms: 1000, restore_ms: 300, seq: 1 }),
+      renderMsg({ at: now - STRIP_WINDOW_MS + 600, ms: 1000, restore_ms: 600, seq: 2 }),
+      renderMsg({ at: now - 2000, ms: 1000, restore_ms: 250, seq: 3 }),
+      renderMsg({ at: now, ms: 500, seq: 4 }),
+    );
+    const marks = tile(pagesView(input({ frames: f })), "fcvm", "example.com").marks;
+    expect(marks.map((m) => (m.restore === null ? null : Math.round(m.restore * STRIP_WINDOW_MS)))).toEqual([0, 200, 250, null]);
+  });
+
   it("draws one mark per render on one time scale, skipped renders as skipped, failed ones as failed", () => {
     const f = framesWith(hello, renderMsg({ at: T0 + HOST_AHEAD - 2000, ms: 1000, seq: 1 }), renderMsg({ at: T0 + HOST_AHEAD, ms: 500, seq: 5, skipped: 2 }), renderMsg({ at: T0 + HOST_AHEAD, ms: 100, seq: 6, ok: false, sha256: null, error: "timeout" }));
     const t = tile(pagesView(input({ frames: f })), "fcvm", "example.com");

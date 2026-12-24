@@ -33,9 +33,12 @@ export type AckMsg = Extract<ViewMsg, { type: "drive_ack" }>;
 export interface TileEvents {
   /** A status message, at its arrival (local ms). */
   status(id: string, players: McPlayer[], at: number): void;
-  /** A delta that changed at least one column: the changed columns, in block coordinates. */
-  delta(id: string, at: number, columns: readonly { x: number; z: number }[]): void;
+  /** A delta that changed at least one column: the changed columns, in block coordinates, and
+   *  whether this tile tells what each action did (`action`). */
+  delta(id: string, at: number, columns: readonly { x: number; z: number }[], tells: boolean): void;
   ack(id: string, ack: AckMsg): void;
+  /** What a place or a break did, after the delta that shows it. */
+  action(id: string, at: number, m: Extract<ViewMsg, { type: "action" }>): void;
 }
 
 /** What the 3D view reads of a tile. */
@@ -60,6 +63,8 @@ class TileSocket {
   /** Ends a connect still pending after MC_CONNECT_DEADLINE_MS: a handshake that never answers is a failure too. */
   connectTimer: ReturnType<typeof setTimeout> | null = null;
   viewer: string | null = null;
+  /** The tile says what each place and break did. */
+  tells = false;
   botNames: string[] = [];
   remap: Uint8Array | null = null;
   world: McWorld | null = null;
@@ -211,6 +216,7 @@ class TileSocket {
     switch (m.type) {
       case "hello":
         this.viewer = m.viewer;
+        this.tells = m.actions;
         this.botNames = m.bot_names;
         this.remap = remapOf(m.materials);
         this.owner.changed();
@@ -245,7 +251,7 @@ class TileSocket {
           this.owner.changed();
           const r = this.world!.region;
           const columns = [...changed].map((i) => ({ x: r.x0 + (i % r.w), z: r.z0 + Math.floor(i / r.w) }));
-          this.owner.events?.delta(this.id, at, columns);
+          this.owner.events?.delta(this.id, at, columns, this.tells);
         }
         return;
       }
@@ -266,6 +272,9 @@ class TileSocket {
       }
       case "drive_ack":
         this.owner.events?.ack(this.id, m);
+        return;
+      case "action":
+        this.owner.events?.action(this.id, at, m);
         return;
     }
   }

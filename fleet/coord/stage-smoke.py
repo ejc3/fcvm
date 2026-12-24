@@ -1638,6 +1638,225 @@ def prove_pages_grants(connection, probe, connect, fetch, admit):
     return {"admissionChecks": "passed", "expiryChecked": True}
 
 
+# How long the subzone may go on answering a name the coordinator withdrew: a record's TTL
+# (RECORD_TTL in src/fleet/coord/authority.rs), after which no resolver may hold it either.
+WITHDRAWN_WITHIN = 60
+# How long the check of withdrawn names may take in all, those withdrawn while it runs included: a
+# host that stops, serves and stops again without end would hold the smoke otherwise. Counted from the
+# first check, with the check of a host that serves again in it, and read between two withdrawals, so
+# the one being checked is finished first.
+WITHDRAWALS_WITHIN = 240
+# How long the coordinator may take to say that a host which served again has stopped once more:
+# the module reports a change at its next one-second tick, and otherwise every five seconds.
+REPORTED_WITHIN = 10
+
+
+def name_answered(server, host, qtype):
+    """Whether a zone's own nameserver still answers a name with an address: False only for the
+    two answers that say it has none (NXDOMAIN, or no record of the type). A server failure or a
+    refusal says nothing of the name and raises."""
+    ident, query = dns_query(host, qtype, recursive=False)
+    reply, _ = exchange(server, query, ATTRIBUTE_WITHIN)
+    if len(reply) >= 12 and reply[:2] == ident and reply[2] & 0x80 and reply[3] & 0x0F == 3:
+        return False
+    return bool(addresses(reply, ident, query, qtype))
+
+
+class RendersNames:
+    """Issue #2193, from the viewer's side: while a renders host's last report says
+    `serving: false`, the coordinator publishes neither of its frame names, and the names it had
+    stop resolving; once it serves again it is named under a new label whose socket answers.
+    `see` reads every snapshot of the run. The smoke stops no process, so a run that never meets
+    a host that is not serving says "not observed", which is not a pass."""
+
+    def __init__(self):
+        self.states = self.not_serving = 0
+        # The first snapshot that broke the rule: when its report was received, and the fields.
+        self.broken = None
+        # By host: the names it was last published under; those withdrawn, and when that was seen.
+        self._named, self._down = {}, set()
+        self.withdrawn = []
+        # How many of `withdrawn` were checked, oldest first, and when that check must be over.
+        self._checked, self._check_by = 0, None
+
+    def see(self, state):
+        view = state.get("renders")
+        if not isinstance(view, dict):
+            return False
+        self.states += 1
+        host, report = view.get("host"), view.get("report")
+        names = {k: view[k] for k in ("frame_url", "frame_url_v4") if view.get(k)}
+        if not isinstance(report, dict) or report.get("serving") is not False:
+            if names:
+                self._named[host] = names
+            return False
+        self.not_serving += 1
+        self._down.add(host)
+        if names:
+            at = view.get("report_at")
+            self.broken = self.broken or {"reportAt": at if type(at) is int else None, "fields": sorted(names)}
+        elif host in self._named:
+            self.withdrawn.append((time.monotonic(), self._named.pop(host)))
+        return False
+
+    @staticmethod
+    def _host(key, url):
+        """The host name of a frame name, checked as the page's own socket is."""
+        return endpoint(url, "pages", "v6" if key == "frame_url" else "v4")[0]
+
+    def prove_withdrawn(self, probe):
+        """Every withdrawn name is gone from each of the zone's own nameservers within
+        WITHDRAWN_WITHIN of the snapshot that withdrew it. `see` may add more meanwhile: returns
+        when none is left unchecked, and raises when some still are after WITHDRAWALS_WITHIN."""
+        probe.step = "the withdrawn frame names at the zone's nameservers"
+        if self._check_by is None:
+            self._check_by = time.monotonic() + WITHDRAWALS_WITHIN
+        while self._checked < len(self.withdrawn):
+            if time.monotonic() >= self._check_by:
+                probe.seen = {"checked": self._checked, "unchecked": len(self.withdrawn) - self._checked}
+                raise RuntimeError("the renders host kept withdrawing frame names: not all of them were checked")
+            since, names = self.withdrawn[self._checked]
+            for key, url in names.items():
+                host, qtype = self._host(key, url), 28 if key == "frame_url" else 1
+                servers = zone_nameservers(host)
+                if servers is None:
+                    raise RuntimeError("the zone's nameservers could not be found")
+                for server in servers:
+                    asked = time.monotonic()
+                    while True:
+                        try:
+                            answered = name_answered(server, host, qtype)
+                        except (OSError, ValueError, AssertionError, struct.error):
+                            answered = None
+                        now = time.monotonic()
+                        if answered is False:
+                            break
+                        if answered and now >= since + WITHDRAWN_WITHIN:
+                            probe.seen = {"field": key, "seconds": round(now - since)}
+                            raise AssertionError("a withdrawn frame name still resolves at the zone's own nameserver")
+                        if answered is None and now >= max(since + WITHDRAWN_WITHIN, asked + CONNECT_SECONDS):
+                            raise RuntimeError("a nameserver of the zone did not say whether a withdrawn frame name is gone")
+                        time.sleep(1)
+            self._checked += 1
+
+    @staticmethod
+    def _running(state):
+        """The renders host's tile in `state` while it runs, else None."""
+        tiles = tiles_of(state, "pages")
+        return tiles[0][1] if tiles and tiles[0][1]["phase"] == "running" else None
+
+    def prove_served_again(self, probe, state, family, admit, resolvers):
+        """The host this run saw not serving, serving again: new names, which resolve at the
+        zone's nameservers, and a socket that says hello. False when `state()`, the latest
+        snapshot, shows no such host, or when a check failed and the host has since stopped
+        serving once more, gone, or been given other names: what was checked is over."""
+        tile = self._running(state())
+        if tile is None or tile["host"] not in self._down:
+            return False
+        published = ("host", "frame_url", "frame_url_v4")
+        try:
+            self._served_again(probe, tile, family, admit, resolvers)
+        except Exception:
+            by = time.monotonic() + REPORTED_WITHIN
+            while True:
+                latest = state()
+                now = self._running(latest)
+                # A host that stopped has no names, and new ones once it serves again. An empty
+                # state is /live connecting again: it says nothing of the host.
+                if latest and (
+                        now is None or any(now.get(k) != tile.get(k) for k in published)):
+                    return False
+                if time.monotonic() >= by:
+                    raise
+                time.sleep(0.2)
+        return True
+
+    def _served_again(self, probe, tile, family, admit, resolvers):
+        probe.step = "the new frame names at the zone's nameservers"
+        old = {self._host(key, u) for _, names in self.withdrawn for key, u in names.items()}
+        for key, qtype in (("frame_url", 28), ("frame_url_v4", 1)):
+            if not tile.get(key):
+                continue
+            host = self._host(key, tile[key])
+            if host in old:
+                raise AssertionError("a renders host that serves again reuses a withdrawn frame name")
+            servers = zone_nameservers(host)
+            if servers is None:
+                raise RuntimeError("the zone's nameservers could not be found")
+            if not all(name_answered(server, host, qtype) for server in servers):
+                raise AssertionError("a new frame name does not resolve at the zone's own nameserver")
+        probe.step = "the frame socket of a host that serves again"
+        url = tile.get(FAMILIES[family][2])
+        if not url:
+            raise AssertionError("the coordinator publishes no URL for this tile in this family")
+        endpoint(url, "pages", family)
+        connection = Socket(url, opener=opener(family, resolvers))
+        try:
+            if admit is not None:
+                connection.send({"admit": admit})
+            deadline = time.monotonic() + PROBE_SECONDS
+            opcode = None
+            while opcode != 1:
+                opcode, payload = connection.message(deadline)
+            try:
+                hello = json.loads(payload)
+            except ValueError:
+                hello = None
+            if not isinstance(hello, dict) or hello.get("type") != "hello":
+                raise AssertionError("the frame socket's first message is not its hello")
+        finally:
+            connection.close()
+
+    def _check_unbroken(self, probe):
+        if self.broken:
+            probe.step = "/live: the frame names of a renders host that is not serving"
+            probe.seen = self.broken
+            raise AssertionError("the coordinator publishes frame names of a renders host that is not serving")
+
+    def _probe(self, family):
+        # A tile of its own: `renders` is what the viewer path's Pages probes are named.
+        return Probe("pages", "renders frame names", family)
+
+    def prove(self, state, family, admit, resolvers):
+        """The run's verdict, as a Probe, from `state()`, the latest snapshot; None when no snapshot had a host that was not serving."""
+        if not self.not_serving:
+            return None
+        probe = self._probe(family)
+        try:
+            self._check_unbroken(probe)
+            self.prove_withdrawn(probe)
+            again = self.prove_served_again(probe, state, family, admit, resolvers)
+            # The names withdrawn during the socket check.
+            self.prove_withdrawn(probe)
+            probe.detail = {"withdrawnNames": "passed" if self._checked else "not observed",
+                            "servedAgain": "passed" if again else "not observed"}
+            # /live was read all the while.
+            self._check_unbroken(probe)
+            probe.ok = True
+        except Exception as error:
+            probe.error = fixed(error)
+        return probe
+
+    def report(self, probe, family):
+        """Print the verdict, `prove`'s with what `see` has read since; how many failed (0 or 1).
+        The line is outside the counts of the viewer path's summary line, which is printed before."""
+        if self.broken and (probe is None or probe.ok):
+            probe = self._probe(family)
+            try:
+                self._check_unbroken(probe)
+            except AssertionError as error:
+                probe.error = fixed(error)
+        blank = self._probe(family)
+        line = {"mode": blank.mode, "tile": blank.tile, "family": family} if probe is None else probe.line()
+        line["check"] = "frame names while not serving"
+        # A host may stop after `prove` found none that had: its names were not followed.
+        unseen = "not observed before the check" if self.not_serving else "not observed"
+        line["result"] = unseen if probe is None else "passed" if probe.ok else "failed"
+        line.update(snapshots=self.states, notServingSnapshots=self.not_serving)
+        print(json.dumps(line), flush=True)
+        return int(probe is not None and not probe.ok)
+
+
 def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
     viewer has borrowed; `rate` makes a Starts probe measure the host's rate."""
@@ -2393,6 +2612,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
     step("/live connect")
     connection = live()
     failures = 0
+    names = verdict = None
     showing_starts = False
     def join(ticket):
         """A connection's first message, a page's seat ticket; a soak then asks for the
@@ -2532,6 +2752,9 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             until(lambda s: agents_line(s, 0) is not None)
             print(json.dumps(agents_line(state, int(time.time() * 1000))), flush=True)
             return 0
+        names = RendersNames() if "pages" in modes else None
+        if names is not None:
+            watchers.append(names.see)
         if modes:
             failures = viewer_path(family, modes, takeover, resolvers, until, commit,
                                    lambda: (state, admission, viewer), settle_seconds, watchers)
@@ -2555,6 +2778,10 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 print(json.dumps({"held": hold_seconds, "reconnects": reconnects}), flush=True)
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
                                         lambda: (state, admission, viewer), settle_seconds, watchers)
+        if names is not None:
+            step("the frame names of a renders host that is not serving")
+            token = (admission.get("direct") or {}).get("value")
+            verdict = while_seated(until, lambda: names.prove(lambda: state, family, token, resolvers))
         if starts_host:
             failures += starts_host_path(family, resolvers, until, lambda: (state, admission, viewer), settle_seconds,
                                          require_starts_class, gpu_board_on_shortage)
@@ -2578,9 +2805,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 raise AssertionError("no broadcast to play: the coordinator's broadcast token had no value")
             prove_broadcast(url, family)
             print(json.dumps({"broadcast": True, "family": family}), flush=True)
-        if not relaunch:
-            return failures
-        for half in ("fcvm", "ec2"):
+        for half in ("fcvm", "ec2") if relaunch else ():
             step(f"/live: wait for an {half} tile to run")
             until(lambda s: ready(s, half))
             old = dict(ready(state, half))
@@ -2614,6 +2839,13 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             print(json.dumps({"half": half, "freshLaunchNames": True, "freshNamesResolved": True,
                               "resolveMsMax": round(slowest * 1000), "resolveSendsMax": sends, "ipv4RendererFrames": True,
                               "directAdmission": direct() is not None}), flush=True)
+        # Last: every wait above reads /live too.
+        if names is not None:
+            failures += names.report(verdict, family)
+    except Exception:
+        if names is not None:
+            names.report(verdict, family)
+        raise
     finally:
         # The seat is given back whatever happened: a viewer left showing Starts keeps the Starts
         # host up for its linger, and a failed run's viewer is the one that must not.

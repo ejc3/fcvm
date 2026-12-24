@@ -3,7 +3,7 @@
 // phone, taking it over and its fixed actions. The wall at `/` keeps its own suite.
 
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { COORD, admin, mockState, expectLanding, expectStillTileLit, expectStoppedTileDimmed } from "./helpers.ts";
+import { COORD, admin, mockState, expectLanding, expectStillTileLit, expectStoppedTileDimmed, wholeSnapshots } from "./helpers.ts";
 
 const PHONES = 4;
 
@@ -212,7 +212,7 @@ async function twoPhones(browser: Browser, width: number, height: number, bare =
   await admin("/mock/phones", { zoomed_out: true });
   const page = await (await browser.newContext({ viewport: { width, height } })).newPage();
   await page.routeWebSocket(/\/live$/, (ws) => {
-    ws.connectToServer().onMessage((m) => {
+    wholeSnapshots(ws).onMessage((m) => {
       const msg = typeof m === "string" ? (JSON.parse(m) as { state?: { phones?: { tiles: { last_relaunch: unknown }[] } } }) : null;
       const phones = msg?.state?.phones;
       if (phones) phones.tiles = phones.tiles.slice(0, 2).map((t, i) => (bare && i === 1 ? { ...t, last_relaunch: null } : t));

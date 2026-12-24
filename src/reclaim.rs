@@ -258,9 +258,7 @@ fn scope_from_env() -> Option<String> {
 }
 
 fn boot_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|id| id.trim().to_string())
-        .unwrap_or_default()
+    crate::sweep::boot_id()
 }
 
 /// The directory this user's owner records live in, under `data_dir`.

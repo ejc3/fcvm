@@ -9,7 +9,9 @@ import {
   DRIVE_HEARTBEAT_MS,
   DRIVE_MIN_GAP_MS,
   driveInputOf,
+  ANSWER_MS,
   Driver,
+  missedText,
   FIRST_CHANGE_GIVE_UP_MS,
   EVENT_MS,
   MC_CONNECT_DEADLINE_MS,
@@ -27,6 +29,7 @@ import {
   FIELD_HEAD_H,
   FIELD_TILES_SHARE,
   parseViewMsg,
+  type ViewMsg,
   remapOf,
   shadeOf,
   shadeWorld,
@@ -222,7 +225,7 @@ describe("the view socket's messages", () => {
 
   it("reads hello, map, delta, status and drive_ack, and ignores a type it does not know", () => {
     const hello = parseViewMsg(JSON.stringify({ type: "hello", tile: "mc-2", generation: 7, viewer: "v-12", materials: [...MATERIALS], bots: 3, bot_names: ["fcvm_bot1", "fcvm_bot2", "fcvm_bot3"], driver: null }));
-    expect(hello).toMatchObject({ type: "hello", tile: "mc-2", generation: 7, viewer: "v-12", bots: 3, driver: null });
+    expect(hello).toMatchObject({ type: "hello", tile: "mc-2", generation: 7, viewer: "v-12", bots: 3, driver: null, actions: false });
     const map = parseViewMsg(mapText(2, 1, [[2, 130], [1, 126]]));
     expect(map).toMatchObject({ type: "map", seq: 1, region: { x0: -8, z0: -8, w: 2, h: 1 } });
     expect(map?.type === "map" && [...map.cells]).toEqual([2, 130, 1, 126]);
@@ -428,9 +431,11 @@ describe("driving", () => {
     const near = [{ x: 1, z: 0 }];
     d.observeStatus([{ name: "b", x: 0.5, y: 70, z: 0.5, yaw: 0, bot: true, driven: true }], 50);
     d.press("place", 100);
-    expect(d.observeDelta(160, near)).toBe(60);
+    d.tick(100);
+    expect(d.observeDelta(160, near, false)).toBe(60);
     d.press("dig", 1000);
-    expect(d.observeDelta(1000 + FIRST_CHANGE_GIVE_UP_MS + 1, near)).toBeNull();
+    d.tick(1000);
+    expect(d.observeDelta(1000 + FIRST_CHANGE_GIVE_UP_MS + 1, near, false)).toBeNull();
     d.press("forward", 9000);
     d.observeStatus([{ name: "b", x: 0, y: 70, z: 0, yaw: 0, bot: true, driven: true }], 9000 + FIRST_CHANGE_GIVE_UP_MS + 10);
     expect(d.samples).toEqual([60]);
@@ -440,10 +445,115 @@ describe("driving", () => {
     const d = new Driver();
     d.observeStatus([{ name: "b", x: 0.5, y: 70, z: 0.5, yaw: 0, bot: true, driven: true }], 50);
     d.press("place", 100);
-    expect(d.observeDelta(150, [{ x: 40, z: 3 }])).toBeNull();
+    d.tick(100);
+    expect(d.observeDelta(150, [{ x: 40, z: 3 }], false)).toBeNull();
     d.observeAck(false);
-    expect(d.observeDelta(200, [{ x: 1, z: 1 }])).toBeNull();
+    expect(d.observeDelta(200, [{ x: 1, z: 1 }], false)).toBeNull();
     expect(d.samples).toEqual([]);
+  });
+
+  it("times a place by the tile's word for that very action, not by another bot's block beside it, and says what a miss was", () => {
+    const d = new Driver();
+    d.observeStatus([{ name: "b", x: 0.5, y: 70, z: 0.5, yaw: 0, bot: true, driven: true }], 0);
+    d.press("dig", 100);
+    const first = d.tick(100)!;
+    // the very first action too: the tile says in its hello that it tells
+    expect(d.observeDelta(120, [{ x: 1, z: 0 }], true)).toBeNull();
+    const miss = parseViewMsg(JSON.stringify({ type: "action", seq: first.seq, action: "dig", result: "out_of_reach" })) as Extract<ViewMsg, { type: "action" }>;
+    expect(d.observeAction(miss, 150)).toBeNull();
+    expect(missedText(miss)).toBe("Nothing in reach to break.");
+    d.press("place", 1000);
+    const seq = d.tick(1000)!.seq;
+    expect(d.observeDelta(1050, [{ x: 1, z: 0 }], true)).toBeNull();
+    expect(d.observeAction({ seq: seq - 1, action: "place", result: "changed" }, 1060)).toBeNull();
+    expect(d.observeAction({ seq, action: "place", result: "changed" }, 1120)).toBe(120);
+    expect(d.samples).toEqual([120]);
+    expect(missedText({ action: "place", result: "changed" })).toBeNull();
+    expect(missedText({ action: "place", result: "unchanged" })).toBe("The block was not placed.");
+    // true of a block under the top one, one outside the map and one above the heights it holds
+    expect(missedText({ action: "dig", result: "hidden" })).toBe("Broke a block the map does not show.");
+    // a word this page does not know is no miss
+    expect(missedText({ action: "dig", result: "later" })).toBeNull();
+  });
+
+  it("shows a miss only while no later press has superseded the action it answers", () => {
+    const d = new Driver();
+    const miss = (seq: number, action: "place" | "dig", result = "out_of_reach") => d.observeAction({ seq, action, result }, 5000);
+    d.press("dig", 100);
+    const dig = d.tick(100)!.seq;
+    d.release("dig", 150);
+    // letting go is no press
+    miss(dig, "dig");
+    expect(d.missed).toBe("Nothing in reach to break.");
+    d.press("sprint", 200);
+    expect(d.missed).toBeNull();
+    // answered late, after the other key
+    miss(dig, "dig");
+    expect(d.missed).toBeNull();
+    d.release("sprint", 250);
+    miss(dig, "dig");
+    expect(d.missed).toBeNull();
+    // two actions waiting to be sent: only the last one's word is shown, and an older one's does not replace it
+    d.press("dig", 1000);
+    d.press("place", 1010);
+    const first = d.tick(1010)!;
+    const second = d.tick(1050)!;
+    expect([first.action, second.action]).toEqual(["dig", "place"]);
+    miss(first.seq, "dig");
+    expect(d.missed).toBeNull();
+    miss(second.seq, "place", "unchanged");
+    expect(d.missed).toBe("The block was not placed.");
+    miss(first.seq, "dig");
+    expect(d.missed).toBe("The block was not placed.");
+    // a key pressed while the action still waits to be sent supersedes it too
+    d.press("dig", 2000);
+    d.press("forward", 2001);
+    miss(d.tick(2001)!.seq, "dig");
+    expect(d.missed).toBeNull();
+  });
+
+  it("times a queued action from its own press and by its own message", () => {
+    const d = new Driver();
+    const at = (x: number): McPlayer[] => [{ name: "b", x, y: 70, z: 0, yaw: 0, bot: true, driven: true }];
+    d.observeStatus(at(0), 0);
+    d.press("forward", 100);
+    d.tick(100);
+    // a dig pressed while the walk is being timed is not timed; it waits to be sent
+    d.press("dig", 110);
+    expect(d.observeStatus(at(1), 120)).toBe(20);
+    d.press("place", 130);
+    const dig = d.tick(140)!;
+    const place = d.tick(180)!;
+    expect([dig.action, place.action]).toEqual(["dig", "place"]);
+    // the dig's word ends the dig's time, from the dig's press
+    expect(d.observeAction({ seq: dig.seq, action: "dig", result: "changed" }, 200)).toBe(90);
+    expect(d.observeAction({ seq: place.seq, action: "place", result: "changed" }, 260)).toBeNull();
+    d.press("place", 1000);
+    const next = d.tick(1030)!;
+    expect(d.observeAction({ seq: next.seq, action: "place", result: "changed" }, 1100)).toBe(100);
+  });
+
+  it("keeps the driving pace after a long hold ends, for the landing", () => {
+    const d = new Driver();
+    d.press("jump", 0);
+    d.release("jump", 5000);
+    expect(d.answering(5100)).toBe(true);
+    expect(d.answering(5000 + ANSWER_MS)).toBe(false);
+    // letting go of what was not held asks for nothing
+    d.release("jump", 9000);
+    expect(d.answering(9001)).toBe(false);
+  });
+
+  it("asks for the driving pace while a key is held and for a moment after the last one", () => {
+    const d = new Driver();
+    expect(d.answering(0)).toBe(false);
+    d.press("place", 100);
+    expect(d.answering(100 + ANSWER_MS - 1)).toBe(true);
+    expect(d.answering(100 + ANSWER_MS)).toBe(false);
+    d.press("forward", 5000);
+    expect(d.answering(60_000)).toBe(true);
+    d.release("forward", 60_000);
+    expect(d.answering(60_000 + ANSWER_MS)).toBe(false);
   });
 
   it("starts from the bot's own facing, so the first message does not turn it", () => {

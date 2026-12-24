@@ -6,6 +6,7 @@
 
 import {
   displayTick,
+  drivenPlayer,
   figureBoxes,
   flightBox,
   flightProgress,
@@ -35,6 +36,8 @@ import type { McTiles, TileState } from "./minecraft-tiles.ts";
 
 /** With reduced motion a tile is redrawn at most this often, and only when it changed. */
 const STILL_REDRAW_MS = 250;
+/** While the viewer drives, the wall is drawn at least this often if anything changed. */
+const DRIVING_MS = 100;
 /** A landed copy keeps its source's camera this long, so the picture that flew in is the one that stays. */
 const LANDED_CAMERA_MS = 6000;
 
@@ -54,6 +57,8 @@ export interface StageTile {
   dark: boolean;
   /** This page's viewer holds the server: its bot is theirs to drive. */
   mine?: boolean;
+  /** They hold a key or pressed one a moment ago: the change is drawn when it arrives. */
+  answering?: boolean;
 }
 
 /** A flight waits this long for the copy's world after the copy runs, then gives the tile back. */
@@ -79,6 +84,7 @@ interface Held {
   fromSeq: number;
   scene: McScene;
   builtAt: number;
+  near: string;
 }
 
 interface Flight {
@@ -195,17 +201,21 @@ export class McStage {
     const recentSig = glow ? [...s.recent.keys()].join() : "";
     const from = t.forkOf === null ? null : this.tiles.source(t.id);
     const fromSeq = from?.seq ?? -1;
+    // The blocks round the viewer's own bot are drawn one for one, whatever the detail.
+    const bot = t.mine && step > 1 ? drivenPlayer(s.players) : null;
+    const near = bot === null ? null : { x: Math.floor((bot.x - w.region.x0) / step), z: Math.floor((bot.z - w.region.z0) / step) };
+    const nearSig = near === null ? "" : `${near.x},${near.z}`;
     const cur = this.scenes.get(t.id);
     if (cur && cur.key === s.key && cur.scene.step === step && cur.scene.w === w.region.w && cur.scene.h === w.region.h) {
-      const same = cur.seq === w.seq && cur.recentSig === recentSig && cur.from === (from?.cells ?? null) && cur.fromSeq === fromSeq;
+      const same = cur.seq === w.seq && cur.recentSig === recentSig && cur.from === (from?.cells ?? null) && cur.fromSeq === fromSeq && cur.near === nearSig;
       if (same) return cur.scene;
-      if (now - cur.builtAt < REBUILD_MIN_MS) {
+      if (!t.answering && now - cur.builtAt < REBUILD_MIN_MS) {
         this.owed = true;
         return cur.scene;
       }
     }
-    const scene = sceneOf(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step });
-    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now });
+    const scene = sceneOf(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
+    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig });
     this.rebuilds++;
     return scene;
   }
@@ -240,8 +250,9 @@ export class McStage {
       this.lastDrew = false;
     }
     const still = f.reducedMotion || (this.budgetOn && this.budget.still);
-    // A fork in flight is drawn at least ten times a second, whatever the pace.
-    const paced = Math.min(this.budgetOn ? this.budget.everyMs : 33, this.flights.size > 0 ? 100 : Number.POSITIVE_INFINITY);
+    // A fork in flight, and a wall whose viewer drives, are drawn up to ten times a second, whatever the pace.
+    const lively = this.flights.size > 0 || f.tiles.some((t) => t.answering);
+    const paced = Math.min(this.budgetOn ? this.budget.everyMs : 33, lively ? DRIVING_MS : Number.POSITIVE_INFINITY);
     const every = f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
     this.everyMs = every;
     const step = this.budgetOn ? this.budget.step : 1;

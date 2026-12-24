@@ -26,8 +26,9 @@ use super::{Handle, Submitted};
 use crate::fleet::now_ms;
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -197,9 +198,12 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
         open: Mutex::default(),
     });
     Router::new()
-        .route("/live", get(live))
+        .route("/live", get(live).layer(middleware::from_fn(say_when)))
         .route("/agent", get(agent_socket))
-        .route("/poster.jpg", get(poster))
+        .route(
+            "/poster.jpg",
+            get(poster).layer(middleware::from_fn(say_when)),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/version", get(version))
         .with_state(App {
@@ -208,6 +212,26 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
             sockets,
             next_viewer: Arc::new(AtomicU64::new(1)),
         })
+}
+
+/// When the coordinator had a request's headers (unix milliseconds), on the answers the
+/// staging page's Worker forwards. The Worker subtracts the time it sent the request
+/// (fleet/web/core/live-proxy.ts), which tells a wait on the way here (Cloudflare, Access, the
+/// tunnel) from one in the coordinator, which `Server-Timing: coord` gives. It is taken when the
+/// request is routed, so a wait before that in the coordinator's accept queue, or for its
+/// runtime to read the headers, counts as the way here.
+pub const RECEIVED_AT_HEADER: &str = "x-fleet-received-at";
+
+async fn say_when(req: Request, next: Next) -> Response {
+    let (at, began) = (now_ms(), std::time::Instant::now());
+    let mut r = next.run(req).await;
+    let took = format!("coord;dur={}", began.elapsed().as_millis());
+    let headers = r.headers_mut();
+    headers.insert(RECEIVED_AT_HEADER, HeaderValue::from(at));
+    if let Ok(took) = HeaderValue::from_str(&took) {
+        headers.append("server-timing", took);
+    }
+    r
 }
 
 pub async fn serve(
@@ -610,6 +634,7 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let mut returning = false;
     let mut browser = None;
     let mut waits = false;
+    let mut patches = false;
     match tokio::time::timeout(SEAT_WAIT, stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMsg>(&t) {
             Ok(ClientMsg::Seat {
@@ -617,11 +642,13 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                 returning: said,
                 browser: id,
                 waits: w,
+                patches: p,
             }) => {
                 returning = said || ticket.is_some();
                 seat = ticket;
                 browser = browser_id(id);
                 waits = w;
+                patches = p;
             }
             _ => pending = Some(Message::Text(t)),
         },
@@ -762,16 +789,24 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
         let mut sent: Option<u64> = None;
         let mut status_sent = 0u64;
         loop {
-            let snap = snapshots.borrow_and_update().clone();
-            if sent.is_none_or(|v| snap.version > v) && !snap.text.is_empty() {
-                if sink
-                    .send(Message::Text(snap.text.clone().into()))
-                    .await
-                    .is_err()
-                {
+            // The text and its version alone, so a socket that stalls does not hold the state too.
+            let next = {
+                let snap = snapshots.borrow_and_update().clone();
+                (sent.is_none_or(|v| snap.version > v) && !snap.is_none()).then(|| {
+                    // Always from the version this socket sent last, so one that reads slowly
+                    // gets one patch over every version it missed.
+                    let text = match sent {
+                        Some(v) if patches => snap.after(v),
+                        _ => snap.text().clone(),
+                    };
+                    (text, snap.version)
+                })
+            };
+            if let Some((text, version)) = next {
+                if sink.send(Message::Text(text)).await.is_err() {
                     return;
                 }
-                sent = Some(snap.version);
+                sent = Some(version);
             }
             tokio::select! {
                 biased;
