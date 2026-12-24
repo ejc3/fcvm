@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for scripts/vmm-artifacts.py: the manifests it reads and the config it writes."""
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
@@ -91,7 +93,7 @@ class Publish(unittest.TestCase):
     def publish(self, recorded):
         config = self.tmp / "rootfs-config.toml"
         config.write_text(vmm.record(Record.bare, {e["name"]: e for e in recorded}))
-        calls = []
+        calls, downloads = [], []
 
         def gh(*args, check=True):
             calls.append(args[:3])
@@ -99,12 +101,17 @@ class Publish(unittest.TestCase):
             if args[:2] == ("release", "view"):
                 out = json.dumps({"assets": [{"name": self.name}]})
             elif args[:2] == ("release", "download"):
-                (pathlib.Path(args[args.index("-D") + 1]) / self.name).write_bytes(b"published")
+                downloads.append(pathlib.Path(args[args.index("-D") + 1]))
+                (downloads[-1] / self.name).write_bytes(b"published")
             return subprocess.CompletedProcess(args, 0, out, "")
 
-        with mock.patch.object(vmm, "gh", gh):
+        # captured: a "::warning::" line in the test's own log would annotate the CI run
+        with mock.patch.object(vmm, "gh", gh), contextlib.redirect_stdout(io.StringIO()) as log:
             vmm.main(["vmm-artifacts.py", "publish", str(self.builds), str(config)])
         self.assertEqual(calls, [("release", "view", self.tag), ("release", "download", self.tag)])
+        self.assertIn(f"::warning::{self.tag}: ", log.getvalue())
+        # a directory of this call's own: a shared one could hand it another run's bytes
+        self.assertEqual([d for d in downloads if d.exists()], [])
         vmm.main(["vmm-artifacts.py", "record", str(self.builds), str(config)])
         return tomllib.loads(config.read_text())["vmm_artifacts"]["files"]
 

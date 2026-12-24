@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 FIELDS = ("name", "commit", "arch", "libc", "sha256")
@@ -100,16 +101,18 @@ def publish(entries, pins):
             assets = [a["name"] for a in json.loads(view.stdout)["assets"]]
             if name not in assets:
                 raise SystemExit(f"release {tag} exists without {name}: refusing to add to it")
-            download = pathlib.Path("/tmp") / f"{tag}-published"
-            download.mkdir(exist_ok=True)
-            gh("release", "download", tag, "-p", name, "-D", str(download), "--clobber")
-            got = hashlib.sha256((download / name).read_bytes()).hexdigest()
-            if got != entry["sha256"]:
-                if got != pins.get(name):
-                    raise SystemExit(f"release {tag} holds {name} with sha256 {got}, this build is {entry['sha256']}")
-                replace_build(entry, path, download / name, got)
-                print(f"{tag}: the config pins the published build; this rebuild has other bytes ({entry['sha256']})")
-                continue
+            with tempfile.TemporaryDirectory() as download:
+                published = pathlib.Path(download) / name
+                gh("release", "download", tag, "-p", name, "-D", download)
+                got = hashlib.sha256(published.read_bytes()).hexdigest()
+                if got != entry["sha256"]:
+                    if got != pins.get(name):
+                        raise SystemExit(f"release {tag} holds {name} with sha256 {got}, this build is {entry['sha256']}")
+                    replace_build(entry, path, published, got)
+                    # an annotation on the run: a rebuild no longer gives the published bytes
+                    print(f"::warning::{tag}: kept the published build the config pins ({got});"
+                          f" this rebuild has other bytes ({entry['sha256']})")
+                    continue
             print(f"{tag}: already published with this digest")
             continue
         if "release not found" not in (view.stderr + view.stdout).lower():
