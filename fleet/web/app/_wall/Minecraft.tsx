@@ -265,6 +265,11 @@ function Sheet({
               {panel.refused}
             </p>
           ) : null}
+          {panel.missed ? (
+            <p className="refused" role="status" data-testid="mc-missed">
+              {panel.missed}
+            </p>
+          ) : null}
           {panel.pad ? (
             <div className="mc-pad" role="group" aria-label="Drive" data-testid="mc-pad">
               {panel.pad.map((p) => (
@@ -325,6 +330,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
   const [stage, setStage] = useState<Box | null>(null);
   const [samples, setSamples] = useState<number[]>([]);
   const [refused, setRefused] = useState<string | null>(null);
+  const [missed, setMissed] = useState<string | null>(null);
   const narrow = useMedia("(max-width: 700px)");
   const coarse = useMedia("(pointer: coarse)");
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
@@ -442,7 +448,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         narrow,
         touch,
         live,
-        drive: { samples, refused },
+        drive: { samples, refused, missed },
         released,
         renderer,
         opened,
@@ -454,7 +460,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         sample: sample.current,
         waveFrozen: waveFrozen.current,
       }),
-    [state, now, dpr, stage, narrow, touch, live, samples, refused, released, renderer, opened, lost, reduced, reducedMotion, pins],
+    [state, now, dpr, stage, narrow, touch, live, samples, refused, missed, released, renderer, opened, lost, reduced, reducedMotion, pins],
   );
   viewRef.current = view;
   const stageKey = `${Boolean(view.header && !view.field)}:${Boolean(view.banner)}:${Boolean(view.header?.note)}:${narrow}`;
@@ -491,6 +497,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
   useEffect(() => {
     setSamples([]);
     setRefused(null);
+    setMissed(null);
   }, [panel?.session]);
 
   // Send what the driver has due, then come back when it says.
@@ -518,16 +525,22 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         if (!d || d.id !== id) return;
         if (d.driver.observeStatus(players, t) !== null) setSamples([...d.driver.samples]);
       },
-      delta: (id, t, columns) => {
+      delta: (id, t, columns, tells) => {
         const d = driverRef.current;
         if (!d || d.id !== id) return;
-        if (d.driver.observeDelta(t, columns) !== null) setSamples([...d.driver.samples]);
+        if (d.driver.observeDelta(t, columns, tells) !== null) setSamples([...d.driver.samples]);
       },
       ack: (id, ack) => {
         const d = driverRef.current;
         if (!d || d.id !== id) return;
         d.driver.observeAck(ack.ok);
         setRefused(ack.ok ? null : (ack.reason ?? "The server refused it."));
+      },
+      action: (id, t, m) => {
+        const d = driverRef.current;
+        if (!d || d.id !== id) return;
+        if (d.driver.observeAction(m, t) !== null) setSamples([...d.driver.samples]);
+        setMissed(d.driver.missed);
       },
     };
     return () => {
@@ -551,8 +564,11 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
       const d = driverRef.current;
       if (!d) return;
       const t = localNow();
-      if (down) d.driver.press(inp, t);
-      else d.driver.release(inp, t);
+      if (down) {
+        d.driver.press(inp, t);
+        // what the last action missed is not what this key does
+        setMissed(d.driver.missed);
+      } else d.driver.release(inp, t);
       pump();
     },
     [pump],
@@ -662,7 +678,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           st.frame(localNow(), {
             stage: area,
             dpr,
-            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine })),
+            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
             reducedMotion,
             labels: (tid) => canvases.current.get(tid),
             flights: flightsRef.current,

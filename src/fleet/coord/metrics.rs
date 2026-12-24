@@ -211,7 +211,7 @@ pub async fn run(
             };
             probed.broadcast_live = Some(live);
         }
-        let text = snapshot.borrow().text.clone();
+        let text = snapshot.borrow().text().clone();
         if let Some(line) = emf_line(&text, &cfg.fleet, unix_ms(), &probed) {
             out(line);
         }
@@ -359,13 +359,13 @@ mod tests {
 
     #[test]
     fn the_metric_line_carries_every_metric_with_the_fleet_dimension() {
-        let snap = crate::fleet::coord::snapshot_of(&fixture(Some(750.0)));
+        let snap = crate::fleet::coord::snapshot_of(None, &fixture(Some(750.0)));
         let probed = Probed {
             broadcast_live: Some(true),
             cert_not_after: Some("2023-12-04T22:13:20Z".parse().unwrap()),
         };
         // 2023-11-14T22:13:20Z: 20 days before the certificate expires.
-        let line = emf_line(&snap.text, "prod", 1_700_000_000_000, &probed).unwrap();
+        let line = emf_line(snap.text(), "prod", 1_700_000_000_000, &probed).unwrap();
         assert_eq!(
             line,
             concat!(
@@ -399,7 +399,7 @@ mod tests {
     /// cannot be asked about.
     #[tokio::test]
     async fn a_pass_without_a_ceiling_emits_the_viewer_and_host_metrics() {
-        let (tx, rx) = watch::channel(crate::fleet::coord::snapshot_of(&fixture(None)));
+        let (tx, rx) = watch::channel(crate::fleet::coord::snapshot_of(None, &fixture(None)));
         let cfg = MetricsConfig {
             fleet: "prod".into(),
             every: Duration::from_millis(5),

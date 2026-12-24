@@ -911,6 +911,21 @@ export interface SnapshotMsg {
   state: FleetState;
 }
 
+/** A snapshot as it came: the page keeps it for the patches that follow (parseState reads it). */
+export interface RawSnapshotMsg {
+  type: "snapshot";
+  version: number;
+  raw: Record<string, unknown>;
+}
+
+/** What changed after version `since`, to a page that asked for patches in its seat message. */
+export interface PatchMsg {
+  type: "patch";
+  version: number;
+  since: number;
+  set: PatchSet[];
+}
+
 /** The first message on a connection: who it acts as, and the Turnstile site key when actions need one. */
 export interface HelloMsg {
   type: "hello";
@@ -1018,7 +1033,7 @@ export interface PauseMsg {
   type: "pause";
 }
 
-export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
+export type ServerMsg = SnapshotMsg | PatchMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
 
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
@@ -1067,6 +1082,8 @@ export interface SeatMsg {
   browser: string | null;
   /** This page has no broadcast to show instead, so it is seated as soon as there is room. */
   waits: boolean;
+  /** Send this page patches after its first snapshot. A coordinator that predates them sends snapshots. */
+  patches: true;
 }
 
 /** The viewer asked for the live video in this tab: a free seat, or its other tab's. */
@@ -1094,7 +1111,7 @@ export function playbackMessage(): string {
  * the ticket into proxy and access logs.
  */
 export function seatMessage(seat: string | null, returning: boolean, browser: string | null, waits: boolean): string {
-  const m: SeatMsg = { type: "seat", ticket: seat, returning, browser, waits };
+  const m: SeatMsg = { type: "seat", ticket: seat, returning, browser, waits, patches: true };
   return JSON.stringify(m);
 }
 
@@ -1844,38 +1861,31 @@ export function parseRenders(v: unknown): Renders | null {
   };
 }
 
-function parseState(o: Obj): FleetState {
-  const tiles = arr(o, "tiles", "state").map(parseTile);
-  const ids = new Set<string>();
-  for (const t of tiles) {
-    if (ids.has(t.id)) throw new ProtocolError(`tile id ${t.id} appears twice`);
-    ids.add(t.id);
-  }
-  const fleet = obj(o, "fleet", "state");
-  const viewers = isObj(o["viewers"]) ? o["viewers"] : {};
-  const actions: Action[] = arr(o, "actions", "state").flatMap((a) => {
-    if (!isObj(a)) return [];
-    return [
-      {
-        at: typeof a["at"] === "number" ? a["at"] : 0,
-        viewer: typeof a["viewer"] === "string" ? a["viewer"] : null,
-        id: typeof a["id"] === "string" ? a["id"] : null,
-        name: typeof a["name"] === "string" ? a["name"] : "",
-        args: isObj(a["args"]) ? a["args"] : null,
-        summary: typeof a["summary"] === "string" ? a["summary"] : null,
-        outcome: typeof a["outcome"] === "string" ? a["outcome"] : null,
-      },
-    ];
-  });
-  const aspect = numOrNull(o, "image_aspect", "state") ?? DEFAULT_IMAGE_ASPECT;
-  if (aspect <= 0) throw new ProtocolError("image_aspect is not positive");
-  const sb = isObj(o["scoreboard"]) ? o["scoreboard"] : {};
-  const lay = isObj(o["layout"]) ? o["layout"] : null;
-  return {
-    layout: lay ? { generation: num(lay, "generation", "layout"), from_frame: num(lay, "from_frame", "layout") } : { generation: 0, from_frame: 0 },
-    tiles,
-    image_aspect: aspect,
-    fleet: {
+type StateParts = { [K in keyof FleetState]-?: (o: Obj) => NonNullable<FleetState[K]> | Extract<FleetState[K], null> };
+
+/** Each part of the state from the coordinator's part of the same name, and from nothing else. */
+const STATE_PARTS: StateParts = {
+  layout: (o) => {
+    const lay = isObj(o["layout"]) ? o["layout"] : null;
+    return lay ? { generation: num(lay, "generation", "layout"), from_frame: num(lay, "from_frame", "layout") } : { generation: 0, from_frame: 0 };
+  },
+  tiles: (o) => {
+    const tiles = arr(o, "tiles", "state").map(parseTile);
+    const ids = new Set<string>();
+    for (const t of tiles) {
+      if (ids.has(t.id)) throw new ProtocolError(`tile id ${t.id} appears twice`);
+      ids.add(t.id);
+    }
+    return tiles;
+  },
+  image_aspect: (o) => {
+    const aspect = numOrNull(o, "image_aspect", "state") ?? DEFAULT_IMAGE_ASPECT;
+    if (aspect <= 0) throw new ProtocolError("image_aspect is not positive");
+    return aspect;
+  },
+  fleet: (o) => {
+    const fleet = obj(o, "fleet", "state");
+    return {
       hosts: arr(fleet, "hosts", "fleet").map((h, i) => {
         const where = `fleet.hosts[${i}]`;
         if (!isObj(h)) throw new ProtocolError(`${where} is not an object`);
@@ -1887,22 +1897,26 @@ function parseState(o: Obj): FleetState {
       power: parsePower(fleet["power"]),
       // Whether the coordinator has a Starts host class; a coordinator that predates the field has none to report.
       starts_class: fleet["starts_class"] === true,
-    },
-    borrow: isObj(o["borrow"])
+    };
+  },
+  borrow: (o) =>
+    isObj(o["borrow"])
       ? {
           cap: num(o["borrow"], "cap", "borrow"),
           lent: num(o["borrow"], "lent", "borrow"),
           next_return_at: numOrNull(o["borrow"], "next_return_at", "borrow"),
         }
       : null,
-    counters: isObj(o["counters"])
+  counters: (o) =>
+    isObj(o["counters"])
       ? {
           restores: num(o["counters"], "restores", "counters"),
           restores_last_hour: numOrNull(o["counters"], "restores_last_hour", "counters") ?? 0,
           scrubs: numOrNull(o["counters"], "scrubs", "counters") ?? 0,
         }
       : null,
-    failures: arr(o, "failures", "state").map((f, i) => {
+  failures: (o) =>
+    arr(o, "failures", "state").map((f, i) => {
       const where = `failures[${i}]`;
       if (!isObj(f)) throw new ProtocolError(`${where} is not an object`);
       return {
@@ -1913,23 +1927,44 @@ function parseState(o: Obj): FleetState {
         error: strOrNull(f, "error", where),
       };
     }),
-    scene: parseScene(obj(o, "scene", "state")),
-    relaunch_all: parseRelaunchAll(o["relaunch_all"]),
-    races: parseRaces(o["races"]),
-    next_race_at: numOrNull(o, "next_race_at", "state"),
-    cooldown_until: numOrNull(o, "cooldown_until", "state"),
-    scoreboard: {
+  scene: (o) => parseScene(obj(o, "scene", "state")),
+  relaunch_all: (o) => parseRelaunchAll(o["relaunch_all"]),
+  races: (o) => parseRaces(o["races"]),
+  next_race_at: (o) => numOrNull(o, "next_race_at", "state"),
+  cooldown_until: (o) => numOrNull(o, "cooldown_until", "state"),
+  scoreboard: (o) => {
+    const sb = isObj(o["scoreboard"]) ? o["scoreboard"] : {};
+    return {
       fcvm: parseHalfScore(sb["fcvm"], "scoreboard.fcvm"),
       ec2: parseHalfScore(sb["ec2"], "scoreboard.ec2"),
       lambda: parseHalfScore(sb["lambda"], "scoreboard.lambda"),
-    },
-    nudges: parseNudges(o["nudges"]),
-    viewers: {
+    };
+  },
+  nudges: (o) => parseNudges(o["nudges"]),
+  viewers: (o) => {
+    const viewers = isObj(o["viewers"]) ? o["viewers"] : {};
+    return {
       count: typeof viewers["count"] === "number" ? viewers["count"] : 0,
       active: typeof viewers["active"] === "number" ? viewers["active"] : 0,
-    },
-    actions,
-    aggregates: arr(o, "aggregates", "state").map((a, i) => {
+    };
+  },
+  actions: (o) =>
+    arr(o, "actions", "state").flatMap((a): Action[] => {
+      if (!isObj(a)) return [];
+      return [
+        {
+          at: typeof a["at"] === "number" ? a["at"] : 0,
+          viewer: typeof a["viewer"] === "string" ? a["viewer"] : null,
+          id: typeof a["id"] === "string" ? a["id"] : null,
+          name: typeof a["name"] === "string" ? a["name"] : "",
+          args: isObj(a["args"]) ? a["args"] : null,
+          summary: typeof a["summary"] === "string" ? a["summary"] : null,
+          outcome: typeof a["outcome"] === "string" ? a["outcome"] : null,
+        },
+      ];
+    }),
+  aggregates: (o) =>
+    arr(o, "aggregates", "state").map((a, i): Aggregate => {
       const where = `aggregates[${i}]`;
       if (!isObj(a)) throw new ProtocolError(`${where} is not an object`);
       const half = str(a, "half", where);
@@ -1944,12 +1979,13 @@ function parseState(o: Obj): FleetState {
         tiles: arr(a, "tiles", where).filter((x): x is string => typeof x === "string"),
       };
     }),
-    phones: parsePhones(o["phones"]),
-    potato: parsePotato(o["potato"]),
-    windows: parseWindows(o["windows"]),
-    minecraft: parseMinecraft(o["minecraft"]),
-    renders: parseRenders(o["renders"]),
-    starts: isObj(o["starts"])
+  phones: (o) => parsePhones(o["phones"]),
+  potato: (o) => parsePotato(o["potato"]),
+  windows: (o) => parseWindows(o["windows"]),
+  minecraft: (o) => parseMinecraft(o["minecraft"]),
+  renders: (o) => parseRenders(o["renders"]),
+  starts: (o) =>
+    isObj(o["starts"])
       ? {
           host: strOrNull(o["starts"], "host", "starts"),
           url: strOrNull(o["starts"], "url", "starts"),
@@ -1957,7 +1993,70 @@ function parseState(o: Obj): FleetState {
           hosts: arr(o["starts"], "hosts", "starts").map(parseStartsHost),
         }
       : null,
+};
+
+/** The coordinator's state as it sent it, and what the page read from it. */
+export interface ParsedState {
+  raw: Obj;
+  state: FleetState;
+}
+
+/**
+ * Read a state. A part that is the same object as in `prev` (applyPatch keeps the ones a patch
+ * did not reach) is not read again: the page keeps the object it has.
+ */
+export function parseState(raw: Obj, prev: ParsedState | null = null): FleetState {
+  const read = <K extends keyof FleetState>(k: K): FleetState[K] =>
+    prev !== null && raw[k] === prev.raw[k] ? prev.state[k] : (STATE_PARTS[k](raw) as FleetState[K]);
+  return Object.fromEntries((Object.keys(STATE_PARTS) as (keyof FleetState)[]).map((k) => [k, read(k)])) as unknown as FleetState;
+}
+
+/** One value a patch replaces: the steps to it from the state, and the value. */
+export type PatchSet = readonly [path: readonly (string | number)[], value: unknown];
+
+/**
+ * The state with a patch's values in their places. `raw` is left as it is, and every object the
+ * patch does not reach is the same object in the result. Throws ProtocolError when a path is not
+ * in the state: the page does not hold what the coordinator thinks it does.
+ */
+export function applyPatch(raw: Obj, set: readonly PatchSet[]): Obj {
+  // The objects this patch has copied already, which it may change.
+  const own = new Set<unknown>();
+  const copy = (v: Obj | unknown[]): Obj | unknown[] => {
+    if (own.has(v)) return v;
+    const c = Array.isArray(v) ? [...v] : { ...v };
+    own.add(c);
+    return c;
   };
+  const out = copy(raw) as Obj;
+  for (const [path, value] of set) {
+    const where = `patch ${JSON.stringify(path)}`;
+    if (path.length === 0) throw new ProtocolError(`${where} names nothing`);
+    let at: Obj | unknown[] = out;
+    path.forEach((step, i) => {
+      if (Array.isArray(at) ? typeof step !== "number" : typeof step !== "string") throw new ProtocolError(`${where} is not in the state`);
+      if (!Object.hasOwn(at, step)) throw new ProtocolError(`${where} is not in the state`);
+      const holder = at as Record<string | number, unknown>;
+      if (i === path.length - 1) {
+        holder[step] = value;
+        return;
+      }
+      const next = holder[step];
+      if (!isObj(next) && !Array.isArray(next)) throw new ProtocolError(`${where} is not in the state`);
+      at = copy(next);
+      holder[step] = at;
+    });
+  }
+  return out;
+}
+
+function parsePatchSet(v: Obj): PatchSet[] {
+  return arr(v, "set", "patch").map((e, i) => {
+    if (!Array.isArray(e) || e.length !== 2 || !Array.isArray(e[0]) || !e[0].every((x) => typeof x === "string" || typeof x === "number")) {
+      throw new ProtocolError(`patch.set[${i}] is not a path and a value`);
+    }
+    return [e[0] as (string | number)[], e[1] as unknown] as const;
+  });
 }
 
 function parseStartsHost(v: unknown, i: number): StartsHost {
@@ -2017,8 +2116,14 @@ function parseAdmission(v: Obj): AdmissionMsg {
   };
 }
 
-/** Parse one text message from /live. Throws ProtocolError on anything malformed. */
+/** Parse one text message from /live, with a snapshot's state read. Throws ProtocolError on anything malformed. */
 export function parseServerMsg(text: string): ServerMsg {
+  const m = readServerMsg(text);
+  return m.type === "snapshot" ? { type: "snapshot", version: m.version, state: parseState(m.raw) } : m;
+}
+
+/** Parse one text message from /live, with a snapshot's state as it came. Throws ProtocolError on anything malformed. */
+export function readServerMsg(text: string): Exclude<ServerMsg, SnapshotMsg> | RawSnapshotMsg {
   let v: unknown;
   try {
     v = JSON.parse(text);
@@ -2028,7 +2133,9 @@ export function parseServerMsg(text: string): ServerMsg {
   if (!isObj(v)) throw new ProtocolError("message is not an object");
   switch (v["type"]) {
     case "snapshot":
-      return { type: "snapshot", version: num(v, "version", "snapshot"), state: parseState(obj(v, "state", "snapshot")) };
+      return { type: "snapshot", version: num(v, "version", "snapshot"), raw: obj(v, "state", "snapshot") };
+    case "patch":
+      return { type: "patch", version: num(v, "version", "patch"), since: num(v, "since", "patch"), set: parsePatchSet(v) };
     case "hello":
       return { type: "hello", viewer: str(v, "viewer", "hello"), turnstile: strOrNull(v, "turnstile", "hello") };
     case "verified":

@@ -495,6 +495,8 @@ export class MockMinecraft {
 
   /** Tests: the hosts stop sending their status rows. */
   statusOff = false;
+  /** Every place and dig finds nothing in reach. */
+  outOfReach = false;
 
   /** Tests: the servers (by number) whose status rows say failed. */
   failed = new Set<number>();
@@ -924,13 +926,19 @@ export class MockMinecraft {
     }
     b.jump = keys.includes("jump") ? 1.2 : 0;
     let acted = false;
+    const told: string[] = [];
     for (const a of d.actions.splice(0)) {
       const c = this.column(s, b.x + fx * 1.5, b.z + fz * 1.5);
-      if (!c) continue;
+      const reached = c !== null && !this.outOfReach;
+      told.push(JSON.stringify({ type: "action", seq: a.seq, action: a.action, result: reached ? "changed" : "out_of_reach" }));
+      if (!reached) continue;
       if (a.action === "place") this.setColumn(s, c.i, b.dye, c.y + 1);
       else this.setColumn(s, c.i, c.m === M.water ? M.water : c.y > 60 ? M.dirt : M.stone, c.y - 1);
       acted = true;
     }
+    // the change first, then what the action did
+    if (acted) this.flushDeltas();
+    for (const m of told) this.broadcast(s, m);
     const moved = b.x !== before.x || b.z !== before.z || b.yaw !== before.yaw || b.jump !== before.jump || acted;
     if (moved && d.waiting !== null) {
       d.shown = { seq: d.waiting, moved_at: now };
@@ -1026,7 +1034,7 @@ export class MockMinecraft {
         }
         v = { ws, viewer, sent: [] };
         s.sockets.add(v);
-        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null }));
+        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null, actions: true }));
         ws.send(this.mapOf(s));
         ws.send(this.status(s, this.host.now()));
         return;

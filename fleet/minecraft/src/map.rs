@@ -109,19 +109,33 @@ impl Grid {
         changed(&self.ground, &next.ground)
     }
 
+    /// What the grid holds of the column at block (x, z), its top and its ground; `None` outside it.
+    pub fn at(&self, x: i32, z: i32) -> Option<(Cell, Cell)> {
+        let i = self.index(x, z)?;
+        Some((self.cells[i], self.ground[i]))
+    }
+
+    pub fn index(&self, x: i32, z: i32) -> Option<usize> {
+        let (i, j) = (x - self.region.x0, z - self.region.z0);
+        let (w, h) = (self.region.w as i32, self.region.h as i32);
+        (i >= 0 && j >= 0 && i < w && j < h).then(|| (j * w + i) as usize)
+    }
+
     /// The `delta` message from `self` to `next`: `None` when neither layer changed, and
     /// `ground` only when the ground did.
     pub fn delta_message(&self, next: &Grid, seq: u64) -> Option<serde_json::Value> {
         let (cells, ground) = (self.delta(next), self.ground_delta(next));
-        if cells.is_empty() && ground.is_empty() {
-            return None;
-        }
-        let mut m = serde_json::json!({"type": "delta", "seq": seq, "cells": cells});
-        if !ground.is_empty() {
-            m["ground"] = serde_json::json!(ground);
-        }
-        Some(m)
+        (!cells.is_empty() || !ground.is_empty()).then(|| delta_message(&cells, &ground, seq))
     }
+}
+
+/// A `delta` message of these columns, `[index, material, height]` each.
+pub fn delta_message(cells: &[[u32; 3]], ground: &[[u32; 3]], seq: u64) -> serde_json::Value {
+    let mut m = serde_json::json!({"type": "delta", "seq": seq, "cells": cells});
+    if !ground.is_empty() {
+        m["ground"] = serde_json::json!(ground);
+    }
+    m
 }
 
 fn encode(cells: &[Cell]) -> String {

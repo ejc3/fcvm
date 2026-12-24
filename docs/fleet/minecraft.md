@@ -101,8 +101,9 @@ fcvm's lockfile.
   is used anywhere. Beside each top block the map carries the column's ground: the highest block
   that is not leaves, a plant or water, up to 48 blocks down, so the page draws the forest floor
   under a canopy and a lake's bed from what is there. A column whose top block has not changed
-  keeps the ground it had; one row in 16 is read again each time, so a block placed under a
-  canopy shows within 3.2 s.
+  keeps the ground it had; one row in 16 is read again each time, so a block another bot places
+  under a canopy shows within 3.2 s. While a viewer drives, the columns within 6 blocks of
+  their bot are read every 100 ms, ground included, and sent when they change.
 - **Ticks per second**, as a client measures them: the server's game time in its `set_time`
   packets against the program's own clock over 10 s.
 - **The view socket** (`GET /view`, fleet/PROTOCOL.md "Minecraft tile"): the page's only route to
@@ -114,7 +115,10 @@ fcvm's lockfile.
   viewer is the one its direct token names, so no other page can drive. A message names the keys
   held, where the bot looks and at most one action (place or break); the keys are a lease that
   ends 1 s after the last message, so a lost key-up never leaves a bot walking. No message
-  carries text or a command.
+  carries text or a command. The tile says what each place or break did (the `action` message),
+  and the panel says so when the map shows no change for it: nothing in reach, a block the
+  server gave no new state for within 1 s, or one the map does not show (under the column's top
+  block, outside the map or above y 191).
 
 ## The wall mode
 
@@ -366,8 +370,8 @@ guard; pure and unit-tested) and `fleet/web/app/_wall/minecraft-gl.ts` and `mine
   only for the ones that stand above a neighbour (the two that face the camera are drawn), and
   the water's surface. Trunks, plants, lone trees and the figures are boxes of 44 bytes. It is
   rebuilt and uploaded when the world, its fork's source or its glowing columns change, at most
-  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch or a new level of detail is built at
-  once). The page takes a grid of at most 262,144 columns, 1,024 a side, which is the
+  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, a new level of detail, and
+  the held server while its viewer acts are built at once). The page takes a grid of at most 262,144 columns, 1,024 a side, which is the
   largest region a tile serves (512 x 512): a rebuild took 4 ms for the tile's 128 x 128, 16 ms
   for 256 x 256 and 66 ms for 512 x 512 (node, a shared development host).
 - **What one block per column cannot say is guessed**: a cliff is solid down to its lowest
@@ -386,7 +390,11 @@ guard; pure and unit-tested) and `fleet/web/app/_wall/minecraft-gl.ts` and `mine
   gives up a level: first detail (one column for every 2 x 2 blocks), then frames (10 a second),
   then the flight (one still view a second, a column for every 4 x 4 blocks). A reduced view says
   "Reduced detail" on its tile, and a coarse column is outlined when any column it stands for
-  differs from the fork's source, so the outline agrees with the count. After 20 s of frames
+  differs from the fork's source, so the outline agrees with the count. Whatever the level,
+  the squares round the viewer's own bot (two each way) are drawn block for block, and while the
+  viewer holds a key, and for 1.5 s after it is let go, the page draws up to 10 times a second,
+  so what they place or break shows when the tile sends it; with reduced motion it is up to 4
+  times a second. After 20 s of frames
   that keep up with the display (done by its next tick, whatever its rate) the page tries one
   level up; a recovery that fails doubles the wait before the next, to 320 s, and one that holds
   starts it over. A frame the GPU never reports done is drawn past after 5 s and counted. A

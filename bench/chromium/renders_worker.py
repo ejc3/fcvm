@@ -19,8 +19,9 @@ Lines out:  {"ready": true} once the harness modules are imported, then one
             {"seq", "page", "level", "ok", "ms", "error", "stage", "sha256",
              "bytes", "cpu_ms", "t0_ns", "t1_ns", "detail"} per job, in order.
             An fcvm job whose driver returned writes {"answered": true, "seq",
-            "ok", "ms", "error"} first, when the answer is in hand and before the
-            clone's teardown, so the module can start its next render then.
+            "ok", "ms", "restore_ms", "error"} first, when the answer is in hand
+            and before the clone's teardown, so the module can start its next
+            render then.
 
 With --shot-file PATH the worker asks the driver for the image's bytes and writes them to
 PATH (its own staging file) after the answer is in hand and before the line that answers:
@@ -32,7 +33,9 @@ lines are as above and nothing is written.
 "ms" is what the page shows: for fcvm the request's blocking_ms (from just
 before `fcvm snapshot run` is spawned until the driver returns; the teardown
 that follows is outside it and inside this worker's turn), for kitesurf the
-time of drive(). Clocks are time.monotonic_ns().
+time of drive(). "restore_ms" is the part of an fcvm render's "ms" until the
+clone's browser first answered (`restore_ms`). Clocks are
+time.monotonic_ns().
 """
 
 import argparse
@@ -74,12 +77,29 @@ def stage_shot(path, render):
     return True
 
 
+def restore_ms(rec):
+    """The time from the clone's start until its browser first answered, or None when it
+    never did. The accept of its port is earlier: the host's forwarder can accept for a
+    clone that is still being restored. The harness's own step between the accept and the
+    driver's start is not in it."""
+    port = rec.get("spawn_to_port_ms")
+    stages = (rec.get("render") or {}).get("stages") or {}
+    if port is None:
+        return None
+    if stages.get("resolve_ms"):
+        return port + stages["resolve_ms"]
+    # A prewired target is not asked for: the first answer is the WebSocket's.
+    connect = [stages.get(name) for name in ("connect_wait_ms", "tcp_ms", "upgrade_ms")]
+    return None if None in connect else port + sum(connect)
+
+
 def fcvm_render(reqbench, args, job, rep, emit, shot_file=""):
     args.url = job["url"]
 
     def answered(rec):
         line = {"answered": True, "seq": job["seq"], "ok": bool(rec.get("ok")),
-                "ms": rec.get("blocking_ms"), "error": rec.get("error")}
+                "ms": rec.get("blocking_ms"), "restore_ms": restore_ms(rec),
+                "error": rec.get("error")}
         render = rec.get("render") or {}
         if shot_file and line["ok"] and stage_shot(shot_file, render):
             line.update(sha256=render.get("image_sha256"), bytes=render.get("image_bytes"), shot=True)

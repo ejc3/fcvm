@@ -19,7 +19,7 @@ class X264Encoder {
   X264Encoder(const X264Encoder&) = delete;
   X264Encoder& operator=(const X264Encoder&) = delete;
 
-  // w x h I420 pictures (w and h even) at `fps`; q 0 lo, 1 std, 2 hi (PROTOCOL.md "Stream
+  // w x h I420 pictures (w and h even) at `fps`; q a StreamQuality (PROTOCOL.md "Stream
   // quality"). Fails when x264's SPS lacks the bitstream_restriction the page needs.
   bool open(int w, int h, int fps, int q, std::string* err);
   // One Annex-B access unit for the picture in y/u/v (strides w, w/2, w/2). force_idr asks

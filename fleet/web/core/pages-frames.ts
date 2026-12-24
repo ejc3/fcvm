@@ -30,6 +30,8 @@ export interface RenderFrame {
   /** When the answer arrived (Unix ms, the host's clock). */
   at: number;
   ms: number;
+  /** Of `ms`, the restore; null for a render with none, and from a host that does not say. */
+  restoreMs: number | null;
   ok: boolean;
   sha256: string | null;
   /** What the image is fetched with, once, while this socket is open. */
@@ -48,7 +50,15 @@ export interface StatsFrame {
   report: RendersReport;
 }
 
-export type FrameMsg = HelloFrame | RenderFrame | StatsFrame;
+/** A tile has had a render out since `since` (Unix ms, the host's clock); null once it has none. */
+export interface RenderingFrame {
+  type: "rendering";
+  side: string;
+  page: string;
+  since: number | null;
+}
+
+export type FrameMsg = HelloFrame | RenderFrame | RenderingFrame | StatsFrame;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -109,6 +119,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
       const skipped = v["skipped"];
       const error = v["error"];
       const grant = v["grant"];
+      const restore = v["restore_ms"];
       return {
         type: "render",
         side: str(v, "side", w),
@@ -116,6 +127,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
         seq: num(v, "seq", w),
         at: num(v, "at", w),
         ms: num(v, "ms", w),
+        restoreMs: typeof restore === "number" && Number.isFinite(restore) && restore >= 0 ? restore : null,
         ok,
         sha256: ok && typeof sha === "string" ? sha : null,
         grant: ok && typeof grant === "string" && grant !== "" ? grant : null,
@@ -125,6 +137,10 @@ export function parseFrameMsg(text: string): FrameMsg | null {
         skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? Math.min(skipped, MARKS_KEPT) : 0,
         error: typeof error === "string" ? error : null,
       };
+    }
+    case "rendering": {
+      const w = "rendering";
+      return { type: "rendering", side: str(v, "side", w), page: str(v, "page", w), since: v["since"] === null ? null : num(v, "since", w) };
     }
     case "stats":
       return { type: "stats", at: num(v, "at", "stats"), report: parseRendersReport(v["report"], "stats.report") };
@@ -159,6 +175,8 @@ export interface Mark {
   /** When the render's answer arrived, the host's clock; a skipped mark has the time of the render after it. */
   at: number;
   ms: number;
+  /** Of `ms`, the restore, when the host said. */
+  restoreMs: number | null;
   kind: "ok" | "failed" | "skipped";
 }
 
@@ -179,6 +197,8 @@ export interface TileFrames {
 export interface FramesState {
   hello: HelloFrame | null;
   tiles: Record<string, TileFrames>;
+  /** By tile: since when its oldest render out has run (the host's clock), as this connection was told. */
+  rendering: Record<string, number>;
   /** The latest `stats` report, and when it arrived (local ms). */
   stats: RendersReport | null;
   statsAt: number | null;
@@ -193,7 +213,7 @@ export function tileKey(side: string, page: string): string {
 }
 
 export function framesInit(): FramesState {
-  return { hello: null, tiles: {}, stats: null, statsAt: null, offsets: [] };
+  return { hello: null, tiles: {}, rendering: {}, stats: null, statsAt: null, offsets: [] };
 }
 
 function withOffset(s: FramesState, hostAt: number, localNow: number): number[] {
@@ -236,6 +256,7 @@ function keptBeforeHello(s: FramesState, at: number): boolean {
 export function frameIsFresh(s: FramesState, m: FrameMsg, roster: ReadonlySet<string> | null): boolean {
   switch (m.type) {
     case "hello":
+    case "rendering":
       return false;
     case "stats":
       return (s.stats === null || m.report.at !== s.stats.at) && !keptBeforeHello(s, m.report.at);
@@ -248,7 +269,14 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
   switch (m.type) {
     case "hello":
       // A new connection: what an earlier one sent stays until this one replaces it.
-      return { ...s, hello: m };
+      // Not a render under way: the host says those again.
+      return { ...s, hello: m, rendering: {} };
+    case "rendering": {
+      const key = tileKey(m.side, m.page);
+      if (roster !== null && !roster.has(key)) return s;
+      const { [key]: _, ...others } = s.rendering;
+      return { ...s, rendering: m.since === null ? others : { ...others, [key]: m.since } };
+    }
     case "stats":
       // The report it has, sent again (the host sends its latest to every new connection whatever
       // its age), renews nothing: a stalled host's report must not read as live. Any other time is
@@ -264,8 +292,8 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
       // connection) has its seq and its time: it adds no mark. A lower seq at a later time is a
       // new render from a host whose count started over.
       if (!isRepeat(prev, m)) {
-        for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, kind: "skipped" });
-        marks.push({ at: m.at, ms: m.ms, kind: m.ok ? "ok" : "failed" });
+        for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, restoreMs: null, kind: "skipped" });
+        marks.push({ at: m.at, ms: m.ms, restoreMs: m.restoreMs, kind: m.ok ? "ok" : "failed" });
       }
       const tile: TileFrames = {
         seq: m.seq,

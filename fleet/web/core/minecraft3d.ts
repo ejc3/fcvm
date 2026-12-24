@@ -27,6 +27,10 @@ export const MATERIAL_RGB01: readonly (readonly [number, number, number])[] = MA
 
 /** Bytes per column instance: x and z (two bytes each, little-endian), material, height, base (how far down its sides reach), flags. */
 export const COLUMN_BYTES = 8;
+/** Set in an instance's x: it is one block wide whatever the scene's step (a side is at most 1024 blocks). */
+export const ONE_BLOCK = 0x8000;
+/** Squares of `step` blocks drawn one for one each way from the driven bot's own: 4 blocks or more, past what it reaches looking down at DRIVE_PITCH. */
+export const NEAR_SQUARES = 2;
 /** Flags: bits 0-1 how many neighbours stand higher, bits 2-4 water depth in blocks, bit 5 just changed, bit 6 a canopy, bit 7 differs from the fork's source. */
 export const FLAG_RECENT = 32;
 export const FLAG_CANOPY = 64;
@@ -141,6 +145,8 @@ export interface SceneOpts {
   recent?: ReadonlySet<number> | null;
   /** Draw one column for every `step` x `step` blocks (1, 2 or 4): a quarter or a sixteenth of the work. */
   step?: number;
+  /** The square of `step` blocks the viewer's bot stands in: the ones round it (NEAR_SQUARES) are drawn block for block. */
+  near?: { x: number; z: number } | null;
 }
 
 /**
@@ -149,7 +155,7 @@ export interface SceneOpts {
  * leaves, spreading inward, with a trunk under each canopy's top; a lake's bed deepens from its
  * shore; a plant is a small box on the block under it. `ground` replaces each of those guesses.
  * With `step` above 1 each drawn column stands for a square of blocks: the one the bots built
- * highest on, else its first.
+ * highest on, else its first. Round `near` every block's column is drawn.
  */
 export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpts = {}): McScene {
   const { w, h } = world.region;
@@ -269,7 +275,18 @@ export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpt
       rep[d] = pick;
     }
   }
-  const bedOf = (d: number) => gh[rep[d]!]! - depth[rep[d]!]!;
+  const near = step > 1 ? (opts.near ?? null) : null;
+  const isNear = (dx: number, dz: number) => near !== null && Math.abs(dx - near.x) <= NEAR_SQUARES && Math.abs(dz - near.z) <= NEAR_SQUARES;
+  const squareAt = (x: number, z: number) => Math.floor(z / step) * dw + Math.floor(x / step);
+  const columnsOf = (d: number) => {
+    const out: number[] = [];
+    const x0 = (d % dw) * step;
+    const z0 = Math.floor(d / dw) * step;
+    for (let z = z0; z < Math.min(h, z0 + step); z++) for (let x = x0; x < Math.min(w, x0 + step); x++) out.push(z * w + x);
+    return out;
+  };
+  const bedAt = (i: number) => gh[i]! - depth[i]!;
+  const bedOf = (d: number) => (isNear(d % dw, Math.floor(d / dw)) ? Math.min(...columnsOf(d).map(bedAt)) : bedAt(rep[d]!));
   const isLeaf = (d: number) => top[rep[d]!] === LEAVES;
   const crownOf = (d: number) => c[rep[d]! * 2 + 1]!;
   /** Where a canopy's underside is: a few blocks under its crown, clear of the ground. */
@@ -284,9 +301,31 @@ export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpt
     if (base < y) sides.put(x, z, m, y, base, flags);
     if (m === WATER && (flags & FLAG_CANOPY) === 0) water.put(x, z, m, y, base, flags);
   };
+  /** A square near the driven bot, one instance a block: its ground, and the leaves over it. */
+  const putBlocks = (d: number) => {
+    for (const i of columnsOf(d)) {
+      const x = i % w;
+      const z = (i - x) / w;
+      const y = gh[i]!;
+      const nb = [[x - 1, z], [x + 1, z], [x, z - 1], [x, z + 1]].map(([a, b]) => {
+        if (a! < 0 || b! < 0 || a! >= w || b! >= h) return floor;
+        const s = squareAt(a!, b!);
+        return bedAt(isNear(s % dw, Math.floor(s / dw)) ? b! * w + a! : rep[s]!);
+      });
+      let flags = Math.min(3, nb.filter((v) => v > y).length) | (depth[i]! << 2);
+      if (opts.recent?.has(i)) flags |= FLAG_RECENT;
+      if (differs[i]) flags |= FLAG_DIFF;
+      const unknown = top[i] === 0 && c[i * 2 + 1] === 0;
+      put(x | ONE_BLOCK, z, gm[i]!, unknown ? floor : y, unknown ? floor : Math.max(floor, Math.min(bedAt(i), ...nb)), flags);
+      const crown = c[i * 2 + 1]!;
+      if (top[i] === LEAVES) put(x | ONE_BLOCK, z, LEAVES, crown, crown - y <= 2 ? y : Math.max(y + 2, crown - 3), FLAG_CANOPY);
+    }
+  };
   for (let d = 0; d < dw * dh; d++) {
     const dx = d % dw;
     const dz = (d - dx) / dw;
+    const fine = isNear(dx, dz);
+    if (fine) putBlocks(d);
     const i = rep[d]!;
     const x = dx * step;
     const z = dz * step;
@@ -300,7 +339,7 @@ export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpt
     if (cellDiff[d]) flags |= FLAG_DIFF;
     const unknown = top[i] === 0 && c[i * 2 + 1] === 0;
     const bed = y - depth[i]!;
-    put(x, z, gm[i]!, unknown ? floor : y, unknown ? floor : Math.max(floor, Math.min(bed, ...nb)), flags);
+    if (!fine) put(x, z, gm[i]!, unknown ? floor : y, unknown ? floor : Math.max(floor, Math.min(bed, ...nb)), flags);
     const t = top[i]!;
     if (SMALL.has(t) && step === 1) {
       const v = hash2(x, z);
@@ -312,7 +351,7 @@ export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpt
     const mid = step / 2;
     if (crown - y <= 2) {
       // A bush: leaves down to the ground.
-      put(x, z, LEAVES, crown, y, FLAG_CANOPY);
+      if (!fine) put(x, z, LEAVES, crown, y, FLAG_CANOPY);
       continue;
     }
     const under = underOf(d);
@@ -328,8 +367,8 @@ export function sceneOf(world: McWorld, remap: Uint8Array | null, opts: SceneOpt
     }
     // Part of a wide canopy: its top, and its sides down to the canopy beside it or its own underside.
     let base = crown;
-    for (const j of around) base = Math.min(base, j >= 0 && isLeaf(j) ? Math.max(under, crownOf(j)) : under);
-    put(x, z, LEAVES, crown, base, FLAG_CANOPY);
+    for (const j of around) base = Math.min(base, j >= 0 && isLeaf(j) && !isNear(j % dw, Math.floor(j / dw)) ? Math.max(under, crownOf(j)) : under);
+    if (!fine) put(x, z, LEAVES, crown, base, FLAG_CANOPY);
     // A trunk under each top of the canopy.
     let peak = true;
     for (let oz = -1; oz <= 1 && peak; oz++) {

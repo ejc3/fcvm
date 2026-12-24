@@ -12,14 +12,16 @@ uniform mat4 uVP; uniform vec3 uEye; uniform highp int uPass; uniform float uSte
 out vec3 vWorld; out vec2 vUV; out vec3 vAlb; flat out vec3 vN; flat out vec3 vFlag; out float vShade;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
-  float cx = float(aAt.x), cz = float(aAt.y);
+  float cx = float(aAt.x & 1023u), cz = float(aAt.y);
+  // A column drawn one for one among coarser ones (ONE_BLOCK in core/minecraft3d.ts).
+  float wide = (aAt.x & 32768u) != 0u ? 1.0 : uStep;
   uint mat = aCell.x; float h = float(aCell.y), base = float(aCell.z); uint fl = aCell.w;
   float depth = float((fl >> 2u) & 7u);
   bool canopy = ((fl >> 6u) & 1u) == 1u;
   bool water = mat == 1u && !canopy;
   vec3 p = aPos;
   // Only the two sides that face the camera are drawn.
-  float sx = uEye.x > cx + 0.5 * uStep ? 1.0 : 0.0, sz = uEye.z > cz + 0.5 * uStep ? 1.0 : 0.0;
+  float sx = uEye.x > cx + 0.5 * wide ? 1.0 : 0.0, sz = uEye.z > cz + 0.5 * wide ? 1.0 : 0.0;
   vN = vec3(0.0, 1.0, 0.0);
   if (aFace > 0.5 && aFace < 1.5) { p.x = sx; vN = vec3(sx * 2.0 - 1.0, 0.0, 0.0); }
   if (aFace > 1.5) { p.z = sz; vN = vec3(0.0, 0.0, sz * 2.0 - 1.0); }
@@ -31,7 +33,7 @@ void main() {
     if (uPass == 0) { top = h - depth; alb = mix(vec3(0.72, 0.66, 0.46), vec3(0.2, 0.26, 0.3), depth / 7.0); base = min(base, top); }
     else top = h - 0.14;
   }
-  vWorld = vec3(cx + p.x * uStep, mix(min(base, top), top, p.y), cz + p.z * uStep);
+  vWorld = vec3(cx + p.x * wide, mix(min(base, top), top, p.y), cz + p.z * wide);
   vUV = aFace < 0.5 ? vWorld.xz : (aFace < 1.5 ? vWorld.zy : vWorld.xy);
   vShade = (aFace < 0.5 ? 1.0 - float(fl & 3u) * 0.07 : mix(canopy ? 0.78 : 0.6, 1.0, p.y)) * (0.8 + (h - 126.0) * 0.006);
   vAlb = alb; vFlag = vec3(float((fl >> 7u) & 1u), float((fl >> 5u) & 1u), canopy ? 1.0 : 0.0);

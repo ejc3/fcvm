@@ -30,6 +30,7 @@ pub mod potato_log;
 pub mod scene_token;
 pub mod secrets;
 pub mod sigv4;
+pub mod snapshot;
 pub mod spend;
 pub mod store;
 pub mod text_check;
@@ -42,26 +43,18 @@ use crate::fleet::aggregate::{Layout, TileSpec};
 use crate::fleet::now_ms;
 use crate::fleet::tunnel;
 use anyhow::{bail, Context, Result};
-use fleet_core::protocol::{
-    AgentMsg, AssignSlot, BudgetPlan, ClaimMsg, CoordMsg, ServerMsg, SharedScene,
-};
+use fleet_core::protocol::{AgentMsg, AssignSlot, BudgetPlan, ClaimMsg, CoordMsg, SharedScene};
 use fleet_core::tiling::Rect;
 use fleet_core::view::{
     ec2_assignment, host_assignments, host_regions, lambda_assignment, shared_scene,
 };
 use fleet_core::{apply, view, Config, Event, Receipt, State};
+pub use snapshot::Snapshot;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-
-/// The latest browser snapshot, serialized once for every socket.
-#[derive(Debug)]
-pub struct Snapshot {
-    pub version: u64,
-    pub text: String,
-}
 
 pub enum Cmd {
     /// Apply an event; its `at` is replaced with the actor's clock. Replies with the
@@ -244,15 +237,10 @@ fn starts_power(state: &State) -> &'static str {
     }
 }
 
-pub fn snapshot_of(state: &State) -> Arc<Snapshot> {
-    let msg = ServerMsg::Snapshot {
-        version: state.version,
-        state: serde_json::to_value(view(state)).expect("the view serializes"),
-    };
-    Arc::new(Snapshot {
-        version: state.version,
-        text: serde_json::to_string(&msg).expect("a snapshot serializes"),
-    })
+/// The browser snapshot of `state`, after `prev` (none for the first).
+pub fn snapshot_of(prev: Option<&Snapshot>, state: &State) -> Arc<Snapshot> {
+    let view = serde_json::to_value(view(state)).expect("the view serializes");
+    Arc::new(Snapshot::new(prev, state.version, view))
 }
 
 impl Actor {
@@ -276,7 +264,10 @@ impl Actor {
         actor.name_launches();
         actor.update_zone();
         actor.published = actor.state.version;
-        actor.out.snapshot.send_replace(snapshot_of(&actor.state));
+        actor
+            .out
+            .snapshot
+            .send_replace(snapshot_of(None, &actor.state));
         actor
     }
 
@@ -547,7 +538,8 @@ impl Actor {
     fn publish(&mut self) {
         if self.state.version != self.published {
             self.published = self.state.version;
-            self.out.snapshot.send_replace(snapshot_of(&self.state));
+            let next = snapshot_of(Some(&self.out.snapshot.borrow()), &self.state);
+            self.out.snapshot.send_replace(next);
         }
     }
 
@@ -1373,10 +1365,7 @@ pub fn start_with_clock(
     clock: Box<dyn Fn() -> u64 + Send>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     let (cmds, rx) = mpsc::channel(4096);
-    let (snap_tx, snap_rx) = watch::channel(Arc::new(Snapshot {
-        version: 0,
-        text: String::new(),
-    }));
+    let (snap_tx, snap_rx) = watch::channel(Arc::new(Snapshot::none()));
     let (ec2_tx, ec2_rx) = watch::channel(Vec::new());
     let (lambda_tx, lambda_rx) = watch::channel(Vec::new());
     let (ec2_layout_tx, ec2_layout_rx) = watch::channel(None);
@@ -2878,7 +2867,7 @@ mod store_tests {
     #[tokio::test]
     async fn a_submitted_claim_comes_back_with_its_receipt() {
         let out = Outputs {
-            snapshot: watch::channel(snapshot_of(&State::new(Config::default(), 0))).0,
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
             ec2_layout: watch::channel(None).0,
@@ -2946,7 +2935,7 @@ mod store_tests {
         );
         let (zone_tx, zone) = watch::channel(Arc::new(authority::Zone::default()));
         let out = Outputs {
-            snapshot: watch::channel(snapshot_of(&State::new(Config::default(), 0))).0,
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
             ec2_layout: watch::channel(None).0,
@@ -3058,7 +3047,7 @@ mod store_tests {
     async fn answers_nobody_awaits_are_not_kept() {
         let (tx, _rx) = mpsc::unbounded_channel::<store::StoreCmd>();
         let out = Outputs {
-            snapshot: watch::channel(snapshot_of(&State::new(Config::default(), 0))).0,
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
             ec2_layout: watch::channel(None).0,

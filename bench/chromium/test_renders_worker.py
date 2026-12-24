@@ -44,9 +44,12 @@ STAND_IN_REQBENCH = textwrap.dedent('''
             error = SurvivedTeardown("firecracker outlived the kill")
             error.record = {"teardown": {"survivors": ["firecracker"]}}
             raise error
-        rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "log": None,
+        rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "spawn_to_port_ms": 4.5,
+               "log": None,
                "render": {"image_sha256": "abc", "image_bytes": 7, "viewport": args.viewport,
-                          "width": 1280, "height": 720}}
+                          "width": 1280, "height": 720,
+                          "stages": {"resolve_ms": 0.0, "connect_wait_ms": 1.0, "tcp_ms": 0.25,
+                                     "upgrade_ms": 0.75, "enable_ms": 1.5}}}
         if getattr(args, "keep_image", False):
             rec["render"]["image"] = b"\\xff\\xd8 fcvm"
         if not rec["ok"]:
@@ -125,6 +128,17 @@ class WorkerProtocol(unittest.TestCase):
                     "--fcvm", "/bin/true", "--serve-pid", "42", "--data-root", self.dir.name,
                     "--cgroup-procs", "/sys/fs/cgroup/x/cgroup.procs"], jobs)
 
+    def test_the_restore_ends_when_the_browser_answers_not_when_the_port_accepts(self):
+        # The host's forwarder can accept for a clone whose browser does not run yet.
+        prewired = {"resolve_ms": 0.0, "connect_wait_ms": 90.0, "tcp_ms": 0.5, "upgrade_ms": 9.5}
+        for stages, want in ((prewired, 130.0), ({"resolve_ms": 80.0, "tcp_ms": 0.5}, 110.0),
+                             # it never answered: there is no restore time to give
+                             ({"resolve_ms": 0.0}, None), ({}, None)):
+            rec = {"spawn_to_port_ms": 30.0, "render": {"stages": stages}}
+            self.assertEqual(renders_worker.restore_ms(rec), want, stages)
+        self.assertIsNone(renders_worker.restore_ms({"render": {"stages": prewired}}))
+        self.assertIsNone(renders_worker.restore_ms({"spawn_to_port_ms": 30.0}))
+
     def test_an_fcvm_job_is_answered_before_its_row(self):
         status, lines = self.fcvm([
             {"seq": 1, "page": 0, "url": "https://a.test/", "level": 4},
@@ -135,7 +149,8 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual([("answered" in row, row.get("seq")) for row in lines[1:]],
                          [(True, 1), (False, 1), (True, 2), (False, 2)])
         answered, row = lines[1], lines[2]
-        self.assertEqual((answered["ok"], answered["ms"]), (True, 12.5))
+        self.assertEqual((answered["ok"], answered["ms"], answered["restore_ms"]),
+                         (True, 12.5, 6.5))
         self.assertEqual((row["ok"], row["ms"], row["page"], row["level"]), (True, 12.5, 0, 4))
         self.assertEqual((row["sha256"], row["bytes"]), ("abc", 7))
         # the clone's processes, those it reaped, and the memory the kernel freed for it
@@ -248,7 +263,7 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual(reqbench.kept + cdpdrive.kept, [False, False])
         for row in lines + kite:
             self.assertNotIn("shot", row)
-        self.assertEqual(sorted(lines[1]), ["answered", "error", "ms", "ok", "seq"])
+        self.assertEqual(sorted(lines[1]), ["answered", "error", "ms", "ok", "restore_ms", "seq"])
 
     def test_with_a_shot_file_the_image_is_written_before_the_line_that_answers(self):
         shot = os.path.join(self.dir.name, "fcvm-3.jpg")

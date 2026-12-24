@@ -3,11 +3,12 @@
 //! first of them is the one a viewer drives when they take the tile over. Their shared view of
 //! the world is what the map is read from.
 
-use crate::drive::{self, Action, Key};
-use crate::map::{Cell, Grid, Region};
+use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
+use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
 use crate::plan::{self, Shape, Step};
 use crate::tile::{Player, Tile, unix_ms};
+use azalea::block::BlockState;
 use azalea::pathfinder::PathfinderClientExt;
 use azalea::pathfinder::goals::XZGoal;
 use azalea::prelude::*;
@@ -116,7 +117,11 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
             {
                 tile.times.lock().first_chunk = Some(unix_ms());
             }
-            _ => {}
+            p => {
+                for (pos, state) in server_blocks(p) {
+                    tile.drive.lock().server_said(pos, state);
+                }
+            }
         },
         Event::Disconnect(_) if state.n == 0 => {
             tile.drive.lock().keys.clear();
@@ -261,6 +266,7 @@ pub async fn control(tile: Arc<Tile>) {
             let driven = n == 0 && tile.drive.lock().driver.is_some();
             if driven {
                 drive_bot(&tile, bot, now);
+                reach_tick(&tile, bot, now);
                 pilots[n] = Pilot::Idle {
                     until: now + 2_000,
                     near: false,
@@ -277,10 +283,12 @@ pub async fn control(tile: Arc<Tile>) {
 }
 
 fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
-    let (keys, yaw, pitch, actions) = {
+    let (driver, keys, yaw, pitch, action) = {
         let mut d = tile.drive.lock();
-        let a = std::mem::take(&mut d.actions);
-        (d.held(now).to_vec(), d.yaw, d.pitch, a)
+        let a = d.next_action(now);
+        // An action is aimed as the viewer looked when they sent it.
+        let (yaw, pitch) = a.map_or((d.yaw, d.pitch), |a| a.2);
+        (d.driver.clone(), d.held(now).to_vec(), yaw, pitch, a)
     };
     let _ = bot.set_direction(yaw, pitch);
     let (f, s) = drive::axes(&keys);
@@ -306,17 +314,140 @@ fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
         bot.walk(dir);
     }
     let _ = bot.set_jumping(keys.contains(&Key::Jump));
-    for (_, a) in actions {
-        match a {
-            Action::Place => bot.start_use_item(),
-            Action::Dig => {
-                if let Ok(azalea::core::hit_result::HitResult::Block(b)) = bot.hit_result()
-                    && !b.miss
-                {
-                    bot.start_mining(b.block_pos);
-                }
+    let Some((seq, action, _)) = action else {
+        return;
+    };
+    let aims = aim(tile, bot, action).unwrap_or_default();
+    let Some(first) = aims.first().map(|a| a.pos) else {
+        tile.send(&drive::action_message(seq, action, Outcome::OutOfReach));
+        return;
+    };
+    // Watched before it is sent, so no answer comes unseen.
+    {
+        let mut d = tile.drive.lock();
+        if d.driver == driver {
+            d.watch(Watch {
+                seq,
+                action,
+                until: now + drive::ACTION_WAIT_MS,
+                aims,
+            });
+        }
+    }
+    match action {
+        Action::Place => bot.start_use_item(),
+        Action::Dig => bot.start_mining(first),
+    }
+}
+
+/// The blocks an action by the bot may change, from where it looks now (the client's own hit
+/// result is a tick old, from before this message turned the bot). `None` with none in reach.
+fn aim(tile: &Tile, bot: &Client, action: Action) -> Option<Vec<Aim>> {
+    let eye = bot.eye_position().ok()?;
+    let look = bot.direction().ok()?;
+    let range = bot.attributes().ok()?.block_interaction_range.calculate();
+    let world = bot.world().ok()?;
+    let world = world.read();
+    let grid = tile.grid.read();
+    Some(
+        targets(&world, eye, look, range, action)
+            .into_iter()
+            .map(|pos| Aim {
+                pos,
+                was: world.get_block_state(pos),
+                shown: grid.as_ref().and_then(|g| g.at(pos.x, pos.z)),
+                said: None,
+            })
+            .collect(),
+    )
+}
+
+/// The block looked at, and for a place the one beside it that the new block goes in.
+fn targets(
+    world: &azalea::world::World,
+    eye: azalea::Vec3,
+    look: azalea::entity::LookDirection,
+    range: f64,
+    action: Action,
+) -> Vec<BlockPos> {
+    let hit = azalea::interact::pick::pick_block(look, eye, &world.chunks, range);
+    match action {
+        _ if hit.miss => vec![],
+        Action::Dig => vec![hit.block_pos],
+        Action::Place => vec![
+            hit.block_pos,
+            hit.block_pos.offset_with_direction(hit.direction),
+        ],
+    }
+}
+
+/// How far from the driven bot, in blocks each way, its own changes can be.
+const DRIVE_REACH: i32 = 6;
+
+/// Read the columns round (x, z) again from the world, their ground too, and put the changed ones
+/// in the map: returns those, top blocks and grounds, as a `delta` message carries them.
+fn reread(
+    world: &azalea::world::World,
+    g: &mut Grid,
+    x: i32,
+    z: i32,
+) -> (Vec<[u32; 3]>, Vec<[u32; 3]>) {
+    let (mut cells, mut grounds) = (vec![], vec![]);
+    for (dz, dx) in
+        (-DRIVE_REACH..=DRIVE_REACH).flat_map(|a| (-DRIVE_REACH..=DRIVE_REACH).map(move |b| (a, b)))
+    {
+        if let Some(i) = g.index(x + dx, z + dz)
+            && let Some((top, ground, ..)) = column(world, x + dx, z + dz, None)
+        {
+            let entry = |c: Cell| [i as u32, c.material as u32, c.height as u32];
+            if g.cells[i] != top {
+                g.cells[i] = top;
+                cells.push(entry(top));
+            }
+            if g.ground[i] != ground {
+                g.ground[i] = ground;
+                grounds.push(entry(ground));
             }
         }
+    }
+    (cells, grounds)
+}
+
+/// Every tick while a viewer drives: the columns the bot can reach go to the page as soon as they
+/// change, under leaves and water too, and then what each action did.
+fn reach_tick(tile: &Tile, bot: &Client, now: u64) {
+    let (Some((x, z)), Ok(world)) = (column_of(bot), bot.world()) else {
+        return;
+    };
+    let world = world.read();
+    let mut cur = tile.grid.write();
+    let Some(g) = cur.as_mut() else { return };
+    if tile.drive.lock().driving(now) {
+        let (cells, ground) = reread(&world, g, x, z);
+        if !cells.is_empty() || !ground.is_empty() {
+            let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            tile.send(&map::delta_message(&cells, &ground, seq));
+        }
+    }
+    let told = tile
+        .drive
+        .lock()
+        .settle(now, |p| world.get_block_state(p), |p| g.at(p.x, p.z));
+    for (seq, action, o) in told {
+        tile.send(&drive::action_message(seq, action, o));
+    }
+}
+
+/// The blocks a packet gives the server's state of.
+fn server_blocks(p: &ClientboundGamePacket) -> Vec<(BlockPos, BlockState)> {
+    match p {
+        ClientboundGamePacket::BlockUpdate(p) => vec![(p.pos, p.block_state)],
+        ClientboundGamePacket::SectionBlocksUpdate(p) => p
+            .states
+            .iter()
+            .map(|s| (p.section_pos + s.pos, s.state))
+            .collect(),
+        _ => vec![],
     }
 }
 
@@ -762,6 +893,11 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azalea::protocol::packets::game::c_block_update::ClientboundBlockUpdate;
+    use azalea::protocol::packets::game::c_section_blocks_update::{
+        BlockStateWithPosition, ClientboundSectionBlocksUpdate,
+    };
+    use azalea::registry::builtin::BlockKind;
 
     /// The tile's own server is joined without a DNS query: azalea sends one for port 25565 when
     /// it is given the address as text.
@@ -818,5 +954,294 @@ mod tests {
         assert_ne!(k1, k0, "the copy's scene");
         tile.sessions.fetch_add(1, Ordering::Relaxed);
         assert_ne!(reseed_key(&tile), k1, "a new session");
+    }
+
+    /// One chunk of stone up to y 64, with leaves at y 70 over all of it; hold the chunk with it
+    /// (the world keeps chunks weakly).
+    fn grove() -> (
+        azalea::world::World,
+        Arc<parking_lot::RwLock<azalea::world::Chunk>>,
+    ) {
+        use azalea::core::heightmap_kind::HeightmapKind;
+        use azalea::core::position::ChunkPos;
+        let mut chunk = azalea::world::Chunk {
+            sections: vec![Default::default(); 16].into(),
+            heightmaps: Default::default(),
+        };
+        let hm = azalea::world::heightmap::Heightmap::new(
+            HeightmapKind::WorldSurface,
+            256,
+            0,
+            vec![0; 37].into(),
+        );
+        chunk.heightmaps.insert(HeightmapKind::WorldSurface, hm);
+        let mut world = azalea::world::World::default();
+        world.chunks = azalea::world::ChunkStorage::new(256, 0);
+        let chunk = world.chunks.upsert(ChunkPos::new(0, 0), chunk);
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(BlockPos::new(x, 64, z), BlockKind::Stone.into());
+                world.set_block_state(BlockPos::new(x, 70, z), BlockKind::OakLeaves.into());
+            }
+        }
+        (world, chunk)
+    }
+
+    fn whole_map(world: &azalea::world::World) -> Grid {
+        let region = Region {
+            x0: 0,
+            z0: 0,
+            w: 16,
+            h: 16,
+        };
+        let mut g = Grid::new(region);
+        for i in 0..256 {
+            let (top, ground, ..) = column(world, i % 16, i / 16, None).unwrap();
+            g.cells[i as usize] = top;
+            g.ground[i as usize] = ground;
+        }
+        g
+    }
+
+    /// A viewer's drive with one action on the blocks `at`, sent at 0.
+    fn driven(
+        world: &azalea::world::World,
+        map: &Grid,
+        seq: u64,
+        action: Action,
+        at: &[BlockPos],
+    ) -> drive::Drive {
+        let mut d = drive::Drive::default();
+        d.watching.push(Watch {
+            seq,
+            action,
+            until: 1_000,
+            aims: at
+                .iter()
+                .map(|&pos| Aim {
+                    pos,
+                    was: world.get_block_state(pos),
+                    shown: map.at(pos.x, pos.z),
+                    said: None,
+                })
+                .collect(),
+        });
+        d
+    }
+
+    fn told(
+        d: &mut drive::Drive,
+        world: &azalea::world::World,
+        map: &Grid,
+        now: u64,
+    ) -> Vec<(u64, Outcome)> {
+        d.settle(now, |p| world.get_block_state(p), |p| map.at(p.x, p.z))
+            .into_iter()
+            .map(|(seq, _, o)| (seq, o))
+            .collect()
+    }
+
+    /// In creative mode the client breaks the block in its own world at once and puts it back
+    /// when the server refuses (azalea's `BlockStatePredictionHandler`): only the server's own
+    /// state for the block decides.
+    #[test]
+    fn a_dig_is_reported_broken_on_the_servers_word_not_the_clients_guess() {
+        let (world, _chunk) = grove();
+        let map = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let leaves = world.get_block_state(pos).unwrap();
+        let mut refused = driven(&world, &map, 1, Action::Dig, &[pos]);
+        world.set_block_state(pos, BlockState::AIR);
+        let mut map = map;
+        reread(&world, &mut map, 8, 8);
+        assert_eq!(told(&mut refused, &world, &map, 100), [], "a guess");
+        let mut dug = refused.clone();
+
+        // refused: the server says what the block still is, and the client puts it back
+        refused.server_said(pos, leaves);
+        assert_eq!(told(&mut refused, &world, &map, 200), []);
+        world.set_block_state(pos, leaves);
+        assert_eq!(
+            told(&mut refused, &world, &map, 200),
+            [(1, Outcome::Unchanged)],
+            "without waiting out the second"
+        );
+
+        world.set_block_state(pos, BlockState::AIR);
+        for (p, s) in server_blocks(&ClientboundGamePacket::BlockUpdate(
+            ClientboundBlockUpdate {
+                pos,
+                block_state: BlockState::AIR,
+            },
+        )) {
+            dug.server_said(p, s);
+        }
+        assert_eq!(told(&mut dug, &world, &map, 200), [(1, Outcome::Changed)]);
+        // the packets reach it from the driven bot's handler
+        let src = include_str!("bots.rs");
+        let handler =
+            &src[src.find("async fn handle(").unwrap()..src.find("fn give_wool(").unwrap()];
+        assert!(handler.contains("in server_blocks(p)"));
+    }
+
+    #[test]
+    fn a_sections_update_names_each_block_by_its_place_in_the_world() {
+        let p = ClientboundGamePacket::SectionBlocksUpdate(ClientboundSectionBlocksUpdate {
+            section_pos: azalea::core::position::ChunkSectionPos::new(-1, 4, 2),
+            states: vec![BlockStateWithPosition {
+                pos: azalea::core::position::ChunkSectionBlockPos::new(3, 1, 5),
+                state: BlockState::AIR,
+            }],
+        });
+        assert_eq!(
+            server_blocks(&p),
+            [(BlockPos::new(-13, 65, 37), BlockState::AIR)]
+        );
+    }
+
+    /// Two presses on one block, one change: the second is not told it too.
+    #[test]
+    fn one_change_answers_one_of_two_actions_on_a_block() {
+        let (world, _chunk) = grove();
+        let map = whole_map(&world);
+        let at = [BlockPos::new(8, 64, 10), BlockPos::new(8, 65, 10)];
+        let mut d = driven(&world, &map, 1, Action::Place, &at);
+        let second = driven(&world, &map, 2, Action::Place, &at)
+            .watching
+            .remove(0);
+        d.watch(second);
+        let wool = BlockKind::RedWool.into();
+        world.set_block_state(at[1], wool);
+        d.server_said(at[1], wool);
+        let new = whole_map(&world);
+        assert_eq!(told(&mut d, &world, &new, 100), [(1, Outcome::Changed)]);
+        // the server names the same state again when it sends the tick's changes
+        d.server_said(at[1], wool);
+        assert_eq!(told(&mut d, &world, &new, 200), []);
+        assert_eq!(told(&mut d, &world, &new, 1_001), [(2, Outcome::Unchanged)]);
+    }
+
+    /// A place into the hole of a dig the server then refuses: the block that comes back is no
+    /// block placed.
+    #[test]
+    fn a_place_in_a_refused_digs_hole_is_not_reported_placed() {
+        let (world, _chunk) = grove();
+        let mut map = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let leaves = world.get_block_state(pos).unwrap();
+        let mut d = driven(&world, &map, 1, Action::Dig, &[pos]);
+        world.set_block_state(pos, BlockState::AIR);
+        reread(&world, &mut map, 8, 8);
+        d.watch(
+            driven(&world, &map, 2, Action::Place, &[pos])
+                .watching
+                .remove(0),
+        );
+        d.server_said(pos, leaves);
+        world.set_block_state(pos, leaves);
+        reread(&world, &mut map, 8, 8);
+        assert_eq!(told(&mut d, &world, &map, 200), [(1, Outcome::Unchanged)]);
+        assert_eq!(told(&mut d, &world, &map, 1_001), [(2, Outcome::Unchanged)]);
+    }
+
+    /// The refused dig is not told of the change the next one makes.
+    #[test]
+    fn a_refused_dig_and_the_accepted_one_after_it_keep_their_own_outcomes() {
+        let (world, _chunk) = grove();
+        let old = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let leaves = world.get_block_state(pos).unwrap();
+        let dig = |seq| driven(&world, &old, seq, Action::Dig, &[pos]);
+        let mut d = dig(1);
+        // refused, and pressed again before the refusal is told
+        d.server_said(pos, leaves);
+        d.watch(dig(2).watching.remove(0));
+        assert_eq!(told(&mut d, &world, &old, 100), [(1, Outcome::Unchanged)]);
+        d.server_said(pos, BlockState::AIR);
+        world.set_block_state(pos, BlockState::AIR);
+        let new = whole_map(&world);
+        assert_eq!(told(&mut d, &world, &new, 200), [(2, Outcome::Changed)]);
+    }
+
+    /// The server names a placed block's state twice. The repeat can come after a dig of that
+    /// block, whose hole the client already shows: it is no refusal.
+    #[test]
+    fn a_repeat_of_the_placed_state_does_not_refuse_the_dig_after_it() {
+        let (world, _chunk) = grove();
+        let map = whole_map(&world);
+        let pos = BlockPos::new(8, 70, 10);
+        let mut d = driven(&world, &map, 1, Action::Dig, &[pos]);
+        let placed = world.get_block_state(pos).unwrap();
+        world.set_block_state(pos, BlockState::AIR);
+        d.server_said(pos, placed);
+        assert_eq!(told(&mut d, &world, &map, 100), []);
+        d.server_said(pos, BlockState::AIR);
+        let new = whole_map(&world);
+        assert_eq!(told(&mut d, &world, &new, 200), [(1, Outcome::Changed)]);
+    }
+
+    /// A block placed under leaves leaves the column's top as it was, and the map kept its ground
+    /// for up to 16 reads (3.2 s): the driven bot's own reach is read again every tick.
+    #[test]
+    fn a_block_placed_under_leaves_shows_at_the_next_tick_and_is_reported_placed() {
+        let (world, _chunk) = grove();
+        let old = whole_map(&world);
+        let eye = azalea::Vec3::new(8.5, 66.62, 8.5);
+        let look = azalea::entity::LookDirection::new(0.0, 45.0);
+        let at = targets(&world, eye, look, 5.0, Action::Place);
+        assert_eq!(at, [BlockPos::new(8, 64, 10), BlockPos::new(8, 65, 10)]);
+        assert_eq!(
+            targets(&world, eye, look, 5.0, Action::Dig),
+            [BlockPos::new(8, 64, 10)]
+        );
+        let mut d = driven(&world, &old, 4, Action::Place, &at);
+        let mut late = d.clone();
+        assert_eq!(told(&mut d, &world, &old, 1_000), [], "still waiting");
+        assert_eq!(
+            told(&mut late, &world, &old, 1_001),
+            [(4, Outcome::Unchanged)]
+        );
+
+        // The server's state arrives a moment before the client's world holds it.
+        d.server_said(at[1], BlockKind::RedWool.into());
+        assert_eq!(told(&mut d, &world, &old, 200), []);
+        world.set_block_state(at[1], BlockKind::RedWool.into());
+        let mut new = old.clone();
+        let (cells, ground) = reread(&world, &mut new, 8, 8);
+        assert!(cells.is_empty(), "the leaves stay");
+        assert_eq!((ground.len(), ground[0][0]), (1, 10 * 16 + 8));
+        assert_eq!(
+            new,
+            whole_map(&world),
+            "the map holds what the page was sent"
+        );
+        let mut unseen = d.clone();
+        assert_eq!(told(&mut d, &world, &new, 200), [(4, Outcome::Changed)]);
+        assert!(d.watching.is_empty());
+        // a change the map holds no trace of (a block in a cliff's side) is said to be hidden
+        assert_eq!(told(&mut unseen, &world, &old, 200), [(4, Outcome::Hidden)]);
+        // and nothing is in reach of a bot that looks at the sky
+        let up = azalea::entity::LookDirection::new(0.0, -20.0);
+        assert!(targets(&world, eye, up, 3.0, Action::Dig).is_empty());
+
+        // the control loop does this every tick a viewer drives, not at the map's own pace
+        let src = include_str!("bots.rs");
+        let turn = &src[src.find("            if driven {").unwrap()..];
+        let turn = &turn[..turn.find("} else {").unwrap()];
+        assert!(turn.contains("reach_tick(&tile, bot, now);"));
+        // and not after the borrow's end, when no new scene has come: what is watched is still told
+        let reach = &src[src.find("fn reach_tick(").unwrap()..];
+        let reach = &reach[..reach.find("\n}\n").unwrap()];
+        assert!(reach.contains(
+            "if tile.drive.lock().driving(now) {\n        let (cells, ground) = reread("
+        ));
+    }
+
+    #[test]
+    fn an_actions_outcome_is_sent_as_the_page_reads_it() {
+        assert_eq!(
+            drive::action_message(7, Action::Dig, Outcome::OutOfReach),
+            serde_json::json!({"type": "action", "seq": 7, "action": "dig", "result": "out_of_reach"})
+        );
     }
 }

@@ -47,6 +47,12 @@ type Side = (typeof SIDES)[number];
 export const TRANSFORMS_BOTH = ["mirror", "flip", "rotate", "scale", "zoom", "skew"];
 export const TRANSFORMS_CHROMIUM_ONLY = ["invert", "tilt", "blur"];
 const MAX_OVERLAY_CHARS = 40;
+/** What the mock's fcvm renders say of their restore, at most half of the render: a made-up figure. */
+const MOCK_RESTORE_MS = 90;
+/** A render out this long is told to the viewers (src/fleet/renders/frames.rs, RENDERING_TOLD_MS). */
+export const RENDERING_TOLD_MS = 2000;
+/** A slow tile's render (`slow`). */
+const SLOW_MS = 30_000;
 /** Renders a tile fails in a row before the host says it stopped (fleet/core/src/renders_wall.rs, STOPPED_AFTER). */
 const STOPPED_AFTER = 5;
 /** The search's hold after a back-off (renders_search.rs, hold_ms). */
@@ -113,6 +119,7 @@ interface RenderMsg {
   seq: number;
   at: number;
   ms: number;
+  restore_ms?: number;
   ok: boolean;
   sha256?: string;
   bytes?: number;
@@ -148,7 +155,7 @@ interface SideState {
   failed: number;
   seq: number;
   next: number;
-  active: { page: number; end: number; ms: number }[];
+  active: { page: number; start: number; end: number; ms: number }[];
   recent: { at: number; page: number; ms: number }[];
   search: Search;
   tiles: TileState[];
@@ -163,6 +170,8 @@ interface Conn {
   perTileMs: number;
   pending: Map<string, RenderMsg>;
   sentAt: Map<string, number>;
+  /** Per tile: since when it renders, as this connection was last told. */
+  told: Map<string, number | null>;
   /** The images it may fetch, by grant, each once. */
   grants: Map<string, { side: Side; page: string; sha: string }>;
 }
@@ -326,6 +335,8 @@ export class MockRenders {
   private absent = false;
   private stopped = new Set<string>();
   private unsupported = new Set<string>();
+  /** Tiles whose renders take SLOW_MS, one at a time. */
+  private slow = new Set<string>();
   /** Tiles (`side/page`) whose images answer 404, and a delay before every image answers. */
   private shotsFail = new Set<string>();
   /** Tests: every handshake is held unanswered, as a host whose packets are dropped. */
@@ -430,6 +441,7 @@ export class MockRenders {
     if (!this.host.awake() || this.absent) return;
     for (const side of SIDES) this.sideTick(side, now);
     this.flush(now);
+    this.tellRendering(now);
   }
 
   private sideTick(side: Side, now: number): void {
@@ -447,8 +459,10 @@ export class MockRenders {
       const failing = this.stopped.has(`${side}/${MOCK_PAGES[page]!.id}`);
       const unsupported = side === "kitesurf" && this.unsupported.has(MOCK_PAGES[page]!.id);
       if (unsupported) continue;
-      const ms = failing ? 200 : this.medianMs(side, page) * (0.85 + 0.3 * this.rand()) * (1 + Math.max(0, s.search.level - 10) * 0.004);
-      s.active.push({ page, end: now + ms, ms });
+      const slow = this.slow.has(`${side}/${MOCK_PAGES[page]!.id}`);
+      if (slow && s.active.some((a) => a.page === page)) continue;
+      const ms = slow ? SLOW_MS : failing ? 200 : this.medianMs(side, page) * (0.85 + 0.3 * this.rand()) * (1 + Math.max(0, s.search.level - 10) * 0.004);
+      s.active.push({ page, start: now, end: now + ms, ms });
     }
   }
 
@@ -539,7 +553,8 @@ export class MockRenders {
     t.recent.push(at);
     s.recent.push({ at, page, ms });
     if (!t.shots.some((x) => x.sha === shot.sha)) t.shots = [...t.shots, shot].slice(-SHOTS_KEPT);
-    this.publish(side, page, { type: "render", side, page: id, seq, at, ms: Math.round(ms * 10) / 10, ok: true, sha256: shot.sha, bytes: shot.jpeg.length, level, skipped: 0 });
+    const restore = side === "fcvm" ? { restore_ms: Math.min(MOCK_RESTORE_MS, Math.round(ms * 5) / 10) } : {};
+    this.publish(side, page, { type: "render", side, page: id, seq, at, ms: Math.round(ms * 10) / 10, ...restore, ok: true, sha256: shot.sha, bytes: shot.jpeg.length, level, skipped: 0 });
   }
 
   /** A render into the tile's latest-value cell, and into each connection's one pending slot for the tile. */
@@ -569,6 +584,23 @@ export class MockRenders {
         c.sentAt.set(key, now);
         if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(this.granted(c, msg)));
       }
+    }
+  }
+
+  /** As the host does: since when a tile has a render out, once for RENDERING_TOLD_MS, then null when it is over. */
+  private tellRendering(now: number): void {
+    for (const side of SIDES) {
+      MOCK_PAGES.forEach((p, page) => {
+        const starts = this.sides[side].active.filter((a) => a.page === page).map((a) => a.start);
+        const oldest = starts.length === 0 ? null : Math.min(...starts);
+        const since = oldest !== null && now - oldest >= RENDERING_TOLD_MS ? oldest : null;
+        const key = `${side}/${p.id}`;
+        for (const c of this.conns) {
+          if ((c.told.get(key) ?? null) === since || c.ws.readyState !== c.ws.OPEN) continue;
+          c.told.set(key, since);
+          c.ws.send(JSON.stringify({ type: "rendering", side, page: p.id, since }));
+        }
+      });
     }
   }
 
@@ -609,7 +641,7 @@ export class MockRenders {
   }
 
   private serveViewer(ws: WebSocket, source: string, viewer: string): void {
-    const c: Conn = { ws, source, viewer, stalledSince: null, perTileMs: 500, pending: new Map(), sentAt: new Map(), grants: new Map() };
+    const c: Conn = { ws, source, viewer, stalledSince: null, perTileMs: 500, pending: new Map(), sentAt: new Map(), told: new Map(), grants: new Map() };
     this.conns.add(c);
     ws.on("close", () => this.conns.delete(c));
     ws.on("message", (data) => {
@@ -804,6 +836,8 @@ export class MockRenders {
       this.v6Down = this.down = this.draining = this.absent = false;
       this.stopped.clear();
       this.unsupported.clear();
+      for (const side of SIDES) this.sides[side].active = this.sides[side].active.filter((a) => a.ms !== SLOW_MS);
+      this.slow.clear();
       this.shotsFail.clear();
       this.shotsSlowMs = 0;
       this.hang = false;
@@ -827,6 +861,7 @@ export class MockRenders {
     }
     if (typeof b["stopped"] === "string") this.stopped.add(b["stopped"]);
     if (typeof b["unsupported"] === "string") this.unsupported.add(b["unsupported"]);
+    if (typeof b["slow"] === "string") this.slow.add(b["slow"]);
     if (typeof b["shots_fail"] === "string") this.shotsFail.add(b["shots_fail"]);
     if (typeof b["shots_ok"] === "string") this.shotsFail.delete(b["shots_ok"]);
     if (b["hang"] === true) this.hang = true;

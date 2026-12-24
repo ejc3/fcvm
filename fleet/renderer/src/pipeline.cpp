@@ -58,6 +58,7 @@ Pipeline::Pipeline(const Options& o) : opt_(o) {
   fit_scale_ = o.fit_scale;
   r_.set_fps(o.fps);
   r_.set_margin(o.margin);
+  r_.set_relief_per_frame(4000000);  // about 7 ms of a T4 a frame, for half a second
   height_guard_.slot_ms = 1000.0 / o.fps;
 }
 
@@ -124,7 +125,7 @@ void Pipeline::prepare_layout(const std::shared_ptr<const Scene>& sc, const std:
                               long long gen) {
   auto list = std::make_shared<std::vector<std::pair<int, Enc>>>();
   for (auto [h, q] : hq) {
-    int key = even_h(h) * 4 + q;
+    int key = encoder_key(even_h(h), q);
     bool dup = false;
     for (auto& p : *list) dup = dup || p.first == key;
     if (dup) continue;
@@ -321,7 +322,9 @@ bool Pipeline::post_budget(const std::string& body, std::string* err) {
 }
 
 // encoders are keyed by height and quality; ordered by height first
-static int enc_key(const Subscriber& s) { return even_h(s.want_h) * 4 + std::clamp(s.want_q.load(), 0, 2); }
+static int enc_key(const Subscriber& s) {
+  return encoder_key(even_h(s.want_h), std::clamp<int>(s.want_q.load(), kQualityLo, kQualityHi));
+}
 
 std::string Pipeline::header_json(const Enc& e, int q, long long gen) {
   char b[448];
@@ -484,7 +487,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
         for (auto& s : subs)
           prep.push_back({tile_h_for(lay_.to, scene_->image_aspect,
                                      tile_geometry(lay_.from, scene_->image_aspect, s->want_h).full_h),
-                          std::clamp(s->want_q.load(), 0, 2)});
+                          std::clamp<int>(s->want_q.load(), kQualityLo, kQualityHi)});
       }
     }
   }
@@ -548,14 +551,14 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   if (!encs_.empty()) {
     std::vector<int> asked;
     for (auto& [ekey, e] : encs_)
-      if (asked.empty() || asked.back() != ekey / 4) asked.push_back(ekey / 4);
+      if (asked.empty() || asked.back() != encoder_key_height(ekey)) asked.push_back(encoder_key_height(ekey));
     auto px_at = [&](int h) {
       return r_.drawn_pixels(tile_geometry(sc->rect, sc->image_aspect, encode_geometry(*sc, h).h));
     };
     // the samples a frame at h traces at this slot's budget
     const char* bsrc;
-    auto samples_at = [&](int h) { return samples_for(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
-    drawn_h = height_guard_.choose(asked, px_at, samples_at, mono_s());
+    auto work_at = [&](int h) { return trace_work(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
+    drawn_h = height_guard_.choose(asked, px_at, work_at, mono_s());
     render_h = encode_geometry(*sc, drawn_h).h;
     warm_h_ = drawn_h;  // a later scene warms at the height last streamed
   }
@@ -630,12 +633,12 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
       fit_px_ = px;
     }
     double now = mono_s();
-    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp, rs.trace_ms, rs.render_ms, now);
-    // the fits in samples; reported as the largest budget whose samples fit
-    double fit_samples = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
-    double fit_now_samples = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
-    fit_ = reported_fit(fit_samples, px);
-    fit_now_ = reported_fit(fit_now_samples, px);
+    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp * stride_cost(rs.half), rs.trace_ms, rs.render_ms, now);
+    // the fits in trace_work; reported as the largest budget whose work fits
+    double fit_work = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
+    double fit_now_work = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
+    fit_ = reported_fit(fit_work, px);
+    fit_now_ = reported_fit(fit_now_work, px);
     used_budget_ = budget;
     budget_source_ = source;
     used_every_pixel_ = every_pixel;
@@ -643,7 +646,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
     // a whole-image renderer alone follows its own fit, on the ladder (the
     // latest frames' until the window is ready)
     if (opt_.adapt && whole) {
-      double b = own_budget(fit_samples, fit_now_samples, px);
+      double b = own_budget(fit_work, fit_now_work, px);
       if (b > 0) budget_ = b;
     }
   }
@@ -689,7 +692,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   std::vector<int> heights;
   std::vector<std::pair<int, int>> streams;
   for (auto& [ekey, e] : encs_) {
-    int h = ekey / 4, q = ekey % 4;
+    int h = encoder_key_height(ekey), q = encoder_key_quality(ekey);
     if (heights.empty() || heights.back() != h) heights.push_back(h);
     streams.push_back({h, q});
     Tile g = encode_geometry(*sc, h);
@@ -806,8 +809,8 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   }
   if (!prime && drawn_h > 0) {
     const RenderStats& rs = r_.stats();
-    double samples = rs.spp > 0 ? px / rs.half * rs.spp : 0;
-    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, samples});
+    double work = rs.spp > 0 ? px / rs.half * rs.spp * stride_cost(rs.half) : 0;
+    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, work});
   }
   std::lock_guard<std::mutex> l(hmu_);
   last_t_ = t;

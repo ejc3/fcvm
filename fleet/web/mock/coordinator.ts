@@ -17,6 +17,7 @@ import { cameraAt, poseAt, projectPoint, sceneT, type Vec3 } from "../core/scene
 import { CADENCES, type MockRenderers } from "./renderer.ts";
 import type { PatternScene } from "./pattern.ts";
 import { mockLayout } from "./layout.ts";
+import { patchOf } from "./patch.ts";
 import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
@@ -162,6 +163,9 @@ interface Client {
   moved: boolean;
   browser: string | null;
   waits: boolean;
+  /** Its first message asked for patches, and the version it was sent last. */
+  patches: boolean;
+  holds: number | null;
   /** Its visibility said `minecraft`: it is sent the servers' status rows. */
   minecraft?: boolean;
   /** What its last visibility message said about Starts: absent, true or false. */
@@ -651,7 +655,7 @@ export class MockCoordinator {
 
   private connect(ws: WebSocket): void {
     const k = this.nextViewer++;
-    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false, seat: null, moved: false, browser: null, waits: false };
+    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false, seat: null, moved: false, browser: null, waits: false, patches: false, holds: null };
     this.clients.add(client);
     this.sendTo(client, { type: "hello", viewer: client.viewer, ...(this.sitekey ? { turnstile: this.sitekey } : {}) });
     // The coordinator sends every connection its admission; the mock sends one when a test asks
@@ -700,6 +704,7 @@ export class MockCoordinator {
         client.returning = typeof m["ticket"] === "string" || m["returning"] === true;
         client.browser = typeof m["browser"] === "string" ? m["browser"] : null;
         client.waits = m["waits"] === true;
+        client.patches = m["patches"] === true;
         if (this.seats !== null) {
           if (client.verified && this.seated().length < this.seats) this.seat(client);
           this.sendTo(client, this.admissionFor(client));
@@ -840,9 +845,23 @@ export class MockCoordinator {
     if (!this.dirty) return;
     this.dirty = false;
     this.version += 1;
-    const msg = JSON.stringify({ type: "snapshot", version: this.version, state: this.fleetState() });
-    for (const c of this.clients) if (c.ws.readyState === c.ws.OPEN) c.ws.send(msg);
+    // As it goes over the wire: no `undefined`, and nothing a later change could reach into.
+    const state = JSON.parse(JSON.stringify(this.fleetState())) as Record<string, unknown>;
+    const version = this.version;
+    const whole = JSON.stringify({ type: "snapshot", version, state });
+    const patch = this.sent === null ? null : patchOf(this.sent.state, state);
+    const patched = patch === null || this.sent === null ? whole : JSON.stringify({ type: "patch", version, since: this.sent.version, set: patch });
+    for (const c of this.clients) {
+      if (c.ws.readyState !== c.ws.OPEN) continue;
+      // Every client open at the last flush was sent that version.
+      c.ws.send(c.patches && c.holds === this.sent?.version ? patched : whole);
+      c.holds = version;
+    }
+    this.sent = { version, state };
   }
+
+  /** The version every open client was sent last, for the patch to the next. */
+  private sent: { version: number; state: Record<string, unknown> } | null = null;
 
   // ---- intents ----------------------------------------------------------------
 
@@ -1862,6 +1881,7 @@ export class MockCoordinator {
           // `servers` (and `per_host`): run that many servers in place of the ones there.
           if (typeof b["servers"] === "number") this.minecraft.resize(b["servers"], typeof b["per_host"] === "number" ? b["per_host"] : undefined);
           if (typeof b["status_off"] === "boolean") this.minecraft.statusOff = b["status_off"];
+          if (typeof b["out_of_reach"] === "boolean") this.minecraft.outOfReach = b["out_of_reach"];
           // `failed`: these servers' numbers, as failed in the hosts' status rows.
           if (Array.isArray(b["failed"])) this.minecraft.failed = new Set(b["failed"].map(Number));
           return { ok: true };
@@ -2051,7 +2071,7 @@ export class MockCoordinator {
 
   /** The recording's files, with byte ranges (a browser seeks a looping video by range). */
   private media(req: http.IncomingMessage, res: http.ServerResponse, name: string): void {
-    const types: Record<string, string> = { ".mp4": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt", ".json": "application/json" };
+    const types: Record<string, string> = { ".mp4": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt", ".json": "application/json", ".jpg": "image/jpeg" };
     const type = types[path.extname(name)];
     const dir = this.opts.mediaDir;
     const file = dir && type && /^[A-Za-z0-9._-]+$/.test(name) ? path.join(dir, name) : null;

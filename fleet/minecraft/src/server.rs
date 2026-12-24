@@ -5,7 +5,7 @@
 //! certificate file checked every 2 s and a new version used for later connections.
 
 use crate::admit;
-use crate::drive::{DriveMsg, MAX_PER_SEC};
+use crate::drive::{self, DriveMsg, MAX_PER_SEC, Outcome};
 use crate::tile::{Tile, unix_ms};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -263,6 +263,8 @@ async fn view_socket(app: App, mut socket: WebSocket) {
             "materials": crate::palette::MATERIALS.to_vec(), "bots": tile.cfg.bots,
             "bot_names": (0..tile.cfg.bots).map(|n| crate::bots::name(tile, n)).collect::<Vec<_>>(),
             "driver": s.driver,
+            // This tile sends an `action` message for each place and dig.
+            "actions": true,
         })
     };
     let map = tile
@@ -295,7 +297,13 @@ async fn view_socket(app: App, mut socket: WebSocket) {
                         Err("too many drive messages; at most 30 a second".to_string())
                     } else {
                         match serde_json::from_str::<DriveMsg>(&t) {
-                            Ok(d) if d.kind == "drive" => tile.drive.lock().take(&viewer, &d, now).map(|_| d.seq),
+                            Ok(d) if d.kind == "drive" => {
+                                let taken = tile.drive.lock().take(&viewer, &d, now);
+                                if let Ok(Some(a)) = taken {
+                                    tile.send(&drive::action_message(d.seq, a, Outcome::Unchanged));
+                                }
+                                taken.map(|_| d.seq)
+                            }
                             Ok(_) => Err("unknown message type".into()),
                             Err(e) => Err(format!("not a drive message: {e}")),
                         }
@@ -409,6 +417,7 @@ pub async fn serve_tls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive::Action;
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
@@ -501,6 +510,8 @@ mod tests {
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["viewer"], "v-1");
         assert_eq!(hello["tile"], "mc-1");
+        // the page times its first action by the tile's word, not by a nearby change
+        assert_eq!(hello["actions"], true);
     }
 
     /// Anyone may read `/health`: it names no viewer.
@@ -570,6 +581,53 @@ mod tests {
             !f.contains(".accept().await?"),
             "serve_tls returns on an accept error"
         );
+    }
+
+    /// The control loop carries out one action a tick, so a page can fill the queue.
+    #[tokio::test]
+    async fn an_action_past_the_full_queue_is_answered() {
+        let (addr, tile) = serve(true).await;
+        assert_eq!(post_scene(addr, Some("tok"), scene(Some("v-1"))).await, 200);
+        let url = format!("ws://{addr}/view");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let admit = crate::admit::make_token(&KEY, "v-1", unix_ms() / 1000 + 60);
+        ws.send(WsMsg::text(serde_json::json!({"admit": admit}).to_string()))
+            .await
+            .unwrap();
+        for seq in 1..=9 {
+            let m = serde_json::json!({"type": "drive", "seq": seq, "yaw": 0.0, "action": "dig"});
+            ws.send(WsMsg::text(m.to_string())).await.unwrap();
+        }
+        // a drive message after them, so that a missing answer ends the test and not a timeout
+        ws.send(WsMsg::text(
+            serde_json::json!({"type": "drive", "seq": 10, "yaw": 0.0}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut answers = vec![];
+        let mut acked = 0;
+        while acked < 10 || answers.is_empty() {
+            let Some(Ok(WsMsg::Text(t))) = ws.next().await else {
+                panic!("the socket closed")
+            };
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            match v["type"].as_str() {
+                Some("action") => answers.push(v),
+                Some("drive_ack") => {
+                    assert_eq!(v["ok"], true, "{v}");
+                    acked += 1;
+                    if v["seq"] == 10 {
+                        // the tile's own messages come in order: this one is after any answer
+                        tile.send(&serde_json::json!({"type": "end"}));
+                    }
+                }
+                Some("end") => break,
+                _ => {}
+            }
+        }
+        let (action, result) = (Action::Dig, Outcome::Unchanged);
+        assert_eq!(answers, [drive::action_message(9, action, result)]);
+        assert_eq!(tile.drive.lock().actions.len(), 8);
     }
 
     async fn drive_reply(

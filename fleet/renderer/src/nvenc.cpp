@@ -89,6 +89,19 @@ H264Encoder::~H264Encoder() {
   g_fl.nvEncDestroyEncoder(enc_);
 }
 
+uint32_t H264Encoder::rate_bps(int q, int w, int h, int fps) {
+  const char* bpp_env = getenv("ENC_BPP");
+  double bpp = q == kQualityLo    ? 0.25
+               : q == kQualityMid ? 0.45
+               : q == kQualityHi  ? 4.0
+                                  : (bpp_env && atof(bpp_env) > 0 ? atof(bpp_env) : 0.8);
+  double floor_bps = q == kQualityLo ? 150000.0 : q == kQualityMid ? 300000.0 : q == kQualityHi ? 2000000.0 : 600000.0;
+  double cap_bps = q == kQualityHi ? 160000000.0 : 20000000.0;
+  return (uint32_t)std::max(floor_bps, std::min(cap_bps, (double)w * h * fps * bpp));
+}
+
+int H264Encoder::preset(int q) { return q == kQualityHi ? 4 : 6; }
+
 bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int fps, int q, std::string* err) {
   if (!load(err)) return false;
   w_ = w; h_ = h; pitch_ = pitch;
@@ -107,6 +120,8 @@ bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int
   pc.presetCfg.version = NV_ENC_CONFIG_VER;
   // Rate per quality, in bits per pixel of the delivered picture at 30 fps:
   //   lo   0.25 (floor 0.15 Mbit/s): many small tiles straight to a browser
+  //   mid  0.45 (floor 0.3 Mbit/s): between the two, for a wall whose std
+  //        streams do not fit the viewer's link
   //   std  0.8  (floor 0.6 Mbit/s): each tile is encoded on its own, and coding
   //        error that differs on the two sides of a tile edge shows as a seam,
   //        so tiles get more bits than one image of their size would
@@ -116,7 +131,7 @@ bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int
   // ENC_BPP overrides std. The VBV holds half a second, so the keyframe every
   // 2 s can be several times a P-frame's size instead of being squeezed into
   // one frame's share (which smeared every keyframe).
-  GUID preset = q == 2 ? NV_ENC_PRESET_P4_GUID : NV_ENC_PRESET_P6_GUID;
+  GUID preset = H264Encoder::preset(q) == 4 ? NV_ENC_PRESET_P4_GUID : NV_ENC_PRESET_P6_GUID;
   s = g_fl.nvEncGetEncodePresetConfigEx(enc_, NV_ENC_CODEC_H264_GUID, preset,
                                         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &pc);
   if (s != NV_ENC_SUCCESS) { *err = st("nvEncGetEncodePresetConfigEx", s); return false; }
@@ -125,11 +140,7 @@ bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int
   cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
   cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
   cfg.frameIntervalP = 1;  // no B-frames
-  const char* bpp_env = getenv("ENC_BPP");
-  double bpp = q == 0 ? 0.25 : q == 2 ? 4.0 : (bpp_env && atof(bpp_env) > 0 ? atof(bpp_env) : 0.8);
-  double floor_bps = q == 0 ? 150000.0 : q == 2 ? 2000000.0 : 600000.0;
-  double cap_bps = q == 2 ? 160000000.0 : 20000000.0;
-  uint32_t rate = (uint32_t)std::max(floor_bps, std::min(cap_bps, (double)w * h * fps * bpp));
+  uint32_t rate = rate_bps(q, w, h, fps);
   rate_ = rate;
   cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
   cfg.rcParams.averageBitRate = rate;

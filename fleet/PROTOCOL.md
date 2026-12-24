@@ -72,7 +72,7 @@ new connection of this page would be seated (the wall offers a reload), and `mov
 another tab of the same browser holds a seat.
 
 A page sends `{"type": "seat", "ticket": "<ticket>", "returning": false, "browser": "<id>",
-"waits": false}` as its first message (`ticket` null without one), so one that reconnects keeps
+"waits": false, "patches": true}` as its first message (`ticket` null without one), so one that reconnects keeps
 its seat if the ticket's connection closed less than 60 s before. `returning` is true when the
 page had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
 first message with a ticket or `returning` true is a reconnect, not an arrival
@@ -82,7 +82,8 @@ usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything e
 none) that every tab of one browser reads from its storage; it says which seats are one
 person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
 broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
-as there is room, without a reload.
+as there is room, without a reload. `patches` asks for `patch` messages in place of snapshots
+(below); a connection that does not say it is sent snapshots alone.
 
 A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
 a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
@@ -113,8 +114,33 @@ Sent on connect and whenever the version moves. The `state` is the full state, n
 diff. Versions only increase while the coordinator runs; a browser keeps the highest
 version it accepted and drops any snapshot older than that. A browser that reconnects
 starts again from the first snapshot it receives (a restarted coordinator without a state
-file starts counting again). Under load a socket may skip versions; it always receives
-the latest.
+file starts counting again, and one that died before it stored its last versions counts
+from less). Under load a socket may skip versions; it always receives the latest.
+
+```json
+{"type": "patch", "version": 43, "since": 42,
+ "set": [[["potato", "round", "seq"], 9], [["tiles", 3, "gpu_stats"], {"power_w": 31.2}]]}
+```
+
+To a connection whose `seat` said `patches`, in place of every snapshot after its first: what
+changed after version `since`, the last one this connection was sent. Each entry of `set` is a
+path into the `state` (object keys and array indexes) and the value that replaces the one
+there. Every path is already in the state the page holds. A path has at most three steps: a
+change below that sends the value at the third. An object whose keys changed and an array whose
+length changed are sent whole at their own path, so a patch never removes anything; when the
+state's own keys changed (a mode's part appeared or went), the message is a `snapshot`. A socket
+that skipped versions gets one patch over all of them. `set` can be empty: the version moved,
+which a receipt may wait for, and nothing a browser is sent did. A number that changes only from
+`0.0` to `-0.0` or back counts as unchanged, so the sign of zero is not carried.
+
+A page that is sent a patch whose `since` is not the version it holds, or a path that is not in
+its state, closes the socket and connects again. The coordinator and the page deploy
+separately: a coordinator that predates `patches` ignores the word and sends snapshots, which
+such a page takes as before. A reader that is not the page (the smokes, `fleet/tools`, the
+benches) does not ask, and reads snapshots.
+
+On staging with 14 tiles, 128 Minecraft servers and a potato ring playing, a minute of
+snapshots was 1.79 MB/s for each page, and the same minute as patches 18 KB/s.
 
 ```json
 {"type": "receipt", "id": "<client id>", "outcome": "committed", "version": 43}
@@ -1883,14 +1909,26 @@ not know and fields it does not know. Host to viewer:
 
 - `render`, one per completed render this connection is sent. `seq` counts the side's renders;
   `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
-  is the side's renders in flight then; `sha256` and `bytes` are the screenshot's (absent when
+  is the side's renders in flight then; `restore_ms`, on an fcvm render, is the part of `ms` until
+  the clone's browser first answered (absent from a host that does not say, and then the page's
+  strip marks the restore with a fixed width); `sha256` and `bytes` are the screenshot's (absent when
   `ok` is false, which carries `error`, a short text, instead), and `grant` is what the image is
   fetched with; `skipped` is how many renders of
   this tile completed since the last one this connection was sent. Right after the hello, each
   tile that has rendered is sent its latest render, with `skipped` 0.
 
   ```json
-  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","grant":"v1.1795623590.image.4.812.<mac>","bytes":17377,"level":15,"skipped":0}
+  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"restore_ms":96.4,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","grant":"v1.1795623590.image.4.812.<mac>","bytes":17377,"level":15,"skipped":0}
+  ```
+
+- `rendering`, when a tile's oldest render still out has been out for 2 s: `since` is when that
+  render started (Unix ms, the host's clock). It is sent again when `since` changes, and with
+  `since` null once no render of the tile has been out that long, each within a second. A render
+  that answers sooner is never named. A new connection is told those under way; until then a viewer
+  holds none.
+
+  ```json
+  {"type":"rendering","side":"fcvm","page":"example.com","since":1795623530407}
   ```
 
 - `stats`, about once a second (and once right after the hello): `report` has the shape of
@@ -1926,7 +1964,8 @@ and no more often than its own cap for the tile.
 The host never waits on a viewer. The module publishes each completed render into a latest-value
 cell (per tile, the latest render and the count of the tile's renders) and a task of its own
 writes the changes to the frame process, which keeps the latest render of each tile and the
-latest stats. A connection holds, per tile, the count of the last render it was sent and when: a
+latest stats, and since when each tile has had a render out. A connection holds, per tile, the
+count of the last render it was sent and when, and what it was last told of a render under way: a
 newer render of the tile replaces the pending one and adds to `skipped`, so memory per connection
 is bounded by the roster's size, never by the renders. A message not sent within 20 s ends the
 connection.
@@ -2093,7 +2132,7 @@ A host runs only this demo when its agent has `--starts-only`, and its hello the
 `fleet.reclaimed` or any other mode's part of the snapshot. The agent refuses to start with
 `--starts-only` and a GPU, a phone, a sandbox, a server, a potato player or `--renders`.
 `--starts-rate`, the verified starts a second the demo aims at, has no default and goes with
-`--starts-image`: each host image writes its own (300 on the GPU host, `fleet/ami/host/build.sh`).
+`--starts-image`: each host image writes its own (150 on the GPU host, `fleet/ami/host/build.sh`).
 The viewer smokes probe the first `gpu` entry, whose host is part of the image release they
 decide.
 
@@ -3259,7 +3298,7 @@ them (`fleet/renderer/src/access.h`):
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only.
+  page asks for `std` and `lo` only; `mid` is open to every viewer too.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same
@@ -3317,14 +3356,15 @@ and closes one past its cap without a response:
   `z` are horizontal, the second number is the altitude above sea level. The
   renderer bends the world into a planet (radius 6360 km) itself, so altitudes
   stay altitudes anywhere on the map. The default flight works around
-  `x, z in [-60, 0]`; land, sea and mountains continue in every direction
-  (the GPU's baked terrain covers |x|, |z| < 512 km and is computed directly
-  beyond, at a higher cost per frame).
-- The eye is kept at least 60 m above the ground and the sea; a keyframe
-  below that is lifted. It may go as high as you like: above about 10 km the
-  terrain march reaches the horizon, and above 60 km the camera is outside the
-  atmosphere, which is then drawn as a limb around the curved planet
-  (`tools/scene-high.json` holds at 80 km).
+  `x, z in [-60, 0]`; land, sea and mountains continue in every direction, at
+  the same cost per frame.
+- The eye is kept at least 120 m above the sea, the lakes and the broad shape
+  of the ground, and about 80 m above any spur that stands higher than that; a
+  keyframe below is lifted. One above 1,000 km is lowered to it, and a scene
+  with a camera more than 10,000 km from `x, z = 0, 0` is refused. Above about
+  10 km the terrain march reaches the horizon, and above 60 km the camera is
+  outside the atmosphere, which is then drawn as a limb around the curved
+  planet (`tools/scene-high.json` holds at 80 km).
 - The world has one fixed landmark: an orbital ring, a band 120 km wide at
   420 km above the surface on an axis through the planet's centre, seen as an
   arc over the southern sky: lanes of plating and solar panels, lattice edges
@@ -3332,7 +3372,7 @@ and closes one past its cap without a response:
   the sun and is dark where the planet's shadow falls on it. It is part of the
   world, like the terrain, and needs nothing in the scene.
 - Round 6: mountain basins hold lakes (water at a level of their own, a few
-  metres below the basin floor); the sea is at altitude 0. The eye is kept 60 m
+  metres below the basin floor); the sea is at altitude 0. The eye is kept 120 m
   above either.
 - **`t`** is seconds since `epoch_unix_ms` on the VM's clock (chrony keeps the
   VMs in step): `t = (now_unix_ms - epoch_unix_ms) / 1000`.
@@ -3511,7 +3551,7 @@ the field. A change of the weather a hold draws starts a new hold.
 ### `GET /frames?h=<height>&q=<quality>` (WebSocket)
 
 `h` is 16 to 2160 (16 to 1080 on a fleet renderer). `q` is optional: `hi`, `std` (the
-default) or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
+default), `mid` or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
 renderer answers `503` while no scene has brought `admit_keys` ("Access"). With them the client's first message must be
 `{"admit": "<direct token>"}` (the coordinator's `admission` message), made with one of
 them and not expired, within 5 s; anything else closes the socket with 1008 before a
@@ -3632,10 +3672,12 @@ Then binary messages, each one access unit:
 |---|---|---|---|---|---|
 | `hi` | 4 | 2 Mbit/s | 160 Mbit/s | P4 | an aggregator on the same host that decodes and re-encodes once: near-lossless, so its own encode sees no tile edges |
 | `std` | 0.8 (`ENC_BPP`) | 0.6 Mbit/s | 20 Mbit/s | P6 | the default; tile edges decode within the seam ratio of the unencoded image |
+| `mid` | 0.45 | 0.3 Mbit/s | 20 Mbit/s | P6 | between `std` and `lo`: a wall whose `std` streams do not fit the viewer's link |
 | `lo` | 0.25 | 0.15 Mbit/s | 20 Mbit/s | P6 | direct mode at high tile counts, where a browser receives many small tiles |
 
-All three are CBR with no B-frames and the same keyframe rules. Measured
-seam ratios and rates per quality are in the PR and `fleet/renderer/README.md`.
+All four are CBR with no B-frames and the same keyframe rules. Measured
+seam ratios and rates for `hi`, `std` and `lo` are in the PR and
+`fleet/renderer/README.md`; `mid` has not been measured.
 
 #### Tile geometry
 
@@ -3766,11 +3808,13 @@ frame can draw in 70% of a slot, on the fast path below `HQ_SPP` samples per dra
 high-quality path from it; until a renderer has drawn a high-quality frame it
 assumes that path costs `HQ_COST_PRIOR` (1.0) times the fast one per sample.
 So a tile that cannot afford the high-quality path fits just under
-`HQ_SPP` samples per pixel. The fit is reported as the largest budget whose frame
-draws no more than those samples (`budget_for_samples`): a frame's samples step with
-its budget (a quarter of the pixels under 0.3 per drawn pixel, half under 0.5, then
-every pixel at round(budget / pixels) samples), so a budget just over half a sample a
-pixel draws twice the samples of one just under it.
+`HQ_SPP` samples per pixel. Samples here are those of a frame that draws every pixel:
+one on a checkerboard costs more, and counts as 1.5 at half the pixels and 2 at a
+quarter. The fit is reported as the largest budget whose frame costs no more than that
+(`budget_for_work`): a frame's samples step with its budget (a quarter of the pixels
+under 0.3 per drawn pixel, half under 0.5, then every pixel at round(budget / pixels)
+samples), so a budget just over half a sample a pixel draws twice the samples of one
+just under it.
 
 One controller sets one budget for all tiles of a grid. Every 2 s it reads
 every tile's `budget_fit`, takes the smallest (the slowest tile governs) and
@@ -4399,8 +4443,8 @@ Each frame is one access unit of H.264 from x264: preset ultrafast with zero-lat
 the main profile or lower (ultrafast's tools fit the constrained baseline), one slice, no
 B-frames, Annex B, SPS and PPS before every keyframe, BT.709 limited range in the VUI, and a
 VUI `bitstream_restriction` with `max_num_reorder_frames` 0 (the bridge refuses an encoder
-that does not write one). The rate control is constant quality (CRF 28 for `lo`, 21 for `std`,
-16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
+that does not write one). The rate control is constant quality (CRF 28 for `lo`, 24 for `mid`,
+21 for `std`, 16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
 holding half a second; the header's `bitrate` is that cap. A stream starts with a keyframe, a
 reader dropped behind restarts at one, and keyframes follow at least every 2 s.
 
@@ -4455,7 +4499,9 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
   run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Then the
   tile sends text messages:
   - `{"type": "hello", "tile": "mc-2", "generation": 7, "viewer": "v-12", "materials": [...48
-    names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null}`
+    names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null, "actions": true}`.
+    `actions`: this tile sends an `action` message for each place and dig. Without it the page
+    takes the first change near the driven bot for the action's.
   - `{"type": "map", "seq": 41, "region": {"x0", "z0", "w", "h"}, "cells": "<base64>"}`: every
     column, row by row (z then x), two bytes each: its top block's material (an index into
     `materials`) and its height (`y + 64`, held to 0..255). Sent on connect, when the region
@@ -4464,7 +4510,7 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     block that is not leaves, a plant or water. The page reads it only under those three; without
     it the page guesses the forest floor and the lake's bed from the columns beside them.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms. Optional `"ground": [[index, material, height], ...]`, the
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
     ground that changed, read only by a page that holds a `map.ground`.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
@@ -4480,6 +4526,20 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,
     "reason": "..."}`, for each drive message.
+  - `{"type": "action", "seq": 12, "action": "place" | "dig", "result": "changed" | "hidden" |
+    "unchanged" | "out_of_reach"}`: what the action of drive message `seq` did, once it is known
+    and after the delta that shows it. It goes by the state the server gives for the action's
+    block (a block update), not by the client's own world, where a dug block is gone before the
+    server answers and comes back when it refuses: a `delta` can show that for a moment.
+    `changed`: the server gave the block a new state and the map's entry for its column changed;
+    `hidden`: a new state, and the entry did not change (a block under the top one, outside the
+    region, or above y 191); `unchanged`: the server refused a dig, or
+    gave no new state within 1 s, or 8 actions were already waiting (the tile carries out one
+    each 100 ms, aimed by the `yaw` and `pitch` of its own message); `out_of_reach`: the bot
+    looked at no block in reach. Every action accepted by a `drive_ack` is answered while the
+    borrow lasts. One change answers one action. The server does not say who made a
+    change, so another bot's on that very block in that second counts as the action's. The page
+    ends the key's time on `changed` and says the others in its panel until the next key.
 
   The page sends drive messages: `{"type": "drive", "seq": 12, "keys": ["forward", "left",
   "jump", "sprint", "back", "right"], "yaw": 90.0, "pitch": 45.0, "action": "place" | "dig" |

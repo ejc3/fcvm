@@ -5,7 +5,7 @@
 //! the agent. The module starts it in `renders-harness/frames` and feeds it on its standard
 //! input, one JSON line at a time ([`Feed`]): the roster first, then the coordinator's admission
 //! keys as they change, each tile's latest render with the number of renders the tile has
-//! completed, and the latest report. No error or log quotes a line, which may hold the keys. End of input (the
+//! completed, when its oldest render still out started, and the latest report. No error or log quotes a line, which may hold the keys. End of input (the
 //! module is gone, however it went) ends it, and the module's reaper kills its cgroup in any
 //! case. It reads the image store the module writes (`super::shots`) and writes nothing.
 //!
@@ -21,29 +21,31 @@
 //! image only for the grant its socket was sent with the render (`fleet::socket_content`).
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
 use fleet_core::renders::RendersPage;
 use fleet_core::renders_wall::SIDES;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
+use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
-use super::wire::{self, Admission, Peer, Places, Reads};
+use super::wire::{self, Admission, Inbound, Peer, Places};
 use crate::cli::FleetRendersFramesArgs;
 use crate::fleet::aggregate::{ADMIT_WAIT, REPLACED_CLOSE_WAIT};
 use crate::fleet::socket_content::{preflight, Admitted, Gate, Grants, Session};
@@ -62,6 +64,10 @@ pub const MIN_PER_TILE_MS: u64 = 100;
 pub const MAX_PER_TILE_MS: u64 = 3_600_000;
 /// A message to a viewer that is not sent within this ends the connection.
 pub const SEND_DEADLINE: Duration = Duration::from_secs(20);
+/// A viewer is told a tile is rendering once the tile's oldest render still out has been out this
+/// long. In the recorded campaign (renders-20261125) one page of 14 a side had a median above it, so
+/// most renders cost no message.
+pub const RENDERING_TOLD_MS: u64 = 2000;
 /// The largest message, and frame, a viewer may send (`want` is a few dozen bytes). A frame
 /// whose header declares more is refused before its payload is read.
 pub const MAX_VIEWER_MESSAGE: usize = 4096;
@@ -109,6 +115,10 @@ pub struct Render {
     /// When the answer arrived (Unix ms, the host's clock).
     pub at: u64,
     pub ms: f64,
+    /// Of `ms`, the time from its start until the clone's browser first answered: the restore.
+    /// Absent for a render with no restore, and from a worker that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_ms: Option<f64>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -130,6 +140,9 @@ pub enum Feed {
     Admit { keys: FrameKeys },
     /// The latest render of its tile; `n` counts the tile's completed renders.
     Render { n: u64, render: Render },
+    /// When the oldest render still out of tile `tile` (its place on the board) started, Unix ms;
+    /// none with no render out.
+    Rendering { tile: usize, since: Option<u64> },
     /// The module's report (`state.renders.report`'s shape).
     Stats { at: u64, report: serde_json::Value },
 }
@@ -152,11 +165,13 @@ pub const LIMITS: Limits = Limits {
     deadlines: wire::DEADLINES,
 };
 
-/// What every connection reads: each tile's latest render with its count, and the latest
-/// stats message with its version.
+/// What every connection reads: each tile's latest render with its count, since when it has a
+/// render out, and the latest stats message with its version.
 #[derive(Default)]
 struct Board {
     tiles: Vec<Option<(u64, Arc<Render>)>>,
+    /// Per tile: when its oldest render still out started (Unix ms).
+    rendering: Vec<Option<u64>>,
     stats: Option<(u64, Arc<str>)>,
 }
 
@@ -267,6 +282,7 @@ impl Frames {
             limits,
             board: Mutex::new(Board {
                 tiles: vec![None; tiles],
+                rendering: vec![None; tiles],
                 stats: None,
             }),
             changed: watch::Sender::new(0),
@@ -291,7 +307,7 @@ impl Frames {
     }
 
     /// Take one line of the feed. Never waits: the board is replaced under its lock and every
-    /// connection is woken.
+    /// connection is woken, except for a `rendering` line.
     pub fn apply(&self, feed: Feed) {
         let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
         match feed {
@@ -309,6 +325,16 @@ impl Frames {
                     return;
                 };
                 board.tiles[tile] = Some((n, Arc::new(render)));
+            }
+            Feed::Rendering { tile, since } => {
+                let Some(held) = board.rendering.get_mut(tile) else {
+                    tracing::warn!(target: "renders", tile, "a render under way of no tile");
+                    return;
+                };
+                *held = since;
+                // Every render makes two of these, so no viewer's loop is woken for one: the end
+                // comes with the render, which wakes it, and it looks once a second anyway.
+                return;
             }
             Feed::Stats { at, report } => {
                 let version = board.stats.as_ref().map_or(1, |(v, _)| v + 1);
@@ -401,13 +427,18 @@ impl Frames {
     }
 }
 
+/// The upgrade is taken here, not by axum's extractor, whose socket hides the stream it reads:
+/// the message deadline needs [`Inbound`] between the two.
 async fn frames_route(
-    ws: WebSocketUpgrade,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
-    Extension(reads): Extension<Reads>,
     Extension(connection): Extension<Arc<Places>>,
     State(frames): State<Arc<Frames>>,
+    mut request: Request,
 ) -> Response {
+    let response = match create_response_with_body(&request, axum::body::Body::empty) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
     if !frames.gate.ready() {
         return refused(NO_KEYS);
     }
@@ -418,22 +449,24 @@ async fn frames_route(
             return refused(why);
         }
     };
-    ws.max_message_size(MAX_VIEWER_MESSAGE)
-        .max_frame_size(MAX_VIEWER_MESSAGE)
-        .read_buffer_size(MAX_VIEWER_MESSAGE)
-        .write_buffer_size(WS_WRITE_BUFFER)
-        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
-        .on_upgrade(move |socket| async move {
-            // Held for the socket's life, the connection's places with them; an upgrade that
-            // never happens drops them.
-            let _held = (places, connection);
-            admitted(Axum(socket), &frames, reads).await;
-        })
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        // Held for the socket's life, the connection's places with them; an upgrade that never
+        // happens drops them.
+        let _held = (places, connection);
+        match upgrade.await {
+            Ok(io) => admitted(Socket::on(hyper_util::rt::TokioIo::new(io)).await, &frames).await,
+            Err(e) => {
+                tracing::debug!(target: "renders", %peer, error = %e, "frame socket not upgraded")
+            }
+        }
+    });
+    response
 }
 
 /// Serve the socket whose first message carries a valid admission, until it ends or a newer one of
 /// the same viewer takes its place; close any other with 1008.
-async fn admitted(mut socket: Axum, frames: &Arc<Frames>, reads: Reads) {
+async fn admitted<T: Stream>(mut socket: Socket<T>, frames: &Arc<Frames>) {
     let first = tokio::time::timeout(ADMIT_WAIT, socket.recv_text()).await;
     let named = match first {
         Ok(Some(Some(text))) => frames.gate.admit(&text),
@@ -445,7 +478,7 @@ async fn admitted(mut socket: Axum, frames: &Arc<Frames>, reads: Reads) {
     };
     let place = frames.place(named);
     let replaced = tokio::select! {
-        _ = viewer(&mut socket, frames.clone(), Some(reads)) => false,
+        _ = viewer(&mut socket, frames.clone()) => false,
         _ = place.replaced.cancelled() => true,
     };
     if replaced {
@@ -501,35 +534,47 @@ async fn shot_route(headers: HeaderMap, State(frames): State<Arc<Frames>>) -> Re
     response
 }
 
-/// What a viewer's loop needs of its socket: the server's side of a WebSocket.
-pub trait ViewerSocket: Send {
-    /// Send one text message; false when it could not be sent.
-    fn send_text(&mut self, text: &str) -> impl Future<Output = bool> + Send;
-    /// The next message: its text, `Some(None)` for one that is not text, `None` at the end.
-    fn recv_text(&mut self) -> impl Future<Output = Option<Option<String>>> + Send;
-}
+/// What a [`Socket`] runs over.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-/// The socket axum upgraded.
-pub struct Axum(pub WebSocket);
+/// The server's side of a viewer's WebSocket.
+pub struct Socket<T>(WebSocketStream<Inbound<T>>);
 
-impl Axum {
+impl<T: Stream> Socket<T> {
+    /// The socket on an upgraded connection.
+    pub async fn on(io: T) -> Self {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_VIEWER_MESSAGE))
+            .max_frame_size(Some(MAX_VIEWER_MESSAGE))
+            .read_buffer_size(MAX_VIEWER_MESSAGE)
+            .write_buffer_size(WS_WRITE_BUFFER)
+            .max_write_buffer_size(WS_MAX_WRITE_BUFFER);
+        Socket(WebSocketStream::from_raw_socket(Inbound::new(io), Role::Server, Some(config)).await)
+    }
+
+    /// When the first byte of an inbound message that is not whole yet was read.
+    fn arriving_since(&self) -> Option<Instant> {
+        self.0.get_ref().arriving_since()
+    }
+
     /// Close it with 1008, or drop it unclosed when its viewer does not read.
     async fn close(&mut self, reason: &'static str) {
         let close = Message::Close(Some(CloseFrame {
-            code: 1008,
+            code: 1008.into(),
             reason: reason.into(),
         }));
         let _ = tokio::time::timeout(REPLACED_CLOSE_WAIT, self.0.send(close)).await;
     }
-}
 
-impl ViewerSocket for Axum {
+    /// Send one text message; false when it could not be sent.
     async fn send_text(&mut self, text: &str) -> bool {
         self.0.send(Message::Text(text.into())).await.is_ok()
     }
 
+    /// The next message: its text, `Some(None)` for one that is not text, `None` at the end.
     async fn recv_text(&mut self) -> Option<Option<String>> {
-        match self.0.recv().await {
+        match self.0.next().await {
             Some(Ok(Message::Text(t))) => Some(Some(t.to_string())),
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => None,
             Some(Ok(_)) => Some(None),
@@ -549,8 +594,14 @@ pub fn render_message(render: &Render, skipped: u64, grant: Option<String>) -> S
     v.to_string()
 }
 
+/// A viewer's `rendering` message: since when the tile has had a render out, or null once it has
+/// none that a viewer is told of.
+fn rendering_message(side: &str, page: &str, since: Option<u64>) -> String {
+    json!({"type": "rendering", "side": side, "page": page, "since": since}).to_string()
+}
+
 /// Send `text` on `socket`; false when it was not sent within [`SEND_DEADLINE`].
-async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
+async fn send<T: Stream>(socket: &mut Socket<T>, text: &str) -> bool {
     matches!(
         tokio::time::timeout(SEND_DEADLINE, socket.send_text(text)).await,
         Ok(true)
@@ -558,9 +609,9 @@ async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
 }
 
 /// One connection: the hello, then each tile's latest render (the first with `skipped` 0) and
-/// the stats as they change. With the connection's `reads`, an inbound message that has begun
-/// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
-pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads: Option<Reads>) {
+/// the stats as they change. An inbound message that has begun and is not whole within
+/// [`wire::MESSAGE_DEADLINE`] ends it.
+pub async fn viewer<T: Stream>(socket: &mut Socket<T>, frames: Arc<Frames>) {
     // The images it is sent grants for are its own to fetch until it ends.
     let shots: Session<Shot> = frames.shots.open();
     let mut changed = frames.changed.subscribe();
@@ -578,39 +629,35 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
             .collect()
     };
     let mut sent_at: Vec<Option<Instant>> = vec![None; sent.len()];
+    // Since when each tile renders, as this connection was last told.
+    let mut told: Vec<Option<u64>> = vec![None; sent.len()];
     let mut stats_sent = 0u64;
     let mut per_tile = Duration::from_millis(DEFAULT_PER_TILE_MS);
-    // The bytes read when the last whole message was, and since when more have been read.
-    let read_mark = |r: &Option<Reads>| r.as_ref().map_or(0, Reads::get);
-    let mut mark = read_mark(&reads);
-    let mut partial_since: Option<Instant> = None;
     loop {
         changed.borrow_and_update();
         let now = Instant::now();
-        if read_mark(&reads) > mark {
-            let since = *partial_since.get_or_insert(now);
-            if now.duration_since(since) >= frames.limits.deadlines.message {
-                // The rest may have arrived while this loop was busy (a send that waited): read
-                // once more before judging.
-                match futures_util::FutureExt::now_or_never(socket.recv_text()) {
-                    Some(Some(text)) => {
-                        mark = read_mark(&reads);
-                        partial_since = None;
-                        if let Some(ms) = text.as_deref().and_then(want) {
-                            per_tile = ms;
-                        }
-                        continue;
+        let late = |since| now.duration_since(since) >= frames.limits.deadlines.message;
+        if socket.arriving_since().is_some_and(late) {
+            // The rest may have arrived while this loop was busy (a send that waited): read once
+            // more before judging.
+            match futures_util::FutureExt::now_or_never(socket.recv_text()) {
+                Some(Some(text)) => {
+                    if let Some(ms) = text.as_deref().and_then(want) {
+                        per_tile = ms;
                     }
-                    Some(None) => return,
-                    None => {
-                        tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
-                        return;
-                    }
+                    continue;
+                }
+                Some(None) => return,
+                None => {
+                    tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
+                    return;
                 }
             }
         }
         let mut due = Vec::new();
+        let mut tell = Vec::new();
         let mut next: Option<Instant> = None;
+        let now_ms = crate::fleet::now_ms();
         let stats = {
             let board = frames.board.lock().unwrap_or_else(|e| e.into_inner());
             for (i, tile) in board.tiles.iter().enumerate() {
@@ -626,6 +673,17 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
                         next = Some(next.map_or(when, |t| t.min(when)));
                     }
                     _ => due.push((i, *n, render.clone())),
+                }
+            }
+            for (i, since) in board.rendering.iter().enumerate() {
+                let wait = since.map(|s| (s + RENDERING_TOLD_MS).saturating_sub(now_ms));
+                if let Some(wait) = wait.filter(|w| *w > 0) {
+                    let when = now + Duration::from_millis(wait);
+                    next = Some(next.map_or(when, |t| t.min(when)));
+                }
+                let since = since.filter(|_| wait == Some(0));
+                if since != told[i] {
+                    tell.push((i, since));
                 }
             }
             board
@@ -653,6 +711,14 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
             sent[i] = n;
             sent_at[i] = Some(now);
         }
+        for (i, since) in tell {
+            let (side, page) = (i / frames.pages.len(), i % frames.pages.len());
+            let text = rendering_message(SIDES[side], &frames.pages[page].id, since);
+            if !send(socket, &text).await {
+                return;
+            }
+            told[i] = since;
+        }
         // Wake at least once a second to look at the inbound message deadline.
         let wake = next.map_or(now + Duration::from_secs(1), |t| {
             t.min(now + Duration::from_secs(1))
@@ -664,8 +730,6 @@ pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads:
             _ = tokio::time::sleep_until(wake) => {}
             msg = socket.recv_text() => match msg {
                 Some(text) => {
-                    mark = read_mark(&reads);
-                    partial_since = None;
                     if let Some(ms) = text.as_deref().and_then(want) {
                         per_tile = ms;
                     }
@@ -847,34 +911,10 @@ async fn apply_feed<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite;
 
     pub type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
-
-    /// The server's side of a WebSocket over any stream, for a viewer's loop in tests.
-    pub struct Tung<S>(pub tokio_tungstenite::WebSocketStream<S>);
-
-    impl<S> ViewerSocket for Tung<S>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
-    {
-        async fn send_text(&mut self, text: &str) -> bool {
-            self.0
-                .send(tungstenite::Message::Text(text.into()))
-                .await
-                .is_ok()
-        }
-
-        async fn recv_text(&mut self) -> Option<Option<String>> {
-            match self.0.next().await {
-                Some(Ok(tungstenite::Message::Text(t))) => Some(Some(t.to_string())),
-                Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => None,
-                Some(Ok(_)) => Some(None),
-            }
-        }
-    }
 
     /// A viewer's loop on the server's half of an in-memory pipe of `size` bytes; the client's
     /// half is returned unread.
@@ -883,14 +923,9 @@ pub(crate) mod tests {
         size: usize,
     ) -> (tokio::task::JoinHandle<()>, tokio::io::DuplexStream) {
         let (server, client) = tokio::io::duplex(size);
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            server,
-            tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
+        let mut socket = Socket::on(server).await;
         let frames = frames.clone();
-        let task = tokio::spawn(async move { viewer(&mut Tung(ws), frames, None).await });
+        let task = tokio::spawn(async move { viewer(&mut socket, frames).await });
         (task, client)
     }
 
@@ -913,6 +948,7 @@ pub(crate) mod tests {
             seq,
             at: 1_795_623_530_000 + seq,
             ms: 288.8,
+            restore_ms: (side == 0).then_some(96.4),
             ok,
             sha256: ok.then(|| format!("{seq:064x}")),
             bytes: ok.then_some(17_377),
@@ -1138,6 +1174,55 @@ pub(crate) mod tests {
             seen.insert((r["side"].to_string(), r["page"].to_string()));
         }
         assert_eq!(seen.len(), 6);
+    }
+
+    /// A tile whose oldest render has been out for [`RENDERING_TOLD_MS`] is said to be rendering
+    /// since it started, to a viewer that connects meanwhile too, and once more, with no time,
+    /// when it is over. A render that answers sooner is not said.
+    #[tokio::test]
+    async fn a_render_out_for_two_seconds_is_told_and_its_end_too() {
+        let (frames, _store, p) = frames(2, LIMITS);
+        let addr = serve(&frames).await;
+        let mut ws = connect(addr, None, None).await.unwrap();
+        assert_eq!(next(&mut ws).await["type"], "hello");
+        let woken = frames.changed.subscribe();
+        let started = crate::fleet::now_ms();
+        // tile 0's is over before that; tile 3 is Kitesurf's second page
+        for (tile, since) in [(0, Some(started)), (3, Some(started)), (0, None), (9, None)] {
+            frames.apply(Feed::Rendering { tile, since });
+        }
+        assert!(!woken.has_changed().unwrap(), "it woke every viewer");
+        let said =
+            json!({"type": "rendering", "side": "kitesurf", "page": p[1].id, "since": started});
+        assert_eq!(next(&mut ws).await, said);
+        assert!(crate::fleet::now_ms() >= started + RENDERING_TOLD_MS);
+        let mut late = connect(addr, None, None).await.unwrap();
+        assert_eq!(next(&mut late).await["type"], "hello");
+        assert_eq!(next(&mut late).await, said);
+        // the next one of the tile has just started: no time until it has been out as long
+        frames.apply(Feed::Rendering {
+            tile: 3,
+            since: Some(crate::fleet::now_ms() + 600_000),
+        });
+        assert_eq!(
+            next(&mut ws).await,
+            json!({"type": "rendering", "side": "kitesurf", "page": p[1].id, "since": null})
+        );
+    }
+
+    /// The restore's time goes to the viewer with its render; a render without one, which is
+    /// also what a worker that does not say gives, has no such field, and is read.
+    #[test]
+    fn a_render_carries_its_restore_time_when_it_has_one() {
+        let p = pages(1);
+        let message = |r: &Render| {
+            serde_json::from_str::<serde_json::Value>(&render_message(r, 0, None)).unwrap()
+        };
+        assert_eq!(message(&render(0, &p[0], 1, true))["restore_ms"], 96.4);
+        let without = render(1, &p[0], 1, true);
+        assert!(message(&without).get("restore_ms").is_none());
+        let line = serde_json::to_string(&without).unwrap();
+        assert_eq!(serde_json::from_str::<Render>(&line).unwrap(), without);
     }
 
     /// Every render a tile completes is counted in what the viewer is sent: each message's
@@ -1554,46 +1639,45 @@ pub(crate) mod tests {
 
     /// A `want` whose first part was read, and whose rest arrived while the loop waited in a
     /// send past the message deadline, is read before the deadline is judged: the viewer stays.
+    /// After the send the loop's `select!` takes its timer or the message at random, and only
+    /// the timer leads to the judgement, so it runs 32 times.
     #[tokio::test(start_paused = true)]
     async fn a_message_whose_rest_arrived_while_the_loop_was_busy_is_read_first() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (frames, _store, _) = frames(14, LIMITS);
-        let (server, client) = tokio::io::duplex(4096);
-        let wire = wire::Wire::new(server, Duration::from_secs(3600));
-        let reads = wire.reads();
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            wire,
-            tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
-        let task = {
-            let (frames, reads) = (frames.clone(), reads.clone());
-            tokio::spawn(async move { viewer(&mut Tung(ws), frames, Some(reads)).await })
-        };
-        let (mut rd, mut wr) = tokio::io::split(client);
-        let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
-        // the hello, then the first part of the want, read by the viewer
-        let mut hello = vec![0u8; 512];
-        let _ = rd.read(&mut hello).await.unwrap();
-        wr.write_all(&frame[..10]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(reads.get() >= 10);
-        // a stats message the client does not read: the viewer waits in its send
-        frames.apply(Feed::Stats {
-            at: 1,
-            report: json!({"pad": "x".repeat(8000)}),
-        });
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        assert!(!task.is_finished());
-        wr.write_all(&frame[10..]).await.unwrap();
-        tokio::spawn(async move {
-            let mut sink = vec![0u8; 65536];
-            while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
-        });
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!task.is_finished(), "a whole message was judged incomplete");
-        drop(wr);
+        for run in 0..32 {
+            let (frames, _store, _) = frames(14, LIMITS);
+            let (server, client) = tokio::io::duplex(4096);
+            let (mut rd, mut wr) = tokio::io::split(client);
+            let mut socket = Socket::on(server).await;
+            // the first part of the want, read
+            let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
+            wr.write_all(&frame[..10]).await.unwrap();
+            assert!(futures_util::FutureExt::now_or_never(socket.recv_text()).is_none());
+            assert!(socket.arriving_since().is_some(), "the first part unread");
+            let task = {
+                let frames = frames.clone();
+                tokio::spawn(async move { viewer(&mut socket, frames).await })
+            };
+            let mut hello = vec![0u8; 512];
+            let _ = rd.read(&mut hello).await.unwrap();
+            // a stats message the client does not read: the viewer waits in its send
+            frames.apply(Feed::Stats {
+                at: 1,
+                report: json!({"pad": "x".repeat(8000)}),
+            });
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert!(!task.is_finished());
+            wr.write_all(&frame[10..]).await.unwrap();
+            tokio::spawn(async move {
+                let mut sink = vec![0u8; 65536];
+                while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !task.is_finished(),
+                "run {run}: a whole message was judged incomplete"
+            );
+            drop(wr);
+        }
     }
 
     /// The frame process's loop as the module runs it: lines on its input, a plain listener and

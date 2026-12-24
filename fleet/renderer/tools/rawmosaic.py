@@ -8,7 +8,7 @@ the stitched image can be compared pixel for pixel with a whole image drawn in
 one piece (fleet-renderer still --seq). Streams at TILE_H stay subscribed the
 whole time so every renderer draws at that height. Writes OUT_PREFIX.ppm and
 OUT_PREFIX.json (scene with its epoch, t, per-tile geometry and spp).
-Q=hi|std|lo in the environment selects the stream quality (default std).
+Q=hi|std|mid|lo in the environment selects the stream quality (default std).
 GRID=C,R: the whole image is a C x R grid and the renderers take its top-left
 COLS x ROWS cells; the output covers that block. SETTLE=S: seconds of
 streaming before the frame time is chosen (default 4), e.g. for a budget
