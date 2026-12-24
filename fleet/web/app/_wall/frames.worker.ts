@@ -624,7 +624,8 @@ function applyPlan(p: DrawPlan): void {
   }
   // Taken at once (nothing on screen yet, or suspended): the page's overlays follow now.
   if (genChanged) post({ type: "gen-shown", gen: plan.gen });
-  loadPoster(p.poster, p.posterFixed);
+  // Once the live image is whole the poster is drawn no more, until the fleet sleeps again.
+  if (!posterRetired) loadPoster(p.poster, p.posterFixed);
   dirty = true;
   needsClear = true;
   // Before anything is on screen there is nothing to keep: start in the wanted mode, and say so

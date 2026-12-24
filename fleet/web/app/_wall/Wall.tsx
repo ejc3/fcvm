@@ -445,8 +445,9 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   viewRef.current = view;
 
   // The still under everything: the coordinator's poster, or the video's first frame while the fleet
-  // sleeps. Where one does not load (a coordinator just restarted answers 404) the other
-  // stands in. One that does not load either is not shown, rather than the browser's broken-image icon.
+  // sleeps. Where one does not load (a coordinator just restarted answers 404) the other stands in
+  // (here; the canvas draws only the first). One that does not load either is not shown, rather
+  // than the browser's broken-image icon.
   const still = view.plan.poster;
   const [failedStills, setFailedStills] = useState<readonly string[]>([]);
   // A failure holds only while that still is the one wanted: back from the video's frame, the

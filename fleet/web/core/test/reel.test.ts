@@ -130,7 +130,8 @@ describe("what the page shows of it", () => {
 });
 
 /** The RFC 6381 codec string of an MP4's video, from its avcC or av1C box. */
-function codec(mp4: Buffer): string {
+function codec(file: Buffer): string {
+  const mp4 = file.subarray(0, file.indexOf("mdat")); // the boxes come first, then the pictures
   const two = (n: number, base = 10) => n.toString(base).padStart(2, "0");
   const avc = mp4.indexOf("avcC");
   if (avc >= 0) return `avc1.${two(mp4[avc + 5]!, 16)}${two(mp4[avc + 6]!, 16)}${two(mp4[avc + 7]!, 16)}`;
