@@ -20,7 +20,7 @@
 #define DENOISE_SIGMA_P 1.0f   // tangent-plane stop, in pixel footprints at the hit
 #define DENOISE_LO 16.0f       // the denoiser's output in full below this many samples per pixel
 #define DENOISE_HI 48.0f       // and not at all from this many
-#define CLOUD_TILE_KM 14.0f    // the cloud volume repeats every this many km
+#define CLOUD_TILE_KM 56.0f    // the map of clouds repeats every this many km (a multiple of CLOUD_VOL_KM and CLOUD_DET_KM)
 
 struct GCam {
   V3 pos, fwd, right, up;
@@ -98,6 +98,7 @@ struct FrameParams {
   float cloud_top;     // top of the cloud layer, km (5.6 fair-weather cumulus .. 9.6 towering)
   float rays;          // crepuscular rays: shadowed haze, 0 off
   float snow_line;     // km
+  int relief_min;      // the finest level of the baked ground this frame reads (relief.h)
   float wave_t;        // water animation phase, reduced modulo its period
   int n_text;
   GText text[MAX_TEXTS];

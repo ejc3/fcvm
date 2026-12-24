@@ -27,6 +27,9 @@ static void usage() {
           "       fleet-renderer bench [--h H]... [--frames N]   time render + encode per height\n"
           "       fleet-renderer quality OUTDIR --t T [--scene FILE] [--h H] [--cols C --rows R] [--frames N] [--ref N] [--tile I] [--encode SH]\n"
           "                                                     a moving frame of a C x R grid against a held reference: RMSE, render ms\n"
+          "       fleet-renderer reel OUTDIR --scene FILE --secs S [--h H] [--spp N] [--part I/N]\n"
+          "                                                     every 1/30 s of a scene without its clock, each frame N samples a pixel,\n"
+          "                                                     as OUTDIR/00000.ppm on; part I of N draws every Nth, skipping files that exist\n"
           "       fleet-renderer test [H]                       the seam test (whole image vs 2x2 tiles)\n"
           "       fleet-renderer startup [H]                    ms from process start to GPU ready, first frame, first encode\n"
           "       fleet-renderer sleep                          wait forever without using the GPU\n"
@@ -78,9 +81,9 @@ static int cmd_still(int argc, char** argv) {
   for (int f = 0; f < frames; f++) {
     double tf = seq > 0 ? (std::llround(t * 30) - (seq - 1 - f)) / 30.0 : t;
     r.render(sc, tile, tf, frames > 1, spp);
-    fprintf(stderr, "frame %d: %dx%d spp %d hq %d hold %d (%d samples) %.1f ms, %u bad samples\n", f, tile.w, tile.h,
+    fprintf(stderr, "frame %d: %dx%d spp %d hq %d hold %d (%d samples) %.1f ms, %u bad samples, %.2fM texels\n", f, tile.w, tile.h,
             r.stats().spp, (int)r.stats().hq, (int)r.stats().hold, r.stats().hold_samples, r.stats().render_ms,
-            r.stats().bad_samples);
+            r.stats().bad_samples, r.stats().relief_texels * 1e-6);
   }
   std::vector<uint8_t> px;
   r.download_rgba(&px);
@@ -273,6 +276,57 @@ static int cmd_quality(int argc, char** argv) {
 }
 
 
+// A scene as numbered frames, each drawn alone from its own samples: no history, so no frame
+// carries another's noise or lag (fleet/tools/render-reel.sh makes the first screen's video of them).
+static int cmd_reel(int argc, char** argv) {
+  if (argc < 3) { usage(); return 2; }
+  std::string out = argv[2];
+  int h = 2160, spp = 128, part = 0, parts = 1;
+  double secs = 0;
+  Scene sc;
+  for (int i = 3; i + 1 < argc; i += 2) {
+    std::string k = argv[i];
+    if (k == "--h") h = atoi(argv[i + 1]);
+    else if (k == "--spp") spp = atoi(argv[i + 1]);
+    else if (k == "--secs") secs = atof(argv[i + 1]);
+    else if (k == "--scene") sc = parse_scene(read_file(argv[i + 1]));
+    else if (k == "--part") { if (sscanf(argv[i + 1], "%d/%d", &part, &parts) != 2) { usage(); return 2; } }
+    else { usage(); return 2; }
+  }
+  if (sc.camera.empty() || secs <= 0 || parts < 1 || part < 0 || part >= parts || spp < 1) { usage(); return 2; }
+  sc.clock = false;
+  Renderer r;
+  r.set_quality(1);
+  std::string err;
+  if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
+  std::vector<uint8_t> px, rgb(3 * (size_t)tl.w * tl.h);
+  int n = (int)std::llround(secs * 30);
+  for (int k = part; k < n; k += parts) {
+    char name[32];
+    snprintf(name, sizeof name, "/%05d.ppm", k);
+    std::string path = out + name;
+    if (access(path.c_str(), F_OK) == 0) continue;
+    Scene hs = held_reference(sc, k / 30.0);
+    r.reset_history();
+    double ms = 0;
+    unsigned bad = 0;
+    for (int d = 0; d < spp; d += 64) {
+      r.render(hs, tl, k / 30.0, true, std::min(64, spp - d));
+      ms += r.stats().render_ms;
+      bad += r.stats().bad_samples;
+    }
+    r.download_rgba(&px);
+    for (size_t i = 0; i < rgb.size() / 3; i++)
+      for (int c = 0; c < 3; c++) rgb[3 * i + c] = px[4 * i + c];
+    // whole or absent: a part that is stopped leaves no torn frame to be skipped later
+    write_ppm(path + ".part", tl.w, tl.h, rgb);
+    if (rename((path + ".part").c_str(), path.c_str()) != 0) { perror(path.c_str()); return 1; }
+    fprintf(stderr, "frame %d of %d: %dx%d, %d samples, %.0f ms, %u bad\n", k, n, tl.w, tl.h, r.stats().hold_samples, ms, bad);
+  }
+  return 0;
+}
+
 // Process start to: GPU ready, first frame drawn, first frame encoded. The
 // same steps `serve` takes before its first frame, without the network.
 static int cmd_startup(int argc, char** argv) {
@@ -281,6 +335,7 @@ static int cmd_startup(int argc, char** argv) {
   Renderer r;
   std::string err;
   if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  r.set_relief_per_frame(4000000);  // as serve does (pipeline.cpp)
   double ready = (boottime_s() - start) * 1000.0;
   Scene sc = default_scene();
   Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
@@ -306,6 +361,7 @@ int main(int argc, char** argv) {
     if (cmd == "still") return cmd_still(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
     if (cmd == "quality") return cmd_quality(argc, argv);
+    if (cmd == "reel") return cmd_reel(argc, argv);
     if (cmd == "startup") return cmd_startup(argc, argv);
     if (cmd == "sleep") {  // hold the container open without touching the GPU
       for (;;) pause();

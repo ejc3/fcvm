@@ -8,7 +8,7 @@
 //! km, turns over the top heading south, dives back down through the clouds, skims the
 //! water to the south, hops the hills west of it and banks north onto the lake again. The
 //! eye stays more than 150 m above the renderer's surface (`surface_h`, 9 octaves), clear
-//! of the renderer's own 60 m clamp, which would otherwise move the eye off the path:
+//! of the renderer's own 120 m clamp, which would otherwise move the eye off the path:
 //! fleet/renderer/tests/test_host.cpp checks every quarter second of the lap in
 //! `tests/autopilot_lap.json`, which `tests/autopilot.rs` keeps equal to this code.
 //!

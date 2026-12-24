@@ -691,7 +691,7 @@ static Scene two_holds() {
 // renderer: fleet/core/tests/autopilot_lap.json holds one lap of keyframes, the same
 // path paused part way, and the pose the coordinator computes at every quarter second.
 // The coordinator starts a pause or a drag from the pose it computes, so it must be the
-// pose this renderer draws; and the eye must clear the ground by more than the 60 m the
+// pose this renderer draws; and the eye must clear the ground by more than the 120 m the
 // renderer would otherwise lift it, which would move the camera off the path.
 static void check_autopilot_lap() {
   std::string me = __FILE__;
@@ -1194,7 +1194,7 @@ int main() {
   {
     // Lakes: somewhere in the basins around the golden-hour view the water
     // stands above the carved floor, and an eye placed at the lake's level is
-    // lifted 60 m above the water, not above the lake bed.
+    // lifted 120 m above the water, not above the lake bed.
     const V4* tab = host_noise().tab.data();
     float bx = 0, bz = 0, bw = 0, bg = 0;
     bool found = false;
@@ -1214,7 +1214,7 @@ int main() {
     Tile t = tile_geometry(s.rect, 16.0 / 9, 180);
     FrameParams p = build_frame(s, t, 0.0, &k, &held);
     double alt = p.cam.pos.y + (bx * bx + bz * bz) / (2.0 * PLANET_R);
-    CHECK(alt >= bw + 0.0599, "an eye at a lake is lifted 60 m above its water");
+    CHECK(alt >= bw + 0.1199, "an eye at a lake is lifted 120 m above its water");
   }
   {
     // The sky clock in Pacific time across both changes of 2026 and 2027, at

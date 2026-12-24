@@ -58,6 +58,7 @@ Pipeline::Pipeline(const Options& o) : opt_(o) {
   fit_scale_ = o.fit_scale;
   r_.set_fps(o.fps);
   r_.set_margin(o.margin);
+  r_.set_relief_per_frame(4000000);  // about 7 ms of a T4 a frame, for half a second
   height_guard_.slot_ms = 1000.0 / o.fps;
 }
 

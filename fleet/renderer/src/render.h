@@ -3,9 +3,11 @@
 #include <stdint.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "params.h"
+#include "relief.h"
 #include "scene.h"
 
 struct RenderStats {
@@ -16,6 +18,7 @@ struct RenderStats {
   bool hold = false;
   unsigned int bad_samples = 0;  // non-finite samples dropped in the last frame (should be 0)
   int half = 1;          // checkerboard stride: 1 every pixel drew, 2 half, 4 a quarter
+  long long relief_texels = 0;  // ground texels baked for the last frame
   bool hq = false;       // the frame took the high-quality path
 };
 
@@ -44,6 +47,10 @@ class Renderer {
   // Tests: draw the image without the clock and words drawn over it (the
   // landmark letters still shade the terrain).
   void set_text_overlay(bool on) { text_overlay_ = on; }
+  // Where a level starts empty (the first frame, or a camera that jumped), bake what this tile
+  // sees at once and the rest at about n texels a frame, so the frame is not held up by ground
+  // only shadows and reflections could reach. 0 (the default): everything at once.
+  void set_relief_per_frame(long long n) { relief_per_frame_ = n; }
   // Draw frame t into the tile's RGBA8 buffer on the device. accumulate=false draws
   // every frame independently (seeded by t only), which is what the seam test uses.
   // spp > 0 overrides the budget.
@@ -79,6 +86,16 @@ class Renderer {
   std::string pci_bus_id() const { return pci_bus_id_; }
 
  private:
+  static constexpr int RELIEF_ROWS = 256;  // rows baked at a time
+  void relief_alloc();
+  void relief_bake(int level, int x0, int y0, int w, int h);
+  void relief_update(const FrameParams& p);
+  struct ReliefBlock { int level, x, y; };        // a square of RELIEF_BLOCK texels, by its place in the level
+  std::vector<ReliefBlock> relief_cold_;          // in range and not baked yet, the next to bake last
+  long long relief_per_frame_ = 0;
+  unsigned long long relief_tex_[3] = {}, relief_surf_[3] = {};
+  void* relief_scratch_[2] = {};
+  std::pair<int, int> relief_at_[RELIEF_LEVELS];  // each level's centre, in its texels
   void ensure_buffers(const Tile& t);
   double budget_ = 1.0e6;
   int fps_ = 30;
@@ -94,8 +111,6 @@ class Renderer {
   void* noise_ = nullptr;
   void* trans_ = nullptr;
   void* sky_ = nullptr;
-  void* cloud_arr_ = nullptr;
-  unsigned long long cloud_tex_ = 0;
   // per tile (core region)
   void* rgba_ = nullptr;
   void* hdr_ = nullptr;         // final linear color (tests)

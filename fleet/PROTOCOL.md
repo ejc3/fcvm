@@ -3356,10 +3356,9 @@ and closes one past its cap without a response:
   `z` are horizontal, the second number is the altitude above sea level. The
   renderer bends the world into a planet (radius 6360 km) itself, so altitudes
   stay altitudes anywhere on the map. The default flight works around
-  `x, z in [-60, 0]`; land, sea and mountains continue in every direction
-  (the GPU's baked terrain covers |x|, |z| < 512 km and is computed directly
-  beyond, at a higher cost per frame).
-- The eye is kept at least 60 m above the ground and the sea; a keyframe
+  `x, z in [-60, 0]`; land, sea and mountains continue in every direction, at
+  the same cost per frame.
+- The eye is kept at least 120 m above the ground and the sea; a keyframe
   below that is lifted. It may go as high as you like: above about 10 km the
   terrain march reaches the horizon, and above 60 km the camera is outside the
   atmosphere, which is then drawn as a limb around the curved planet
@@ -3371,7 +3370,7 @@ and closes one past its cap without a response:
   the sun and is dark where the planet's shadow falls on it. It is part of the
   world, like the terrain, and needs nothing in the scene.
 - Round 6: mountain basins hold lakes (water at a level of their own, a few
-  metres below the basin floor); the sea is at altitude 0. The eye is kept 60 m
+  metres below the basin floor); the sea is at altitude 0. The eye is kept 120 m
   above either.
 - **`t`** is seconds since `epoch_unix_ms` on the VM's clock (chrony keeps the
   VMs in step): `t = (now_unix_ms - epoch_unix_ms) / 1000`.

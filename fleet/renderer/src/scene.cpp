@@ -12,6 +12,7 @@
 
 #include "json.h"
 #include "world.h"
+#include "relief.h"
 #include "font_sdf.h"
 
 namespace {
@@ -390,11 +391,11 @@ GCam make_cam(const double pos[3], const double look[3], double fov_deg, double 
 namespace {
 double curvature(const double p[3]) { return (p[0] * p[0] + p[2] * p[2]) / (2.0 * PLANET_R); }
 // Scene positions give altitude above sea level as their second coordinate.
-// Keep the eye at least 60 m above ground and sea, then convert to world y.
+// Keep the eye at least 120 m above ground and sea (relief.h adds up to 80 m), then convert to world y.
 void clamp_above_ground(double p[3]) {
   const V4* tab = host_noise().tab.data();
   double ground = std::max(0.0, (double)surface_h(v2((float)p[0], (float)p[2]), 9, tab));
-  if (p[1] < ground + 0.06) p[1] = ground + 0.06;
+  if (p[1] < ground + 0.12) p[1] = ground + 0.12;
   p[1] -= curvature(p);
 }
 void to_world(double p[3]) { p[1] -= curvature(p); }
@@ -648,7 +649,7 @@ static void text_layout(const Scene& s, FrameParams& p, double st, double t, dou
   const float msg_cap_v = SDF_CAP_HEIGHT * MSG_EM * 2.0f, clock_cap_v = SDF_CAP_HEIGHT * CLOCK_EM * 2.0f;
   const float msg_base = 0.84f - msg_cap_v;                // the message's (last) baseline
   const float clock_top = msg_base - 0.9f * msg_cap_v;     // the clock keeps its place whatever the word's style
-  {
+  if (s.clock) {
     GText& g = p.text[p.n_text++];
     sdf_layout(g, pacific_clock((int64_t)std::floor(s.epoch_unix_ms / 1000.0 + t)), true);
     place_type(g, cam, asp, U0, clock_top - clock_cap_v, CLOCK_KM, CLOCK_EM);
@@ -790,6 +791,12 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
   to_world(pose.look);
   double aspect = (double)tile.full_w / tile.full_h;
   p.cam = make_cam(pose.pos, pose.look, pose.fov_deg, aspect);
+  {
+    // no ground lies nearer than 0.4 of the eye's height over it: finer levels are never read
+    V2 q = v2(p.cam.pos.x, p.cam.pos.z);
+    float up = alt_flat(p.cam.pos) - fmaxf(0.0f, surface_h(q, 9, host_noise().tab.data())) - RELIEF_RISE_KM;
+    while (p.relief_min < RELIEF_LEVELS - 1 && relief_texel(p.relief_min) * RELIEF_REACH < 0.4f * up) p.relief_min++;
+  }
   p.full_w = tile.full_w; p.full_h = tile.full_h;
   p.x0 = tile.x0; p.y0 = tile.y0; p.w = tile.w; p.h = tile.h;
 
@@ -799,7 +806,7 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
   p.sun_e = v3(1.0f, 0.97f, 0.92f) * 22.0f;
   float se = p.sun_dir.y;
   float day = smoothstepf(-0.12f, 0.3f, se);
-  p.exposure = 0.8f / (0.04f + 2.6f * day);
+  p.exposure = 0.98f / (0.045f + 2.6f * day);
   // Cloud offset: the cloud volume tiles every CLOUD_TILE_KM, so reducing
   // modulo the tile keeps it continuous at any t.
   double wx = std::fmod(layer_t * 0.010, (double)CLOUD_TILE_KM), wz = std::fmod(layer_t * 0.0035, (double)CLOUD_TILE_KM);
