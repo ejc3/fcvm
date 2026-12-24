@@ -1,7 +1,7 @@
 // The mock's recording of the wall: a short generated clip (ffmpeg's test
 // source, not the real wall) in the shapes the page reads from /media: an H.264
 // MP4, a VP9 WebM where this ffmpeg has libvpx, its first frame as a JPEG, WebVTT
-// captions and the JSON metadata. Made once per directory; the real reel is recorded from the wall.
+// captions and the JSON metadata. Made once per directory; the real video is rendered by fleet/tools/render-reel.sh.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";

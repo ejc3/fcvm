@@ -90,6 +90,7 @@ export function parseReelMeta(v: unknown): ReelMeta | null {
 
 /** What a viewer's browser says about the box the video fills and its connection. */
 export interface TierInput {
+  /** As high as the video gets, CSS pixels: on a phone, turned on its side. */
   cssHeight: number;
   dpr: number;
   saveData: boolean;
@@ -99,17 +100,19 @@ export interface TierInput {
 
 /** The height a browser asking to save data is held to. */
 const SAVE_DATA_HEIGHT = 720;
+/** Finer than this many device pixels to a CSS pixel (phones have 3) nobody sees the difference. */
+const MAX_DPR = 2;
 /** Chrome reports no downlink above this, so a reading here says nothing about the limit. */
 const DOWNLINK_CAP_MBPS = 10;
 
 /**
- * The smallest tier that covers the box in device pixels, else the tallest; held to 720 when
+ * The smallest tier that covers the box in device pixels (two to a CSS pixel at most), else the tallest; held to 720 when
  * saving data, then stepped down while the downlink is under what the tier needs.
  */
 export function pickTier(tiers: readonly ReelTier[], i: TierInput): ReelTier {
   const up = [...tiers].sort((a, b) => a.height - b.height);
   // Half a pixel of slack: a laid-out box is rarely a whole number.
-  const need = i.cssHeight * i.dpr - 0.5;
+  const need = i.cssHeight * Math.min(i.dpr, MAX_DPR) - 0.5;
   let at = up.findIndex((t) => t.height >= need);
   if (at < 0) at = up.length - 1;
   if (i.saveData) while (at > 0 && up[at]!.height > SAVE_DATA_HEIGHT) at--;
@@ -170,7 +173,7 @@ export interface ReelInput {
   allLive: boolean;
   reducedMotion: boolean;
   saveData: boolean;
-  /** The video's box, CSS pixels high, and the screen's device pixel ratio. */
+  /** As high as the video's box gets, CSS pixels (TierInput), and the screen's device pixel ratio. */
   boxHeight: number;
   dpr: number;
   downlinkMbps: number | null;

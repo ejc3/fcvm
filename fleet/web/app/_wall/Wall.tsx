@@ -445,7 +445,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   viewRef.current = view;
 
   // The still under everything: the coordinator's poster, or the video's first frame while the fleet
-  // sleeps. Where the coordinator's does not load (one just restarted answers 404) the video's frame
+  // sleeps. Where one does not load (a coordinator just restarted answers 404) the other
   // stands in. One that does not load either is not shown, rather than the browser's broken-image icon.
   const still = view.plan.poster;
   const [failedStills, setFailedStills] = useState<readonly string[]>([]);
@@ -456,7 +456,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
     setWantedStill(still);
     setFailedStills([]);
   }
-  const shownStill = [still, reelMeta ? reelStill(mediaUrl, reelMeta) : null].find((u) => u !== null && !failedStills.includes(u)) ?? null;
+  const shownStill = [still, poster, reelMeta ? reelStill(mediaUrl, reelMeta) : null].find((u) => u !== null && !failedStills.includes(u)) ?? null;
   // The server-rendered <img> can fail before React attaches onError, so also check it once
   // mounted: a finished load with no picture is a failure.
   const posterRef = useRef<HTMLImageElement>(null);
@@ -465,7 +465,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
     if (el && shownStill && el.complete && el.naturalWidth === 0) setFailedStills((f) => [...f, shownStill]);
   }, [shownStill]);
 
-  // The recording stays on screen from the moment the fleet sleeps until the live image has replaced it.
+  // The video stays on screen from the moment the fleet sleeps until the live image has replaced it.
   const sleeping = view.sleep !== null;
   useEffect(() => {
     if (sleeping && !client.getState().ui.reelOn) client.ui({ reelOn: true });
@@ -779,7 +779,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           data-testid="poster"
           style={
             view.plan.image && areas.mosaic
-              ? { left: view.plan.image.x - areas.mosaic.x, top: view.plan.image.y - areas.mosaic.y, width: view.plan.image.w, height: view.plan.image.h, bottom: "auto", right: "auto" }
+              ? { left: view.plan.image.x - areas.mosaic.x, top: view.plan.image.y - areas.mosaic.y, width: view.plan.image.w, height: view.plan.image.h, bottom: "auto", right: "auto", objectFit: "cover" }
               : undefined
           }
         />

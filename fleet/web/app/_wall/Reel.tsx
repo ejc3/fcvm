@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { ReelView } from "../../core/index.ts";
 
-/** The crossfade from the recording to the live image (wall.css uses the same). */
+/** The crossfade from the video to the live image (wall.css uses the same). */
 const FADE_MS = 700;
 
 export function Reel({ reel, box, onDone, badgeTop }: { reel: ReelView; box: CSSProperties | undefined; onDone: () => void; badgeTop: number }) {
@@ -18,14 +18,15 @@ export function Reel({ reel, box, onDone, badgeTop }: { reel: ReelView; box: CSS
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
   const [started, setStarted] = useState(reel.autoplay);
-  // The tier is chosen once, when the metadata is read: a video does not take new sources as its
-  // box or connection changes, and restarting it would jump.
+  // The tier is chosen when the video starts to load and kept: a video does not take new sources as
+  // its box or connection changes, and restarting it would jump. One waiting for its button has
+  // loaded nothing, so it follows them.
   const [sources, setSources] = useState(reel.sources);
-  if (sources.length === 0 && reel.sources.length > 0) setSources(reel.sources);
+  if (reel.sources.length > 0 && (sources.length === 0 || !started) && sources[0]?.src !== reel.sources[0]!.src) setSources(reel.sources);
   const gone = failed || reel.missing;
 
   // Leaving: the video fades out over the live image (its CSS transition), then
-  // goes. A recording that never played has nothing to fade and goes at once.
+  // goes. A video that never played has nothing to fade and goes at once.
   useEffect(() => {
     if (!reel.leaving) return;
     const t = setTimeout(onDone, playing && !gone ? FADE_MS : 0);
@@ -40,6 +41,7 @@ export function Reel({ reel, box, onDone, badgeTop }: { reel: ReelView; box: CSS
     <div className={`reel${reel.leaving ? " leaving" : ""}`} style={box} data-testid="reel" data-state={gone ? "failed" : playing ? "playing" : started || sources.length === 0 ? "loading" : "manual"}>
       {gone || sources.length === 0 ? null : (
         <video
+          key={sources[0]!.src}
           ref={video}
           className={playing ? "on" : undefined}
           muted

@@ -44,6 +44,12 @@ describe("the tier a viewer gets", () => {
     expect(pick(2000, 2)).toBe(2160);
   });
 
+  it("counts two device pixels to a CSS pixel at most", () => {
+    // A phone 390 px wide at 3x, turned on its side.
+    expect(pick(390, 3)).toBe(1440);
+    expect(pick(360, 3)).toBe(720);
+  });
+
   it("is held to 720 when the browser asks to save data", () => {
     expect(pick(1080, 2, true)).toBe(720);
     // Nothing at or under 720: the smallest there is.
@@ -123,6 +129,17 @@ describe("what the page shows of it", () => {
   });
 });
 
+/** The RFC 6381 codec string of an MP4's video, from its avcC or av1C box. */
+function codec(mp4: Buffer): string {
+  const two = (n: number, base = 10) => n.toString(base).padStart(2, "0");
+  const avc = mp4.indexOf("avcC");
+  if (avc >= 0) return `avc1.${two(mp4[avc + 5]!, 16)}${two(mp4[avc + 6]!, 16)}${two(mp4[avc + 7]!, 16)}`;
+  const av1 = mp4.indexOf("av1C");
+  if (av1 < 0) throw new Error("neither H.264 nor AV1");
+  const [b1, b2] = [mp4[av1 + 5]!, mp4[av1 + 6]!];
+  return `av01.${b1 >> 5}.${two(b1 & 31)}${b2 & 0x80 ? "H" : "M"}.${b2 & 0x40 ? "10" : "08"}`;
+}
+
 describe("public/media", () => {
   const dir = new URL("../../public/media/", import.meta.url);
 
@@ -135,5 +152,16 @@ describe("public/media", () => {
     const meta = parseReelMeta(JSON.parse(readFileSync(new URL("wall-reel.json", dir), "utf8")));
     expect(meta).not.toBeNull();
     for (const f of reelFiles("/media", meta!)) expect(statSync(new URL(f.src.slice("/media/".length), dir)).size, f.src).toBeGreaterThan(0);
+  });
+
+  it("holds nothing else, an H.264 file in every tier, and files that are what the JSON says", () => {
+    const meta = parseReelMeta(JSON.parse(readFileSync(new URL("wall-reel.json", dir), "utf8")))!;
+    expect(readdirSync(dir).sort()).toEqual(["wall-reel.json", ...reelFiles("", meta).map((f) => f.src.slice(1))].sort());
+    for (const t of meta.tiers) {
+      expect(t.files.some((f) => /codecs="avc1/.test(f.type)), `${t.height} has H.264`).toBe(true);
+      const bytes = t.files.map((f) => statSync(new URL(f.src, dir)).size);
+      expect(Math.abs((Math.max(...bytes) * 8) / meta.duration_s / t.bps - 1), `${t.height} bps`).toBeLessThan(0.01);
+      for (const f of t.files) expect(f.type, f.src).toBe(`video/mp4; codecs="${codec(readFileSync(new URL(f.src, dir)))}"`);
+    }
   });
 });

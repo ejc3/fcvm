@@ -1461,9 +1461,13 @@ describe("asleep and waking", () => {
       const st = sleeping({ state, asleep_since: EPOCH - 600_000, woke_at: EPOCH - 1000 });
       expect(view(stateWith(st), EPOCH, { poster, media }).plan.poster, state).toBe("/media/wall-reel-poster.jpg");
       // The metadata not read yet, or missing: the coordinator's poster.
-      expect(view(stateWith(st), EPOCH, { poster, media: { base: "/media", meta: null } }).plan.poster).toBe(poster);
+      for (const meta of [undefined, null]) expect(view(stateWith(st), EPOCH, { poster, media: { base: "/media", meta } }).plan).toMatchObject({ poster, posterFixed: false });
     }
     expect(view(stateWith(fleet()), EPOCH, { poster, media }).plan.poster).toBe(poster);
+    // Awake, with the video still on screen: its frame stays until the live image has replaced it.
+    const leaving = stateWith(fleet());
+    leaving.ui = { ...leaving.ui, reelOn: true };
+    expect(view(leaving, EPOCH, { poster, media }).plan).toMatchObject({ poster: "/media/wall-reel-poster.jpg", posterFixed: true });
     // Before the first snapshot the power state is unknown.
     expect(view(initialState(), EPOCH, { poster, media }).plan.poster).toBe(poster);
   });

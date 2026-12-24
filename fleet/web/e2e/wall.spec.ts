@@ -2052,11 +2052,18 @@ test("asleep, the still under the video is its first frame, with or without a co
   await openWall(page, 15);
   const still = page.getByTestId("poster");
   const width = () => still.evaluate((el) => (el as HTMLImageElement).naturalWidth);
+  const stills: Promise<Record<string, string>>[] = []; // what each fetch of the still was sent with
+  page.on("request", (r) => {
+    if (r.url().endsWith("/media/wall-reel-poster.jpg")) stills.push(r.allHeaders());
+  });
   await admin("/mock/fault", { no_poster: true });
   try {
     await sleepNow();
     await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
     await expect.poll(width).toBe(1280);
+    await expect(page.getByTestId("reel")).toHaveAttribute("data-state", "playing", { timeout: 15_000 });
+    const past = (await Promise.all(stills)).filter((h) => /no-cache|no-store/.test(`${h["cache-control"]} ${h["pragma"]}`));
+    expect(past, "fetches of the still that skip the browser's cache").toEqual([]);
     // A page that arrives at a sleeping fleet with no coordinator poster draws the frame too.
     await page.reload();
     await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
@@ -2083,7 +2090,7 @@ test("before the fleet's state arrives, a missing coordinator poster gives way t
   }
 });
 
-test("a rendered video is badged pre-rendered, and the tier follows the picture's size", { tag: "@engines" }, async ({ page }) => {
+test("a rendered video is badged pre-rendered, and plays the tier for the picture's size", { tag: "@engines" }, async ({ page }) => {
   const at = Date.UTC(2026, 11, 24, 12, 0);
   const mp4 = { src: "wall-reel.mp4", type: 'video/mp4; codecs="avc1.42c01f"' };
   const webm = { src: "wall-reel.webm", type: 'video/webm; codecs="vp09.00.31.08"' };
