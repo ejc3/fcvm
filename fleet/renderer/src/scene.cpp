@@ -100,6 +100,7 @@ Scene parse_scene(const std::string& body) {
     Keyframe k;
     k.t = c.at("t").number("camera[].t");
     vec3(c.at("pos"), k.pos, "camera[].pos");
+    if (std::fabs(k.pos[0]) > 10000 || std::fabs(k.pos[2]) > 10000) throw std::runtime_error("'camera[].pos' must be within 10000 km");
     vec3(c.at("look"), k.look, "camera[].look");
     k.fov_deg = c.at("fov_deg").number("camera[].fov_deg");
     if (!(k.fov_deg > 1 && k.fov_deg < 170)) throw std::runtime_error("'fov_deg' must be in 1..170");
@@ -391,11 +392,18 @@ GCam make_cam(const double pos[3], const double look[3], double fov_deg, double 
 namespace {
 double curvature(const double p[3]) { return (p[0] * p[0] + p[2] * p[2]) / (2.0 * PLANET_R); }
 // Scene positions give altitude above sea level as their second coordinate.
-// Keep the eye at least 120 m above ground and sea (relief.h adds up to 80 m), then convert to world y.
+// Keep the eye at least 120 m above surface_h and the sea, and 80 m above the baked ground, whose
+// spurs can stand higher than that (taken at 8 m texels, so it does not follow every rock), and at
+// most as high as the baked ground reaches the horizon from. Then convert to world y.
 void clamp_above_ground(double p[3]) {
   const V4* tab = host_noise().tab.data();
-  double ground = std::max(0.0, (double)surface_h(v2((float)p[0], (float)p[2]), 9, tab));
-  if (p[1] < ground + 0.12) p[1] = ground + 0.12;
+  V2 q = v2((float)p[0], (float)p[2]);
+  double ground = std::max(0.0, (double)surface_h(q, 9, tab)) + 0.12;
+  if (p[1] < ground + RELIEF_RISE_KM) {
+    Ground g = relief_at(q, relief_texel(5), tab);
+    ground = std::max(ground, (double)(g.h + g.canopy) + 0.08);
+  }
+  p[1] = std::min(std::max(p[1], ground), 1000.0);
   p[1] -= curvature(p);
 }
 void to_world(double p[3]) { p[1] -= curvature(p); }
@@ -795,7 +803,8 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
     // no ground lies nearer than 0.4 of the eye's height over it: finer levels are never read
     V2 q = v2(p.cam.pos.x, p.cam.pos.z);
     float up = alt_flat(p.cam.pos) - fmaxf(0.0f, surface_h(q, 9, host_noise().tab.data())) - RELIEF_RISE_KM;
-    while (p.relief_min < RELIEF_LEVELS - 1 && relief_texel(p.relief_min) * RELIEF_REACH < 0.4f * up) p.relief_min++;
+    p.relief_max = relief_top(alt_flat(p.cam.pos));
+    while (p.relief_min < p.relief_max && relief_texel(p.relief_min) * RELIEF_REACH < 0.4f * up) p.relief_min++;
   }
   p.full_w = tile.full_w; p.full_h = tile.full_h;
   p.x0 = tile.x0; p.y0 = tile.y0; p.w = tile.w; p.h = tile.h;
@@ -811,7 +820,7 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
   // modulo the tile keeps it continuous at any t.
   double wx = std::fmod(layer_t * 0.010, (double)CLOUD_TILE_KM), wz = std::fmod(layer_t * 0.0035, (double)CLOUD_TILE_KM);
   p.wind = v2((float)wx, (float)wz);
-  p.wave_t = (float)std::fmod(layer_t * 0.6, (double)NOISE_N);
+  p.wave_t = (float)std::fmod(layer_t * 0.6, WAVE_PERIOD);
   // The weather of the accumulated layer (a hold keeps its start's).
   WeatherKey wk = weather_at(s.weather, layer_t);
   p.cloud_cover = (float)wk.cover;

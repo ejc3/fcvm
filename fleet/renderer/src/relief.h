@@ -7,9 +7,7 @@
 // point is read from depends on its distance to the camera alone, so every tile of the wall reads
 // the same ground.
 //
-// The ground and its trees stand at most RELIEF_RISE_KM above surface_h: the host and the
-// coordinator keep the camera clear of surface_h by more than that (scene.cpp,
-// fleet/core/src/terrain.rs) and need no copy of this file.
+// Gullies' spurs, rock and trees stand up to RELIEF_RISE_KM above surface_h (tests/test_host.cpp).
 #pragma once
 #include "world.h"
 
@@ -17,7 +15,7 @@
 #define RELIEF_N 2048
 #endif
 #ifndef RELIEF_LEVELS
-#define RELIEF_LEVELS 13
+#define RELIEF_LEVELS 15
 #endif
 #ifndef RELIEF_S0
 #define RELIEF_S0 0.00025f  // km: level 0 has 25 cm texels
@@ -25,9 +23,23 @@
 #define RELIEF_SNAP 32         // a level's centre moves in steps of this many texels
 #define RELIEF_REACH (RELIEF_N * 0.5f - 2 * RELIEF_SNAP)  // texels from the camera a level is read to
 #define RELIEF_BLOCK 128       // a level that starts empty is baked in squares of this many texels
-#define RELIEF_RISE_KM 0.08f
+#define RELIEF_RISE_KM 0.2f
 
 HD float relief_texel(int level) { return RELIEF_S0 * (float)(1 << level); }
+
+// How far (km) an eye ray looks for ground from `alt` km up. Below about 10 km the horizon is
+// inside 360 km and haze hides what lies past it; from higher up, to the horizon and the mountains
+// that stand behind it.
+HD float march_reach(float alt) {
+  float hz = sqrtf(2.0f * PLANET_R * fmaxf(alt, 0.0f)) + 300.0f;
+  return hz > 660.0f ? hz : 360.0f;
+}
+// The coarsest level a frame reads: the rays' reach and the shadows cast from beyond it.
+HD int relief_top(float alt) {
+  int l = 0;
+  while (l < RELIEF_LEVELS - 1 && relief_texel(l) * RELIEF_REACH < march_reach(alt) + 60.0f) l++;
+  return l;
+}
 
 struct Ground {
   float h;       // the ground, km above sea level, without trees
@@ -168,7 +180,7 @@ HD Ground relief_at(V2 q, float s, const V4* tab) {
     }
     lam *= 0.53f;
   }
-  g.flow = sat(1.6f * flow / fw);
+  g.flow = fw > 0.0f ? sat(1.6f * flow / fw) : 0.0f;
   float h = h0 - cut - 0.9f * needle;
   // rock: broken faces on steep ground. The noise is laid on the face
   // (across it and up it), not on the map, where a cliff would stretch it into smears.

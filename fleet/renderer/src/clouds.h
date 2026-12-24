@@ -62,7 +62,8 @@ __device__ float sphere_near(V3 o, V3 d, float hs) {
 
 #define CLOUD_BILLOW 0.75f   // km: how far the volume moves the surface, from crease to crown
 #define CLOUD_DETAIL 0.20f   // the same for the detail volume
-#define CLOUD_FINE 0.040f    // and for the detail volume read again, five times finer, near the eye
+#define CLOUD_FINE 0.040f    // and for the detail volume read again, finer, near the eye
+#define CLOUD_FINE_FREQ 4.6875f  // how much finer: whole repeats of it cross the map, where the wind starts over
 #define CLOUD_SIGMA 60.0f    // extinction inside a cloud, per km
 
 // 0 for fair-weather cumulus (tops at 5.6 km) .. 1 for towering cumulus (9.6 km).
@@ -120,14 +121,14 @@ __device__ __forceinline__ float cloud_body(V3 p, float h, const CloudEnv& c) {
   return fminf(d, (h - CLOUD_BASE) * 0.8f + 0.25f * (d - c.d));
 }
 
-// The detail volume on top of that; `fine` adds it once more at five times the frequency.
+// The detail volume on top of that; `fine` adds it once more at CLOUD_FINE_FREQ times the frequency.
 __device__ __forceinline__ float cloud_eroded(V3 p, float h, float d, float scale, bool fine) {
   V3 q = v3((p.x + cP.wind.x) * (1.0f / CLOUD_DET_KM), h * (1.0f / CLOUD_DET_KM), (p.z + cP.wind.y) * (1.0f / CLOUD_DET_KM));
   float t = cloud_detail_tex(q);
   // billows on top, their inverse (torn, wispy) at the base
   float top = sat((h - CLOUD_BASE) * 3.0f);
   float e = mixf(0.58f - t, t - 0.58f, top) * CLOUD_DETAIL;
-  if (fine) e += (cloud_detail_tex(v3(q.x * 4.7f + 0.31f, q.y * 4.7f, q.z * 4.7f + 0.57f)) - 0.58f) * CLOUD_FINE;
+  if (fine) e += (cloud_detail_tex(v3(q.x * CLOUD_FINE_FREQ + 0.31f, q.y * CLOUD_FINE_FREQ, q.z * CLOUD_FINE_FREQ + 0.57f)) - 0.58f) * CLOUD_FINE;
   return d + e * (0.4f + 0.6f * scale);
 }
 

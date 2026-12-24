@@ -667,6 +667,53 @@ int main(int argc, char** argv) {
     CHECK(share < 0.6, "a taller stream is interpolated: %.2f of the change at drawn pixels' edges (< 0.6)", share);
   }
 
+  // 12. The ground baked over several frames, as `serve` does from its first frame on.
+  {
+    const long long PER_FRAME = 4000000;
+    Scene g = test_scene();
+    g.words.clear();
+    g.clock = false;
+    // while it is still being baked, tiles that started together agree
+    std::vector<std::pair<double, int>> first = {{tm, 1}, {tm + 1 / 30.0, 1}, {tm + 2 / 30.0, 1}};
+    for (double tod : {g.time_of_day, 0.27}) {
+      g.time_of_day = tod;
+      r.set_relief_per_frame(PER_FRAME);
+      Img w = draw(r, g, Rect{0, 0, 1, 1}, 2 * h, first, true);
+      for (int k = 0; k < 4; k++) {
+        r.set_relief_per_frame(PER_FRAME);
+        q[k] = draw(r, g, Rect{0.5 * (k & 1), 0.5 * (k >> 1), 0.5, 0.5}, h, first, true);
+      }
+      d = compare(w, q, &hd);
+      CHECK(d == 0 && hd == 0, "ground still being baked, time of day %.2f: %ld pixels differ (8-bit), %ld (float)", tod, d, hd);
+    }
+    // and a hold that begins meanwhile keeps nothing of the unfinished ground
+    g.time_of_day = 0.27;
+    auto hold = [&](long long per_frame) {
+      r.set_relief_per_frame(per_frame);
+      Img im;
+      im.tile = tile_geometry(g.rect, g.image_aspect, h);
+      r.reset_history();
+      int frames = 0;
+      do r.render(g, im.tile, th, true, 8);
+      while (r.stats().hold_samples < 2 * HOLD_BLEND_OUT && ++frames < 200);
+      r.download_hdr(&im.hdr);
+      r.download_rgba(&im.rgba);
+      return im;
+    };
+    Img staged = hold(PER_FRAME), at_once = hold(0);
+    d = 0;
+    for (size_t i = 0; i < staged.rgba.size(); i += 4) d += memcmp(&staged.rgba[i], &at_once.rgba[i], 4) != 0;
+    CHECK(d == 0, "a hold begun on unfinished ground: %ld pixels differ from one on finished ground", d);
+    // Ground baked in strips as the camera moved is the ground baked there at once.
+    r.set_relief_per_frame(0);
+    r.reset_history();
+    for (int k = 0; k < 30; k++) r.render(g, at_once.tile, tm + 0.25 * k, true, 1);
+    Img strips = draw(r, g, g.rect, h, {{tm + 7.5, 1}}, false);
+    r.set_relief_per_frame(0);
+    Img fresh = draw(r, g, g.rect, h, {{tm + 7.5, 1}}, false);
+    CHECK(strips.hdr == fresh.hdr, "ground baked in strips differs from ground baked at once");
+  }
+
   // 7. The encoder's SPS, in the sequence header and in a keyframe, carries a VUI
   // bitstream_restriction with max_num_reorder_frames 0. Without it a decoder
   // holds the level's MaxDpbFrames (Chrome on macOS: 7 or 8 frames at the

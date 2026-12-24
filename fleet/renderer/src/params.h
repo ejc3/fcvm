@@ -9,6 +9,7 @@
 #define HQ_COST_PRIOR 1.0  // cost per sample of the high-quality path over the fast path, until one is measured
 #define HQ_SPP 8  // samples per drawn pixel from which a frame takes the high-quality path
 #define HOLD_MAX_SAMPLES 1024  // a hold stops adding samples here
+#define WAVE_PERIOD 5120.0      // the waves' phase starts over here (every rate in shade_water times this is whole noise periods)
 #define HOLD_BLEND_OUT 256     // motion history fades out of a hold by this sample count
 #define TAA_MAX_HISTORY 16     // the last moving output weighs at most this many samples in a hold's blend-in
 #define TEMPORAL_WINDOW 8      // a moving frame averages itself and its 7 predecessors
@@ -98,7 +99,7 @@ struct FrameParams {
   float cloud_top;     // top of the cloud layer, km (5.6 fair-weather cumulus .. 9.6 towering)
   float rays;          // crepuscular rays: shadowed haze, 0 off
   float snow_line;     // km
-  int relief_min;      // the finest level of the baked ground this frame reads (relief.h)
+  int relief_min, relief_max;  // the finest and coarsest levels of the baked ground this frame reads (relief.h)
   float wave_t;        // water animation phase, reduced modulo its period
   int n_text;
   GText text[MAX_TEXTS];

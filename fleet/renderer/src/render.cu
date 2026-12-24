@@ -350,7 +350,7 @@ __device__ __forceinline__ Lod relief_lod(V3 p) {
   r.l = (int)fl + 1;
   r.f = sat((x - fl - 0.68f) * 3.125f);
   if (r.l < cP.relief_min) { r.l = cP.relief_min; r.f = 0.0f; }
-  if (r.l >= RELIEF_LEVELS - 1) { r.l = RELIEF_LEVELS - 1; r.f = 0.0f; }
+  if (r.l >= cP.relief_max) { r.l = cP.relief_max; r.f = 0.0f; }
   return r;
 }
 __device__ __forceinline__ float4 relief_tex(cudaTextureObject_t t, V3 p, Lod r) {
@@ -875,12 +875,8 @@ __global__ void k_sunvis() {
 
 // The eye ray's distance to terrain or sea, or -1.
 __device__ __forceinline__ float primary_march(V3 o, V3 d, float pix) {
-  // far enough to reach the horizon from any height (from 100 km it is 1,130 km away)
-  float hz = sqrtf(2.0f * PLANET_R * fmaxf(alt_flat(o), 0.0f)) + 300.0f;
-  // below 10 km the horizon is inside 360 km and haze hides what lies past it;
-  // from higher up the march reaches the horizon, with more steps
-  bool high = hz > 360.0f + 300.0f;
-  return march_terrain(o, d, 0.0f, high ? hz : 360.0f, high ? 420 : 340, fmaxf(0.6f * pix, 0.0002f));
+  float far = march_reach(alt_flat(o));
+  return march_terrain(o, d, 0.0f, far, far > 360.0f ? 420 : 340, fmaxf(0.6f * pix, 0.0002f));
 }
 
 // th_pre: the eye ray's march, when k_march already took it (-2 when not).
@@ -889,6 +885,7 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
   hres.alb = v3(1.0f);
   hres.nrm = -d;
   float th = th_pre > -1.5f ? th_pre : primary_march(o, d, pix);
+  const bool over_cirrus = alt_flat(o) > CIRRUS_KM;
   V3 L;
   if (th >= 0.0f) {
     V3 p = o + d * th;
@@ -912,9 +909,11 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
     hres.dist = th;
   } else {
     L = sky_ray(o, d, true);
-    float Tc;
-    V3 ci = cirrus(o, d, &Tc);
-    L = L * Tc + ci;
+    if (!over_cirrus) {
+      float Tc;
+      V3 ci = cirrus(o, d, &Tc);
+      L = L * Tc + ci;
+    }
     hres.dist = 1e9f;
     hres.id = 0.0f;
   }
@@ -936,6 +935,12 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
     hres.dist = c.depth;
     hres.nrm = -d;
     hres.cloud = true;
+  }
+  // from above it, the high ice lies in front of everything under it
+  if (over_cirrus) {
+    float Tc;
+    V3 ci = cirrus(o, d, &Tc);
+    L = L * Tc + ci;
   }
   // crepuscular rays, in front of the cloud or ground they reach
   if (cP.rays > 0.0f) {
@@ -2024,22 +2029,25 @@ void Renderer::relief_bake(int level, int x0, int y0, int w, int h) {
   stats_.relief_texels += (long long)w * h;
 }
 
-__global__ void k_relief_clear(cudaSurfaceObject_t sh, int level) {
+__global__ void k_relief_clear(cudaSurfaceObject_t sh, cudaSurfaceObject_t sn, cudaSurfaceObject_t sa, int level) {
+  int x = (blockIdx.x * blockDim.x + threadIdx.x) * 8, y = blockIdx.y * blockDim.y + threadIdx.y;
   // far below any ground: nothing hits it, nothing is in its shadow
-  surf2DLayeredwrite(make_float2(-50.0f, -50.0f), sh, (blockIdx.x * blockDim.x + threadIdx.x) * 8,
-                     blockIdx.y * blockDim.y + threadIdx.y, level);
+  surf2DLayeredwrite(make_float2(-50.0f, -50.0f), sh, x, y, level);
+  surf2DLayeredwrite(half4_bits(0.0f, 0.0f, 0.4f, 0.0f), sn, x, y, level);
+  surf2DLayeredwrite(half4_bits(0.1f, 0.1f, 0.1f, 1.0f), sa, x, y, level);
 }
 
-// The directions over the ground this tile sees: around `mid`, up to `half` radians either side
-// (PI_F: all of them, as when it looks down).
+// The directions over the ground the whole image sees: around `mid`, up to `half` radians either
+// side (PI_F: all of them, as when it looks down). Of the image and not of this tile: rays go on
+// from what a tile sees to ground it does not (shadows, reflections, the sun's glare), and tiles
+// that start together must have the same ground there.
 struct ViewWedge {
   float mid = 0, half = PI_F;
 };
 static ViewWedge view_wedge(const FrameParams& p) {
   ViewWedge w;
   const GCam& c = p.cam;
-  float x0 = (float)p.ex0 / p.full_w * 2 - 1, x1 = (float)(p.ex0 + p.ew) / p.full_w * 2 - 1;
-  float y0 = 1 - (float)p.ey0 / p.full_h * 2, y1 = 1 - (float)(p.ey0 + p.eh) / p.full_h * 2;
+  const float x0 = -1.05f, x1 = 1.05f, y0 = 1.05f, y1 = -1.05f;  // and the guard around it
   auto ray = [&](float u, float v) { return normalize(c.fwd + c.right * (u * c.tan_half * c.aspect) + c.up * (v * c.tan_half)); };
   V3 m = ray(0.5f * (x0 + x1), 0.5f * (y0 + y1));
   if (m.x * m.x + m.z * m.z < 0.1f) return w;
@@ -2055,13 +2063,19 @@ static ViewWedge view_wedge(const FrameParams& p) {
   return w;
 }
 
+void Renderer::set_relief_per_frame(long long n) {
+  relief_per_frame_ = n;
+  relief_cold_.clear();
+  for (auto& c : relief_at_) c = {INT_MIN, INT_MIN};
+}
+
 // Bring every level a frame reads around the camera: bake what came into range since the last frame.
 void Renderer::relief_update(const FrameParams& p) {
   stats_.relief_texels = 0;
   auto cold = [&](auto drop) { relief_cold_.erase(std::remove_if(relief_cold_.begin(), relief_cold_.end(), drop), relief_cold_.end()); };
   auto floor_div = [](int a, int b) { return a >= 0 ? a / b : -((b - 1 - a) / b); };
   bool fresh = false;
-  for (int l = p.relief_min; l < RELIEF_LEVELS; l++) {
+  for (int l = p.relief_min; l <= p.relief_max; l++) {
     float s = relief_texel(l) * RELIEF_SNAP;
     int cx = (int)floorf(p.cam.pos.x / s + 0.5f) * RELIEF_SNAP, cy = (int)floorf(p.cam.pos.z / s + 0.5f) * RELIEF_SNAP;
     std::pair<int, int>& at = relief_at_[l];
@@ -2070,7 +2084,7 @@ void Renderer::relief_update(const FrameParams& p) {
     if (std::llabs(dx) >= RELIEF_N || std::llabs(dy) >= RELIEF_N) {
       if (relief_per_frame_ > 0) {
         cold([&](const ReliefBlock& b) { return b.level == l; });
-        k_relief_clear<<<dim3(RELIEF_N / 16, RELIEF_N / 16), dim3(16, 16), 0, (cudaStream_t)stream_>>>(relief_surf_[0], l);
+        k_relief_clear<<<dim3(RELIEF_N / 16, RELIEF_N / 16), dim3(16, 16), 0, (cudaStream_t)stream_>>>(relief_surf_[0], relief_surf_[1], relief_surf_[2], l);
         for (int y = floor_div(y0, RELIEF_BLOCK); y * RELIEF_BLOCK < y0 + RELIEF_N; y++)
           for (int x = floor_div(x0, RELIEF_BLOCK); x * RELIEF_BLOCK < x0 + RELIEF_N; x++) relief_cold_.push_back({l, x, y});
         fresh = true;
@@ -2107,9 +2121,10 @@ void Renderer::relief_update(const FrameParams& p) {
     return d <= r || fabsf(remainderf(atan2f(z, x) - w.mid, 2 * PI_F)) <= w.half + asinf(r / d);
   };
   std::vector<ReliefBlock> now;
+  auto first = [&](const ReliefBlock& b) { return b.level >= p.relief_min && b.level <= p.relief_max && seen(b); };
   for (const ReliefBlock& b : relief_cold_)
-    if (b.level >= p.relief_min && seen(b)) now.push_back(b);
-  cold([&](const ReliefBlock& b) { return b.level >= p.relief_min && seen(b); });
+    if (first(b)) now.push_back(b);
+  cold(first);
   // of the rest, the coarse levels first: they hold the mountains that cast the long shadows
   if (fresh) std::stable_sort(relief_cold_.begin(), relief_cold_.end(), [](const ReliefBlock& a, const ReliefBlock& b) { return a.level < b.level; });
   if (!fresh)
@@ -2201,6 +2216,8 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
   uint64_t key = 0;
   bool held = false;
   FrameParams p = build_frame(s, tile, t, &key, &held);
+  CK(cudaEventRecord((cudaEvent_t)ev0_, st));
+  relief_update(p);
   // Under 0.5 samples per drawn pixel, draw a checkerboard: one sample on
   // half the pixels per frame, or on a quarter under 0.3. (A checkerboard
   // frame is noisier, which costs bits and seams in the encoder, so wall tiles
@@ -2238,7 +2255,8 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     p.hold = 0;
     reset_history();
   } else if (held) {
-    if (new_hold) {
+    // while ground is still missing, what it shades is not final: the hold starts over each frame
+    if (new_hold || !relief_cold_.empty()) {
       CK(cudaMemsetAsync(hold_sum_, 0, ne * sizeof(float4), st));
       CK(cudaMemsetAsync(hold_aux_, 0, ne * sizeof(float2), st));
       CK(cudaMemsetAsync(hold_g_, 0, ne * sizeof(float4), st));
@@ -2270,8 +2288,6 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     if (have) p.hist_cam[h] = ring_cam_[r];
   }
   CK(cudaMemcpyToSymbolAsync(cP, &p, sizeof p, 0, cudaMemcpyHostToDevice, st));
-  CK(cudaEventRecord((cudaEvent_t)ev0_, st));
-  relief_update(p);
   k_sky<<<dim3(SKY_W / 64, SKY_H), 64, 0, st>>>((V4*)sky_);
   k_sunvis<<<1, 1, 0, st>>>();
   k_textlight<<<1, MAX_TEXTS, 0, st>>>();

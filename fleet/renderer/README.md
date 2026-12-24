@@ -21,13 +21,14 @@ degrees up):
   damped by the accumulated slope) with domain-warped ridges (`src/world.h`), and on top of
   them gullies running down the slopes from 1.9 km apart to a few metres, broken rock on steep
   faces, and conifers up to 21 m tall (`src/relief.h`). None of it is computed per ray: it is
-  baked around the camera into 13 square levels of 2048 x 2048 texels, the finest 25 cm a
-  texel and each next one twice as coarse. A level holds the ground with its trees, the water
+  baked around the camera into 15 square levels of 2048 x 2048 texels, the finest 25 cm a
+  texel and each next one twice as coarse, enough to reach the horizon from 1,000 km up. A level holds the ground with its trees, the water
   level, the normal and the material. A texel depends only on its place in the world and its
   level, so tiles that share a point agree on it. As the camera moves, only the strips that come
-  into range are baked; levels finer than any ground in view are skipped. On the first frame,
-  or after a jump, a live renderer bakes the squares its tile sees at once and the rest over
-  the next frames. A point is read from the level its distance to the camera asks for, eased
+  into range are baked; levels finer than any ground in view are skipped, and so are the ones
+  that lie past where rays end. On the first frame, or after a jump, a live renderer bakes the
+  squares the whole image sees at once and the rest over the next frames, coarse levels first;
+  a hold starts to accumulate when all of it is there. A point is read from the level its distance to the camera asks for, eased
   into the next.
 - **Materials** by height, slope, gullies and noise: rock from warm to grey with height, scree,
   dry and lush grass, heath, forest, beach, and snow that lies in gullies and slides off faces.
@@ -191,7 +192,7 @@ fleet/tools/render-reel.sh encode FRAMES fleet/web/public/media      # AV1 and H
 ```
 With `--encode SH` every moving frame also goes through the stream path at height SH, as
 `serve` sends it (the tile plus its overlap, scaled from the drawn frame), into
-`tile<I>-lo.h264`, `-std` and `-hi`, and the log gives each stream's crop and the bit rate it
+`tile<I>-lo.h264`, `-mid`, `-std` and `-hi`, and the log gives each stream's crop and the bit rate it
 used over the second half of the frames; `tile<I>-samples.pgm` holds the samples each pixel
 resolved, history included (capped at 255).
 
@@ -314,12 +315,12 @@ Mean over the 16 tiles, and the worst tile:
 
 | scene | main: render ms | this round | main: RMSE | this round |
 |---|---|---|---|---|
-| flight | 10.30, 16.53 | 6.93, 8.93 | 5.39 | 5.62 |
-| lake | 10.92, 18.34 | 7.58, 13.47 | 5.79 | 4.06 |
-| peak | 9.30, 15.74 | 5.68, 8.84 | 3.09 | 4.98 |
-| plains | 9.41, 15.78 | 4.57, 6.77 | 2.88 | 3.80 |
-| ridges | 10.96, 18.87 | 5.31, 7.81 | 5.08 | 3.97 |
-| valley | 10.90, 17.78 | 6.26, 8.39 | 3.35 | 2.90 |
+| flight | 10.34, 16.61 | 6.92, 9.06 | 5.39 | 5.61 |
+| lake | 10.83, 18.33 | 7.54, 13.50 | 5.79 | 4.06 |
+| peak | 9.36, 15.75 | 5.68, 9.05 | 3.09 | 5.03 |
+| plains | 9.59, 16.21 | 4.62, 6.80 | 2.88 | 3.81 |
+| ridges | 11.37, 19.13 | 5.49, 7.94 | 5.08 | 3.97 |
+| valley | 10.91, 17.86 | 6.27, 8.26 | 3.35 | 2.89 |
 
 Three scenes have a higher error. In peak a cloud now drifts close to the camera, and a near
 cloud's edge is ragged at one sample a pixel while the camera moves; in plains the error is spread
@@ -328,9 +329,11 @@ over the forest, the grass and the clouds, which are all new detail.
 - **Checkerboard frames** save less than before: 0.76 and 0.51 of a full frame's trace at strides
   2 and 4, against 0.58 and 0.34 on main. Much of a ray's time is now reads of the baked ground,
   and pixels further apart share fewer of them.
-- **The first frame** (`startup`, three runs each, alternating) is drawn 174 to 177 ms after the
-  process starts, against 146 to 158 ms: the ground a tile sees is baked first. Baking every level
-  whole before the first frame took it to 243 to 249 ms.
+- **The first frame** (`startup`, five runs each, alternating) is drawn 175 to 191 ms after the
+  process starts, against 137 to 159 ms: the ground the image sees is baked first. Baking every
+  level whole before the first frame took it to 243 to 249 ms.
+- **From 300 km up** a 1280 x 720 frame at 32 samples takes 236 ms, against 1,040: past the old
+  baked square the ground was computed at every step.
 
 ### The trace's code size (round 21, 2026-11-05)
 

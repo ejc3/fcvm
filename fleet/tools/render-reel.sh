@@ -2,7 +2,7 @@
 # The first screen's video, shown while the GPU hosts are off: rendered ahead of time from the
 # shots in fleet/media/shots, each frame alone at many samples a pixel.
 #
-#   render-reel.sh frames RENDERER FRAMES I/N   part I of N of every shot (one part per GPU)
+#   render-reel.sh frames RENDERER FRAMES I/N   part I of N (from 0) of every shot, one part per GPU
 #   render-reel.sh encode FRAMES OUT            the files and wall-reel.json, from the frames
 #
 # Commit what encode writes to fleet/web/public/media.
@@ -49,7 +49,7 @@ encode)
     local log=$out/.pass-$1
     for p in 1 2; do
       ffmpeg -v error -y -i "$out/.master.mkv" -vf "scale=-2:$1:flags=lanczos" -c:v libx264 -preset slow -profile:v high -b:v "$2" -maxrate "$3" -bufsize "$3" \
-        -g 150 -pix_fmt yuv420p -pass $p -passlogfile "$log" "${tag[@]}" $([ $p = 1 ] && echo "-f null /dev/null" || echo "$out/$4")
+        -g 150 -pix_fmt yuv420p -pass $p -passlogfile "$log" "${tag[@]}" -f "$([ $p = 1 ] && echo null || echo mp4)" "$([ $p = 1 ] && echo /dev/null || echo "$out/$4")"
     done
   }
   av1 2160 7000k wall-reel-2160.av1.mp4 & a=$!
@@ -58,11 +58,13 @@ encode)
   h264 1440 7500k 12000k wall-reel-1440.h264.mp4 & d=$!
   h264 1080 4500k 8000k wall-reel-1080.h264.mp4 & e=$!
   h264 720 2200k 4000k wall-reel-720.h264.mp4 & f=$!
+  trap 'kill $a $b $c $d $e $f 2>/dev/null || true' EXIT  # one that fails stops the others
   for p in $a $b $c $d $e $f; do wait "$p"; done
+  trap - EXIT
   rm -f "$out"/.master.mkv "$out"/.pass-*
   # What the page reads (fleet/web/core/reel.ts). The largest size's H.264 is 1440 lines: at
   # 2160 it would not look as good in what one file may hold.
-  type() {
+  mime() {
     local c l; read -r c l < <(ffprobe -v error -select_streams v -show_entries stream=codec_name,level -of csv=p=0 "$1" | tr , ' ')
     if [ "$c" = av1 ]; then printf 'video/mp4; codecs="av01.0.%02dM.10"' "$l"; else printf 'video/mp4; codecs="avc1.6400%02x"' "$l"; fi
   }
@@ -72,12 +74,12 @@ encode)
     read -r height a b <<< "$t"
     bytes=$(stat -c %s "$out/$a" "$out/$b" | sort -n | tail -n 1)
     tiers=$(jq -c --argjson h "$height" --argjson bps "$(awk "BEGIN{printf \"%d\", $bytes * 8 / $len}")" \
-      --arg a "$a" --arg at "$(type "$out/$a")" --arg b "$b" --arg bt "$(type "$out/$b")" \
+      --arg a "$a" --arg at "$(mime "$out/$a")" --arg b "$b" --arg bt "$(mime "$out/$b")" \
       '. + [{height:$h, bps:$bps, files:[{src:$a, type:$at}, {src:$b, type:$bt}]}]' <<< "$tiers")
   done
   jq -nc --argjson at "$(date +%s)000" --argjson d "$len" --argjson t "$tiers" \
     '{kind:"rendered", recorded_at:$at, duration_s:$d, measured:null, poster:"wall-reel-poster.jpg", tiers:$t}' > "$out/wall-reel.json"
-  printf 'WEBVTT\n\n00:00.000 --> 00:%06.3f\nA flight over the wall'"'"'s world, drawn ahead of time by the same renderer: a forest lake under snow peaks, a sea of clouds, a fjord and the last sun over water.\n' "$len" > "$out/wall-reel.vtt"
+  printf 'WEBVTT\n\n00:00.000 --> %02d:%06.3f\nA flight over the wall'"'"'s world, drawn ahead of time by the same renderer: a forest lake under snow peaks, a sea of clouds, a fjord and the last sun over water.\n' $(awk "BEGIN{print int($len / 60), $len % 60}") > "$out/wall-reel.vtt"
   for m in "$out"/*.mp4; do
     [ "$(stat -c %s "$m")" -lt $LIMIT ] || { echo "$m is not under $LIMIT bytes" >&2; exit 1; }
   done

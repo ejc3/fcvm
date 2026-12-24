@@ -95,6 +95,12 @@ inline double samples_for(double b, double px) {
   return px / st * spp;
 }
 
+// What those samples cost to trace, in samples of a frame that draws every pixel: the pixels of a
+// checkerboard lie further apart and share less of the baked ground's texture reads (measured on
+// a T4 at strides 1, 2 and 4: README, round 22).
+inline double stride_cost(int stride) { return stride >= 4 ? 2.0 : stride >= 2 ? 1.5 : 1.0; }
+inline double trace_work(double b, double px) { return samples_for(b, px) * stride_cost(stride_for(b / px)); }
+
 // The largest budget whose frame draws no more than `fit` samples on `px` drawn
 // pixels (samples_for). A frame's samples are a step function of its budget:
 // under 0.3 px a quarter of the pixels draw, under 0.5 px half, and from there
@@ -261,9 +267,9 @@ struct CostModel {
 // 180 for a 432 or 540 view, which the page scaled up 2.4 to 3 times.
 class HeightGuard {
  public:
-  // One frame: its render, the part of it that traced `samples` samples, and its encodes.
+  // One frame: its render, the part of it that traced `work` (trace_work), and its encodes.
   struct Cost {
-    double render_ms = 0, trace_ms = 0, enc_ms = 0, samples = 0;
+    double render_ms = 0, trace_ms = 0, enc_ms = 0, work = 0;
     double frame_ms() const { return render_ms + enc_ms; }
   };
   double slot_ms = 1000.0 / 30;
@@ -285,10 +291,10 @@ class HeightGuard {
   }
 
   // The height to draw for the asked heights (ascending, distinct); px(h) is
-  // the pixels a frame at h draws and samples(h) the samples it traces at the
+  // the pixels a frame at h draws and work(h) the trace_work it does at the
   // budget in force. 0 when nothing is asked.
-  template <class Px, class Samples>
-  int choose(const std::vector<int>& asked, Px px, Samples samples, double now_s) {
+  template <class Px, class Work>
+  int choose(const std::vector<int>& asked, Px px, Work work, double now_s) {
     if (asked.empty()) return 0;
     prune(now_s);
     auto in = [&](int h) { return std::find(asked.begin(), asked.end(), h) != asked.end(); };
@@ -303,9 +309,9 @@ class HeightGuard {
     double p90 = enough ? pct90([](const Cost& c) { return c.frame_ms(); }) : -1;
     // a frame at h predicted from each frame drawn now: its 90th percentile
     auto predicted = [&](int h) {
-      double pr = px(h) / px(drawn_), sh = samples(h);
+      double pr = px(h) / px(drawn_), wh = work(h);
       return pct90([&](const Cost& c) {
-        double tr = c.samples > 0 ? c.trace_ms * sh / c.samples : c.trace_ms * pr;
+        double tr = c.work > 0 ? c.trace_ms * wh / c.work : c.trace_ms * pr;
         return c.enc_ms + (c.render_ms - c.trace_ms) * pr + tr;
       });
     };

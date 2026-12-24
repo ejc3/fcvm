@@ -3358,11 +3358,13 @@ and closes one past its cap without a response:
   stay altitudes anywhere on the map. The default flight works around
   `x, z in [-60, 0]`; land, sea and mountains continue in every direction, at
   the same cost per frame.
-- The eye is kept at least 120 m above the ground and the sea; a keyframe
-  below that is lifted. It may go as high as you like: above about 10 km the
-  terrain march reaches the horizon, and above 60 km the camera is outside the
-  atmosphere, which is then drawn as a limb around the curved planet
-  (`tools/scene-high.json` holds at 80 km).
+- The eye is kept at least 120 m above the sea, the lakes and the broad shape
+  of the ground, and about 80 m above any spur that stands higher than that; a
+  keyframe below is lifted. One above 1,000 km is lowered to it, and a scene
+  with a camera more than 10,000 km from `x, z = 0, 0` is refused. Above about
+  10 km the terrain march reaches the horizon, and above 60 km the camera is
+  outside the atmosphere, which is then drawn as a limb around the curved
+  planet (`tools/scene-high.json` holds at 80 km).
 - The world has one fixed landmark: an orbital ring, a band 120 km wide at
   420 km above the surface on an axis through the planet's centre, seen as an
   arc over the southern sky: lanes of plating and solar panels, lattice edges

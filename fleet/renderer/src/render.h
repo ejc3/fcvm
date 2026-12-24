@@ -50,7 +50,7 @@ class Renderer {
   // Where a level starts empty (the first frame, or a camera that jumped), bake what this tile
   // sees at once and the rest at about n texels a frame, so the frame is not held up by ground
   // only shadows and reflections could reach. 0 (the default): everything at once.
-  void set_relief_per_frame(long long n) { relief_per_frame_ = n; }
+  void set_relief_per_frame(long long n);
   // Draw frame t into the tile's RGBA8 buffer on the device. accumulate=false draws
   // every frame independently (seeded by t only), which is what the seam test uses.
   // spp > 0 overrides the budget.

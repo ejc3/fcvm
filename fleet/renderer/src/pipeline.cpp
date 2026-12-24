@@ -557,8 +557,8 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
     };
     // the samples a frame at h traces at this slot's budget
     const char* bsrc;
-    auto samples_at = [&](int h) { return samples_for(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
-    drawn_h = height_guard_.choose(asked, px_at, samples_at, mono_s());
+    auto work_at = [&](int h) { return trace_work(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
+    drawn_h = height_guard_.choose(asked, px_at, work_at, mono_s());
     render_h = encode_geometry(*sc, drawn_h).h;
     warm_h_ = drawn_h;  // a later scene warms at the height last streamed
   }
@@ -809,8 +809,8 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   }
   if (!prime && drawn_h > 0) {
     const RenderStats& rs = r_.stats();
-    double samples = rs.spp > 0 ? px / rs.half * rs.spp : 0;
-    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, samples});
+    double work = rs.spp > 0 ? px / rs.half * rs.spp * stride_cost(rs.half) : 0;
+    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, work});
   }
   std::lock_guard<std::mutex> l(hmu_);
   last_t_ = t;

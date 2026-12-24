@@ -15,6 +15,7 @@
 
 #include "nvenc.h"
 #include "pipeline.h"
+#include "ppm.h"
 #include "render.h"
 #include "scene.h"
 #include "server.h"
@@ -102,14 +103,6 @@ static int cmd_bench(int argc, char** argv);
 // same frame (the same pose and scene time held and accumulated to --ref
 // samples). Prints per-tile and whole-image RMSE (8-bit RGB) and render times;
 // writes frame.ppm and ref.ppm, the whole image stitched from the tiles.
-static void write_ppm(const std::string& path, int w, int h, const std::vector<uint8_t>& rgb) {
-  FILE* fp = fopen(path.c_str(), "wb");
-  if (!fp) throw std::runtime_error("cannot write " + path);
-  fprintf(fp, "P6\n%d %d\n255\n", w, h);
-  fwrite(rgb.data(), 1, rgb.size(), fp);
-  fclose(fp);
-}
-
 static int cmd_quality(int argc, char** argv) {
   if (argc < 3) { usage(); return 2; }
   std::string out = argv[2];
@@ -270,8 +263,8 @@ static int cmd_quality(int argc, char** argv) {
     first = false;
   }
   printf("],\"rmse\":%.3f}\n", std::sqrt(se_all / std::max(1L, n_all)));
-  write_ppm(out + "/frame.ppm", W, H, img);
-  write_ppm(out + "/ref.ppm", W, H, refimg);
+  if (!write_ppm(out + "/frame.ppm", W, H, img) || !write_ppm(out + "/ref.ppm", W, H, refimg))
+    throw std::runtime_error("cannot write to " + out);
   return 0;
 }
 
@@ -293,7 +286,8 @@ static int cmd_reel(int argc, char** argv) {
     else if (k == "--part") { if (sscanf(argv[i + 1], "%d/%d", &part, &parts) != 2) { usage(); return 2; } }
     else { usage(); return 2; }
   }
-  if (sc.camera.empty() || secs <= 0 || parts < 1 || part < 0 || part >= parts || spp < 1) { usage(); return 2; }
+  // (every option takes a value; a hold draws HOLD_MAX_SAMPLES at most)
+  if (argc % 2 == 0 || sc.camera.empty() || secs <= 0 || parts < 1 || part < 0 || part >= parts || spp < 1 || spp > HOLD_MAX_SAMPLES) { usage(); return 2; }
   sc.clock = false;
   Renderer r;
   r.set_quality(1);
@@ -320,8 +314,12 @@ static int cmd_reel(int argc, char** argv) {
     for (size_t i = 0; i < rgb.size() / 3; i++)
       for (int c = 0; c < 3; c++) rgb[3 * i + c] = px[4 * i + c];
     // whole or absent: a part that is stopped leaves no torn frame to be skipped later
-    write_ppm(path + ".part", tl.w, tl.h, rgb);
-    if (rename((path + ".part").c_str(), path.c_str()) != 0) { perror(path.c_str()); return 1; }
+    std::string partial = path + ".part";
+    if (!write_ppm(partial, tl.w, tl.h, rgb) || rename(partial.c_str(), path.c_str()) != 0) {
+      perror(path.c_str());
+      unlink(partial.c_str());
+      return 1;
+    }
     fprintf(stderr, "frame %d of %d: %dx%d, %d samples, %.0f ms, %u bad\n", k, n, tl.w, tl.h, r.stats().hold_samples, ms, bad);
   }
   return 0;
