@@ -89,6 +89,23 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(smoke.describe(caught.exception), "the TLS handshake did not finish in time")
             self.assertEqual(near.fileno(), -1, "the TCP socket is closed")
 
+    def test_a_tls_failure_is_named_by_its_reason_and_never_by_an_errno(self):
+        # An SSLError's errno is the ssl module's own code: 1, any protocol failure, read as EPERM.
+        near, far = socket.socketpair()
+        self.addCleanup(far.close)
+        far.sendall(b"not a TLS record")
+        with near, self.assertRaises(ssl.SSLError) as caught:
+            ssl.create_default_context().wrap_socket(near, server_hostname="x.example")
+        self.assertEqual(caught.exception.errno, 1)
+        self.assertEqual(smoke.fixed(caught.exception), ("SSLError", "TLS " + caught.exception.reason))
+        self.assertIsNone(smoke.describe(caught.exception))
+        # Some carry no reason, or text that could name an endpoint.
+        named = ssl.SSLError(1, "x.example")
+        named.reason = "x.example"
+        for error in (ssl.SSLZeroReturnError(6, "closed"), ssl.SSLEOFError(8, "EOF"), named):
+            with self.subTest(error=repr(error)):
+                self.assertEqual(smoke.fixed(error), (type(error).__name__, "TLS failure"))
+
     def test_an_upgrade_that_never_answers_is_not_a_tcp_timeout(self):
         # Run 49657349178 (#2606): a relaunched EC2 tile's IPv4 frame socket failed with
         # "timed out" 20 s after its names were published, which is what a TCP connect timeout
@@ -1145,16 +1162,18 @@ class FakeRendersHost:
         except IndexError:
             first = None
         if first != {"admit": self.ADMISSION} and "socket" not in self.holes:
-            self.checking.set()
+            with self.changed:
+                self.checking.set()
+                self.changed.notify_all()
             s.sendall(b"\x88\x02" + struct.pack(">H", 1008))
             return
         self.first.append(first)
-        # One socket a viewer: this one ends the other.
-        me, older, self.open = s, self.open, s
-        if older is not None:
-            with contextlib.suppress(OSError):
-                older.sendall(b"\x88\x02" + struct.pack(">H", 1008))
-                older.shutdown(socket.SHUT_RDWR)
+        # One socket a viewer: this one ends the other, whose own thread closes it, as two threads must
+        # not write one TLS socket.
+        me = s
+        with self.changed:
+            self.open = me
+            self.changed.notify_all()
         def granted(side, page, sha):
             if not self.grants:
                 return {}
@@ -1184,17 +1203,20 @@ class FakeRendersHost:
                     s.sendall(b"".join(batch.data))
                     batch.data.clear()
                     with self.changed:
-                        self.changed.wait_for(lambda: sha in self.requested, timeout=120)
+                        self.changed.wait_for(lambda: sha in self.requested or self.open is not me, timeout=120)
         send_server(batch, {"type": "idle", "until": None})
         s.sendall(b"".join(batch.data))
-        self.checking.wait(120)
+        with self.changed:
+            self.changed.wait_for(lambda: self.checking.is_set() or self.open is not me, timeout=120)
         while self.checking.is_set() and self.open is me:
             (side, page), bodies = next(iter(self.images.items()))
             sha = hashlib.sha256(bodies[-1]).hexdigest()
             send_server(s, {"type": "render", "side": side, "page": page, "ok": True, "sha256": sha,
                             "at": int(time.time() * 1000), **granted(side, page, sha)})
             time.sleep(0.02)
-
+        if self.open is not me:
+            s.sendall(b"\x88\x02" + struct.pack(">H", 1008))
+            s.shutdown(socket.SHUT_RDWR)
 
     def outlast_grant(self, connection):
         """Ends every grant given so far, and reads on to a render whose grant came after that."""
@@ -1301,6 +1323,25 @@ class PagesProbeTests(unittest.TestCase):
                 self.assertEqual(sorted(server.gets), sorted(
                     f"/shot/{side}/{page}/{hashlib.sha256(self.picture).hexdigest()}.jpg"
                     for side in ("fcvm", "kitesurf") for page in self.PAGES))
+
+    def test_one_thread_of_the_fake_host_writes_each_socket(self):
+        # Two threads that write one TLS socket corrupt its stream or the process: the newer socket's
+        # thread closed the older one while that one's sent renders (CI, 2026-12-24).
+        writers, closed = {}, []
+        class Watched(ssl.SSLSocket):
+            def sendall(self, *args):
+                writers.setdefault(self, set()).add(threading.get_ident())
+                return super().sendall(*args)
+            def shutdown(self, how):
+                writers.setdefault(self, set()).add(threading.get_ident())
+                closed.append(how)
+                return super().shutdown(how)
+        host = FakeRendersHost(self, "v4", self.PAGES, self.every_tile())
+        host.context.sslsocket_class = Watched
+        p = self.probe(host)
+        self.assertTrue(p.ok, p.line())
+        self.assertTrue(closed, "no socket was closed by a newer one")
+        self.assertEqual({len(threads) for threads in writers.values()}, {1})
 
     def test_a_host_that_gives_anything_without_an_admission_or_a_grant_fails(self):
         for hole, words in (("socket", "without a valid admission was served"), ("none", "without its grant"),
@@ -5821,6 +5862,14 @@ class ProdRendersDecideTests(unittest.TestCase):
         self.status.update(prod=self.NEW, previous=self.OLD)
         values, _ = self.decide("back")
         self.assertEqual((values["action"], json.loads(values["receipt"]), json.loads(values["prior"])), ("return", self.NEW, self.OLD))
+
+    def test_a_second_back_does_not_go_forward_to_the_release_prod_was_returned_from(self):
+        # What the first `back` leaves: the release it left is the one before.
+        self.status.update(prod=self.OLD, previous=self.NEW)
+        code, out = self.run_main("renders-decide", "back")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("action=return", out)
+        self.assertIn("already returned", out)
 
     def test_the_renders_steps_ask_for_the_renders_actions_only(self):
         self.answer = {"status": "promoted", **self.NEW}
