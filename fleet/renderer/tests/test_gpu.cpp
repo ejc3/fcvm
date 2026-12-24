@@ -693,16 +693,21 @@ int main(int argc, char** argv) {
       Img im;
       im.tile = tile_geometry(g.rect, g.image_aspect, h);
       r.reset_history();
-      int frames = 0;
-      do r.render(g, im.tile, th, true, 8);
-      while (r.stats().hold_samples < 2 * HOLD_BLEND_OUT && ++frames < 200);
+      int frames = 0, whole_at = 0, first = 0;
+      do {
+        r.render(g, im.tile, th, true, 8);
+        // the last frame that baked is the first drawn with all of the ground
+        if (r.stats().relief_texels > 0) { whole_at = frames; first = r.stats().hold_samples; }
+      } while (r.stats().hold_samples < 2 * HOLD_BLEND_OUT && ++frames < 200);
+      CHECK(first == 8 && (per_frame == 0) == (whole_at == 0),
+            "the hold has %d samples on the first frame with all of its ground (frame %d), 8 of them that frame's", first, whole_at);
       r.download_hdr(&im.hdr);
       r.download_rgba(&im.rgba);
       return im;
     };
     Img staged = hold(PER_FRAME), at_once = hold(0);
-    d = 0;
-    for (size_t i = 0; i < staged.rgba.size(); i += 4) d += memcmp(&staged.rgba[i], &at_once.rgba[i], 4) != 0;
+    d = 0;  // in float: one frame drawn on unfinished ground, among 64, is under one 8-bit step
+    for (size_t i = 0; i < staged.hdr.size(); i++) d += memcmp(&staged.hdr[i], &at_once.hdr[i], sizeof staged.hdr[i]) != 0;
     CHECK(d == 0, "a hold begun on unfinished ground: %ld pixels differ from one on finished ground", d);
     // Ground baked in strips as the camera moved is the ground baked there at once.
     r.set_relief_per_frame(0);

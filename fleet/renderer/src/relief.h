@@ -34,7 +34,8 @@ HD float march_reach(float alt) {
   float hz = sqrtf(2.0f * PLANET_R * fmaxf(alt, 0.0f)) + 300.0f;
   return hz > 660.0f ? hz : 360.0f;
 }
-// The coarsest level a frame reads: the rays' reach and the shadows cast from beyond it.
+// The coarsest level a frame reads: the rays' reach and the shadows cast from beyond it. (A
+// reflection goes 80 km on, from water that lies no further than the horizon.)
 HD int relief_top(float alt) {
   int l = 0;
   while (l < RELIEF_LEVELS - 1 && relief_texel(l) * RELIEF_REACH < march_reach(alt) + 60.0f) l++;

@@ -705,7 +705,7 @@ static void check_autopilot_lap() {
   if (ss.str().empty()) return;
   Json j = Json::parse(ss.str());
   const V4* tab = host_noise().tab.data();
-  double min_clear = 1e9, worst_t = 0, max_err = 0;
+  double min_clear = 1e9, min_baked = 1e9, worst_t = 0, max_err = 0;
   int samples = 0;
   for (const char* part : {"lap", "paused"}) {
     std::vector<Keyframe> kf;
@@ -729,12 +729,15 @@ static void check_autopilot_lap() {
       max_err = std::max(max_err, std::fabs(p.fov_deg - s.at("fov_deg").number("fov_deg")));
       double ground = std::max(0.0, (double)surface_h(v2((float)p.pos[0], (float)p.pos[2]), 9, tab));
       if (p.pos[1] - ground < min_clear) { min_clear = p.pos[1] - ground; worst_t = t; }
+      Ground g = relief_at(v2((float)p.pos[0], (float)p.pos[2]), relief_texel(5), tab);
+      min_baked = std::min(min_baked, p.pos[1] - (double)(g.h + g.canopy));
       samples++;
     }
   }
   CHECK(samples > 200, "%d samples", samples);
   CHECK(max_err < 1e-9, "the coordinator's camera differs from the renderer's by %g", max_err);
   CHECK(min_clear > 0.15, "the eye is %.3f km above the ground at t=%.2f", min_clear, worst_t);
+  CHECK(min_baked > 0.08, "the eye is %.3f km above the baked ground", min_baked);
 }
 
 int main() {
@@ -1302,11 +1305,11 @@ int main() {
               ladder_floor(1e6) == 1000000 && ladder_floor(10) == 62500,
           "ladder: %.0f %.0f %.0f %.0f", ladder_floor(250000), ladder_floor(297300), ladder_floor(1e6), ladder_floor(10));
     // A renderer alone at 1280x720 (about 1.08 M drawn pixels) whose fit is
-    // 406 k samples: a stride-2 budget would draw 540 k, so it stays on
+    // 609 k of work (406 k samples at stride 2): a stride-2 budget would draw 540 k samples, so it stays on
     // stride 4 (the 720p row of round 8's first run sat on stride 2 at 31 ms).
     double px720 = 1.08e6;
-    CHECK(samples_for(local_budget(406000, px720), px720) <= 406000 && stride_for(local_budget(406000, px720) / px720) == 4,
-          "a stride's share is not chosen over the fit (budget %.0f)", local_budget(406000, px720));
+    CHECK(trace_work(local_budget(609000, px720), px720) <= 609000 && stride_for(local_budget(609000, px720) / px720) == 4,
+          "a stride's share is not chosen over the fit (budget %.0f)", local_budget(609000, px720));
     CHECK(local_budget(5e6, 50000) == ladder_floor(5e6), "at many samples per pixel the ladder rung stands");
     // The cost model: 50,000 drawn pixels, a fixed 4 ms, the fast path 40 ns
     // per sample. Slot 33.3 ms, target 23.3 ms: 19.3 ms of samples.
@@ -1333,12 +1336,12 @@ int main() {
     // the grid controller's next raise (the rung under fit / 1.15, 297,302) put
     // every pixel at one sample, 550,896 samples, 1.53 times the fit.
     {
-      const double px = 550896, fit = 359222;
+      const double px = 550896, fit = 359222 * stride_cost(2);  // its samples were drawn at stride 2
       double rep = reported_fit(fit, px);
       double up = ladder_floor(rep / 1.15);
-      CHECK(samples_for(up, px) <= fit && samples_for(rep, px) <= fit,
-            "a reported fit never leads to a budget drawing more than the fit (reported %.0f, raise to %.0f draws %.0f of %.0f)",
-            rep, up, samples_for(up, px), fit);
+      CHECK(trace_work(up, px) <= fit && trace_work(rep, px) <= fit,
+            "a reported fit never leads to a budget costing more than the fit (reported %.0f, raise to %.0f costs %.0f of %.0f)",
+            rep, up, trace_work(up, px), fit);
       CHECK(samples_for(rep, px) == px / 2, "and it keeps the stride the tile affords (%.0f)", samples_for(rep, px));
       // a tile that affords every pixel reports up to the edge of one sample a pixel
       double rich = reported_fit(1.2 * px, px);
@@ -1348,9 +1351,15 @@ int main() {
       bool under = true;
       for (double f = 0.1 * px; f < 70 * px; f *= 1.07) {
         double r = reported_fit(f, px);
-        for (double b = 0.05 * px; b <= r; b *= 1.05) under = under && samples_for(b, px) <= std::max(f, px / 4);
+        for (double b = 0.05 * px; b <= r; b *= 1.05) under = under && trace_work(b, px) <= std::max(f, px / 4 * 2.0);
       }
-      CHECK(under, "no budget at or under a reported fit draws more than the fit");
+      // A tile whose whole pixels take 1 ms per 0.02 px keeps to its slot whichever stride it goes to,
+      // with the cost of a stride as measured (README, round 22).
+      for (double f = 0.5 * px; f < 1.1 * px; f *= 1.03) {
+        double r = reported_fit(f, px), measured = stride_for(r / px) == 4 ? 0.51 * px : stride_for(r / px) == 2 ? 0.76 * px : px;
+        under = under && measured <= 1.03 * f;
+      }
+      CHECK(under, "no budget at or under a reported fit costs more than the fit");
     }
     // A drawn-size change keeps the cost model (and so the fit) and scales its
     // fixed part: started again, a tile moved by its height guard between 270 and
@@ -1367,11 +1376,11 @@ int main() {
       // a whole-image renderer alone picks its rung from the fit in samples (Codex
       // on #1515: given the reported budget, 1,000,000 pixels fitting 600,000
       // samples took 297,302, a quarter-sample stride-2 frame, not 420,448)
-      CHECK(own_budget(600000, 0, 1e6) == 420448, "a whole-image renderer fitting 600,000 samples on 1,000,000 pixels takes 420,448 (%.0f)",
-            own_budget(600000, 0, 1e6));
+      CHECK(own_budget(800000, 0, 1e6) == 420448, "a whole-image renderer fitting 800,000 samples of work on 1,000,000 pixels takes 420,448 (%.0f)",
+            own_budget(800000, 0, 1e6));
       bool own_raw = false;
       for (auto& l : source_lines("../src/pipeline.cpp"))
-        own_raw = own_raw || l.find("own_budget(fit_samples, fit_now_samples, px)") != std::string::npos;
+        own_raw = own_raw || l.find("own_budget(fit_work, fit_now_work, px)") != std::string::npos;
       CHECK(own_raw, "the pipeline gives a whole-image renderer's rung the fits in samples");
       bool reset = false;
       for (auto& l : source_lines("../src/pipeline.cpp")) reset = reset || l.find("cost_ = CostModel()") != std::string::npos;
@@ -2137,7 +2146,9 @@ int main() {
       s.camera = {{0, {-30, up, -30}, {-30, 0, -100}, 50}};
       FrameParams p = build_frame(s, tl, 1.0, &k, &held);
       float reach = relief_texel(p.relief_max) * RELIEF_REACH, far = march_reach(alt_flat(p.cam.pos));
-      CHECK(p.relief_max < RELIEF_LEVELS && p.relief_min <= p.relief_max && reach >= far + 50,
+      // the furthest water in view, a lake as high as any summit
+      float water = fminf(far, sqrtf(2 * PLANET_R * alt_flat(p.cam.pos)) + sqrtf(2 * PLANET_R * TERRAIN_MAX));
+      CHECK(p.relief_max < RELIEF_LEVELS && p.relief_min <= p.relief_max && reach >= far + 50 && reach >= water + 80,
             "from %.1f km rays go %.0f km, the ground %.0f (levels %d to %d)", up, far, reach, p.relief_min, p.relief_max);
     }
   }
@@ -2146,7 +2157,10 @@ int main() {
   // periods of the noise.
   {
     double wave = 0;
-    for (double rate : {1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 0.15, 0.05}) wave = std::max(wave, std::fabs(std::remainder(rate * WAVE_PERIOD, NOISE_N)));
+    auto over = [&](float rate) { wave = std::max(wave, std::fabs(std::remainder(std::round(rate * 1e4) / 1e4 * WAVE_PERIOD, NOISE_N))); };
+    for (int i = 0; i < WAVES; i++) over(WAVE_RATE(i));
+    over(GUST_RATE_X);
+    over(GUST_RATE_Z);
     CHECK(wave < 1e-6, "the waves jump by %g of the noise's lattice", wave);
     double fine = std::remainder((double)CLOUD_FINE_FREQ * CLOUD_TILE_KM / CLOUD_DET_KM, 1.0);
     CHECK(std::fabs(fine) < 1e-6, "the clouds' finest detail jumps by %g of its volume", fine);

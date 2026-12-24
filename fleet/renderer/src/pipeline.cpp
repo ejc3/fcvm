@@ -633,12 +633,12 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
       fit_px_ = px;
     }
     double now = mono_s();
-    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp, rs.trace_ms, rs.render_ms, now);
-    // the fits in samples; reported as the largest budget whose samples fit
-    double fit_samples = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
-    double fit_now_samples = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
-    fit_ = reported_fit(fit_samples, px);
-    fit_now_ = reported_fit(fit_now_samples, px);
+    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp * stride_cost(rs.half), rs.trace_ms, rs.render_ms, now);
+    // the fits in trace_work; reported as the largest budget whose work fits
+    double fit_work = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
+    double fit_now_work = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
+    fit_ = reported_fit(fit_work, px);
+    fit_now_ = reported_fit(fit_now_work, px);
     used_budget_ = budget;
     budget_source_ = source;
     used_every_pixel_ = every_pixel;
@@ -646,7 +646,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
     // a whole-image renderer alone follows its own fit, on the ladder (the
     // latest frames' until the window is ready)
     if (opt_.adapt && whole) {
-      double b = own_budget(fit_samples, fit_now_samples, px);
+      double b = own_budget(fit_work, fit_now_work, px);
       if (b > 0) budget_ = b;
     }
   }

@@ -9,7 +9,11 @@
 #define HQ_COST_PRIOR 1.0  // cost per sample of the high-quality path over the fast path, until one is measured
 #define HQ_SPP 8  // samples per drawn pixel from which a frame takes the high-quality path
 #define HOLD_MAX_SAMPLES 1024  // a hold stops adding samples here
-#define WAVE_PERIOD 5120.0      // the waves' phase starts over here (every rate in shade_water times this is whole noise periods)
+#define WAVES 6                  // sizes of wave on the water (shade_water)
+#define WAVE_RATE(i) (1.0f + 0.5f * (float)(i))  // how fast each drifts, in noise cells per wave_t
+#define GUST_RATE_X 0.15f        // and the gusts
+#define GUST_RATE_Z 0.05f
+#define WAVE_PERIOD 5120.0       // wave_t starts over here: every rate above times this is whole noise periods
 #define HOLD_BLEND_OUT 256     // motion history fades out of a hold by this sample count
 #define TAA_MAX_HISTORY 16     // the last moving output weighs at most this many samples in a hold's blend-in
 #define TEMPORAL_WINDOW 8      // a moving frame averages itself and its 7 predecessors

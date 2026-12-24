@@ -782,17 +782,17 @@ __device__ __noinline__ V3 shade_water(V3 p, V3 rd, float t, float level, Rng& r
   float wt = cP.wave_t;
   // gusts: patches a few hundred metres across where the wind roughens the
   // water and calm ones that mirror, which still read from kilometres away
-  float gust = smoothstepf(-0.2f, 0.5f, noise(v2(p.x, p.z) * 2.2f + v2(0.15f * wt, 0.05f * wt), cG.noise));
+  float gust = smoothstepf(-0.2f, 0.5f, noise(v2(p.x, p.z) * 2.2f + v2(GUST_RATE_X * wt, GUST_RATE_Z * wt), cG.noise));
   // Waves from 40 m down to a metre, crests across the wind. What a pixel cannot
   // carry blurs the reflection instead: the slope is jittered by its spread.
   float foot = t * 2.0f * cP.cam.tan_half / cP.full_h;
   float graze = fmaxf(-rd.y, 0.03f), lam = 0.040f, amp = 0.020f + 0.045f * gust, lost = 0.0f;
   V2 g = v2(0.0f, 0.0f), q = v2(p.x, p.z);
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < WAVES; i++) {
     float k = smoothstepf(1.0f, 4.0f, lam * graze / fmaxf(foot, 1e-7f)), dir = 0.45f + 1.9f * (float)i;
     float ca = cosf(0.35f * sinf(dir)), sa = sinf(0.35f * sinf(dir));
     if (k > 0.0f) {
-      V3 w = noised(v2((q.x * ca + q.y * sa) / lam + wt * (1.0f + 0.5f * i), (q.y * ca - q.x * sa) / (2.2f * lam) + 7.0f * i), cG.noise);
+      V3 w = noised(v2((q.x * ca + q.y * sa) / lam + wt * WAVE_RATE(i), (q.y * ca - q.x * sa) / (2.2f * lam) + 7.0f * i), cG.noise);
       float gx = w.y * amp * k, gz = w.z * amp * k * (1.0f / 2.2f);
       g = g + v2(gx * ca - gz * sa, gx * sa + gz * ca);
     }
@@ -2218,6 +2218,8 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
   FrameParams p = build_frame(s, tile, t, &key, &held);
   CK(cudaEventRecord((cudaEvent_t)ev0_, st));
   relief_update(p);
+  const bool was_cold = relief_was_cold_, cold = !relief_cold_.empty();
+  relief_was_cold_ = cold;
   // Under 0.5 samples per drawn pixel, draw a checkerboard: one sample on
   // half the pixels per frame, or on a quarter under 0.3. (A checkerboard
   // frame is noisier, which costs bits and seams in the encoder, so wall tiles
@@ -2255,8 +2257,9 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     p.hold = 0;
     reset_history();
   } else if (held) {
-    // while ground is still missing, what it shades is not final: the hold starts over each frame
-    if (new_hold || !relief_cold_.empty()) {
+    // what missing ground shades is not final: the hold starts over on each frame drawn without it,
+    // and on the first one drawn with all of it
+    if (new_hold || cold || was_cold) {
       CK(cudaMemsetAsync(hold_sum_, 0, ne * sizeof(float4), st));
       CK(cudaMemsetAsync(hold_aux_, 0, ne * sizeof(float2), st));
       CK(cudaMemsetAsync(hold_g_, 0, ne * sizeof(float4), st));

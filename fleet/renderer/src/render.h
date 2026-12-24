@@ -47,8 +47,8 @@ class Renderer {
   // Tests: draw the image without the clock and words drawn over it (the
   // landmark letters still shade the terrain).
   void set_text_overlay(bool on) { text_overlay_ = on; }
-  // Where a level starts empty (the first frame, or a camera that jumped), bake what this tile
-  // sees at once and the rest at about n texels a frame, so the frame is not held up by ground
+  // Where a level starts empty (the first frame, or a camera that jumped), bake what the
+  // whole image sees at once and the rest at about n texels a frame, so the frame is not held up by ground
   // only shadows and reflections could reach. 0 (the default): everything at once.
   void set_relief_per_frame(long long n);
   // Draw frame t into the tile's RGBA8 buffer on the device. accumulate=false draws
@@ -92,6 +92,7 @@ class Renderer {
   void relief_update(const FrameParams& p);
   struct ReliefBlock { int level, x, y; };        // a square of RELIEF_BLOCK texels, by its place in the level
   std::vector<ReliefBlock> relief_cold_;          // in range and not baked yet, the next to bake last
+  bool relief_was_cold_ = false;                  // the last frame was drawn with some of it missing
   long long relief_per_frame_ = 0;
   unsigned long long relief_tex_[3] = {}, relief_surf_[3] = {};
   void* relief_scratch_[2] = {};

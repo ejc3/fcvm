@@ -440,7 +440,7 @@ What held the budget:
   297,302, which draws 550,896 samples on the heaviest 432-line tile.
 
 Now a renderer reports its fit as the largest budget whose frame draws no more than the fit's
-samples (`budget_for_samples`, budget.h): that tile reports 275,172, which keeps the grid at
+samples (`budget_for_work`, budget.h; since round 22 a checkerboard's samples count for what they cost): that tile reports 275,172, which keeps the grid at
 250,000 here and lets it rise in a view where every tile affords one sample a pixel (a tile
 fitting 1.2 times its pixels reports up to 1.5 times them). A drawn-size change keeps the cost
 model and scales its fixed part (`CostModel::rescale`), so a tile the height guard moves keeps

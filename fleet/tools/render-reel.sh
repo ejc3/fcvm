@@ -52,15 +52,17 @@ encode)
         -g 150 -pix_fmt yuv420p -pass $p -passlogfile "$log" "${tag[@]}" -f "$([ $p = 1 ] && echo null || echo mp4)" "$([ $p = 1 ] && echo /dev/null || echo "$out/$4")"
     done
   }
+  set -m  # each encode in a process group of its own
   av1 2160 7000k wall-reel-2160.av1.mp4 & a=$!
   av1 1080 2600k wall-reel-1080.av1.mp4 & b=$!
   av1 720 1200k wall-reel-720.av1.mp4 & c=$!
   h264 1440 7500k 12000k wall-reel-1440.h264.mp4 & d=$!
   h264 1080 4500k 8000k wall-reel-1080.h264.mp4 & e=$!
   h264 720 2200k 4000k wall-reel-720.h264.mp4 & f=$!
-  trap 'kill $a $b $c $d $e $f 2>/dev/null || true' EXIT  # one that fails stops the others
-  for p in $a $b $c $d $e $f; do wait "$p"; done
+  trap 'kill -- -$a -$b -$c -$d -$e -$f 2>/dev/null || true; wait' EXIT  # one that fails stops the others
+  for _ in 1 2 3 4 5 6; do wait -n; done
   trap - EXIT
+  set +m
   rm -f "$out"/.master.mkv "$out"/.pass-*
   # What the page reads (fleet/web/core/reel.ts). The largest size's H.264 is 1440 lines: at
   # 2160 it would not look as good in what one file may hold.
