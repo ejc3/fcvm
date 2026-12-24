@@ -334,6 +334,10 @@ def renders_decide(request):
     if request == "back":
         if not previous.get("generation"):
             raise RuntimeError("prod has no earlier renders release to return to")
+        # Only one release before is kept, and a return makes the one it left that one.
+        if previous["generation"] > prod["generation"]:
+            raise RuntimeError(f"prod was already returned from renders release {previous['generation']} to "
+                               f"{prod['generation']}, and no earlier one is kept; dispatch with request `again` to promote staging's release")
         return "return", prod, previous
     if request == "check":
         if not prod["generation"] or not classes_on():
