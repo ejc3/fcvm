@@ -996,7 +996,7 @@ test("a resize that moves the tiles to q=lo reopens their streams at q=lo, all o
   await expect.poll(() => page.evaluate(() => window.__fleet!.client.bench?.tilesSynced ?? 0), { timeout: 30_000 }).toBeGreaterThanOrEqual(15);
 });
 
-test("a coordinator with no poster yet shows no broken image", async ({ page }) => {
+test("a coordinator with no poster yet shows the video's first frame, and no broken image", async ({ page }) => {
   // After a coordinator restart /poster.jpg answers 404 until a scene is captured.
   await admin("/mock/fault", { renderers_silent: true, no_poster: true });
   try {
@@ -1005,7 +1005,7 @@ test("a coordinator with no poster yet shows no broken image", async ({ page }) 
     await expect.poll(() =>
       page.evaluate(() => [...document.querySelectorAll("img")].filter((i) => i.complete && i.naturalWidth === 0 && i.getAttribute("src")).map((i) => `${i.className}|${i.getAttribute("src")}`)),
     ).toEqual([]);
-    await expect(page.getByTestId("poster")).toHaveCount(0);
+    await expect(page.getByTestId("poster")).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
   } finally {
     await admin("/mock/fault", { renderers_silent: false, no_poster: false });
   }
