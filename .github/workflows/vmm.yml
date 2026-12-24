@@ -10,7 +10,8 @@ name: VMM builds
 #
 # The builds run on GitHub-hosted runners: they need no KVM, and the job that holds
 # `contents: write` then never shares an instance with a pull request's jobs (#2223).
-# Rebuilding an existing release's asset is refused unless the bytes are the same.
+# A release's asset is never replaced. A rebuild with other bytes fails the run, unless
+# rootfs-config.toml pins the published build (scripts/vmm-artifacts.py).
 #
 # The host legs also build the guest's container runtime (podman, crun, conmon and netavark,
 # scripts/container-runtime-build.sh), published and recorded the same way. A pull request that
@@ -109,7 +110,7 @@ jobs:
       - name: Publish each build as a release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/vmm-artifacts.py publish "$RUNNER_TEMP/builds"
+        run: python3 scripts/vmm-artifacts.py publish "$RUNNER_TEMP/builds" rootfs-config.toml
       - name: Push the digests to a vmm-digests branch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,7 +119,7 @@ jobs:
         run: |
           python3 scripts/vmm-artifacts.py record "$RUNNER_TEMP/builds" rootfs-config.toml
           if git diff --quiet -- rootfs-config.toml; then
-            echo "rootfs-config.toml already records these builds" >> "$GITHUB_STEP_SUMMARY"
+            echo "rootfs-config.toml already records the published builds" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           branch="vmm-digests/${SHA:0:12}"

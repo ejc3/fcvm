@@ -399,6 +399,9 @@ struct Unheard {
     since: Instant,
     /// Terminated for its deadline: not asked again while lists still show it running.
     terminated: bool,
+    /// A terminate of it was sent, whatever the answer was: one whose answer is lost may have
+    /// taken effect.
+    given_up: bool,
     /// Its console was read before its terminate: not read again for a retried terminate.
     /// Cleared when the host is deferred, so its console is read again when it is due.
     console_read: bool,
@@ -425,6 +428,7 @@ impl Unheard {
             region,
             since,
             terminated: false,
+            given_up: false,
             console_read: false,
             next_probe: since + probe.unwrap_or_default(),
             probing: false,
@@ -571,8 +575,8 @@ struct Watch {
     /// EC2 refused the last launch attempt for want of capacity or for its price alone
     /// ([`shortage`]), kept as `quota` is.
     shortage: Option<Vec<String>>,
-    /// A host was terminated because its agent never said hello, so a refused replacement is not
-    /// the whole reason that there is none.
+    /// A terminate was sent for a host because its agent never said hello, whatever the answer
+    /// was, so a refused replacement is not the whole reason that there is none.
     silent: bool,
     /// Hosts terminated before their agent deadline because their console showed
     /// [`NO_NIC`]: at most `awake_hosts` in a wake, so a fault that every host shows costs
@@ -1306,7 +1310,7 @@ pub async fn run_from(
                 &mut errors,
             )
             .await;
-            watch.silent |= unheard.values().any(|u| u.terminated);
+            watch.silent |= unheard.values().any(|u| u.given_up);
             let gone = |id: &String| unheard.get(id).is_some_and(|u| u.terminated);
             for cached in &mut last_serving {
                 cached.retain(|id| !gone(id));
@@ -1708,6 +1712,11 @@ async fn terminate_late(
                     u.charged = true;
                     early += 1;
                 }
+            }
+        }
+        for id in &ids {
+            if let Some(u) = unheard.get_mut(id) {
+                u.given_up = true;
             }
         }
         match cfg.driver.terminate(&region, &ids).await {
@@ -4197,6 +4206,8 @@ mod tests {
         hellos: tokio::sync::mpsc::UnboundedSender<String>,
         /// Reports a failed listing of a hello check, as `agents::FleetHosts::check` does.
         hello_failures: HelloListingFailures,
+        /// The codes of each `Event::StartsShortage` the group sent.
+        shortages: Arc<Mutex<Vec<Vec<String>>>>,
         logs: Logs,
         _guard: tracing::subscriber::DefaultGuard,
         start: Instant,
@@ -4235,7 +4246,19 @@ mod tests {
                 .finish();
             let guard = tracing::subscriber::set_default(sub);
             let (cmds, mut rx) = tokio::sync::mpsc::channel(64);
-            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let shortages: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+            let told = shortages.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = rx.recv().await {
+                    if let super::super::Cmd::Apply {
+                        event: Event::StartsShortage { codes, .. },
+                        ..
+                    } = cmd
+                    {
+                        told.lock().unwrap().push(codes);
+                    }
+                }
+            });
             let handle = Handle {
                 cmds,
                 snapshot: watch::channel(Arc::new(super::super::Snapshot::none())).1,
@@ -4275,6 +4298,7 @@ mod tests {
                 draining,
                 hellos,
                 hello_failures,
+                shortages,
                 logs,
                 _guard: guard,
                 start,
@@ -5430,6 +5454,37 @@ mod tests {
                 .any(|l| l.contains(&b) && l.contains("early replacements of this wake are spent")),
             "{logs}"
         );
+    }
+
+    /// EC2 refusing the replacement of a Starts host whose agent never said hello is not
+    /// reported as a shortage, whether or not the terminate's answer arrived: the class had a
+    /// host and it did not serve. With no such host the same refusal is a shortage.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_replacement_of_a_silent_starts_host_is_no_shortage() {
+        for (silent, lost) in [(true, 0), (true, 1), (false, 0)] {
+            let fake = Arc::new(FakeHosts::default());
+            *fake.launch_state.lock().unwrap() = Some("running".into());
+            *fake.lost_terminate.lock().unwrap() = lost;
+            fake.capacity
+                .lock()
+                .unwrap()
+                .insert(("r".into(), Market::Spot), u32::from(silent));
+            let r = DeadlineRun::start_cfg(fake, "awake", &["r"], true, |c| {
+                c.class = HostClass::Starts;
+                c.on_demand_max = 0;
+            });
+            r.until(400).await;
+            let calls = r.fake.calls();
+            assert_eq!(r.terminates().len(), usize::from(silent), "{calls:?}");
+            assert!(r.launches().len() > usize::from(silent), "{calls:?}");
+            assert!(r.live().is_empty(), "{:?}", r.live());
+            let told = r.shortages.lock().unwrap().clone();
+            assert_eq!(
+                told.iter().any(|codes| !codes.is_empty()),
+                !silent,
+                "silent host {silent}, lost answers {lost}: {told:?}"
+            );
+        }
     }
 
     /// A coordinator that starts while the fleet is awake cannot know what the wake has
