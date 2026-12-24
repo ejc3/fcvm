@@ -5517,6 +5517,14 @@ class ProdRendersDecideTests(unittest.TestCase):
         values, _ = self.decide("back")
         self.assertEqual((values["action"], json.loads(values["receipt"]), json.loads(values["prior"])), ("return", self.NEW, self.OLD))
 
+    def test_a_second_back_does_not_go_forward_to_the_release_prod_was_returned_from(self):
+        # What the first `back` leaves: the release it left is the one before.
+        self.status.update(prod=self.OLD, previous=self.NEW)
+        code, out = self.run_main("renders-decide", "back")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("action=return", out)
+        self.assertIn("already returned", out)
+
     def test_the_renders_steps_ask_for_the_renders_actions_only(self):
         self.answer = {"status": "promoted", **self.NEW}
         self.assertEqual(self.run_main("renders-promote", json.dumps(self.NEW))[0], 0)
