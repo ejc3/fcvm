@@ -536,7 +536,8 @@ clocks: 180 took 6.2 ms to render (5.9 ms of it the trace), 432 took 8.5 to 12.2
 ms, and the guard kept 180, predicting 28 ms.
 
 A height is now predicted part by part from the frames drawn now: the trace in
-proportion to the samples the budget draws at that height (`samples_for`), the
+proportion to the samples the budget draws at that height (`trace_work`, since round
+22 weighted by what a checkerboard's cost), the
 rest of the render in proportion to the drawn pixels, the encodes as they are.
 The same tile then draws 432 (8.4 to 12.0 ms render, frame p99 10.8 to 15.4 ms
 over 12 s), and so does a sky tile asked both (7.1 ms at 585 MHz). A heavy

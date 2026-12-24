@@ -1381,7 +1381,7 @@ int main() {
       bool own_raw = false;
       for (auto& l : source_lines("../src/pipeline.cpp"))
         own_raw = own_raw || l.find("own_budget(fit_work, fit_now_work, px)") != std::string::npos;
-      CHECK(own_raw, "the pipeline gives a whole-image renderer's rung the fits in samples");
+      CHECK(own_raw, "the pipeline gives a whole-image renderer's rung the fits in trace_work");
       bool reset = false;
       for (auto& l : source_lines("../src/pipeline.cpp")) reset = reset || l.find("cost_ = CostModel()") != std::string::npos;
       CHECK(!reset, "the pipeline keeps its cost model when the drawn size changes");

@@ -44,15 +44,15 @@ encode)
     -colorspace bt709 -color_primaries bt709 -color_trc bt709 "$out/.master.mkv"
   ffmpeg -v error -y -i "$out/.master.mkv" -frames:v 1 -vf scale=-2:1080:flags=lanczos -q:v 3 "$out/wall-reel-poster.jpg"
   tag=(-colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart -an)
-  av1() { ffmpeg -v error -y -i "$out/.master.mkv" -vf "scale=-2:$1:flags=lanczos" -c:v libsvtav1 -preset 4 -b:v "$2" -g 150 -pix_fmt yuv420p10le "${tag[@]}" "$out/$3"; }
-  h264() {
+  av1() { ffmpeg -nostdin -v error -y -i "$out/.master.mkv" -vf "scale=-2:$1:flags=lanczos" -c:v libsvtav1 -preset 4 -b:v "$2" -g 150 -pix_fmt yuv420p10le "${tag[@]}" "$out/$3"; }
+  h264() {  # 4 reference frames: with the preset's 5, 1080 lines is level 5.0, which some decoders refuse
     local log=$out/.pass-$1
     for p in 1 2; do
-      ffmpeg -v error -y -i "$out/.master.mkv" -vf "scale=-2:$1:flags=lanczos" -c:v libx264 -preset slow -profile:v high -b:v "$2" -maxrate "$3" -bufsize "$3" \
+      ffmpeg -nostdin -v error -y -i "$out/.master.mkv" -vf "scale=-2:$1:flags=lanczos" -c:v libx264 -preset slow -profile:v high -refs 4 -b:v "$2" -maxrate "$3" -bufsize "$3" \
         -g 150 -pix_fmt yuv420p -pass $p -passlogfile "$log" "${tag[@]}" -f "$([ $p = 1 ] && echo null || echo mp4)" "$([ $p = 1 ] && echo /dev/null || echo "$out/$4")"
     done
   }
-  set -m  # each encode in a process group of its own
+  set -m  # each encode in a process group of its own, which must not read the terminal (-nostdin)
   av1 2160 7000k wall-reel-2160.av1.mp4 & a=$!
   av1 1080 2600k wall-reel-1080.av1.mp4 & b=$!
   av1 720 1200k wall-reel-720.av1.mp4 & c=$!

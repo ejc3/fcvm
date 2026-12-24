@@ -3808,11 +3808,13 @@ frame can draw in 70% of a slot, on the fast path below `HQ_SPP` samples per dra
 high-quality path from it; until a renderer has drawn a high-quality frame it
 assumes that path costs `HQ_COST_PRIOR` (1.0) times the fast one per sample.
 So a tile that cannot afford the high-quality path fits just under
-`HQ_SPP` samples per pixel. The fit is reported as the largest budget whose frame
-draws no more than those samples (`budget_for_samples`): a frame's samples step with
-its budget (a quarter of the pixels under 0.3 per drawn pixel, half under 0.5, then
-every pixel at round(budget / pixels) samples), so a budget just over half a sample a
-pixel draws twice the samples of one just under it.
+`HQ_SPP` samples per pixel. Samples here are those of a frame that draws every pixel:
+one on a checkerboard costs more, and counts as 1.5 at half the pixels and 2 at a
+quarter. The fit is reported as the largest budget whose frame costs no more than that
+(`budget_for_work`): a frame's samples step with its budget (a quarter of the pixels
+under 0.3 per drawn pixel, half under 0.5, then every pixel at round(budget / pixels)
+samples), so a budget just over half a sample a pixel draws twice the samples of one
+just under it.
 
 One controller sets one budget for all tiles of a grid. Every 2 s it reads
 every tile's `budget_fit`, takes the smallest (the slowest tile governs) and
