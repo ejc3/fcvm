@@ -387,7 +387,8 @@ beside the JSON, `type` is the full MIME with codecs, and `bps` is the rate of t
 largest file. The page takes the smallest tier that covers the picture in device pixels, else
 the tallest; holds it to 720 when the browser asks to save data; and steps down while
 `navigator.connection.downlink` is under the tier's `bps` (Chrome reports 10 Mbit/s at most,
-so a reading of 10 or more holds nothing back). Within the tier AV1 is offered before H.264,
+so a reading of 10 or more holds nothing back). Within the tier AV1 is offered first
+where the browser says it decodes that size power-efficiently (`mediaCapabilities`), else H.264,
 and the browser takes the first it can play, so a tier needs an H.264 file for a browser
 without AV1. The tier is chosen once, when the JSON is read.
 Every file must be under 25 MiB, Cloudflare's limit for a static asset:

@@ -142,7 +142,7 @@ export interface ReelView {
   leaving: boolean;
   /** Start playing at once; otherwise show the poster and a button. */
   autoplay: boolean;
-  /** The tier for this box, AV1 first; empty until the metadata is read. */
+  /** The files of the tier for this box; empty until the metadata is read. */
   sources: ReelSource[];
   /** The metadata could not be read: there is no video. */
   missing: boolean;
@@ -183,8 +183,8 @@ export function reelView(i: ReelInput): ReelView {
   const m = i.meta;
   const rendered = m?.kind === "rendered";
   const tier = m ? pickTier(m.tiers, { cssHeight: i.boxHeight, dpr: i.dpr, saveData: i.saveData, downlinkMbps: i.downlinkMbps }) : null;
-  // The browser takes the first source it can play.
-  const files = tier ? [...tier.files].sort((a, b) => Number(AV1.test(b.type)) - Number(AV1.test(a.type))) : [];
+  // The browser takes the first source it can play (orderForDecoder put them in order).
+  const files = tier?.files ?? [];
   return {
     show: sleeping || i.reelOn,
     leaving: !sleeping && i.allLive,
@@ -200,4 +200,35 @@ export function reelView(i: ReelInput): ReelView {
     play: rendered ? "Play the video" : "Play the recording",
     manualNote: i.reducedMotion ? "Not started by itself, as your device asks for less motion." : "Not started by itself, as your browser asks to save data.",
   };
+}
+
+/** What a browser says about playing one file (navigator.mediaCapabilities.decodingInfo). */
+export type DecoderCheck = (video: { contentType: string; width: number; height: number; bitrate: number; framerate: number }) => Promise<{ supported: boolean; powerEfficient: boolean }>;
+
+/**
+ * Each tier's files in the order to offer them: AV1 first where the browser says it decodes that
+ * size power-efficiently, else H.264 first. A browser takes the first file it can play at all,
+ * and Chrome plays AV1 in software where the machine has no decoder for it, which at 2160 lines
+ * drains a laptop. A check still open when `late` resolves counts as a no.
+ */
+export async function orderForDecoder(meta: ReelMeta, check: DecoderCheck | undefined, late: Promise<unknown>): Promise<ReelMeta> {
+  const efficient = async (t: ReelTier, f: ReelSource): Promise<boolean> => {
+    if (check === undefined) return false;
+    try {
+      const width = Math.round((t.height * 16) / 9);
+      const info = await Promise.race([check({ contentType: f.type, width, height: t.height, bitrate: t.bps, framerate: 30 }), late.then(() => null)]);
+      return info !== null && info.supported && info.powerEfficient;
+    } catch {
+      return false;
+    }
+  };
+  const tiers = await Promise.all(
+    meta.tiers.map(async (t) => {
+      const av1 = t.files.filter((f) => AV1.test(f.type));
+      const rest = t.files.filter((f) => !AV1.test(f.type));
+      const first = av1.length > 0 && (await efficient(t, av1[0]!));
+      return { ...t, files: first ? [...av1, ...rest] : [...rest, ...av1] };
+    }),
+  );
+  return { ...meta, tiers };
 }

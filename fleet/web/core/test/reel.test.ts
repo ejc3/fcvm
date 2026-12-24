@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MAX_MEDIA_BYTES, parseReelMeta, pickTier, reelFiles, reelView, type ReelTier } from "../reel.ts";
+import { MAX_MEDIA_BYTES, orderForDecoder, parseReelMeta, pickTier, reelFiles, reelView, type ReelTier } from "../reel.ts";
 
 const AV1 = 'video/mp4; codecs="av01.0.12M.08"';
 const H264 = 'video/mp4; codecs="avc1.640033"';
@@ -64,12 +64,49 @@ describe("the tier a viewer gets", () => {
   });
 });
 
+describe("the encoding a browser is offered first", () => {
+  const meta = parseReelMeta(RAW)!;
+  const never = new Promise(() => {});
+  const first = async (check: Parameters<typeof orderForDecoder>[1]) => (await orderForDecoder(meta, check, never)).tiers.map((t) => t.files[0]!.type);
+
+  it("is AV1 where the browser decodes that size without wasting power", async () => {
+    expect(await first(async () => ({ supported: true, powerEfficient: true }))).toEqual([AV1, AV1, AV1]);
+    const asked: { contentType: string; width: number; height: number; bitrate: number; framerate: number }[] = [];
+    await first(async (v) => (asked.push(v), { supported: true, powerEfficient: true }));
+    expect(asked[0]).toEqual({ contentType: AV1, width: 3840, height: 2160, bitrate: 8_000_000, framerate: 30 });
+  });
+
+  it("is H.264 at a size whose AV1 it would decode in software, and AV1 stays as the second choice", async () => {
+    const small = (v: { height: number }) => Promise.resolve({ supported: true, powerEfficient: v.height <= 720 });
+    expect(await first(small)).toEqual([H264, AV1, H264]);
+    expect((await orderForDecoder(meta, small, never)).tiers[0]!.files.map((f) => f.type)).toEqual([H264, AV1]);
+  });
+
+  it("is H.264 when the browser cannot say: no such API, an error, or no answer", async () => {
+    const av1First = { ...meta, tiers: meta.tiers.map((t) => ({ ...t, files: [...t.files].reverse() })) };
+    expect(av1First.tiers[0]!.files[0]!.type).toBe(AV1);
+    const cases: Parameters<typeof orderForDecoder>[1][] = [
+      undefined,
+      () => Promise.reject(new TypeError("bad type")),
+      () => {
+        throw new Error("no");
+      },
+      () => new Promise(() => {}),
+    ];
+    for (const check of cases) {
+      const order = await orderForDecoder(av1First, check, Promise.resolve());
+      expect(order.tiers.map((t) => t.files[0]!.type)).toEqual([H264, H264, H264]);
+    }
+  });
+});
+
 describe("what the page shows of it", () => {
   const meta = parseReelMeta(RAW);
   const base = { base: "/media", meta, power: "asleep", reelOn: true, allLive: false, reducedMotion: false, saveData: false, boxHeight: 1080, dpr: 2, downlinkMbps: null };
 
-  it("offers the tier's AV1 before its H.264", () => {
-    expect(reelView(base).sources).toEqual([
+  it("offers the tier's files in the order the decoder check left them", async () => {
+    const first = await orderForDecoder(meta!, async () => ({ supported: true, powerEfficient: true }), new Promise(() => {}));
+    expect(reelView({ ...base, meta: first }).sources).toEqual([
       { src: "/media/reel-2160.av1.mp4", type: AV1 },
       { src: "/media/reel-2160.h264.mp4", type: H264 },
     ]);

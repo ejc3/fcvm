@@ -11,6 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { preload } from "react-dom";
 import {
   CLICK_SLOP_PX,
+  orderForDecoder,
   parseReelMeta,
   reelStill,
   type ReelMeta,
@@ -72,6 +73,9 @@ function hiddenLimitMs(): number {
   const v = Number(q.get("hidden_ms"));
   return q.get("debug") === "1" && Number.isFinite(v) && v > 0 ? v : HIDDEN_PAUSE_MS;
 }
+
+/** How long the browser gets to say which video files it decodes well; the still shows meanwhile. */
+const DECODER_CHECK_MS = 500;
 
 /** The browser's downlink estimate in Mbit/s, where it gives one (Chrome). */
 function downlink(): number | null {
@@ -313,9 +317,13 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
       .then((j: unknown) => {
         if (gone) return;
         const meta = parseReelMeta(j);
-        setReelMeta(meta);
         // Fetched ahead: the still is drawn as soon as the fleet is seen to sleep.
         if (meta) new Image().src = reelStill(mediaUrl, meta);
+        if (meta === null) return setReelMeta(null);
+        const can = navigator.mediaCapabilities;
+        return orderForDecoder(meta, can && ((video) => can.decodingInfo({ type: "file", video })), new Promise((r) => setTimeout(r, DECODER_CHECK_MS))).then((m) => {
+          if (!gone) setReelMeta(m);
+        });
       })
       .catch(() => {
         // No metadata: no video, the coordinator's poster stays.
