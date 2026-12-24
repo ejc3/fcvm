@@ -75,8 +75,8 @@ def own_messages():
 
 def describe(error):
     """Fixed text for an exception: one of this file's own messages, or an OS error's errno
-    name; None for anything else (its text could name an endpoint). An SSLError's errno is
-    OpenSSL's own number, not the system's: `fixed` names its reason."""
+    name; None for anything else (its text could name an endpoint). An SSLError's errno is the
+    ssl module's own code, not the system's: `fixed` names its reason."""
     message = str(error)
     if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
         return message
@@ -879,8 +879,9 @@ def fixed(error):
     text = describe(error)
     if text is None and isinstance(error, (TimeoutError, socket.timeout)):
         text = "timed out"
-    if text is None and isinstance(error, ssl.SSLError) and re.fullmatch(r"[A-Z0-9_]{1,64}", str(error.reason or "")):
-        text = "TLS " + error.reason
+    if text is None and isinstance(error, ssl.SSLError):
+        reason = str(getattr(error, "reason", None) or "")
+        text = "TLS " + (reason if re.fullmatch(r"[A-Z0-9_]{1,64}", reason) else "failure")
     return type(error).__name__, text
 
 

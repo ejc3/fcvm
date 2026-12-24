@@ -90,7 +90,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(near.fileno(), -1, "the TCP socket is closed")
 
     def test_a_tls_failure_is_named_by_its_reason_and_never_by_an_errno(self):
-        # An SSLError's errno is OpenSSL's own number: 1, any protocol failure, read as EPERM.
+        # An SSLError's errno is the ssl module's own code: 1, any protocol failure, read as EPERM.
         near, far = socket.socketpair()
         self.addCleanup(far.close)
         far.sendall(b"not a TLS record")
@@ -99,6 +99,12 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, 1)
         self.assertEqual(smoke.fixed(caught.exception), ("SSLError", "TLS " + caught.exception.reason))
         self.assertIsNone(smoke.describe(caught.exception))
+        # Some carry no reason, or text that could name an endpoint.
+        named = ssl.SSLError(1, "x.example")
+        named.reason = "x.example"
+        for error in (ssl.SSLZeroReturnError(6, "closed"), ssl.SSLEOFError(8, "EOF"), named):
+            with self.subTest(error=repr(error)):
+                self.assertEqual(smoke.fixed(error), (type(error).__name__, "TLS failure"))
 
     def test_an_upgrade_that_never_answers_is_not_a_tcp_timeout(self):
         # Run 49657349178 (#2606): a relaunched EC2 tile's IPv4 frame socket failed with
