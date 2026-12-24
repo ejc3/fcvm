@@ -666,7 +666,7 @@ int main(int argc, char** argv) {
   // holds the level's MaxDpbFrames (Chrome on macOS: 7 or 8 frames at the
   // wall's tile sizes) before outputting each frame. Every quality, at tile
   // sizes that select levels 2.0 to 4.2.
-  for (int q = 0; q < 3; q++)
+  for (int q = 0; q < kQualityCount; q++)
     for (auto wh : {std::pair<int, int>{336, 196}, {656, 376}, {976, 556}, {1936, 1096}}) {
       size_t pitch = 0;
       void* nv12 = r.alloc_nv12(wh.first, wh.second, &pitch);
@@ -691,7 +691,7 @@ int main(int argc, char** argv) {
               "%dx%d q%d keyframe SPS: parsed %d restriction %d reorder %u dec_frame_buffering %u refs %u", wh.first,
               wh.second, q, (int)k.parsed, (int)k.restriction, k.max_num_reorder_frames, k.max_dec_frame_buffering,
               k.max_num_ref_frames);
-        if (q == 1) fprintf(stderr, "encoder %dx%d %s: max_num_ref_frames %u, max_dec_frame_buffering %u\n", wh.first,
+        if (q == kQualityStd) fprintf(stderr, "encoder %dx%d %s: max_num_ref_frames %u, max_dec_frame_buffering %u\n", wh.first,
                             wh.second, enc.codec().c_str(), k.max_num_ref_frames, k.max_dec_frame_buffering);
       }
       r.free_dev(nv12);

@@ -256,12 +256,12 @@ int main() {
     X264Encoder e;
     std::string err;
     const int W = 320, H = 180;
-    CHECK(e.open(W, H, 30, 1, &err), "open: %s", err.c_str());
+    CHECK(e.open(W, H, 30, kQualityStd, &err), "open: %s", err.c_str());
     CHECK(e.reorder().parsed && e.reorder().restriction && e.reorder().max_num_reorder_frames == 0 &&
               e.reorder().max_dec_frame_buffering == e.reorder().max_num_ref_frames,
           "the SPS says no reordering (the page shows each frame as it decodes it)");
     CHECK(e.codec().rfind("avc1.42", 0) == 0 || e.codec().rfind("avc1.4D", 0) == 0, "baseline or main: %s", e.codec().c_str());
-    CHECK(e.bitrate() == quality_rate_bps(1, W, H, 30), "the header's rate is the renderer's for std");
+    CHECK(e.bitrate() == quality_rate_bps(kQualityStd, W, H, 30), "the header's rate is the renderer's for std");
     std::vector<uint8_t> pic((size_t)W * H * 3 / 2, 128);
     for (int i = 0; i < W * H; i++) pic[i] = (uint8_t)(i % 251);
     const uint8_t *y = pic.data(), *u = y + W * H, *v = u + W * H / 4;
@@ -281,12 +281,21 @@ int main() {
     CHECK(t.size() == 1 && t[0] == 1, "one slice, no SPS");
     CHECK(e.encode(y, u, v, true, &au, &key, &err) && key, "a forced keyframe");
     CHECK(find_sps(au.data(), au.size(), &sl) >= 0, "with SPS and PPS again");
-    X264Encoder lo, hi;
-    CHECK(lo.open(1280, 720, 30, 0, &err) && hi.open(1280, 720, 30, 2, &err), "lo and hi open: %s", err.c_str());
-    CHECK(lo.bitrate() == 6912000 && hi.bitrate() == 110592000 && quality_rate_bps(1, 1280, 720, 30) == 20000000,
-          "the renderer's rates: lo %u, hi %u", lo.bitrate(), hi.bitrate());
+    X264Encoder lo, mid, hi;
+    CHECK(lo.open(1280, 720, 30, kQualityLo, &err) && mid.open(1280, 720, 30, kQualityMid, &err) &&
+              hi.open(1280, 720, 30, kQualityHi, &err),
+          "lo, mid and hi open: %s", err.c_str());
+    CHECK(lo.bitrate() == 6912000 && mid.bitrate() == 12441600 && hi.bitrate() == 110592000 &&
+              quality_rate_bps(kQualityStd, 1280, 720, 30) == 20000000,
+          "the renderer's rates: lo %u, mid %u, hi %u", lo.bitrate(), mid.bitrate(), hi.bitrate());
+    CHECK(quality_rate_bps(kQualityMid, 146, 50, 30) == 300000 && quality_rate_bps(kQualityMid, 1920, 1080, 30) == 20000000,
+          "mid's floor and cap");
+    CHECK(quality_crf(kQualityLo) == 28.f && quality_crf(kQualityMid) == 24.f && quality_crf(kQualityStd) == 21.f &&
+              quality_crf(kQualityHi) == 16.f,
+          "constant rate factors %g %g %g %g", quality_crf(kQualityLo), quality_crf(kQualityMid), quality_crf(kQualityStd),
+          quality_crf(kQualityHi));
     X264Encoder odd;
-    CHECK(!odd.open(321, 180, 30, 1, &err), "an odd width is refused");
+    CHECK(!odd.open(321, 180, 30, kQualityStd, &err), "an odd width is refused");
   }
   {  // the header and t
     Json j = Json::parse(bridge_header_json(1280, 720, "avc1.42C01F", 30, "std", 20000000));
@@ -534,7 +543,7 @@ int main() {
     h.times = {1000, 1100, 1105, 1900, 2000, 4100};
     h.surface_w = 1280;
     h.surface_h = 720;
-    h.streams = {{540, 1}, {270, 0}};
+    h.streams = {{540, kQualityStd}, {270, kQualityLo}, {360, kQualityMid}, {1080, kQualityHi}};
     h.encode_p50 = 4.25;
     h.encode_p90 = 6.5;
     h.frame_age_ms = 12;
@@ -545,8 +554,9 @@ int main() {
               w2.at("times_unix_ms").at("tcp").num == 1105 && w2.at("encode_ms_p50").num == 4.25 &&
               w2.at("frame_age_ms").num == 12,
           "a desktop");
-    CHECK(j.at("heights").arr.size() == 1 && j.at("heights").arr[0].num == 720 && j.at("streams").arr.size() == 2 &&
-              j.at("streams").arr[1].at("q").str == "lo" && j.at("viewers").arr.size() == 1,
+    CHECK(j.at("heights").arr.size() == 1 && j.at("heights").arr[0].num == 720 && j.at("streams").arr.size() == 4 &&
+              j.at("streams").arr[0].at("q").str == "std" && j.at("streams").arr[1].at("q").str == "lo" &&
+              j.at("streams").arr[2].at("q").str == "mid" && j.at("streams").arr[3].at("q").str == "hi" && j.at("viewers").arr.size() == 1,
           "streams at the desktop's height");
     h.state = STATE_FAILED;
     h.error = "the connection's settings are refused: RedirectClipboard is on";
@@ -682,7 +692,7 @@ int main() {
   }
   {  // 8: /health stays one JSON document whatever the number of streams
     BridgeHealth h;
-    for (int i = 0; i < 3000; i++) h.streams.push_back({540, i % 3});
+    for (int i = 0; i < 3000; i++) h.streams.push_back({540, i % kQualityCount});
     h.surface_h = 720;
     h.error = std::string(1000, 'e');
     h.last_error = std::string(1000, 'l');

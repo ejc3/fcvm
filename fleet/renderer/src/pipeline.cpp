@@ -124,7 +124,7 @@ void Pipeline::prepare_layout(const std::shared_ptr<const Scene>& sc, const std:
                               long long gen) {
   auto list = std::make_shared<std::vector<std::pair<int, Enc>>>();
   for (auto [h, q] : hq) {
-    int key = even_h(h) * 4 + q;
+    int key = encoder_key(even_h(h), q);
     bool dup = false;
     for (auto& p : *list) dup = dup || p.first == key;
     if (dup) continue;
@@ -321,7 +321,9 @@ bool Pipeline::post_budget(const std::string& body, std::string* err) {
 }
 
 // encoders are keyed by height and quality; ordered by height first
-static int enc_key(const Subscriber& s) { return even_h(s.want_h) * 4 + std::clamp(s.want_q.load(), 0, 2); }
+static int enc_key(const Subscriber& s) {
+  return encoder_key(even_h(s.want_h), std::clamp<int>(s.want_q.load(), kQualityLo, kQualityHi));
+}
 
 std::string Pipeline::header_json(const Enc& e, int q, long long gen) {
   char b[448];
@@ -484,7 +486,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
         for (auto& s : subs)
           prep.push_back({tile_h_for(lay_.to, scene_->image_aspect,
                                      tile_geometry(lay_.from, scene_->image_aspect, s->want_h).full_h),
-                          std::clamp(s->want_q.load(), 0, 2)});
+                          std::clamp<int>(s->want_q.load(), kQualityLo, kQualityHi)});
       }
     }
   }
@@ -548,7 +550,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   if (!encs_.empty()) {
     std::vector<int> asked;
     for (auto& [ekey, e] : encs_)
-      if (asked.empty() || asked.back() != ekey / 4) asked.push_back(ekey / 4);
+      if (asked.empty() || asked.back() != encoder_key_height(ekey)) asked.push_back(encoder_key_height(ekey));
     auto px_at = [&](int h) {
       return r_.drawn_pixels(tile_geometry(sc->rect, sc->image_aspect, encode_geometry(*sc, h).h));
     };
@@ -689,7 +691,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   std::vector<int> heights;
   std::vector<std::pair<int, int>> streams;
   for (auto& [ekey, e] : encs_) {
-    int h = ekey / 4, q = ekey % 4;
+    int h = encoder_key_height(ekey), q = encoder_key_quality(ekey);
     if (heights.empty() || heights.back() != h) heights.push_back(h);
     streams.push_back({h, q});
     Tile g = encode_geometry(*sc, h);

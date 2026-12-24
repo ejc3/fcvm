@@ -184,7 +184,7 @@ static int cmd_quality(int argc, char** argv) {
       };
       even(&el, &er);
       even(&et, &eb);
-      for (int q = 0; q < 3; q++) {
+      for (int q = 0; q < kQualityCount; q++) {
         auto e = std::make_unique<QEnc>();
         int ew = eg.w + el + er, eh = eg.h + et + eb;
         e->nv = r.alloc_nv12(ew, eh, &e->pitch);

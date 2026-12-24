@@ -68,9 +68,9 @@ constexpr size_t MAX_FLEET_STREAMS = 512;
 // The tallest stream: the largest height the page asks for (STREAM_HEIGHTS in
 // fleet/web/core/layout.ts, already scaled by the device pixel ratio).
 constexpr int FLEET_MAX_STREAM_H = 1080;
-// The quality a stream may ask for (quality_from_name: 0 lo, 1 std, 2 hi). The page asks std or
-// lo; q=hi (up to 8 times std's bit rate) is for an aggregator, whose own tokens name a viewer
-// `aggregator-<id>`.
+// The highest StreamQuality (h264.h) a stream may ask for. Every viewer may ask lo, mid or
+// std; q=hi (up to 8 times std's bit rate) is for an aggregator, whose own tokens name a
+// viewer `aggregator-<id>`.
 int fleet_max_quality(const std::string& viewer);
 
 // The frame streams open on one server. A stream admitted for a viewer (the one its direct

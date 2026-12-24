@@ -8,6 +8,7 @@
 
 #include <cstring>
 
+#include "h264.h"
 #include "json.h"
 
 void SceneToken::configure(const std::string& path, bool json) {
@@ -95,7 +96,8 @@ bool admit_message(const std::string& text, std::string* token) {
 
 int fleet_max_quality(const std::string& viewer) {
   static const std::string kAggregator = "aggregator-";
-  return viewer.size() > kAggregator.size() && viewer.compare(0, kAggregator.size(), kAggregator) == 0 ? 2 : 1;
+  const bool aggregator = viewer.size() > kAggregator.size() && viewer.compare(0, kAggregator.size(), kAggregator) == 0;
+  return aggregator ? kQualityHi : kQualityStd;
 }
 
 bool StreamTable::open(const std::string& viewer, std::function<void()> stop, uint64_t* id) {

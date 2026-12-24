@@ -160,7 +160,7 @@ container user (`/home/ubuntu`, `/var/cache/apt/archives/partial`); fcvm fails w
 | `FPS` | 30 | frame slots per second |
 | `MARGIN` | 16 | overlap pixels each stream carries around its tile |
 | `ADAPT`, `ACCUMULATE`, `FIT_SCALE` | 1, 1, 1.0 | test switches: a whole-image renderer adapting its own budget, sample accumulation, a factor on the reported fit |
-| `ENC_BPP` | 0.8 | bits per pixel of a `std` stream (`lo` is 0.25, `hi` 4; `src/nvenc.cpp`) |
+| `ENC_BPP` | 0.8 | bits per pixel of a `std` stream (`lo` is 0.25, `mid` 0.45, `hi` 4; `src/nvenc.cpp`) |
 
 Other commands: `still OUT.ppm [--t T] [--h H] [--scene FILE] [--spp N] [--frames N] [--seq
 N]` renders one frame (or a hold of N frames, or a sequence) to a file; `bench [--h H ...]`
@@ -183,7 +183,7 @@ docstring has its arguments):
 python3 tools/smoke.py HOST 8080                     # health, 60 frames at h=240 decoded, GET /still, h=9 refused
 curl -o poster.jpg 'http://HOST:8080/still?h=540'    # this rectangle's next frame as JPEG
 TLS=1 python3 tools/smoke.py HOST 443               # the same over HTTPS/WSS (TLS_CA=... to verify)
-Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|lo picks the stream quality
+Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|mid|lo picks the stream quality
 python3 tools/measure.py HOST 8080 8 136 240 1080    # fps per height, moving camera
 python3 tools/tlscost.py HOST 8080 443 8 540 hi 10   # CPU and delay per stream, plain vs TLS
 python3 tools/relaunch.py FCVM r1 <sbdf> TAG 5       # stop/start the VM, time to first frame

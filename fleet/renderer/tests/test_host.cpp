@@ -261,7 +261,7 @@ struct ServerTest {
     }
     {
       auto st = stream(fleet, "h=270&q=hi", "{\"admit\":\"" + token_for("aggregator-1f") + "\"}");
-      CHECK(within(2000, [&] { return src.subscribed() == 1; }) && src.subscribed() == 1 && src.subs[0]->want_q == 2,
+      CHECK(within(2000, [&] { return src.subscribed() == 1; }) && src.subscribed() == 1 && src.subs[0]->want_q == kQualityHi,
             "an aggregator gets q=hi");
     }
     // A viewer's stream asks for hi or a taller picture later by message: both are ignored.
@@ -271,13 +271,36 @@ struct ServerTest {
     if (!served) return;
     std::string more = client_text("{\"h\":2160}") + client_text("{\"q\":\"hi\"}") + client_text("{\"h\":540}");
     st->client->write_all(more.data(), more.size());
-    CHECK(within(2000, [&] { return src.subs[1]->want_h == 540; }) && src.subs[1]->want_q == 1,
+    CHECK(within(2000, [&] { return src.subs[1]->want_h == 540; }) && src.subs[1]->want_q == kQualityStd,
           "h=2160 and q=hi by message are ignored (h %d q %d)", src.subs[1]->want_h.load(), src.subs[1]->want_q.load());
     // Outside the fleet the limits are the old ones.
     FakeSource local_source(true, false);
     Server local(local_source);
     auto open = stream(local, "h=2160&q=hi", "");
     CHECK(within(2000, [&] { return local_source.subscribed() == 1; }), "outside the fleet h=2160 q=hi streams");
+  }
+
+  // q=mid is a viewer's quality: asked for in the URL or later by message. The answer to an
+  // unknown name lists it.
+  static void fleet_streams_serve_mid() {
+    TokenFile tf;
+    FakeSource src(true);
+    Server fleet(src);
+    fleet.set_scene_token(&tf.token);
+    auto bad = exchange(fleet, upgrade("h=270&q=best"));
+    CHECK(bad.find("HTTP/1.1 400 ") == 0 && bad.find("q must be hi, std, mid or lo") != std::string::npos,
+          "an unknown q is refused, naming the four: %s", bad.c_str());
+    auto asked = stream(fleet, "h=270&q=mid", "{\"admit\":\"" + token_for("v-9") + "\"}");
+    bool served = within(2000, [&] { return src.subscribed() == 1; });
+    CHECK(served && src.subs[0]->want_q == kQualityMid, "a viewer's q=mid stream is served at mid");
+    auto st = stream(fleet, "h=270", "{\"admit\":\"" + token_for("v-10") + "\"}");
+    served = within(2000, [&] { return src.subscribed() == 2; });
+    CHECK(served, "the viewer's std stream is served");
+    if (!served) return;
+    std::string more = client_text("{\"q\":\"mid\"}");
+    st->client->write_all(more.data(), more.size());
+    CHECK(within(2000, [&] { return src.subs[1]->want_q == kQualityMid; }), "q=mid by message moves a stream to mid (q %d)",
+          src.subs[1]->want_q.load());
   }
 
   // A replaced stream whose client stopped reading ends at once: the replacement shuts its
@@ -833,13 +856,37 @@ int main() {
   ServerTest::idle_connections_past_the_cap_are_refused_while_a_viewer_streams();
   ServerTest::one_source_cannot_take_every_pending_place();
   ServerTest::pending_places_are_given_back_after_timeouts_and_failed_handshakes();
+  ServerTest::fleet_streams_serve_mid();
+  // --- stream qualities (h264.h, nvenc.h): the names, the encoder keys and the rate table
+  {
+    CHECK(quality_from_name("lo") == kQualityLo && quality_from_name("mid") == kQualityMid &&
+              quality_from_name("std") == kQualityStd && quality_from_name("hi") == kQualityHi && quality_from_name("max") == -1,
+          "the quality names (mid is %d)", quality_from_name("mid"));
+    for (int q = 0; q < kQualityCount; q++) {
+      CHECK(quality_from_name(quality_name(q)) == q, "quality %d's name %s reads back", q, quality_name(q));
+      CHECK(encoder_key_height(encoder_key(1080, q)) == 1080 && encoder_key_quality(encoder_key(1080, q)) == q &&
+                encoder_key(1080, q) < encoder_key(1082, kQualityLo),
+            "an encoder key holds height and quality %d, ordered by height first", q);
+    }
+    unsetenv("ENC_BPP");
+    auto rate = [](int q, int w, int h) { return H264Encoder::rate_bps(q, w, h, 30); };
+    CHECK(rate(kQualityMid, 656, 376) == 3329856, "mid is 0.45 bits per pixel: %u", rate(kQualityMid, 656, 376));
+    CHECK(rate(kQualityMid, 146, 50) == 300000, "mid's floor is 0.3 Mbit/s: %u", rate(kQualityMid, 146, 50));
+    CHECK(rate(kQualityMid, 1936, 1096) == 20000000, "mid's cap is 20 Mbit/s: %u", rate(kQualityMid, 1936, 1096));
+    CHECK(rate(kQualityLo, 656, 376) == 1849920 && rate(kQualityStd, 656, 376) == 5919744 && rate(kQualityHi, 656, 376) == 29598720,
+          "lo, std and hi keep their rates: %u %u %u", rate(kQualityLo, 656, 376), rate(kQualityStd, 656, 376),
+          rate(kQualityHi, 656, 376));
+    CHECK(H264Encoder::preset(kQualityLo) == 6 && H264Encoder::preset(kQualityMid) == 6 && H264Encoder::preset(kQualityStd) == 6 &&
+              H264Encoder::preset(kQualityHi) == 4,
+          "preset P4 for hi, P6 for the rest");
+  }
   // --- stream limits (access.h): the viewer a token names, who may ask q=hi, the table
   {
     CHECK(admit_token_viewer("v1.1000.v-3.77RQ") == "v-3" && admit_token_viewer("v1.1000.aggregator-ab.x") == "aggregator-ab" &&
               admit_token_viewer("v1.1000.x") == "" && admit_token_viewer("v2.1000.v-3.x") == "" && admit_token_viewer("") == "",
           "the viewer a token names");
-    CHECK(fleet_max_quality("v-3") == 1 && fleet_max_quality("aggregator") == 1 && fleet_max_quality("aggregator-") == 1 &&
-              fleet_max_quality("aggregator-1f") == 2,
+    CHECK(fleet_max_quality("v-3") == kQualityStd && fleet_max_quality("aggregator") == kQualityStd &&
+              fleet_max_quality("aggregator-") == kQualityStd && fleet_max_quality("aggregator-1f") == kQualityHi,
           "q=hi for an aggregator's token");
     StreamTable t(2);
     int stopped_a = 0, stopped_b = 0;

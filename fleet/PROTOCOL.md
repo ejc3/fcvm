@@ -3298,7 +3298,7 @@ them (`fleet/renderer/src/access.h`):
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only.
+  page asks for `std` and `lo` only; `mid` is open to every viewer too.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same
@@ -3550,7 +3550,7 @@ the field. A change of the weather a hold draws starts a new hold.
 ### `GET /frames?h=<height>&q=<quality>` (WebSocket)
 
 `h` is 16 to 2160 (16 to 1080 on a fleet renderer). `q` is optional: `hi`, `std` (the
-default) or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
+default), `mid` or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
 renderer answers `503` while no scene has brought `admit_keys` ("Access"). With them the client's first message must be
 `{"admit": "<direct token>"}` (the coordinator's `admission` message), made with one of
 them and not expired, within 5 s; anything else closes the socket with 1008 before a
@@ -3671,10 +3671,12 @@ Then binary messages, each one access unit:
 |---|---|---|---|---|---|
 | `hi` | 4 | 2 Mbit/s | 160 Mbit/s | P4 | an aggregator on the same host that decodes and re-encodes once: near-lossless, so its own encode sees no tile edges |
 | `std` | 0.8 (`ENC_BPP`) | 0.6 Mbit/s | 20 Mbit/s | P6 | the default; tile edges decode within the seam ratio of the unencoded image |
+| `mid` | 0.45 | 0.3 Mbit/s | 20 Mbit/s | P6 | between `std` and `lo`: a wall whose `std` streams do not fit the viewer's link |
 | `lo` | 0.25 | 0.15 Mbit/s | 20 Mbit/s | P6 | direct mode at high tile counts, where a browser receives many small tiles |
 
-All three are CBR with no B-frames and the same keyframe rules. Measured
-seam ratios and rates per quality are in the PR and `fleet/renderer/README.md`.
+All four are CBR with no B-frames and the same keyframe rules. Measured
+seam ratios and rates for `hi`, `std` and `lo` are in the PR and
+`fleet/renderer/README.md`; `mid` has not been measured.
 
 #### Tile geometry
 
@@ -4438,8 +4440,8 @@ Each frame is one access unit of H.264 from x264: preset ultrafast with zero-lat
 the main profile or lower (ultrafast's tools fit the constrained baseline), one slice, no
 B-frames, Annex B, SPS and PPS before every keyframe, BT.709 limited range in the VUI, and a
 VUI `bitstream_restriction` with `max_num_reorder_frames` 0 (the bridge refuses an encoder
-that does not write one). The rate control is constant quality (CRF 28 for `lo`, 21 for `std`,
-16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
+that does not write one). The rate control is constant quality (CRF 28 for `lo`, 24 for `mid`,
+21 for `std`, 16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
 holding half a second; the header's `bitrate` is that cap. A stream starts with a keyframe, a
 reader dropped behind restarts at one, and keyframes follow at least every 2 s.
 
