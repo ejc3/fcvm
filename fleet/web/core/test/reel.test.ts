@@ -1,0 +1,102 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { MAX_MEDIA_BYTES, parseReelMeta, pickTier, reelFiles, reelView, type ReelTier } from "../reel.ts";
+
+const AV1 = 'video/mp4; codecs="av01.0.12M.08"';
+const H264 = 'video/mp4; codecs="avc1.640033"';
+const tier = (height: number, bps: number): ReelTier => ({
+  height,
+  bps,
+  files: [
+    { src: `reel-${height}.h264.mp4`, type: H264 },
+    { src: `reel-${height}.av1.mp4`, type: AV1 },
+  ],
+});
+const TIERS = [tier(2160, 8_000_000), tier(720, 1_500_000), tier(1440, 4_000_000)];
+const RAW = { kind: "rendered", recorded_at: Date.UTC(2026, 11, 24, 12, 0), duration_s: 20, measured: null, poster: "wall-reel-poster.jpg", tiers: TIERS };
+
+describe("wall-reel.json", () => {
+  it("is read only when every field is there", () => {
+    expect(parseReelMeta(RAW)).toEqual(RAW);
+    for (const k of ["kind", "recorded_at", "duration_s", "measured", "poster", "tiers"]) {
+      const without = Object.fromEntries(Object.entries(RAW).filter(([key]) => key !== k));
+      expect(parseReelMeta(without), k).toBeNull();
+    }
+    expect(parseReelMeta({ ...RAW, kind: "live" })).toBeNull();
+    expect(parseReelMeta({ ...RAW, tiers: [] })).toBeNull();
+    expect(parseReelMeta({ ...RAW, tiers: [{ height: 720, bps: 1, files: [] }] })).toBeNull();
+    expect(parseReelMeta({ ...RAW, tiers: [{ height: 720, files: TIERS[0]!.files }] })).toBeNull();
+    expect(parseReelMeta({ ...RAW, poster: "../x.jpg" })).toBeNull();
+    expect(parseReelMeta("x")).toBeNull();
+  });
+});
+
+describe("the tier a viewer gets", () => {
+  const pick = (cssHeight: number, dpr: number, saveData = false, downlinkMbps: number | null = null) =>
+    pickTier(TIERS, { cssHeight, dpr, saveData, downlinkMbps }).height;
+
+  it("is the smallest that covers the box in device pixels, else the tallest", () => {
+    expect(pick(219, 3)).toBe(720);
+    expect(pick(720, 1)).toBe(720);
+    expect(pick(721, 1)).toBe(1440);
+    expect(pick(576, 2)).toBe(1440);
+    expect(pick(810, 2)).toBe(2160);
+    expect(pick(2000, 2)).toBe(2160);
+  });
+
+  it("is held to 720 when the browser asks to save data", () => {
+    expect(pick(1080, 2, true)).toBe(720);
+    // Nothing at or under 720: the smallest there is.
+    expect(pickTier([tier(1440, 1), tier(2160, 2)], { cssHeight: 1080, dpr: 2, saveData: true, downlinkMbps: null }).height).toBe(1440);
+  });
+
+  it("steps down while the downlink is under what the tier needs", () => {
+    expect(pick(1080, 2, false, 9)).toBe(2160);
+    expect(pick(1080, 2, false, 5)).toBe(1440);
+    expect(pick(1080, 2, false, 2)).toBe(720);
+    expect(pick(1080, 2, false, 0.1)).toBe(720);
+  });
+
+  it("reads Chrome's capped downlink, 10, as no limit", () => {
+    const fast = [tier(720, 1_500_000), tier(2160, 16_000_000)];
+    expect(pickTier(fast, { cssHeight: 1080, dpr: 2, saveData: false, downlinkMbps: 10 }).height).toBe(2160);
+    expect(pickTier(fast, { cssHeight: 1080, dpr: 2, saveData: false, downlinkMbps: 9.9 }).height).toBe(720);
+  });
+});
+
+describe("what the page shows of it", () => {
+  const meta = parseReelMeta(RAW);
+  const base = { base: "/media", meta, power: "asleep", reelOn: true, allLive: false, reducedMotion: false, saveData: false, boxHeight: 1080, dpr: 2, downlinkMbps: null };
+
+  it("offers the tier's AV1 before its H.264", () => {
+    expect(reelView(base).sources).toEqual([
+      { src: "/media/reel-2160.av1.mp4", type: AV1 },
+      { src: "/media/reel-2160.h264.mp4", type: H264 },
+    ]);
+  });
+
+  it("says a rendered video is pre-rendered, with no caption of a recording", () => {
+    const measured = parseReelMeta({ ...RAW, measured: { gpus: 16, fcvm_ms: 3100, ec2_ms: 52_000 } });
+    expect(reelView({ ...base, meta: measured })).toMatchObject({ badge: "◉ PRE-RENDERED · 24 Dec 2026, 12:00 UTC", play: "Play the video", caption: "" });
+  });
+
+  it("offers nothing to play until the metadata is read, and says when it is missing", () => {
+    expect(reelView({ ...base, meta: undefined })).toMatchObject({ sources: [], missing: false, badge: "" });
+    expect(reelView({ ...base, meta: null })).toMatchObject({ sources: [], missing: true, badge: "" });
+  });
+});
+
+describe("public/media", () => {
+  const dir = new URL("../../public/media/", import.meta.url);
+
+  it("holds no file over Cloudflare's static asset limit", () => {
+    expect(MAX_MEDIA_BYTES).toBe(25 * 2 ** 20);
+    for (const f of readdirSync(dir)) expect(statSync(new URL(f, dir)).size, f).toBeLessThan(MAX_MEDIA_BYTES);
+  });
+
+  it("holds every file its wall-reel.json names, and the JSON is the page's shape", () => {
+    const meta = parseReelMeta(JSON.parse(readFileSync(new URL("wall-reel.json", dir), "utf8")));
+    expect(meta).not.toBeNull();
+    for (const f of reelFiles("/media", meta!)) expect(statSync(new URL(f.src.slice("/media/".length), dir)).size, f.src).toBeGreaterThan(0);
+  });
+});

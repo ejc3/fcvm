@@ -8,9 +8,11 @@
 
 import { Landing, PageCaption } from "./Landing.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { preload } from "react-dom";
 import {
   CLICK_SLOP_PX,
   parseReelMeta,
+  reelStill,
   type ReelMeta,
   HIDDEN_PAUSE_MS,
   streamsSuspended,
@@ -33,6 +35,7 @@ import {
   inputScene,
   watchesBroadcast,
   HUD_BAND,
+  SIDE_TAG_H,
   LIGHT_COLORS,
   wallView,
   type Box,
@@ -184,24 +187,14 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   // carries no Access cookie.
   const client = useMemo(() => new WallClient(coordUrl, undefined, directUrl), [coordUrl, directUrl]);
   const poster = useMemo(() => posterUrl(coordUrl), [coordUrl]);
-  // A coordinator with no poster yet (just restarted) answers 404: show no image rather than
-  // the browser's broken-image icon.
-  const [posterFailed, setPosterFailed] = useState(false);
-  // The server-rendered <img> can fail before React attaches onError, so also check it once
-  // mounted: a finished load with no picture is a failure.
-  const posterRef = useRef<HTMLImageElement>(null);
-  useEffect(() => {
-    const el = posterRef.current;
-    if (el && el.complete && el.naturalWidth === 0) setPosterFailed(true);
-  }, [poster]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
   const [canDecode, setCanDecode] = useState(true);
   const [painted, setPainted] = useState(false);
   // Broadcast mode: the opened VM's own stream drawn, and the box drawn in (worker-msgs.ts "zoom-drawn").
   const [zoomDrawn, setZoomDrawn] = useState<{ key: string; box: Box } | null>(null);
-  // The recording's metadata: null until read, or when it is missing.
-  const [reelMeta, setReelMeta] = useState<ReelMeta | null>(null);
+  // The video's metadata: undefined until read, null when it is missing.
+  const [reelMeta, setReelMeta] = useState<ReelMeta | null | undefined>(undefined);
   const [dpr, setDpr] = useState(1);
   const [viewport, setViewport] = useState({ w: 0, h: 0 });
   const [areas, setAreas] = useState<Areas>({ mosaic: null, own: null });
@@ -310,16 +303,23 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
     };
   }, [client]);
 
-  // The recording's metadata, read once: its date and numbers are data, not text in the page.
+  // The video's metadata, read once: its files, date and numbers are data, not text in the page.
+  // Asked for from the server-rendered head, so it is there when the fleet's state arrives.
+  preload(`${mediaUrl.replace(/\/$/, "")}/wall-reel.json`, { as: "fetch", crossOrigin: "anonymous" });
   useEffect(() => {
     let gone = false;
     fetch(`${mediaUrl.replace(/\/$/, "")}/wall-reel.json`)
       .then((r) => (r.ok ? r.json() : null))
       .then((j: unknown) => {
-        if (!gone) setReelMeta(parseReelMeta(j));
+        if (gone) return;
+        const meta = parseReelMeta(j);
+        setReelMeta(meta);
+        // Fetched ahead: the still is drawn as soon as the fleet is seen to sleep.
+        if (meta) new Image().src = reelStill(mediaUrl, meta);
       })
       .catch(() => {
-        // No metadata: the recording plays without its badge.
+        // No metadata: no video, the coordinator's poster stays.
+        if (!gone) setReelMeta(null);
       });
     return () => {
       gone = true;
@@ -435,6 +435,26 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
     [shown.state, shown.now, latencyMs, dpr, areas, zoom, zoomArea, zoomInsets, canDecode, phone, reducedMotion, client, avoid, hud, labelSize, poster, ownOpen, mediaUrl, reelMeta],
   );
   viewRef.current = view;
+
+  // The still under everything: the coordinator's poster, or the video's first frame while the fleet
+  // sleeps. One that does not load (a coordinator just restarted answers 404) is not shown, rather
+  // than the browser's broken-image icon.
+  const still = view.plan.poster;
+  const [failedStill, setFailedStill] = useState<string | null>(null);
+  // A failure holds only while that still is the one wanted: back from the video's frame, the
+  // coordinator's poster is asked for again.
+  const [wantedStill, setWantedStill] = useState(still);
+  if (wantedStill !== still) {
+    setWantedStill(still);
+    setFailedStill(null);
+  }
+  // The server-rendered <img> can fail before React attaches onError, so also check it once
+  // mounted: a finished load with no picture is a failure.
+  const posterRef = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const el = posterRef.current;
+    if (el && el.complete && el.naturalWidth === 0) setFailedStill(still);
+  }, [still]);
 
   // The recording stays on screen from the moment the fleet sleeps until the live image has replaced it.
   const sleeping = view.sleep !== null;
@@ -739,12 +759,12 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
       onPointerLeave={onPointerLeave}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {poster && !posterFailed ? (
+      {still && still !== failedStill ? (
         <img
           className={`poster${painted ? " gone" : ""}`}
           ref={posterRef}
-          src={poster}
-          onError={() => setPosterFailed(true)}
+          src={still}
+          onError={(e) => setFailedStill(e.currentTarget.getAttribute("src"))}
           alt=""
           aria-hidden="true"
           data-testid="poster"
@@ -772,7 +792,8 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           reel={view.reel}
           onDone={reelDone}
           box={{ left: view.plan.image.x - areas.mosaic.x, top: view.plan.image.y - areas.mosaic.y, width: view.plan.image.w, height: view.plan.image.h }}
-          badgeTop={phone ? 10 : Math.max(10, HUD_BAND - (view.plan.image.y - areas.mosaic.y))}
+          // Under the FCVM and EC2 tags at the top of the picture, where there are any.
+          badgeTop={Math.max(10, HUD_BAND - (view.plan.image.y - areas.mosaic.y), ...view.labels.sides.map((l) => l.y - view.plan.image!.y + SIDE_TAG_H))}
         />
       ) : null}
     </div>

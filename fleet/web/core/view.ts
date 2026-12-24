@@ -32,7 +32,7 @@ import { suggestMode } from "./mode.ts";
 import { FRAME_RATE, sameViewer, WAKE_PHASES, type Action, type Aggregate, type Backing, type FleetState, type Half, type IntentMsg, type Nudges, type Rect, type Tile } from "./protocol.ts";
 import { KIND_TAG, NOT_AWAKE_NOTE, raceOnImage, resultLine, runningRace, scoreView, type RaceOnImage, type ScoreView } from "./race.ts";
 import { sceneUnixMs } from "./scene.ts";
-import { reelView, type ReelMeta, type ReelView } from "./reel.ts";
+import { reelStill, reelView, type ReelMeta, type ReelView } from "./reel.ts";
 import { ownAutopilot, type ClientState, type FrameStats, type GpuSample, type Notice, type StreamMode, type TileFrameStats } from "./store.ts";
 import { sceneAgeMs } from "./lag.ts";
 import { landingView, type LandingView } from "./landing.ts";
@@ -198,7 +198,7 @@ export interface WallInput {
   /** The coordinator's poster URL. */
   poster?: string | null;
   /** Where the recording's files are served from, and what its metadata says. */
-  media?: { base: string; meta: ReelMeta | null };
+  media?: { base: string; meta: ReelMeta | null | undefined };
   /** The browser asks to save data. */
   saveData?: boolean;
   /** In broadcast mode, how far the frame on screen is behind the coordinator (ms), once one is shown. */
@@ -1408,6 +1408,9 @@ export interface StageLabels {
  */
 export const SIDE_TAG_FULL_W = 320;
 
+/** Room for a side tag's line (14 px text) and a gap: what is drawn below the tags starts this far under them. */
+export const SIDE_TAG_H = 28;
+
 /** The desktop's top row (56 px) and the gap under it; labels drawn on the image start below. */
 export const HUD_BAND = 64;
 
@@ -1908,6 +1911,8 @@ export function wallView(input: WallInput): WallView {
     estimatedBps: fitted.bps,
     image: own ? null : zoom ? zoom.layout.image : planLayout?.image ?? null,
     posterFull: sleep !== null || unseated,
+    // Asleep or waking, the still under the video is the video's own first frame.
+    poster: sleep !== null && input.media?.meta ? reelStill(input.media.base, input.media.meta) : poster,
     gen: st.layout.generation,
     atT: st.layout.from_frame / FRAME_RATE,
     tiles: st.tiles.map((t, i) => {
@@ -1945,6 +1950,9 @@ export function wallView(input: WallInput): WallView {
           allLive: pictureWhole,
           reducedMotion: input.reducedMotion ?? false,
           saveData: input.saveData ?? false,
+          boxHeight: planLayout?.image.h ?? 0,
+          dpr: input.dpr,
+          downlinkMbps: input.downlinkMbps ?? null,
         })
       : null,
     focus,

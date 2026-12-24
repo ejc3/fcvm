@@ -1451,6 +1451,23 @@ describe("asleep and waking", () => {
     expect(v.score!.countdown).toMatchObject({ label: "Restarts resume once the GPUs are awake", show: false });
   });
 
+  it("asleep or waking, the still under the video is the reel's own first frame; awake, the coordinator's", () => {
+    const poster = "http://example-host:1/poster.jpg";
+    const media = {
+      base: "/media",
+      meta: parseReelMeta({ kind: "rendered", recorded_at: 0, duration_s: 1, measured: null, poster: "wall-reel-poster.jpg", tiers: [{ height: 720, bps: 1, files: [{ src: "a.mp4", type: "video/mp4" }] }] }),
+    };
+    for (const state of ["asleep", "waking"] as const) {
+      const st = sleeping({ state, asleep_since: EPOCH - 600_000, woke_at: EPOCH - 1000 });
+      expect(view(stateWith(st), EPOCH, { poster, media }).plan.poster, state).toBe("/media/wall-reel-poster.jpg");
+      // The metadata not read yet, or missing: the coordinator's poster.
+      expect(view(stateWith(st), EPOCH, { poster, media: { base: "/media", meta: null } }).plan.poster).toBe(poster);
+    }
+    expect(view(stateWith(fleet()), EPOCH, { poster, media }).plan.poster).toBe(poster);
+    // Before the first snapshot the power state is unknown.
+    expect(view(initialState(), EPOCH, { poster, media }).plan.poster).toBe(poster);
+  });
+
   it("waking: a clock since the wake began and each real phase as every host reaches it", () => {
     const start = EPOCH;
     const st = sleeping({
@@ -1487,16 +1504,24 @@ describe("asleep and waking", () => {
 });
 
 describe("the recording", () => {
-  const meta = parseReelMeta({ recorded_at: Date.UTC(2026, 9, 21, 18, 30), duration_s: 42, measured: { gpus: 16, fcvm_ms: 3100, ec2_ms: 52_000 } });
-  const base = { base: "/media", meta, power: "waking", reelOn: true, allLive: false, reducedMotion: false, saveData: false };
+  const meta = parseReelMeta({
+    kind: "recorded",
+    recorded_at: Date.UTC(2026, 9, 21, 18, 30),
+    duration_s: 42,
+    measured: { gpus: 16, fcvm_ms: 3100, ec2_ms: 52_000 },
+    poster: "wall-reel-poster.jpg",
+    tiers: [{ height: 720, bps: 634_000, files: [{ src: "wall-reel.mp4", type: "video/mp4" }, { src: "wall-reel.webm", type: "video/webm" }] }],
+  });
+  const base = { base: "/media", meta, power: "waking", reelOn: true, allLive: false, reducedMotion: false, saveData: false, boxHeight: 576, dpr: 1, downlinkMbps: null };
 
-  it("plays the MP4 with the WebM as the alternative and captions, with a badge and caption from its metadata", () => {
+  it("plays the tier's files with captions, with a badge and caption from its metadata", () => {
     const r = reelView(base);
     expect(r.sources).toEqual([{ src: "/media/wall-reel.mp4", type: "video/mp4" }, { src: "/media/wall-reel.webm", type: "video/webm" }]);
     expect(r.track.src).toBe("/media/wall-reel.vtt");
     expect(r).toMatchObject({ show: true, leaving: false, autoplay: true });
     expect(r.badge).toBe("◉ RECORDING · 21 Oct 2026, 18:30 UTC");
     expect(r.caption).toBe("In this recording 16 GPUs restart: fcvm is back in 3.1 s, EC2 in 52 s.");
+    expect(r.play).toBe("Play the recording");
     expect(reelView({ ...base, power: "asleep" }).badge).toBe("◉ RECORDING · 21 Oct 2026, 18:30 UTC");
     // Once the live image is whole, the badge says so as the recording fades.
     expect(reelView({ ...base, power: "awake", allLive: true })).toMatchObject({ leaving: true, badge: "● LIVE" });
@@ -1506,7 +1531,7 @@ describe("the recording", () => {
   it("does not start by itself with less motion or data saving, and says nothing it was not told", () => {
     expect(reelView({ ...base, reducedMotion: true })).toMatchObject({ autoplay: false, manualNote: "Not started by itself, as your device asks for less motion." });
     expect(reelView({ ...base, saveData: true })).toMatchObject({ autoplay: false, manualNote: "Not started by itself, as your browser asks to save data." });
-    expect(reelView({ ...base, meta: null })).toMatchObject({ badge: "◉ RECORDING", caption: "" });
+    expect(reelView({ ...base, meta: null })).toMatchObject({ badge: "", caption: "" });
     expect(parseReelMeta({ duration_s: 4 })).toBeNull();
     expect(parseReelMeta("x")).toBeNull();
   });

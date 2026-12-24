@@ -1,4 +1,4 @@
-// Records public/media/wall-reel.{mp4,webm,vtt,json}: the live staging wall's image alone, 1280x720,
+// Records public/media/wall-reel.{mp4,webm,vtt,json} and wall-reel-poster.jpg: the live staging wall's image alone, 1280x720,
 // 26 s, muted. Run by hand when the reel should be redone; CI does not run it.
 //
 //   node scripts/record-reel.ts [origin]          (default https://stage.fcvm.dev)
@@ -20,6 +20,7 @@ import { basename, join } from "node:path";
 import { chromium } from "@playwright/test";
 import { HIDE_CSS } from "./reel-overlays.ts";
 import { EXPLAINER_MODES, explainerCookieName } from "../core/explainer.ts";
+import { MAX_MEDIA_BYTES, type ReelMeta } from "../core/reel.ts";
 
 const DURATION_S = 26;
 const SETTLE_S = 5; // after the overlays are hidden, before the clip starts
@@ -113,14 +114,40 @@ for (const f of [mp4, webm]) {
   if (r.status !== 0) throw new Error("ffprobe failed");
   const d = Number(r.stdout.toString());
   if (Math.abs(d - DURATION_S) > 0.2) throw new Error(`${f} is ${d} s, want ${DURATION_S}`);
+  if (statSync(f).size >= MAX_MEDIA_BYTES) throw new Error(`${f} is over Cloudflare's 25 MiB asset limit`);
 }
-for (const f of [mp4, webm]) copyFileSync(f, join(outDir, basename(f)));
-writeFileSync(`${outDir}wall-reel.json`, JSON.stringify({ recorded_at: recordedAt, duration_s: DURATION_S, measured: null }) + "\n");
+// The clip's first frame: the still the page shows under it.
+const poster = join(work, "wall-reel-poster.jpg");
+if (spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-i", mp4, "-frames:v", "1", "-q:v", "3", poster], { stdio: "inherit" }).status !== 0) throw new Error("ffmpeg failed");
+/** The H.264 level ffmpeg chose, for the codecs string (High profile is asked for above). */
+const probed = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "stream=level", "-of", "csv=p=0", mp4]);
+const level = Number(probed.stdout.toString());
+if (probed.status !== 0 || !(level > 0)) throw new Error("ffprobe failed");
+for (const f of [mp4, webm, poster]) copyFileSync(f, join(outDir, basename(f)));
+const meta: ReelMeta = {
+  kind: "recorded",
+  recorded_at: recordedAt,
+  duration_s: DURATION_S,
+  measured: null,
+  poster: basename(poster),
+  tiers: [
+    {
+      height: 720,
+      bps: Math.ceil((Math.max(statSync(mp4).size, statSync(webm).size) * 8) / DURATION_S),
+      files: [
+        { src: basename(mp4), type: `video/mp4; codecs="avc1.6400${level.toString(16).padStart(2, "0")}"` },
+        // VP9 profile 0, level 3.1 (720p30), 8 bits.
+        { src: basename(webm), type: 'video/webm; codecs="vp09.00.31.08"' },
+      ],
+    },
+  ],
+};
+writeFileSync(`${outDir}wall-reel.json`, JSON.stringify(meta) + "\n");
 const mmss = `00:${String(DURATION_S).padStart(2, "0")}.000`;
 writeFileSync(
   `${outDir}wall-reel.vtt`,
   `WEBVTT\n\n00:00.000 --> ${mmss}\nThe live wall: ${gpus} Tesla T4 GPUs path-tracing the same scene, fcvm restored from a snapshot on the left, EC2 launched from an AMI on the right.\n`,
 );
 rmSync(work, { recursive: true, force: true });
-for (const f of [mp4, webm]) console.log(join(outDir, basename(f)), statSync(join(outDir, basename(f))).size, "bytes");
+for (const f of [mp4, webm, poster]) console.log(join(outDir, basename(f)), statSync(join(outDir, basename(f))).size, "bytes");
 console.log(readFileSync(`${outDir}wall-reel.json`, "utf8").trim());

@@ -2071,7 +2071,7 @@ export class MockCoordinator {
 
   /** The recording's files, with byte ranges (a browser seeks a looping video by range). */
   private media(req: http.IncomingMessage, res: http.ServerResponse, name: string): void {
-    const types: Record<string, string> = { ".mp4": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt", ".json": "application/json" };
+    const types: Record<string, string> = { ".mp4": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt", ".json": "application/json", ".jpg": "image/jpeg" };
     const type = types[path.extname(name)];
     const dir = this.opts.mediaDir;
     const file = dir && type && /^[A-Za-z0-9._-]+$/.test(name) ? path.join(dir, name) : null;

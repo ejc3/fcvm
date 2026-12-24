@@ -32,7 +32,7 @@ Locally every view runs against a mock fleet (`mock/`).
 | ![An opened VM](docs/screenshots/tile-opened.jpg) | ![A viewer's own GPU](docs/screenshots/own-gpu.jpg) |
 | ![The borrowed tile, as another viewer sees it](docs/screenshots/own-gpu-borrowed-tile.jpg) | ![A failed VM and a reclaimed host](docs/screenshots/failure-failed-and-reclaimed.jpg) |
 | ![The coordinator offline, the picture still live](docs/screenshots/failure-offline.jpg) | ![What is on the page, and how it's isolated](docs/screenshots/about.jpg) |
-| ![Asleep: the recording over the poster](docs/screenshots/asleep.jpg) | ![Waking, mid-way](docs/screenshots/waking.jpg) |
+| ![Asleep: the recording over its first frame](docs/screenshots/asleep.jpg) | ![Waking, mid-way](docs/screenshots/waking.jpg) |
 
 <img src="docs/screenshots/phone.jpg" alt="The wall on a phone" width="260">
 
@@ -330,22 +330,68 @@ repository; no other product is named.
 (`fleet.power`: asleep, waking, awake). The page tells the coordinator on every
 visibilitychange, and on connect, whether its tab is visible (`{"type": "visibility",
 "visible": bool}`), so hidden tabs do not count. Asleep or waking, the stage plays a
-recording of the real wall (`/media/wall-reel.mp4`, `/media/wall-reel.webm` as the
-alternative, captions from `/media/wall-reel.vtt`; muted, inline, looping) over the poster,
-which shows until the video plays and stays if it cannot. With less motion asked for or data
-saving on, the poster stays with a "Play the recording" button. A badge says when it was
-recorded, from `/media/wall-reel.json`. Beside it, a card shows a live clock since the wake
+video (muted, inline, looping, captions from `/media/wall-reel.vtt`), described by
+`/media/wall-reel.json`, over that video's first frame (`poster`, shown in place of the
+coordinator's `/poster.jpg`, which may be missing or show another scene). The frame shows
+until the video plays and stays if it cannot. With less motion asked for or data
+saving on, the frame stays with a button ("Play the recording", or "Play the video" for a
+rendered one). The badge says what the video is and when it was made: `◉ RECORDING · <date>`
+for `kind: "recorded"` (a recording of the real wall), `◉ PRE-RENDERED · <date>` for
+`kind: "rendered"`. It sits under the FCVM and EC2 tags at the top of the picture.
+Beside it, a card shows a live clock since the wake
 began and each phase as every host reports it (instances requested, hosts booted, snapshot
 store ready, agents connected, tiles rendering). Restart and the own-GPU button say they work
 once the GPUs are awake, and the scores keep their last numbers, labelled with the date they
 were measured. Once the fleet is awake and every region of the live image has a frame, the
 recording fades out over it, so nothing blank is shown. The page reads the media from
 `FLEET_MEDIA_URL` (default `/media` on its own origin, the Worker's static assets); the mock
-serves a generated test clip. The real reel in `public/media` is 26 s at 1280x720
+serves a generated test clip. The reel in `public/media` is 26 s at 1280x720
 (`wall-reel.json`, `scripts/record-reel.ts`): the staging wall's image alone, since the page
 draws its overlays over the reel. `node scripts/record-reel.ts` redoes it by hand; it hides the
 selectors listed in `scripts/reel-overlays.ts`, which `core/test/reel-overlays.test.ts` pins
 against the components in `app/_wall`, so a new overlay has to be added there.
+
+**The video's sizes.** `wall-reel.json`, every field required:
+
+```json
+{
+  "kind": "rendered",
+  "recorded_at": 1797940800000,
+  "duration_s": 20,
+  "measured": null,
+  "poster": "wall-reel-poster.jpg",
+  "tiers": [
+    {
+      "height": 720,
+      "bps": 4000000,
+      "files": [
+        { "src": "reel-720.av1.mp4", "type": "video/mp4; codecs=\"av01.0.08M.08\"" },
+        { "src": "reel-720.h264.mp4", "type": "video/mp4; codecs=\"avc1.640020\"" }
+      ]
+    },
+    {
+      "height": 2160,
+      "bps": 9000000,
+      "files": [
+        { "src": "reel-2160.av1.mp4", "type": "video/mp4; codecs=\"av01.0.12M.08\"" },
+        { "src": "reel-2160.h264.mp4", "type": "video/mp4; codecs=\"avc1.640033\"" }
+      ]
+    }
+  ]
+}
+```
+
+`recorded_at` is when it was recorded or rendered (Unix ms). `measured` is `{gpus, fcvm_ms,
+ec2_ms}` for a recording that shows a race, else null. `src` and `poster` are file names
+beside the JSON, `type` is the full MIME with codecs, and `bps` is the rate of the tier's
+largest file. The page takes the smallest tier that covers the picture in device pixels, else
+the tallest; holds it to 720 when the browser asks to save data; and steps down while
+`navigator.connection.downlink` is under the tier's `bps` (Chrome reports 10 Mbit/s at most,
+so a reading of 10 or more holds nothing back). Within the tier AV1 is offered before H.264,
+and the browser takes the first it can play, so a tier needs an H.264 file for a browser
+without AV1. The tier is chosen once, when the JSON is read.
+Every file must be under 25 MiB, Cloudflare's limit for a static asset:
+`scripts/media-check.ts` and `core/test/reel.test.ts` refuse one that is not.
 
 **Each side as wide as its GPUs, and re-tiling without a hitch.** The coordinator gives every
 tile its rectangle, and the sides are as wide as the GPUs each has live (fcvm 100 against EC2
@@ -609,8 +655,8 @@ same event; the banner reads `failures` (`host_reclaimed`, kept a minute) and
 `word {text, text_style}` with `lockup` (the default), `skywriting` or `landmark`. A dropped
 light is `{"pos": [x, altitude, z], "color": [r, g, b]}`, 2 km along the ray through the
 clicked pixel on the camera at the drawn t. The renderer's `q=hi|std|lo` goes on the frame URL
-only when it is not `std`. `/media/wall-reel.json` (`{recorded_at, duration_s, measured:
-{gpus, fcvm_ms, ec2_ms} | null}`) is the page's own.
+only when it is not `std`. `/media/wall-reel.json` (above, "The video's sizes")
+is the page's own.
 
 **The coordinator's names, held by a test.** `core/test/contract.test.ts` parses the
 coordinator's own snapshot states: the `final_view` of each vector in
