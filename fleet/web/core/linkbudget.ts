@@ -1,8 +1,8 @@
 // The direct streams' bandwidth budget, from what this viewer's link carries. The wall
-// starts every viewer at BANDWIDTH_BUDGET_BPS (bandwidth.ts). Where that holds it at
-// q=lo (a 3460 x 1946 wall of 16 tiles needs 135 Mbit/s at std and 43 at lo), a link that
-// carries more should get std: each tile's picture keeps its texture, which lo smears. The
-// phones start at the lowest rung, and so at lo.
+// starts every viewer at BANDWIDTH_BUDGET_BPS (bandwidth.ts). Where that holds it under
+// std (a 3460 x 1946 wall of 16 tiles needs 139 Mbit/s at std and 78 at mid), a link that
+// carries more should get std: each tile's picture keeps more of its texture. The phones
+// start at the lowest rung, and so at lo.
 //
 // The only measure of a link is the streams themselves. Once they have arrived on time for
 // a while (upAfterMs), the budget steps up a rung. The page then asks for what that rung

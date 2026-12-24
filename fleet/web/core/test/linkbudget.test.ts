@@ -87,16 +87,20 @@ describe("LinkBudget", () => {
     expect(b.budgetBps).toBe(LINK_RUNGS_BPS[0]);
   });
 
-  it("lets the owner's 16-tile wall at 3460 x 1946 stream std on the second rung", () => {
+  it("opens the owner's 16-tile wall at 3460 x 1946 at mid, and streams it at std on the second rung", () => {
     const aspect = 16 / 9;
     const asks = [];
     for (let k = 0; k < 16; k++) {
       const rect = { x: (k % 4) / 4, y: Math.floor(k / 4) / 4, w: 0.25, h: 0.25 };
       asks.push({ id: `t${k}`, rect, height: streamHeightFor(1946 / 4, tileAspectOf(rect, aspect)), keep: false });
     }
-    expect(fitBandwidth(asks, aspect, LINK_RUNGS_BPS[0]).quality.get("t0")).toBe("lo");
+    const first = fitBandwidth(asks, aspect, LINK_RUNGS_BPS[0]);
+    expect(asks.map((a) => first.quality.get(a.id))).toEqual(Array(16).fill("mid"));
+    expect(first.heights.get("t0")).toBe(432);
+    expect(first.bps).toBeGreaterThan(70_000_000);
+    expect(first.bps).toBeLessThanOrEqual(LINK_RUNGS_BPS[0]);
     const up = fitBandwidth(asks, aspect, LINK_RUNGS_BPS[1]);
-    expect(up.quality.get("t0")).toBe("std");
+    expect(asks.map((a) => up.quality.get(a.id))).toEqual(Array(16).fill("std"));
     expect(up.heights.get("t0")).toBe(432);
   });
 });

@@ -455,7 +455,8 @@ export function phoneBitrate(q: Quality): number {
 /**
  * The quality of `n` phones' streams on a budget: std when all of them fit at std, else lo, so
  * phones side by side never differ. An opened phone is the only one placed, so it has std on a
- * budget that holds the overview at lo. Nothing under lo exists to ask for.
+ * budget that holds the overview at lo. Nothing under lo exists to ask for. `mid` is not asked
+ * for: the phone streamers (fleet/phone, fleet/windows) may run a build that does not know it.
  */
 export function phonesQuality(n: number, budgetBps: number): Quality {
   return n * phoneBitrate("std") <= budgetBps ? "std" : "lo";

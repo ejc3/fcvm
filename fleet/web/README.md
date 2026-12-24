@@ -526,12 +526,12 @@ ARCHITECTURE.md, "Measurements to take") has not been taken.
 
 **Bandwidth.** Each tile asks for the device pixels it covers, rounded up to the next of the
 twelve heights. In Direct mode the page then keeps the streams within 80 Mbit/s at the
-renderer's rate: while the sum is over, the smallest tile still at the default quality asks
-for `q=lo` (small tiles lose least on screen), and once every tile is at `lo` the tallest
-stream steps down one height. `?budget=<Mbit/s>` sets another budget for trying it. The page
-models each quality as bits per pixel and a floor per stream: `std` 0.8 and 0.6 Mbit/s, `lo`
-0.25 and 0.15 Mbit/s, `hi` 4 and 2 Mbit/s (`ENC_BPP` and `MIN_STREAM_BPS`,
-`core/bandwidth.ts`). The budget follows the link (`core/linkbudget.ts`): after 10 s of direct
+renderer's rate: while the sum is over, every tile asks for `q=mid`, then every tile for
+`q=lo`, and then all of them step down one height at a time, so neighbouring tiles never
+differ in quality. `?budget=<Mbit/s>` sets another budget for trying it. The page
+models each quality as bits per pixel and a floor per stream: `std` 0.8 and 0.6 Mbit/s, `mid`
+0.45 and 0.3 Mbit/s, `lo` 0.25 and 0.15 Mbit/s, `hi` 4 and 2 Mbit/s
+(`ENC_BPP` and `MIN_STREAM_BPS`, `core/bandwidth.ts`). The budget follows the link (`core/linkbudget.ts`): after 10 s of direct
 streams arriving on time it steps up to 160, then 320 Mbit/s, and when frames queue (the
 median tile's arrival time 150 ms over its own lowest) or a quarter of the tiles fall behind,
 two reports in a row step it back down and hold that rung off for 60 s, doubling to 10
@@ -623,7 +623,7 @@ sent during its suite to the same shapes, apart from a short list PROTOCOL.md do
 no vector ends with (a borrowed tile's `borrowed`, `gpu_stats`, the agent's `ack_ms` and
 `total_ms`) and the mock pattern's flat camera (`x`, `y`, `zoom`).
 
-The mock encodes H.264 baseline with libx264 (`q` as constant quality 14, 18 or 26) rather
+The mock encodes H.264 baseline with libx264 (`q` as constant quality 14, 18, 22 or 26) rather
 than High with NVENC, lays each side out in proportion to its GPUs (the fcvm side in one
 full-width band per host; `/mock/fault {fcvm_gpus, ec2_gpus}` re-tiles), runs one aggregator
 per fcvm host and one for the EC2 side, draws the UTC clock once in each half, renders a

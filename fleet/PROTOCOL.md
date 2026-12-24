@@ -3298,7 +3298,7 @@ them (`fleet/renderer/src/access.h`):
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only; `mid` is open to every viewer too.
+  page asks for `std`, `mid` and `lo` only.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same

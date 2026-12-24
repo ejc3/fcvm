@@ -69,7 +69,7 @@ export const CADENCES = ["moving", "still", "held", "late", "stopped"] as const;
 export type Cadence = (typeof CADENCES)[number];
 
 /** The renderer's q levels as libx264 quality: hi, std (the default), lo. */
-const CRF: Record<string, number> = { hi: 14, std: 18, lo: 26 };
+const CRF: Record<string, number> = { hi: 14, std: 18, mid: 22, lo: 26 };
 
 interface Sub {
   q: string;
