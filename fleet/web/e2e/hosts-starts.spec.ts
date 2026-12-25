@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { STARTS_ADOPT_DEADLINE_MS } from "../app/_wall/starts-client.ts";
 import { MockStartsHost } from "../mock/starts-host.ts";
 import { COORD } from "./helpers.ts";
 
@@ -357,7 +358,7 @@ test("a new host in another Show scene that has not answered paints nothing and 
     timings.adoptDeadlineMs = ms;
     return before;
   }, 600_000);
-  expect(was).toBe(5000);
+  expect(was).toBe(STARTS_ADOPT_DEADLINE_MS);
 
   // Show on scene 0, and deaf to the page's request for scene 1.
   const b = await newHost(1050, "starts-b", "starts", { mode: "show", sceneId: 0, ignoreChoices: true });

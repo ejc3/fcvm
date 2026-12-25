@@ -83,6 +83,8 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   const files: string[] = [];
   page.on("download", (d) => files.push(d.suggestedFilename()));
   const audit = page.getByTestId("starts-inspector").getByTestId("starts-audit");
+  // As above: the last second closed must have receipts.
+  await page.waitForFunction(() => (window.__starts!.client.state.lastSummary?.verifiedCount ?? 0) > 10);
   await Promise.all([page.waitForEvent("download"), audit.evaluate((b) => { (b as HTMLButtonElement).click(); (b as HTMLButtonElement).click(); })]);
   await expect(audit).toHaveText("Audit NDJSON");
   await expect(audit).toBeEnabled();
