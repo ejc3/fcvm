@@ -7,6 +7,7 @@ import {
   BOARD_ROWS,
   BOARD_TILES,
   FLAP_ANIM_MS,
+  LINEAGE_FLAG_VIEWER_COLOR,
   pickContrastInk,
   REMEMBER_COLS,
   REMEMBER_COUNT,
@@ -197,6 +198,9 @@ void main() {
   vec3 ink = contrastInk(faceRgb);
   col = mix(col, ink, gAlpha * 0.94);
 
+  // A thin outline on a card whose colour a viewer chose.
+  if ((flags & 4) != 0 && dist > 0.012 && dist <= 0.045) col = ink;
+
   // Brief verification rim highlight on fresh PONG (suppressed on dark background cards)
   if (glow > 0.02 && cardLum > 0.06 && dist > 0.035) {
     col = mix(col, vec3(0.76, 0.90, 1.0), glow * 0.34);
@@ -234,6 +238,9 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
   }
   return s;
 }
+
+const viewerColored = (state: StartsEngineState, tile: number): boolean =>
+  ((state.lineages.get(tile)?.flags ?? 0) & LINEAGE_FLAG_VIEWER_COLOR) !== 0;
 
 export class SplitFlapBoardRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -383,6 +390,7 @@ export class SplitFlapBoardRenderer {
         let flags = 0;
         if (t.outlineOnly) flags |= 1;
         if (state.selectedTile === tileIdx) flags |= 2;
+        if (rememberMode && viewerColored(state, tileIdx)) flags |= 4;
 
         this.curData[o] = t.r / 255;
         this.curData[o + 1] = t.g / 255;
@@ -498,6 +506,12 @@ export class SplitFlapBoardRenderer {
       // Hairline split seam
       ctx.fillStyle = "rgba(6, 8, 12, 0.82)";
       ctx.fillRect(x, midY - 0.5, w, Math.max(1, h * 0.024));
+
+      if (rememberMode && viewerColored(state, tileIdx)) {
+        ctx.strokeStyle = pickContrastInk(t.r, t.g, t.b);
+        ctx.lineWidth = Math.max(1.5, w * 0.03);
+        ctx.strokeRect(x + w * 0.06, y + h * 0.06, w * 0.88, h * 0.88);
+      }
 
       if (selected) {
         ctx.strokeStyle = "#06080c";

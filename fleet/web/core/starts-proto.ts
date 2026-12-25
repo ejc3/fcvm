@@ -68,6 +68,9 @@ export interface VmRecord {
   nonceLo: number;
 }
 
+/** `LineageSummary.flags`: a viewer chose the card's colour, and its lineage is keeping it. */
+export const LINEAGE_FLAG_VIEWER_COLOR = 4;
+
 export interface LineageSummary {
   tile: number;
   r: number;
