@@ -1,7 +1,7 @@
-//! The page draws every block as one flat colour of its material. The materials are ours: a
-//! block's material follows from its registry name alone, and the colours are the page's
-//! (fleet/web/core/minecraft.ts, `MATERIAL_COLORS`). No texture, colour table or other asset of
-//! the game is used.
+//! The page draws every block as its material. The materials are ours: a block's material follows
+//! from its registry name alone, and the colours and textures are the page's own
+//! (fleet/web/core: `MATERIAL_COLORS` in minecraft.ts, and minecraft-textures.ts). No texture,
+//! colour table or other asset of the game is used.
 
 /// The materials, by index; the page's colour table has one entry for each, in this order.
 pub const MATERIALS: [&str; 48] = [
