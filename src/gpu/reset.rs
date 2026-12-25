@@ -153,8 +153,9 @@ fn reset_since_last_vm(
         }
     }
     // The mark comes first: a token without a mark would let the next restore keep a reset
-    // from before this VM. It also waits for the boot, before which the clear's register says
-    // nothing.
+    // from before this VM opened the GPU. (A warm snapshot of that VM closes the GPU, whose
+    // reset removes the mark under the token; what the next restore then goes by is the clear.)
+    // Marking also waits for the boot, before which the clear's register says nothing.
     if let Some(gpu) = &gpu {
         let recorded = gpu.mark(BOOT_TIMEOUT).and_then(|()| {
             super::scrub::write_token(state_dir, sbdf, Vouched::Marked).inspect_err(|_| {
@@ -163,7 +164,7 @@ fn reset_since_last_vm(
         });
         if let Err(error) = recorded {
             warn!(sbdf, error = %format!("{error:#}"),
-                "could not mark the GPU; this VM scrubs it and the next restore resets it");
+                "could not mark the GPU; the next restore resets it");
             confirmed = false;
         }
     }
@@ -603,10 +604,10 @@ mod tests {
         drop(open);
     }
 
-    /// The marked-token takeover is Turing only. A Turing GPU mid-clear with a marked token is
-    /// taken over (not reset here); an Ampere GPU in the same state is reset.
+    /// Keeping the release's reset and confirming one are Turing only. An Ampere GPU in the state
+    /// a Turing GPU is taken over in is reset, its guest is not told so, and it leaves no token.
     #[test]
-    fn the_marked_takeover_is_turing_only() {
+    fn only_a_turing_reset_is_kept_or_confirmed() {
         let root = tempfile::tempdir().unwrap();
         let device = readable_gpu(root.path());
         set(&device, SCRATCH, 0);
@@ -621,8 +622,8 @@ mod tests {
         set(&device, 0, 0x174000a1); // Ampere
         assert_eq!(
             restore(root.path(), Vouched::Marked, &bus_reset),
-            (1, true),
-            "an Ampere GPU was taken over on a marked token"
+            (1, false),
+            "an Ampere GPU was taken over, or its guest was told not to scrub"
         );
     }
 

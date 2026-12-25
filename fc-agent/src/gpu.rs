@@ -784,9 +784,10 @@ pub async fn bring_up(
         tell_usable();
     }
 
-    // When the guest scrubs, the scrub is the first CUDA process, and its exit would otherwise
+    // When the guest scrubs, which after a confirmed reset is known only once the daemon has
+    // started, the scrub is the first CUDA process, and its exit would otherwise
     // tear down UVM's per-GPU state that the container's first CUDA call then builds again
-    // (`persistenced_keeps_uvm_registered_when_the_guest_scrubs`).
+    // (`persistenced_keeps_uvm_registered_when_the_guest_may_scrub`).
     start_persistenced(driver_root, host_word != HostWord::Scrubbed).await?;
     steps.persistenced_ms = clock.lap("persistenced");
 
@@ -1148,9 +1149,10 @@ mod tests {
     /// `kmem_cache_destroy()` waits in `rcu_barrier()` (6.18 waited only for caches with
     /// sheaves): closing `/dev/nvidia-uvm` took 47 to 74 ms on a 7.3.3 guest against 18 to 50
     /// on 6.18.60, and 0.1 to 0.7 ms on both with the GPU kept registered. A host-scrubbed
-    /// restore runs no CUDA process before the container, so it starts the daemon as before.
+    /// restore runs no CUDA process before the container, so it starts the daemon as before. A
+    /// restore told of a confirmed reset learns whether it scrubs only after the daemon started.
     #[test]
-    fn persistenced_keeps_uvm_registered_when_the_guest_scrubs() {
+    fn persistenced_keeps_uvm_registered_when_the_guest_may_scrub() {
         let root = std::path::Path::new("/run/fcvm-gpu/driver");
         let args = |uvm| -> Vec<String> {
             super::persistenced_command(root, uvm)
@@ -1164,7 +1166,7 @@ mod tests {
         assert!(
             attach_devices_body()
                 .contains("start_persistenced(driver_root, host_word != HostWord::Scrubbed)"),
-            "bring_up does not keep UVM registered exactly when the guest scrubs"
+            "bring_up does not keep UVM registered on every restore that may scrub"
         );
     }
 

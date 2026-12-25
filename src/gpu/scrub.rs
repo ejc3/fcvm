@@ -396,14 +396,15 @@ fn confirm_reset(bar0: &Bar0, sbdf: &str, timeout: Duration) -> Result<()> {
 pub(crate) struct IdleGpu {
     bar0: Bar0,
     sbdf: String,
-    arch: &'static str,
     // Dropped in this order: memory decoding, then power control.
     _command: CommandRestore,
     _power: PowerRestore,
 }
 
 impl IdleGpu {
-    /// Fails for a GPU that does not answer, or whose clear this module cannot read.
+    /// Fails for a GPU that does not answer, and for any architecture but Turing, the only one
+    /// on which what a reset does to these registers was measured. The restore then resets the
+    /// GPU without a confirmation, and the guest scrubs.
     pub(crate) fn wake(device: &Path, sbdf: &str) -> Result<Self> {
         let power = hold_in_d0(device)?;
         let command = enable_memory_decoding(&device.join("config"))?;
@@ -411,13 +412,12 @@ impl IdleGpu {
         let boot0 = bar0.read32(PMC_BOOT_0);
         // `unreadable` values (all ones, 0xbadfxxxx) map to no architecture, so this one check
         // also catches a GPU that does not answer.
-        let Some(arch) = architecture(boot0) else {
-            bail!("GPU {sbdf} reports no memory clear (PMC_BOOT_0 = {boot0:#010x})");
-        };
+        if architecture(boot0) != Some("turing") {
+            bail!("GPU {sbdf} (PMC_BOOT_0 = {boot0:#010x}): a reset is confirmed on Turing only");
+        }
         Ok(Self {
             bar0,
             sbdf: sbdf.to_string(),
-            arch,
             _command: command,
             _power: power,
         })
@@ -426,15 +426,11 @@ impl IdleGpu {
     /// Whether the GPU has been reset since [`Self::mark`] and is still clearing its memory.
     /// A clear that has finished is not enough: software can write the scratch, and the
     /// finished bit reads 1 on a GPU nobody reset. DESIGN.md ("The reset at the last VM's
-    /// release") lists what a guest tried on a T4 to make that bit read 0. The reading was
-    /// measured on Turing only, so this is false on any other architecture and the restore
-    /// resets the GPU.
+    /// release") lists what a guest tried on a T4 to make that bit read 0.
     pub(crate) fn is_clearing_after_a_reset(&self, timeout: Duration) -> bool {
-        self.arch == "turing"
-            && self
-                .bar0
-                .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)
-                .is_ok()
+        self.bar0
+            .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)
+            .is_ok()
             && self.bar0.read32(RESET_SCRATCH) == 0
             && {
                 let clear = self.bar0.read32(MEMORY_CLEAR_FINISHED);
@@ -1267,10 +1263,10 @@ mod tests {
         );
     }
 
-    /// The marked-token takeover was only measured on Turing, so is_clearing_after_a_reset is
-    /// false on any other architecture even when the registers would say a clear is running.
+    /// What a reset does to these registers was measured on Turing only, so an idle GPU of
+    /// another architecture is not read: a restore resets it unconfirmed and its guest scrubs.
     #[test]
-    fn is_clearing_is_turing_only() {
+    fn an_idle_gpu_is_read_on_turing_only() {
         let fake = Fake::new();
         fake.set(RESET_SCRATCH, 0);
         fake.set(MEMORY_CLEAR_FINISHED, 0); // booted, scratch clear, clearing
@@ -1278,11 +1274,10 @@ mod tests {
         assert!(turing.is_clearing_after_a_reset(Duration::from_millis(50)));
         drop(turing);
         fake.set(PMC_BOOT_0, 0x174000a1); // Ampere
-        let ampere = IdleGpu::wake(&fake.device(), "0000:18:00.0").unwrap();
-        assert!(
-            !ampere.is_clearing_after_a_reset(Duration::from_millis(50)),
-            "the takeover ran on a non-Turing GPU"
-        );
+        let error = IdleGpu::wake(&fake.device(), "0000:18:00.0")
+            .err()
+            .expect("an Ampere GPU was read as if it were Turing");
+        assert!(format!("{error:#}").contains("Turing only"), "{error:#}");
     }
 
     #[test]
