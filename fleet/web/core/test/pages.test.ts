@@ -240,9 +240,9 @@ describe("a tile zoomed in on", () => {
     // its mark is gone (only a later render's is held), then the socket is closed with the picture kept
     const later = framesWith(hello, stats, renderMsg({ seq: 9, ms: 999, restore_ms: 500, sha256: SHA2 }));
     const labels = (v: PagesView) => rows(v, "fcvm").map(([label]) => label);
-    expect(labels(pagesView(input({ frames: later, images })))).toEqual(["VMs so far", "Same page on Kitesurf"]);
+    expect(labels(pagesView(input({ frames: later, images })))).toEqual(["VMs so far"]);
     const urls = { v6: "wss://a/frames", v4: "wss://b/frames" };
-    expect(labels(pagesView(input({ link: linkStart(linkInit(), urls, T0 - 4000), frames: framesInit(), images })))).toEqual(["VMs so far", "Same page on Kitesurf"]);
+    expect(labels(pagesView(input({ link: linkStart(linkInit(), urls, T0 - 4000), frames: framesInit(), images })))).toEqual(["VMs so far"]);
   });
 
   it("the other side's time is the one on that side's tile", () => {

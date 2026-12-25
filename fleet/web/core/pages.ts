@@ -365,7 +365,8 @@ function zoomRows(side: Side, count: string, drawn: Mark | null, lastMs: number 
   }
   const total = drawn?.ms ?? lastMs;
   if (total !== null) ms(T.ZOOM_TOTAL, total);
-  if (otherMs !== null) ms(T.zoomOther(T.SIDE_NAMES[side === "fcvm" ? "kitesurf" : "fcvm"]), otherMs);
+  // beside this side's own total only: alone it would read as this picture's
+  if (total !== null && otherMs !== null) ms(T.zoomOther(T.SIDE_NAMES[side === "fcvm" ? "kitesurf" : "fcvm"]), otherMs);
   return rows;
 }
 
