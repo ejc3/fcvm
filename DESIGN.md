@@ -1186,13 +1186,22 @@ ip netns exec curl → br0 (10.0.2.1) → L2 forward → TAP → Guest (10.0.2.1
 - fd00::1 on the bridge serves as the VM's IPv6 gateway
 - Proxy NDP advertises the VM's IPv6 on the host's physical interface
 
+**Setup** makes the links, addresses, neighbours and routes with netlink requests from fcvm's own process, and
+the switches with writes under `/proc/sys`. What is inside the namespace is made in one visit by a thread that
+enters it. Three processes are left: `ip netns add`, `ip link add` for the veth pair, and the look for a host route
+to the address.
+
 **Cleanup** (on VM exit):
 1. Stop TCP proxy relays and wait for them, which closes their listeners and ends their connections (in-process, no external PIDs)
-2. Remove ip6tables MASQUERADE rule (scoped to vm_ipv6/128)
+2. Remove ip6tables MASQUERADE rule (scoped to vm_ipv6/128), when there is one
 3. Remove proxy NDP entry
-4. Remove host route (uses `dev` qualifier for parallel safety)
-5. Delete veth pair (auto-deletes peer)
-6. Delete namespace
+4. Delete the veth pair, which takes the VM's host route and the peer with it
+5. Delete the namespace's name
+
+Deleting a veth waits 25 to 40 ms for the kernel (two `rcu_barrier` calls). `fcvm snapshot run` exits after its last
+VM, so there step 4 removes only the route: the peer is in the namespace, and the kernel destroys the pair with the
+namespace once its last process is gone. In both cases nothing on the host names the address when its lease is given
+back. Steps 2 to 5 run beside the wait for the VMM's exit.
 
 **Characteristics**:
 - Requires root and global IPv6 on host
