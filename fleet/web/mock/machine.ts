@@ -22,12 +22,12 @@ const wave = (mid: number, swing: number, step: number) => Math.round((mid + swi
 
 export function mockMachines(m: MockMachinesInput): MachinesMsg {
   const hosts: MachineHost[] = [];
-  for (const [i, gpu] of m.gpuHosts.entries()) {
+  for (const gpu of m.gpuHosts) {
     // A host's key and readings stay its own when another host leaves the list.
     const step = m.step + 3 * (gpu.host - 1);
     hosts.push({
       key: `a${String(gpu.host - 1).padStart(11, "0")}`,
-      modes: [{ mode: "wall", vms: gpu.slots }, ...(m.phones > 0 && i === 0 ? [{ mode: "phones", vms: m.phones }] : [])],
+      modes: [{ mode: "wall", vms: gpu.slots }, ...(m.phones > 0 && gpu.host === 1 ? [{ mode: "phones", vms: m.phones }] : [])],
       instance_type: "g4dn.metal",
       cpu_model: "Intel Xeon Platinum 8259CL",
       cpus: 96,
