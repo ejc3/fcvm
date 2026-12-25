@@ -29,8 +29,18 @@ impl Drop for Snapshots {
     }
 }
 
-/// `fcvm snapshot create` of the VM at `pid`, with a failpoint when there is one.
+/// `fcvm snapshot create` of the VM at `pid` without a probe of the new snapshot, with a
+/// failpoint when there is one.
 fn create(
+    pid: u32,
+    tag: &str,
+    options: &[&str],
+    failpoint: Option<&str>,
+) -> tokio::process::Command {
+    command(pid, tag, &[&["--no-probe"], options].concat(), failpoint)
+}
+
+fn command(
     pid: u32,
     tag: &str,
     options: &[&str],
@@ -38,7 +48,7 @@ fn create(
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
     command
-        .args(["snapshot", "create", "--no-probe", "--pid"])
+        .args(["snapshot", "create", "--pid"])
         .args([&pid.to_string(), "--tag", tag])
         .args(options)
         .stdout(std::process::Stdio::piped())
@@ -313,6 +323,20 @@ async fn test_sleeps_over_the_parents_memory_keep_the_guests_memory() -> Result<
         );
         file = now;
     }
+    // A save that probes its write set maps the file it has just taken over, so nothing of the
+    // save may still hold it. It probes because its parent has no set to give it.
+    no_write_set(&snapshots().join(&player))?;
+    let (mut child, pid) = wake(&player, &format!("{clone}-probed")).await?;
+    let to = dir.path().display().to_string();
+    let options = ["--stop", "--memory-dir", &to, "--consume-parent"];
+    let output = command(pid, &player, &options, None).output().await?;
+    let log = stderr(&output);
+    assert!(output.status.success() && log.contains(IN_PLACE), "{log}");
+    assert!(
+        log.contains("recorded a provisional write set"),
+        "the probe did not finish: {log}"
+    );
+    let _ = child.wait().await;
     let (mut child, pid) = wake(&player, &format!("{clone}-last")).await?;
     let read = common::exec_in_container(pid, &[SUM]).await?;
     common::kill_process(pid).await;
@@ -321,6 +345,24 @@ async fn test_sleeps_over_the_parents_memory_keep_the_guests_memory() -> Result<
     assert!(
         (std::fs::metadata(&gold_file)?.ino(), digest(&gold_file)?) == gold_was,
         "a sleep wrote to the gold"
+    );
+    Ok(())
+}
+
+/// Mark the snapshot in `dir` as one that no clone records a write set for, and check that it has
+/// none.
+fn no_write_set(dir: &std::path::Path) -> Result<()> {
+    let config = dir.join("config.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    let memory = saved["memory_path"].as_str().context("no memory_path")?;
+    let set = fcvm::storage::write_set::Target::at_restore(dir, memory.as_ref(), &config)?;
+    std::fs::write(
+        format!("{}.unrecordable", set.sidecar().display()),
+        "a test\n",
+    )?;
+    anyhow::ensure!(
+        set.marked_unrecordable() && set.for_restore().is_none(),
+        "the parent has a write set"
     );
     Ok(())
 }

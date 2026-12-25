@@ -1546,11 +1546,11 @@ impl NetworkManager for RoutedNetwork {
                 link_left = false;
             }
         }
-        if link_left {
-            if let Err(e) = self.remove_host_route() {
-                warn!(error = %e, "host route cleanup failed, so the veth is deleted");
-                link_left = false;
-            }
+        // Also when the veth is deleted next, which takes the route with it: that can fail, and
+        // nothing records the route any more.
+        if let Err(e) = self.remove_host_route() {
+            warn!(error = %e, "host route cleanup failed, so the veth is deleted");
+            link_left = false;
         }
         if !link_left {
             self.delete_veth().await;
@@ -2798,6 +2798,18 @@ mod tests {
             hairpin_rule("up0", "2001:db8:2109::/64").join(" "),
             "-i up0 -o up0 -d 2001:db8:2109::/64 -j REJECT --reject-with icmp6-addr-unreachable"
         );
+    }
+
+    /// The host's route goes on every way through cleanup: a veth whose deletion fails keeps
+    /// its route, and nothing records it any more.
+    #[test]
+    fn cleanup_removes_the_route_whether_or_not_it_leaves_the_veth() {
+        let source = include_str!("routed.rs");
+        let cleanup = &source[source.find("    async fn cleanup(&mut self)").unwrap()..];
+        // At the function's own indentation, so under no condition.
+        let route = "\n        if let Err(e) = self.remove_host_route() {";
+        let route = cleanup.find(route).expect("the route goes unconditionally");
+        assert!(route < cleanup.find("self.delete_veth().await").unwrap());
     }
 
     /// Cleanup leaves the veth to the kernel only in a process that said it exits next. Its

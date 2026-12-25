@@ -189,6 +189,12 @@ impl InPlace {
         )?;
         // Nothing to do on a tmpfs. Elsewhere the snapshot's name must not outlive its bytes.
         self.file.sync_data().context("flushing the memory file")?;
+        // The file's new name too: the snapshot is published by it, and the parent is lost.
+        if let Some(dir) = next.parent().filter(|dir| !is_lost_at_a_reboot(dir)) {
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .context("flushing the memory file's new name")?;
+        }
         Ok((
             Written {
                 bytes: own.iter().map(|(_, len)| len).sum(),
@@ -353,15 +359,17 @@ mod tests {
         for (function, steps) in [
             (
                 "pub fn write<T>(",
-                [
+                &[
                     "File::create_new(&mark)",
                     "take_the_file(&self.parent",
                     ".write_all_at(bytes, *at)",
-                ],
+                    "self.file.sync_data()",
+                    "flushing the memory file's new name",
+                ][..],
             ),
             (
                 "fn take_the_file(",
-                [
+                &[
                     "dir.sync_all()",
                     "failpoint::hit(\"snapshot.in_place.marked\")",
                     "std::fs::rename(file, next)",
@@ -369,7 +377,11 @@ mod tests {
             ),
         ] {
             let body = &source[source.find(function).unwrap()..];
-            let order = steps.map(|step| body.find(step).unwrap_or_else(|| panic!("no {step}")));
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let order: Vec<_> = steps
+                .iter()
+                .map(|step| body.find(step).unwrap_or_else(|| panic!("no {step}")))
+                .collect();
             assert!(order.is_sorted(), "{function}: {order:?}");
         }
     }

@@ -601,13 +601,14 @@ def expected_after_catch(p):
 
 
 async def cmd_cycles(a):
+    # a player lives all its lives in one arm, so its VM is woken, saved and torn down by one build
+    arms = parse_arms(a.arm)
+    require_a_player_per_arm(a.players, arms)
     prefix = host_prefix()
     host = Host(a.out, a.players, prefix)
     await host.start()
     sink = f"[{host_ipv6(prefix)}]:{SINK_PORT}"
     rec = open(os.path.join(a.out, "cycles.jsonl"), "a")
-    # a player lives all its lives in one arm, so its VM is woken, saved and torn down by one build
-    arms = parse_arms(a.arm)
     env = [dict(ENV, **arms[k % len(arms)][1]) for k in range(a.players)]
     for p in host.players:
         b = await p.boot(env[p.k])
@@ -918,6 +919,13 @@ def parse_arms(specs):
         name, _, kv = spec.partition("=")
         arms.append((name, dict(x.split("=", 1) for x in kv.split(",") if x)))
     return arms
+
+
+def require_a_player_per_arm(players, arms):
+    """In `cycles` a player lives in one arm, so an arm past the last player would never run."""
+    left_out = [name for name, _ in arms[players:]]
+    if left_out:
+        raise SystemExit(f"{players} players leave out the arms {', '.join(left_out)}: give --players {len(arms)} or more")
 
 
 def burst_arm(trial, arms):

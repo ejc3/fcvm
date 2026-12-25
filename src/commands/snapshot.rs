@@ -2209,10 +2209,22 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// `--full` asks for a memory file of the snapshot's own, and `--memory-dir --consume-parent`
+/// for the parent's.
+fn refuse_a_whole_file_over_the_parents(args: &SnapshotCreateArgs) -> Result<()> {
+    anyhow::ensure!(
+        !(args.full && args.consume_parent && args.memory_dir.is_some()),
+        "--full writes a new memory file, and --consume-parent with --memory-dir writes over the \
+         parent's: give one of --full and --memory-dir"
+    );
+    Ok(())
+}
+
 /// `snapshot create --stop`: the snapshot with the source left paused, then the source's
 /// fcvm stopped, also when the snapshot failed. The fcvm process is pinned with a pidfd
 /// before the snapshot, so the signals reach that process and never one that reused its PID.
 async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
+    refuse_a_whole_file_over_the_parents(&args)?;
     let state_manager = StateManager::new(paths::state_dir());
     let vm_state = load_snapshot_create_target(&state_manager, &args)
         .await
@@ -2575,7 +2587,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     // generation lock held exclusively nothing else can begin to. What the new snapshot
     // inherits is read now, because it is bound to the file as it is.
     let taken_over = args.consume_parent && args.memory_dir.is_some();
-    let (_sole_reader, consumed_set) = if taken_over {
+    let (sole_reader_proof, consumed_set) = if taken_over {
         let sole = parent_to_take_over(
             &vm_state,
             parent_dir.as_deref(),
@@ -2707,7 +2719,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         snapshot_config.clone(),
                         &vm_disk_path,
                         vsock_socket_path,
-                        parent_memory(parent_dir.as_deref(), &args, _sole_reader.is_some()),
+                        parent_memory(parent_dir.as_deref(), &args, sole_reader_proof.is_some()),
                         vm_state.confinement.is_some(),
                         inode_tables,
                         if args.stop {
@@ -2923,6 +2935,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             &snapshot_name,
         );
 
+    // The parent's file may be the new snapshot's now, and its probe below marks it in use.
+    drop(sole_reader_proof);
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
     drop(_generation_locks);
@@ -10997,6 +11011,21 @@ mod tests {
         ensure_sole_reader(pid, &parent).await.unwrap();
     }
 
+    /// The probe's memory server marks the new snapshot's memory file in use, which waits for
+    /// the create's exclusive proof when the file was the parent's.
+    #[test]
+    fn a_create_gives_up_its_proof_before_it_probes() {
+        let source = include_str!("snapshot.rs");
+        let create = &source[source.find("async fn cmd_snapshot_create(").unwrap()..];
+        let order = [
+            "drop(sole_reader_proof);",
+            "drop(_generation_locks);",
+            "record_write_set_by_probe(",
+        ]
+        .map(|step| create.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
     /// The parent's memory file is taken over from the VM that alone reads it, and not while
     /// another command holds the parent's generation, nor from a clone of a separate serve.
     #[test]
@@ -11952,6 +11981,25 @@ mod tests {
             base(&["--full", "--stop", "--consume-parent"]),
             [ParentMemory::Consumed(parent); 2]
         );
+        let refused = |options: &[&str]| {
+            let argv = ["fcvm", "snapshot", "create", "vm", "--stop"];
+            let argv = argv.iter().chain(options);
+            let crate::cli::Commands::Snapshot(args) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().cmd
+            else {
+                panic!("not a snapshot command");
+            };
+            let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
+                panic!("not a create");
+            };
+            refuse_a_whole_file_over_the_parents(&args).is_err()
+        };
+        assert!(refused(
+            &[&dir[..], &["--full", "--consume-parent"]].concat()
+        ));
+        assert!(!refused(&[&dir[..], &["--consume-parent"]].concat()));
+        assert!(!refused(&[&dir[..], &["--full"]].concat()));
+        assert!(!refused(&["--full", "--consume-parent"]));
         for refused in [
             &["--stop", "--consume-parent"][..],
             &["--full", "--consume-parent"],

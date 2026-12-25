@@ -2503,7 +2503,7 @@ pub struct SnapshotCreateArgs {
     /// new one is written, the parent stays as it was, and the log says why: a parent whose
     /// memory file is not in the directory or that anything else reads, a VM served by a memory
     /// server, one with a balloon or on huge pages, and a Firecracker that does not say `mem-map`
-    /// in its version.
+    /// in its version. `--full` asks for a new file, so it is refused with these two.
     #[arg(long, requires_all = ["stop", "whole_memory"], conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub consume_parent: bool,
 
