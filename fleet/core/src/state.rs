@@ -839,6 +839,10 @@ pub struct Fleet {
     /// (`Event::StartsBoot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_boot: Option<StartsBoot>,
+    /// The instance `starts_boot` is about, where one was named: another starts over. No page
+    /// is told it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_boot_instance: Option<String>,
     /// The starts a second the last Starts host said it is set to, kept so a page can say
     /// what the next one will do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1121,6 +1125,7 @@ impl State {
                 starts_viewers: Default::default(),
                 starts_demand: StartsDemand::default(),
                 starts_boot: None,
+                starts_boot_instance: None,
                 starts_machine_rate: None,
                 starts_shortage: None,
                 warming: Default::default(),

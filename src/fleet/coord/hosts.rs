@@ -830,7 +830,7 @@ pub async fn run_from(
     // What the state was last told of a shortage of the Starts host.
     let mut told_shortage: Option<Vec<String>> = None;
     // None until this launcher has said anything: a stored record it did not make is replaced.
-    let mut told_boot: Option<Option<StartsStep>> = None;
+    let mut told_boot: Option<(Option<StartsStep>, Option<String>)> = None;
     // Every host whose agent said hello in this process, with when a list last named it (or
     // the hello, if later): kept while lists name it, so one hello is enough, and dropped once
     // no list has named it for the agent deadline (hellos of other groups' hosts included).
@@ -1366,21 +1366,30 @@ pub async fn run_from(
                 told_shortage = now_short;
             }
             // How far EC2 has got with it, for the page to say while the GPU hosts stand in.
-            if errors.is_empty() {
-                let states = || listed.iter().flatten().flatten().map(|h| h.state.as_str());
-                let step = if want == 0 {
-                    None
-                } else if states().any(|s| s == "running") {
-                    Some(StartsStep::Booted)
-                } else if !recent.is_empty() || states().any(|s| s == "pending") {
-                    Some(StartsStep::InstancePending)
-                } else {
-                    None
+            // Whatever else went wrong: a host that is gone must not be timed on. Only a
+            // region that was not listed leaves it unknown.
+            let host_in = |state: &str| {
+                let mut hosts = listed.iter().flatten().flatten();
+                hosts.find(|h| h.state == state).map(|h| h.id.clone())
+            };
+            let boot = if want == 0 {
+                Some((None, None))
+            } else if let Some(id) = host_in("running") {
+                Some((Some(StartsStep::Booted), Some(id)))
+            } else if let Some(id) = host_in("pending").or_else(|| recent.keys().next().cloned()) {
+                Some((Some(StartsStep::InstancePending), Some(id)))
+            } else {
+                listed.iter().all(Option::is_some).then_some((None, None))
+            };
+            if boot.is_some() && boot != told_boot {
+                let (step, instance) = boot.clone().unwrap_or_default();
+                let event = Event::StartsBoot {
+                    at: 0,
+                    step,
+                    instance,
                 };
-                if Some(step) != told_boot {
-                    handle.send(Event::StartsBoot { at: 0, step }).await;
-                    told_boot = Some(step);
-                }
+                handle.send(event).await;
+                told_boot = boot;
             }
         }
         if !errors.is_empty() {
@@ -4420,6 +4429,50 @@ mod tests {
         let gpu = DeadlineRun::start(Arc::new(FakeHosts::default()), "awake");
         gpu.until(30).await;
         assert!(gpu.boots.lock().unwrap().is_empty());
+    }
+
+    /// The Starts host goes and EC2 gives no other: the boot is over, so a later one is not
+    /// timed from it, though the pass has errors to report.
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_starts_host_ends_the_boot_though_no_other_can_be_launched() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        *fake.fail_launch.lock().unwrap() = Some("no rate for this type".into());
+        fake.hosts.lock().unwrap().get_mut("r").unwrap().clear();
+        r.until(200).await;
+        assert_eq!(r.boots.lock().unwrap().last(), Some(&None));
+    }
+
+    /// Another instance in the host's place is told, though it is as far along as the last.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_starts_host_is_told_as_a_new_one() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        let before = r.boots.lock().unwrap().len();
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.id = "i-another".into();
+        }
+        r.until(150).await;
+        assert_eq!(
+            r.boots.lock().unwrap()[before..],
+            [Some(StartsStep::Booted)]
+        );
     }
 
     fn counts(v: &[(&str, usize)]) -> BTreeMap<String, usize> {

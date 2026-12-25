@@ -518,9 +518,16 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             });
             None
         }
-        Event::StartsBoot { step, .. } => {
+        Event::StartsBoot { step, instance, .. } => {
+            let mut hosts = state.fleet.starts_hosts.values();
+            let serving = hosts
+                .any(|h| h.starts_url.is_some() && instance.as_ref().is_none_or(|i| *i == h.name));
             match step {
-                Some(step) => starts_boot(&mut state.fleet, *step, at),
+                // The launcher still sees it running once it serves: that boot is over.
+                Some(step) if !serving => {
+                    starts_boot(&mut state.fleet, instance.as_deref(), *step, at)
+                }
+                Some(_) => {}
                 None => state.fleet.starts_boot = None,
             }
             None
@@ -642,7 +649,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                                 .fleet
                                 .starts_hosts
                                 .insert(host.clone(), Host::new(host, arch, Vec::new(), 0, at));
-                            starts_boot(&mut state.fleet, StartsStep::AgentConnected, at);
+                            let step = StartsStep::AgentConnected;
+                            starts_boot(&mut state.fleet, Some(host), step, at);
                             return None;
                         }
                         state.fleet.starts_hosts.remove(host);
@@ -749,8 +757,11 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     v4_port,
                     rate,
                 } => {
-                    if state.fleet.starts_hosts.contains_key(host) && rate.is_some() {
-                        state.fleet.starts_machine_rate = *rate;
+                    if state.fleet.starts_hosts.contains_key(host) {
+                        state.fleet.starts_boot = None;
+                        if rate.is_some() {
+                            state.fleet.starts_machine_rate = *rate;
+                        }
                     }
                     if let Some(h) = starts_host(&mut state.fleet, host) {
                         h.starts_rate = *rate;
@@ -2085,8 +2096,18 @@ fn tick(state: &mut State, at: u64) {
     }
 }
 
-/// The Starts host has got as far as `step`; a step already passed is not taken back.
-fn starts_boot(f: &mut Fleet, step: StartsStep, at: u64) {
+/// The Starts host `instance` has got as far as `step`. A step it has passed is not taken back;
+/// another instance in its place starts over.
+fn starts_boot(f: &mut Fleet, instance: Option<&str>, step: StartsStep, at: u64) {
+    if let Some(i) = instance {
+        if f.starts_boot_instance
+            .as_deref()
+            .is_some_and(|was| was != i)
+        {
+            f.starts_boot = None;
+        }
+        f.starts_boot_instance = Some(i.to_string());
+    }
     let boot = f.starts_boot.get_or_insert(StartsBoot { since: at, step });
     boot.step = boot.step.max(step);
 }

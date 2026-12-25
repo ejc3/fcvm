@@ -155,6 +155,9 @@ pub enum Event {
     StartsBoot {
         at: u64,
         step: Option<crate::state::StartsStep>,
+        /// The instance that step is about.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
     },
     /// A launch's or an aggregator's DNS names were minted; the coordinator's subzone
     /// answers them from the state this event is applied to.

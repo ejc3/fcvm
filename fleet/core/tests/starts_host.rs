@@ -312,7 +312,11 @@ fn the_view_says_whether_the_coordinator_has_a_starts_class() {
 #[test]
 fn the_view_says_how_far_the_starts_host_has_got_and_at_what_rate() {
     use fleet_core::state::StartsStep;
-    let boot = |at, step| Event::StartsBoot { at, step };
+    let boot = |at, step| Event::StartsBoot {
+        at,
+        step,
+        instance: None,
+    };
     let shown = |s: &State| serde_json::to_value(view(s)).unwrap();
     let serve = |at, host: &str, rate: Option<u32>| {
         let mut msg = json!({"type": "starts", "stream_url": format!("ws://{host}/starts/v1")});
@@ -346,6 +350,10 @@ fn the_view_says_how_far_the_starts_host_has_got_and_at_what_rate() {
     assert_eq!(shown(&s)["fleet"]["starts_boot"]["step"], "agent_connected");
     let s = apply(s, &serve(T + 120_000, "s1", Some(1050)));
     assert_eq!(shown(&s)["fleet"]["starts_machine_rate"], json!(1050));
+    // It serves: the boot is over, and the launcher saying it still runs starts no other.
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
+    let s = apply(s, &boot(T + 121_000, Some(StartsStep::Booted)));
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
 
     let gone = apply(
         s,
@@ -357,4 +365,26 @@ fn the_view_says_how_far_the_starts_host_has_got_and_at_what_rate() {
     assert!(shown(&gone)["fleet"].get("starts_boot").is_none());
     // Kept, for what the next one will do.
     assert_eq!(shown(&gone)["fleet"]["starts_machine_rate"], json!(1050));
+}
+
+/// A replacement is timed from itself, not from the host before it; one host's steps never go
+/// back.
+#[test]
+fn a_replaced_starts_host_starts_over() {
+    use fleet_core::state::StartsStep;
+    let boot = |at, id: &str, step| -> Event {
+        serde_json::from_value(
+            json!({"type": "starts_boot", "at": at, "step": step, "instance": id}),
+        )
+        .unwrap()
+    };
+    let shown = |s: &State| serde_json::to_value(view(s)).unwrap()["fleet"]["starts_boot"].clone();
+    let s = apply(watched_wall(), &boot(T + 90_000, "i-a", StartsStep::Booted));
+    let s = apply(s, &boot(T + 95_000, "i-a", StartsStep::InstancePending));
+    assert_eq!(shown(&s), json!({"since": T + 90_000, "step": "booted"}));
+    let s = apply(s, &boot(T + 200_000, "i-b", StartsStep::InstancePending));
+    assert_eq!(
+        shown(&s),
+        json!({"since": T + 200_000, "step": "instance_pending"})
+    );
 }
