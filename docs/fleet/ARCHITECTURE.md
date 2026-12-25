@@ -2417,11 +2417,23 @@ machines those K serve: N / K machines per CPU.
   is not started). The gold's scope is made under `<unit>/potato` (`FCVM_CGROUP_PARENT`), and
   a player's VM has no scope: its processes stay in `tools`, because moving a process between
   cgroups waits for the kernel, 10 to 20 ms a move. So the players' VMMs, the restores and the `fcvm snapshot create`
-  commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them, and they
-  are not reserved: the wall's and the phones' VMs are not pinned and may run there too. The
-  agent's own task, which reads reports and starts the commands, is outside the cpuset.
+  commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them. The agent's
+  own task, which reads reports and starts the commands, is outside the cpuset.
   A host where any step fails (no delegation, no cpuset controller, fewer than K CPUs)
   keeps the ledger alone and says `confined: false`; the page then says "CPU slots".
+- **The ring's cores are kept free of the host's other work.** A busy hardware thread slows
+  the other one of its core, and on a g4dn.metal the eight highest-numbered CPUs (88 to 95)
+  are the second threads of the cores whose first threads are 40 to 47. So where the ring is
+  confined, the agent takes the K CPUs and every other thread of their cores
+  (`/sys/devices/system/cpu/cpu<n>/topology/thread_siblings_list`) out of its own CPU
+  affinity before it starts anything (`keep_off_the_ring`, `src/fleet/agent/mod.rs`). What
+  it starts afterwards inherits that: the wall's, phones', Minecraft and Starts commands and
+  their VMs, wherever their cgroups are. A ring command joins the ring's cpuset, which
+  allows none of the inherited CPUs, so Linux gives it the K. A g4dn.metal keeps 80 CPUs
+  for everything else. A host with no ring is unchanged, a host that runs only Starts among
+  them. Where the ring is not confined, a core cannot be read, or fewer CPUs than K would be
+  left, nothing moves and the log says why. Processes the agent did not start (systemd's
+  other units) and kernel threads are not moved.
 - **What is measured.** Each catch's report carries the agent's count at that moment:
   machines not asleep, the most there were since the catch before, the ring's players
   asleep, the lead, the slowest wake in the window, which machine holds each CPU and in

@@ -635,10 +635,12 @@ fn status_rows(
 }
 
 /// Read every server once a second and send the host's status rows. The coordinator passes
-/// them to the pages that show Minecraft mode; nothing else depends on them.
+/// them to the pages that show Minecraft mode; nothing else depends on them. `host_cpus` is the
+/// machine's CPU count for the report.
 async fn status_loop(
     places: Vec<Place>,
     board: Board,
+    host_cpus: Option<u32>,
     out: mpsc::UnboundedSender<AgentMsg>,
     http: reqwest::Client,
     stop: watch::Receiver<bool>,
@@ -646,7 +648,7 @@ async fn status_loop(
     use futures_util::StreamExt;
     let mut tick = tokio::time::interval(STATUS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut machine = Machine::new(cfg.host_cpus);
+    let mut machine = Machine::new(host_cpus);
     // Whether the last report named a server: when the board then empties, one more report
     // says so (every row empty), and after that the host is silent.
     let mut reporting = false;
@@ -792,6 +794,7 @@ impl Minecraft {
         let status = tokio::spawn(status_loop(
             places.clone(),
             board.clone(),
+            cfg.host_cpus,
             out.clone(),
             http.clone(),
             stop.subscribe(),
