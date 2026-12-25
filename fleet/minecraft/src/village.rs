@@ -637,7 +637,7 @@ struct Lot {
     /// What stands there, in the order it was placed, with the ground it took the place of.
     built: Vec<Built>,
     done: bool,
-    /// The bots could not get there: it is never taken down.
+    /// The bots could not get there: passed over until nothing else is left to build.
     given_up: bool,
 }
 
@@ -882,6 +882,13 @@ impl Village {
         self.finished(plot);
         if let Some(l) = self.lots.iter_mut().find(|l| l.id == plot) {
             l.given_up = true;
+        }
+    }
+
+    /// Sites given up may be built on again.
+    pub fn forgive(&mut self) {
+        for l in &mut self.lots {
+            l.given_up = false;
         }
     }
 

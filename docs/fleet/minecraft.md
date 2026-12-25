@@ -92,7 +92,7 @@ fcvm's lockfile.
   ground up, each block against one that is there, from a column outside its footprint and
   within reach, so no bot stands inside a wall. A block the server refuses is tried three times
   and then left, and the job is gone over once more at its end. A site the bot cannot get to is
-  given up after three blocks in a row, and so is one the server has sent no chunk for. A site given up is not built on again. A tile
+  given up after three blocks in a row, and so is one the server has sent no chunk for. A site given up is passed over until nothing else is left to build. A tile
   keeps at most 24 builds: past that, or with no room left, the oldest is taken down, the ground
   it lay in (and any snow on it) put back, and another of its footprint built. A search for room
   that found none is not repeated until the map or the builds change, and then no sooner than a

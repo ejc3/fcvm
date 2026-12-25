@@ -306,6 +306,10 @@ impl Plans {
             if now < m.at + wait {
                 return None;
             }
+            // Nothing else to build for that long: what kept the bots from a site may be gone.
+            if now >= m.at + MISS_MAX_MS {
+                self.village.forgive();
+            }
         }
         let job = self.village.plan(grid, from, n, seed, reach);
         self.miss = job.is_none().then(|| Miss {
@@ -551,6 +555,25 @@ mod tests {
         assert!(!plans.village.is_done(a.job.plot));
         let next = plans.next_job(&g, (30, 30), 0, 3, false, 128, 0).unwrap();
         assert_eq!(next.job.plot, a.job.plot);
+    }
+
+    #[test]
+    fn sites_given_up_are_tried_again_when_nothing_else_is_left() {
+        let g = flat(16, "grass");
+        let mut plans = Plans::new(3);
+        let mut now = 0;
+        let mut given = Vec::new();
+        while let Some(d) = plans.next_job(&g, (8, 8), 0, now, false, 16, now) {
+            plans.village.given_up(d.job.plot);
+            given.push(d.job.plot);
+            now += 100_000;
+            assert!(given.len() < 100, "the same sites again and again");
+        }
+        // the search above missed at `now`
+        let mut ask = |t| plans.next_job(&g, (8, 8), 0, 1, false, 16, now + t);
+        assert!(ask(30_000).is_none());
+        let again = ask(61_000).expect("no site is tried again");
+        assert!(given.contains(&again.job.plot));
     }
 
     #[test]
