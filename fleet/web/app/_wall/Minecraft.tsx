@@ -695,10 +695,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
             {
               cells: f.cells,
               aspect: f.layout.cellW / f.layout.cellH,
-              socketOf: (c) => {
-                const url = read === null ? null : streamUrl({ frame_url: c.frame, frame_url_v4: c.frameV4 }, read.family);
-                return url === null ? null : { url, first: read!.first };
-              },
+              socketOf: read && ((c) => {
+                const url = streamUrl({ frame_url: c.frame, frame_url_v4: c.frameV4 }, read.family);
+                return url === null ? null : { url, first: read.first };
+              }),
               held: new Map(f.shown.map((n) => {
                 const t = tiles.peek(fieldKey(n));
                 return [n, t?.world ? { world: t.world, remap: t.remap } : null];

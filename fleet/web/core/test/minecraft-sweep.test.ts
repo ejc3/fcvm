@@ -4,7 +4,7 @@ import { fieldKey, type FieldCell } from "../minecraft-field.ts";
 
 const NOW = 1_000_000_000;
 const cell = (n: number, over: Partial<FieldCell> = {}): FieldCell => ({ n, slot: `mc-${n}`, id: fieldKey(n), frame: null, frameV4: null, phase: "running", tps: 20, players: 3, ageS: 3600, launchMs: 410, seenAt: null, ...over });
-const idle = (over: Partial<SweepNow> = {}): SweepNow => ({ reading: new Set(), held: new Set(), last: 0, began: 0, failedAt: 0, ...over });
+const idle = (over: Partial<SweepNow> = {}): SweepNow => ({ reading: new Set(), held: new Set(), last: 0, began: 0, failedAt: 0, readAt: 0, ...over });
 const read = (at: number): PictureState => ({ at, tried: at, failed: 0 });
 
 describe("whose world is read next", () => {
@@ -22,8 +22,9 @@ describe("whose world is read next", () => {
       pictures.set(turn.n, read(now));
       last = now;
     }
-    const all = cells.map((c) => c.n);
-    for (const round of [0, 1, 2]) expect(order.slice(round * 128, (round + 1) * 128)).toEqual(all);
+    const first = order.slice(0, 128);
+    expect([...first].sort((a, b) => a - b)).toEqual(cells.map((c) => c.n));
+    for (const round of [1, 2]) expect(order.slice(round * 128, (round + 1) * 128)).toEqual(first);
     // the first round as fast as the sockets allow, the later ones over a minute
     expect(began[127]! - began[0]!).toBe(0);
     expect(SWEEP_ROUND_MS / 128).toBeGreaterThan(SWEEP_MIN_GAP_MS);
@@ -31,32 +32,32 @@ describe("whose world is read next", () => {
   });
 
   /** 300 s of sweeping `count` servers, the first `bad` of which fail every read after `failMs`; a good read takes 100 ms. */
-  const sweep = (count: number, bad: number, failMs: number) => {
+  const sweep = (count: number, bad: number, failMs: number, frame = 16) => {
     const cells = Array.from({ length: count }, (_, i) => cell(i + 1));
     const pictures = new Map<number, PictureState>();
     const reading = new Map<number, number>();
     const [begun, came]: [{ n: number; t: number }[], { n: number; t: number }[]] = [[], []];
-    let [last, began, failedAt] = [0, 0, 0];
-    for (let t = 0; t < 300_000; t += 16) {
+    let [last, began, failedAt, readAt] = [0, 0, 0, 0];
+    for (let t = 0; t < 300_000; t += frame) {
       for (const [n, ends] of reading) {
         if (t < ends) continue;
         reading.delete(n);
         const p = pictures.get(n)!;
         if (n <= bad) [failedAt, p.failed] = [NOW + t, p.failed + 1];
         else pictures.set(n, read(NOW + t));
-        if (n > bad) came.push({ n, t });
+        if (n > bad) [readAt, came[came.length]] = [NOW + t, { n, t }];
       }
       if (reading.size >= SWEEP_SOCKETS) continue;
-      const turn = nextRead(cells, pictures, idle({ reading: new Set(reading.keys()), last, began, failedAt }), NOW + t);
+      const turn = nextRead(cells, pictures, idle({ reading: new Set(reading.keys()), last, began, failedAt, readAt }), NOW + t);
       if (turn === null || NOW + t < turn.at) continue;
       began = NOW + t;
       if (!turn.retry) last = began;
-      pictures.set(turn.n, { ...(pictures.get(turn.n) ?? { at: null, failed: 0 }), tried: NOW + t });
+      pictures.set(turn.n, { ...(pictures.get(turn.n) ?? { at: null, failed: 0 }), tried: NOW + t, ...(turn.retry ? {} : { failed: 0 }) });
       begun.push({ n: turn.n, t });
       reading.set(turn.n, t + (turn.n <= bad ? failMs : 100));
     }
     const late = (xs: { t: number }[]) => xs.filter((x) => x.t >= 240_000).length;
-    return { good: new Set(came.map((x) => x.n)).size, lastMinute: late(came), triedLastMinute: late(begun), firstTen: begun.filter((x) => x.t < 10_000).length };
+    return { good: new Set(came.map((x) => x.n)).size, lastMinute: late(came), triedLastMinute: late(begun), firstTen: begun.filter((x) => x.t < 10_000).length, firstPicture: came[0]?.t, triedOf: (n: number) => begun.filter((x) => x.n === n).length };
   };
 
   it("servers that cannot be read do not keep the others from being read, first or again, silent or refusing at once", () => {
@@ -67,8 +68,22 @@ describe("whose world is read next", () => {
         const s = sweep(512, bad, failMs);
         expect(s.good, `${bad} fail after ${failMs} ms`).toBe(512 - bad);
         expect(s.lastMinute, `${bad} fail after ${failMs} ms`).toBeGreaterThan(healthy.lastMinute * 0.9);
+        // a whole host's servers, one after another in number, do not come before all the rest
+        expect(s.firstPicture, `${bad} fail after ${failMs} ms`).toBeLessThan(1000);
       }
     }
+  });
+
+  it("a server that failed has its turn on a page that draws so slowly that another is always due", () => {
+    expect(sweep(512, 1, 30, 300).triedOf(1)).toBeGreaterThan(3);
+  });
+
+  it("counts a server's failures from its launch, which its age gives only to the second", () => {
+    // launched 1.9 s ago: "1 s old"
+    const one = cell(1, { ageS: 1 });
+    const tried = (ago: number) => new Map([[1, { at: null, tried: NOW - ago, failed: 1 }]]);
+    expect(nextRead([one], tried(1800), idle(), NOW)).toBeNull();
+    expect(nextRead([one], tried(2100), idle(), NOW)).toMatchObject({ n: 1, retry: false });
   });
 
   it("a host that refuses at once is asked a few times a second, not as fast as it refuses", () => {

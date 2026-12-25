@@ -34,6 +34,9 @@ export function retryAfterMs(failed: number): number {
   return failed === 0 ? 0 : Math.min(SWEEP_ROUND_MS, SWEEP_READ_MS * 2 ** (failed - 1));
 }
 
+/** Where server `n` comes among those never read: neighbours far apart, so a run of servers that cannot be read (one host's) does not come first. */
+const spread = (n: number) => Math.imul(n, 0x9e3779b1) >>> 0;
+
 /** What the page knows of one server's picture. */
 export interface PictureState {
   /** When its map was read (local ms); null before one was. */
@@ -67,24 +70,27 @@ export interface SweepNow {
   /** When the last read that was not a retry began, and when the last of any kind did. */
   last: number;
   began: number;
-  /** When a read last failed. */
+  /** When a read last failed, and when one last brought its map. */
   failedAt: number;
+  readAt: number;
 }
 
 /**
  * Whose turn it is: a server that came back from a reset or a fork since its picture was read,
  * or a moment ago, then one with no picture, then the one whose picture is oldest. A server whose
- * last read failed has a turn only when none of the others is due, so however many fail, and
- * however fast, the others are read as often as if they were alone.
+ * last read failed has a turn when none of the others is due, or when it has waited twice its
+ * time, so the others are read again as often as if they were alone. Their first pictures do
+ * wait for servers nobody knows to be silent yet: each of those holds a socket for SWEEP_READ_MS once.
  */
 export function nextRead(cells: readonly FieldCell[], pictures: ReadonlyMap<number, PictureState>, sweep: SweepNow, now: number): SweepTurn | null {
-  // reads that have failed since the server's present launch: a reset or a fork starts over
-  const failedOf = (c: FieldCell, p: PictureState | undefined) => (p === undefined || (c.ageS !== null && p.tried < now - c.ageS * 1000) ? 0 : p.failed);
+  // reads that have failed since the server's present launch: a reset or a fork starts over (its age is in whole seconds)
+  const failedOf = (c: FieldCell, p: PictureState | undefined) => (p === undefined || (c.ageS !== null && p.tried < now - (c.ageS + 1) * 1000) ? 0 : p.failed);
   let retries = 0;
   for (const n of sweep.reading) if ((pictures.get(n)?.failed ?? 0) > 0) retries++;
-  type Best = { n: number; rank: number; tried: number } | null;
+  type Best = { n: number; rank: number; tried: number; order: number } | null;
   let best = null as Best;
   let again = null as Best;
+  let overdue = false;
   for (const c of cells) {
     if (c.phase !== "running" || sweep.reading.has(c.n) || sweep.held.has(c.n)) continue;
     const p = pictures.get(c.n);
@@ -92,16 +98,20 @@ export function nextRead(cells: readonly FieldCell[], pictures: ReadonlyMap<numb
     const rank = pictureIsCurrent(c, at, now) ? 2 : at !== null || (c.ageS !== null && c.ageS < JUST_BACK_S) ? 0 : 1;
     const tried = p?.tried ?? 0;
     const failed = failedOf(c, p);
-    const over = failed > 0 ? again : best;
+    const order = spread(c.n);
     if (failed > 0 && (retries >= SWEEP_RETRIES || now - tried < retryAfterMs(failed))) continue;
-    if (over !== null && (rank > over.rank || (rank === over.rank && tried >= over.tried))) continue;
-    if (failed > 0) again = { n: c.n, rank, tried };
-    else best = { n: c.n, rank, tried };
+    if (failed > 0 && now - tried >= 2 * retryAfterMs(failed)) overdue = true;
+    const over = failed > 0 ? again : best;
+    if (over !== null && (rank - over.rank || tried - over.tried || order - over.order) >= 0) continue;
+    if (failed > 0) again = { n: c.n, rank, tried, order };
+    else best = { n: c.n, rank, tried, order };
   }
-  // just after a failed read the first reads and the retries keep apart, so a host that refuses is not asked in a tight loop
+  // just after a failed read the retries keep apart, and so do the first reads while none brings its map, so a host that refuses is not asked in a tight loop
   const soon = now - sweep.failedAt < 2 * SWEEP_MIN_GAP_MS ? Math.max(now, sweep.failedAt + SWEEP_MIN_GAP_MS, sweep.began + SWEEP_MIN_GAP_MS) : now;
-  const turn = best === null ? null : { n: best.n, at: best.rank < 2 ? soon : sweep.last + Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length), retry: false };
-  if (again === null || (turn !== null && turn.at <= now)) return turn;
+  const first = now - sweep.readAt < 1000 ? now : soon;
+  const turn = best === null ? null : { n: best.n, at: best.rank < 2 ? first : sweep.last + Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length), retry: false };
+  if (again === null || (turn !== null && turn.at <= now && !(overdue && soon <= now))) return turn;
+  if (overdue && soon <= now) return { n: again.n, at: soon, retry: true };
   return turn !== null && turn.at <= soon ? turn : { n: again.n, at: soon, retry: true };
 }
 

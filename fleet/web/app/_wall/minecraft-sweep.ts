@@ -41,8 +41,8 @@ export interface SweepInput {
   cells: readonly FieldCell[];
   /** A cell's width over its height. */
   aspect: number;
-  /** The view socket of a server, and what to send first; null while there is none to open. */
-  socketOf: (c: FieldCell) => { url: string; first: string } | null;
+  /** The view socket of a server, and what to send first; null for one without an address. Null itself while the page can open none. */
+  socketOf: ((c: FieldCell) => { url: string; first: string } | null) | null;
   /** The servers in the 3D tiles, by number, with the world each tile holds. */
   held: ReadonlyMap<number, { world: McWorld; remap: Uint8Array | null } | null>;
 }
@@ -61,10 +61,11 @@ const HELD_EVERY_MS = 2000;
 export class McSweep {
   private pictures = new Map<number, Picture>();
   private reading = new Map<number, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>();
-  /** When the last read that was not a retry began, when the last of any kind did, and when a read last failed. */
+  /** When the last read that was not a retry began, when the last of any kind did, when a read last failed, and when one last brought its map. */
   private last = 0;
   private began = 0;
   private failedAt = 0;
+  private mapAt = 0;
   private full = document.createElement("canvas");
   private pixels: Uint8ClampedArray | undefined;
   /** The world the servers start from, as the worlds read so far agree, and its picture whole. */
@@ -98,15 +99,16 @@ export class McSweep {
       this.draw(p);
       left--;
     }
-    if (this.reading.size >= SWEEP_SOCKETS) return;
-    const turn = nextRead(inp.cells, this.pictures, { reading: new Set(this.reading.keys()), held: new Set(inp.held.keys()), last: this.last, began: this.began, failedAt: this.failedAt }, now);
+    if (inp.socketOf === null || this.reading.size >= SWEEP_SOCKETS) return;
+    const turn = nextRead(inp.cells, this.pictures, { reading: new Set(this.reading.keys()), held: new Set(inp.held.keys()), last: this.last, began: this.began, failedAt: this.failedAt, readAt: this.mapAt }, now);
     if (turn === null || now < turn.at) return;
     const c = inp.cells.find((x) => x.n === turn.n)!;
     const socket = inp.socketOf(c);
     this.began = now;
     if (!turn.retry) this.last = now;
-    const p = this.pictures.get(c.n);
-    this.pictures.set(c.n, { ...(p ?? NOT_READ), tried: now });
+    const p = this.pictures.get(c.n) ?? NOT_READ;
+    // what is not a retry starts the count over: the failures before it were of an earlier launch
+    this.pictures.set(c.n, { ...p, tried: now, failed: turn.retry ? p.failed : 0 });
     if (socket !== null) this.read(c.n, socket.url, socket.first, upMsOf(c));
     else this.fail(c.n);
   }
@@ -150,7 +152,8 @@ export class McSweep {
         this.stats.workMs += performance.now() - from;
         if (m?.type === "hello") remap = remapOf(m.materials);
         if (m?.type !== "map") return;
-        this.take(n, worldFromMap(m), remap, performance.timeOrigin + performance.now(), upMs);
+        this.mapAt = performance.timeOrigin + performance.now();
+        this.take(n, worldFromMap(m), remap, this.mapAt, upMs);
         done(true);
       } catch {
         done(false);
