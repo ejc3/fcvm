@@ -846,7 +846,7 @@ export interface StartsWaitInput {
   hasState: boolean;
   /** The coordinator's reason for no live video here (`noVideo`); null with a place, or before the check. */
   noVideo: NoVideo | null;
-  /** The admission asks for the human check and the page has no direct token yet. */
+  /** The admission asks for the human check first. */
   verifyNeeded: boolean;
 }
 

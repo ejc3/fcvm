@@ -197,7 +197,7 @@ export function Starts({
     connected: fleetState?.connection === "open",
     hasState: fleetState?.accepted != null,
     noVideo: fleetState === null ? null : noVideo(fleetState),
-    verifyNeeded: fleetAdmission?.verify === true && directToken === null,
+    verifyNeeded: fleetAdmission?.verify === true,
   });
   // A page of the fleet with no stream URL has nothing to connect to: its overlay says why,
   // and the board offers no control (Pause, inspecting a flap, painting, key shortcuts).
