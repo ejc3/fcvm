@@ -62,12 +62,15 @@ function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
   return `Solari ${sceneLabel}: each changed flap runs a microVM.`;
 }
 
-function modeSummary(mode: StartsSubMode): string {
+function modeSummary(mode: StartsSubMode, everyFlap: boolean): string {
   if (mode === "ping") {
     return "Each card launches a fresh microVM, verifies an HMAC-SHA256 PONG over vsock, flips at its measured timestamp, then tears down.";
   }
   if (mode === "remember") {
     return "Each card restores its snapshot, proves its prior color and SHA-256 chain on a new PID, mutates to the next generation, and snapshots back to storage.";
+  }
+  if (everyFlap) {
+    return "Every flap changes from one picture to the next, and every change is a microVM that started and answered, so the board runs at the machine's full start rate.";
   }
   return "Only tiles that change between animation frames launch microVMs. Unchanged flaps stay quiet while verified deltas snap into place.";
 }
@@ -842,7 +845,7 @@ export function Starts({
                 <div className="starts-show-controls">
                   <div className="starts-control-row spread">
                     <div className="starts-seg wrap" role="group" aria-label="Show scene" data-testid="starts-scenes">
-                      {SHOW_SCENES.map((s) => (
+                      {hud.scenes.map((s) => (
                         <button
                           key={s.key}
                           type="button"
@@ -1052,7 +1055,7 @@ export function Starts({
               <div className="starts-rail-overview">
                 <div className="starts-rail-section">
                   <h2 className="starts-rail-heading">How this mode works</h2>
-                  <p className="starts-note">{modeSummary(hud.mode)}</p>
+                  <p className="starts-note">{modeSummary(hud.mode, activeScene.everyFlap === true)}</p>
                 </div>
 
                 <div className="starts-rail-section starts-rail-wf">

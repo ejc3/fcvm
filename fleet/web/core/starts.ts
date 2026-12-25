@@ -25,7 +25,7 @@ import {
   type StreamFrame,
   type VmRecord,
 } from "./starts-proto.ts";
-import { FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
+import { FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
 export const DEFAULT_PLAYOUT_DELAY_MS = 300;
@@ -102,6 +102,8 @@ export interface PendingEvent {
 export interface StartsEngineState {
   mode: StartsSubMode;
   sceneId: number;
+  /** How many scenes the serving host says it draws; a page offers no scene beyond them. */
+  sceneCount: number;
   ramDiskMode: boolean;
   audioSyncActive: boolean;
   simulated: boolean;
@@ -205,6 +207,7 @@ export function createStartsState(): StartsEngineState {
   return {
     mode: "ping",
     sceneId: 0,
+    sceneCount: UNSTATED_SCENE_COUNT,
     ramDiskMode: false,
     audioSyncActive: false,
     simulated: false,
@@ -765,7 +768,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     lastSummarySec: s ? s.secUnix : null,
     lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,
-    scenes: SHOW_SCENES,
+    scenes: SHOW_SCENES.slice(0, state.sceneCount),
   };
 }
 

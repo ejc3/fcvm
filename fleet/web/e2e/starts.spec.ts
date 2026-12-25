@@ -166,7 +166,7 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   }
 
   // Mobile portrait (390x844): board stays upright (width > height), touch-action permits pan-y,
-  // and all 5 Show scene buttons fit inside 390px without clipping or sideways page scroll.
+  // and all 6 Show scene buttons fit inside 390px without clipping or sideways page scroll.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("starts-mode-show").click();
   await page.getByTestId("starts-scene-christmas").click();
@@ -189,11 +189,28 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   });
   expect(mobileReport.width).toBeGreaterThan(mobileReport.height);
   expect(mobileReport.touchAction).toContain("pan-y");
-  expect(mobileReport.sceneCount).toBe(5);
+  expect(mobileReport.sceneCount).toBe(6);
   expect(mobileReport.clippedCount).toBe(0);
   expect(mobileReport.scrollOverflow).toBe(false);
 
   expect(errors).toEqual([]);
+});
+
+test("on Full board every one of the 1,000 flaps keeps flipping, and the card says why", async ({ page }) => {
+  await page.goto("/?mode=starts&debug=1");
+  await page.getByTestId("starts-mode-show").click();
+  // Paint flips nothing of its own, so what flips after it is the Full board's.
+  await page.getByTestId("starts-scene-paint").click();
+  await page.getByTestId("starts-scene-full").click();
+  await expect.poll(() => page.evaluate(() => window.__starts!.hud().sceneId)).toBe(5);
+  await expect(page.getByTestId("starts-page")).toContainText("full start rate");
+
+  const last = () =>
+    page.evaluate(() => window.__starts!.client.state.tiles.map((t) => t.lastReceipt?.vmSeq ?? 0));
+  for (let round = 0; round < 3; round++) {
+    const since = Math.max(...(await last()));
+    await expect.poll(async () => (await last()).filter((seq) => seq > since).length, { timeout: 30_000 }).toBe(1000);
+  }
 });
 
 const WHOLE = { cut: false, clear: true, inside: true };

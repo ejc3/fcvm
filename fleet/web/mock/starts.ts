@@ -35,6 +35,8 @@ import {
   renderSceneFrame,
   SHOW_SCENES,
   type TileDelta,
+  UNSTATED_SCENE_COUNT,
+  waveOrder,
 } from "../core/starts-scenes.ts";
 
 interface LineageState {
@@ -106,6 +108,7 @@ export class MockStarts {
 
   /** `clockSkewMs` and `firstSeq` give a host a clock and sequence numbers of its own, as two hosts have. */
   private readonly ignoreChoices: boolean;
+  private readonly sceneCount: number;
 
   /**
    * `mode` and `sceneId` start a host somewhere other than Ping; `ignoreChoices` makes it deaf to a
@@ -119,9 +122,19 @@ export class MockStarts {
       mode = "ping",
       sceneId = 0,
       ignoreChoices = false,
-    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; ignoreChoices?: boolean } = {},
+      sceneCount = SHOW_SCENES.length,
+    }: {
+      clockSkewMs?: number;
+      firstSeq?: number;
+      mode?: StartsSubMode;
+      sceneId?: number;
+      ignoreChoices?: boolean;
+      /** How many scenes this host draws. At `UNSTATED_SCENE_COUNT` it is a host from before it said. */
+      sceneCount?: number;
+    } = {},
   ) {
     this.ignoreChoices = ignoreChoices;
+    this.sceneCount = sceneCount;
     this.epochBaseMs = Date.now() + clockSkewMs;
     this.seq = firstSeq;
     this.targetRate = Math.max(20, Math.min(2000, targetRate));
@@ -156,7 +169,7 @@ export class MockStarts {
     if (mode === "show") {
       this.mode = "show";
       this.sceneId = sceneId;
-      this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(sceneId, 0));
+      this.pendingDeltas = this.sceneDeltas(0);
     }
   }
 
@@ -264,6 +277,16 @@ export class MockStarts {
     });
   }
 
+  /** The flaps to start for the current scene's `step`: those that differ, or all of them along the wave. */
+  private sceneDeltas(step: number): TileDelta[] {
+    const target = renderSceneFrame(this.sceneId, step);
+    if (!SHOW_SCENES[this.sceneId]?.everyFlap) return diffBoardFrames(this.board, target);
+    return waveOrder().map((tile) => {
+      const o = tile * 4;
+      return { tile, r: target[o]!, g: target[o + 1]!, b: target[o + 2]!, glyph: target[o + 3]! };
+    });
+  }
+
   private broadcast(bytes: Uint8Array): void {
     for (const ws of this.clients) {
       if (ws.readyState === ws.OPEN && ws.bufferedAmount < 512 * 1024) {
@@ -288,6 +311,7 @@ export class MockStarts {
         t_client_ms: msg["t_client_ms"] ?? 0,
         t_coord_ms: this.coordNowMs(),
         audit: true,
+        ...(this.sceneCount > UNSTATED_SCENE_COUNT ? { scenes: this.sceneCount } : {}),
       });
       if (ws.readyState === ws.OPEN) ws.send(reply);
       return;
@@ -317,8 +341,7 @@ export class MockStarts {
           }
         } else if (m === "show") {
           this.sceneStep = 0;
-          const next = renderSceneFrame(this.sceneId, 0);
-          this.pendingDeltas = diffBoardFrames(this.board, next);
+          this.pendingDeltas = this.sceneDeltas(0);
           this.lastSceneAdvanceMs = this.coordNowMs();
         }
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
@@ -327,11 +350,10 @@ export class MockStarts {
     }
     if (type === "scene") {
       const id = Number(msg["scene_id"]);
-      if (Number.isInteger(id) && id >= 0 && id < SHOW_SCENES.length) {
+      if (Number.isInteger(id) && id >= 0 && id < this.sceneCount) {
         this.sceneId = id;
         this.sceneStep = 0;
-        const next = renderSceneFrame(this.sceneId, 0);
-        this.pendingDeltas = diffBoardFrames(this.board, next);
+        this.pendingDeltas = this.sceneDeltas(0);
         this.lastSceneAdvanceMs = this.coordNowMs();
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
       }
@@ -361,7 +383,10 @@ export class MockStarts {
         target.queuedColor = [r, g, b];
         target.nextStepAtMs = this.coordNowMs();
       } else if (typeof tileArg === "number" && tileArg >= 0 && tileArg < BOARD_TILES) {
-        this.pendingDeltas.push({ tile: tileArg, r, g, b, glyph });
+        const dab = { tile: tileArg, r, g, b, glyph };
+        // Behind a whole picture a colour would wait a second and be painted over at once.
+        if (this.mode === "show" && SHOW_SCENES[this.sceneId]?.everyFlap) this.pendingDeltas.unshift(dab);
+        else this.pendingDeltas.push(dab);
       }
     }
   }
@@ -503,13 +528,12 @@ export class MockStarts {
       // Show mode: delta-driven split-flap images & animations.
       const scene = SHOW_SCENES[this.sceneId] ?? SHOW_SCENES[0]!;
       if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
-        const frameIntervalMs = 1000 / scene.fps;
+        // A scene of every flap has its next picture ready as soon as this one runs low.
+        const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
         if (nowMs - this.lastSceneAdvanceMs >= frameIntervalMs) {
           this.sceneStep += 1;
           this.lastSceneAdvanceMs = nowMs;
-          const target = renderSceneFrame(this.sceneId, this.sceneStep);
-          const deltas = diffBoardFrames(this.board, target);
-          this.pendingDeltas.push(...deltas);
+          this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
         }
       }
       const batch = this.pendingDeltas.splice(0, perTick);

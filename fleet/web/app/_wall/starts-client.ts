@@ -24,6 +24,7 @@ import {
   type StreamFrame,
   type StartsHudSnapshot,
   type StartsSubMode,
+  UNSTATED_SCENE_COUNT,
 } from "../../core/index.ts";
 
 /** Derive the `/starts/v1` WebSocket URL from either a `/starts/v1` or `/live` URL pathname. */
@@ -74,6 +75,10 @@ interface Conn {
   entry: Entry;
   url: string;
   clock: Clock;
+  /** How many scenes this socket's host has said it draws. */
+  scenes: number;
+  /** A scene the viewer had, to ask this host for once it says it draws it. */
+  askScene: number | null;
   opened: boolean;
   ended: boolean;
   openTimer: ReturnType<typeof setTimeout> | null;
@@ -413,6 +418,8 @@ export class StartsClient {
       entry,
       url,
       clock: { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY },
+      scenes: UNSTATED_SCENE_COUNT,
+      askScene: null,
       opened: false,
       ended: false,
       openTimer: null,
@@ -493,6 +500,8 @@ export class StartsClient {
       const msg = JSON.parse(data) as Record<string, unknown>;
       if (msg["type"] === "sync_reply") {
         if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        if (typeof msg["scenes"] === "number") conn.scenes = msg["scenes"];
+        if (conn === this.serving) this.offerScenes(conn);
         this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
       } else if (msg["type"] === "audit") {
         conn.auditAsked.get(Number(msg["sec"]))?.(typeof msg["grant"] === "string" ? msg["grant"] : null);
@@ -500,6 +509,19 @@ export class StartsClient {
     } catch {
       // ignore malformed text frame
     }
+  }
+
+  /** Offer the serving host's scenes, and ask it for the one held back until it said. */
+  private offerScenes(conn: Conn): void {
+    const wanted = conn.askScene;
+    conn.askScene = null;
+    if (wanted !== null) {
+      if (wanted < conn.scenes) this.sendScene(wanted);
+      else this.state.holdIdentity = null;
+    }
+    if (this.state.sceneCount === conn.scenes) return;
+    this.state.sceneCount = conn.scenes;
+    this.emitHud();
   }
 
   // ---- the socket that serves, opened when none does ---------------------------
@@ -523,6 +545,7 @@ export class StartsClient {
       this.cancelAttempt();
       this.connected = true;
       this.state.connected = true;
+      this.state.sceneCount = conn.scenes;
       const moved = this.lastHost !== null && this.lastHost !== entry.host;
       if (this.hasConnectedOnce) markStartsReconnect(this.state);
       this.hasConnectedOnce = true;
@@ -744,12 +767,17 @@ export class StartsClient {
     this.state.connected = true;
     markStartsReconnect(this.state);
     rebaseStartsClock(this.state);
+    this.state.sceneCount = conn.scenes;
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
     // What the viewer chose is the page's, not the host's: tell the new host where they differ.
     if (prev.shown) {
       if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
-      if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
+      if (first.sceneId !== prev.sceneId) {
+        // A scene not every host draws waits for this one to say it does.
+        if (prev.sceneId < conn.scenes) this.sendScene(prev.sceneId);
+        else conn.askScene = prev.sceneId;
+      }
       if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
       if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
       if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {

@@ -11,7 +11,18 @@ export interface SplitFlapSceneInfo {
   /** Target frame advance rate in Hz (each changed tile launches one real microVM). */
   fps: number;
   hasMusic: boolean;
+  /** Every flap differs from the step before, so the host never waits between steps. */
+  everyFlap?: boolean;
 }
+
+/**
+ * The scenes (ids below this) a host draws when its `sync_reply` does not say how many it has
+ * (fleet/PROTOCOL.md, "Starts mode").
+ */
+export const UNSTATED_SCENE_COUNT = 5;
+
+/** The scene in which every flap changes at every step. */
+export const FULL_BOARD_SCENE = 5;
 
 export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
   {
@@ -53,6 +64,15 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     description: "Click or drag any tile to launch a VM that flips that pixel",
     fps: 0,
     hasMusic: false,
+  },
+  {
+    id: 5,
+    key: "full",
+    label: "Full board",
+    description: "Every flap changes, so every flap starts a microVM, as fast as the machine can",
+    fps: 1,
+    hasMusic: false,
+    everyFlap: true,
   },
 ];
 
@@ -139,6 +159,11 @@ const DEPARTURE_ROWS: readonly {
 /** Render deterministic frame `step` of scene `sceneId` into a fresh `40 * 25 * 4` buffer. */
 export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
   const buf = new Uint8Array(BOARD_TILES * 4);
+  if (sceneId === FULL_BOARD_SCENE) {
+    renderFullBoard(buf, step);
+    return buf;
+  }
+
   if (sceneId === 0) {
     // Solari Train Departures board (dark physical split-flap cards, aligned columns)
     fillBoard(buf, 18, 20, 25, 32);
@@ -394,4 +419,60 @@ export function rememberTileIndex(lineageIdx: number): number {
   const bx = 14 + col * 2;
   const by = 6 + row * 2;
   return by * BOARD_COLS + bx;
+}
+
+// The Full board: fleet/starts/src/scenes.rs, in the same integers.
+
+/** Its colours, one every 128 units of phase, all light enough for dark ink. */
+const WAVE_STOPS: readonly (readonly [number, number, number])[] = [
+  [60, 195, 190],
+  [85, 178, 235],
+  [140, 158, 245],
+  [195, 145, 230],
+  [232, 138, 182],
+  [242, 148, 120],
+  [228, 176, 82],
+  [152, 192, 106],
+];
+/** Its glyphs, by band. Even and odd steps use two sets with nothing in common. */
+const WAVE_GLYPHS = ["-=+*#*+=", "~:x%@%x:"] as const;
+
+/** A sine in integers: 1024 units to a turn and to the amplitude. */
+function wave(phase: number): number {
+  const p = phase & 1023;
+  const half = p & 511;
+  const v = (half * (512 - half)) >> 6;
+  return p < 512 ? v : -v;
+}
+
+/**
+ * Diagonal bands of colour travelling right and down, bent by two crossing waves and lit by a
+ * third. The bands move 72 units a step and the two waves shift them by less than 45, so a
+ * flap's colour never stands still.
+ */
+function renderFullBoard(buf: Uint8Array, step: number): void {
+  // 2^32 is a multiple of a turn, so wrapping does not jump.
+  const t = step & 1023;
+  for (let y = 0; y < BOARD_ROWS; y++) {
+    for (let x = 0; x < BOARD_COLS; x++) {
+      const p =
+        (x * 32 +
+          y * 16 -
+          t * 72 +
+          ((wave(x * 23 - y * 41 + t * 37) * 80) >> 10) +
+          ((wave(x * 9 + y * 47 - t * 53) * 50) >> 10)) &
+        1023;
+      const from = WAVE_STOPS[p >> 7]!;
+      const to = WAVE_STOPS[((p >> 7) + 1) & 7]!;
+      const light = 230 + ((wave(x * 29 - y * 31 - t * 29) * 26) >> 10);
+      const mix = (c: 0 | 1 | 2) => ((from[c] + (((to[c] - from[c]) * (p & 127)) >> 7)) * light) >> 8;
+      setCell(buf, x, y, mix(0), mix(1), mix(2), WAVE_GLYPHS[step & 1]!.charCodeAt(p >> 7));
+    }
+  }
+}
+
+/** Every flap, in the order the Full board's wave crosses the board. */
+export function waveOrder(): number[] {
+  const along = (t: number) => 2 * (t % BOARD_COLS) + Math.floor(t / BOARD_COLS);
+  return [...Array(BOARD_TILES).keys()].sort((a, b) => along(a) - along(b));
 }

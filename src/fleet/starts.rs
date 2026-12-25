@@ -28,7 +28,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
-    diff_board_frames, remember_tile_index, render_scene_frame, REMEMBER_COUNT,
+    diff_board_frames, remember_tile_index, render_scene_frame, wave_order, FULL_BOARD_SCENE,
+    REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
@@ -504,6 +505,9 @@ impl SharedEngine {
 
     /// Switch scene and advance `board_rev` only when `scene_id` actually changes.
     fn set_scene(&self, scene_id: u16) -> bool {
+        if scene_id >= SCENE_COUNT {
+            return false;
+        }
         let mut st = self.board_state.lock().unwrap();
         if st.scene_id == scene_id {
             return false;
@@ -1372,6 +1376,15 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
     }
 }
 
+/// A flap whose start has not come back.
+struct InFlight(Arc<Vec<AtomicBool>>, usize);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0[self.1].store(false, Ordering::Relaxed);
+    }
+}
+
 /// Per-session Show delta tracker so returning to Show (including Paint `scene_id == 4`) after
 /// visiting another mode discards stale queued deltas and recomputes fresh deltas against the
 /// current board, and unmet Paint deltas remain retryable (bounded to `MAX_PAINT_RETRIES`).
@@ -1383,6 +1396,8 @@ struct ShowSessionState {
     pending: VecDeque<TileTarget>,
     paint_desired: HashMap<u16, (TileTarget, u8)>,
     paint_in_flight: HashSet<u16>,
+    /// Full board: the flaps in flight.
+    flying: Arc<Vec<AtomicBool>>,
 }
 
 impl ShowSessionState {
@@ -1395,6 +1410,7 @@ impl ShowSessionState {
             pending: VecDeque::new(),
             paint_desired: HashMap::new(),
             paint_in_flight: HashSet::new(),
+            flying: Arc::new((0..BOARD_TILES).map(|_| AtomicBool::new(false)).collect()),
         }
     }
 
@@ -1464,6 +1480,37 @@ impl ShowSessionState {
         None
     }
 
+    /// Full board's next flap: the first queued one whose last start has come back. The flap is
+    /// busy until the returned guard is dropped. A busy one is passed over rather than waited
+    /// for, so that an older start cannot answer after a newer one and leave the older colour.
+    fn pop_wave(&mut self) -> Option<(TileTarget, InFlight)> {
+        let at = self.pending.iter().position(|p| !self.is_flying(p.tile))?;
+        let target = self.pending.remove(at)?;
+        let tile = usize::from(target.tile);
+        self.flying[tile].store(true, Ordering::Relaxed);
+        Some((target, InFlight(Arc::clone(&self.flying), tile)))
+    }
+
+    fn is_flying(&self, tile: u16) -> bool {
+        self.flying[usize::from(tile)].load(Ordering::Relaxed)
+    }
+
+    /// Queue Full board's frame for `show_step`, all its flaps in the order the wave crosses the
+    /// board. The diff of the other scenes would not do: the board lags what is in flight.
+    fn push_wave(&mut self) {
+        let frame = render_scene_frame(FULL_BOARD_SCENE, self.show_step);
+        for tile in wave_order() {
+            let o = usize::from(tile) * 4;
+            self.pending.push_back(TileTarget {
+                tile,
+                r: frame[o],
+                g: frame[o + 1],
+                b: frame[o + 2],
+                glyph: frame[o + 3],
+            });
+        }
+    }
+
     fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
@@ -1472,6 +1519,10 @@ impl ShowSessionState {
             self.pending.clear();
             self.paint_desired.clear();
             self.paint_in_flight.clear();
+            if scene_id == FULL_BOARD_SCENE {
+                self.push_wave();
+                return;
+            }
             let target_buf = render_scene_frame(scene_id, 0);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
@@ -1491,6 +1542,17 @@ impl ShowSessionState {
                 }
             }
             self.last_advance = Instant::now();
+        } else if scene_id == FULL_BOARD_SCENE {
+            // The next frame is queued before this one runs out, with no pause between frames.
+            let ready = self.pending.iter().filter(|p| !self.is_flying(p.tile));
+            if ready.count() < min_pending.max(1) {
+                // What is left of this frame is for busy flaps, and the next one has them.
+                let flying = Arc::clone(&self.flying);
+                self.pending
+                    .retain(|p| !flying[usize::from(p.tile)].load(Ordering::Relaxed));
+                self.show_step = self.show_step.wrapping_add(1);
+                self.push_wave();
+            }
         } else if scene_id != 4
             && self.pending.len() < min_pending
             && self.last_advance.elapsed() >= Duration::from_millis(200)
@@ -1621,6 +1683,7 @@ async fn run_launcher(
             }
             StartsMode::Show => {
                 let is_paint = scene_id == 4;
+                let full_board = scene_id == FULL_BOARD_SCENE;
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
                 let cur = engine.board_copy();
@@ -1636,6 +1699,9 @@ async fn run_launcher(
                     while let Some(t) = q.pop_front() {
                         if is_paint {
                             show_state.enqueue_paint(t);
+                        } else if full_board {
+                            // Behind a whole frame the color would be painted over at once.
+                            show_state.pending.push_front(t);
                         } else {
                             if show_state.pending.len() >= SHOW_PENDING_CAP {
                                 show_state.pending.pop_front();
@@ -1644,15 +1710,30 @@ async fn run_launcher(
                         }
                     }
                 }
-                let dispatch = show_state.pending.len().min(count as usize);
+                // Full board has a next flap whenever it has a slot, as Ping does.
+                let dispatch = if full_board {
+                    count as usize
+                } else {
+                    show_state.pending.len().min(count as usize)
+                };
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
                 for _ in 0..dispatch {
                     // Acquire credit BEFORE popping from `show_state.pending` so overloaded ticks
                     // leave remaining scene deltas queued instead of spawning waiting tasks.
-                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
-                    else {
+                    let slot = if full_board {
+                        acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await
+                    } else {
+                        try_acquire_store_permit(&cfg, &mut store_rr)
+                    };
+                    let Some((store_slot, permit)) = slot else {
                         break;
                     };
-                    let Some(target) = show_state.pop_next(is_paint) else {
+                    let next = if full_board {
+                        show_state.pop_wave().map(|(t, flying)| (t, Some(flying)))
+                    } else {
+                        show_state.pop_next(is_paint).map(|t| (t, None))
+                    };
+                    let Some((target, flying)) = next else {
                         drop(permit);
                         break;
                     };
@@ -1667,6 +1748,7 @@ async fn run_launcher(
                             nonce, armed,
                         )
                         .await;
+                        drop(flying);
                         if is_paint {
                             let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
                                 && (done.rec.flags & REC_FLAG_FAILED) == 0;
@@ -2587,6 +2669,8 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                     "t_coord_ms": unix_ms_now(),
                     // This host answers `audit`.
                     "audit": true,
+                    // It draws the scene ids below this.
+                    "scenes": SCENE_COUNT,
                 });
                 let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
             }
@@ -2612,7 +2696,8 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
             }
             Some("scene") => {
                 if let Some(id) = val.get("scene_id").and_then(|v| v.as_u64()) {
-                    engine.set_scene(id as u16);
+                    // An id this host has no picture for is left alone.
+                    engine.set_scene(u16::try_from(id).unwrap_or(u16::MAX));
                 }
             }
             Some("ram_disk") => {
@@ -5784,5 +5869,154 @@ exit 1
         drop(ok_ws);
         pub_server.abort();
         priv_server.abort();
+    }
+
+    /// A guest that answers each ping after `hold` of the test's clock.
+    async fn serve_slow_guest(listener: UnixListener, hold: Duration) {
+        let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9001)));
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                while stream.read_exact(&mut buf).await.is_ok() {
+                    let Ok(req) = GuestReq::decode(&buf) else {
+                        break;
+                    };
+                    tokio::time::sleep(hold).await;
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    if stream.write_all(&reply.encode()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// The records of `run` of the Full board launcher at `rate`, on 32 admission slots and a
+    /// guest that answers after 20 ms: 640 a second if a slot freed inside a tick waits for the
+    /// next one, 1,600 if it is used at once.
+    async fn full_board_records(rate: u32, run: Duration) -> Vec<CompletedVm> {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("guest.sock");
+        let server = tokio::spawn(serve_slow_guest(
+            UnixListener::bind(&sock).unwrap(),
+            Duration::from_millis(20),
+        ));
+        let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Show);
+        engine.set_scene(FULL_BOARD_SCENE);
+        let cfg = test_cfg(dir.path(), Some(sock), 32, 3_600_000);
+        let (tx, mut rx) = mpsc::channel(4096);
+        let launcher = tokio::spawn(run_launcher(engine, cfg, rate, false, tx));
+        let end = tokio::time::Instant::now() + run;
+        let mut got = Vec::new();
+        loop {
+            tokio::select! {
+                done = rx.recv() => got.push(done.expect("the launcher stays up")),
+                _ = tokio::time::sleep_until(end) => break,
+            }
+        }
+        launcher.abort();
+        server.abort();
+        got
+    }
+
+    async fn the_full_board_runs_at(rate: u32) {
+        let secs = 10u32;
+        let got = full_board_records(rate, Duration::from_secs(secs.into())).await;
+        assert!(got
+            .iter()
+            .all(|d| d.rec.flags & (REC_FLAG_VERIFIED_MAC | REC_FLAG_FAILED)
+                == REC_FLAG_VERIFIED_MAC));
+        let n = got.len() as u32;
+        let asked = rate * secs;
+        eprintln!("Full board at {rate}/s: {n} verified starts in {secs} s of the test's clock");
+        assert!(n >= asked - asked * 3 / 100, "{n} of {asked}");
+        assert!(n <= asked + rate / 20 + 1, "{n} of {asked}");
+        // Dispatch follows the wave, frame after frame.
+        let mut by_dispatch: Vec<(u32, u16)> =
+            got.iter().map(|d| (d.rec.vm_seq, d.rec.tile)).collect();
+        by_dispatch.sort_unstable();
+        let order = wave_order();
+        for (i, (_, tile)) in by_dispatch.iter().take(2 * BOARD_TILES).enumerate() {
+            assert_eq!(*tile, order[i % BOARD_TILES], "dispatch {i}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_full_board_reaches_the_rate_of_a_starts_host() {
+        the_full_board_runs_at(1_050).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_full_board_reaches_the_rate_beside_the_gpu_demos() {
+        the_full_board_runs_at(150).await;
+    }
+
+    /// A flap in flight is passed over, not waited for: a slower start of it would otherwise
+    /// answer after the newer one and leave the older colour on the board.
+    #[test]
+    fn a_flap_is_not_started_again_while_it_is_in_flight() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let order = wave_order();
+        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        let (first, flying) = s.pop_wave().unwrap();
+        assert_eq!(first.tile, order[0]);
+        let mut rest = Vec::new();
+        for _ in 1..BOARD_TILES {
+            let (t, _guard) = s.pop_wave().unwrap();
+            rest.push(t.tile);
+        }
+        assert_eq!(rest, order[1..]);
+        // The next frame is queued before this one runs out, and starts with the busy flap.
+        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        assert_eq!(s.pending.len(), BOARD_TILES);
+        let (next, _guard) = s.pop_wave().unwrap();
+        assert_eq!(next.tile, order[1], "the busy flap is passed over");
+        drop(flying);
+        let (again, _guard) = s.pop_wave().unwrap();
+        assert_eq!(again.tile, order[0]);
+    }
+
+    #[test]
+    fn the_other_scenes_still_step_at_most_every_200_ms() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        s.refresh(2, 1, &dark, 50);
+        s.pending.clear();
+        s.refresh(2, 1, &dark, 50);
+        assert!(s.pending.is_empty(), "stepped inside the floor");
+        s.last_advance = Instant::now() - Duration::from_millis(200);
+        let shown = render_scene_frame(1, 0);
+        s.refresh(2, 1, &shown, 50);
+        let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
+            .iter()
+            .map(|d| d.tile)
+            .collect();
+        assert!(!want.is_empty() && want.len() < BOARD_TILES);
+        assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_scene_is_refused_and_the_host_says_how_many_it_draws() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+        assert_eq!(reply["scenes"], 6);
+        for id in [3u64, 6, 65_535, 65_541] {
+            ws.send(WsMsg::Text(
+                serde_json::json!({"type": "scene", "scene_id": id})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        }
+        answer(&mut ws, serde_json::json!({"type": "sync", "id": 2})).await;
+        assert_eq!(engine.mode_scene_rev().1, 3, "only scene 3 was taken");
     }
 }

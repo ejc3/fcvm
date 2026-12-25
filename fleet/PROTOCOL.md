@@ -2158,6 +2158,26 @@ the last list that had a usable key, and posts one the demo refuses again after 
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
 
+#### Modes and scenes
+
+The board is one for every viewer of a host. A page sends `{"type": "mode", "mode": "ping" |
+"remember" | "show"}` and `{"type": "scene", "scene_id": <id>}`, and the stream's keyframes
+carry both. In Show a microVM starts for each flap a scene changes.
+
+| id | scene | its flaps |
+|----|-------|-----------|
+| 0 | Departures | those that differ between two frames, which follow each other at most every 200 ms |
+| 1 | Christmas | the same |
+| 2 | Firecracker | the same |
+| 3 | Fireworks | the same |
+| 4 | Paint | those a viewer paints |
+| 5 | Full board | all 1,000 at every frame, in the order the wave crosses the board, with no pause between frames, so Show runs at the host's full start rate. A flap is not started again while its last start is in flight |
+
+A host says how many scenes it draws, `"scenes": 6`, in every `sync_reply`; it draws the ids
+below that and ignores a `scene` message with any other. A `sync_reply` without `scenes` is from
+a host that draws 0 to 4, and a page offers a later scene only to a host that says it has it. A
+page from before Full board labels a board on scene 5 as Departures and draws it as it is.
+
 #### Content of an admitted socket
 
 What a page fetches over HTTP from a host it streams from belongs to its socket
