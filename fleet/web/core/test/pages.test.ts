@@ -472,6 +472,21 @@ describe("the overlay and the transforms", () => {
     expect(c.note).toBeNull();
   });
 
+  it("a refused Clear says why while the countdown runs", () => {
+    // a coordinator that still counts a clear toward the intervals
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    let s = asViewer(stateWith(st));
+    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "c1", name: "renders_clear", args: {} }, at: T0 });
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "c1", outcome: "refused", reason: "one change every 30 s", version: 1 }), at: T0 });
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change per visitor every 30 s.");
+  });
+
+  it("the countdown is never longer than the interval", () => {
+    // no clock sample yet, and this browser's clock is behind the coordinator's
+    const s = asViewer(stateWith(fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 + 90_000)] })));
+    expect(pagesView(input({ state: s })).controls!.note).toBe("One change per visitor every 30 s. You can change the pages again in 30 s.");
+  });
+
   it("another visitor's change that was too recent is said in plain words", () => {
     const s = stateWith(fleetWith(renders()));
     expect(pagesView(input({ state: reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 }) })).controls!.disabled).toBe(true); // pending
