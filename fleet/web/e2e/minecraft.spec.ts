@@ -717,8 +717,10 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
     expect(st.level).toBeGreaterThan(0);
     for (const slot of SLOTS) await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(/, reduced detail$/);
   }
-  // six draw calls a world
-  expect(st.calls).toBe(SLOTS.length * 6);
+  // a world is its sky, figures and shadows, and up to three draws for each of its sections that show
+  // (16 of them, and the one round a driven bot)
+  expect(st.calls).toBeGreaterThanOrEqual(SLOTS.length * 4);
+  expect(st.calls).toBeLessThanOrEqual(SLOTS.length * (3 + 17 * 3));
   // no two tiles look from the same place
   const eyes = Object.values(st.shots).map((s) => s.eye.map((v) => v.toFixed(1)).join());
   expect(new Set(eyes).size).toBe(SLOTS.length);

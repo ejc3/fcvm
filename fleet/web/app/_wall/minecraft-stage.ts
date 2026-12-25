@@ -15,13 +15,15 @@ import {
   labelsOf,
   MATERIAL_RGB01,
   MATERIALS,
+  McGait,
+  McMesher,
   BOT_DYES,
   onScreen,
   REBUILD_MIN_MS,
   RECENT_GLOW_MS,
   pixelScale,
-  sceneOf,
   scenePlayer,
+  shadowBox,
   stillShotOf,
   shotCue,
   type ShotCue,
@@ -141,6 +143,10 @@ export class McStage {
   private flights = new Map<string, Flight>();
   /** Per tile: when a copy landed there and whose camera it keeps for a moment. */
   private landed = new Map<string, { at: number; seed: number }>();
+  /** Per tile: its last blocks, so that a change is meshed only where it is. */
+  private meshers = new Map<string, McMesher>();
+  /** Per tile: where its players are between two messages. */
+  private gaits = new Map<string, McGait>();
   private shots = new Map<string, McShot>();
   /** Each tile's cue: the changed column its present cut features. */
   private cues = new Map<string, ShotCue>();
@@ -191,7 +197,7 @@ export class McStage {
   }
 
   /**
-   * The tile's world as instances: rebuilt when the world, its fork's source, its glowing columns
+   * The tile's world as faces: rebuilt when the world, its fork's source, its glowing columns
    * or the detail changed, and at most every REBUILD_MIN_MS (a new launch or a new detail is
    * built at once).
    */
@@ -214,7 +220,9 @@ export class McStage {
         return cur.scene;
       }
     }
-    const scene = sceneOf(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
+    let mesher = this.meshers.get(t.id);
+    if (!mesher) this.meshers.set(t.id, (mesher = new McMesher()));
+    const scene = mesher.build(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
     this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig });
     this.rebuilds++;
     return scene;
@@ -223,6 +231,8 @@ export class McStage {
   private drop(id: string): void {
     this.gl.release(id);
     this.scenes.delete(id);
+    this.meshers.delete(id);
+    this.gaits.delete(id);
     this.shots.delete(id);
     this.cues.delete(id);
   }
@@ -281,9 +291,8 @@ export class McStage {
       seen.add(t.id);
       const landed = this.landed.get(t.id);
       if (landed && now - landed.at > LANDED_CAMERA_MS) this.landed.delete(t.id);
-      const shot = this.draw(t, s, now, t.box, f, still, this.landed.get(t.id)?.seed ?? t.index, step);
+      const { shot, players } = this.draw(t, s, now, t.box, f, still, this.landed.get(t.id)?.seed ?? t.index, step);
       if (canvas) {
-        const players = s.players.map((p) => scenePlayer(s.world!.region, p));
         this.names(canvas, t.box, f.dpr, labelsOf(this.scenes.get(t.id)!.scene, players, shot.cam, t.box.w, t.box.h, shot.figScale));
       }
     }
@@ -304,9 +313,11 @@ export class McStage {
     return this.shots.has(id);
   }
 
-  private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): McShot {
+  private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): { shot: McShot; players: ScenePlayer[] } {
     const scene = this.scene(t, s, now, !f.reducedMotion, step);
-    const players = s.players.map((p) => scenePlayer(s.world!.region, p));
+    let gait = this.gaits.get(t.id);
+    if (!gait) this.gaits.set(t.id, (gait = new McGait()));
+    const players = gait.step(s.players.map((p) => scenePlayer(s.world!.region, p)), now, still);
     // The changed column this cut features is chosen when the cut begins and kept for it.
     const cue = still ? null : shotCue(this.cues.get(t.id) ?? null, { seed, timeMs: now, last: s.lastChange });
     if (cue !== null) this.cues.set(t.id, cue);
@@ -314,7 +325,11 @@ export class McStage {
     const shot = stillShotOf(this.shots.get(t.id) ?? null, { scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
     const sky = skyOf(s.dayTime);
     const figures: number[] = [];
-    for (const p of players) figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.figScale >= 1.25 });
+    const shadows: number[] = [];
+    for (const p of players) {
+      figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.kind === "wide" });
+      shadowBox(shadows, scene, p, shot.figScale);
+    }
     this.gl.world({
       id: t.id,
       rect: { x: box.x - f.stage.x, y: box.y - f.stage.y, w: box.w, h: box.h },
@@ -322,10 +337,14 @@ export class McStage {
       cam: shot.cam,
       sky,
       figures: new Float32Array(figures),
+      shadows: new Float32Array(shadows),
       lamps: players.slice(0, 3).map((p) => [p.x, p.y + 2.4, p.z]),
+      // the clouds and the water stand still with the view
+      time: still ? 0 : (now % 3_600_000) / 1000,
+      plain: step > 1,
     });
     this.shots.set(t.id, shot);
-    return shot;
+    return { shot, players };
   }
 
   /** The bots' names, on the tile's own canvas over the 3D picture: drawn again only when a name or its place changed. */
