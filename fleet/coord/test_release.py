@@ -1686,6 +1686,21 @@ class ViewerPathFlowTests(unittest.TestCase):
         failed, _, _, lines = self.run_flow(during_sweep=relaunch, std_seen=std, tick=0.1)
         self.assertEqual((failed, std), (0, [(new, "tok-new")]), lines)
 
+    def test_the_std_probe_is_made_when_the_sweeps_tile_has_stopped(self):
+        def stop(state, queue):
+            state["tiles"][0]["phase"] = "restoring"
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        _, _, probed, lines = self.run_flow(during_sweep=stop, tick=0.1)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:1"], lines)
+
+    def test_the_std_probe_takes_a_running_tile_over_a_stopped_one(self):
+        def stop(state, queue):
+            state["tiles"][0]["phase"] = "restoring"
+            state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", phase="running"))
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        _, _, probed, lines = self.run_flow(during_sweep=stop, tick=0.1)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
+
     def test_the_std_probe_prefers_a_tile_one_host_serves(self):
         std = []
         def second(state):
@@ -2387,6 +2402,17 @@ class ThrottledTests(unittest.TestCase):
             with self.subTest(status), opener, self.quiet() as (waits, out):
                 self.assertEqual(smoke.get("https://api.example.test/healthz")[0], status)
                 self.assertEqual((len(asked), waits, out.getvalue()), (1, [], ""))
+
+    def test_a_wait_that_would_pass_its_bound_is_not_taken(self):
+        asked = []
+        def ask():
+            asked.append(1)
+            return 429, {"Retry-After": "5"}, b""
+        with patch.object(smoke.time, "monotonic", lambda: 100.0), self.quiet() as (waits, _):
+            self.assertEqual(smoke.past_429(ask, 104.0)[0], 429)
+            self.assertEqual((len(asked), waits), (1, []))
+            smoke.past_429(ask, 106.0)
+            self.assertEqual((len(asked), waits), (5, [5, 5, 5]))
 
     def test_a_429_to_the_live_upgrade_is_asked_again(self):
         opened = []

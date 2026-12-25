@@ -2507,21 +2507,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 THROTTLED_TRIES, THROTTLED_WAIT, THROTTLED_WAIT_CAP = 3, 2, 10
 
 
-def past_429(ask):
+def past_429(ask, by=None):
     """`ask()`, a (status, headers, body), asked again while it is a 429, at most
-    THROTTLED_TRIES further times; one line says each. Every other answer is returned at once."""
+    THROTTLED_TRIES further times, and never after `by` (a monotonic time); one line says
+    each. Every other answer is returned at once."""
     for _ in range(THROTTLED_TRIES):
         answer = ask()
         if answer[0] != 429:
             return answer
         after = str(answer[1].get("Retry-After") or "").strip()
         wait = min(int(after), THROTTLED_WAIT_CAP) if re.fullmatch(r"[0-9]{1,9}", after) else THROTTLED_WAIT
+        if by is not None and time.monotonic() + wait >= by:
+            return answer
         print(json.dumps({"step": STEP, "status": 429, "retryInSeconds": wait}), flush=True)
         time.sleep(wait)
     return ask()
 
 
-def upgraded(connect):
+def upgraded(connect, by=None):
     """`connect()`, a /live Socket, past a 429 to its upgrade: a refused upgrade opened
     nothing, so asking again repeats nothing."""
     def ask():
@@ -2531,7 +2534,7 @@ def upgraded(connect):
             if refused.status != 429:
                 raise
             return 429, {"Retry-After": refused.retry_after}, refused
-    status, _, answer = past_429(ask)
+    status, _, answer = past_429(ask, by)
     if status == 429:
         raise answer
     return answer
@@ -2782,7 +2785,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             connection.close()
             state, admission = {}, {}
             reconnects += 1
-            connection = upgraded(live)
+            connection = upgraded(live, limit)
             join(seat)
             print(json.dumps({"reconnect": reconnects}), flush=True)
             return True
@@ -3138,11 +3141,15 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
         # it is now.
         until(lambda s: False, by=time.monotonic() + 1)
-        later, granted, seat = now()
-        again = sweep_jobs(later, modes, family, (granted.get("direct") or {}).get("value"), seat, resolvers)[0]
-        walls = [job for job in again if job[0] == "wall" and job[2].get("id") in chosen]
-        if walls:  # Preferably one that a single host or instance serves: a failure names it.
-            swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
+        later, granted, viewer_now = now()
+        again = sweep_jobs(later, modes, family, (granted.get("direct") or {}).get("value"), viewer_now, resolvers)[0]
+        walls = [job for job in again if job[0] == "wall"]
+        # Never skipped: with the chosen tiles gone it is another one, and with no wall tile
+        # running now, a chosen one as the sweep had it.
+        walls = ([job for job in walls if job[2].get("id") in chosen] or walls
+                 or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen])
+        # Preferably one that a single host or instance serves: a failure names it.
+        swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
     probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
