@@ -133,7 +133,7 @@ export interface McFace {
   run: number;
   recent: boolean;
   diff: boolean;
-  /** Leaves: left out between the camera and what it looks at. */
+  /** A tree's leaves or trunk: left out between the camera and what it looks at. */
   canopy: boolean;
 }
 
@@ -239,7 +239,8 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
     for (let cx = x0; cx < x1; cx++) {
       const c = (cz + 1) * row + cx + 1;
       const o = c * high;
-      const hi = any[c]!;
+      // a face says its height in a byte: what stands over the highest one is not drawn
+      const hi = Math.min(any[c]!, 255 - floor);
       if (hi === 0) continue;
       const fl = (flags[c]! & COLUMN_RECENT ? 1 << 29 : 0) | (flags[c]! & COLUMN_DIFF ? 1 << 30 : 0);
       const place = ((at[0] + cx * scale) | ((at[1] + cz * scale) << 10) | fineBit) >>> 0;
@@ -273,7 +274,7 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
           continue;
         }
         const out = kind === CUBE ? SOLID : kind === WATER ? WET : CUT;
-        const canopy = kind === LEAVES ? 0x80000000 : 0;
+        const canopy = kind === LEAVES || kind === LOG ? 0x80000000 : 0;
         // upward
         const over = blocks[o + k + 1]!;
         if (over === 0 || (KIND[over] !== CUBE && over !== b)) {

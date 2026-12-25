@@ -762,6 +762,52 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
 });
 
+test("a new level of detail is taken by one tile a frame, not by all of them in one", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  const [seen, start] = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const steps = () => Object.values(m.stage()!.steps);
+    const start = steps()[0]!;
+    // the guard off is full detail: every world is meshed again
+    m.setBudget(false);
+    const seen: { frames: number; done: number }[] = [];
+    return new Promise<[{ frames: number; done: number }[], number]>((resolve) => {
+      const look = () => {
+        const s = m.stage()!;
+        const done = steps().filter((x) => x === 1).length;
+        if (seen.at(-1)?.frames !== s.frames) seen.push({ frames: s.frames, done });
+        if (done === steps().length) resolve([seen, start]);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // this renderer is software: it starts at the coarsest step
+  expect(start).toBe(4);
+  for (const [i, s] of seen.entries()) {
+    const was = i === 0 ? { frames: s.frames, done: 0 } : seen[i - 1]!;
+    expect(s.done - was.done, JSON.stringify(seen)).toBeLessThanOrEqual(s.frames - was.frames);
+  }
+  expect(seen.at(-1)!.done).toBe(SLOTS.length);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
+test("a browser that cannot build the shaders gets the flat map, and its console says what it had against them", async ({ browser }) => {
+  const context = await browser.newContext();
+  await context.addInitScript(() => {
+    WebGL2RenderingContext.prototype.getShaderParameter = () => false;
+    WebGL2RenderingContext.prototype.getShaderInfoLog = () => "ERROR: 0:7: no such thing";
+  });
+  const page = await context.newPage();
+  const said: string[] = [];
+  page.on("console", (m) => m.type() === "error" && said.push(m.text()));
+  await openMinecraft(page);
+  expect(await renderer(page)).toBe("flat");
+  expect(said.filter((t) => t.includes("Minecraft 3D view"))).toEqual(["Minecraft 3D view: shader: ERROR: 0:7: no such thing"]);
+  await context.close();
+});
+
 test("a browser with no WebGL2 gets the flat map, and the page says so", async ({ browser }, info) => {
   const context = await browser.newContext(info.project.use);
   await context.addInitScript(() => {

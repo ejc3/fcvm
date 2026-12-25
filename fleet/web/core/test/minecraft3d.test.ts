@@ -6,6 +6,16 @@ import {
   BOX_FLOATS,
   cameraRays,
   chaseCam,
+  CLOUD_NOISE,
+  CLOUD_REPEAT,
+  CLOUD_SPEED,
+  CLOUD_SQUARE,
+  MOTION_S,
+  motionTime,
+  stepTurn,
+  WATER_PIXELS,
+  WATER_SWAY_STEPS,
+  WATER_SWAYS,
   DEFAULT_DAY_TIME,
   figureBoxes,
   inView,
@@ -339,7 +349,7 @@ describe("the camera", () => {
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeGreaterThan(0);
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeLessThan(frame.indexOf("if (this.gl.busy(now)) return false;"));
     // a still view whose scene put a rebuild off (REBUILD_MIN_MS) is not yet the picture of its world
-    expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed) return false;");
+    expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;");
     expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS\) \{\s+this\.owed = true;\s+return cur\.scene;/);
   });
 
@@ -550,6 +560,27 @@ describe("drawing within a device's means", () => {
     from = t;
     while (b.level === 1) run(b, 5, (t += 1000));
     expect(t - from).toBe(20_000);
+  });
+
+  it("starts the seconds that move the clouds and the water over where every motion is back at its beginning", () => {
+    expect(motionTime(MOTION_S * 1000 * 5 + 2500)).toBe(2.5);
+    // the clouds have drifted a whole number of their own repeats
+    expect((CLOUD_SPEED * MOTION_S) / (CLOUD_SQUARE * CLOUD_NOISE * CLOUD_REPEAT)).toBeCloseTo(1, 9);
+    // the water's two pictures move by a half and a quarter of the texture's 16 pixels a step, and sway in their own steps
+    for (const part of [0.5, 0.25]) expect(((WATER_PIXELS * MOTION_S) / 16) * part % 1).toBe(0);
+    expect((WATER_SWAYS * MOTION_S) % WATER_SWAY_STEPS).toBe(0);
+    // the clouds' shape is one that repeats, and the stage keeps its time by this
+    const src = (f: string) => readFileSync(new URL(`../../app/_wall/${f}`, import.meta.url), "utf8");
+    expect(src("minecraft-gl.ts")).toContain("c.x = mod(c.x, ${CLOUD_REPEAT * CLOUD_NOISE}.0);");
+    expect(src("minecraft-stage.ts")).toContain("time: still ? 0 : motionTime(now),");
+  });
+
+  it("gives a new step to one tile a frame, the one its viewer plays first", () => {
+    const at = (steps: (number | null)[], plays = -1) => steps.map((step, i) => ({ id: `t${i}`, step, answering: i === plays }));
+    expect(stepTurn(at([2, 2, 2]), 2)).toBeNull();
+    expect(stepTurn(at([null, 2, 1, 1]), 2)).toBe("t2");
+    expect(stepTurn(at([1, 1, 1], 2), 2)).toBe("t2");
+    expect(stepTurn(at([1, 1, 2], 2), 2)).toBe("t0");
   });
 
   it("holds the stage's canvas to a pixel cap, and knows a tile that is off the screen", () => {

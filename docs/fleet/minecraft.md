@@ -374,8 +374,9 @@ library).
   cost a software renderer more than all the pixels. A section the camera cannot see is not
   drawn. A changed column is meshed and uploaded with its section and the ones it touches, the
   rest stay. This is done when the world, its fork's source or its glowing columns change, at most
-  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, a new level of detail, and the held server
-  while its viewer acts are built at once). The page takes a grid of at most 262,144 columns,
+  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, and the held server while its viewer acts,
+  are built at once). A new level of detail means every world is meshed again, on a device that
+  is already late, so one tile takes it a frame and the rest keep their last scene until then. The page takes a grid of at most 262,144 columns,
   1,024 a side, which is the largest region a tile serves (512 x 512). In node, on a shared development host, one changed
   block took 4 ms for the tile's 128 x 128, 13 ms for 256 x 256 and 50 ms for 512 x 512; a whole
   world, as after a launch, took 15, 56 and 218 ms.
@@ -395,8 +396,13 @@ library).
   They move smoothly between two messages, and their limbs swing as far as they walk.
 - **The sky** is the world's time of day when the tile sends `status.day_time`, else mid-morning:
   a square sun or moon, clouds, stars, and a fog of the sky's own colour in the distance.
-- **Within a device's means.** Frame times on a laptop's and a phone's GPU are not measured. The
-  page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
+- **Within a device's means.** On an Apple M5 Pro, with other work running on it, six tiles at
+  full detail in a 2253 x 1110 canvas drew at the page's 30 frames a second in Chrome and in
+  Playwright's WebKit: over 20 s the time between animation frames was 16 to 17 ms at the median
+  and 24 to 29 ms at the 95th percentile, and a frame with a pixel read back from the GPU took 7
+  to 9 ms. In WebKit on an iPhone 14 Pro Max (1197 x 2089) the page drew 28 frames a second and
+  such a frame took 26 ms. The flat boxes drawn before the textures, measured in turn with it,
+  took 6 to 8 ms and 35 ms. The page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
   is never queued behind, and it carries a guard (`FrameBudget`): each frame's time until the GPU
   had drawn it is sampled, and when the median of 20 is over 40 ms, or three in a row are over
   160 ms, the page

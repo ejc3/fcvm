@@ -137,7 +137,8 @@ function columnsOf(top: Uint8Array, high: Uint8Array, g: { m: Uint8Array; h: Uin
     const y = high[i]!;
     switch (CLASS[m]) {
       case WET:
-        wet[i] = y;
+        // byte 0 is the bottom of the world: there is still water in the lake
+        wet[i] = Math.max(1, y);
         if (g !== null) {
           soilM[i] = CLASS[g.m[i]!] === LAND && g.m[i] !== 0 ? g.m[i]! : SAND;
           soilH[i] = Math.max(0, Math.max(y - MAX_DEPTH, Math.min(y - 1, g.h[i]!)));
@@ -341,7 +342,8 @@ export class McMesher {
       if (cols.soilH[i]! < lowest && !(top[i] === 0 && high[i] === 0)) lowest = cols.soilH[i]!;
     }
     for (const i of opts.recent ?? []) if (i >= 0 && i < n) flags[i]! |= COLUMN_RECENT;
-    const floor = Math.max(0, (lowest === 255 ? 0 : lowest) - FLOOR_DEPTH);
+    // the lowest block drawn stands one over the floor, and byte 0 is a block
+    const floor = Math.max(-1, (lowest === 255 ? 0 : lowest) - FLOOR_DEPTH);
 
     const step = opts.step === 2 || opts.step === 4 ? opts.step : 1;
     const near = step > 1 ? (opts.near ?? null) : null;

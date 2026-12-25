@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { changedSections, DIR, FACE_WORDS, isCube, levelsFor, makeVolume, MAX_RUN, meshSection, topsOf, unpackFace, type McFace, type McSection, type Volume } from "../minecraft-mesh.ts";
 import { layer } from "../minecraft-textures.ts";
@@ -140,6 +141,27 @@ describe("blocks to faces", () => {
     expect(covered(list).has("1,101,1,0")).toBe(true);
     const v = volume([[1, 102, 1, B("plant")]]);
     expect(meshSection(v, topsOf(v), 0, 0, 8, 8, 2, [0, 0], false, 1).cut).toBe(0);
+  });
+
+  it("marks a tree's leaves and trunk as canopy, which the shader cuts open round what the camera follows, and nothing else with holes", () => {
+    const s = mesh(volume([[1, 102, 1, B("plant")], [2, 102, 5, B("flower")], [3, 102, 3, B("leaves")], [5, 102, 5, B("wood")], [6, 102, 1, B("glass")], [1, 102, 6, B("crop")]]));
+    const canopy = new Map<string, Set<boolean>>();
+    for (const f of facesOf(s).slice(s.solid, s.solid + s.cut)) canopy.set(`${f.x},${f.z}`, (canopy.get(`${f.x},${f.z}`) ?? new Set()).add(f.canopy));
+    expect(Object.fromEntries([...canopy].map(([k, v]) => [k, [...v]]))).toEqual({ "1,1": [false], "2,5": [false], "3,3": [true], "5,5": [true], "6,1": [false], "1,6": [false] });
+    // and the shader leaves out no other face
+    const gl = readFileSync(new URL("../../app/_wall/minecraft-gl.ts", import.meta.url), "utf8");
+    const cut = gl.slice(gl.indexOf("whole blocks of a tree between"), gl.indexOf("discard;"));
+    expect(cut).toContain("if (uCut > 0.0 && (vFlags & 4u) != 0u)");
+  });
+
+  it("leaves out what stands over byte 255, the highest a face can say", () => {
+    const v = makeVolume(4, 4, 250, 16);
+    set(v, 1, 255, 1, B("stone"));
+    set(v, 1, 256, 1, B("plant"));
+    set(v, 2, 256, 2, B("stone"));
+    const list = facesOf(mesh(v));
+    expect(list.filter((f) => f.x === 1 && f.z === 1 && f.dir === DIR.up).map((f) => f.y)).toEqual([255]);
+    expect(list.filter((f) => f.y < 250)).toEqual([]);
   });
 
   it("carries a lake's depth in its surface, deeper away from the shore", () => {
