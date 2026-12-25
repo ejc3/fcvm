@@ -934,7 +934,13 @@ fn step_toward(tile: &Tile, bot: &Client, x: i32, z: i32) {
 /// The block at `at`: `Some(None)` for air, `None` where the chunk is not loaded.
 fn block_at(world: &azalea::world::World, at: (i32, i32, i32)) -> Option<Option<&'static str>> {
     let s = world.get_block_state(BlockPos::new(at.0, at.1, at.2))?;
-    Some((!s.is_air()).then(|| block_name(s)))
+    Some((!s.is_air()).then(|| name_there(s)))
+}
+
+/// A block's name as a job spells it (`village::Block::name`).
+fn name_there(s: azalea::block::BlockState) -> &'static str {
+    let name = block_name(s);
+    name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
 /// Break the op's block, or place its block against the face the op names. The server checks
@@ -1099,6 +1105,38 @@ mod tests {
 
     /// The tile's own server is joined without a DNS query: azalea sends one for port 25565 when
     /// it is given the address as text.
+    #[test]
+    fn a_placed_block_is_known_by_the_name_its_job_asked_for() {
+        use azalea::registry::builtin::BlockKind;
+        for (kind, block) in [
+            (BlockKind::Cobblestone, Block::Cobblestone),
+            (BlockKind::Stone, Block::Stone),
+            (BlockKind::OakLog, Block::OakLog),
+            (BlockKind::SpruceLog, Block::SpruceLog),
+            (BlockKind::OakPlanks, Block::OakPlanks),
+            (BlockKind::SprucePlanks, Block::SprucePlanks),
+            (BlockKind::Bricks, Block::Bricks),
+            (BlockKind::Glass, Block::Glass),
+            (BlockKind::OakFence, Block::OakFence),
+            (BlockKind::BlueIce, Block::BlueIce),
+            (BlockKind::Gravel, Block::Gravel),
+            (BlockKind::DirtPath, Block::DirtPath),
+            (BlockKind::Farmland, Block::Farmland),
+            (BlockKind::Wheat, Block::Wheat),
+            (BlockKind::GrassBlock, Block::Grass),
+            (BlockKind::Dirt, Block::Dirt),
+            (BlockKind::Sand, Block::Sand),
+            (BlockKind::SnowBlock, Block::Snow),
+            (BlockKind::MossBlock, Block::Moss),
+            (BlockKind::Podzol, Block::Podzol),
+            (BlockKind::RedWool, Block::Wool(0)),
+            (BlockKind::BlueWool, Block::Wool(1)),
+            (BlockKind::PurpleWool, Block::Wool(7)),
+        ] {
+            assert_eq!(name_there(kind.into()), block.name());
+        }
+    }
+
     #[test]
     fn a_server_given_as_an_ip_needs_no_dns() {
         let addr = known("127.0.0.1:25565").expect("an IP and a port");
