@@ -786,11 +786,12 @@ export class MockCoordinator {
   /** The coordinator's `take_seat`: a free seat, or the one the same browser has held longest. */
   private machinesMsg() {
     if (this.machinesGone) return { type: "machines" as const, at: this.now(), hosts: [] };
+    const slots = new Map<number, number>();
+    for (const k of this.fcvmSlots) slots.set(this.hostNumber(k), (slots.get(this.hostNumber(k)) ?? 0) + 1);
     return mockMachines({
       now: this.now(),
       step: this.machineStep,
-      gpuHosts: new Set(this.fcvmSlots.map((k) => this.hostOf(k))).size,
-      gpusPerHost: this.opts.gpusPerHost,
+      gpuHosts: [...slots].sort(([a], [b]) => a - b).map(([host, n]) => ({ host, slots: n })),
       phones: this.opts.phones?.count ?? 0,
       startsKeys: this.startsHosts.flatMap((h) => (h.key === undefined ? [] : [h.key])),
       cpuModes: [
@@ -1342,8 +1343,12 @@ export class MockCoordinator {
 
   // ---- the tiling ---------------------------------------------------------------------
 
+  private hostNumber(slot: number): number {
+    return 1 + Math.floor((slot - 1) / this.opts.gpusPerHost);
+  }
+
   private hostOf(slot: number): string {
-    return `mock-host-${1 + Math.floor((slot - 1) / this.opts.gpusPerHost)}`;
+    return `mock-host-${this.hostNumber(slot)}`;
   }
 
   private newTile(half: Half, k: number, rect: Rect, running: boolean): TileRuntime {

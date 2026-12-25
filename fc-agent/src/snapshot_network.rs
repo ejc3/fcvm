@@ -1312,14 +1312,31 @@ impl Drop for ExpeditedGracePeriods<'_> {
 /// The iptables-restore input that declares both gate chains of one family
 /// with exactly the gate's rules.
 fn gate_chains_restore_input(loopback_network: &str) -> String {
-    let mut input = String::from("*filter\n");
+    format!("*filter\n{}COMMIT\n", gate_chain_lines(loopback_network))
+}
+
+/// The iptables-restore input that closes the gate of one family: both chains with exactly
+/// the gate's rules, and a jump to each at the head of its built-in chain.
+fn gate_install_input(loopback_network: &str) -> String {
+    let mut input = format!("*filter\n{}", gate_chain_lines(loopback_network));
+    for (hook, chain) in [("INPUT", GATE_INPUT_CHAIN), ("OUTPUT", GATE_OUTPUT_CHAIN)] {
+        input.push_str(&format!(
+            "-I {hook} 1 {}\n",
+            hook_jump_args(chain).join(" ")
+        ));
+    }
+    input.push_str("COMMIT\n");
+    input
+}
+
+fn gate_chain_lines(loopback_network: &str) -> String {
+    let mut input = String::new();
     for (chain, loopback_flag) in [(GATE_INPUT_CHAIN, "-s"), (GATE_OUTPUT_CHAIN, "-d")] {
         input.push_str(&format!(":{chain} - [0:0]\n"));
         for rule in gate_chain_rules(loopback_flag, loopback_network) {
             input.push_str(&format!("-A {chain} {}\n", rule.join(" ")));
         }
     }
-    input.push_str("COMMIT\n");
     input
 }
 
@@ -1862,16 +1879,6 @@ fn hook_jump_args(chain: &str) -> [&str; 2] {
     ["-j", chain]
 }
 
-fn hook_install_args<'a>(hook: &'a str, chain: &'a str) -> [&'a str; 6] {
-    let [jump, target] = hook_jump_args(chain);
-    ["-w", "-I", hook, "1", jump, target]
-}
-
-fn hook_check_args<'a>(hook: &'a str, chain: &'a str) -> [&'a str; 5] {
-    let [jump, target] = hook_jump_args(chain);
-    ["-w", "-C", hook, jump, target]
-}
-
 /// One family's observed gate state, parsed from a single `iptables -S` dump.
 ///
 /// `None` rule lists mean the chain is not declared at all; an empty list is a
@@ -1986,21 +1993,6 @@ fn family_gate_is_closed(state: &FamilyGateState, loopback_network: &str) -> boo
 }
 
 impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
-    async fn required(&self, program: &str, args: &[&str]) -> Result<()> {
-        let output = self
-            .runner
-            .output(program, args)
-            .await
-            .with_context(|| format!("spawning {program}"))?;
-        if !output.status.success() {
-            bail!(
-                "snapshot network gate command failed: {}",
-                command_failure(program, args, &output)
-            );
-        }
-        Ok(())
-    }
-
     async fn read_family_state(&self, program: &str) -> Result<FamilyGateState> {
         let args = ["-w", "-S"];
         let output = self
@@ -2172,8 +2164,8 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
         Ok(())
     }
 
-    /// Replace both gate chains of one family with exactly the gate's rules,
-    /// in one `iptables-restore --noflush` transaction. Declaring a chain
+    /// Close one family's gate in one `iptables-restore --noflush` transaction: both
+    /// chains with exactly the gate's rules, and the jump to each. Declaring a chain
     /// creates it, or flushes that chain only when it exists, and the table
     /// is committed whole on both the legacy and nf_tables backends. So a
     /// chain that is already hooked from INPUT or OUTPUT, which is what a
@@ -2182,8 +2174,22 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     /// between. Flushing it and appending one rule per process left it empty,
     /// and so admitting every new flow and NTP poll, until the last append
     /// (issue 1244).
-    async fn configure_gate_chains(&self, program: &str, loopback_network: &str) -> Result<()> {
-        let input = gate_chains_restore_input(loopback_network);
+    ///
+    /// The jumps are always inserted at position 1. A jump that is already there may be
+    /// below a foreign rule, which can bypass it, so close() puts a copy ahead of
+    /// everything. A duplicate left lower in the chain is harmless (the first match
+    /// governs) and the removal retires every copy it finds.
+    ///
+    /// The commit is the proof that the chains and the jumps are in. The jumps were two
+    /// more processes each, an insert and a `-C` that looked for it: ten processes for
+    /// both families, one after the other, in every snapshot's prepare.
+    async fn install_family(&self, program: &str, loopback_network: &str) -> Result<()> {
+        // INPUT and OUTPUT cannot share one chain: allowing destination
+        // 10.0.2.0/24 in a shared chain allowed every packet addressed to the
+        // guest, and allowing its source subnet allowed every outbound packet.
+        // Direction-specific chains preserve loopback only; gateway/NFS
+        // sockets are restored explicitly after the clone gate opens.
+        let input = gate_install_input(loopback_network);
         let restore = format!("{program}-restore");
         let args = ["-w", "--noflush"];
         let output = self
@@ -2197,34 +2203,6 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
                 command_failure(&restore, &args, &output)
             );
         }
-        Ok(())
-    }
-
-    async fn install_hook(&self, program: &str, hook: &str, chain: &str) -> Result<()> {
-        // Always insert at position 1. `-C` can only prove the jump exists
-        // SOMEWHERE, and a jump below a foreign rule is a gate that foreign
-        // rule can bypass, so close() must put a copy ahead of everything.
-        // A duplicate left lower in the chain is harmless (the first match
-        // governs) and the removal retires every copy it finds.
-        self.required(program, &hook_install_args(hook, chain))
-            .await?;
-        self.required(program, &hook_check_args(hook, chain))
-            .await?;
-        Ok(())
-    }
-
-    async fn install_family(&self, program: &str, loopback_network: &str) -> Result<()> {
-        // INPUT and OUTPUT cannot share one chain: allowing destination
-        // 10.0.2.0/24 in a shared chain allowed every packet addressed to the
-        // guest, and allowing its source subnet allowed every outbound packet.
-        // Direction-specific chains preserve loopback only; gateway/NFS
-        // sockets are restored explicitly after the clone gate opens.
-        self.configure_gate_chains(program, loopback_network)
-            .await?;
-        self.install_hook(program, "INPUT", GATE_INPUT_CHAIN)
-            .await?;
-        self.install_hook(program, "OUTPUT", GATE_OUTPUT_CHAIN)
-            .await?;
         self.mark(
             family_of(program),
             &[Direction::Input, Direction::Output],
@@ -3178,12 +3156,14 @@ async fn prepare_with<
     {
         return Err(rollback_preparation(error, gate).await);
     }
+    crate::prepare_steps::done("gate");
     if let Err(error) = receive_barrier
         .synchronize()
         .context("waiting for pre-boundary packet receive processing")
     {
         return Err(rollback_preparation(error, gate).await);
     }
+    crate::prepare_steps::done("receive_barrier");
     let prepared = manifest_sockets(diagnostic)
         .context("capturing cookie-bound TCP identities before snapshot");
     let sockets = match prepared {
@@ -3201,6 +3181,7 @@ async fn prepare_with<
     if let Err(error) = store.save(&manifest) {
         return Err(rollback_preparation(error, gate).await);
     }
+    crate::prepare_steps::done("sockets");
     Ok(manifest.sockets.len())
 }
 
@@ -3532,6 +3513,7 @@ pub async fn prepare_snapshot_network(
     freeze: impl FnOnce(),
 ) -> std::result::Result<(), PrepareFailure> {
     crate::snapshot_flush::flush_dirty_page_cache(crate::snapshot_flush::FLUSH_BUDGET).await;
+    crate::prepare_steps::done("write_back");
     prepare_snapshot_network_in(
         &BoundaryMarks::system(),
         Path::new(BOUNDARY_LOCK_PATH),
@@ -3555,6 +3537,8 @@ pub async fn prepare_snapshot_network(
             crate::console::request_source_quiesce()
                 .await
                 .context("holding the console quiet for the snapshot pause")?;
+            crate::prepare_steps::done("console");
+            crate::prepare_steps::log();
             eprintln!(
                 "[fc-agent] snapshot network boundary prepared: gate=closed link=UNTOUCHED \
                  console=held external_socket_cookies={captured}"
@@ -3599,6 +3583,7 @@ where
         .context("recording that this snapshot's boundary is owed a resume")
         .map_err(refused)?;
     freeze();
+    crate::prepare_steps::done("freeze");
     let Err(error) = boundary().await else {
         return Ok(());
     };
@@ -6431,6 +6416,42 @@ mod tests {
         }
     }
 
+    /// Closing the gate runs one process per family, and that one transaction holds the
+    /// chains and the jump to each at the head of its built-in chain. Every snapshot waits
+    /// for these processes before its pause.
+    ///
+    /// RED BEFORE THE CHANGE: five processes per family, an insert and a check for each jump
+    /// after the chains' own transaction.
+    #[tokio::test]
+    async fn closing_the_gate_runs_one_process_per_family() {
+        let runner = RecordingRunner::default();
+        let calls = runner.0.clone();
+        IptablesGate::new(runner).close().await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let processes: Vec<&String> = calls.iter().filter(|call| !call.contains("< ")).collect();
+        assert_eq!(
+            processes,
+            [
+                "iptables-restore -w --noflush",
+                "ip6tables-restore -w --noflush"
+            ]
+        );
+        for program in ["iptables", "ip6tables"] {
+            let lines: Vec<&str> = calls
+                .iter()
+                .filter_map(|call| call.strip_prefix(&format!("{program}-restore< ")))
+                .collect();
+            assert_eq!(
+                lines[lines.len() - 3..],
+                [
+                    "-I INPUT 1 -j FCVM_SNAPSHOT_IN",
+                    "-I OUTPUT 1 -j FCVM_SNAPSHOT_OUT",
+                    "COMMIT"
+                ]
+            );
+        }
+    }
+
     /// Nothing the snapshot side or the restore installs may attach connection
     /// tracking: no rule of the chains `close()` installs names it, and the
     /// restored clone's UDP gate runs no iptables process and holds only
@@ -6964,19 +6985,6 @@ mod tests {
                         None => false,
                     },
                     ["-w", "-A", chain, rule @ ..] => table.append(chain, owned(rule)),
-                    ["-w", "-I", hook, "1", rule @ ..] => match table.builtin(hook) {
-                        Some(rules) => {
-                            rules.insert(0, owned(rule));
-                            true
-                        }
-                        None => false,
-                    },
-                    ["-w", "-C", hook, rule @ ..] => {
-                        let rule: Vec<String> = owned(rule);
-                        table
-                            .builtin(hook)
-                            .is_some_and(|rules| rules.contains(&rule))
-                    }
                     _ => panic!("the iptables model does not know `{command}`"),
                 }
             };
@@ -7018,6 +7026,13 @@ mod tests {
                             let rule = rule.iter().map(|t| t.to_string()).collect();
                             if !staged.append(chain, rule) {
                                 return Self::exit(1);
+                            }
+                        }
+                        ["-I", hook, "1", rule @ ..] => {
+                            let rule = rule.iter().map(|t| t.to_string()).collect();
+                            match staged.builtin(hook) {
+                                Some(rules) => rules.insert(0, rule),
+                                None => return Self::exit(1),
                             }
                         }
                         ["COMMIT"] => committed = true,

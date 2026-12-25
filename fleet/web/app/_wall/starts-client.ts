@@ -864,7 +864,9 @@ export class StartsClient {
     this.state.sceneCount = conn.scenes;
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
-    this.takeBeatScenes(conn.beatScenes ?? BEAT_SCENES_UNSAID);
+    // No HUD update here: the board is not held yet, and one would name the new host over the old
+    // board. The update after the keyframe is in carries these.
+    this.state.beatScenes = conn.beatScenes ?? BEAT_SCENES_UNSAID;
     this.askForBeat();
     this.carryChoices(conn, prev, first);
     this.framesReceived += 1;

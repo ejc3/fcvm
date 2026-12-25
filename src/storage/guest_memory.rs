@@ -14,6 +14,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::memory_runs::PAGE;
 use super::overlay::{on_threads, Bytes};
+use super::write_set::Mapping;
 use crate::uffd::GuestRegionUffdMapping;
 
 /// The bits of an entry of /proc/PID/pagemap for a page in memory, for one swapped out, and for one
@@ -30,6 +31,12 @@ const BLOCK: u64 = 64 << 20;
 pub struct VmmMemory {
     memory: File,
     pagemap: File,
+}
+
+/// Whether the page with this entry of /proc/PID/pagemap is the VM's own, or none when the VM does not
+/// have it.
+fn is_own(entry: u64) -> Option<bool> {
+    (entry & (PRESENT | SWAPPED) != 0).then_some(entry & OF_FILE == 0)
 }
 
 fn open_of(pid: u32, file: &str) -> Result<File> {
@@ -97,6 +104,34 @@ impl GuestMemory {
     pub fn present(&self) -> Result<Vec<(u64, u64)>> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for pages in self.table.pages()? {
+            match runs.last_mut() {
+                Some((from, len)) if *from + *len == pages.at => *len += pages.len,
+                _ => runs.push((pages.at, pages.len)),
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The pages that are the VM's own, in memory or swapped out, as runs in the order of the
+    /// image. Every other page is as it is in the file that `mappings` say the memory maps, at the
+    /// same place there: an error when they do not say so for all of it.
+    pub(crate) fn own_pages(&self, mappings: &[Mapping]) -> Result<Vec<(u64, u64)>> {
+        for region in &self.table.regions {
+            let (mut at, mut left) = (region.base_host_virt_addr, region.size as u64);
+            while left > 0 {
+                let offset = region.offset + region.size as u64 - left;
+                let mapped = mappings
+                    .iter()
+                    .find(|it| (it.address..it.address + it.len).contains(&at))
+                    .filter(|it| it.offset + (at - it.address) == offset)
+                    .with_context(|| format!("the VM's memory at {offset} is not the file's"))?;
+                let len = left.min(mapped.address + mapped.len - at);
+                (at, left) = (at + len, left - len);
+            }
+        }
+        let own = self.table.pages()?.into_iter().filter(|pages| pages.own);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for pages in own {
             match runs.last_mut() {
                 Some((from, len)) if *from + *len == pages.at => *len += pages.len,
                 _ => runs.push((pages.at, pages.len)),
@@ -176,11 +211,9 @@ impl PageTable {
                 let mut runs: Vec<Pages> = Vec::new();
                 let (words, _) = entries.as_chunks::<8>();
                 for (page, entry) in words.iter().enumerate() {
-                    let entry = u64::from_ne_bytes(*entry);
-                    if entry & (PRESENT | SWAPPED) == 0 {
+                    let Some(own) = is_own(u64::from_ne_bytes(*entry)) else {
                         continue;
-                    }
-                    let own = entry & OF_FILE == 0;
+                    };
                     let at = start + page as u64 * PAGE;
                     match runs.last_mut() {
                         Some(last) if last.at + last.len == at && last.own == own => {
@@ -220,6 +253,21 @@ mod tests {
     use super::*;
 
     const P: usize = PAGE as usize;
+
+    /// A page that was swapped out is the VM's own like one in memory: to miss it would lose it.
+    #[test]
+    fn a_swapped_page_is_the_vms_own() {
+        for (entry, own) in [
+            (0, None),
+            (PRESENT, Some(true)),
+            (SWAPPED | 77, Some(true)),
+            (PRESENT | OF_FILE, Some(false)),
+            // A page of the file that is on its way to another place in memory.
+            (SWAPPED | OF_FILE, Some(false)),
+        ] {
+            assert_eq!(is_own(entry), own, "{entry:#x}");
+        }
+    }
 
     /// The memory is two regions of this process, wherever the kernel put them.
     #[test]

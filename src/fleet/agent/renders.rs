@@ -1096,6 +1096,10 @@ mod tests {
             parse(&["--frames-ipv6-from-imds"]).is_err(),
             "without --renders"
         );
+        // an agent with a prefix runs as root, and pages mode does not
+        for prefix in ["--ipv6-prefix=2001:db8::/80", "--ipv6-prefix-from-imds"] {
+            assert!(with(&[prefix]).is_err(), "{prefix}");
+        }
         // without a certificate there is no frame socket to give an address
         for alone in ["--frames-ipv6=2001:db8::1", "--frames-ipv6-from-imds"] {
             let e = parse(&["--renders", "--renders-arg=--out=o", alone])

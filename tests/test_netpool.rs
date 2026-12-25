@@ -630,6 +630,24 @@ fn threads_with_descriptors(pid: u32) -> Vec<u32> {
     holding
 }
 
+/// The children of the test below, in the order they were spawned. Dropping it, also while
+/// an assertion unwinds, kills them all and reaps them last to first: the first stays in its
+/// exit until the other process of its namespace is reaped.
+#[cfg(feature = "privileged-tests")]
+struct Cats(Vec<std::process::Child>);
+
+#[cfg(feature = "privileged-tests")]
+impl Drop for Cats {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+        }
+        for child in self.0.iter_mut().rev() {
+            let _ = child.wait();
+        }
+    }
+}
+
 /// The check [`killed_clones_give_their_namespace_back_and_a_killed_pool_ends_its_clones`]
 /// makes of a VMM, on a running process and on one held in its exit. The held one is the
 /// first process of a new PID namespace: it closes its files and then waits, before it can
@@ -640,7 +658,7 @@ fn threads_with_descriptors(pid: u32) -> Vec<u32> {
 fn a_process_held_in_its_exit_has_no_descriptor_and_a_running_one_has() {
     // `unshare(CLONE_NEWPID)` changes where the calling thread's children go and nothing
     // else, so both are spawned from a thread that ends here.
-    let (mut first, mut second) = std::thread::spawn(|| {
+    let mut cats = std::thread::spawn(|| {
         // SAFETY: unshare takes no pointers and moves only this thread's future children.
         let unshared = unsafe { libc::unshare(libc::CLONE_NEWPID) };
         assert_eq!(unshared, 0, "{}", std::io::Error::last_os_error());
@@ -651,10 +669,13 @@ fn a_process_held_in_its_exit_has_no_descriptor_and_a_running_one_has() {
                 .spawn()
                 .expect("starting cat")
         };
-        (cat(), cat())
+        let mut cats = Cats(vec![cat()]);
+        cats.0.push(cat());
+        cats
     })
     .join()
     .unwrap();
+    let first = &mut cats.0[0];
     assert!(
         !threads_with_descriptors(first.id()).is_empty(),
         "a running process has no descriptor"
@@ -669,9 +690,6 @@ fn a_process_held_in_its_exit_has_no_descriptor_and_a_running_one_has() {
         "the process was not held in its exit"
     );
     assert_eq!(threads_with_descriptors(first.id()), Vec::<u32>::new());
-
-    second.wait().unwrap();
-    first.wait().unwrap();
 }
 
 async fn all_gone(pids: &[i32], what: &str) {
@@ -1750,7 +1768,7 @@ async fn killed_clones_give_their_namespace_back_and_a_killed_pool_ends_its_clon
     assert_eq!(
         threads_with_descriptors(vmm),
         Vec::<u32>::new(),
-        "the namespace was reset while threads of its VMM had descriptors"
+        "threads of the VMM had descriptors after its namespace was reset"
     );
     assert_eq!(stats.destroys, 0);
 

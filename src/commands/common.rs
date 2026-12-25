@@ -2804,7 +2804,9 @@ fn verify_process_reaped(label: &str, identity: Option<(u32, u64)>) -> Result<()
 ///    exit before the next was even signalled, which serialized ~40ms of VMM address-space
 ///    reclaim, the holder's exit and ~28ms of pasta teardown that could have overlapped.
 /// 2. **Join the waits together**, so the total is the slowest exit rather than their sum.
-/// 3. **Network cleanup**, once the processes that were using the namespace are gone.
+/// 3. **Network cleanup**, once the processes that were using the namespace are gone. A
+///    network whose cleanup they do not hinder (`cleanup_beside_processes`) is cleaned up
+///    during step 2, so `processes_us` and `network_us` overlap there.
 /// 4. **On-disk reaping — synchronous, always.** State file, NFS exports, Firecracker log,
 ///    VM data directory.
 ///
@@ -3146,20 +3148,31 @@ async fn cleanup_vm_inner(
             bail!(errors.join("; "))
         }
     };
-    let ((), holder_reaped, health_stopped, listeners_stopped) =
-        tokio::join!(vmm_reaped, holder_reaped, health_stopped, listeners_stopped);
+    let beside = network.cleanup_beside_processes();
+    let processes_gone = async {
+        let gone = tokio::join!(vmm_reaped, holder_reaped, listeners_stopped);
+        (gone, kill_start.elapsed().as_micros())
+    };
+    // The health monitor enters the namespace, so it has stopped before anything is removed.
+    let health_then_network = async {
+        let health_stopped = health_stopped.await;
+        let network_start = std::time::Instant::now();
+        let cleaned = match beside {
+            true => Some((network.cleanup().await, network_start.elapsed().as_micros())),
+            false => None,
+        };
+        (health_stopped, cleaned)
+    };
+    let ((((), holder_reaped, listeners_stopped), processes_us), (health_stopped, cleaned_beside)) =
+        tokio::join!(processes_gone, health_then_network);
     failures.record("reaping namespace holder process", holder_reaped);
     failures.record("stopping health monitor", health_stopped);
     failures.record("stopping VM listeners", listeners_stopped);
-    failures.record(
-        "verifying VM process reap",
-        verify_process_reaped("VM", vm_process_identity),
-    );
-    failures.record(
-        "verifying namespace holder process reap",
-        verify_process_reaped("namespace holder", holder_process_identity),
-    );
-    let processes_us = kill_start.elapsed().as_micros();
+    let vm_reaped = verify_process_reaped("VM", vm_process_identity);
+    let holder_gone = verify_process_reaped("namespace holder", holder_process_identity);
+    let processes_reaped = vm_reaped.is_ok() && holder_gone.is_ok();
+    failures.record("verifying VM process reap", vm_reaped);
+    failures.record("verifying namespace holder process reap", holder_gone);
 
     // Sampled HERE, before network cleanup reaps pasta, so the delta covers exactly the two
     // processes whose pre-kill CPU we subtracted. Anything reaped later (pasta) would add
@@ -3168,10 +3181,21 @@ async fn cleanup_vm_inner(
         .saturating_sub(cpu_before)
         .saturating_sub(cpu_spent_before_kill);
 
-    // --- Phase 3: network teardown, now that nothing is using the namespace. -----------
-    let network_start = std::time::Instant::now();
-    failures.record("cleaning network", network.cleanup().await);
-    let network_us = network_start.elapsed().as_micros();
+    // --- Phase 3: network teardown, now that nothing is using the namespace. A network that
+    // does not mind the exiting processes is gone already. --------------------------------
+    let (cleaned, network_us) = match cleaned_beside {
+        Some(cleaned) => cleaned,
+        None => {
+            let network_start = std::time::Instant::now();
+            let cleaned = network.cleanup().await;
+            (cleaned, network_start.elapsed().as_micros())
+        }
+    };
+    failures.record("cleaning network", cleaned);
+    if !processes_reaped {
+        // Cleanup may have left the veth to go with the namespace, which such a process holds.
+        network.delete_left_link().await;
+    }
 
     // --- Phase 4: on-disk reaping. Synchronous — cleanup_vm does not return until every
     // one of these is done. They are independent of each other, so they run concurrently;
@@ -5524,16 +5548,11 @@ pub async fn restore_from_snapshot(
         // A File-backed restore maps the memory file in this VMM and starts no memory server,
         // so this VMM's manager marks the file in use (`uffd::release`) for as long as the
         // process runs. A memory server that starts for another snapshot then leaves its
-        // page cache alone. Best effort, like a server's mark: without it the restore works
-        // and may read pages from disk.
+        // page cache alone, and a create of another VM that would write its own pages into the
+        // file, or give its blocks back, finds that it is read (`--consume-parent`). Without the
+        // mark this VM could read another VM's memory, so the restore fails.
         if let MemoryBackend::File { memory_path, .. } = &restore_config.memory_backend {
-            if let Err(error) = vm_manager.mark_memory_in_use(memory_path).await {
-                warn!(
-                    error = %format!("{error:#}"),
-                    "could not mark the memory file in use: a server that starts for another \
-                     snapshot may drop its cached pages"
-                );
-            }
+            vm_manager.mark_memory_in_use(memory_path).await?;
             // One restore per memory file reads it into the page cache on a thread of its own
             // (`firecracker::file_warmup`); this restore does not wait for it. The manager holds the
             // read, so it ends with this VMM, a kill after a rejected load included. Its lock
@@ -6538,6 +6557,7 @@ async fn reflink_disks_to_snapshot(
     temp_snapshot_dir: &Path,
     commit_free: bool,
 ) -> Result<()> {
+    failpoint::fails("snapshot.disk_copy")?;
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(temp_snapshot_dir);
     let runtime_disks = runtime_disks_of(disk_path, &snapshot_config.vm_id);
     // `commit_free` (--memory-dir): disks with few extents are reflinked into an ordinary
@@ -7292,19 +7312,39 @@ pub async fn acquire_snapshot_stage_lock(
 /// It also holds the parent's stage lock shared ([`acquire_snapshot_stage_lock`]).
 pub struct SnapshotCreateGenerationLocks {
     _files: Vec<std::fs::File>,
+    parent_is_exclusive: bool,
+}
+
+impl SnapshotCreateGenerationLocks {
+    /// Whether the parent's generation is held exclusively, as the target's or for itself.
+    pub fn parent_is_exclusive(&self) -> bool {
+        self.parent_is_exclusive
+    }
+}
+
+/// How a snapshot create locks the generation of its VM's parent snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentLock {
+    /// The create reads the parent.
+    Shared,
+    /// The create changes the parent, and waits for everyone else to be done with it.
+    Exclusive,
+    /// The create would change the parent, and can do without: exclusive when nobody holds the
+    /// lock, and shared otherwise. A `snapshot serve` holds it for as long as it runs.
+    ExclusiveIfFree,
 }
 
 fn snapshot_create_lock_requests(
     target_dir: &Path,
     parent_dir: Option<&Path>,
-    consume_parent: bool,
-) -> Vec<(PathBuf, bool)> {
-    let mut requests = vec![(target_dir.to_path_buf(), true)];
+    parent_lock: ParentLock,
+) -> Vec<(PathBuf, ParentLock)> {
+    let mut requests = vec![(target_dir.to_path_buf(), ParentLock::Exclusive)];
     if let Some(parent_dir) = parent_dir {
         // Re-creating the VM's current parent uses the target's exclusive lock for both
         // roles. Trying to flock the same inode through a second fd can self-deadlock.
         if parent_dir != target_dir {
-            requests.push((parent_dir.to_path_buf(), consume_parent));
+            requests.push((parent_dir.to_path_buf(), parent_lock));
         }
     }
     // Two creates may have inverse target/parent relationships. A single canonical order
@@ -7314,24 +7354,46 @@ fn snapshot_create_lock_requests(
 }
 
 /// Pin a snapshot create's target generation exclusively and its distinct parent generation
-/// shared, or exclusively when the create gives its memory file back (`consume_parent`). Locks are
-/// always acquired in canonical path order to prevent AB/BA deadlocks.
+/// as `parent_lock` says. Locks are always acquired in canonical path order to prevent AB/BA
+/// deadlocks.
 pub async fn acquire_snapshot_create_generation_locks(
     target_dir: &Path,
     parent_dir: Option<&Path>,
-    consume_parent: bool,
+    parent_lock: ParentLock,
 ) -> Result<SnapshotCreateGenerationLocks> {
     let mut files = Vec::new();
-    for (snapshot_dir, exclusive) in
-        snapshot_create_lock_requests(target_dir, parent_dir, consume_parent)
-    {
+    let mut parent_is_exclusive = parent_dir.is_some();
+    for (snapshot_dir, lock) in snapshot_create_lock_requests(target_dir, parent_dir, parent_lock) {
+        let exclusive = match lock {
+            ParentLock::Shared => false,
+            ParentLock::Exclusive => true,
+            ParentLock::ExclusiveIfFree => {
+                let path = snapshot_sibling(&snapshot_dir, "lock");
+                let file = open_lock_file(&path)
+                    .with_context(|| format!("creating snapshot lock: {}", path.display()))?;
+                match file.try_lock().map_err(std::io::Error::from) {
+                    Ok(()) => {
+                        files.push(file);
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("locking {}", path.display()))
+                    }
+                }
+            }
+        };
+        parent_is_exclusive &= exclusive;
         files.push(acquire_snapshot_dir_lock(&snapshot_dir, exclusive).await?);
     }
     // After the generation locks, in the order a memory file rewrite takes them.
     if let Some(parent_dir) = parent_dir {
         files.push(acquire_snapshot_stage_lock(parent_dir, false).await?);
     }
-    Ok(SnapshotCreateGenerationLocks { _files: files })
+    Ok(SnapshotCreateGenerationLocks {
+        _files: files,
+        parent_is_exclusive,
+    })
 }
 
 /// Refuse a snapshot of a restored VM whose restore has not been acknowledged.
@@ -7640,20 +7702,20 @@ fn read_extra_files(reader: Option<ExtraFilesReader>) -> Result<Vec<(String, Vec
     )
 }
 
-/// Publish a snapshot built in `temp_snapshot_dir` as `snapshot_dir`: write the caller's
-/// extra files (the volumes' inode tables, gathered while the VM was paused) and fcvm's
-/// `config.json` into it, then atomically replace `snapshot_dir` with it.
+/// Finish the snapshot staged in `temp_snapshot_dir`: write the caller's extra files (the
+/// volumes' inode tables, gathered while the VM was paused) and fcvm's `config.json` into it.
+/// [`publish_snapshot_dir`] then makes it the snapshot.
 ///
-/// Every backend's creator publishes through this, so no backend can finalize a snapshot
-/// (config.json present) without its extra files: a clone restored without a volume's inode
-/// table answers an error for every inode the guest held through it. A failure removes the
-/// temp directory and fails the snapshot.
-async fn publish_snapshot_dir(
+/// Every backend's creator writes its config through this, so no backend can finalize a
+/// snapshot (config.json present) without its extra files: a clone restored without a volume's
+/// inode table answers an error for every inode the guest held through it. A failure removes the
+/// temp directory and fails the snapshot. `commit_free`: the snapshot's memory is in
+/// --memory-dir.
+async fn stage_snapshot_files(
     temp_snapshot_dir: &Path,
-    snapshot_dir: &Path,
     snapshot_config: &crate::storage::snapshot::SnapshotConfig,
     extra_files: Vec<(String, Vec<u8>)>,
-    memory_file: Option<(&crate::reclaim::Owner, &Path)>,
+    commit_free: bool,
 ) -> Result<()> {
     let written: Result<()> = async {
         for (filename, contents) in extra_files {
@@ -7666,7 +7728,6 @@ async fn publish_snapshot_dir(
             let snap_dir = temp_snapshot_dir.to_path_buf();
             let snap_dir_fd = crate::storage::disk::open_dir_fd(&snap_dir)
                 .with_context(|| format!("opening staging snapshot dir {}", snap_dir.display()))?;
-            let commit_free = memory_file.is_some();
             struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
             impl Drop for CancelOnDrop {
                 fn drop(&mut self) {
@@ -7694,23 +7755,37 @@ async fn publish_snapshot_dir(
             .context("writing snapshot config")
     }
     .await;
+    if written.is_err() {
+        let _ = crate::storage::disk::remove_snapshot_dir(temp_snapshot_dir).await;
+    }
+    written
+}
+
+/// Make the staged snapshot in `temp_snapshot_dir` ([`stage_snapshot_files`]) the one in
+/// `snapshot_dir`. `memory_file` is the memory file in --memory-dir and its reclaim record.
+/// A failure before the renames removes the staging directory.
+async fn publish_snapshot_dir(
+    temp_snapshot_dir: &Path,
+    snapshot_dir: &Path,
+    memory_file: Option<(&crate::reclaim::Owner, &Path)>,
+) -> Result<()> {
     // A memory file in --memory-dir changes its reclaim record as the last step before the
     // rename (`hand_memory_file_to_publication`), which keeps the window in which a killed
     // create leaves an older build's reclaim a record it cannot read as short as it can be.
     // A `<tag>.old` an earlier crash left, which the rename would remove first, goes before
     // the handover, so nothing slow remains between the two.
-    if written.is_ok() && memory_file.is_some() {
+    if memory_file.is_some() {
         let _ =
             crate::storage::disk::remove_snapshot_dir(&snapshot_sibling(snapshot_dir, "old")).await;
     }
-    let written = written.and_then(|()| match memory_file {
+    let handed = match memory_file {
         Some((owner, target)) => {
             hand_memory_file_to_publication(owner, target, &snapshot_dir.join("memory.bin"))
                 .context("recording the memory file for publication")
         }
         None => Ok(()),
-    });
-    if let Err(e) = written {
+    };
+    if let Err(e) = handed {
         let _ = crate::storage::disk::remove_snapshot_dir(temp_snapshot_dir).await;
         return Err(e);
     }
@@ -9043,31 +9118,29 @@ impl PublishedMemoryFile {
     /// Firecracker syncs the memory file it writes, and `punch_in_place_diff` and
     /// merge_diff_snapshot sync the file they finish. On a btrfs file with dirty pages the
     /// same walk measured about 1,000 times slower (13 to 70 s for 8k to 32k runs).
-    pub async fn log_data_runs(self) {
+    ///
+    /// The walk starts here and logs by itself; the handle is for a caller that waits for it.
+    pub fn log_data_runs(self) -> JoinHandle<()> {
         let Self { snapshot, file } = self;
-        let measured = match file {
-            Ok(file) => tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        tokio::task::spawn_blocking(move || {
+            let measured = file.and_then(|file| {
                 let len = file.metadata().context("reading its length")?.len();
                 Ok((len, data_run_bytes(&file)?))
-            })
-            .await
-            .context("memory file measurement task panicked")
-            .and_then(|measured| measured),
-            Err(e) => Err(e),
-        };
-        match measured {
-            Ok((memory_len, memory_data_bytes)) => info!(
-                snapshot = %snapshot,
-                memory_len,
-                memory_data_bytes,
-                "measured the snapshot's memory file"
-            ),
-            Err(e) => warn!(
-                snapshot = %snapshot,
-                error = %format!("{e:#}"),
-                "could not measure the memory file's data runs"
-            ),
-        }
+            });
+            match measured {
+                Ok((memory_len, memory_data_bytes)) => info!(
+                    snapshot = %snapshot,
+                    memory_len,
+                    memory_data_bytes,
+                    "measured the snapshot's memory file"
+                ),
+                Err(e) => warn!(
+                    snapshot = %snapshot,
+                    error = %format!("{e:#}"),
+                    "could not measure the memory file's data runs"
+                ),
+            }
+        })
     }
 }
 
@@ -9156,6 +9229,10 @@ pub enum ParentMemory<'a> {
     /// `Source`, and give it back to the store behind the save (`storage::consume`). The caller
     /// holds the parent's generation lock exclusively and a `SoleReader` of its memory file.
     Consumed(&'a Path),
+    /// Write only the VM's own pages, over the file itself, which the new snapshot takes over
+    /// (`--consume-parent` with `--memory-dir`, `storage::in_place`), or write a whole new file
+    /// where that cannot be. The caller holds what it holds for `Consumed`.
+    TakenOver(&'a Path),
     /// Write no memory file, only what the VM changed in it (`--overlay`,
     /// `super::snapshot_overlay`). The save leaves the VM's record of what it changed since its
     /// last snapshot as it is, so its diff parent stays the same.
@@ -9197,7 +9274,9 @@ async fn whole_file_from_parent(
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
 ) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused | ParentMemory::Overlay(_) => return Err(None),
+        ParentMemory::Unused | ParentMemory::TakenOver(_) | ParentMemory::Overlay(_) => {
+            return Err(None)
+        }
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
@@ -9358,6 +9437,85 @@ fn hand_memory_file_to_publication(
     )
 }
 
+/// Whether the VM of a Firecracker that says `version` can have its own pages written over its
+/// parent's memory file. A balloon gives pages back by its own rules, and huge pages are not
+/// mapped from the file.
+fn ensure_pages_can_be_saved_in_place(version: &str, balloon: bool, hugepages: bool) -> Result<()> {
+    anyhow::ensure!(
+        parse_firecracker_version(version)?.mem_map,
+        "its Firecracker ({version}) cannot say where its memory is"
+    );
+    anyhow::ensure!(!balloon, "it has a balloon");
+    anyhow::ensure!(!hugepages, "it is on huge pages");
+    Ok(())
+}
+
+/// The parent's memory file in `memory_dir`, when the VM's own pages can be written over it for the
+/// snapshot of `config`. Otherwise a whole new file is written, the parent is left as it is, and
+/// the log says why.
+async fn parents_file_to_take_over(
+    client: &crate::firecracker::FirecrackerClient,
+    parent: &Path,
+    memory_dir: &Path,
+    config: &crate::storage::snapshot::SnapshotConfig,
+) -> Option<crate::storage::in_place::InPlace> {
+    let prepared = async {
+        let version = client.version().await?;
+        let balloon = client.memory_facts().await?.balloon;
+        ensure_pages_can_be_saved_in_place(&version, balloon, config.metadata.hugepages)?;
+        let vmm = api_socket_peer_pid(client.socket_path())
+            .await
+            .context("finding its Firecracker")?;
+        crate::storage::in_place::InPlace::prepare(
+            vmm,
+            parent,
+            memory_dir,
+            u64::from(config.metadata.memory_mib) << 20,
+        )
+    };
+    match prepared.await {
+        Ok(prepared) => Some(prepared),
+        Err(error) => {
+            info!(
+                snapshot = %config.name,
+                parent = %parent.display(),
+                reason = %format!("{error:#}"),
+                "not saving over the parent's memory file; writing a whole new one"
+            );
+            None
+        }
+    }
+}
+
+/// Write the VM's own pages over the parent's memory file, which becomes the file behind `link`, the
+/// new snapshot's `memory.bin`. Returns the file's reclaim record and its path.
+async fn write_in_place(
+    save: crate::storage::in_place::InPlace,
+    map: PathBuf,
+    memory_dir: &Path,
+    link: PathBuf,
+    snapshot: &str,
+) -> Result<(crate::reclaim::Owner, PathBuf)> {
+    let next = crate::storage::disk::linked_memory_target(memory_dir);
+    let (written, owner, next) = tokio::task::spawn_blocking(move || {
+        save.write(&map, &next, &link, || begin_memory_file_owner(&next))
+            .map(|(written, owner)| (written, owner, next))
+    })
+    .await
+    .context("the thread that saves the VM's memory ended")?
+    .context("writing the VM's memory over its parent's")?;
+    info!(
+        snapshot = %snapshot,
+        memory_file = %next.display(),
+        written_bytes = written.bytes,
+        runs = written.runs,
+        lookup_us = written.lookup_us,
+        write_us = written.write_us,
+        "memory file written over the parent's"
+    );
+    Ok((owner, next))
+}
+
 /// How long a memory snapshot's pause and save may take: `max(300, mem_gib * 10)` seconds
 /// (64 GiB is 640 s, 128 GiB 1280 s). 64 GiB at about 500 MB/s takes 128 s for a full
 /// snapshot, and dirty-page tracking costs two to three times that.
@@ -9488,6 +9646,16 @@ pub async fn create_snapshot_core(
         );
     }
 
+    // Only for a VM that stays paused: its pages are written after a VM that goes on would have
+    // been resumed.
+    let stays_paused = source_disposition == SnapshotSourceDisposition::LeavePaused;
+    let mut in_place = match (parent_memory, memory_dir) {
+        (ParentMemory::TakenOver(parent), Some(dir)) if stays_paused => {
+            parents_file_to_take_over(client, parent, dir, &snapshot_config).await
+        }
+        _ => None,
+    };
+
     // Determine base memory for diff snapshot support.
     //
     // Firecracker resets the dirty bitmap after each snapshot, so the diff only
@@ -9544,6 +9712,7 @@ pub async fn create_snapshot_core(
                 .await
                 .context("reading the extents of the parent's memory file")?
             }
+            _ if in_place.is_some() => in_place.as_ref().map_or(0, |it| it.space_required()),
             // An overlay is no longer than a diff.
             _ => snapshot_space_required(
                 snapshot_config.metadata.memory_mib,
@@ -9687,7 +9856,13 @@ pub async fn create_snapshot_core(
         _ => None,
     };
     let mut overlay_disks = None;
-    if !has_base && overlay_save.is_none() {
+    // Where Firecracker says where the VM's memory is, for a save over the parent's file.
+    let memory_map_path = temp_snapshot_dir.join("memory.map");
+    // The state of a snapshot whose memory is gone after a reboot needs no flush.
+    let sync_snapshot_files = in_place
+        .is_some()
+        .then(|| !memory_dir.is_some_and(crate::storage::in_place::is_lost_at_a_reboot));
+    if !has_base && overlay_save.is_none() && in_place.is_none() {
         let created = match memory_dir {
             Some(dir) => {
                 // Recorded before it exists: a create killed before it publishes leaves the
@@ -9855,9 +10030,12 @@ pub async fn create_snapshot_core(
             // failpoint: hold between the read of the balloon and the save, where a
             // target set by `fcvm balloon` must not land.
             failpoint::hit_async("snapshot.post_balloon_read_pre_save").await;
-            let map = overlay_save
-                .as_ref()
-                .map(|it| it.map().display().to_string());
+            let map = match &overlay_save {
+                Some(save) => Some(save.map().display().to_string()),
+                None => in_place
+                    .is_some()
+                    .then(|| memory_map_path.display().to_string()),
+            };
             let save = |base: Option<&PathBuf>| {
                 snapshot_client.create_snapshot(SnapshotCreate {
                     snapshot_type: Some(snapshot_type.to_string()),
@@ -9867,6 +10045,7 @@ pub async fn create_snapshot_core(
                         .then(|| temp_memory_path.display().to_string()),
                     mem_map_path: map.clone(),
                     base_mem_file_path: base.map(|base| base.display().to_string()),
+                    sync_snapshot_files,
                 })
             };
             let consume = match &whole_file_base {
@@ -9917,7 +10096,6 @@ pub async fn create_snapshot_core(
             .await
             .map(|disks| overlay_disks = Some(disks));
     }
-
     // Validate diff snapshot: detect KVM dirty page tracking failure.
     //
     // On ARM64 under load, KVM can silently lose the dirty bitmap — the diff snapshot
@@ -9985,6 +10163,7 @@ pub async fn create_snapshot_core(
                                 mem_file_path: Some(full_memory_path.display().to_string()),
                                 mem_map_path: None,
                                 base_mem_file_path: None,
+                                sync_snapshot_files: None,
                             })
                             .await
                     }
@@ -10294,18 +10473,41 @@ pub async fn create_snapshot_core(
     if let Some(inheritance) = inheritance.take() {
         inheritance.finish().await;
     }
+    let staged = std::time::Instant::now();
+    stage_snapshot_files(
+        &temp_snapshot_dir,
+        &snapshot_config,
+        extra_files,
+        memory_dir.is_some(),
+    )
+    .await?;
+    let config_ms = staged.elapsed().as_secs_f64() * 1000.0;
+    // Last, because from its first page on the parent is lost: a failure of anything above
+    // leaves the parent whole, and the VM can be made from it again. The VM is still paused, as
+    // only a create that stops it saves over the parent.
+    let write_started = std::time::Instant::now();
+    if let (Some(save), Some(dir)) = (in_place.take(), memory_dir) {
+        let link = temp_memory_path.clone();
+        let written = write_in_place(save, memory_map_path, dir, link, &snapshot_config.name);
+        match written.await {
+            Ok(owned) => memory_file_owner = Some(owned),
+            Err(error) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                return Err(error);
+            }
+        }
+    }
+    let memory_ms = write_started.elapsed().as_secs_f64() * 1000.0;
     let publish_started = std::time::Instant::now();
     publish_snapshot_dir(
         &temp_snapshot_dir,
         snapshot_dir,
-        &snapshot_config,
-        extra_files,
         memory_file_owner
             .as_ref()
             .map(|(owner, target)| (owner, target.as_path())),
     )
     .await?;
-    let publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
+    let publish_ms = config_ms + publish_started.elapsed().as_secs_f64() * 1000.0;
     // The published snapshot owns its memory file now. A record that cannot be discarded is
     // harmless: its undo spares the file the published link names.
     if let Some((owner, _)) = memory_file_owner.take() {
@@ -10316,6 +10518,7 @@ pub async fn create_snapshot_core(
     }
 
     // stage_ms: the new generation's directory and its memory file, before the pause;
+    // memory_ms: the VM's own pages, written over the parent's memory file;
     // publish_ms: the atomic replace, the old generation's removal included
     let tenth = |ms: f64| (ms * 10.0).round() / 10.0;
     let actual_type = match (is_overlay, use_diff) {
@@ -10328,6 +10531,7 @@ pub async fn create_snapshot_core(
         snapshot_type = actual_type,
         disk = %snapshot_config.disk_path.display(),
         stage_ms = tenth(stage_ms),
+        memory_ms = tenth(memory_ms),
         publish_ms = tenth(publish_ms),
         "snapshot created successfully"
     );
@@ -10739,14 +10943,8 @@ pub async fn create_snapshot_ch(
         }
     }
 
-    publish_snapshot_dir(
-        &temp_snapshot_dir,
-        snapshot_dir,
-        &snapshot_config,
-        extra_files,
-        None,
-    )
-    .await?;
+    stage_snapshot_files(&temp_snapshot_dir, &snapshot_config, extra_files, false).await?;
+    publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None).await?;
 
     info!(
         snapshot = %snapshot_config.name,
@@ -11926,6 +12124,31 @@ mod tests {
         );
     }
 
+    /// Teardown removes a network beside the exiting processes only when the network says it
+    /// may, only after every signal is out, and never while the health monitor, which enters
+    /// the namespace, still runs.
+    #[test]
+    fn a_network_goes_beside_the_exiting_processes_only_after_signals_and_the_monitor() {
+        let source = include_str!("common.rs");
+        let cleanup = &source[source.find("async fn cleanup_vm_inner(").unwrap()..];
+        let cleanup = &cleanup[..cleanup.find("\n}\n").unwrap()];
+        let at = |text: &str| cleanup.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let order = [
+            at("vm_manager.start_kill()"),
+            at("network.start_kill_processes()"),
+            at("network.cleanup_beside_processes()"),
+            at("let health_stopped = health_stopped.await;"),
+            at("true => Some((network.cleanup().await"),
+            at("tokio::join!(processes_gone, health_then_network)"),
+            at("let processes_reaped = vm_reaped.is_ok() && holder_gone.is_ok();"),
+            at("let cleaned = network.cleanup().await;"),
+            at("if !processes_reaped {"),
+            at("network.delete_left_link().await;"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        assert_eq!(cleanup.matches("network.cleanup()").count(), 2);
+    }
+
     /// The extra disks a clone reflinks into its disk directory are made while holding one of
     /// the store's reflink slots, as the root disk's reflink is (#2311).
     #[test]
@@ -12578,12 +12801,15 @@ mod tests {
         let parent = Path::new("/snapshots/a-parent");
         let target = Path::new("/snapshots/z-target");
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(parent), false),
-            vec![(parent.to_path_buf(), false), (target.to_path_buf(), true)]
+            snapshot_create_lock_requests(target, Some(parent), ParentLock::Shared),
+            vec![
+                (parent.to_path_buf(), ParentLock::Shared),
+                (target.to_path_buf(), ParentLock::Exclusive)
+            ]
         );
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(target), true),
-            vec![(target.to_path_buf(), true)]
+            snapshot_create_lock_requests(target, Some(target), ParentLock::Shared),
+            vec![(target.to_path_buf(), ParentLock::Exclusive)]
         );
     }
 
@@ -12592,9 +12818,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let parent = tmp.path().join("a-parent");
         let target = tmp.path().join("z-target");
-        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent), false)
-            .await
-            .unwrap();
+        let locks =
+            acquire_snapshot_create_generation_locks(&target, Some(&parent), ParentLock::Shared)
+                .await
+                .unwrap();
+        assert!(!locks.parent_is_exclusive());
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let contender_parent = parent.clone();
@@ -12622,12 +12850,41 @@ mod tests {
         // attempting a second flock on the same inode.
         let self_parent = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_snapshot_create_generation_locks(&target, Some(&target), false),
+            acquire_snapshot_create_generation_locks(&target, Some(&target), ParentLock::Shared),
         )
         .await
         .expect("target==parent lock acquisition self-deadlocked")
         .unwrap();
+        assert!(self_parent.parent_is_exclusive());
         drop(self_parent);
+    }
+
+    /// A create that can do without changing the parent takes it exclusively when nobody has it,
+    /// and does not wait for a `snapshot serve`, which holds it for as long as it runs.
+    #[tokio::test]
+    async fn a_parent_that_a_serve_holds_is_not_waited_for() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (parent, target) = (tmp.path().join("a-parent"), tmp.path().join("z-target"));
+        let take = || {
+            acquire_snapshot_create_generation_locks(
+                &target,
+                Some(&parent),
+                ParentLock::ExclusiveIfFree,
+            )
+        };
+        let locks = take().await.unwrap();
+        assert!(locks.parent_is_exclusive());
+        let other = open_lock_file(&snapshot_sibling(&parent, "lock")).unwrap();
+        assert!(other.try_lock_shared().is_err(), "the parent is not held");
+        drop(locks);
+
+        let serve = acquire_snapshot_dir_lock(&parent, false).await.unwrap();
+        let locks = tokio::time::timeout(std::time::Duration::from_secs(120), take())
+            .await
+            .expect("the create waited for the serve")
+            .unwrap();
+        assert!(!locks.parent_is_exclusive());
+        drop(serve);
     }
 
     #[test]
@@ -14529,6 +14786,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "snapshot_space_available(space_dir",
                 "begin_memory_file_owner(&target",
                 "create_linked_memory_file(",
+                "stage_snapshot_files(",
                 "publish_snapshot_dir(",
                 "owner.discard()",
             ],
@@ -14541,12 +14799,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert_in_order(
             "publish_snapshot_dir",
             body_of(source, "async fn publish_snapshot_dir("),
-            &[
-                "in extra_files",
-                "\"config.json\"",
-                "hand_memory_file_to_publication(",
-                "atomic_replace_dir(",
-            ],
+            &["hand_memory_file_to_publication(", "atomic_replace_dir("],
         );
         assert_in_order(
             "hand_memory_file_to_publication",
@@ -14557,6 +14810,48 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "crate::reclaim::forget(",
             ],
         );
+    }
+
+    /// The VM's own pages go over its parent's memory file only when nothing but the publication
+    /// is left that can fail: a disk that could not be copied would otherwise cost both
+    /// generations. `test_a_failed_disk_copy_leaves_the_parent_whole` (tests/test_consume_parent.rs)
+    /// fails a real one.
+    #[test]
+    fn the_parents_file_is_written_over_after_everything_that_can_fail() {
+        let source = include_str!("common.rs");
+        let core = body_of(source, "pub async fn create_snapshot_core(");
+        assert_in_order(
+            "create_snapshot_core",
+            core,
+            &[
+                "source_disposition == SnapshotSourceDisposition::LeavePaused",
+                "(ParentMemory::TakenOver(parent), Some(dir)) if stays_paused",
+                "reflink_disks_to_snapshot(",
+                "extra_files_while_paused(",
+                "read_extra_files(",
+                "stage_snapshot_files(",
+                "write_in_place(",
+                "publish_snapshot_dir(",
+            ],
+        );
+        assert_eq!(core.matches("write_in_place(").count(), 1);
+    }
+
+    /// A VM whose own pages cannot be told from the file's, or not from its page table, has a
+    /// whole file written.
+    #[test]
+    fn a_vm_with_a_balloon_or_huge_pages_is_not_saved_in_place() {
+        let says = "1.16.0+fcvm.mem-map";
+        ensure_pages_can_be_saved_in_place(says, false, false).unwrap();
+        for (version, balloon, hugepages, why) in [
+            ("1.16.0", false, false, "cannot say where its memory is"),
+            (says, true, false, "it has a balloon"),
+            (says, false, true, "it is on huge pages"),
+        ] {
+            let error =
+                ensure_pages_can_be_saved_in_place(version, balloon, hugepages).unwrap_err();
+            assert!(error.to_string().contains(why), "{error:#}");
+        }
     }
 
     /// Only the generation the VM recorded is its parent, not another one of the same name.
@@ -16150,7 +16445,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
         assert_in_order(
             "PublishedMemoryFile::log_data_runs",
-            body_of(source, "pub async fn log_data_runs("),
+            body_of(source, "pub fn log_data_runs("),
             &["spawn_blocking(", "data_run_bytes("],
         );
         for (name, source, signature) in [
@@ -16194,8 +16489,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     /// (#1200, #1684): a clone restored without them answers an error for every inode the
     /// guest held through a volume. `cmd_snapshot_create` hands each backend's creator the
     /// hook that fetches the tables from the VM's fcvm process, each creator calls it while the
-    /// VM is paused, and publishes its directory only through `publish_snapshot_dir`, with the
-    /// tables it read, which writes them before the rename that makes the snapshot visible. No fake VMM can
+    /// VM is paused, and hands the tables it read to `stage_snapshot_files`, which writes them
+    /// before `publish_snapshot_dir` renames the directory into place. No fake VMM can
     /// drive these functions, so the wiring is pinned by their source.
     #[test]
     fn every_memory_snapshot_backend_saves_the_volume_inode_tables_while_paused() {
@@ -16233,8 +16528,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "{signature} publishes its directory without `publish_snapshot_dir`"
             );
             assert!(
-                call(signature, body, "publish_snapshot_dir(").contains("extra_files"),
-                "{signature} does not hand its extra files to `publish_snapshot_dir`"
+                call(signature, body, "stage_snapshot_files(").contains("extra_files"),
+                "{signature} does not hand its extra files to `stage_snapshot_files`"
             );
             // The tables must describe the inodes the saved guest holds, so they are captured
             // before the guest runs again: a resumed guest closes and forgets files at once
@@ -16249,6 +16544,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                     "extra_files_while_paused(",
                     "let hypervisor_resume_result = match source_disposition",
                     "read_extra_files(extra_files_reader)",
+                    "stage_snapshot_files(",
                     "publish_snapshot_dir(",
                 ],
             );
@@ -16265,9 +16561,9 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             ],
         );
         assert_in_order(
-            "publish_snapshot_dir",
-            body_of(source, "async fn publish_snapshot_dir("),
-            &["in extra_files", "\"config.json\"", "atomic_replace_dir("],
+            "stage_snapshot_files",
+            body_of(source, "async fn stage_snapshot_files("),
+            &["in extra_files", "\"config.json\""],
         );
     }
 

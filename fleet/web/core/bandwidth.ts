@@ -6,11 +6,11 @@
 import { deliveredGeometry, STREAM_HEIGHTS, tileGeometry } from "./layout.ts";
 import type { Rect } from "./protocol.ts";
 
-export type Quality = "hi" | "std" | "lo";
+export type Quality = "hi" | "std" | "mid" | "lo";
 
-export const ENC_BPP: Record<Quality, number> = { hi: 4, std: 0.8, lo: 0.25 };
-export const MIN_STREAM_BPS: Record<Quality, number> = { hi: 2_000_000, std: 600_000, lo: 150_000 };
-export const MAX_STREAM_BPS: Record<Quality, number> = { hi: 160_000_000, std: 20_000_000, lo: 20_000_000 };
+export const ENC_BPP: Record<Quality, number> = { hi: 4, std: 0.8, mid: 0.45, lo: 0.25 };
+export const MIN_STREAM_BPS: Record<Quality, number> = { hi: 2_000_000, std: 600_000, mid: 300_000, lo: 150_000 };
+export const MAX_STREAM_BPS: Record<Quality, number> = { hi: 160_000_000, std: 20_000_000, mid: 20_000_000, lo: 20_000_000 };
 export const STREAM_FPS = 30;
 /** What the page lets its direct streams add up to. */
 export const BANDWIDTH_BUDGET_BPS = 80_000_000;
@@ -45,9 +45,9 @@ export interface Fitted {
 /**
  * Heights and qualities that fit the budget. Dimmed streams start at `lo`. Every stream but the
  * kept one moves together, so neighbouring tiles never differ in quality: while the sum is over
- * the budget, all of them drop from `std` to `lo`; then all of them step down one
- * height at a time. Streams at the smallest height stay there, so the floors can
- * leave the sum over budget.
+ * the budget, all of them drop from `std` to `mid`, then to `lo`; then all of them step down one
+ * height at a time. Dimmed streams are at `lo` throughout. Streams at the smallest height stay
+ * there, so the floors can leave the sum over budget.
  */
 export function fitBandwidth(asks: readonly StreamAsk[], imageAspect: number, budgetBps: number = BANDWIDTH_BUDGET_BPS): Fitted {
   const heights = new Map(asks.map((a) => [a.id, a.height]));
@@ -56,8 +56,9 @@ export function fitBandwidth(asks: readonly StreamAsk[], imageAspect: number, bu
   const movable = asks.filter((a) => !a.keep);
   const smallest = STREAM_HEIGHTS[0];
   let bps = total();
-  if (bps > budgetBps && movable.length > 0) {
-    for (const a of movable) quality.set(a.id, "lo");
+  for (const q of ["mid", "lo"] as const) {
+    if (bps <= budgetBps) break;
+    for (const a of movable) if (!a.dim) quality.set(a.id, q);
     bps = total();
   }
   while (bps > budgetBps) {
