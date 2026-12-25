@@ -17,6 +17,7 @@ import {
   FACE_WORDS,
   FIGURE_LAYER,
   HOLED_LAYERS,
+  inTheWay,
   inView,
   layer,
   LAYERS,
@@ -669,11 +670,11 @@ export class McGl {
     // The sections the camera sees, the nearest first: what they hide is then not shaded.
     const away = (s: McSection) => Math.hypot((s.min[0] + s.max[0]) / 2 - cam.eye[0], (s.min[2] + s.max[2]) / 2 - cam.eye[2]);
     const seen = g.sections.filter((s) => s.section.faces.length > 0 && inView(vp, s.section.min, s.section.max)).sort((a, b) => away(a.section) - away(b.section));
-    const faces = (p: Program, first: (s: McSection) => number, count: (s: McSection) => number) => {
+    const faces = (p: Program, first: (s: McSection) => number, count: (s: McSection) => number, among = seen) => {
       gl.uniform1f(p.u["uStep"]!, d.scene.step);
       gl.uniform1i(p.u["uFaces"]!, 0);
       gl.bindVertexArray(this.faceVao);
-      for (const s of seen) {
+      for (const s of among) {
         const n = count(s.section);
         if (n === 0) continue;
         gl.bindTexture(gl.TEXTURE_2D, s.tex);
@@ -694,17 +695,17 @@ export class McGl {
       gl.uniform1f(p.u["uCut"]!, cam.cut);
       gl.uniform1i(p.u["uOpen"]!, cam.open ? 1 : 0);
     };
-    if (cam.open) {
+    const [cutOpen, whole] = [true, false].map((open) => seen.filter((s) => (cam.open && inTheWay(cam, s.section)) === open)) as [typeof seen, typeof seen];
+    if (cutOpen.length > 0) {
       // a build is in the way: it is drawn cut open, and the back of its far walls shows
       gl.disable(gl.CULL_FACE);
       lit(holes);
       cut(holes);
-      faces(holes, () => 0, (s) => s.solid);
+      faces(holes, () => 0, (s) => s.solid, cutOpen);
       gl.enable(gl.CULL_FACE);
-    } else {
-      lit(solid);
-      faces(solid, () => 0, (s) => s.solid);
     }
+    lit(solid);
+    faces(solid, () => 0, (s) => s.solid, whole);
 
     lit(this.box);
     gl.bindVertexArray(this.figVao);

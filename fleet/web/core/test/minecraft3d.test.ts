@@ -18,6 +18,7 @@ import {
   WATER_SWAYS,
   DEFAULT_DAY_TIME,
   figureBoxes,
+  inTheWay,
   inView,
   orbitCam,
   FLIGHT_LAND_MS,
@@ -210,6 +211,25 @@ describe("the camera", () => {
       // a tower behind the bot is in nobody's way
       const behind = built((x, z) => x === 24 && z === Math.floor(p.z + (p.z - free.eye[2]) / 2));
       expect(chaseCam(behind, p).open).toBe(false);
+    });
+
+    it("cuts only the sections its line of sight passes by, and every one the shader's cut can reach", () => {
+      const cam = chaseCam(built((x, z) => x === 23 && z === 20), p);
+      expect(cam.open).toBe(true);
+      const l = [0, 1, 2].map((a) => cam.subject[a]! - cam.eye[a]!);
+      let whole = 0;
+      for (let x = 0; x < 48; x++) {
+        for (let z = 0; z < 48; z++) {
+          const way = inTheWay(cam, { min: [x, 0, z], max: [x + 1, 200, z + 1] });
+          if (!way) whole++;
+          // the shader's own test, at the line's height
+          const c = [x + 0.5 - cam.eye[0], z + 0.5 - cam.eye[2]] as const;
+          const t = Math.min(1, Math.max(0, (c[0] * l[0]! + c[1] * l[2]!) / (l[0]! ** 2 + l[2]! ** 2)));
+          const cut = Math.hypot(c[0] - l[0]! * t, c[1] - l[2]! * t) < cam.cut * (0.75 + 0.6 * t) || Math.hypot(...c) < 4;
+          if (cut) expect(way, `${x},${z}`).toBe(true);
+        }
+      }
+      expect(whole).toBeGreaterThan(48 * 48 * 0.8);
     });
 
     it("follows a bot into a house: the camera stays by the land's level and cuts the roof", () => {

@@ -151,6 +151,15 @@ function shutIn(s: McScene, eye: McVec3, to: McVec3): boolean {
   return hides(s, eye, to, groundAt);
 }
 
+/**
+ * Whether any of a box can be within reach of the cut between the eye and what it looks at (the
+ * shader's: 1.35 times `cut` from that line, 4 blocks from the eye, by a block's middle).
+ */
+export function inTheWay(cam: McCamera, box: { min: readonly [number, number, number]; max: readonly [number, number, number] }): boolean {
+  const reach = Math.max(4, cam.cut * 1.35) + 1;
+  return [0, 2].every((a) => Math.max(cam.eye[a]!, cam.subject[a]!) + reach > box.min[a]! && Math.min(cam.eye[a]!, cam.subject[a]!) - reach < box.max[a]!);
+}
+
 /** Raise the eye, up to `lifts` times, until no land stands between it and `to`; whether it then sees it. */
 function clearSight(s: McScene, eye: McVec3, to: McVec3, lifts: number): boolean {
   for (let lift = 0; ; lift++) {
