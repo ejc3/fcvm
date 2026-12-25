@@ -12,7 +12,7 @@ HOST_SRC := stamp.cpp nv12.cpp logic.cpp mirror.cpp $(RSRC)/json.cpp $(RSRC)/pro
 ALL_SRC := $(HOST_SRC) $(OUT)/screen.pb.cc $(OUT)/screen.grpc.pb.cc screen.cpp source.cpp main.cpp $(RSRC)/subscriber.cpp $(RSRC)/nvenc.cpp $(RSRC)/h264.cpp $(RSRC)/server.cpp $(RSRC)/jpeg.cpp \
 	$(RSRC)/tls.cpp $(RSRC)/gpustats.cpp
 
-.PHONY: all test-host clean
+.PHONY: all test-host compile-check clean
 all: $(OUT)/phone-streamer $(OUT)/test-host
 
 # The emulator's controller service (screen.proto), generated with protoc and gRPC's plugin.
@@ -32,6 +32,12 @@ $(OUT)/test-host: test_host.cpp $(HOST_SRC) *.h
 
 test-host: $(OUT)/test-host
 	$(OUT)/test-host
+
+# The whole streamer compiled and not linked, for a host with no CUDA toolkit: it needs cuda.h
+# (CUDA), the NVENC header (NVCH) and gRPC's headers. The streamer shares the renderer's encoder
+# and server, so a change there can stop it from compiling.
+compile-check: $(OUT)/screen.pb.cc
+	$(CXX) $(CXXFLAGS) -I$(OUT) -fsyntax-only $(ALL_SRC)
 
 clean:
 	rm -rf $(OUT)

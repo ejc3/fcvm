@@ -190,6 +190,15 @@ impl Meter {
     }
 }
 
+/// Whether a side's pages are as captured under `order`: a Chromium-only transform is on
+/// the `fcvm` side's alone.
+fn plain(order: &RendersOrder, side: usize) -> bool {
+    order
+        .overlay
+        .as_ref()
+        .is_none_or(|o| o.text.is_none() && (o.transform.is_none() || side == 1 && o.chromium_only))
+}
+
 /// A completed render, as the host's drivers hand it over.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Completed {
@@ -213,6 +222,8 @@ pub struct Wall {
     params: SearchParams,
     pair: Pair,
     meters: [Meter; 2],
+    /// Where each side's rotation of pages is.
+    cursors: [usize; 2],
     run: bool,
     /// The overlay order the host was last given, and the one its replays serve.
     ordered_seq: Option<u64>,
@@ -228,6 +239,7 @@ impl Wall {
             meters: [Meter::new(n, window_ms, now), Meter::new(n, window_ms, now)],
             pages,
             params,
+            cursors: [0; 2],
             run: false,
             ordered_seq: None,
             serving_seq: None,
@@ -250,22 +262,35 @@ impl Wall {
         }
     }
 
-    /// The coordinator's order. A new overlay changes the work of every render, so both
-    /// sides' searches start again and the windows are emptied; the counts go on.
+    /// The coordinator's order. A new overlay changes the pages of every render, so the
+    /// windows are emptied and each side's dwell starts again; the counts and what the
+    /// searches found go on. On a wall that was running, each side first renders every
+    /// page once, all together, so the change shows soon. The first order is a cold start
+    /// and makes no such pass. A stop or a start searches from nothing.
     pub fn order(&mut self, order: &RendersOrder, now: u64) {
         let seq = order.overlay.as_ref().map(|o| o.seq);
-        if seq != self.ordered_seq {
+        let changed = seq != self.ordered_seq;
+        let toggled = order.run != self.run;
+        if changed {
             self.ordered_seq = seq;
-            self.changed(now);
+            for (side, search) in self.pair.sides.iter_mut().enumerate() {
+                search.pages_changed(plain(order, side), now);
+            }
+            self.empty_windows(now);
         }
-        if order.run != self.run {
+        if toggled {
             self.run = order.run;
-            self.changed(now);
+            self.pair.restart();
+            self.empty_windows(now);
+        } else if changed && self.run {
+            for (side, search) in self.pair.sides.iter_mut().enumerate() {
+                let tiles = &self.meters[side].tiles;
+                search.start_refresh(|page| tiles[page].unsupported.is_some());
+            }
         }
     }
 
-    fn changed(&mut self, now: u64) {
-        self.pair.restart();
+    fn empty_windows(&mut self, now: u64) {
         for m in &mut self.meters {
             m.recent.clear();
             m.cpu.clear();
@@ -337,8 +362,39 @@ impl Wall {
         self.pair.step(now, pressure_usec)
     }
 
-    /// The pages still rotate while a side waits for its turn; this is which ones a side
-    /// renders (all but the unsupported).
+    /// The page of `side`'s next render: the pages it renders, in rotation. During a refresh
+    /// pass, each of them once and then none.
+    pub fn next_page(&mut self, side: usize) -> Option<usize> {
+        if self.pair.sides[side].refreshing() {
+            return self.pair.sides[side].take_refresh();
+        }
+        for _ in 0..self.pages.len() {
+            let page = self.cursors[side] % self.pages.len();
+            self.cursors[side] += 1;
+            if self.renders_page(side, page) {
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    /// A render of `page` could not be given to a worker.
+    pub fn unsent(&mut self, side: usize, page: usize) {
+        self.pair.sides[side].give_back(page);
+    }
+
+    /// The renders each side may have in flight now; none while ordered to stop or withheld.
+    pub fn levels(&self) -> [u32; 2] {
+        if !self.run || self.withheld.is_some() {
+            return [0, 0];
+        }
+        [
+            self.pair.sides[0].in_flight(),
+            self.pair.sides[1].in_flight(),
+        ]
+    }
+
+    /// Which pages a side renders: all but the unsupported.
     pub fn renders_page(&self, side: usize, page: usize) -> bool {
         self.meters[side]
             .tiles
@@ -574,13 +630,13 @@ mod tests {
         assert_eq!(w.report(3_000, None, None).tiles[2].state, "unsupported");
     }
 
-    #[test]
-    fn a_new_overlay_starts_both_searches_again_and_keeps_the_counts() {
+    /// Both sides climb for a while on plain pages, every level taking 100 ms a render.
+    fn climbed() -> (Wall, u64) {
         let mut w = running(0);
         w.step(0, [Some(0), Some(0)]);
         let mut now = 0;
-        // both sides climb for a while
-        for _ in 0..10 {
+        // short of a limit: the sides are still climbing
+        for _ in 0..4 {
             for (side, name) in SIDES.iter().enumerate() {
                 let level = w.report(now, None, None).sides[*name].search.in_flight;
                 for page in 0..2 {
@@ -592,38 +648,259 @@ mod tests {
             now += 1_000;
             w.step(now, [Some(0), Some(0)]);
         }
+        (w, now)
+    }
+
+    /// Every side's refresh pass, rendered.
+    fn refreshed(w: &mut Wall, now: u64) {
+        for side in 0..2 {
+            let level = w.levels()[side];
+            while let Some(page) = w.pair.sides[side].take_refresh() {
+                w.render(&ok(w, side, page, now, 100.0, level));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_overlay_and_its_end_keep_both_searches_and_the_counts() {
+        let (mut w, now) = climbed();
         let before = w.report(now, None, None);
         assert!(before.sides[SIDE_FCVM].search.in_flight > 5);
         assert_eq!(before.overlay_seq, None);
-        let order = RendersOrder {
+        let set = overlay(1);
+        let gone = RendersOrder {
             run: true,
-            overlay: Some(OrderOverlay {
-                text: Some("hello".into()),
-                transform: None,
-                chromium_only: false,
-                seq: 1,
-            }),
+            overlay: None,
         };
-        w.order(&order, now);
-        let after = w.report(now, None, None);
-        for side in SIDES {
-            let s = &after.sides[side];
-            assert_eq!(
-                (s.search.in_flight, s.search.phase),
-                (1, SearchPhase::Starting)
-            );
-            assert!(s.search.curve.is_empty());
-            assert_eq!(s.renders_per_s, 0.0);
-            assert_eq!(s.done, before.sides[side].done);
+        for order in [&set, &gone] {
+            w.order(order, now);
+            let during = w.report(now, None, None);
+            for side in SIDES {
+                let s = &during.sides[side];
+                // the pass over the two pages first, on emptied windows
+                assert_eq!(
+                    (s.search.in_flight, s.search.phase),
+                    (2, SearchPhase::Starting)
+                );
+                assert_eq!(s.renders_per_s, 0.0);
+                assert!(s.done >= before.sides[side].done);
+            }
+            refreshed(&mut w, now);
+            for side in SIDES {
+                assert_eq!(
+                    w.report(now, None, None).sides[side].search,
+                    before.sides[side].search
+                );
+            }
         }
         // the report says which overlay the replays serve, once they do
-        assert_eq!(after.overlay_seq, None);
         w.serving(Some(1));
         assert_eq!(w.report(now, None, None).overlay_seq, Some(1));
         // the same order again changes nothing
         w.step(now + 1_000, [Some(0), Some(0)]);
         let held = w.clone();
-        w.order(&order, now + 1_000);
+        w.order(&gone, now + 1_000);
         assert_eq!(w, held);
+    }
+
+    /// The `kitesurf` side's pages are as captured under a Chromium-only transform, so its
+    /// baseline still holds there.
+    #[test]
+    fn a_chromium_only_transform_is_no_work_of_the_kitesurf_side() {
+        let mut order = overlay(1);
+        let o = order.overlay.as_mut().unwrap();
+        (o.text, o.transform, o.chromium_only) = (None, Some("invert".into()), true);
+        assert!(plain(&order, 1));
+        assert!(!plain(&order, 0));
+    }
+
+    #[test]
+    fn a_stop_and_a_start_search_from_nothing() {
+        let (mut w, now) = climbed();
+        for run in [false, true] {
+            w.order(&RendersOrder { run, overlay: None }, now);
+        }
+        for side in SIDES {
+            let s = &w.report(now, None, None).sides[side].search;
+            assert_eq!((s.in_flight, s.phase), (1, SearchPhase::Starting));
+            assert!(s.curve.is_empty());
+        }
+    }
+
+    fn overlay(seq: u64) -> RendersOrder {
+        RendersOrder {
+            run: true,
+            overlay: Some(OrderOverlay {
+                text: Some(format!("t{seq}")),
+                transform: None,
+                chromium_only: false,
+                seq,
+            }),
+        }
+    }
+
+    /// Fourteen pages, both sides past their first decision, and then a new overlay.
+    fn changed_wall(most: u32) -> Wall {
+        let pages = (0..14)
+            .map(|i| RendersPage {
+                id: format!("p{i}"),
+                url: format!("https://p{i}.test/"),
+            })
+            .collect();
+        let mut w = Wall::new(pages, SearchParams::default(), 20_000, 0);
+        w.cap(0, most);
+        w.cap(1, most);
+        w.order(
+            &RendersOrder {
+                run: true,
+                overlay: None,
+            },
+            0,
+        );
+        w.step(0, [None, None]);
+        w.order(&overlay(1), 1_000);
+        w
+    }
+
+    /// Every page a side hands out now.
+    fn hand_out(w: &mut Wall, side: usize) -> Vec<usize> {
+        std::iter::from_fn(|| w.next_page(side)).take(100).collect()
+    }
+
+    #[test]
+    fn after_an_overlay_change_every_page_is_handed_out_once_at_once() {
+        let mut w = changed_wall(64);
+        for (side, name) in SIDES.iter().enumerate() {
+            assert_eq!(w.levels()[side], 64, "all may be in flight together");
+            let mut pages = hand_out(&mut w, side);
+            pages.sort_unstable();
+            assert_eq!(pages, (0..14).collect::<Vec<_>>());
+            let s = &w.report(1_000, None, None).sides[*name].search;
+            assert_eq!((s.in_flight, s.phase), (14, SearchPhase::Starting));
+        }
+        // a side's most bounds the pass
+        let w = changed_wall(5);
+        assert_eq!(w.levels(), [5, 5]);
+        assert_eq!(
+            w.report(1_000, None, None).sides[SIDE_FCVM]
+                .search
+                .in_flight,
+            5
+        );
+    }
+
+    #[test]
+    fn the_baseline_starts_when_the_last_refresh_render_has_ended() {
+        let mut w = changed_wall(64);
+        // a clear: the captured pages again, which alone a baseline is taken on
+        let cleared = RendersOrder {
+            run: true,
+            overlay: None,
+        };
+        w.order(&cleared, 1_200);
+        let pages = hand_out(&mut w, 0);
+        let pass = w.epochs()[0];
+        // a render from before the change is no page's refresh
+        let mut old = ok(&w, 0, 0, 1_500, 9_000.0, 1);
+        old.epoch = pass - 1;
+        w.render(&old);
+        // however long the pass takes, the search decides nothing from it
+        for &page in &pages[1..] {
+            for _ in 0..4 {
+                w.render(&ok(&w, 0, page, 200_000, 100.0, 64));
+            }
+        }
+        assert_eq!(w.step(400_000, [None, None])[0], 64);
+        assert_eq!(w.epochs()[0], pass);
+        let s = w.report(400_000, None, None).sides[SIDE_FCVM]
+            .search
+            .clone();
+        assert_eq!((s.in_flight, s.curve.len()), (1, 0));
+        // the last one ends
+        w.render(&ok(&w, 0, pages[0], 400_100, 100.0, 64));
+        assert_eq!(w.levels()[0], 1);
+        assert!(w.epochs()[0] > pass, "the baseline is a dwell of its own");
+        // and nothing of the pass is in it: it takes its own three renders of each page
+        assert_eq!(w.step(400_200, [None, None])[0], 1);
+        for page in 0..14 {
+            for _ in 0..3 {
+                w.render(&ok(&w, 0, page, 401_000, 100.0, 1));
+            }
+        }
+        assert_eq!(w.step(402_000, [None, None])[0], 2);
+    }
+
+    #[test]
+    fn a_refresh_render_that_fails_does_not_hold_the_pass() {
+        let mut w = changed_wall(64);
+        for page in hand_out(&mut w, 0) {
+            let mut r = ok(&w, 0, page, 2_000, 100.0, 64);
+            r.error = (page == 3).then(|| "navigate: reset".to_string());
+            w.render(&r);
+        }
+        assert_eq!(w.levels()[0], 1);
+        // the rotation covers the failed page like any other
+        assert_eq!(hand_out_n(&mut w, 0, 14).len(), 14);
+    }
+
+    fn hand_out_n(w: &mut Wall, side: usize, n: usize) -> Vec<usize> {
+        (0..n).filter_map(|_| w.next_page(side)).collect()
+    }
+
+    #[test]
+    fn another_change_during_a_pass_starts_a_new_pass_and_a_stop_ends_it() {
+        let mut w = changed_wall(64);
+        let pages = hand_out(&mut w, 0);
+        let first = w.epochs()[0];
+        for &page in &pages[..10] {
+            w.render(&ok(&w, 0, page, 2_000, 100.0, 64));
+        }
+        w.order(&overlay(2), 3_000);
+        assert_eq!(hand_out(&mut w, 0).len(), 14);
+        // the first pass's renders still out are none of the second's
+        for &page in &pages[10..] {
+            let mut r = ok(&w, 0, page, 4_000, 100.0, 64);
+            r.epoch = first;
+            w.render(&r);
+        }
+        assert_eq!(
+            w.report(4_000, None, None).sides[SIDE_FCVM]
+                .search
+                .in_flight,
+            14
+        );
+        w.order(
+            &RendersOrder {
+                run: false,
+                overlay: overlay(2).overlay,
+            },
+            5_000,
+        );
+        assert_eq!(w.levels(), [0, 0]);
+    }
+
+    /// The first order is a cold start, the benchmark's only one (it may carry an overlay):
+    /// it makes no pass, and neither does a side that is off or a page a side does not render.
+    #[test]
+    fn a_cold_start_makes_no_pass_and_a_pass_skips_what_a_side_does_not_render() {
+        let mut w = Wall::new(pages(), SearchParams::default(), 20_000, 0);
+        w.order(&overlay(1), 0);
+        assert_eq!(w.levels(), [1, 1]);
+        let mut w = running(0);
+        w.off(0);
+        w.unsupported(1, 0, "no".into());
+        w.order(&overlay(1), 1_000);
+        assert_eq!(w.levels()[0], 0);
+        assert_eq!(hand_out(&mut w, 1), [1]);
+    }
+
+    /// A render that could not be given to its worker was not made: its page is still the
+    /// pass's to hand out.
+    #[test]
+    fn a_page_not_sent_to_a_worker_is_handed_out_again() {
+        let mut w = changed_wall(64);
+        let page = w.next_page(0).unwrap();
+        w.unsent(0, page);
+        assert_eq!(hand_out(&mut w, 0).len(), 14);
     }
 }
