@@ -160,20 +160,20 @@ describe("the tiles", () => {
     expect([t.name, t.aria, t.url]).toEqual(["news.ycombinator.com ↗", "news.ycombinator.com: open the live site", "https://news.ycombinator.com/"]);
   });
 
-  it("shows the latest image, the render's time, the count and the meter from the host's figures", () => {
+  it("shows the latest image, the render's time and the count", () => {
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg());
     const v = pagesView(input({ frames: f, images: { [tileKey("fcvm", "example.com")]: loaded(SHA) } }));
     const t = tile(v, "fcvm", "example.com");
-    expect(t).toMatchObject({ img: `blob:https://fleet.example.test/${SHA}`, ms: "289 ms", count: "VM 40", meter: "1.7/s", status: null });
-    expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", meter: "every 2.5 s" });
+    expect(t).toMatchObject({ img: `blob:https://fleet.example.test/${SHA}`, time: "289 ms", count: "VM 40", status: null });
+    expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", time: "200 ms" });
   });
 
   it("says how long a tile's render has been out, over an empty tile and over its image", () => {
     const out = (ago: number) => framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg(), { type: "rendering", side: "fcvm", page: "example.com", since: T0 + HOST_AHEAD - ago });
     const images = { [tileKey("fcvm", "example.com")]: loaded(SHA) };
     const at = (ago: number, over: Partial<PagesInput> = {}) => tile(pagesView(input({ frames: out(ago), ...over })), "fcvm", "example.com");
-    expect(at(4_700)).toMatchObject({ status: "rendering 4 s", clock: null, rendering: null, ms: "289 ms" });
-    expect(at(4_700, { images })).toMatchObject({ status: null, rendering: "rendering 4 s", ms: "289 ms" });
+    expect(at(4_700)).toMatchObject({ status: "rendering 4 s", clock: null, rendering: null, time: "289 ms" });
+    expect(at(4_700, { images })).toMatchObject({ status: null, rendering: "rendering 4 s", time: "289 ms" });
     // once the socket is gone, nothing is said of it
     expect(at(4_700, { images, link: linkInit() }).rendering).toBeNull();
     // a host that says nothing of renders under way
@@ -203,7 +203,7 @@ describe("the tiles", () => {
     expect(t.failed).toBeNull(); // the host's count says 0 failed: the page never counts messages
   });
 
-  it("fills a tile's meter when its side is sooner on that page by more than the threshold, and counts the pages", () => {
+  it("fills a tile's time when its side is sooner on that page by more than the threshold, and counts the pages", () => {
     // fcvm 100 / 200 / 300 ms against Kitesurf 200 / 250 / 300 ms
     const v = pagesView(input());
     expect(tile(v, "fcvm", "example.com").filled).toBe(true);
@@ -211,7 +211,29 @@ describe("the tiles", () => {
     expect(tile(v, "fcvm", "news.ycombinator.com").filled).toBe(true); // 250 / 200 = 1.25
     expect(tile(v, "fcvm", "www.elmundo.es").filled).toBe(false);
     expect(v.centre.sooner).toEqual({ label: "Sooner on", values: ["2", "0"], of: `of ${PAGES.length} pages` });
-    expect(v.centre.legend).toEqual([`Filled meter: sooner on that page by more than ${FILLED_PERCENT}%.`, "Strip: one mark per render."]);
+    expect(v.centre.legend).toEqual(["The time on a tile: how long its last render took.", `Filled time: faster on that page by more than ${FILLED_PERCENT}%.`, "Strip: one mark per render."]);
+  });
+});
+
+describe("a tile zoomed in on", () => {
+  const rows = (v: PagesView, side: "fcvm" | "kitesurf") => tile(v, side, "example.com").zoom.rows.map((r) => [r.label, r.value]);
+  const stats = { type: "stats", at: T0 + HOST_AHEAD, report: report() };
+  const images = { [tileKey("fcvm", "example.com")]: loaded(SHA) };
+
+  it("gives the times of the VM whose picture is shown, not of a later one still being fetched", () => {
+    const f = framesWith(hello, stats, renderMsg({ seq: 7, ms: 288.8, restore_ms: 41.2 }), renderMsg({ seq: 8, at: T0 + HOST_AHEAD + 1, ms: 999, restore_ms: 500, sha256: SHA2 }));
+    expect(rows(pagesView(input({ frames: f, images })), "fcvm")).toEqual([["VM", "40"], ["Restored in", "41 ms"], ["Page drawn in", "248 ms"], ["Total", "289 ms"], ["Same page on Kitesurf", "200 ms"]]);
+  });
+
+  it("a render with no restore has a total alone, beside the fcvm side's", () => {
+    const v = pagesView(input());
+    expect(rows(v, "kitesurf")).toEqual([["Render", "30"], ["Total", "200 ms"], ["Same page on fcvm", "100 ms"]]);
+    expect(tile(v, "kitesurf", "example.com").zoom.note).toBe(T.ZOOM_KITESURF);
+  });
+
+  it("a Chromium-only transform compares nothing", () => {
+    const overlay = { text: null, transform: "invert", chromium_only: true, until: T0 + 60_000, seq: 1 };
+    expect(rows(pagesView(input({ state: stateWith(fleetWith(renders({ overlay }))) })), "fcvm")).toEqual([["VM", "40"], ["Total", "100 ms"]]);
   });
 });
 
@@ -348,7 +370,7 @@ describe("every tile says what is happening, with the last report's numbers and 
   it("a render whose image is still on its way: waiting, with the render's time already shown", () => {
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg());
     const t = tile(pagesView(input({ frames: f, images: { [tileKey("fcvm", "example.com")]: { ...NO_IMAGE, want: SHA, shown: SHA, fetchedAt: T0 } } })), "fcvm", "example.com");
-    expect(t).toMatchObject({ status: T.WAITING, ms: "289 ms", img: null });
+    expect(t).toMatchObject({ status: T.WAITING, time: "289 ms", img: null });
     expect(t.marks.length).toBe(1);
   });
 
@@ -589,7 +611,7 @@ describe("review fixes: the view", () => {
     const r = report();
     r.tiles = r.tiles.map((t) => (t.page === "example.com" && t.side === "fcvm" ? { ...t, failed: 2 } : t));
     const t = tile(pagesView(input({ frames: framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: r }) })), "fcvm", "example.com");
-    expect(t.line).toEqual(["VM 40", "100 ms", "2 failed"]);
+    expect([t.time, t.line]).toEqual(["100 ms", ["VM 40", "2 failed"]]);
   });
 
   it("nothing blank: a side with under two levels says so on its curve; a roster with no pages says so", () => {

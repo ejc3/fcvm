@@ -195,8 +195,9 @@ last drop; and the Faster and Restart buttons. Mock: `FLEET_MOCK_POTATO_PLAYERS=
 
 **Pages** (PROTOCOL.md, "Pages mode"; ARCHITECTURE.md, "Pages mode" and "The page"). One tile
 per page per side, fcvm on the left and Kitesurf on the right, each with the page's latest
-screenshot, the meter, the count and a strip of one mark per render; the centre's figures
-from the host's report; a text and a transform viewers put on every page; each half's Setup
+screenshot, how long its last render took, the count and a strip of one mark per render; a
+press on a tile zooms in on it (a dialog with the picture at full size, that VM's times and
+the other side's time for the page); the centre's figures from the host's report; a text and a transform viewers put on every page; each half's Setup
 list; and under the wall the recorded campaign's table (`core/renders-reference.gen.ts`). The
 roster, the frame socket's names (`state.renders.frame_url` and `frame_url_v4`), `draining`
 and the last report come from `/live`. The page connects to the renders host's frame socket by

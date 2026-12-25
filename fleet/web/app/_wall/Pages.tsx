@@ -7,7 +7,7 @@
 // suite checks them); data-data marks a value shown as it came, data-shared a card every mode
 // shares.
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
 import { pagesText, pagesView, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
 import { NoVideoCard } from "./NoVideoCard.tsx";
@@ -62,7 +62,7 @@ function breakable(name: string) {
   ));
 }
 
-function Tile({ t }: { t: PageTileView }) {
+function Tile({ t, onZoom }: { t: PageTileView; onZoom: (key: string) => void }) {
   return (
     <article className="pg-tile" data-testid="pg-tile" data-side={t.side} data-page={t.page} data-status={t.status ?? ""} style={{ ["--c" as string]: `var(--${t.side})` }}>
       <div className="pg-tile-head">
@@ -72,9 +72,9 @@ function Tile({ t }: { t: PageTileView }) {
       </div>
       <div className={`pg-shot${t.dim ? " dim" : ""}`}>
         {t.img ? <img src={t.img} alt="" data-testid="pg-img" /> : null}
-        {t.meter ? (
-          <span className={`pg-meter${t.filled ? " filled" : ""}`} data-testid="pg-meter" data-pt="">
-            {t.meter}
+        {t.time ? (
+          <span className={`pg-time${t.filled ? " filled" : ""}`} data-testid="pg-ms" data-pt="">
+            {t.time}
           </span>
         ) : null}
         {t.rendering ? (
@@ -97,11 +97,16 @@ function Tile({ t }: { t: PageTileView }) {
             ) : null}
           </div>
         ) : null}
+        <button type="button" className="pg-open" aria-haspopup="dialog" aria-label={t.zoom.aria} onClick={(e) => {
+          // Safari does not focus a button that is clicked, and the zoom gives the focus back to what had it.
+          e.currentTarget.focus({ preventScroll: true });
+          onZoom(t.key);
+        }} data-testid="pg-open" />
       </div>
       <Strip marks={t.marks} side={t.side} />
       <div className="pg-count">
         {t.line.map((x, i) => (
-          <span key={i} className={i === 0 ? undefined : x === t.failed ? "failed" : undefined} data-testid={i === 0 ? "pg-count" : x === t.ms ? "pg-ms" : "pg-failed-count"} data-pt="">
+          <span key={i} className={i === 0 ? undefined : x === t.failed ? "failed" : undefined} data-testid={i === 0 ? "pg-count" : "pg-failed-count"} data-pt="">
             {x}
           </span>
         ))}
@@ -110,7 +115,82 @@ function Tile({ t }: { t: PageTileView }) {
   );
 }
 
-function Half({ h, col, rows, open, onSetup }: { h: HalfView; col: number; rows: number; open: boolean; onSetup: () => void }) {
+/**
+ * A tile zoomed in on: its picture at full size, following the tile as each new VM draws the page.
+ * A native modal dialog: it holds the focus, closes on Escape, and gives the focus back.
+ */
+function Zoom({ t, onClose }: { t: PageTileView; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement | null>(null);
+  const close = useRef<HTMLButtonElement | null>(null);
+  // A layout effect: its cleanup runs while the dialog is still in the document. The focus is moved
+  // here and not by `autoFocus`, which React applies before the dialog is modal.
+  useLayoutEffect(() => {
+    const d = ref.current!;
+    const from = document.activeElement;
+    d.showModal();
+    close.current!.focus({ preventScroll: true });
+    return () => {
+      d.close();
+      if (from instanceof HTMLElement) from.focus({ preventScroll: true });
+    };
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className="pg-zoom"
+      aria-labelledby="pg-zoom-title"
+      data-testid="pg-zoom"
+      data-side={t.side}
+      style={{ ["--c" as string]: `var(--${t.side})` }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      // A press on the dialog itself is a press on the ground around the panel.
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="pg-zoom-panel">
+        <header>
+          <h2 id="pg-zoom-title">
+            <span className="side" data-pt="">
+              {pagesText.SIDE_NAMES[t.side]}
+            </span>{" "}
+            <a className="pg-zoom-name" href={t.url} target="_blank" rel="noopener noreferrer" aria-label={t.aria} data-pt="">
+              {t.name}
+            </a>
+          </h2>
+          <button ref={close} type="button" className="btn" onClick={onClose} data-testid="pg-zoom-close" data-pt="">
+            {pagesText.ZOOM_CLOSE}
+          </button>
+        </header>
+        <div className={`pg-shot${t.dim ? " dim" : ""}`}>
+          {t.img ? <img src={t.img} alt="" data-testid="pg-zoom-img" /> : null}
+          {t.status ? (
+            <div className="pg-status" role="status" data-testid="pg-zoom-status">
+              <span data-pt="">{t.status}</span>
+            </div>
+          ) : null}
+        </div>
+        <Strip marks={t.marks} side={t.side} />
+        <dl data-testid="pg-zoom-rows">
+          {t.zoom.rows.map((r) => (
+            <div key={r.label}>
+              <dt data-pt="">{r.label}</dt>
+              <dd data-pt="">{r.value}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="pg-zoom-note" data-pt="">
+          {t.zoom.note}
+        </p>
+      </div>
+    </dialog>
+  );
+}
+
+function Half({ h, col, rows, open, onSetup, onZoom }: { h: HalfView; col: number; rows: number; open: boolean; onSetup: () => void; onZoom: (key: string) => void }) {
   const id = `pg-setup-${h.side}`;
   return (
     <section className="pg-half" data-side={h.side} data-testid={`pg-half-${h.side}`} style={{ ["--col" as string]: col }} aria-label={h.name}>
@@ -142,7 +222,7 @@ function Half({ h, col, rows, open, onSetup }: { h: HalfView; col: number; rows:
       <div className="pg-tiles">
         {h.tiles.map((t, i) => (
           <div key={t.key} className="pg-cell" style={{ ["--r" as string]: i + 3 }}>
-            <Tile t={t} />
+            <Tile t={t} onZoom={onZoom} />
           </div>
         ))}
         <p className="pg-key pg-cell" style={{ ["--r" as string]: rows + 3 }} data-pt="">
@@ -428,6 +508,7 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
   const [now, setNow] = useState(0);
   const [setup, setSetup] = useState<string | null>(null);
   const [whatIs, setWhatIs] = useState(false);
+  const [zoomed, setZoomed] = useState<string | null>(null);
   const phone = useMedia("(max-width: 600px)");
   const viewRef = useRef<PagesView | null>(null);
 
@@ -478,6 +559,7 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
   }, [client, frames]);
 
   const rows = view.halves[0]?.tiles.length ?? 0;
+  const zoom = view.halves.flatMap((h) => h.tiles).find((t) => t.key === zoomed);
   return (
     <main className="pages-page" data-testid="pages">
       <header className="top-bar pages-top">
@@ -531,11 +613,12 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
       ) : null}
       {view.halves.length > 0 ? (
         <div className="pages-wall" style={{ ["--n" as string]: rows } as CSSProperties}>
-          <Half h={view.halves[0]!} col={1} rows={rows} open={setup === "fcvm"} onSetup={() => setSetup((s) => (s === "fcvm" ? null : "fcvm"))} />
+          <Half h={view.halves[0]!} col={1} rows={rows} open={setup === "fcvm"} onSetup={() => setSetup((s) => (s === "fcvm" ? null : "fcvm"))} onZoom={setZoomed} />
           <Centre v={view} />
-          <Half h={view.halves[1]!} col={2} rows={rows} open={setup === "kitesurf"} onSetup={() => setSetup((s) => (s === "kitesurf" ? null : "kitesurf"))} />
+          <Half h={view.halves[1]!} col={2} rows={rows} open={setup === "kitesurf"} onSetup={() => setSetup((s) => (s === "kitesurf" ? null : "kitesurf"))} onZoom={setZoomed} />
         </div>
       ) : null}
+      {zoom ? <Zoom key={zoom.key} t={zoom} onClose={() => setZoomed(null)} /> : null}
       <Reference v={view} />
       {view.verify.prompt ? (
         <div className="verify-pop" role="dialog" aria-label={view.verify.title} data-shared="">

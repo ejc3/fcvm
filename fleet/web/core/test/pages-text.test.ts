@@ -22,8 +22,6 @@ describe("Pages mode's words are TEXT.md's", () => {
   it("a tile and its states", () => {
     expect(T.tileName("example.com")).toBe("example.com ↗");
     expect(T.tileAria("example.com")).toBe("example.com: open the live site");
-    expect(T.rate("3.5")).toBe("3.5/s");
-    expect(T.every("2.8")).toBe("every 2.8 s");
     expect(T.vmCount("4,240")).toBe("VM 4,240");
     expect(T.renderCount("6,000")).toBe("render 6,000");
     expect(T.msText("283")).toBe("283 ms");
@@ -34,6 +32,14 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.stoppedFor("12")).toBe("No screenshot for 12 s. Trying again.");
     expect(T.UNREACHABLE).toBe("Cannot reach this tile. Trying again.");
     expect(T.unsupported("WebGL")).toBe("Kitesurf doesn't support WebGL (Cloudflare's post)");
+  });
+
+  it("a tile zoomed in on", () => {
+    expect([T.zoomIn("example.com", "fcvm"), T.zoomOther("Kitesurf")]).toEqual(["example.com on fcvm: zoom in", "Same page on Kitesurf"]);
+    expect([T.ZOOM_VM, T.ZOOM_RENDER, T.ZOOM_RESTORED, T.ZOOM_DRAWN, T.ZOOM_TOTAL, T.ZOOM_CLOSE]).toEqual(["VM", "Render", "Restored in", "Page drawn in", "Total", "Close"]);
+    expect(T.ZOOM_FCVM).toBe("Each picture comes from a new VM, which is discarded once the page is drawn.");
+    expect(T.ZOOM_KITESURF).toBe("Each picture is a new render in an engine that is kept running.");
+    for (const s of [T.zoomIn("example.com", "fcvm"), T.zoomOther("Kitesurf"), T.ZOOM_FCVM, T.ZOOM_KITESURF]) expect(T.isPageText(s), s).toBe(true);
   });
 
   it("the centre, with the amended lines", () => {
@@ -53,7 +59,8 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.engines("38")).toBe("38 engines, one per render in flight");
     expect(T.failedLine("0", "35,131", "0", "34,749")).toBe("Failed: 0 of 35,131 · 0 of 34,749");
     expect(T.CURVE_CAPTION).toBe("Renders a second and render time against renders in flight.");
-    expect(T.legendFilled("10")).toBe("Filled meter: sooner on that page by more than 10%.");
+    expect(T.LEGEND_TIME).toBe("The time on a tile: how long its last render took.");
+    expect(T.legendFilled("10")).toBe("Filled time: faster on that page by more than 10%.");
     expect(T.LEGEND_STRIP).toBe("Strip: one mark per render.");
   });
 
@@ -115,12 +122,12 @@ describe("Pages mode's words are TEXT.md's", () => {
 
 describe("isPageText", () => {
   it("takes the mode's strings filled in, and bare values", () => {
-    for (const s of ["One VM per page", "VM 4,240", "283 ms", "3.5/s", "every 2.8 s", "holding at 16; tries 17 in 4 min", "0:04", "1,440 ms", "23.6", 'On every page: "hi there" · Skew · 12 s left', "48 engines", "12 s ago"]) {
+    for (const s of ["One VM per page", "VM 4,240", "283 ms", "example.com on fcvm: zoom in", "holding at 16; tries 17 in 4 min", "0:04", "1,440 ms", "23.6", 'On every page: "hi there" · Skew · 12 s left', "48 engines", "12 s ago"]) {
       expect(T.isPageText(s), s).toBe(true);
     }
   });
   it("refuses anything else", () => {
-    for (const s of ["Loading...", "Connecting", "faster than Kitesurf", "added by a visitor", "Configuration", "202 requests a side"]) {
+    for (const s of ["3.5/s", "every 2.8 s", "Loading...", "Connecting", "faster than Kitesurf", "added by a visitor", "Configuration", "202 requests a side"]) {
       expect(T.isPageText(s), s).toBe(false);
     }
   });
