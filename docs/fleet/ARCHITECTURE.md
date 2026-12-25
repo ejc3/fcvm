@@ -2322,8 +2322,9 @@ machines those K serve: N / K machines per CPU.
   CPUs the unit may use, and reads back `cpuset.cpus.effective`: the ring is confined only
   if the kernel says exactly those K. Every process the agent starts for the ring joins
   `<unit>/potato/tools` after the fork and before it executes (a process that cannot join
-  is not started), and fcvm makes each VM's scope under `<unit>/potato`
-  (`FCVM_CGROUP_PARENT`). So the players' VMMs, the restores and the `fcvm snapshot create`
+  is not started). The gold's scope is made under `<unit>/potato` (`FCVM_CGROUP_PARENT`), and
+  a player's VM has no scope: its processes stay in `tools`, because moving a process between
+  cgroups waits for the kernel, 10 to 20 ms a move. So the players' VMMs, the restores and the `fcvm snapshot create`
   commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them, and they
   are not reserved: the wall's and the phones' VMs are not pinned and may run there too. The
   agent's own task, which reads reports and starts the commands, is outside the cpuset.
@@ -2482,8 +2483,15 @@ Measured above, and each a later PR of this stack, to be measured on the ring:
   costs the guest's memory size in RAM per sleeping player (24 GiB for 96 players of 256 MiB),
   capped at twice that by default; a sleep over the cap goes to the store. The memory does not
   survive a reboot, and neither do the players: the next agent boots them fresh.
-- **Keep the network across a sleep.** The routed network costs 103 ms of the wake and
-  46 ms of the teardown, and a player's address never changes.
+- **Only the changed pages are saved: done.** The agent adds `--consume-parent`, and a player's
+  own pages are written over the memory file it was woken from, which becomes the new
+  snapshot's (DESIGN.md, `--consume-parent`). A player's first sleep writes a whole file: its
+  parent is the gold, whose file is never written. A save that fails after its first page
+  leaves no snapshot, and the player is booted fresh, as after any failed sleep.
+- **A sleeping player keeps nothing but its saved state.** Its snapshot directory and its
+  memory file are all of it: no process, namespace, link, address or cgroup. A network kept
+  for a sleeper would make the wake shorter, but a host has a limited number of them and the
+  ring is there to show many more players than the host could run at once.
 
 ### Stack of PRs
 

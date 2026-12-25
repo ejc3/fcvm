@@ -1177,6 +1177,16 @@ fn start_vm(cfg: &PotatoCfg, args: &[String], slot: &str) -> Result<Vm> {
     })
 }
 
+/// Start the fcvm that restores player `n`: as [`start_vm`], and the VM stays in the ring's
+/// cgroup ([`RingCgroup::confine_player`]).
+fn start_player(cfg: &PotatoCfg, args: &[String], n: u32) -> Result<Vm> {
+    Vm::spawn_args_in(&cfg.fcvm, args, &PotatoCfg::tag(n), |cmd| {
+        if let Some(cgroup) = &cfg.cgroup {
+            cgroup.confine_player(cmd);
+        }
+    })
+}
+
 /// Wait for `port`, which only a running `vm` can answer. If the VM's fcvm exits first (a
 /// refused preflight, a snapshot that is gone), fail at once with its exit status and last
 /// lines instead of waiting out the port's deadline, and say so at warn: nothing else logs
@@ -1287,8 +1297,7 @@ impl Ops for FcvmOps {
                     let _slot = slots.acquire().await.map_err(|e| unstarted(e.into()))?;
                     let addr = cfg.net.player(n).map_err(unstarted)?;
                     let args = cfg.restore_args(GOLD, n).map_err(unstarted)?;
-                    let mut vm =
-                        holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
+                    let mut vm = holder.hold(start_player(&cfg, &args, n).map_err(unstarted)?);
                     let assigned = while_running(&mut vm, &PotatoCfg::tag(n), async {
                         until_listening(addr, BOOT_DEADLINE).await?;
                         let answer = ask(
@@ -1423,8 +1432,7 @@ impl Ops for FcvmOps {
                 let r = async {
                     let args = cfg.restore_args(&PotatoCfg::tag(n), n).map_err(unstarted)?;
                     let addr = cfg.net.player(n).map_err(unstarted)?;
-                    let mut vm =
-                        holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
+                    let mut vm = holder.hold(start_player(&cfg, &args, n).map_err(unstarted)?);
                     let listening = while_running(&mut vm, &PotatoCfg::tag(n), async {
                         let probed = until_listening(addr, WAKE_DEADLINE).await?;
                         // it catches only once told it woke: a report connection can fail for other
