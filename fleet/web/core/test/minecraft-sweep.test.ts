@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextRead, pictureIsCurrent, pictureText, retryAfterMs, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, type PictureState, type SweepNow } from "../minecraft-sweep.ts";
+import { nextRead, pictureIsCurrent, pictureText, retryAfterMs, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, type PictureState, type SweepNow, readBegun } from "../minecraft-sweep.ts";
 import { fieldKey, type FieldCell } from "../minecraft-field.ts";
 
 const NOW = 1_000_000_000;
@@ -52,7 +52,7 @@ describe("whose world is read next", () => {
       if (turn === null || NOW + t < turn.at) continue;
       began = NOW + t;
       if (!turn.retry) last = began;
-      pictures.set(turn.n, { ...(pictures.get(turn.n) ?? { at: null, failed: 0 }), tried: NOW + t, ...(turn.retry ? {} : { failed: 0 }) });
+      pictures.set(turn.n, readBegun(pictures.get(turn.n) ?? { at: null, tried: 0, failed: 0 }, turn, NOW + t));
       begun.push({ n: turn.n, t });
       reading.set(turn.n, t + (turn.n <= bad ? failMs : 100));
     }
@@ -76,6 +76,16 @@ describe("whose world is read next", () => {
 
   it("a server that failed has its turn on a page that draws so slowly that another is always due", () => {
     expect(sweep(512, 1, 30, 300).triedOf(1)).toBeGreaterThan(3);
+  });
+
+  it("a reset server that fails once more waits as after one failure, not as after all those before the reset", () => {
+    const before = { at: null, tried: NOW - 60_000, failed: 5 };
+    const turn = nextRead([cell(1, { ageS: 3 })], new Map([[1, before]]), idle(), NOW)!;
+    const p = readBegun(before, turn, NOW);
+    p.failed++;
+    expect(retryAfterMs(p.failed)).toBe(retryAfterMs(1));
+    // and a retry that fails goes on counting
+    expect(readBegun({ at: null, tried: 0, failed: 2 }, { n: 1, at: NOW, retry: true }, NOW).failed).toBe(2);
   });
 
   it("counts a server's failures from its launch, which its age gives only to the second", () => {

@@ -62,6 +62,11 @@ export interface SweepTurn {
   retry: boolean;
 }
 
+/** What the page knows of a server's picture once `turn`'s read of it has begun: what is not a retry starts the count of failures over, since those before it were of an earlier launch. */
+export function readBegun<P extends PictureState>(p: P, turn: SweepTurn, now: number): P {
+  return { ...p, tried: now, failed: turn.retry ? p.failed : 0 };
+}
+
 /** What the sweep has open and when it last did something, as nextRead needs it. */
 export interface SweepNow {
   /** The servers being read, and those in the 3D tiles, whose worlds are here already. */

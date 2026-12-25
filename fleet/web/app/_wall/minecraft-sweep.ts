@@ -9,6 +9,7 @@ import {
   focusOf,
   marksOf,
   nextRead,
+  readBegun,
   parseViewMsg,
   pictureIsCurrent,
   remapOf,
@@ -106,9 +107,7 @@ export class McSweep {
     const socket = inp.socketOf(c);
     this.began = now;
     if (!turn.retry) this.last = now;
-    const p = this.pictures.get(c.n) ?? NOT_READ;
-    // what is not a retry starts the count over: the failures before it were of an earlier launch
-    this.pictures.set(c.n, { ...p, tried: now, failed: turn.retry ? p.failed : 0 });
+    this.pictures.set(c.n, readBegun(this.pictures.get(c.n) ?? NOT_READ, turn, now));
     if (socket !== null) this.read(c.n, socket.url, socket.first, upMsOf(c));
     else this.fail(c.n);
   }
