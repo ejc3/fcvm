@@ -277,7 +277,10 @@ export class MockStarts {
     if (reset) this.returnToDefault();
     this.clients.add(ws);
     // Send immediate keyframe so UI hydrates board & lineages cleanly.
-    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000), reset ? STREAM_FLAG_RESET : 0);
+    // A tick's receipts reach up to 50 ms past its time. Once some of the next second's have gone
+    // out, the keyframe is of that second: the page misses part of it, not of the one before.
+    const nowMs = Math.max(this.coordNowMs(), this.curSec * 1000);
+    const kf = this.buildKeyframe(Math.round(nowMs * 1000), reset ? STREAM_FLAG_RESET : 0);
     if (ws.readyState === ws.OPEN) {
       ws.send(kf);
     }
