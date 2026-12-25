@@ -510,15 +510,21 @@ impl OwnerDir {
     /// A VM an older build started can outlive the upgrade, and its records are where that
     /// build wrote them: only the sweep reads them, and not reading them would leak what
     /// such a VM's fcvm made if it is killed.
-    fn record_dirs(self) -> Result<Vec<Self>> {
-        let mut dirs = Vec::new();
-        for name in crate::store_buckets::names().chain(OLD_BUCKETS.chars().map(String::from)) {
-            if let Some(bucket) = self.open_bucket(&name)? {
-                dirs.push(bucket);
+    ///
+    /// Each is opened when the iterator reaches it, so a sweep holds one or two of them. Held
+    /// all at once they take descriptors 64, 128 and 256, and at each of those the kernel
+    /// makes the process a larger descriptor table: with more than one thread that waits for
+    /// an RCU grace period, and the start that swept paid 45 ms for the three.
+    fn record_dirs(self) -> impl Iterator<Item = Result<Self>> {
+        let mut names = crate::store_buckets::names().chain(OLD_BUCKETS.chars().map(String::from));
+        let mut owner = Some(self);
+        std::iter::from_fn(move || {
+            let dir = owner.as_ref()?;
+            match names.find_map(|name| dir.open_bucket(&name).transpose()) {
+                Some(bucket) => Some(bucket),
+                None => owner.take().map(Ok),
             }
-        }
-        dirs.push(self);
-        Ok(dirs)
+        })
     }
 
     fn display(&self, name: &str) -> String {
@@ -2183,8 +2189,8 @@ fn recorded_ids(area: &Path, euid: u32) -> Result<Vec<String>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         }
-        for dir in OwnerDir::open(&path)?.record_dirs()? {
-            for name in dir.names()? {
+        for dir in OwnerDir::open(&path)?.record_dirs() {
+            for name in dir?.names()? {
                 if let Some(id) = name
                     .strip_suffix(".lock")
                     .or_else(|| name.strip_suffix(".json"))
@@ -2202,22 +2208,29 @@ fn recorded_ids(area: &Path, euid: u32) -> Result<Vec<String>> {
 /// directory itself.
 pub async fn reclaim_abandoned_in(path: &Path) -> Reclaimed {
     let mut done = Reclaimed::default();
-    let dirs = match OwnerDir::open(path).and_then(OwnerDir::record_dirs) {
-        Ok(dirs) => dirs,
+    let unreadable = |error: anyhow::Error| warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot read owner records");
+    let owner = match OwnerDir::open(path) {
+        Ok(owner) => owner,
         Err(error) => {
-            warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot read owner records");
+            unreadable(error);
             return done;
         }
     };
     let started = std::time::Instant::now();
-    let mut owners_seen = 0;
-    for dir in &dirs {
-        owners_seen += reclaim_dir(dir, &mut done).await;
+    let (mut owners_seen, mut directories) = (0, 0);
+    for dir in owner.record_dirs() {
+        match dir {
+            Ok(dir) => {
+                directories += 1;
+                owners_seen += reclaim_dir(&dir, &mut done).await;
+            }
+            Err(error) => unreadable(error),
+        }
     }
     debug!(
         dir = %path.display(),
         owners_seen,
-        directories = dirs.len(),
+        directories,
         elapsed_us = started.elapsed().as_micros() as u64,
         "swept owner records"
     );
@@ -4514,6 +4527,33 @@ mod tests {
         // An unconditional sweep leaves them where they are.
         assert_eq!(reclaim_abandoned_in(&dir).await, Reclaimed::default());
         assert!(dir.join(SWEEP_LOCK).exists() && dir.join(SWEEP_STAMP).exists());
+    }
+
+    /// A sweep opens its 256 buckets one after another. A process that holds them all at once
+    /// grows its descriptor table three times, and each growth waits for an RCU grace period.
+    ///
+    /// RED BEFORE THE CHANGE: 257 different descriptors.
+    #[test]
+    fn a_sweep_does_not_hold_its_directories_open_together() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().join("0");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&owner)
+            .unwrap();
+        for name in crate::store_buckets::names() {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(owner.join(name))
+                .unwrap();
+        }
+        let (mut opened, mut descriptors) = (0, std::collections::HashSet::new());
+        for dir in OwnerDir::open(&owner).unwrap().record_dirs() {
+            opened += 1;
+            descriptors.insert(std::os::fd::AsRawFd::as_raw_fd(&dir.unwrap().fd));
+        }
+        assert_eq!(opened, 257);
+        assert!(descriptors.len() < 64, "{} descriptors", descriptors.len());
     }
 
     /// A launch sweeps when no sweep began in this boot within the interval, and otherwise
