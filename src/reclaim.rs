@@ -257,7 +257,7 @@ fn scope_from_env() -> Option<String> {
     std::env::var(SCOPE_ENV).ok().filter(|s| !s.is_empty())
 }
 
-fn boot_id() -> String {
+fn boot_id() -> Result<String> {
     crate::sweep::boot_id()
 }
 
@@ -714,7 +714,7 @@ fn write_record(
     use std::io::Write;
     let record = Record {
         pid: std::process::id(),
-        boot_id: boot_id(),
+        boot_id: boot_id()?,
         user_namespace: current_user_namespace(),
         scope: scope.map(str::to_string),
         resources: resources.to_vec(),
@@ -2285,12 +2285,25 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
             }
         };
         let total = record.resources.len();
+        // Which kernel objects are still there depends on the boot the record is from.
+        let boot = match boot_id() {
+            Ok(boot) => boot,
+            Err(error) => {
+                warn!(owner = %id, error = %format!("{error:#}"), "leaving an owner record");
+                done.remaining += total;
+                if let Some(scope) = record.scope {
+                    *done.scoped.entry(scope).or_default() += total;
+                }
+                release(lock);
+                continue;
+            }
+        };
         // Kernel objects are this process's to undo only when they were made in this
         // boot and in this user namespace's view of the host (a replaced container's
         // records share this directory; their objects went with it).
         let same_namespace = record.user_namespace.unwrap_or(INITIAL_USER_NAMESPACE)
             == current_user_namespace().unwrap_or(INITIAL_USER_NAMESPACE);
-        let same_boot = record.boot_id == boot_id() && same_namespace;
+        let same_boot = record.boot_id == boot && same_namespace;
         let remaining = undo_all(&id, record.resources, same_boot, |list| {
             write_record(dir, &id, record.scope.as_deref(), list)
         })
@@ -4198,7 +4211,7 @@ mod tests {
     fn stuck_record(scope: Option<&str>) -> Record {
         Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: scope.map(str::to_string),
             resources: vec![Resource::Rule {
@@ -4287,7 +4300,7 @@ mod tests {
         std::fs::write(&temp, b"x").unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: Some(current_user_namespace().unwrap() + 1),
             scope: None,
             resources: vec![
@@ -4452,7 +4465,7 @@ mod tests {
         std::fs::write(&old, b"x").unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp { path: old.clone() }],
@@ -4473,7 +4486,7 @@ mod tests {
             .unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp {
@@ -4538,7 +4551,7 @@ mod tests {
         assert!(!first.exists());
         let written = std::fs::read_to_string(&stamp).unwrap();
         let (boot, began) = written.split_once(' ').unwrap();
-        assert_eq!(boot, boot_id());
+        assert_eq!(boot, boot_id().unwrap());
         assert!(began.parse::<u64>().unwrap() <= crate::sweep::boottime_ns());
 
         // Swept within the interval: not due, and the record stays whole.
@@ -4594,7 +4607,7 @@ mod tests {
             (
                 "vm-fourth",
                 crate::sweep::stamp_text(
-                    &boot_id(),
+                    &boot_id().unwrap(),
                     crate::sweep::boottime_ns() + 3_600_000_000_000,
                 ),
             ),
@@ -4609,6 +4622,35 @@ mod tests {
             );
             assert!(!temp.exists());
         }
+    }
+
+    /// A sweep that cannot read the boot id does not take a record of this boot for another
+    /// boot's: the record stays as it is, and the next sweep reclaims it. Nor is a record
+    /// written then.
+    #[tokio::test]
+    async fn a_record_is_left_alone_and_none_is_written_without_the_boot_id() {
+        use crate::sweep::testing::BOOT_ID_UNREADABLE;
+        let (root, dir) = test_dir();
+        let temp = root.path().join("left.tmp");
+        std::fs::write(&temp, b"x").unwrap();
+        let owner = Owner::begin_in(&dir, "vm-left").unwrap();
+        owner.record(Resource::Temp { path: temp.clone() }).unwrap();
+        drop(owner);
+        let record = std::fs::read(record_path(&dir, "vm-left")).unwrap();
+
+        BOOT_ID_UNREADABLE.set(true);
+        let swept = reclaim_abandoned_in(&dir).await;
+        let next = Owner::begin_in(&dir, "vm-next").unwrap();
+        let written = next.record(Resource::Temp { path: temp.clone() });
+        BOOT_ID_UNREADABLE.set(false);
+
+        assert_eq!((swept.owners, swept.resources, swept.remaining), (0, 0, 1));
+        assert!(temp.exists());
+        assert_eq!(std::fs::read(record_path(&dir, "vm-left")).unwrap(), record);
+        assert!(written.is_err() && !record_path(&dir, "vm-next").exists());
+        drop(next);
+        assert_eq!(reclaim_abandoned_in(&dir).await.resources, 1);
+        assert!(!temp.exists());
     }
 
     /// While one launch holds the sweep lock, another launch does not sweep and does not
@@ -4799,7 +4841,7 @@ mod tests {
         std::fs::create_dir(&forged).unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp {
