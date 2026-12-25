@@ -99,7 +99,7 @@ function holdUntilAnswered(ws: WebSocket): void {
       return;
     }
     send(data);
-    if (held === null || typeof data !== "string" || !data.includes('"sync_reply"')) return;
+    if (held === null || typeof data !== "string" || (JSON.parse(data) as { type?: unknown }).type !== "sync_reply") return;
     const frames = held;
     held = null;
     for (const frame of frames) send(frame);

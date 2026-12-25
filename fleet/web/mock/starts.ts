@@ -258,6 +258,7 @@ export class MockStarts {
 
   start(): void {
     if (this.timer !== null) return;
+    this.openSecs.clear();
     this.nextSec = Math.floor((this.coordNowMs() - TICK_MS) / 1000);
     this.lastSceneAdvanceMs = this.coordNowMs();
     this.timer = setInterval(() => this.tick(), TICK_MS);

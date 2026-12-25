@@ -66,6 +66,17 @@ describe("the mock Starts host's seconds", () => {
     expect(mock.page.digestsMismatched).toBe(0);
   });
 
+  it("match when two ticks in a row hold receipts of the second that has just ended", () => {
+    const mock = mockOnClock();
+    engine = mock.engine;
+    mock.join(10);
+    for (let ms = 50; ms <= 950; ms += 50) mock.tick(ms);
+    for (const ms of [1020, 1040]) mock.tick(ms);
+    mock.run(1090);
+    expect(mock.page.digestsMatched).toBeGreaterThan(0);
+    expect(mock.page.digestsMismatched).toBe(0);
+  });
+
   it("match when a tick comes early after one that reached the next second", () => {
     const mock = mockOnClock();
     engine = mock.engine;
