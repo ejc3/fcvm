@@ -171,15 +171,21 @@ fn changes(levels: &[u32]) -> usize {
     levels.windows(2).filter(|w| w[0] != w[1]).count()
 }
 
-/// Steps up: after the first back-off each one is a probe.
+/// The first step back by one: the side has found its limit. Before it the side doubles,
+/// overshoots and goes back further than that.
+fn first_step_back_by_one(levels: &[u32]) -> Option<usize> {
+    levels.windows(2).position(|w| w[0] == w[1] + 1)
+}
+
+/// Steps up: after the limit is found each one is a probe.
 fn probes(levels: &[u32]) -> usize {
     levels.windows(2).filter(|w| w[1] > w[0]).count()
 }
 
-/// The shortest time, in simulated seconds, between two steps up after the side first
-/// stepped back: the time between two probes. None with fewer than two probes.
+/// The shortest time, in simulated seconds, between two steps up after the side found its
+/// limit: the time between two probes. None with fewer than two probes.
 fn shortest_time_between_probes(levels: &[u32]) -> Option<usize> {
-    let first_back = levels.windows(2).position(|w| w[1] < w[0])?;
+    let first_back = first_step_back_by_one(levels)?;
     let ups: Vec<usize> = levels
         .windows(2)
         .enumerate()
@@ -210,7 +216,7 @@ fn a_settled_side_probes_once_per_hold() {
             );
             // Any ten minutes after the climb hold at most two probes: four level changes
             // when both spiked, and one more when a held level stepped down at a hold's end.
-            let settled = r.levels.windows(2).position(|w| w[1] < w[0]).unwrap() + 1;
+            let settled = first_step_back_by_one(&r.levels).unwrap() + 1;
             for start in (settled..secs - 600).step_by(60) {
                 let window = &r.levels[start..start + 600];
                 assert!(
@@ -274,8 +280,11 @@ fn the_search_finds_where_the_fcvm_ladder_bends() {
         assert!((17..=20).contains(&back.from), "seed {seed}: {back:?}");
         let limit = v.limit.unwrap();
         assert!((16..=19).contains(&limit), "seed {seed}: limit {limit}");
+        // doubling overshoots once, to 32, and everything after stays at or under the bend
+        let found = first_step_back_by_one(&r.levels).unwrap();
+        assert!(r.levels.iter().all(|l| *l <= 32), "seed {seed}");
         assert!(
-            r.levels.iter().all(|l| *l <= 20),
+            r.levels[found..].iter().all(|l| *l <= 20),
             "seed {seed}: went past the bend"
         );
         let late = &r.levels[600..];
@@ -308,8 +317,11 @@ fn the_search_finds_where_the_kitesurf_ladder_bends() {
         assert!((38..=44).contains(&back.from), "seed {seed}: {back:?}");
         let limit = v.limit.unwrap();
         assert!((36..=43).contains(&limit), "seed {seed}: limit {limit}");
+        // doubling overshoots once, to 64, and everything after stays at or under the bend
+        let found = first_step_back_by_one(&r.levels).unwrap();
+        assert!(r.levels.iter().all(|l| *l <= 64), "seed {seed}");
         assert!(
-            r.levels.iter().all(|l| *l <= 45),
+            r.levels[found..].iter().all(|l| *l <= 45),
             "seed {seed}: went past the bend"
         );
         let late = &r.levels[1200..];
@@ -325,15 +337,16 @@ fn the_search_finds_where_the_kitesurf_ladder_bends() {
 }
 
 /// The curve the page draws is what each level measured, and it follows the ladder: more
-/// renders a second with every render added until the bend.
+/// renders a second at every level run until the bend.
 #[test]
 fn the_curve_follows_the_ladder_up_to_the_bend() {
     let l = ladder("fcvm", 85.0);
     let r = run(&l, SearchParams::default(), 7, 600);
     let curve = r.search.view().curve;
     assert_eq!(curve[0].in_flight, 1);
-    assert!(curve.len() >= 16);
-    for w in curve.windows(2).take_while(|w| w[1].in_flight <= 14) {
+    let ran: Vec<u32> = curve.iter().map(|c| c.in_flight).collect();
+    assert_eq!(ran[..5], [1, 2, 4, 8, 16], "{ran:?}");
+    for w in curve.windows(2).take_while(|w| w[1].in_flight <= 16) {
         assert!(
             w[1].renders_per_s > w[0].renders_per_s * 0.97,
             "{:?} then {:?}",
@@ -383,6 +396,62 @@ fn a_side_capped_below_its_bend_holds_at_the_cap() {
     assert_eq!((v.in_flight, v.phase), (24, SearchPhase::Holding));
     assert!(v.backed_off.is_none());
     assert_eq!(v.limit, Some(24));
+}
+
+/// With no overlay a side decides as it did before a dwell was summed over the stretches
+/// of captured pages (the second each level began, and the level).
+#[test]
+fn with_no_overlay_the_levels_are_these() {
+    let fcvm: &[(usize, u32)] = &[
+        (23, 2),
+        (35, 4),
+        (42, 8),
+        (47, 16),
+        (51, 32),
+        (56, 17),
+        (61, 16),
+        (361, 17),
+        (365, 16),
+        (665, 17),
+        (669, 16),
+        (969, 17),
+        (973, 16),
+    ];
+    let kitesurf: &[(usize, u32)] = &[
+        (43, 2),
+        (66, 4),
+        (79, 8),
+        (88, 16),
+        (97, 32),
+        (105, 64),
+        (113, 33),
+        (122, 34),
+        (130, 35),
+        (138, 36),
+        (147, 37),
+        (155, 38),
+        (163, 39),
+        (171, 40),
+        (180, 41),
+        (188, 40),
+        (488, 41),
+        (496, 40),
+        (796, 41),
+        (803, 40),
+        (1103, 41),
+        (1112, 40),
+    ];
+    for (name, gap, pinned) in [("fcvm", 85.0, fcvm), ("kitesurf", 46.0, kitesurf)] {
+        let r = run(&ladder(name, gap), SearchParams::default(), 1, 1200);
+        let changed: Vec<(usize, u32)> = r
+            .levels
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] != w[1])
+            .map(|(i, w)| (i + 2, w[1]))
+            .collect();
+        assert_eq!(changed, pinned, "{name}");
+    }
 }
 
 /// One seed, twice: the same levels second by second.

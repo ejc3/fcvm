@@ -435,7 +435,6 @@ export class MockRenders {
     if (this.overlay !== null && now >= this.overlay.until) {
       this.overlay = null;
       this.overlaySeq += 1;
-      this.restartSearch(now);
       this.host.markDirty();
     }
     if (!this.host.awake() || this.absent) return;
@@ -499,18 +498,6 @@ export class MockRenders {
     const s = this.sides[side];
     const m = this.sideFigures(side, this.host.now());
     if (m.renders_per_s > 0 && m.render_ms !== null) s.search.curve.set(s.search.level, { renders_per_s: m.renders_per_s, render_ms: m.render_ms });
-  }
-
-  private restartSearch(now: number): void {
-    for (const side of SIDES) {
-      const se = this.sides[side].search;
-      se.level = 1;
-      se.phase = "starting";
-      se.limit = null;
-      se.backedOff = null;
-      se.curve = new Map();
-      se.nextAt = now + this.opts.stepMs * 2;
-    }
   }
 
   /** The image a tile's render returned: drawn for the page, its variant, and the overlay as that side's replay serves it. */
@@ -804,28 +791,29 @@ export class MockRenders {
     } else if (this.overlay === null || this.overlay.until <= now) {
       return reply.refuse("nothing is set");
     }
+    // A clear waits out no interval and starts none.
+    if (name === "renders_clear") {
+      this.overlay = null;
+      this.overlaySeq += 1;
+      return reply.committed("clear");
+    }
     const mine = this.lastChangeBy.get(viewer);
     if (mine !== undefined && now < mine + this.opts.changeIntervalS * 1000) return reply.refuse(`one change every ${this.opts.changeIntervalS} s`);
     if (this.lastChangeAt !== null && now < this.lastChangeAt + this.opts.globalIntervalS * 1000) return reply.refuse(`the pages changed less than ${this.opts.globalIntervalS} s ago; try again`);
     this.lastChangeBy.set(viewer, now);
     this.lastChangeAt = now;
     this.overlaySeq += 1;
-    if (name === "renders_clear") {
-      this.overlay = null;
-    } else {
-      const base = this.overlay !== null && this.overlay.until > now ? this.overlay : null;
-      const t = transform ?? base?.transform ?? null;
-      this.overlay = {
-        text: text ?? base?.text ?? null,
-        transform: t,
-        chromium_only: t !== null && TRANSFORMS_CHROMIUM_ONLY.includes(t),
-        until: now + this.opts.overlayMs,
-        seq: this.overlaySeq,
-        by: viewer,
-      };
-    }
-    this.restartSearch(now);
-    return reply.committed(name === "renders_overlay" ? "text" : name === "renders_transform" ? "transform" : "clear");
+    const base = this.overlay !== null && this.overlay.until > now ? this.overlay : null;
+    const t = transform ?? base?.transform ?? null;
+    this.overlay = {
+      text: text ?? base?.text ?? null,
+      transform: t,
+      chromium_only: t !== null && TRANSFORMS_CHROMIUM_ONLY.includes(t),
+      until: now + this.opts.overlayMs,
+      seq: this.overlaySeq,
+      by: viewer,
+    };
+    return reply.committed(name === "renders_overlay" ? "text" : "transform");
   }
 
   // ---- faults ----------------------------------------------------------------------------------

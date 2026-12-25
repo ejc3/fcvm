@@ -212,7 +212,7 @@ the mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`,
 `{"shots_fail": "<side>/<page>"}`, `{"shots_slow_ms": n}`, `{"hang": true}` (every handshake
 held unanswered), and `{"reset": true}`.
 
-**Starts**. A 40 x 25 split-flap board in three sub-modes: Ping (each flip is a microVM
+**Starts**. A 40 x 25 split-flap board that opens in Show on the Christmas scene, in three sub-modes: Ping (each flip is a microVM
 started, pinged and torn down), Remember (36 lineages that keep state across snapshot and
 restore) and Show (scenes in which each changed flap runs a microVM). A start counts only once
 the guest answers the backend's fresh nonce with an HMAC and the backend verifies it

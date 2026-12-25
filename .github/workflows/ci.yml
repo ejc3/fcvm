@@ -631,6 +631,25 @@ jobs:
           # The phone streamer's host tests (stamp, colour conversion, geometry, frame
           # selection, the app's requests, scene checks), with the renderer's code.
           make -C fleet/phone/streamer test-host
+      # The fleet's host image builds the phone streamer three hours into its build, from the
+      # renderer's sources. cuda.h comes from NVIDIA's cudart archive (1.3 MB, no toolkit).
+      - name: Keep the CUDA header archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/cudart
+          key: cudart-linux-x86_64-12.8.90
+      - name: The phone streamer compiles (fleet/phone/streamer)
+        run: |
+          set -euo pipefail
+          ./scripts/ci-apt-get.sh update -q
+          sudo DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libzstd-dev libssl-dev
+          ./scripts/cached-download.sh \
+            https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz \
+            8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68 "$RUNNER_TEMP/cudart.tar.xz" "$RUNNER_TEMP/cudart"
+          mkdir -p "$RUNNER_TEMP/cuda"
+          tar -xf "$RUNNER_TEMP/cudart.tar.xz" -C "$RUNNER_TEMP/cuda" --strip-components=1
+          make -C fleet/phone/streamer compile-check CUDA="$RUNNER_TEMP/cuda" NVCH="$RUNNER_TEMP/nv-codec-headers/include"
       # The Windows bridge's host tests (fleet/windows/bridge/test_host.cpp: the desktop
       # check and its reference files, colour conversion, the x264 stream, the action table,
       # the channel check, /health, the reconnect schedule), with the renderer's code. They

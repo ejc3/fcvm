@@ -598,6 +598,82 @@ fn gone(pid: i32) -> bool {
     }
 }
 
+/// The threads of process `pid` that still have a descriptor open. A lease is a descriptor,
+/// so it ends only when no thread of its VMM has one. That is earlier than the process being
+/// [`gone`]: the kernel takes a thread's descriptor table away, then closes the files, and
+/// only later makes the thread a zombie. A thread without descriptors cannot reach the TAP.
+fn threads_with_descriptors(pid: u32) -> Vec<u32> {
+    // What a task or descriptor that has just gone away reads as.
+    let gone =
+        |error: &std::io::Error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH));
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(error) if gone(&error) => return Vec::new(),
+        Err(error) => panic!("listing the threads of {pid}: {error}"),
+    };
+    let mut holding = Vec::new();
+    for task in tasks {
+        let task = match task {
+            Ok(task) => task,
+            Err(error) if gone(&error) => continue,
+            Err(error) => panic!("listing the threads of {pid}: {error}"),
+        };
+        match std::fs::read_dir(task.path().join("fd")).map(|mut fds| fds.next()) {
+            Ok(None) => {}
+            Ok(Some(Ok(_))) => holding.push(task.file_name().to_string_lossy().parse().unwrap()),
+            Ok(Some(Err(error))) | Err(error) if gone(&error) => {}
+            Ok(Some(Err(error))) | Err(error) => {
+                panic!("listing the descriptors of a thread of {pid}: {error}")
+            }
+        }
+    }
+    holding
+}
+
+/// The check [`killed_clones_give_their_namespace_back_and_a_killed_pool_ends_its_clones`]
+/// makes of a VMM, on a running process and on one held in its exit. The held one is the
+/// first process of a new PID namespace: it closes its files and then waits, before it can
+/// become a zombie, for every other process of the namespace to be reaped. The other one
+/// is this test's child, so it is reaped when the test says.
+#[cfg(feature = "privileged-tests")]
+#[test]
+fn a_process_held_in_its_exit_has_no_descriptor_and_a_running_one_has() {
+    // `unshare(CLONE_NEWPID)` changes where the calling thread's children go and nothing
+    // else, so both are spawned from a thread that ends here.
+    let (mut first, mut second) = std::thread::spawn(|| {
+        // SAFETY: unshare takes no pointers and moves only this thread's future children.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWPID) };
+        assert_eq!(unshared, 0, "{}", std::io::Error::last_os_error());
+        let cat = || {
+            std::process::Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("starting cat")
+        };
+        (cat(), cat())
+    })
+    .join()
+    .unwrap();
+    assert!(
+        !threads_with_descriptors(first.id()).is_empty(),
+        "a running process has no descriptor"
+    );
+
+    first.kill().unwrap();
+    // End-of-file: it has closed its files, as a VMM has when its lease ends.
+    let mut rest = Vec::new();
+    first.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
+    assert!(
+        !gone(first.id() as i32),
+        "the process was not held in its exit"
+    );
+    assert_eq!(threads_with_descriptors(first.id()), Vec::<u32>::new());
+
+    second.wait().unwrap();
+    first.wait().unwrap();
+}
+
 async fn all_gone(pids: &[i32], what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while let Some(alive) = pids.iter().find(|pid| !gone(**pid)) {
@@ -1622,7 +1698,7 @@ async fn clones_run_in_recycled_namespaces() {
 
 /// Invariants 2 and 3 with real clones. A clone killed right after its claim, one killed
 /// before its VMM exists, and one killed while its VM runs each give the namespace back,
-/// the last only once its VMM is gone. A clone whose pool is killed exits with an error
+/// the last only once no thread of its VMM has a descriptor left. A clone whose pool is killed exits with an error
 /// that names the lease.
 #[tokio::test]
 async fn killed_clones_give_their_namespace_back_and_a_killed_pool_ends_its_clones() {
@@ -1670,9 +1746,11 @@ async fn killed_clones_give_their_namespace_back_and_a_killed_pool_ends_its_clon
         .pool
         .wait_for("the namespace back", |s| s.resets == 3)
         .await;
-    assert!(
-        gone(vmm as i32),
-        "the namespace was reset while its VMM was running"
+    // The VMM may still be on its way out: see `threads_with_descriptors`.
+    assert_eq!(
+        threads_with_descriptors(vmm),
+        Vec::<u32>::new(),
+        "the namespace was reset while threads of its VMM had descriptors"
     );
     assert_eq!(stats.destroys, 0);
 
