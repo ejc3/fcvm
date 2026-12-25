@@ -2,7 +2,7 @@
 """A path-gated CI job runs for a change to any file its tests read.
 
 The `changes` job (scripts/ci-pr-scope.sh) decides from a pull request's changed files
-which of the jobs gated on its `bench`, `fleet` and `web` outputs run. A test that reads a
+which of the jobs gated on its `bench`, `fleet`, `web` and `docs` outputs run. A test that reads a
 file the script does not route to its job passes on every pull request that does run the
 job, and a pull request changing only that file merges with the job skipped and leaves the
 default branch failing in it: a pull request that moved the host kernel in rootfs-config.toml
@@ -20,7 +20,7 @@ children. A test that only stats a path or lists a directory is not seen. Steps 
 actions (`uses:`) are not traced.
 
     ci-trigger-paths.py record --job JOB -- COMMAND...
-    ci-trigger-paths.py check --job JOB --output bench|fleet|web
+    ci-trigger-paths.py check --job JOB --output bench|fleet|web|docs
 """
 import argparse
 import importlib.util
@@ -287,7 +287,7 @@ def main():
     r.add_argument('command', nargs=argparse.REMAINDER)
     c = sub.add_parser('check')
     c.add_argument('--job', required=True)
-    c.add_argument('--output', required=True, choices=('bench', 'fleet', 'web'))
+    c.add_argument('--output', required=True, choices=('bench', 'fleet', 'web', 'docs'))
     args = parser.parse_args()
     if args.cmd == 'record':
         command = args.command[1:] if args.command[:1] == ['--'] else args.command

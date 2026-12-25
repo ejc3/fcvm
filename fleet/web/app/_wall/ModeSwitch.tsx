@@ -1,6 +1,6 @@
-// The wall, the phones (`?mode=phones`), the potato game (`?mode=potato`), the Windows
-// sandboxes (`?mode=windows`), the Minecraft servers (`?mode=minecraft`), the pages
-// (`?mode=pages`) and Starts (`?mode=starts`) are seven views of one page. Every page's top row
+// The wall, the phones (`?mode=phones`), Starts (`?mode=starts`), the potato game
+// (`?mode=potato`), the Windows sandboxes (`?mode=windows`), the Minecraft servers
+// (`?mode=minecraft`) and the pages (`?mode=pages`) are seven views of one page, linked in that order. Every page's top row
 // starts with this: the site's name and a plain link to each view, in the same place on every
 // view, so moving between them moves nothing. Each page puts its own controls at the row's other
 // end. After the links, the control that opens the mode's explainer card again (ExplainerButton.tsx),
@@ -37,11 +37,11 @@ export function ModeSwitch({ current, showStarts = true, about = true }: { curre
       <nav className="mode-switch" aria-label="View">
         {item("wall", "Wall")}
         {item("phones", "Phones")}
+        {showStarts && item("starts", "Starts")}
         {item("potato", "Potato")}
         {item("windows", "Windows")}
         {item("minecraft", "Minecraft")}
         {item("pages", "Pages")}
-        {showStarts && item("starts", "Starts")}
       </nav>
       {about ? <ExplainerButton /> : null}
     </div>

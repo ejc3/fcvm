@@ -9,6 +9,7 @@ import {
   focusOf,
   marksOf,
   nextRead,
+  readBegun,
   parseViewMsg,
   pictureIsCurrent,
   remapOf,
@@ -41,13 +42,13 @@ export interface SweepInput {
   cells: readonly FieldCell[];
   /** A cell's width over its height. */
   aspect: number;
-  /** The view socket of a server, and what to send first; null while there is none to open. */
-  socketOf: (c: FieldCell) => { url: string; first: string } | null;
+  /** The view socket of a server, and what to send first; null for one without an address. Null itself while the page can open none. */
+  socketOf: ((c: FieldCell) => { url: string; first: string } | null) | null;
   /** The servers in the 3D tiles, by number, with the world each tile holds. */
   held: ReadonlyMap<number, { world: McWorld; remap: Uint8Array | null } | null>;
 }
 
-const NOT_READ: Picture = { at: null, tried: 0, world: null, remap: null, upMs: 0, image: null, look: 0, changed: null };
+const NOT_READ: Picture = { at: null, tried: 0, failed: 0, world: null, remap: null, upMs: 0, image: null, look: 0, changed: null };
 const upMsOf = (c: FieldCell | undefined) => (c?.ageS == null ? Number.POSITIVE_INFINITY : c.ageS * 1000);
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -61,7 +62,11 @@ const HELD_EVERY_MS = 2000;
 export class McSweep {
   private pictures = new Map<number, Picture>();
   private reading = new Map<number, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>();
+  /** When the last read that was not a retry began, when the last of any kind did, when a read last failed, and when one last brought its map. */
   private last = 0;
+  private began = 0;
+  private failedAt = 0;
+  private mapAt = 0;
   private full = document.createElement("canvas");
   private pixels: Uint8ClampedArray | undefined;
   /** The world the servers start from, as the worlds read so far agree, and its picture whole. */
@@ -73,8 +78,8 @@ export class McSweep {
   private look = 1;
   /** Moves with every picture taken: the field is painted again. */
   rev = 0;
-  /** For the test hook and for measuring: reads begun, maps taken and reads given up, the maps' text, and the time spent turning maps into pictures. */
-  stats = { opened: 0, read: 0, failed: 0, bytes: 0, workMs: 0, mostOpen: 0 };
+  /** For the test hook and for measuring: reads begun, maps taken and reads given up (and of which server the last was), the maps' text, and the time spent turning maps into pictures. */
+  stats = { opened: 0, read: 0, failed: 0, lastFailed: 0, bytes: 0, workMs: 0, mostOpen: 0 };
 
   /** Start the read whose turn has come, if a socket is free. Called every frame the page is shown. */
   step(inp: SweepInput, now: number): void {
@@ -95,15 +100,25 @@ export class McSweep {
       this.draw(p);
       left--;
     }
-    if (this.reading.size >= SWEEP_SOCKETS) return;
-    const turn = nextRead(inp.cells, this.pictures, new Set([...this.reading.keys(), ...inp.held.keys()]), this.last, now);
+    if (inp.socketOf === null || this.reading.size >= SWEEP_SOCKETS) return;
+    const turn = nextRead(inp.cells, this.pictures, { reading: new Set(this.reading.keys()), held: new Set(inp.held.keys()), last: this.last, began: this.began, failedAt: this.failedAt, readAt: this.mapAt }, now);
     if (turn === null || now < turn.at) return;
     const c = inp.cells.find((x) => x.n === turn.n)!;
     const socket = inp.socketOf(c);
-    this.last = now;
-    const p = this.pictures.get(c.n);
-    this.pictures.set(c.n, { ...(p ?? NOT_READ), tried: now });
+    this.began = now;
+    if (!turn.retry) this.last = now;
+    this.pictures.set(c.n, readBegun(this.pictures.get(c.n) ?? NOT_READ, turn, now));
     if (socket !== null) this.read(c.n, socket.url, socket.first, upMsOf(c));
+    else this.fail(c.n);
+  }
+
+  /** A read of `n` brought no map, or there was no socket to read it over. */
+  private fail(n: number): void {
+    this.stats.failed++;
+    this.stats.lastFailed = n;
+    this.failedAt = performance.timeOrigin + performance.now();
+    const p = this.pictures.get(n) ?? NOT_READ;
+    this.pictures.set(n, { ...p, failed: p.failed + 1 });
   }
 
   private read(n: number, url: string, first: string, upMs: number): void {
@@ -111,7 +126,7 @@ export class McSweep {
     try {
       ws = new WebSocket(url);
     } catch {
-      this.stats.failed++;
+      this.fail(n);
       return;
     }
     this.stats.opened++;
@@ -120,7 +135,8 @@ export class McSweep {
       const r = this.reading.get(n);
       if (r?.ws !== ws) return;
       this.end(n);
-      this.stats[read ? "read" : "failed"]++;
+      if (read) this.stats.read++;
+      else this.fail(n);
     };
     this.reading.set(n, { ws, timer: setTimeout(() => done(false), SWEEP_READ_MS) });
     this.stats.mostOpen = Math.max(this.stats.mostOpen, this.reading.size);
@@ -135,7 +151,8 @@ export class McSweep {
         this.stats.workMs += performance.now() - from;
         if (m?.type === "hello") remap = remapOf(m.materials);
         if (m?.type !== "map") return;
-        this.take(n, worldFromMap(m), remap, performance.timeOrigin + performance.now(), upMs);
+        this.mapAt = performance.timeOrigin + performance.now();
+        this.take(n, worldFromMap(m), remap, this.mapAt, upMs);
         done(true);
       } catch {
         done(false);
@@ -146,7 +163,7 @@ export class McSweep {
   /** Keep `world` as server `n`'s, and make its picture. */
   private take(n: number, world: McWorld, remap: Uint8Array | null, now: number, upMs: number): void {
     // a 3D tile's world goes on changing under its socket: what is kept is as it is now
-    const p: Picture = { ...(this.pictures.get(n) ?? NOT_READ), world: { ...world, cells: world.cells.slice() }, remap, upMs, at: now, tried: now };
+    const p: Picture = { ...(this.pictures.get(n) ?? NOT_READ), world: { ...world, cells: world.cells.slice() }, remap, upMs, at: now, tried: now, failed: 0 };
     this.pictures.set(n, p);
     this.startDue = true;
     this.draw(p);
@@ -240,6 +257,11 @@ export class McSweep {
   /** Close every socket the sweep has open: the tab is hidden, or the field is not on the page. The pictures stay. */
   stop(): void {
     for (const n of [...this.reading.keys()]) this.end(n);
+  }
+
+  /** When each server's map was last read, by number. */
+  readAt(): Record<number, number> {
+    return Object.fromEntries([...this.pictures].flatMap(([n, p]) => (p.at === null ? [] : [[n, p.at]])));
   }
 
   get open(): number {
