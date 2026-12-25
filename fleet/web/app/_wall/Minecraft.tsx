@@ -234,16 +234,19 @@ function Sheet({
 }) {
   return (
     <aside className={`win-sheet mc-sheet${narrow ? " narrow" : ""}`} role="dialog" aria-labelledby="mc-sheet-title" data-testid="mc-panel" style={top > 0 ? { top } : undefined}>
+      <div className="win-sheet-head">
+        <span className="total" data-testid="mc-countdown">
+          {panel.countdown}
+        </span>
+        <button type="button" className="btn" onClick={onGiveBack} data-testid="mc-give-back">
+          {panel.giveBack}
+        </button>
+      </div>
       <div className="win-sheet-body">
         <section className="card">
-          <div className="head">
-            <h2 id="mc-sheet-title" data-testid="mc-panel-title">
-              {panel.slot}
-            </h2>
-            <span className="total" data-testid="mc-countdown">
-              {panel.countdown}
-            </span>
-          </div>
+          <h2 id="mc-sheet-title" data-testid="mc-panel-title">
+            {panel.slot}
+          </h2>
           <p className="note" data-testid="mc-keys">
             {panel.keys}
           </p>
@@ -292,9 +295,6 @@ function Sheet({
               ))}
             </div>
           ) : null}
-          <button type="button" className="btn" style={{ justifyContent: "center" }} onClick={onGiveBack} data-testid="mc-give-back">
-            {panel.giveBack}
-          </button>
         </section>
       </div>
     </aside>

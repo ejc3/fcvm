@@ -298,7 +298,10 @@ test("taking a server over drives its first bot: a key moves it, the panel times
   }
   const seqs = drives.map((d) => d.msg["seq"] as number);
   expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
-  // give it back: Escape on a keyboard, the button on a phone
+  // give it back: Escape on a keyboard, the button (above the part of the panel that scrolls) on a phone
+  await expect(panel.locator(".win-sheet-body").getByTestId("mc-give-back")).toHaveCount(0);
+  await expect(page.getByTestId("mc-give-back")).toBeInViewport({ ratio: 1 });
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/mc-back-${page.viewportSize()!.width}.png` });
   if (isPhone(info)) await page.getByTestId("mc-give-back").click();
   else await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
