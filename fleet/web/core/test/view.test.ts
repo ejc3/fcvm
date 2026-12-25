@@ -438,10 +438,11 @@ describe("failure states", () => {
 
   it("does not call a host that drains because it was replaced reclaimed by AWS", () => {
     const st = fleet(2, 2);
-    st.fleet.hosts[0].draining = true;
+    const [first] = st.fleet.hosts;
+    first!.draining = true;
     const kinds = (failures: typeof st.failures) => view(stateWith({ ...st, failures }), EPOCH).banners.map((b) => b.kind);
     expect(kinds([])).toContain("reclaimed");
-    const host = st.fleet.hosts[0].name;
+    const host = first!.name;
     const replacing = { kind: "host_replacing", host, since: EPOCH, sbdf: "0000:0a:00.0", error: null };
     expect(kinds([replacing])).not.toContain("reclaimed");
     // A spot notice for it is a reclaim all the same.
