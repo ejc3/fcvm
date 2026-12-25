@@ -665,6 +665,7 @@ mod tests {
             5,
         );
         tile.send_change(&[], &[cell], Some(&vec![]), 6);
+        tile.send(&serde_json::json!({"seq": 7}));
         for (ws, asked) in open.iter_mut().zip([false, true, false]) {
             let m = next(ws).await;
             assert_eq!((&m["seq"], m["ground"].is_string()), (&5.into(), asked));
