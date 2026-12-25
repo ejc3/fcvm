@@ -40,6 +40,78 @@ pub fn cpu_list(cpus: &[u32]) -> String {
         .join(",")
 }
 
+/// Where Linux describes each CPU.
+pub const CPU_SYSFS: &str = "/sys/devices/system/cpu";
+
+/// The hardware threads of `cpu`'s core, `cpu` among them, from
+/// `<root>/cpu<n>/topology/thread_siblings_list`.
+pub fn thread_siblings(root: &Path, cpu: u32) -> Option<Vec<u32>> {
+    let list = root.join(format!("cpu{cpu}/topology/thread_siblings_list"));
+    parse_cpu_list(&std::fs::read_to_string(list).ok()?)
+}
+
+/// The CPUs of `available` whose core runs none of `reserved`: what is left for work that
+/// must not slow what runs on `reserved`, which a busy hardware thread of the same core would.
+/// Refused when a core cannot be read, and when fewer CPUs are left than are reserved.
+pub fn off_the_cores_of(
+    available: &[u32],
+    reserved: &[u32],
+    siblings: &dyn Fn(u32) -> Option<Vec<u32>>,
+) -> Result<Vec<u32>, String> {
+    let mut taken: Vec<u32> = reserved.to_vec();
+    for &cpu in reserved {
+        taken.extend(siblings(cpu).ok_or_else(|| format!("the core of CPU {cpu} cannot be read"))?);
+    }
+    let left: Vec<u32> = available
+        .iter()
+        .copied()
+        .filter(|c| !taken.contains(c))
+        .collect();
+    if left.len() < reserved.len() {
+        return Err(format!(
+            "{} CPUs are left off the cores of CPUs {}, fewer than {}",
+            left.len(),
+            cpu_list(reserved),
+            reserved.len()
+        ));
+    }
+    Ok(left)
+}
+
+fn affinity(cpus: &[u32]) -> Result<nix::sched::CpuSet, String> {
+    let mut set = nix::sched::CpuSet::new();
+    for &cpu in cpus {
+        set.set(cpu as usize)
+            .map_err(|e| format!("CPU {cpu} cannot be named in an affinity mask: {e}"))?;
+    }
+    Ok(set)
+}
+
+/// Set the CPU affinity of every thread of this process to `cpus`: what a thread or a process
+/// started afterwards inherits.
+pub fn pin_this_process(cpus: &[u32]) -> Result<(), String> {
+    let set = affinity(cpus)?;
+    let mut done = std::collections::HashSet::new();
+    loop {
+        let tasks = std::fs::read_dir("/proc/self/task")
+            .map_err(|e| format!("reading /proc/self/task: {e}"))?;
+        let new: Vec<i32> = tasks
+            .filter_map(|t| t.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|tid| !done.contains(tid))
+            .collect();
+        // until a listing names no thread not yet set: one may start while the others are
+        if new.is_empty() {
+            return Ok(());
+        }
+        for tid in new {
+            match nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(tid), &set) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => done.insert(tid),
+                Err(e) => return Err(format!("setting the affinity of thread {tid}: {e}")),
+            };
+        }
+    }
+}
+
 /// The cgroup a process is in, below the cgroup2 root, from its `/proc/<pid>/cgroup`.
 pub fn own_cgroup(proc_cgroup: &str) -> Option<PathBuf> {
     let path = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -425,6 +497,83 @@ impl Join {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Two sockets of four cores with two threads each, numbered as Linux numbers x86: the
+    /// second thread of core `c` is CPU `c + 8`.
+    fn smt(cpu: u32) -> Option<Vec<u32>> {
+        Some(vec![cpu % 8, cpu % 8 + 8])
+    }
+
+    #[test]
+    fn work_beside_reserved_cpus_keeps_off_both_threads_of_their_cores() {
+        let all: Vec<u32> = (0..16).collect();
+        // the reserved CPUs are second threads: the first threads of those cores go too
+        assert_eq!(
+            off_the_cores_of(&all, &[12, 13, 14, 15], &smt).unwrap(),
+            [0, 1, 2, 3, 8, 9, 10, 11]
+        );
+        // no second threads: only the reserved ones go
+        assert_eq!(
+            off_the_cores_of(&all, &[14, 15], &|c| Some(vec![c])).unwrap(),
+            (0..14).collect::<Vec<_>>()
+        );
+        // a CPU the unit may not use is not handed out
+        assert_eq!(
+            off_the_cores_of(&[0, 2, 8, 12, 13], &[12, 13], &smt).unwrap(),
+            [0, 2, 8]
+        );
+    }
+
+    #[test]
+    fn work_is_not_moved_to_fewer_cpus_than_are_reserved_or_past_an_unread_core() {
+        let all: Vec<u32> = (0..16).collect();
+        let few = off_the_cores_of(&all, &(10..16).collect::<Vec<_>>(), &smt).unwrap_err();
+        assert!(few.contains("4 CPUs are left"), "{few}");
+        let unread = off_the_cores_of(&all, &[15], &|_| None).unwrap_err();
+        assert!(unread.contains("core of CPU 15"), "{unread}");
+    }
+
+    #[test]
+    fn a_cores_threads_are_read_from_the_topology() {
+        let root = tempfile::tempdir().unwrap();
+        let topology = root.path().join("cpu3/topology");
+        std::fs::create_dir_all(&topology).unwrap();
+        std::fs::write(topology.join("thread_siblings_list"), "3,11\n").unwrap();
+        assert_eq!(thread_siblings(root.path(), 3), Some(vec![3, 11]));
+        assert_eq!(thread_siblings(root.path(), 4), None);
+    }
+
+    /// The CPUs this thread may use.
+    fn own_cpus() -> Vec<u32> {
+        let set = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+        (0..nix::sched::CpuSet::count())
+            .filter(|&c| set.is_set(c).unwrap())
+            .map(|c| c as u32)
+            .collect()
+    }
+
+    #[test]
+    fn pinning_this_process_covers_its_threads_and_what_it_starts_afterwards() {
+        let one = vec![*own_cpus().last().unwrap()];
+        let (ask, asked) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        // a thread that was already running, as a runtime's workers are
+        let thread = std::thread::spawn(move || {
+            asked.recv().unwrap();
+            tell.send(own_cpus()).unwrap();
+        });
+        pin_this_process(&one).unwrap();
+        ask.send(()).unwrap();
+        assert_eq!(told.recv().unwrap(), one);
+        thread.join().unwrap();
+        let out = std::process::Command::new("grep")
+            .args(["Cpus_allowed_list", "/proc/self/status"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let list = out.split_once(':').unwrap().1.trim();
+        assert_eq!(parse_cpu_list(list).unwrap(), one);
+    }
 
     pub(crate) const OWN: &str = "system.slice/agent.service/agent";
 

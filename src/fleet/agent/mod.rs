@@ -98,6 +98,43 @@ fn starts_argv(
     Ok(argv)
 }
 
+/// The CPUs for everything the agent runs but the potato ring, where the host plays one: those
+/// off the ring's cores, since work on a ring CPU, or on the other thread of its core, slows
+/// the ring's pace. None, for every CPU, where the host plays no ring, and, with a line in the
+/// log, where the ring is not confined or too few CPUs are left.
+fn cpus_beside_the_ring(
+    ring: Option<Option<&ring_cpus::RingCgroup>>,
+    cpu_root: &std::path::Path,
+) -> Option<Vec<u32>> {
+    let chosen = ring?
+        .ok_or_else(|| "the ring is not confined to CPUs".to_string())
+        .and_then(|ring| ring.beside(cpu_root));
+    chosen
+        .map_err(|reason| {
+            tracing::warn!(%reason, "potato: the ring's cores are not kept free of the host's other work");
+        })
+        .ok()
+}
+
+/// Keep this process, and so everything it starts from here on, off the ring's cores
+/// ([`cpus_beside_the_ring`]). The ring's own commands move to its CPUs as they start
+/// ([`ring_cpus::RingCgroup::confine`]).
+fn keep_off_the_ring(ring: Option<Option<&ring_cpus::RingCgroup>>) {
+    let cpu_root = std::path::Path::new(crate::fleet::cpuset::CPU_SYSFS);
+    let Some(cpus) = cpus_beside_the_ring(ring, cpu_root) else {
+        return;
+    };
+    let list = crate::fleet::cpuset::cpu_list(&cpus);
+    match crate::fleet::cpuset::pin_this_process(&cpus) {
+        Ok(()) => {
+            tracing::info!(cpus = %list, "potato: the host's other work is kept off the ring's cores")
+        }
+        Err(reason) => {
+            tracing::warn!(cpus = %list, %reason, "potato: the ring's cores are not kept free of the host's other work")
+        }
+    }
+}
+
 pub struct Agent {
     pub host: String,
     pub gpus: Vec<Gpu>,
@@ -809,6 +846,9 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             restores: minecraft::restores_at_once(
                 std::thread::available_parallelism().map_or(1, |n| n.get()),
             ),
+            host_cpus: std::thread::available_parallelism()
+                .ok()
+                .map(|n| n.get() as u32),
             rootless,
             snapshot: args.minecraft_snapshot.clone(),
         })
@@ -903,6 +943,8 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             "the agent's own cgroup is confined to the harness CPUs and its memory limit"
         );
     }
+    // after what counted the host's CPUs above, and before anything is started
+    keep_off_the_ring(potato.as_ref().map(|p| p.cgroup.as_deref()));
     let starts = if !args.renders {
         if let (Some(image), Some(rate)) = (args.starts_image.as_ref(), args.starts_rate) {
             let argv = starts_argv(
@@ -1713,6 +1755,29 @@ fn wall_conflict(
 
 #[cfg(test)]
 mod tests {
+    /// Without a ring nothing changes; with a ring the host cannot confine, nothing is kept
+    /// off it.
+    #[test]
+    fn nothing_is_moved_without_a_confined_ring() {
+        let none = std::path::Path::new("/nonexistent");
+        assert_eq!(super::cpus_beside_the_ring(None, none), None);
+        assert_eq!(super::cpus_beside_the_ring(Some(None), none), None);
+    }
+
+    /// The pin covers what the agent starts afterwards, so it comes before any start, and
+    /// after what sizes itself from the host's CPUs.
+    #[test]
+    fn the_agent_keeps_off_the_ring_after_counting_cpus_and_before_it_starts_anything() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("\npub async fn run(").unwrap()..];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("no {what}"));
+        let pinned = at("\n    keep_off_the_ring(");
+        assert!(at("restores_at_once(") < pinned && at("host_cpus:") < pinned);
+        assert!(
+            pinned < at("let agent = Agent {") && pinned < at("tokio::spawn(supervise_starts(")
+        );
+    }
+
     #[test]
     fn starts_runs_four_pooled_stores_sharing_128_slots() {
         use crate::fleet::agent::starts_argv;

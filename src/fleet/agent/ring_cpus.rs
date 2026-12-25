@@ -19,8 +19,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::fleet::cpuset::{off_the_cores_of, thread_siblings, CpuCgroup, Join, Unit};
 pub use crate::fleet::cpuset::{own_cgroup, parse_cpu_list, systemd_delegated};
-use crate::fleet::cpuset::{CpuCgroup, Join, Unit};
 
 /// The fewest CPUs a ring can be played on: one machine holds the ball, one is saving and
 /// one must be waking.
@@ -119,6 +119,8 @@ pub struct RingCgroup {
     /// it executes. `fcvm snapshot create` and the players' VMs stay there; the gold's fcvm
     /// moves to its own scope under the ring's cgroup.
     join: Join,
+    /// The CPUs the agent's unit may use, the ring's among them.
+    unit_cpus: Vec<u32>,
 }
 
 /// The ring's cgroup, by name, under the delegated unit.
@@ -151,7 +153,11 @@ impl RingCgroup {
         let cpus = available[available.len() - k as usize..].to_vec();
         let group = CpuCgroup::create(&unit, RING, &cpus)?;
         let join = group.join(Some(TOOLS))?;
-        Ok(RingCgroup { group, join })
+        Ok(RingCgroup {
+            group,
+            join,
+            unit_cpus: available.to_vec(),
+        })
     }
 
     /// The ring's cgroup on this host, or why the ring is not confined.
@@ -172,10 +178,21 @@ impl RingCgroup {
         self.group.cpus()
     }
 
+    /// The CPUs for what else the agent runs that must not slow the ring: those of its unit
+    /// on none of the ring's cores ([`off_the_cores_of`]). `cpu_root` describes the CPUs
+    /// ([`crate::fleet::cpuset::CPU_SYSFS`]).
+    pub fn beside(&self, cpu_root: &Path) -> Result<Vec<u32>, String> {
+        off_the_cores_of(&self.unit_cpus, self.cpus(), &|cpu| {
+            thread_siblings(cpu_root, cpu)
+        })
+    }
+
     /// Make `cmd` a process of the ring: it joins the ring's cgroup after the fork and before
     /// it executes, so nothing of it runs outside the K CPUs, and an fcvm that runs a VM
     /// makes that VM's scope under the ring's cgroup. A process that cannot join does not
-    /// start.
+    /// start. The CPU affinity it inherits from the agent, which leaves out the ring's cores,
+    /// does not hold it: a move to a cpuset that allows none of those CPUs gives a process
+    /// the cpuset's.
     pub fn confine(&self, cmd: &mut std::process::Command) {
         cmd.env(crate::cgroup::PARENT_ENV, self.group.below());
         self.join.confine(cmd);
@@ -380,5 +397,32 @@ mod tests {
             cmd.output().is_err(),
             "no cgroup to join: the process is not started outside it"
         );
+    }
+
+    #[test]
+    fn what_runs_beside_the_ring_keeps_off_its_cores() {
+        let root = tree("cpuset\n", "0-15\n", Some("12-15\n"));
+        let ring = RingCgroup::create(root.path(), Path::new(OWN), &|_| true, 4).unwrap();
+        let cpus = tempfile::tempdir().unwrap();
+        for c in 0..16 {
+            let topology = cpus.path().join(format!("cpu{c}/topology"));
+            std::fs::create_dir_all(&topology).unwrap();
+            std::fs::write(
+                topology.join("thread_siblings_list"),
+                format!("{},{}\n", c % 8, c % 8 + 8),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            ring.beside(cpus.path()).unwrap(),
+            [0, 1, 2, 3, 8, 9, 10, 11]
+        );
+        assert!(ring.beside(&cpus.path().join("none")).is_err());
+        // what the agent keeps itself on, and where it cannot tell the cores, everywhere
+        let chosen = crate::fleet::agent::cpus_beside_the_ring(Some(Some(&ring)), cpus.path());
+        assert_eq!(chosen, Some(vec![0, 1, 2, 3, 8, 9, 10, 11]));
+        let unread = cpus.path().join("none");
+        let chosen = crate::fleet::agent::cpus_beside_the_ring(Some(Some(&ring)), &unread);
+        assert_eq!(chosen, None);
     }
 }

@@ -225,6 +225,7 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         up_attempt: fcvm::fleet::agent::minecraft::UP_PROBE_TIMEOUT,
         steady: 2,
         restores: 3,
+        host_cpus: None,
         rootless: true,
         snapshot: None,
     }
