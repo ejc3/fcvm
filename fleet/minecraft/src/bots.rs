@@ -588,16 +588,19 @@ fn block_name(s: azalea::block::BlockState) -> &'static str {
     k.to_str()
 }
 
-/// The column a bot stands in.
-fn column_of(bot: &Client) -> Option<(i32, i32)> {
-    let p = bot.position().ok()?;
-    Some((p.x.floor() as i32, p.z.floor() as i32))
+/// The column a position is in.
+fn column_at(p: azalea::Vec3) -> (i32, i32) {
+    (p.x.floor() as i32, p.z.floor() as i32)
 }
 
-fn near(bot: &Client, x: i32, z: i32, within: f64) -> bool {
-    bot.position().is_ok_and(|q| {
-        (q.x - x as f64 - 0.5).abs() < within && (q.z - z as f64 - 0.5).abs() < within
-    })
+/// The column a bot stands in.
+fn column_of(bot: &Client) -> Option<(i32, i32)> {
+    bot.position().ok().map(column_at)
+}
+
+/// Whether a position is less than `by` off the middle of column (x, z), along x and along z.
+fn within(p: azalea::Vec3, x: i32, z: i32, by: f64) -> bool {
+    (p.x - x as f64 - 0.5).abs() < by && (p.z - z as f64 - 0.5).abs() < by
 }
 
 /// A bot that found no dry column in reach looks again this long after.
@@ -714,7 +717,7 @@ fn fly(
         }
         Pilot::Walk { x, z, until, doing } => {
             if !walk_over(
-                near(bot, x, z, 2.0),
+                bot.position().is_ok_and(|p| within(p, x, z, 2.0)),
                 bot.is_goto_target_reached(),
                 now,
                 until,
@@ -743,8 +746,17 @@ fn fly(
         Pilot::Build(mut b) => {
             let Ok(world) = bot.world() else { return };
             let step = {
+            // Before the world is locked: the client's tick holds the ECS, which these read, while
+            // it waits to write the world.
+            let at = bot.position().ok();
+            let path_done = bot.is_goto_target_reached();
                 let world = world.read();
-                b.step(now, &Sight { bot, world: &world })
+                let sight = Sight {
+                    at,
+                    path_done,
+                    world: &world,
+                };
+                b.step(now, &sight)
             };
             let rect = b.doing.job.rect;
             *p = Pilot::Build(b);
@@ -798,9 +810,11 @@ fn changes(step: &Step) -> Option<BlockPos> {
     Some(BlockPos::new(x, y, z))
 }
 
-/// The bot's view of the world, for `builder`.
+/// The bot's view of the world, for `builder`. It holds no `Client`: the world is locked while
+/// this is used, and a client may not be asked anything then.
 struct Sight<'a> {
-    bot: &'a Client,
+    at: Option<azalea::Vec3>,
+    path_done: bool,
     world: &'a azalea::world::World,
 }
 
@@ -810,15 +824,17 @@ impl Eyes for Sight<'_> {
     }
 
     fn stands_at(&self, (x, z): (i32, i32)) -> bool {
-        near(self.bot, x, z, 0.35)
+        self.at.is_some_and(|at| within(at, x, z, 0.35))
     }
 
     fn columns_off(&self, (x, z): (i32, i32)) -> i32 {
-        column_of(self.bot).map_or(i32::MAX, |(bx, bz)| (bx - x).abs().max((bz - z).abs()))
+        self.at
+            .map(column_at)
+            .map_or(i32::MAX, |(bx, bz)| (bx - x).abs().max((bz - z).abs()))
     }
 
     fn path_done(&self) -> bool {
-        self.bot.is_goto_target_reached()
+        self.path_done
     }
 }
 
@@ -1424,6 +1440,32 @@ mod tests {
     }
 
     /// A viewer's drive with one action on the blocks `at`, sent at 0.
+    /// The client's tick holds the ECS while it waits to write the world, so a thread that reads
+    /// the world and then asks the bot anything (its position is in the ECS) stops both for good.
+    #[test]
+    fn nothing_asks_the_bot_while_the_world_is_locked() {
+        let src = include_str!("bots.rs");
+        let code: Vec<&str> = src.split("mod tests {").next().unwrap().lines().collect();
+        let mut locked = 0;
+        for (n, line) in code.iter().enumerate() {
+            if !line.trim_start().starts_with("let world = ") || !line.contains(".read();") {
+                continue;
+            }
+            locked += 1;
+            let depth = |l: &str| l.len() - l.trim_start().len();
+            let scope = code[n + 1..]
+                .iter()
+                .take_while(|l| l.trim().is_empty() || depth(l) >= depth(line));
+            for (k, l) in scope.enumerate() {
+                let asks = l
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == "bot");
+                assert!(!asks, "bots.rs:{}: {}", n + k + 2, l.trim());
+            }
+        }
+        assert!(locked >= 4, "{locked}");
+    }
+
     fn driven(
         world: &azalea::world::World,
         map: &Grid,
