@@ -96,7 +96,10 @@ fcvm's lockfile.
   keeps at most 24 builds: past that, or with no room left, the oldest is taken down, the ground
   it lay in (and any snow on it) put back, and another of its footprint built. A search for room
   that found none is not repeated until the map or the builds change, and then no sooner than a
-  wait that doubles from 2 s to 60 s. A bot places or breaks at most one block per 2.3 s, which
+  wait that doubles from 2 s to 60 s. Visitors build in the same
+  world, so a take-down digs a block only while it is still the one the build put there, and a bot
+  makes way for a block only through terrain, plants and its own lot's blocks, leaving anything
+  else in place. A bot places or breaks at most one block per 2.3 s, which
   keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
   footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
   bot's targets and standing places are dry columns, and one that is in water swims or walks to
