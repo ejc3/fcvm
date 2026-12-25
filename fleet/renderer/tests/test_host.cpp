@@ -2171,6 +2171,13 @@ int main() {
     std::vector<uint8_t> px(3 * 64 * 64, 7);
     CHECK(!write_ppm("/dev/full", 64, 64, px), "a frame that did not fit on the disk is reported");
     CHECK(write_ppm("/dev/null", 64, 64, px), "one that did is not");
+    CHECK(partial_name("/x/00001.ppm") != partial_name("/x/00001.ppm"), "two writers of one frame share a file");
+    char dir[] = "/tmp/fleet-ppm-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr, "mkdtemp");
+    std::string frame = std::string(dir) + "/00001.ppm";
+    CHECK(publish_ppm(frame, 64, 64, px) && access(frame.c_str(), F_OK) == 0, "a frame is published under its name");
+    unlink(frame.c_str());
+    CHECK(rmdir(dir) == 0, "a published frame leaves nothing beside it");
   }
   DONE();
 }

@@ -729,7 +729,7 @@ int main(int argc, char** argv) {
       size_t pitch = 0;
       void* nv12 = r.alloc_nv12(wh.first, wh.second, &pitch);
       H264Encoder enc;
-      bool ok = enc.open(r.cu_context(), nv12, pitch, wh.first, wh.second, 30, q, &err);
+      bool ok = enc.open(r.cu_context(), nv12, pitch, wh.first, wh.second, 30, StreamQuality(q), &err);
       CHECK(ok, "encoder %dx%d q%d: %s", wh.first, wh.second, q, err.c_str());
       if (ok) {
         const SpsReorder& h0 = enc.reorder();

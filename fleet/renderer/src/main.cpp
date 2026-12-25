@@ -184,7 +184,7 @@ static int cmd_quality(int argc, char** argv) {
         auto e = std::make_unique<QEnc>();
         int ew = eg.w + el + er, eh = eg.h + et + eb;
         e->nv = r.alloc_nv12(ew, eh, &e->pitch);
-        if (!e->enc.open(r.cu_context(), e->nv, e->pitch, ew, eh, 30, q, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+        if (!e->enc.open(r.cu_context(), e->nv, e->pitch, ew, eh, 30, StreamQuality(q), &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
         std::string path = out + "/tile" + std::to_string(ti) + "-" + quality_name(q) + ".h264";
         e->fp = fopen(path.c_str(), "wb");
         if (!e->fp) throw std::runtime_error("cannot write " + path);
@@ -313,13 +313,7 @@ static int cmd_reel(int argc, char** argv) {
     r.download_rgba(&px);
     for (size_t i = 0; i < rgb.size() / 3; i++)
       for (int c = 0; c < 3; c++) rgb[3 * i + c] = px[4 * i + c];
-    // whole or absent: a part that is stopped leaves no torn frame to be skipped later
-    std::string partial = path + ".part";
-    if (!write_ppm(partial, tl.w, tl.h, rgb) || rename(partial.c_str(), path.c_str()) != 0) {
-      perror(path.c_str());
-      unlink(partial.c_str());
-      return 1;
-    }
+    if (!publish_ppm(path, tl.w, tl.h, rgb)) { perror(path.c_str()); return 1; }
     fprintf(stderr, "frame %d of %d: %dx%d, %d samples, %.0f ms, %u bad\n", k, n, tl.w, tl.h, r.stats().hold_samples, ms, bad);
   }
   return 0;
@@ -342,7 +336,7 @@ static int cmd_startup(int argc, char** argv) {
   size_t pitch = 0;
   void* nv = r.alloc_nv12(tl.w, tl.h, &pitch);
   H264Encoder enc;
-  if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, 1, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+  if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, kQualityStd, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
   r.to_nv12(nv, pitch, tl.w, tl.h, tl.x0, tl.y0, tl.full_h);
   std::vector<uint8_t> au;
   bool key;
@@ -458,7 +452,7 @@ static int cmd_bench(int argc, char** argv) {
       size_t pitch = 0;
       void* nv = r.alloc_nv12(tl.w, tl.h, &pitch);
       H264Encoder enc;
-      if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, 1, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+      if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, kQualityStd, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
       r.reset_history();
       double rsum = 0, esum = 0;
       int spp = 0;
