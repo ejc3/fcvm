@@ -3101,6 +3101,9 @@ All of it is Terraform in ejc3/aws, applied by the jumpbox:
 - **Coordinator:** a dedicated ECS cluster, one Fargate service with the coordinator and a
   `cloudflared` container, its S3 state object, and the Secrets Manager entries (the
   certificate, the Cloudflare DNS token, the Access service token for agents).
+- **Coordinator rollback while a host is replaced:** with `host_replacing` in `failures`, a
+  coordinator built before it does not know which host is being replaced: it is left to it which
+  host is surplus, and it can terminate one that serves.
 - **Coordinator releases:** `.github/workflows/fleet-coordinator-deploy.yml` builds and tests
   the ARM64 image after relevant changes reach main. Its main-only `fleet-stage-deploy`
   environment admits OIDC credentials that can publish that image and invoke one image-only
@@ -3151,7 +3154,8 @@ cleared between customers). DECIDED, all owner-approved:
 
 - **GPU memory is scrubbed twice:** inside each new VM before its workload runs (fails
   closed), and on the host before a GPU returns to the pool. A GPU whose reset or scrub fails
-  is quarantined and the wall re-tiles around it. The residue test and both scrub times are
+  is quarantined and the wall re-tiles around it; when the GPU has left the PCIe link, its
+  host is replaced too (`fleet/PROTOCOL.md`, `host_replacing`). The residue test and both scrub times are
   published.
 - **A standby pool:** GPUs beyond `max_tiles` stay reset, scrubbed and bound, ready for a
   failed or reclaimed tile or a claim.

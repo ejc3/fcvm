@@ -1207,6 +1207,7 @@ mod tests {
                 scrub: false,
                 scrub_timeout: Duration::from_secs(1),
                 quarantine_after: 3,
+                gone_for: super::super::slot::GONE_FOR,
                 phone: None,
                 scene_token: Default::default(),
             },

@@ -1131,6 +1131,7 @@ fn a_quarantined_gpu_holds_for_its_instance_and_is_listed_while_its_host_is_conn
             sbdf: "0000:02:00.0".into(),
             error: "VFIO error: Device does not provide MSIx irq".into(),
             report: Some("r1".into()),
+            gone: false,
         },
     };
     let gone = |at: u64| Event::AgentGone {
@@ -2545,4 +2546,632 @@ fn a_renders_host_is_not_a_host_of_the_wall_views() {
         .values()
         .all(|x| x.host.as_deref() != Some("h2")));
     assert!(s.fleet.renders.hosts.contains_key("h2"));
+}
+
+/// The agent of `host` took its first GPU out of rotation; `gone` when it left the PCIe link.
+fn first_gpu_out(at: u64, host: &str, gone: bool) -> Event {
+    Event::Agent {
+        at,
+        host: host.into(),
+        msg: AgentMsg::Quarantine {
+            slot: "slot-1".into(),
+            sbdf: "0000:01:00.0".into(),
+            error: "GPU 0000:01:00.0 is unreadable".into(),
+            report: Some(format!("{host}-{at}")),
+            gone,
+        },
+    }
+}
+
+fn expected(at: u64, hosts: &[&str]) -> Event {
+    Event::HostsExpected {
+        at,
+        hosts: Some(hosts.iter().map(|h| h.to_string()).collect()),
+    }
+}
+
+/// `host` with two GPUs joins, each of its slots (`slots`) running.
+fn join(mut s: State, at: u64, host: &str, slots: [u32; 2]) -> State {
+    s = apply(s, &hello(at, host, 2));
+    for n in slots {
+        s = apply(s, &running(at, host, &format!("slot-{n}")));
+    }
+    s
+}
+
+/// A fleet that launches its hosts, awake with `b` (slots 1 and 2) and `a` (3 and 4).
+fn two_hosts(overrides: serde_json::Value) -> State {
+    let mut config = serde_json::json!({
+        "power_managed": true, "idle_scale_down_secs": 60, "ec2_max": 0, "fcvm_tiles": 4,
+        "fill_from_serving_hosts": true, "replace_dead_gpu_hosts": true
+    });
+    for (k, v) in overrides.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    let mut s = State::new(config_with(config), 0);
+    for e in events(serde_json::json!([
+        {"type": "viewer_joined", "at": 1000, "viewer": "v1", "client": "192.0.2.70"},
+    ])) {
+        s = apply(s, &e);
+    }
+    s = join(s, 1100, "b", [1, 2]);
+    s = join(s, 1200, "a", [3, 4]);
+    s = apply(s, &expected(1300, &["a", "b"]));
+    assert_eq!(s.fleet.power.state, "awake");
+    s
+}
+
+fn replaced_hosts(s: &State) -> Vec<&str> {
+    s.fleet.replacing.keys().map(String::as_str).collect()
+}
+
+fn on_wall(s: &State, slot: u32) -> bool {
+    s.fleet.slots[&slot].position.is_some()
+}
+
+fn told_draining(s: &State) -> Vec<String> {
+    fleet_core::apply::leaving_hosts(&s.fleet)
+        .into_iter()
+        .collect()
+}
+
+/// The hosts the failure list calls `host_replacing`, each with its step.
+fn replacing_steps(s: &State) -> Vec<(String, String)> {
+    let failures = serde_json::to_value(view(s).failures).unwrap();
+    let text = |f: &serde_json::Value, k: &str| f[k].as_str().unwrap().to_string();
+    let failures = failures.as_array().unwrap().iter();
+    failures
+        .filter(|f| f["kind"] == "host_replacing")
+        .map(|f| (text(f, "host"), text(f, "step")))
+        .collect()
+}
+
+fn failure_kinds(s: &State) -> Vec<String> {
+    let kind = |f| {
+        serde_json::to_value(f).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    view(s).failures.iter().map(kind).collect()
+}
+
+/// A host whose GPU left the PCIe link is replaced: its other tile stays on the wall until
+/// the replacement has a running GPU for it, and only then does the host drain. The failure list
+/// says so, and the host's end is not listed as a reclaim.
+#[test]
+fn a_host_with_a_gone_gpu_drains_once_its_replacement_serves() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    assert_eq!(failure_kinds(&s), ["gpu_quarantined", "host_replacing"]);
+    assert!(on_wall(&s, 4), "its other tile plays on");
+    // The launcher keeps b and the replacement c, which boots, joins and starts its GPUs.
+    s = apply(s, &expected(3000, &["b", "c"]));
+    assert!(on_wall(&s, 4), "c is not there yet");
+    s = apply(s, &hello(4000, "c", 2));
+    assert!(on_wall(&s, 4), "c runs nothing yet");
+    assert!(told_draining(&s).is_empty());
+    s = apply(s, &running(4100, "c", "slot-5"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(told_draining(&s), ["a"]);
+    assert!(!on_wall(&s, 4) && on_wall(&s, 5));
+    assert_eq!(replacing_steps(&s), [("a".into(), "draining".into())]);
+    s = apply(
+        s,
+        &Event::AgentGone {
+            at: 5000,
+            host: "a".into(),
+        },
+    );
+    assert!(failure_kinds(&s).is_empty(), "{:?}", failure_kinds(&s));
+}
+
+/// Only a GPU known to be gone replaces its host, and only in a fleet that launches its hosts.
+#[test]
+fn an_ordinary_gpu_failure_replaces_no_host() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", false));
+    s = apply(s, &Event::Tick { at: 3000 });
+    assert!(replaced_hosts(&s).is_empty());
+    assert_eq!(failure_kinds(&s), ["gpu_quarantined"]);
+
+    let mut s = two_hosts(serde_json::json!({"replace_dead_gpu_hosts": false}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert!(replaced_hosts(&s).is_empty());
+}
+
+/// The field is the only thing that says a GPU is gone: an agent built before it sends none,
+/// and an agent that has nothing to say sends the message an older coordinator knows.
+#[test]
+fn a_quarantine_without_the_gone_field_is_an_ordinary_one() {
+    let old =
+        r#"{"type":"quarantine","slot":"slot-1","sbdf":"0000:01:00.0","error":"gone, all ones"}"#;
+    let msg: AgentMsg = serde_json::from_str(old).unwrap();
+    assert!(matches!(msg, AgentMsg::Quarantine { gone: false, .. }));
+    assert_eq!(serde_json::to_string(&msg).unwrap(), old);
+}
+
+/// Hosts are replaced one after the other, at most two in a wake (a replacement whose own GPU
+/// is gone included), and a wake that finds none of the hosts left starts the count again.
+#[test]
+fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &first_gpu_out(2100, "b", true));
+    assert_eq!(replaced_hosts(&s), ["a"], "b waits for a's replacement");
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(!s.fleet.hosts["b"].draining);
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    // c's GPU is gone too: the wake's replacements are spent, so c stays with its other GPU.
+    s = apply(s, &first_gpu_out(5000, "c", true));
+    s = apply(s, &expected(5100, &["c", "d"]));
+    s = join(s, 6000, "d", [7, 8]);
+    assert!(s.fleet.hosts["b"].draining);
+    s = apply(s, &Event::Tick { at: 7000 });
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    assert!(!s.fleet.hosts["c"].draining && on_wall(&s, 6));
+    // Asleep, nothing is replaced. A wake that comes before the hosts have gone is held to the
+    // same two: the launcher may not have seen the fleet sleep at all.
+    let sleep = |s: State, at: u64| {
+        let s = events(serde_json::json!([
+            {"type": "viewer_left", "at": at, "viewer": "v1"},
+            {"type": "tick", "at": at + 70_000},
+        ]))
+        .iter()
+        .fold(s, apply);
+        assert_eq!(s.fleet.power.state, "asleep");
+        s
+    };
+    let wake = |s: State, at: u64| {
+        let s = events(serde_json::json!([
+            {"type": "viewer_joined", "at": at, "viewer": "v1", "client": "192.0.2.70"},
+            {"type": "tick", "at": at + 1000},
+        ]))
+        .iter()
+        .fold(s, apply);
+        assert_ne!(s.fleet.power.state, "asleep");
+        s
+    };
+    s = sleep(s, 8000);
+    s = wake(s, 90_000);
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    assert!(s.fleet.hosts["a"].draining && !s.fleet.hosts["c"].draining);
+    // Once they have all gone the next wake counts from none.
+    s = sleep(s, 100_000);
+    for host in ["a", "b", "c", "d"] {
+        assert_eq!(replaced_hosts(&s), ["a", "b"], "{host} is still there");
+        let host = host.to_string();
+        s = apply(s, &Event::AgentGone { at: 180_000, host });
+    }
+    assert!(replaced_hosts(&s).is_empty());
+    s = wake(s, 190_000);
+    s = join(s, 200_000, "e", [1, 2]);
+    s = apply(s, &first_gpu_out(201_000, "e", true));
+    assert_eq!(replaced_hosts(&s), ["e"]);
+}
+
+/// A coordinator restart keeps both steps: a host whose replacement is coming is still being
+/// replaced, and one that drains drains again when its agent is back, without its tiles
+/// returning to the wall.
+#[test]
+fn a_restart_keeps_the_hosts_being_replaced() {
+    let restart = |s: State, at: u64| {
+        let config = s.config.clone();
+        let stored = serde_json::to_string(&s).unwrap();
+        let back: State = serde_json::from_str(&stored).unwrap();
+        back.resumed(config, at)
+    };
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = restart(s, 3500);
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    s = join(s, 4000, "a", [1, 2]);
+    s = join(s, 4100, "b", [3, 4]);
+    assert!(!s.fleet.hosts["a"].draining, "c does not serve yet");
+    s = join(s, 4200, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    s = restart(s, 5000);
+    assert_eq!(told_draining(&s), ["a"], "its instance is still to go");
+    s = apply(s, &hello(5100, "a", 2));
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(!on_wall(&s, 2));
+}
+
+/// The old host says hello last, after a coordinator restart or its own agent's: its tiles are
+/// not back on the wall yet, and a replacement that runs nothing does not have them.
+#[test]
+fn a_host_that_reconnects_after_its_replacement_keeps_its_tiles_until_that_serves() {
+    let waits = || {
+        let mut s = two_hosts(serde_json::json!({}));
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        apply(s, &expected(3000, &["b", "c"]))
+    };
+    // The slots a host has in rotation, whatever numbers they were given.
+    let slots = |s: &State, host: &str| -> Vec<u32> {
+        let gone = &s.fleet.quarantined;
+        let on = |v: &fleet_core::state::Slot| {
+            let sbdf = v.gpu.as_ref().map(|g| &g.sbdf);
+            v.host.as_deref() == Some(host)
+                && !gone
+                    .values()
+                    .any(|q| q.host == host && Some(&q.sbdf) == sbdf)
+        };
+        let all = s.fleet.slots.iter().filter(|(_, v)| on(v));
+        all.map(|(n, _)| *n).collect()
+    };
+    let check = |mut s: State, what: &str| {
+        s = apply(s, &hello(5200, "a", 2));
+        let [a] = slots(&s, "a")[..] else {
+            panic!("{what}: a has one GPU left, not {:?}", slots(&s, "a"));
+        };
+        assert!(!s.fleet.hosts["a"].draining, "{what}: c runs nothing");
+        s = apply(s, &running(5300, "a", &format!("slot-{a}")));
+        assert!(on_wall(&s, a), "{what}");
+        for n in slots(&s, "c") {
+            s = apply(s, &running(5400, "c", &format!("slot-{n}")));
+        }
+        assert_eq!(told_draining(&s), ["a"], "{what}");
+    };
+
+    let s = waits();
+    let config = s.config.clone();
+    let mut s = join(s.resumed(config, 5000), 5050, "b", [1, 2]);
+    s = apply(s, &hello(5100, "c", 2));
+    check(s, "coordinator restart");
+
+    let mut s = apply(waits(), &hello(4000, "c", 2));
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 5000, host });
+    check(s, "agent restart");
+}
+
+/// The coordinator is down as the wait for a replacement runs out: the hosts come back one by
+/// one, and the old one is not given up for not being first.
+#[test]
+fn a_restart_starts_the_wait_for_a_replacement_again() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    let end = 4000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    let config = s.config.clone();
+    s = s.resumed(config, end + 1);
+    s = apply(s, &hello(end + 2, "c", 2));
+    assert!(told_draining(&s).is_empty(), "a is not back yet");
+}
+
+/// A tile lent to a viewer on the old host: the host drains (nothing new is lent there), and
+/// the launcher is told so only once the loan ends. A spot notice does not wait.
+#[test]
+fn a_replaced_host_goes_once_nothing_on_it_is_lent() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(
+        serde_json::json!([{"type": "intent", "at": 2500, "viewer": "v1",
+        "client": "192.0.2.70", "id": "c1", "name": "claim_gpu", "args": {}, "secret": "t"}]),
+    ) {
+        s = apply(s, &e);
+    }
+    let claim = s.fleet.slots[&4].claim.clone().expect("a's tile is lent");
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(told_draining(&s).is_empty(), "the loan is cut short");
+    let spot = Event::Agent {
+        at: 4500,
+        host: "a".into(),
+        msg: AgentMsg::Draining {
+            reason: "spot interruption notice".into(),
+        },
+    };
+    assert_eq!(told_draining(&apply(s.clone(), &spot)), ["a"]);
+    s = apply(
+        s,
+        &Event::Tick {
+            at: claim.expires_at + 1,
+        },
+    );
+    assert!(s.fleet.slots[&4].claim.is_none());
+    assert_eq!(told_draining(&s), ["a"]);
+}
+
+/// A host that already drains is the reclaim's to replace. An operator's release returns the
+/// GPU to the wall and leaves the replacement going: withdrawn, the launcher would hold one
+/// host too many and could terminate one with nothing wrong.
+#[test]
+fn a_reclaimed_host_is_not_replaced_twice_and_a_release_does_not_withdraw_a_replacement() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(
+        s,
+        &Event::Agent {
+            at: 1900,
+            host: "a".into(),
+            msg: AgentMsg::Draining {
+                reason: "spot interruption notice".into(),
+            },
+        },
+    );
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert!(replaced_hosts(&s).is_empty());
+
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(serde_json::json!([
+        {"type": "release_quarantine", "at": 2100, "host": "a", "sbdf": "0000:01:00.0"},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert!(s.fleet.quarantined.is_empty());
+    assert_eq!(replaced_hosts(&s), ["a"]);
+}
+
+/// Each slot of `host` the assignment tells to warm.
+fn warmed(s: &State, host: &str) -> Vec<String> {
+    let slots = &host_assignments(s)[host];
+    let warm = slots.iter().filter(|a| a.warm).map(|a| a.id.clone());
+    warm.collect()
+}
+
+fn wall(s: &State) -> Vec<u32> {
+    let placed = s.fleet.slots.iter().filter(|(_, x)| x.position.is_some());
+    placed.map(|(n, _)| *n).collect()
+}
+
+fn slot_phase(at: u64, host: &str, slot: &str, phase: &str) -> Event {
+    let Event::Agent {
+        msg: AgentMsg::Slot(mut report),
+        ..
+    } = running(at, host, slot)
+    else {
+        unreachable!()
+    };
+    report.phase = phase.into();
+    Event::Agent {
+        at,
+        host: host.into(),
+        msg: AgentMsg::Slot(report),
+    }
+}
+
+/// `host` with `gpus` GPUs joins, its slots from `first` on running.
+fn join_many(mut s: State, at: u64, host: &str, gpus: usize, first: u32) -> State {
+    s = apply(s, &hello(at, host, gpus));
+    for n in first..first + gpus as u32 {
+        assert_eq!(s.fleet.slots[&n].host.as_deref(), Some(host));
+        s = apply(s, &running(at, host, &format!("slot-{n}")));
+    }
+    s
+}
+
+/// With the wall full, a replacement's GPUs would stand by with no VM. They are started off
+/// the wall instead, and the old host's tiles leave only once one of them runs for each.
+#[test]
+fn with_the_wall_full_the_replacements_gpus_run_before_the_old_hosts_tiles_leave() {
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 4}));
+    s = apply(
+        s,
+        &Event::AgentGone {
+            at: 1400,
+            host: "b".into(),
+        },
+    );
+    // b2's slots are 1, 2 and 5; a has 3 and 4.
+    s = apply(s, &hello(1500, "b2", 3));
+    for n in ["slot-1", "slot-2", "slot-5"] {
+        s = apply(s, &running(1500, "b2", n));
+    }
+    s = apply(s, &expected(1600, &["a", "b2"]));
+    assert_eq!(wall(&s), [1, 2, 3, 4]);
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [1, 2, 4, 5]);
+    s = apply(s, &expected(3000, &["b2", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    for n in ["slot-6", "slot-7"] {
+        s = apply(s, &slot_phase(4100, "c", n, "standby"));
+    }
+    assert_eq!(wall(&s), [1, 2, 4, 5], "nothing of c runs");
+    assert_eq!(warmed(&s, "c"), ["slot-6", "slot-7"]);
+    s = apply(s, &slot_phase(4200, "c", "slot-6", "restoring"));
+    assert_eq!(wall(&s), [1, 2, 4, 5]);
+    s = apply(s, &running(4300, "c", "slot-6"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [1, 2, 5, 6]);
+    assert!(warmed(&s, "c").is_empty(), "the other stands by");
+}
+
+/// Another host's standby GPU has a lower slot, and so the first claim to the place that comes
+/// free, but no VM: the replacement's running GPU fills it until that one runs. And whatever
+/// its slots' numbers, the replacement takes no other host's place while it waits.
+#[test]
+fn a_replacements_running_gpu_fills_the_place_until_a_stopped_one_runs() {
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 3}));
+    // Now a has 1 and 2 and b, with a standby GPU, 3, 4 and 5.
+    for host in ["a", "b"] {
+        let host = host.to_string();
+        s = apply(s, &Event::AgentGone { at: 1400, host });
+    }
+    s = join_many(s, 1500, "a", 2, 1);
+    s = join_many(s, 1600, "b", 3, 3);
+    s = apply(s, &slot_phase(1700, "b", "slot-5", "standby"));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [2, 3, 4]);
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join_many(s, 4000, "c", 2, 6);
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [3, 4, 6]);
+    assert_eq!(warmed(&s, "b"), ["slot-5"]);
+    s = apply(s, &running(5000, "b", "slot-5"));
+    assert_eq!(wall(&s), [3, 4, 5]);
+
+    // c takes the numbers of a host that left, below those of the others.
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 3}));
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 1300, host });
+    s = join_many(s, 1350, "a", 3, 3);
+    s = join_many(s, 1400, "e", 2, 6);
+    let host = "b".to_string();
+    s = apply(s, &Event::AgentGone { at: 1500, host });
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [4, 5, 6]);
+    s = apply(s, &expected(3000, &["e", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    s = apply(s, &running(4100, "c", "slot-1"));
+    assert!(!s.fleet.hosts["a"].draining, "a shows two tiles");
+    assert_eq!(wall(&s), [4, 5, 6]);
+    s = apply(s, &running(4200, "c", "slot-2"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [1, 2, 6]);
+}
+
+/// Only the replacement is judged: a kept host with a GPU that never runs, or with every GPU
+/// quarantined, holds up nothing.
+#[test]
+fn another_hosts_faults_do_not_hold_up_a_replacement() {
+    let quarantine = |at: u64, sbdf: &str| Event::Agent {
+        at,
+        host: "b".into(),
+        msg: AgentMsg::Quarantine {
+            slot: "slot-1".into(),
+            sbdf: sbdf.into(),
+            error: "scrub failed".into(),
+            report: None,
+            gone: false,
+        },
+    };
+    let failed = [slot_phase(1500, "b", "slot-1", "failed")];
+    let all_out = ["0000:01:00.0", "0000:02:00.0"].map(|sbdf| quarantine(1500, sbdf));
+    for faults in [&failed[..], &all_out[..]] {
+        let mut s = faults.iter().fold(two_hosts(serde_json::json!({})), apply);
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        s = apply(s, &expected(3000, &["b", "c"]));
+        s = apply(s, &Event::Tick { at: 3500 });
+        assert!(on_wall(&s, 4) && !s.fleet.hosts["a"].draining);
+        s = join(s, 4000, "c", [5, 6]);
+        assert!(s.fleet.hosts["a"].draining, "{faults:?}");
+        assert!(!s.fleet.hosts["b"].draining);
+    }
+}
+
+/// `host` says hello with `kind` (`windows`, `minecraft`, `potato_players`) set to `count`.
+fn hello_with(at: u64, host: &str, kind: &str, count: u32) -> Event {
+    let mut event = serde_json::to_value(hello(at, host, 2)).unwrap();
+    event["msg"][kind] = count.into();
+    serde_json::from_value(event).unwrap()
+}
+
+/// What the old host lends, the replacement can lend before the old one drains.
+#[test]
+fn a_replacement_has_its_sandboxes_and_servers_ready_before_the_old_host_drains() {
+    for (kind, name) in [("windows", "win"), ("minecraft", "mc")] {
+        let mut s = two_hosts(serde_json::json!({}));
+        s = apply(s, &hello_with(1400, "a", kind, 2));
+        s = apply(s, &running(1500, "a", &format!("{name}-1")));
+        // One that does not work on the old host is not asked of the replacement.
+        s = apply(s, &slot_phase(1500, "a", &format!("{name}-2"), "failed"));
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        s = apply(s, &expected(3000, &["b", "c"]));
+        s = apply(s, &hello_with(4000, "c", kind, 2));
+        for n in [5, 6] {
+            s = apply(s, &running(4100, "c", &format!("slot-{n}")));
+        }
+        s = apply(s, &slot_phase(4200, "c", &format!("{name}-3"), "restoring"));
+        assert!(!s.fleet.hosts["a"].draining, "{kind}: c has none to lend");
+        s = apply(s, &running(4300, "c", &format!("{name}-3")));
+        assert!(s.fleet.hosts["a"].draining, "{kind}");
+    }
+}
+
+/// The potato ring runs on one host. The host is replaced once the ring can start on another,
+/// its round plays on until its agent goes and is then counted as cut, and the next one starts
+/// on the other host.
+#[test]
+fn the_potato_ring_goes_on_where_its_host_is_replaced() {
+    use fleet_core::potato::{SnapshotReport, SnapshotStep};
+    let snapshot = |at: u64, step| Event::Agent {
+        at,
+        host: "c".into(),
+        msg: AgentMsg::PotatoSnapshot(SnapshotReport { step, for_ms: 0 }),
+    };
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &hello_with(1400, "a", "potato_players", 4));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &Event::Tick { at: 3100 });
+    let round = s.fleet.potato.round.clone().expect("a round plays");
+    s = apply(s, &hello_with(4000, "c", "potato_players", 4));
+    for n in [5, 6] {
+        s = apply(s, &running(4100, "c", &format!("slot-{n}")));
+    }
+    s = apply(s, &snapshot(4200, SnapshotStep::Save));
+    assert!(!s.fleet.hosts["a"].draining, "c's players cannot start");
+    s = apply(s, &snapshot(4300, SnapshotStep::Ready));
+    assert!(s.fleet.hosts["a"].draining);
+    let ring = &s.fleet.potato;
+    assert_eq!(ring.host.as_deref(), Some("a"));
+    assert_eq!(ring.round.as_ref().map(|r| r.id), Some(round.id));
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 5000, host });
+    let ring = &s.fleet.potato;
+    let cut = ring.last_drop.as_ref().expect("the round is counted");
+    assert_eq!((cut.round, cut.reason.as_str()), (round.id, "host_gone"));
+    assert_eq!(ring.host.as_deref(), Some("c"));
+    s = apply(s, &Event::Tick { at: 6000 });
+    let next = s.fleet.potato.round.as_ref().expect("the next round");
+    assert_eq!(next.id, round.id + 1);
+}
+
+/// A replacement that never serves all that the old host does is waited for no longer than
+/// `REPLACEMENT_WAIT_MS` from its hello. Then the host with fewer working GPUs goes, and the
+/// failure list says which. The old one, when it stays, is not replaced again in the wake.
+#[test]
+fn the_wait_for_a_replacement_ends_with_the_host_that_has_more_working_gpus() {
+    let end = 4000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    let steps = |s: &State| replacing_steps(s);
+    let step = |host: &str, step: &str| (host.to_string(), step.to_string());
+
+    // None of c's GPUs runs.
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    // A listing that failed for a moment does not start the wait again.
+    s = apply(
+        s,
+        &Event::HostsExpected {
+            at: 5000,
+            hosts: None,
+        },
+    );
+    s = apply(s, &expected(6000, &["b", "c"]));
+    s = apply(s, &Event::Tick { at: end - 1 });
+    assert_eq!(steps(&s), [step("a", "waiting")]);
+    s = apply(s, &Event::Tick { at: end });
+    assert_eq!(steps(&s), [step("a", "kept"), step("c", "surplus")]);
+    assert_eq!(told_draining(&s), ["c"]);
+    assert!(on_wall(&s, 4) && !s.fleet.hosts["a"].draining);
+    let host = "c".to_string();
+    s = apply(s, &Event::AgentGone { at: end + 1, host });
+    s = apply(s, &expected(end + 2, &["a", "b"]));
+    s = apply(s, &Event::Tick { at: end + 3 });
+    assert_eq!(steps(&s), [step("a", "kept")]);
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    assert!(!failure_kinds(&s).contains(&"host_reclaimed".to_string()));
+
+    // c's GPUs run and its sandbox never does.
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &hello_with(1400, "a", "windows", 1));
+    s = apply(s, &running(1500, "a", "win-1"));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    s = apply(s, &Event::Tick { at: end - 1 });
+    assert_eq!(steps(&s), [step("a", "waiting")]);
+    s = apply(s, &Event::Tick { at: end });
+    assert_eq!(steps(&s), [step("a", "late")]);
+    assert_eq!(told_draining(&s), ["a"]);
+    assert!(on_wall(&s, 5) && on_wall(&s, 6));
 }

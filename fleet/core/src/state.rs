@@ -42,6 +42,10 @@ pub struct Config {
     /// across the GPUs that render and finer again as the others join.
     #[serde(default)]
     pub fill_from_serving_hosts: bool,
+    /// Replace a GPU host one of whose GPUs left the PCIe link: set when the coordinator
+    /// launches the GPU hosts itself (`--host-template`).
+    #[serde(default)]
+    pub replace_dead_gpu_hosts: bool,
     /// Minimum milliseconds between two words from one viewer.
     pub word_interval_ms: u64,
     /// Seconds with a viewer on the wall, after the last word has left the sky, before the
@@ -275,6 +279,7 @@ impl Default for Config {
             lambda_max: 0,
             fcvm_tiles: 0,
             fill_from_serving_hosts: false,
+            replace_dead_gpu_hosts: false,
             word_interval_ms: 5_000,
             history_idle_secs: 0,
             light_interval_ms: 1_000,
@@ -763,6 +768,53 @@ pub struct Quarantined {
     /// The agent's report that quarantined it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// It left the PCIe link (`AgentMsg::Quarantine::gone`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+/// A host being replaced because one of its GPUs left the PCIe link
+/// (`Config::replace_dead_gpu_hosts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Replacing {
+    /// The first such GPU.
+    pub sbdf: String,
+    pub since: u64,
+    /// The hosts that were there when it was admitted: none of them is its replacement.
+    pub beside: std::collections::BTreeSet<String>,
+    /// The hosts the launcher keeps that came after them, and since when all of these are
+    /// connected.
+    #[serde(default)]
+    pub next: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub next_since: Option<u64>,
+    pub step: ReplaceStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceStep {
+    /// Its replacement does not serve yet.
+    Waiting,
+    /// The replacement serves, so the host drains as a reclaimed one does.
+    Draining,
+    /// The wait ran out (`crate::apply::REPLACEMENT_WAIT_MS`). The replacement has more working
+    /// GPUs, so the host drains.
+    Late,
+    /// The wait ran out and the replacement has no more working GPUs than the host, which
+    /// stays. `surplus`, the replacement, drains.
+    Kept { surplus: String },
+}
+
+impl Replacing {
+    /// The host that drains, of the replaced one (`host`) and its replacement.
+    pub fn drains<'a>(&'a self, host: &'a str) -> Option<&'a str> {
+        match &self.step {
+            ReplaceStep::Waiting => None,
+            ReplaceStep::Draining | ReplaceStep::Late => Some(host),
+            ReplaceStep::Kept { surplus } => Some(surplus),
+        }
+    }
 }
 
 /// The key of a GPU across hosts.
@@ -918,6 +970,10 @@ pub struct Fleet {
     /// quarantine the GPU again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released_reports: BTreeMap<String, String>,
+    /// The hosts replaced in this wake because a GPU of theirs left the PCIe link, by name.
+    /// An entry stays after its host is gone, so the map bounds the wake's replacements.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replacing: BTreeMap<String, Replacing>,
     /// Viewers whose page reported it is hidden; they do not count as active.
     #[serde(default)]
     pub hidden: std::collections::BTreeSet<String>,
@@ -1125,6 +1181,7 @@ impl State {
                 counters: Counters::default(),
                 quarantined: BTreeMap::new(),
                 released_reports: BTreeMap::new(),
+                replacing: BTreeMap::new(),
                 hidden: Default::default(),
                 starts_viewers: Default::default(),
                 starts_demand: StartsDemand::default(),
@@ -1187,8 +1244,8 @@ impl State {
     /// to the old process, or to a connection that ended with it, is released.
     ///
     /// Kept: the scene, the director and the open stop vote (below), finished races,
-    /// receipts, the action log, the per-address limits, GPU claims (below), quarantines and
-    /// the version. Dropped: hosts and their slots, viewers and the rest listed below, because
+    /// receipts, the action log, the per-address limits, GPU claims (below), quarantines,
+    /// the hosts being replaced for a dead GPU and the version. Dropped: hosts and their slots, viewers and the rest listed below, because
     /// no agent or browser connection survives the restart; agents say hello again and report
     /// their slots, and pages reconnect.
     pub fn resumed(mut self, config: Config, now_ms: u64) -> Self {
@@ -1197,6 +1254,11 @@ impl State {
         f.potato.resumed();
         // the overlay stays and ends at its time; the hosts went with their connections
         f.renders.resumed();
+        // Every agent is away until it reconnects: a wait that ran out meanwhile would end
+        // against whichever host is not back yet.
+        for r in f.replacing.values_mut() {
+            r.next_since = None;
+        }
         // Registrations it had not stored are lost, and agents reconnect only once it is back.
         f.registrations = Registrations {
             since: now_ms,

@@ -290,6 +290,7 @@ fn agent_cfg(fcvm: &Path) -> AgentCfg {
         scrub: false,
         scrub_timeout: Duration::from_secs(10),
         quarantine_after: 3,
+        gone_for: Duration::from_secs(5),
         phone: None,
         scene_token: fcvm::fleet::coord::scene_token::SceneToken::new(Some("tok-1".into())),
     }

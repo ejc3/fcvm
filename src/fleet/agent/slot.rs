@@ -57,6 +57,8 @@ pub struct AgentCfg {
     pub scrub_timeout: Duration,
     /// Consecutive failed relaunches after which a GPU is quarantined.
     pub quarantine_after: u32,
+    /// How long its config space must read all ones for a quarantined GPU to count as gone.
+    pub gone_for: Duration,
     /// Phones mode: what a phone slot runs (`None`: this host runs no phones).
     pub phone: Option<super::vm::PhoneCfg>,
     /// The bearer token of its scene and budget posts (fleet/PROTOCOL.md, "Access"), from the
@@ -200,14 +202,16 @@ impl SlotCtx {
         }
     }
 
-    /// Take the GPU out of rotation; the coordinator re-tiles around it.
-    fn quarantine(&self, error: &str) {
+    /// Take the GPU out of rotation; the coordinator re-tiles around it, and replaces the host
+    /// when the GPU is gone.
+    async fn quarantine(&self, error: &str) {
         tracing::warn!(slot = %self.id, sbdf = %self.sbdf, %error, "quarantining the GPU");
         let _ = self.out.send(AgentMsg::Quarantine {
             slot: self.id.clone(),
             sbdf: self.sbdf.clone(),
             error: error.to_string(),
             report: Some(uuid::Uuid::new_v4().simple().to_string()),
+            gone: left_the_link(&self.cfg.sysfs_root, &self.sbdf, self.cfg.gone_for).await,
         });
     }
 
@@ -377,6 +381,33 @@ fn renderer_body(
     }
 }
 
+/// The agent's `AgentCfg::gone_for`. A GPU that is being reset reads all ones too, for up to
+/// the second PCI Express gives it to come back.
+pub const GONE_FOR: Duration = Duration::from_secs(5);
+
+/// Whether the GPU has left the PCIe link: its config space reads all ones for `gone_for`. No
+/// answer from sysfs is no evidence. BOOT_0 would not do: a GPU in low power reads all ones
+/// there and still answers in its config space.
+async fn left_the_link(sysfs: &std::path::Path, sbdf: &str, gone_for: Duration) -> bool {
+    let config = sysfs.join("bus/pci/devices").join(sbdf).join("config");
+    let until = tokio::time::Instant::now() + gone_for;
+    loop {
+        let config = config.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let mut ids = [0u8; 4];
+            std::io::Read::read_exact(&mut std::fs::File::open(config)?, &mut ids)?;
+            std::io::Result::Ok(ids)
+        });
+        if !matches!(ids.await, Ok(Ok([0xff, 0xff, 0xff, 0xff]))) {
+            return false;
+        }
+        if tokio::time::Instant::now() >= until {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// The last lines of a process's output, for an error message.
 /// Does a relaunch failure blame the GPU? Its reason names the GPU's address (it is still
 /// held, it did not come back), or one of fcvm's error lines does. fcvm's other lines name
@@ -479,7 +510,7 @@ pub async fn supervise(
                         Some(e.clone()),
                         None,
                     );
-                    ctx.quarantine(&e);
+                    ctx.quarantine(&e).await;
                     quarantined = true;
                     continue;
                 }
@@ -533,7 +564,7 @@ pub async fn supervise(
                             Some(e.clone()),
                             None,
                         );
-                        ctx.quarantine(&e);
+                        ctx.quarantine(&e).await;
                         quarantined = true;
                         continue;
                     }
@@ -956,6 +987,35 @@ async fn relaunch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU is gone when its config space reads all ones for the whole of `GONE_FOR`, and
+    /// only then: not when it answers, not when it comes back from a reset meanwhile, and not
+    /// when nothing can be read, which is no evidence.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_config_space_that_stays_all_ones_is_a_gone_gpu() {
+        let root = tempfile::tempdir().unwrap();
+        let sbdf = "0000:05:00.0";
+        let dev = root.path().join("bus/pci/devices").join(sbdf);
+        std::fs::create_dir_all(&dev).unwrap();
+        let config = dev.join("config");
+        let gone = || left_the_link(root.path(), sbdf, GONE_FOR);
+
+        assert!(!gone().await, "there is no config to read");
+        std::fs::write(&config, []).unwrap();
+        assert!(!gone().await, "an empty read");
+        std::fs::write(&config, [0xde, 0x10, 0xb8, 0x1e]).unwrap();
+        assert!(!gone().await, "the GPU answers");
+        std::fs::write(&config, [0xff; 64]).unwrap();
+        let t0 = tokio::time::Instant::now();
+        assert!(gone().await);
+        assert!(t0.elapsed() >= GONE_FOR);
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::fs::write(&config, [0xde, 0x10, 0xb8, 0x1e]).unwrap();
+        };
+        let (was_gone, ()) = tokio::join!(gone(), back);
+        assert!(!was_gone, "it was only being reset");
+    }
 
     /// A phone is given no camera: the shared scene's keyframes are the wall director's, in
     /// kilometres of the wall's terrain (eye at z = -60 to -140 looking further down -z), and

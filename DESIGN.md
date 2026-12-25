@@ -4159,14 +4159,13 @@ Whether a guest can make a booted T4 read "clearing" without the release's reset
 
 | tried | result |
 |---|---|
-| chip reset through config space (0x718 bit 0) | the GPU left the PCIe link and every register read all ones; a restore takes that as unreadable and does not keep the reset. The host could not bring the GPU back on that boot |
+| chip reset from the guest | the GPU left the PCIe link and every register read all ones; a restore takes that as unreadable and does not keep the reset. The host could not bring the GPU back on that boot |
 | each PMC_ENABLE bit off and on, and all off | the bit stayed 1, the GPU stayed booted |
 | function-level reset | not supported (device capability bit 28 is 0); writing the request bit did nothing |
 | secondary bus reset, sysfs `reset` | no bridge above the GPU in the guest; sysfs refused it |
 | `VFIO_DEVICE_RESET` from the host with the VM attached | the memory was cleared: 0 of 512 sampled offsets kept a marker |
 
-Not tried: the same chip reset through BAR0's mirror of config space (0x88718), and resets the
-GPU's own microcontrollers or its driver might start. A guest can write the mark, so what the
+Not tried: resets the GPU's own microcontrollers or its driver might start. A guest can write the mark, so what the
 takeover rests on is the clear's bit, and on the kernel: vfio-pci resets the GPU at the release
 whatever the guest did before. For memory to pass from one VM to the next, that reset has to be
 dropped and the GPU has to read "clearing" at that moment for another reason. What passes then

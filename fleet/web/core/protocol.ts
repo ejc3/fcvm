@@ -367,13 +367,16 @@ export interface Counters {
 /**
  * What is wrong beyond one tile: `host_reclaimed` (a spot notice, or the host's agent
  * went away; its tiles have already left the tiling), `coordinator_degraded`,
- * `gpu_quarantined`. Each carries what its kind names; the page reads these.
+ * `gpu_quarantined`, `host_replacing` (a GPU of the host left the PCIe link, and another
+ * host takes its place). Each carries what its kind names; the page reads these.
  */
 export interface FleetFailure {
   kind: string;
   host: string | null;
   since: number | null;
-  /** `gpu_quarantined`: the GPU's PCI address and the error that took it out. */
+  /** `gpu_quarantined`: the GPU's PCI address and the error that took it out.
+   * `host_replacing` has the address alone, and names the host being replaced or, once that
+   * one is kept, the replacement that leaves. */
   sbdf: string | null;
   error: string | null;
 }

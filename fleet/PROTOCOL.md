@@ -517,7 +517,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   "failures": [
     {"kind": "host_reclaimed", "host": "<host>", "since": 1761134400000, "retiling": true},
     {"kind": "coordinator_degraded", "component": "text_check", "reason": "...", "since": 1761134400000},
-    {"kind": "gpu_quarantined", "host": "<host>", "sbdf": "0000:05:00.0", "error": "...", "since": 1761134400000}
+    {"kind": "gpu_quarantined", "host": "<host>", "sbdf": "0000:05:00.0", "error": "...", "since": 1761134400000},
+    {"kind": "host_replacing", "host": "<host>", "sbdf": "0000:05:00.0", "since": 1761134400000, "step": "waiting"}
   ],
   "counters": {"restores": 1834, "restores_last_hour": 96, "scrubs": 212, "scrub_failures": 1},
   "claims": [{"session": "claim-3", "viewer": "v-9", "slot": "slot-2", "gpu": {...}, "host": "<host>",
@@ -756,6 +757,27 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   while its host is connected,
   and it stays out (also when its agent reconnects or the coordinator restarts with its state
   file) until an operator releases it with `POST /quarantine/release`.
+- A GPU that left the PCIe link (`gone` in the agent's `quarantine`) does not come back, so a
+  coordinator that launches the GPU hosts replaces its host. `failures` lists the host as
+  `host_replacing` while it is connected, with its `step`:
+  - `waiting`: its other tiles stay on the wall until its replacement (the host kept that was
+    not there when the replacing began; another host's faults do not count) serves what it
+    still does. That is a running GPU for each of its tiles on the wall, a running phone,
+    sandbox and Minecraft server for each it has that did not fail, and, when it is the potato
+    host, another host whose players' snapshot is ready. With the wall full the replacement's
+    GPUs warm off the wall (`fleet.warming`) rather than stand by.
+  - `draining`: the replacement serves. The host drains as a reclaimed one does
+    (`fleet.hosts[].draining`), without a `host_reclaimed`, and is terminated once nothing on
+    it is lent.
+  - `late`: the replacement did not serve all of it within 15 minutes of its hello
+    (`REPLACEMENT_WAIT_MS`) but has more working GPUs, so the host drains.
+  - `kept`: it did not, and has no more working GPUs. The host stays and is not replaced again
+    in this wake; the replacement drains, listed as `host_replacing` too with `step`
+    `surplus`.
+
+  Hosts are replaced one at a time, at most two per wake; a wake that begins before every host
+  of the last one has disconnected shares its two. An operator's release of the GPU returns it
+  to the tiling and does not withdraw the replacement.
 - `borrow`: at most `cap` wall tiles are lent at once, `lent` are now, and the next comes
   back at `next_return_at`.
 - A tile whose VM did not come back carries `failure` (`kind: "relaunch_failed"`, the
@@ -1174,7 +1196,12 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   EC2 takes the instance (the spot quota must hold the extra host, or the replacement falls
   back to on demand), and the draining host is terminated once the listed regions run
   `--awake-hosts` other hosts; with 1 the replacement is launched when EC2 takes the
-  instance. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
+  instance. A host with a dead GPU (`host_replacing`) is not counted either, whatever
+  `--awake-hosts` is, and is terminated only once it drains. When it is kept after all
+  (`step` `kept`), it counts again and the host launched beside it does not. Refused for capacity, quota or
+  price, its replacement is asked for again as any shortfall is, and the host serves
+  meanwhile. After `--awake-hosts` replacements terminated because their agents never said
+  hello, the host counts again and no more are launched for it in that wake. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
   joined while any GPU renders: it re-tiles across the GPUs that render (coarser at the
   notice) and finer again as the replacement's GPUs render. `--host-spread az` (also
   `FLEET_HOST_SPREAD`; default `none`, one request for the whole shortfall) launches the
@@ -1272,8 +1299,8 @@ A coordinator that starts from a stored state (`State::resumed` in `fleet/core/s
 restores what it can and releases what was bound to the old process:
 
 - Kept: the version, the scene (words, lights), the director, finished races, receipts, the
-  action log, the per-address limits and cooldowns, quarantines and their reports, counters
-  and potato mode's ladder and records.
+  action log, the per-address limits and cooldowns, quarantines and their reports, the hosts
+  being replaced for a dead GPU, counters and potato mode's ladder and records.
 - The open stop vote: kept with its votes when the stored offer is the open round's;
   otherwise the vote starts again. A stored vote may not have been answered (a coordinator
   that dies after the write and before the receipt goes); the page that resends the intent
@@ -1442,7 +1469,8 @@ in front.
 "Potato mode"). An agent started with `--potato-players N` runs up to N CPU-only player
 VMs and says so in its hello (`potato_players`, below), with the ring's CPU allotment
 (`potato_cpus`, from `--potato-cpus`, and `potato_confined`); the first such host to connect is
-the potato host. The ball goes from player VM to player VM and never through the
+the potato host. When it goes, another connected host with players becomes the potato host, one
+whose players' snapshot is ready first. The ball goes from player VM to player VM and never through the
 coordinator; the coordinator reads what the agent reports, checks every player's proof,
 and keeps the ladder.
 
@@ -2598,13 +2626,17 @@ until the host stops.
 A GPU scrub finished (with `--scrub`: `<fcvm> gpu scrub <sbdf>`, exit status 0 is ok).
 
 ```json
-{"type": "quarantine", "slot": "slot-5", "sbdf": "0000:05:00.0", "error": "...", "report": "<32 hex>"}
+{"type": "quarantine", "slot": "slot-5", "sbdf": "0000:05:00.0", "error": "...", "report": "<32 hex>", "gone": true}
 ```
 
 The agent took a GPU out of rotation and runs nothing on it again: its scrub failed, a
 relaunch failed with an error naming the GPU's address, or three relaunches in a row
 failed before fcvm's `restored` record (the GPU reset and attach) or while the GPU was
 still held. Failures after the restore (the container or the renderer) do not count.
+`gone` (left out when false) says the GPU left the PCIe link: the vendor and device ids in its
+config space read all ones in every read for 5 s, longer than a reset takes. A config space
+that cannot be read is not `gone`. An agent built before the field never says it, and a
+coordinator built before it ignores it.
 `report` names this report (random per quarantine). The agent sends it again at the start
 of every connection until the coordinator answers with `quarantine_stored` for that report.
 A replay of a report whose quarantine an operator released (the coordinator keeps the last
@@ -2642,8 +2674,8 @@ The ball itself is never reported: the players throw it to each other.
 Potato mode: the step the host is at with the snapshot every player starts from, and for how
 long it has been. `step` is `boot` (one player's machine is starting), `save` (it is being
 saved), `retry` (that failed, and the next try starts within 10 s) or `ready`. The agent sends
-it with an order that has `snapshot_steps`, and then when a step starts, while the latest order
-has it. It sends none otherwise, because a coordinator built before the message closes the
+it with a `potato` message that has `snapshot_steps`, beside the round or in it, and then when a
+step starts, while the latest one has it. It sends none otherwise, because a coordinator built before the message closes the
 connection on it.
 
 Every addition to these messages is an optional field. The coordinator closes an agent's
@@ -2806,17 +2838,19 @@ release, and the report must no longer be replayed.
 
 ```json
 {"type": "potato", "round": {"round": 8, "ring": [0, 1, 2, 3], "hold_ms": 666, "shrink_permille": 100,
- "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null, "snapshot_steps": true}}
+ "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null, "snapshot_steps": true}, "snapshot_steps": true}
 ```
 
-Potato mode, to the potato host only: the round its players play, or `{"round": null}`. The
+Potato mode, to every host with players: the round its players play, or `"round": null`, which
+is all a host that is not the potato host gets. The
 agent reconciles to it as to an assignment. A round it has not played starts: it boots any
 player it does not have from its player snapshot, wakes the players within reach of the ball,
 and throws the first ball to `ring[0]` once that player accepts; a round it no longer gets
 ends, and every awake player sleeps, so a ball still in the air drops. A new `pace_ms` in the
 same round goes to the awake players, whose next throws hold no longer than it. `flight_ms`
 is the most a thrower retries for: a player retries for its hold when that is shorter.
-`snapshot_steps` asks for `potato_snapshot` messages; absent means false.
+`snapshot_steps` asks for `potato_snapshot` messages; absent means false. Beside the round it
+asks for them with no round too, and an agent built before that reports them during a round only.
 
 ```json
 {"type": "renders", "order": {"run": true, "overlay": {"text": "hello", "transform": "invert", "chromium_only": true, "seq": 3}}}

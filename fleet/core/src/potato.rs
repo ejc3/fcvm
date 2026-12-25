@@ -687,6 +687,10 @@ pub struct Potato {
     pub host: Option<String>,
     #[serde(default)]
     pub capacity: u32,
+    /// The other connected hosts with players, by name. One of them becomes the potato host
+    /// when that one goes.
+    #[serde(default)]
+    pub others: BTreeMap<String, OtherHost>,
     /// What the potato host still does for the snapshot every player starts from; none once
     /// the snapshot is there.
     #[serde(default)]
@@ -703,6 +707,24 @@ pub struct Potato {
     pub last_faster_at: BTreeMap<String, u64>,
     #[serde(default)]
     pub last_restart_at: BTreeMap<String, u64>,
+}
+
+/// A host with players that is not the potato host: what its hello said, and its last snapshot
+/// report. None from an agent built before `CoordMsg::Potato::snapshot_steps`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OtherHost {
+    pub players: u32,
+    pub cpus: u32,
+    pub confined: bool,
+    #[serde(default)]
+    pub snapshot: Option<SnapshotSince>,
+}
+
+impl OtherHost {
+    fn ready(&self) -> bool {
+        let step = self.snapshot.as_ref().map(|s| s.step);
+        self.players >= 2 && step == Some(SnapshotStep::Ready)
+    }
 }
 
 /// What an intent did.
@@ -839,12 +861,13 @@ impl Potato {
         self.players.clear();
         self.host = None;
         self.capacity = 0;
+        self.others.clear();
         self.snapshot = None;
         self.next_round_at = None;
     }
 
-    /// An agent said hello. A host with players becomes the potato host (the first one
-    /// that connects); its players are all new.
+    /// An agent said hello. The first host with players that connects becomes the potato host,
+    /// its players all new; a later one is kept in `others`.
     pub fn agent_hello(
         &mut self,
         host: &str,
@@ -855,12 +878,17 @@ impl Potato {
         cfg: &PotatoConfig,
     ) {
         if players == 0 {
-            if self.host.as_deref() == Some(host) {
-                self.agent_gone(host, at, cfg);
-            }
+            self.agent_gone(host, at, cfg);
             return;
         }
         if self.host.as_deref().is_some_and(|h| h != host) {
+            let other = OtherHost {
+                players,
+                cpus,
+                confined,
+                snapshot: None,
+            };
+            self.others.insert(host.to_string(), other);
             return;
         }
         // a new connection from the same host is a new agent: its players start fresh
@@ -894,13 +922,38 @@ impl Potato {
         self.next_round_at = Some(at + 1000);
     }
 
-    /// The potato host is at this step of the players' snapshot.
+    /// The host is at this step of the players' snapshot.
     pub fn snapshot_report(&mut self, host: &str, report: &SnapshotReport, at: u64) {
+        let since = SnapshotSince {
+            step: report.step,
+            at: at.saturating_sub(report.for_ms),
+        };
         if self.host.as_deref() == Some(host) {
-            self.snapshot = (report.step != SnapshotStep::Ready).then(|| SnapshotSince {
-                step: report.step,
-                at: at.saturating_sub(report.for_ms),
-            });
+            self.snapshot = Some(since).filter(|s| s.step != SnapshotStep::Ready);
+        } else if let Some(other) = self.others.get_mut(host) {
+            other.snapshot = Some(since);
+        }
+    }
+
+    /// Whether a host other than the potato host, one of those `stays` picks, has its players'
+    /// snapshot, so that the game goes on there when the potato host goes.
+    pub fn another_can_play(&self, stays: impl Fn(&str) -> bool) -> bool {
+        self.others.iter().any(|(h, o)| stays(h) && o.ready())
+    }
+
+    /// With the potato host gone, another takes the game over: one that `stays` picks before
+    /// one it does not, and one that can play before one that cannot yet.
+    pub fn take_over(&mut self, stays: impl Fn(&str) -> bool, at: u64, cfg: &PotatoConfig) {
+        if self.host.is_some() {
+            return;
+        }
+        let best = |(h, o): &(&String, &OtherHost)| (!stays(h), !o.ready());
+        let Some(host) = self.others.iter().min_by_key(best).map(|(h, _)| h.clone()) else {
+            return;
+        };
+        if let Some(o) = self.others.remove(&host) {
+            self.agent_hello(&host, o.players, o.cpus, o.confined, at, cfg);
+            self.snapshot = o.snapshot.filter(|s| s.step != SnapshotStep::Ready);
         }
     }
 
@@ -908,6 +961,7 @@ impl Potato {
     /// rounds, what ended it, the longest round), and the ladder stays at that size, so a host
     /// that comes back plays it again.
     pub fn agent_gone(&mut self, host: &str, at: u64, cfg: &PotatoConfig) {
+        self.others.remove(host);
         if self.host.as_deref() != Some(host) {
             return;
         }
