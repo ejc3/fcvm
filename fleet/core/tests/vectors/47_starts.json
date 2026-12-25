@@ -468,6 +468,7 @@
       "hosts": [
         {
           "host": "h2",
+          "key": "8607b55f061f",
           "kind": "gpu",
           "url": "wss://starts-h2-efgh5678.tiles.example.test/starts/v1",
           "v4_url": "wss://starts-h2-efgh5678-v4.tiles.example.test/starts/v1"

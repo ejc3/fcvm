@@ -8,7 +8,7 @@
 // socket (`y + 64`), so a column whose byte is h has its top face at y = h.
 
 import type { Box } from "./layout.ts";
-import { groundAt, type McScene } from "./minecraft-scene.ts";
+import { groundAt, landAt, topAt, type McScene } from "./minecraft-scene.ts";
 import { FIGURE_PARTS } from "./minecraft-textures.ts";
 import { MATERIAL_COLORS, type McPlayer, type McRegion } from "./minecraft.ts";
 
@@ -43,9 +43,20 @@ export function scenePlayer(region: McRegion, p: McPlayer): ScenePlayer {
   return { name: p.name, x: p.x - region.x0, y: p.y + 63, z: p.z - region.z0, yaw: (p.yaw * Math.PI) / 180, bot: p.bot, driven: p.driven, stride: 0 };
 }
 
-/** Whether any of a figure shows above the ground or water it stands in. */
+/**
+ * The square of `step` blocks whose surroundings a coarse picture draws block for block
+ * (SceneOpts.near): the one the followed player stands in, on the tile the viewer drives or has
+ * opened. The rest of a wall does without it: every step a bot takes meshes its square again.
+ */
+export function nearOf(t: { mine?: boolean; opened?: boolean }, players: readonly McPlayer[], follows: string | null, region: McRegion, step: number): { x: number; z: number } | null {
+  if (step === 1 || !(t.mine || t.opened)) return null;
+  const p = players.find((q) => q.name === follows);
+  return p === undefined ? null : { x: Math.floor((p.x - region.x0) / step), z: Math.floor((p.z - region.z0) / step) };
+}
+
+/** Whether any of a figure shows above the land or water it stands in; a roof over it is no matter, the camera sees past that (McCamera.open). */
 export function showsAbove(s: McScene, p: ScenePlayer): boolean {
-  return p.x >= 0 && p.z >= 0 && p.x < s.w && p.z < s.h && p.y + 1.7 >= groundAt(s, p.x, p.z);
+  return p.x >= 0 && p.z >= 0 && p.x < s.w && p.z < s.h && p.y + 1.7 >= landAt(s, p.x, p.z);
 }
 
 /** Floats of a box instance: its place, its size, its yaw and its swing, its colour, its glow (below 0: a shadow), and its part's index in FIGURE_PARTS. */
@@ -93,6 +104,8 @@ export interface McCamera {
   /** Trees within `cut` blocks or so of the line from the eye to `subject` are not drawn (0: all are). */
   subject: McVec3;
   cut: number;
+  /** A build stands before the subject or round the eye: it is left out the same way. */
+  open: boolean;
   /** The region's outermost blocks fade into the sky over this many (0: its edge shows, cut like a cake). */
   edgeFade: number;
 }
@@ -106,62 +119,158 @@ export interface McShot {
   figScale: number;
   /** The player the shot follows, if it follows one. */
   follows: string | null;
+  /** When a still view was taken. */
+  at?: number;
+  /** Which way a view that follows a player looks: the next one of the same cut turns on from it. */
+  look?: McLook;
+}
+
+interface McLook {
+  cut: number;
+  /** Along the ground, radians from east to south. */
+  angle: number;
+  at: number;
+}
+
+/** Leaves over more than this share of the ground within 4 blocks of a player: the camera stays close to it, under them. */
+const WOODED = 0.3;
+
+/** Whether a player stands under trees. */
+function wooded(s: McScene, p: { x: number; z: number }): boolean {
+  let under = 0;
+  for (let dz = -4; dz <= 4; dz++) for (let dx = -4; dx <= 4; dx++) if (topAt(s, p.x + dx, p.z + dz) > groundAt(s, p.x + dx, p.z + dz) + 2) under++;
+  return under > 81 * WOODED;
 }
 
 /** A tile holds one shot this long, then cuts to the next. */
 export const SHOT_MS = 10_000;
 /** A column that changed this recently draws the next cut to it. */
 export const RECENT_CUT_MS = 15_000;
-const KINDS: readonly ShotKind[] = ["orbit", "chase", "orbit", "wide"];
+const KINDS: readonly ShotKind[] = ["orbit", "chase"];
 
-function keepAbove(s: McScene, eye: McVec3, clear: number): McVec3 {
+type HeightAt = (s: McScene, x: number, z: number) => number;
+
+function keepAbove(s: McScene, eye: McVec3, clear: number, height: HeightAt = landAt): McVec3 {
   let top = 0;
-  for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) top = Math.max(top, groundAt(s, eye[0] + dx, eye[2] + dz));
+  for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) top = Math.max(top, height(s, eye[0] + dx, eye[2] + dz));
   eye[1] = Math.max(eye[1], top + clear);
   return eye;
 }
 
-/** Raise the eye, up to `lifts` times, until no ground stands between it and `to`; whether it then sees it. */
+/** Whether anything `height` says stands between the eye and `to`. */
+function hides(s: McScene, eye: McVec3, to: McVec3, height: HeightAt): boolean {
+  for (let k = 1; k < 24; k++) {
+    const t = k / 24;
+    const x = eye[0] + (to[0] - eye[0]) * t;
+    const z = eye[2] + (to[2] - eye[2]) * t;
+    if (x >= 0 && z >= 0 && x < s.w && z < s.h && height(s, x, z) > eye[1] + (to[1] - eye[1]) * t - 0.3) return true;
+  }
+  return false;
+}
+
+/** A build this near the eye, blocks each way, is out of its way. */
+const NEAR_EYE = 3;
+
+/** Whether a build hides `to` from the eye, or stands so near the eye that it would fill the picture. */
+function shutIn(s: McScene, eye: McVec3, to: McVec3): boolean {
+  for (let dz = -NEAR_EYE; dz <= NEAR_EYE; dz++) {
+    for (let dx = -NEAR_EYE; dx <= NEAR_EYE; dx++) {
+      const x = eye[0] + dx;
+      const z = eye[2] + dz;
+      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > landAt(s, x, z) + 1 && groundAt(s, x, z) > eye[1] - 1) return true;
+    }
+  }
+  return hides(s, eye, to, groundAt);
+}
+
+/**
+ * Whether any of a box can be within reach of the cut between the eye and what it looks at (the
+ * shader's: 1.35 times `cut` from that line, 4 blocks from the eye, by a block's middle).
+ */
+export function inTheWay(cam: McCamera, box: { min: readonly [number, number, number]; max: readonly [number, number, number] }): boolean {
+  const reach = Math.max(4, cam.cut * 1.35) + 1;
+  return [0, 2].every((a) => Math.max(cam.eye[a]!, cam.subject[a]!) + reach > box.min[a]! && Math.min(cam.eye[a]!, cam.subject[a]!) - reach < box.max[a]!);
+}
+
+/** Raise the eye, up to `lifts` times, until no land stands between it and `to`; whether it then sees it. */
 function clearSight(s: McScene, eye: McVec3, to: McVec3, lifts: number): boolean {
   for (let lift = 0; ; lift++) {
-    let blocked = false;
-    for (let k = 1; k < 24 && !blocked; k++) {
-      const t = k / 24;
-      const x = eye[0] + (to[0] - eye[0]) * t;
-      const z = eye[2] + (to[2] - eye[2]) * t;
-      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > eye[1] + (to[1] - eye[1]) * t - 0.3) blocked = true;
-    }
-    if (!blocked) return true;
+    if (!hides(s, eye, to, landAt)) return true;
     if (lift >= lifts) return false;
     eye[1] += 3;
   }
 }
 
-/** A view from inside a region shows no edge of the world: it fades over this many blocks. */
+/** A view from inside a region shows no edge of the world: it fades over at most this many blocks. */
 const EDGE_FADE = 14;
+
+/** How far the edge fades in a view of (x, z): not as far as what it looks at, which may stand by the edge. */
+function edgeFadeAt(s: McScene, x: number, z: number): number {
+  return Math.max(2, Math.min(EDGE_FADE, Math.min(x, z, s.w - x, s.h - z) - 4));
+}
+
+/** With the region's edge nearer than this ahead of a player, the camera looks past it into the world instead. */
+const EDGE_NEAR = 24;
+
+/** The way (dx, dz), a length of one, bent towards the middle of the region the nearer the edge is that way from (x, z), and all of it at half EDGE_NEAR. */
+function inward(s: McScene, x: number, z: number, dx: number, dz: number): [number, number] {
+  const ahead = Math.min(dx > 0 ? (s.w - x) / dx : dx < 0 ? -x / dx : Infinity, dz > 0 ? (s.h - z) / dz : dz < 0 ? -z / dz : Infinity);
+  if (ahead >= EDGE_NEAR) return [dx, dz];
+  const k = Math.min(1, 2 - (2 * Math.max(0, ahead)) / EDGE_NEAR);
+  const [mx, mz] = [s.w / 2 - x, s.h / 2 - z];
+  const m = Math.max(1, Math.hypot(mx, mz));
+  const [vx, vz] = [dx * (1 - k) + (mx / m) * k, dz * (1 - k) + (mz / m) * k];
+  const l = Math.hypot(vx, vz);
+  // straight out and half way, the two cancel: neither way is better
+  return l < 1e-6 ? [dx, dz] : [vx / l, vz / l];
+}
+
+/** A view that follows a player turns at most this fast within a shot, radians a second. */
+const TURN_RATE = Math.PI / 2;
+
+/**
+ * The way a shot looks along the ground, given the way it would look (dx, dz) and the picture
+ * before it in the same shot. Inland a view may point any way and at the edge only inwards, so
+ * somewhere between the two a view straight out has to turn round: it does so at TURN_RATE.
+ */
+function turned(last: McLook | null, dx: number, dz: number, timeMs: number): number {
+  const to = Math.atan2(dz, dx);
+  if (last === null) return to;
+  const by = Math.atan2(Math.sin(to - last.angle), Math.cos(to - last.angle));
+  const most = (TURN_RATE * Math.max(0, timeMs - last.at)) / 1000;
+  return last.angle + Math.max(-most, Math.min(most, by));
+}
 
 /** Behind and above a player, looking past it at what it faces. */
 export function chaseCam(s: McScene, p: { x: number; y: number; z: number; yaw: number }, o: { back?: number; up?: number; side?: number } = {}): McCamera {
   const fx = -Math.sin(p.yaw);
   const fz = Math.cos(p.yaw);
-  const back = o.back ?? 8;
+  const far = o.back ?? 7;
+  const up = o.up ?? 3.5;
   const side = o.side ?? 2.5;
-  const eye = keepAbove(s, [p.x - fx * back - fz * side, p.y + (o.up ?? 4), p.z - fz * back + fx * side], 2.2);
-  clearSight(s, eye, [p.x, p.y + 1, p.z], 6);
-  return { eye, target: [p.x + fx * 3, p.y + 1.6, p.z + fz * 3], fov: 1.0, fog: [45, 120], subject: [p.x, p.y + 1, p.z], cut: 2.6, edgeFade: EDGE_FADE };
+  const subject: McVec3 = [p.x, p.y + 1, p.z];
+  // with a slope behind the player, closer before higher
+  let eye: McVec3 = [0, 0, 0];
+  for (const back of [far, far * 0.7, far * 0.5, far]) {
+    eye = keepAbove(s, [p.x - fx * back - fz * side, p.y + up, p.z - fz * back + fx * side], 2.2);
+    if (eye[1] <= p.y + up + 2 && !hides(s, eye, subject, landAt)) break;
+  }
+  clearSight(s, eye, subject, 6);
+  return { eye, target: [p.x + fx * 3, p.y + 1.6, p.z + fz * 3], fov: 1.0, fog: [45, 120], subject, cut: 2.6, open: shutIn(s, eye, subject), edgeFade: edgeFadeAt(s, p.x, p.z) };
 }
 
-/** A low circle round a point, from where the point can be seen. */
-export function orbitCam(s: McScene, p: { x: number; z: number }, o: { az: number; r?: number; up?: number; look?: number }): McCamera {
+/** A low circle round a point, from where the point can be seen: round a figure when it has a `y`, else round the top of what stands there. */
+export function orbitCam(s: McScene, p: { x: number; z: number; y?: number }, o: { az: number; r?: number; up?: number; look?: number }): McCamera {
   const r = o.r ?? 15;
-  const gy = groundAt(s, p.x, p.z);
+  const gy = p.y ?? groundAt(s, p.x, p.z);
+  const subject: McVec3 = [p.x, gy + 1, p.z];
   // From the side asked for; if a hill hides the point from there, from the next side that sees it.
   let eye: McVec3 = [0, 0, 0];
   for (const turn of [0, 1.2, -1.2, 2.4, -2.4, Math.PI]) {
     eye = keepAbove(s, [p.x + Math.cos(o.az + turn) * r, gy + (o.up ?? 9), p.z + Math.sin(o.az + turn) * r], 2.5);
-    if (clearSight(s, eye, [p.x, gy + 1, p.z], 2)) break;
+    if (clearSight(s, eye, subject, 2)) break;
   }
-  return { eye, target: [p.x, gy + (o.look ?? 2), p.z], fov: 0.9, fog: [50, 130], subject: [p.x, gy + 1, p.z], cut: 2.8, edgeFade: EDGE_FADE };
+  return { eye, target: [p.x, gy + (o.look ?? 2), p.z], fov: 0.9, fog: [50, 130], subject, cut: 2.8, open: shutIn(s, eye, subject), edgeFade: edgeFadeAt(s, p.x, p.z) };
 }
 
 /** The wide view's eye is never further than this from the middle of the world, blocks along the ground. */
@@ -176,8 +285,8 @@ export function wideCam(s: McScene, az: number): McCamera {
   const r = Math.min(Math.max(s.w, s.h) * 0.92, WIDE_MAX_R);
   const mid = groundAt(s, s.w / 2, s.h / 2);
   const eye: McVec3 = [s.w / 2 + Math.cos(az) * r, mid + 64, s.h / 2 + Math.sin(az) * r];
-  if (eye[0] >= 0 && eye[0] < s.w && eye[2] >= 0 && eye[2] < s.h) keepAbove(s, eye, 2.5);
-  return { eye, target: [s.w / 2, mid + 2, s.h / 2], fov: 0.72, fog: [150, 330], subject: [0, 0, 0], cut: 0, edgeFade: 0 };
+  if (eye[0] >= 0 && eye[0] < s.w && eye[2] >= 0 && eye[2] < s.h) keepAbove(s, eye, 2.5, groundAt);
+  return { eye, target: [s.w / 2, mid + 2, s.h / 2], fov: 0.72, fog: [150, 330], subject: [0, 0, 0], cut: 0, open: false, edgeFade: 0 };
 }
 
 export interface ShotInput {
@@ -186,12 +295,18 @@ export interface ShotInput {
   /** The tile's place in the wall: tiles cut at different times and start on different shots. */
   seed: number;
   timeMs: number;
-  /** No flight (reduced motion, or a device that draws too slowly): one wide view from the tile's own side. */
+  /** Reduced motion: the camera stands behind a bot and stays there (`stillShotOf`). */
   still: boolean;
+  /** A device that draws too slowly for a flight: every picture is from behind a bot. */
+  slow?: boolean;
   /** This page's viewer drives the tile's bot: the view from behind it is theirs also when the tile stands still. */
   mine?: boolean;
   /** The changed column this cut features, chosen when the cut began (`shotCue`). */
   cue?: number | null;
+  /** The player a still view already follows, if it does. */
+  keep?: string | null;
+  /** The shot before this one. */
+  last?: McShot | null;
 }
 
 /** The cut a tile is in at `timeMs`: tiles cut at different times by their seed. */
@@ -222,51 +337,90 @@ export function shotCue(prev: ShotCue | null, inp: { seed: number; timeMs: numbe
 /**
  * Where a tile's camera is at `timeMs`. A driven bot is followed from behind (on a tile that
  * stands still, only for the viewer who drives it). Otherwise every SHOT_MS the tile cuts to its
- * next shot: behind a bot that shows above ground, a circle round a bot or round something the
- * bots built, or the whole region; a cut with a cue (`shotCue`) circles the column that changed.
+ * next shot of a bot that shows above ground, from near and from about a person's height: from
+ * behind it, or in a circle round it, closer under trees than in the open. A cut with a cue
+ * (`shotCue`) takes the bot beside the column that changed. With no bot to follow it circles that
+ * column, or something the bots built, and the whole region is seen from above only when there is
+ * nothing of theirs either.
  */
 export function shotOf(inp: ShotInput): McShot {
   const s = inp.scene;
   const driven = inp.players.find((p) => p.driven) ?? null;
   // Standing still (reduced motion), another viewer's driving does not move this page's tile.
   if (driven !== null && (!inp.still || inp.mine === true)) return { kind: "chase", cam: chaseCam(s, driven, { back: 7, up: 5, side: 0 }), figScale: 1, follows: driven.name };
-  if (inp.still) return { kind: "wide", cam: wideCam(s, 0.7 + inp.seed * 1.9), figScale: 3.2, follows: null };
-  const cut = cutOf(inp.timeMs, inp.seed);
-  const u = (inp.timeMs + inp.seed * 3700) / SHOT_MS - cut;
+  const cut = inp.still ? 0 : cutOf(inp.timeMs, inp.seed);
+  const u = inp.still ? 0 : (inp.timeMs + inp.seed * 3700) / SHOT_MS - cut;
   const pick = cut + inp.seed;
   const turn = hash2(cut, inp.seed) * Math.PI * 2;
   const shown = inp.players.filter((p) => showsAbove(s, p));
+  const lookOf = (kind: ShotKind, p: ScenePlayer, dx: number, dz: number): McLook => {
+    const l = inp.last ?? null;
+    const on = !inp.still && l !== null && l.kind === kind && l.follows === p.name && l.look?.cut === cut ? l.look : null;
+    return { cut, angle: turned(on, ...inward(s, p.x, p.z, dx, dz), inp.timeMs), at: inp.timeMs };
+  };
+  const near = (p: ScenePlayer, side: number): McShot => {
+    const look = lookOf("chase", p, -Math.sin(p.yaw), Math.cos(p.yaw));
+    const cam = chaseCam(s, { ...p, yaw: look.angle - Math.PI / 2 }, wooded(s, p) ? { back: 6, up: 2.6, side: side * 0.7 } : { side });
+    return { kind: "chase", cam, figScale: 1, follows: p.name, ...(inp.still ? {} : { look }) };
+  };
+  if (inp.still && shown.length > 0) {
+    const own = shown.filter((p) => !p.driven);
+    return near(shown.find((p) => p.name === inp.keep) ?? (own.length > 0 ? own : shown)[pick % (own.length || shown.length)]!, 2.5);
+  }
   const siteOf = (i: number) => ({ x: (i % s.w) + 0.5, z: Math.floor(i / s.w) + 0.5 });
-  const orbit = (p: { x: number; z: number }, name: string | null, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u * 1.0, r, up: r * (pick % 2 === 0 ? 0.55 : 0.3), look: pick % 2 === 0 ? 2 : 3 }), figScale: r > 16 ? 1.4 : 1.15, follows: name });
+  // round a build always from high, looking down at it and not over it
+  const site = (p: { x: number; z: number }, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u, r, up: r * 0.55, look: -2 }), figScale: 1.15, follows: null });
+  const round = (p: ScenePlayer): McShot => {
+    const [r, up] = wooded(s, p) ? [7 + (pick % 3), 3] : [9 + (pick % 3) * 3, 3.5 + (pick % 3)];
+    const look = lookOf("orbit", p, -Math.cos(turn + u), -Math.sin(turn + u));
+    return { kind: "orbit", cam: orbitCam(s, p, { az: look.angle + Math.PI, r, up, look: 1.5 }), figScale: 1, follows: p.name, ...(inp.still ? {} : { look }) };
+  };
   const cue = inp.cue ?? null;
   const recent = cue !== null && cue >= 0 && cue < s.w * s.h ? siteOf(cue) : null;
   if (recent !== null) {
-    const by = shown.find((p) => Math.hypot(p.x - recent.x, p.z - recent.z) < 12) ?? null;
-    return orbit(by ?? recent, by?.name ?? null, 13);
+    const by = shown.find((p) => Math.hypot(p.x - recent.x, p.z - recent.z) < 12);
+    if (by !== undefined) return inp.slow === true ? near(by, 2.5) : round(by);
   }
-  const kind = KINDS[pick % KINDS.length]!;
-  const bot = shown.length > 0 ? shown[pick % shown.length]! : null;
-  if (kind === "wide" || (bot === null && s.sites.length === 0)) return { kind: "wide", cam: wideCam(s, turn + u * 0.35), figScale: 3.2, follows: null };
-  if (bot === null) return orbit(siteOf(s.sites[pick % s.sites.length]!), null, 14 + (pick % 3) * 4);
-  if (kind === "chase") return { kind: "chase", cam: chaseCam(s, bot, { side: 2.5 + Math.sin(u * Math.PI) }), figScale: 1, follows: bot.name };
-  return orbit(bot, bot.name, 12 + (pick % 3) * 5);
+  if (shown.length === 0) {
+    if (recent !== null) return site(recent, 13);
+    if (s.sites.length === 0) return { kind: "wide", cam: wideCam(s, inp.still ? 0.7 + inp.seed * 1.9 : turn + u * 0.35), figScale: 3.2, follows: null };
+    return site(siteOf(s.sites[pick % s.sites.length]!), 14 + (pick % 3) * 4);
+  }
+  const bot = shown[pick % shown.length]!;
+  // the two kinds and the bots each take their own turn, so each bot is seen both ways
+  return KINDS[((pick % shown.length) + Math.floor(pick / shown.length)) % KINDS.length]! === "chase" || inp.slow === true ? near(bot, 2 + u * 1.5) : round(bot);
 }
 
+/** A still view that has lost its player is taken again no sooner than this after it was taken. */
+export const STILL_MIN_MS = 4000;
+
 /**
- * The shot of a tile that stands still (`shotOf` with `still`), given the one it drew last. The wide
- * view stays where it was while the world changes under it: its height follows the ground at the
- * region's middle, and a bot building there would lift the whole picture a block at a time. It is
- * taken again when the tile is at another place in the wall or its region changes size (the eye's
- * place moves), and when ground rises to within 2.5 blocks of the eye, which it then clears.
+ * The shot of a tile that stands still (`shotOf` with `still`), given the one it drew last. It stays
+ * where it was while the world changes under it and while the player it follows is in the picture;
+ * once that player has left it, or land hides them, it is taken again from behind them. A view of
+ * the world alone (nobody to follow) is taken again when the tile is at another place in the wall
+ * or its region changes size (the eye's place moves), and when ground rises to within 2.5 blocks
+ * of the eye, which it then clears.
  */
 export function stillShotOf(prev: McShot | null, inp: ShotInput): McShot {
-  const next = shotOf(inp);
-  if (!inp.still || prev === null || prev.kind !== "wide" || next.kind !== "wide") return next;
-  const [px, py, pz] = prev.cam.eye;
-  if (px !== next.cam.eye[0] || pz !== next.cam.eye[2]) return next;
+  const next = shotOf({ ...inp, keep: prev?.follows ?? null, last: prev });
+  if (!inp.still) return next;
+  const taken = { ...next, at: inp.timeMs };
+  if (prev === null || (inp.mine === true && inp.players.some((p) => p.driven))) return taken;
   const s = inp.scene;
-  if (px < 0 || px >= s.w || pz < 0 || pz >= s.h) return prev;
-  return keepAbove(s, [px, py, pz], 2.5)[1] > py ? next : prev;
+  const [px, py, pz] = prev.cam.eye;
+  const inside = px >= 0 && px < s.w && pz >= 0 && pz < s.h;
+  if (prev.follows !== null && next.follows !== null) {
+    if (inp.timeMs - (prev.at ?? 0) < STILL_MIN_MS && prev.follows === next.follows) return prev;
+    const p = inp.players.find((q) => q.name === prev.follows);
+    if (p === undefined || p.name !== next.follows) return taken;
+    const at: McVec3 = [p.x, p.y + 1, p.z];
+    const q = project(viewProj(prev.cam, 1), at);
+    const seen = q !== null && Math.abs(q[0]) < 0.6 && Math.abs(q[1]) < 0.8 && Math.hypot(p.x - px, p.z - pz) < 16 && !hides(s, prev.cam.eye, at, landAt);
+    return seen && (!inside || landAt(s, px, pz) + 1 < py) ? prev : taken;
+  }
+  if (prev.kind !== next.kind || prev.follows !== next.follows || px !== next.cam.eye[0] || pz !== next.cam.eye[2]) return taken;
+  return inside && keepAbove(s, [px, py, pz], 2.5, groundAt)[1] > py ? taken : prev;
 }
 
 // ---- matrices (column-major, as WebGL takes them) ----------------------------------------------
@@ -350,12 +504,14 @@ export function labelsOf(s: McScene, players: readonly ScenePlayer[], cam: McCam
     const head: McVec3 = [p.x, p.y + 2.25 * figScale, p.z];
     const q = project(vp, head);
     if (q === null || Math.abs(q[0]) > 0.97 || Math.abs(q[1]) > 0.95) continue;
+    // the one the camera follows shows where a build is cut open for it
+    const height = cam.open && Math.hypot(p.x - cam.subject[0], p.z - cam.subject[2]) < 1 ? landAt : groundAt;
     let hidden = false;
     for (let k = 1; k < 32 && !hidden; k++) {
       const t = k / 32;
       const x = cam.eye[0] + (head[0] - cam.eye[0]) * t;
       const z = cam.eye[2] + (head[2] - cam.eye[2]) * t;
-      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > cam.eye[1] + (head[1] - cam.eye[1]) * t + 0.2) hidden = true;
+      if (x >= 0 && z >= 0 && x < s.w && z < s.h && height(s, x, z) > cam.eye[1] + (head[1] - cam.eye[1]) * t + 0.2) hidden = true;
     }
     if (!hidden) out.push({ name: p.name, x: (q[0] * 0.5 + 0.5) * boxW, y: (0.5 - q[1] * 0.5) * boxH - 4, driven: p.driven });
   }

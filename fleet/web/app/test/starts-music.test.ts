@@ -203,6 +203,7 @@ describe("the Show scenes' songs", () => {
       { url: "/audio/starts-firecracker.mp3", loopSec: 32 },
       { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
       null,
+      null,
     ]);
   });
 

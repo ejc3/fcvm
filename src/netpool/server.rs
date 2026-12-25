@@ -386,7 +386,8 @@ impl Namespace {
     /// check the namespace against its fingerprint. An error means it must not be lent
     /// again.
     ///
-    /// The lease's end is what says the VMM is gone. The TAP is attached by its holder
+    /// The lease's end is what says the VMM has no descriptor of the TAP: it holds the
+    /// lease for as long as it runs, and may still be finishing its exit here. The TAP is attached by its holder
     /// for the namespace's whole life, so its carrier cannot say whether a VMM still has the
     /// queue, as it could while a VMM attached by name. The queue goes to the VMM alone,
     /// together with the lease, and is close-on-exec in every other process.
@@ -544,7 +545,7 @@ impl Pool {
     }
 }
 
-/// Resolves at the lease's end: every process that held the connection has exited.
+/// Resolves at the lease's end: every process that held the connection has closed it.
 async fn lease_ended(lease: &AsyncFd<UnixStream>) {
     loop {
         let Ok(mut guard) = lease.readable().await else {
