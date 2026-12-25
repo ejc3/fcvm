@@ -54,6 +54,84 @@ test("a tile's count rises, from the host's figures", async ({ page }) => {
   await expect(tile(page, "kitesurf", r.pages[0]!.id).getByTestId("pg-count")).toHaveText(/^render \d/);
 });
 
+test("a press on a tile zooms in on its VM: the picture at full size, following the tile; Escape gives the focus back", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const t = tile(page, "fcvm", r.pages[0]!.id);
+  await expect(t.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await expect(t.getByTestId("pg-ms")).toHaveText(/^[\d,]+ ms$/);
+  const small = (await t.getByTestId("pg-img").boundingBox())!;
+  await t.getByTestId("pg-open").click();
+  const zoom = page.getByTestId("pg-zoom");
+  const img = zoom.getByTestId("pg-zoom-img");
+  await expect(img).toBeVisible();
+  const [large, screen] = [(await img.boundingBox())!, page.viewportSize()!];
+  expect(large.width).toBeGreaterThan(small.width * 1.8);
+  expect(large.x).toBeGreaterThanOrEqual(0);
+  expect(large.x + large.width).toBeLessThanOrEqual(screen.width);
+  expect(large.y + large.height).toBeLessThanOrEqual(screen.height);
+  await expect(zoom.getByTestId("pg-zoom-rows")).toContainText("VM");
+  await expect(zoom.getByTestId("pg-zoom-rows")).toContainText("Same page on Kitesurf");
+  for (const s of await zoom.locator("[data-pt]").allInnerTexts()) expect(isPageText(s), s).toBe(true);
+  // the pages change while it is open: the picture of a VM that drew the new page replaces it
+  const first = await img.getAttribute("src");
+  await page.evaluate(() => void window.__pages!.client.act("renders_overlay", { text: "zoomed" }));
+  await expect.poll(async () => img.getAttribute("src"), { timeout: 20_000 }).not.toBe(first);
+  await page.keyboard.press("Escape");
+  await expect(zoom).toHaveCount(0);
+  await expect(t.getByTestId("pg-open")).toBeFocused();
+  // the ground around the panel closes it too, and a name still opens the live site, not the zoom
+  await tile(page, "kitesurf", r.pages[0]!.id).getByTestId("pg-open").click();
+  await expect(zoom.getByTestId("pg-zoom-rows")).toContainText("Render");
+  await page.mouse.click(4, 4);
+  await expect(zoom).toHaveCount(0);
+  if (process.env.FLEET_SCREENSHOT_DIR) {
+    await t.getByTestId("pg-open").click();
+    await expect(img).toBeVisible();
+    await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/zoom-${screen.width}.png` });
+    await page.keyboard.press("Escape");
+    await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/pages-${screen.width}.png` });
+  }
+});
+
+test("the zoom closes on a press beside its panel, not on a drag that begins inside it", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const t = tile(page, "fcvm", r.pages[0]!.id);
+  await expect(t.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await t.getByTestId("pg-open").click();
+  const zoom = page.getByTestId("pg-zoom");
+  const note = (await zoom.locator(".pg-zoom-note").boundingBox())!;
+  await page.mouse.move(note.x + 20, note.y + note.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(3, 3);
+  await page.mouse.up();
+  await expect(zoom).toBeVisible();
+  await page.mouse.click(3, 3);
+  await expect(zoom).toHaveCount(0);
+});
+
+test("on a phone held sideways the zoomed picture is beside its figures, larger than the tile, and all of it is on the screen", async ({ page }) => {
+  for (const [width, height] of [[844, 390], [568, 320]] as const) {
+    await page.setViewportSize({ width, height });
+    const r = (await mockRenders())!;
+    await openPages(page);
+    const t = tile(page, "fcvm", r.pages[0]!.id);
+    await expect(t.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+    const small = (await t.getByTestId("pg-img").boundingBox())!;
+    await t.getByTestId("pg-open").click();
+    const zoom = page.getByTestId("pg-zoom");
+    await expect(zoom.getByTestId("pg-zoom-img")).toBeVisible();
+    const [img, rows] = [(await zoom.getByTestId("pg-zoom-img").boundingBox())!, (await zoom.getByTestId("pg-zoom-rows").boundingBox())!];
+    expect(img.width).toBeGreaterThan(small.width * 1.2);
+    expect(rows.x).toBeGreaterThan(img.x + img.width);
+    expect(rows.x + rows.width).toBeLessThanOrEqual(width - 8);
+    if (width === 844) expect(await zoom.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+    if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/zoom-sideways-${width}.png` });
+    await page.keyboard.press("Escape");
+  }
+});
+
 test("the overlay: set a text, see the receipt in the band and in the images, then clear it", async ({ page }) => {
   const r = (await mockRenders())!;
   await openPages(page);
@@ -90,7 +168,7 @@ test("a transform from each group; a Chromium-only one leaves Kitesurf's half un
   await expect(page.getByTestId("pg-half-kitesurf").getByTestId("pg-not-applied")).toBeVisible();
   await expect(page.getByTestId("pg-sooner")).toHaveCount(0);
   await expect(page.getByTestId("pg-rate")).toHaveCount(0);
-  await expect(page.locator(".pg-meter.filled")).toHaveCount(0);
+  await expect(page.locator(".pg-time.filled")).toHaveCount(0);
   expect((await mockRenders())!.overlay).toMatchObject({ transform: "invert", chromium_only: true });
 });
 
