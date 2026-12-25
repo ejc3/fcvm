@@ -2588,11 +2588,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     // inherits is read now, because it is bound to the file as it is.
     let taken_over = args.consume_parent && args.memory_dir.is_some();
     let (sole_reader_proof, consumed_set) = if taken_over {
-        let sole = parent_to_take_over(
-            &vm_state,
-            parent_dir.as_deref(),
-            _generation_locks.parent_is_exclusive(),
-        );
+        let exclusive = _generation_locks.parent_is_exclusive();
+        let sole = parent_to_take_over(&vm_state, parent_dir.as_deref(), exclusive);
         if let Err(error) = &sole {
             info!(
                 snapshot = %snapshot_name,
@@ -2600,7 +2597,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 "not saving over the parent's memory file; writing a whole new one"
             );
         }
-        (sole.ok(), None)
+        // Whether or not the file is taken over: opening the set later would wait for the lock
+        // this create holds.
+        let set = parent_dir
+            .as_deref()
+            .filter(|parent| {
+                args.inherit_working_set && exclusive && *parent != snapshot_dir.as_path()
+            })
+            .map(open_held_snapshot_working_set);
+        (sole.ok(), set)
     } else if args.consume_parent {
         let parent = parent_dir
             .as_deref()

@@ -262,11 +262,34 @@ async fn wake(tag: &str, name: &str) -> Result<(tokio::process::Child, u32)> {
 /// Put the VM at `pid` to sleep as a Potato player: into `tag`, over its parent when it can.
 async fn sleep(pid: u32, tag: &str, dir: &std::path::Path) -> Result<String> {
     let dir = dir.display().to_string();
-    let options = ["--stop", "--memory-dir", &dir, "--consume-parent"];
-    let output = create(pid, tag, &options, None).output().await?;
+    let options = [
+        "--stop",
+        "--memory-dir",
+        &dir,
+        "--consume-parent",
+        "--inherit-working-set",
+    ];
+    let output = finished(create(pid, tag, &options, None)).await?;
     let log = stderr(&output);
     anyhow::ensure!(output.status.success(), "{log}");
     Ok(log)
+}
+
+/// The output of a create. The guard, past the 300 s a probe may take, only ends a hang.
+async fn finished(mut create: tokio::process::Command) -> Result<Output> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(420),
+        create.kill_on_drop(true).output(),
+    )
+    .await
+    .context("the create did not finish")?
+    .context("running the create")
+}
+
+/// `--inherit-working-set` was carried out: it logs one of these when it has read the parent's set.
+fn read_the_parents_working_set(log: &str) -> bool {
+    log.contains("inherited the parent's restore working set")
+        || log.contains("the parent has no recorded working set")
 }
 
 const IN_PLACE: &str = "memory file written over the parent's";
@@ -287,7 +310,8 @@ const CHANGE: &str = "set -e; f=/dev/shm/fill; \
 async fn test_sleeps_over_the_parents_memory_keep_the_guests_memory() -> Result<()> {
     let (vm, clone, gold, _) = common::unique_names("inplace");
     let player = format!("{gold}-player");
-    let _guard = Snapshots(vec![gold.clone(), player.clone()]);
+    let moved = format!("{gold}-moved");
+    let _guard = Snapshots(vec![gold.clone(), player.clone(), moved.clone()]);
     let dir = memory_dir()?;
     let mut sum = parent(&vm, &gold).await?;
     let gold_file = snapshots().join(&gold).join("memory.bin");
@@ -324,20 +348,28 @@ async fn test_sleeps_over_the_parents_memory_keep_the_guests_memory() -> Result<
         file = now;
     }
     // A save that probes its write set maps the file it has just taken over, so nothing of the
-    // save may still hold it. It probes because its parent has no set to give it.
+    // save may still hold it. It probes because its parent has no set to give it. It goes to a
+    // tag of its own, so it also reads the working set of the parent whose lock it holds.
     no_write_set(&snapshots().join(&player))?;
     let (mut child, pid) = wake(&player, &format!("{clone}-probed")).await?;
     let to = dir.path().display().to_string();
-    let options = ["--stop", "--memory-dir", &to, "--consume-parent"];
-    let output = command(pid, &player, &options, None).output().await?;
+    let options = [
+        "--stop",
+        "--memory-dir",
+        &to,
+        "--consume-parent",
+        "--inherit-working-set",
+    ];
+    let output = finished(command(pid, &moved, &options, None)).await?;
     let log = stderr(&output);
     assert!(output.status.success() && log.contains(IN_PLACE), "{log}");
+    assert!(read_the_parents_working_set(&log), "{log}");
     assert!(
         log.contains("recorded a provisional write set"),
         "the probe did not finish: {log}"
     );
     let _ = child.wait().await;
-    let (mut child, pid) = wake(&player, &format!("{clone}-last")).await?;
+    let (mut child, pid) = wake(&moved, &format!("{clone}-last")).await?;
     let read = common::exec_in_container(pid, &[SUM]).await?;
     common::kill_process(pid).await;
     let _ = child.wait().await;
@@ -535,6 +567,7 @@ async fn test_a_parent_with_another_reader_is_not_written_over() -> Result<()> {
     let whole = |log: &str, why: &str| {
         assert!(log.contains(WHOLE) && log.contains(why), "{why}: {log}");
         assert!(!log.contains(IN_PLACE), "{log}");
+        assert!(read_the_parents_working_set(log), "{why}: {log}");
         assert_eq!(digest(&file).unwrap(), was, "{why}: the parent was written");
     };
 
