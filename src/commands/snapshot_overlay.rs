@@ -403,8 +403,11 @@ async fn install(
     validate_snapshot_name(on)?;
     validate_new_snapshot_name(tag)?;
     let (dir, base) = (snapshots.join(tag), snapshots.join(on));
-    let _locks =
-        common::acquire_snapshot_create_generation_locks(&dir, Some(&base), throwaway).await?;
+    let lock = match throwaway {
+        true => common::ParentLock::Exclusive,
+        false => common::ParentLock::Shared,
+    };
+    let _locks = common::acquire_snapshot_create_generation_locks(&dir, Some(&base), lock).await?;
     ensure!(
         std::fs::symlink_metadata(&dir).is_err(),
         "snapshot '{tag}' exists on this host ({}); delete it to import the overlay",

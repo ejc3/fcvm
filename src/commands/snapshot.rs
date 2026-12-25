@@ -2209,10 +2209,22 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// `--full` asks for a memory file of the snapshot's own, and `--memory-dir --consume-parent`
+/// for the parent's.
+fn refuse_a_whole_file_over_the_parents(args: &SnapshotCreateArgs) -> Result<()> {
+    anyhow::ensure!(
+        !(args.full && args.consume_parent && args.memory_dir.is_some()),
+        "--full writes a new memory file, and --consume-parent with --memory-dir writes over the \
+         parent's: give one of --full and --memory-dir"
+    );
+    Ok(())
+}
+
 /// `snapshot create --stop`: the snapshot with the source left paused, then the source's
 /// fcvm stopped, also when the snapshot failed. The fcvm process is pinned with a pidfd
 /// before the snapshot, so the signals reach that process and never one that reused its PID.
 async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
+    refuse_a_whole_file_over_the_parents(&args)?;
     let state_manager = StateManager::new(paths::state_dir());
     let vm_state = load_snapshot_create_target(&state_manager, &args)
         .await
@@ -2243,7 +2255,14 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
     // The same for a parent that cannot be consumed: the VM is left running. The create asks
     // again once it holds the parent's generation lock.
     let mut consumed_parent = None;
-    if args.consume_parent {
+    if args.consume_parent && args.memory_dir.is_some() {
+        // A parent that cannot be taken over is left alone and a whole new file is written, so
+        // there is nothing to refuse.
+        if let Some(parent) = &vm_state.config.snapshot_name {
+            validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
+            consumed_parent = Some((parent.clone(), paths::snapshot_dir().join(parent)));
+        }
+    } else if args.consume_parent {
         let parent = vm_state.config.snapshot_name.as_deref().context(
             "--consume-parent: the VM has no parent snapshot (a create that fails forgets it)",
         )?;
@@ -2270,7 +2289,7 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
             created.with_context(|| {
                 format!(
                     "--consume-parent: the snapshot was not made, and its parent '{name}' cannot be \
-                     restored either, because part of its memory was given back"
+                     restored either, because its memory was given back or written over"
                 )
             })
         }
@@ -2492,7 +2511,19 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         let generation_locks = super::common::acquire_snapshot_create_generation_locks(
             &snapshot_dir,
             expected_parent_dir.as_deref(),
-            args.consume_parent,
+            match (args.consume_parent, args.memory_dir.is_some()) {
+                (true, false) => super::common::ParentLock::Exclusive,
+                // A parent that cannot be taken over, such as the shared snapshot that many VMs
+                // are made from, is not held from the others.
+                (true, true)
+                    if expected_parent_dir
+                        .as_deref()
+                        .is_some_and(memory_is_elsewhere) =>
+                {
+                    super::common::ParentLock::ExclusiveIfFree
+                }
+                _ => super::common::ParentLock::Shared,
+            },
         )
         .await?;
         failpoint::hit_async("snapshot.create.locked").await;
@@ -2555,7 +2586,22 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     // --consume-parent: nothing but this VM reads the parent's memory file, and with its
     // generation lock held exclusively nothing else can begin to. What the new snapshot
     // inherits is read now, because it is bound to the file as it is.
-    let (_sole_reader, consumed_set) = if args.consume_parent {
+    let taken_over = args.consume_parent && args.memory_dir.is_some();
+    let (sole_reader_proof, consumed_set) = if taken_over {
+        let sole = parent_to_take_over(
+            &vm_state,
+            parent_dir.as_deref(),
+            _generation_locks.parent_is_exclusive(),
+        );
+        if let Err(error) = &sole {
+            info!(
+                snapshot = %snapshot_name,
+                reason = %format!("{error:#}"),
+                "not saving over the parent's memory file; writing a whole new one"
+            );
+        }
+        (sole.ok(), None)
+    } else if args.consume_parent {
         let parent = parent_dir
             .as_deref()
             .filter(|parent| *parent != snapshot_dir.as_path())
@@ -2673,7 +2719,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         snapshot_config.clone(),
                         &vm_disk_path,
                         vsock_socket_path,
-                        parent_memory(parent_dir.as_deref(), &args),
+                        parent_memory(parent_dir.as_deref(), &args, sole_reader_proof.is_some()),
                         vm_state.confinement.is_some(),
                         inode_tables,
                         if args.stop {
@@ -2889,6 +2935,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             &snapshot_name,
         );
 
+    // The parent's file may be the new snapshot's now, and its probe below marks it in use.
+    drop(sole_reader_proof);
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
     drop(_generation_locks);
@@ -2949,7 +2997,14 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
 
     let memory_published = published_memory.is_some();
     if let Some(published_memory) = published_memory {
-        published_memory.log_data_runs().await;
+        let measured = published_memory.log_data_runs();
+        // With --stop the VM is paused with its CPU and memory held until this returns, so the
+        // walk runs beside the stop. The runtime waits for it before the process exits.
+        if !args.stop {
+            if let Err(error) = measured.await {
+                warn!(%error, "the memory file's measurement panicked");
+            }
+        }
     }
 
     // After the generation lock is back: the probe is a restore of this generation.
@@ -2994,6 +3049,42 @@ fn sole_reader(pid: u32, parent: &Path) -> Result<crate::storage::consume::SoleR
         &parent.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
     )
     .with_context(|| format!("--consume-parent: {} is kept", parent.display()))
+}
+
+/// `--consume-parent` with `--memory-dir`: proof that only `vm` reads the memory file of its parent
+/// snapshot in `parent`, whose generation lock the caller holds, exclusively or not. An error is
+/// why a whole new file is written instead; the parent is then as it was.
+fn parent_to_take_over(
+    vm: &VmState,
+    parent: Option<&Path>,
+    exclusive: bool,
+) -> Result<crate::storage::consume::SoleReader> {
+    let parent = parent.context("the VM was made from no snapshot that is still there")?;
+    anyhow::ensure!(
+        vm.config.serve_pid.is_none(),
+        "the VM is a clone of a separate `snapshot serve`"
+    );
+    anyhow::ensure!(
+        memory_is_elsewhere(parent),
+        "the memory file of {} is not in --memory-dir",
+        parent.display()
+    );
+    anyhow::ensure!(
+        exclusive,
+        "another command is using the snapshot in {}",
+        parent.display()
+    );
+    let pid = vm.pid.context("the VM's state names no fcvm process")?;
+    crate::storage::consume::SoleReader::of(
+        pid,
+        &parent.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
+    )
+}
+
+/// Whether `--memory-dir` put the memory file of the snapshot in `dir` outside it.
+fn memory_is_elsewhere(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE))
+        .is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// `--consume-parent` of a clone of a separate `snapshot serve` (`serve_pid`): the serve reads
@@ -3043,13 +3134,19 @@ async fn ensure_sole_reader(pid: u32, parent: &Path) -> Result<()> {
 
 /// What a create does with the memory file of the VM's parent snapshot: a memory file in
 /// `--memory-dir` has no parent file to share, and `--full` asks for a file of its own.
+/// `sole_reader`: the create holds the proof that only the VM reads it.
 fn parent_memory<'a>(
     parent: Option<&'a Path>,
     args: &SnapshotCreateArgs,
+    sole_reader: bool,
 ) -> super::common::ParentMemory<'a> {
     use super::common::ParentMemory;
     match parent {
         Some(parent) if args.overlay => ParentMemory::Overlay(parent),
+        Some(parent) if args.consume_parent && args.memory_dir.is_some() => match sole_reader {
+            true => ParentMemory::TakenOver(parent),
+            false => ParentMemory::Unused,
+        },
         Some(parent) if args.consume_parent => ParentMemory::Consumed(parent),
         Some(parent) if args.memory_dir.is_none() && args.full => ParentMemory::Source(parent),
         Some(parent) if args.memory_dir.is_none() => ParentMemory::DiffBase(parent),
@@ -7098,6 +7195,16 @@ async fn cmd_snapshot_run_inner(
         output_listener_handle: output_handle, // abort output listener task
         container_log,
     };
+    // A run that ends as it should is the last VM of this process. After a failed one `podman
+    // run` may boot another here, which belongs in the scope.
+    if args.prepare.is_none()
+        && clone_failure.is_none()
+        && verify_result.is_ok()
+        && lifecycle_ready_result.is_ok()
+    {
+        crate::cgroup::start_leaving();
+        network.leave_link_to_kernel();
+    }
     let cleanup_result = if args.prepare.is_some() {
         super::common::cleanup_vm_verified(
             cleanup_context,
@@ -10904,6 +11011,51 @@ mod tests {
         ensure_sole_reader(pid, &parent).await.unwrap();
     }
 
+    /// The probe's memory server marks the new snapshot's memory file in use, which waits for
+    /// the create's exclusive proof when the file was the parent's.
+    #[test]
+    fn a_create_gives_up_its_proof_before_it_probes() {
+        let source = include_str!("snapshot.rs");
+        let create = &source[source.find("async fn cmd_snapshot_create(").unwrap()..];
+        let order = [
+            "drop(sole_reader_proof);",
+            "drop(_generation_locks);",
+            "record_write_set_by_probe(",
+        ]
+        .map(|step| create.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
+    /// The parent's memory file is taken over from the VM that alone reads it, and not while
+    /// another command holds the parent's generation, nor from a clone of a separate serve.
+    #[test]
+    fn a_parent_is_taken_over_only_when_it_is_the_vms_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (parent, file) = (root.path().join("parent"), root.path().join("memory-file"));
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"memory").unwrap();
+        std::os::unix::fs::symlink(&file, parent.join("memory.bin")).unwrap();
+        // This process stands in for the VM's fcvm, which holds the in-use mark.
+        let mark = std::fs::File::open(&file).unwrap();
+        mark.try_lock_shared().unwrap();
+        let mut vm = crate::state::VmState::new("vm".into(), "image".into(), 1, 512);
+        vm.pid = Some(std::process::id());
+
+        parent_to_take_over(&vm, Some(&parent), true).unwrap();
+        let refused = |vm: &crate::state::VmState, parent, exclusive, why: &str| {
+            let error = format!(
+                "{:#}",
+                parent_to_take_over(vm, parent, exclusive).unwrap_err()
+            );
+            assert!(error.contains(why), "{error}");
+        };
+        refused(&vm, None, true, "made from no snapshot");
+        refused(&vm, Some(&parent), false, "another command is using");
+        vm.config.serve_pid = Some(4242);
+        refused(&vm, Some(&parent), true, "a clone of a separate");
+        mark.unlock().unwrap();
+    }
+
     /// A clone of a separate `snapshot serve` is refused with the serve's PID, and before the
     /// create waits for the parent's generation lock, which the serve holds for its whole life
     /// (#2723).
@@ -11810,15 +11962,55 @@ mod tests {
             let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
                 panic!("not a create");
             };
-            assert_eq!(parent_memory(None, &args), ParentMemory::Unused);
-            parent_memory(Some(parent), &args)
+            assert_eq!(parent_memory(None, &args, true), ParentMemory::Unused);
+            [true, false].map(|sole| parent_memory(Some(parent), &args, sole))
         };
-        let full = ParentMemory::Source(parent);
-        assert_eq!(base(&[]), ParentMemory::DiffBase(parent));
+        let full = [ParentMemory::Source(parent); 2];
+        assert_eq!(base(&[]), [ParentMemory::DiffBase(parent); 2]);
         assert_eq!(base(&["--inherit-working-set"]), base(&[]));
         assert_eq!(base(&["--full"]), full);
         assert_eq!(base(&["--full", "--inherit-working-set"]), full);
-        assert_eq!(base(&["--memory-dir", "/dev/shm"]), ParentMemory::Unused);
+        let dir = ["--memory-dir", "/dev/shm"];
+        assert_eq!(base(&dir), [ParentMemory::Unused; 2]);
+        // Only a parent that nothing else reads is written over.
+        assert_eq!(
+            base(&[&dir[..], &["--stop", "--consume-parent"]].concat()),
+            [ParentMemory::TakenOver(parent), ParentMemory::Unused]
+        );
+        assert_eq!(
+            base(&["--full", "--stop", "--consume-parent"]),
+            [ParentMemory::Consumed(parent); 2]
+        );
+        let refused = |options: &[&str]| {
+            let argv = ["fcvm", "snapshot", "create", "vm", "--stop"];
+            let argv = argv.iter().chain(options);
+            let crate::cli::Commands::Snapshot(args) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().cmd
+            else {
+                panic!("not a snapshot command");
+            };
+            let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
+                panic!("not a create");
+            };
+            refuse_a_whole_file_over_the_parents(&args).is_err()
+        };
+        assert!(refused(
+            &[&dir[..], &["--full", "--consume-parent"]].concat()
+        ));
+        assert!(!refused(&[&dir[..], &["--consume-parent"]].concat()));
+        assert!(!refused(&[&dir[..], &["--full"]].concat()));
+        assert!(!refused(&["--full", "--consume-parent"]));
+        for refused in [
+            &["--stop", "--consume-parent"][..],
+            &["--full", "--consume-parent"],
+            &["--memory-dir", "/dev/shm", "--consume-parent"],
+        ] {
+            let argv = ["fcvm", "snapshot", "create", "vm"].iter().chain(refused);
+            assert!(
+                crate::cli::Cli::try_parse_from(argv).is_err(),
+                "{refused:?}"
+            );
+        }
     }
 
     /// `snapshot create` of a raw VM is a Cloud Hypervisor memory snapshot only: the

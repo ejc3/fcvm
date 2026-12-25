@@ -1,5 +1,7 @@
 // Connection rules shared by the coordinator socket and the frame sockets.
 
+import type { Quality } from "./bandwidth.ts";
+
 /** Delay before reconnect attempt `attempt` (0-based): 0.5 s doubling, capped at 10 s. */
 export function reconnectDelayMs(attempt: number): number {
   return Math.min(10_000, 500 * 2 ** Math.max(0, Math.min(attempt, 10)));
@@ -64,7 +66,7 @@ export function lastLiveOpenDeadlineMs(round: number): number {
 }
 
 /** A frame socket URL: frame_url with h set, and q when it is not the default. */
-export function frameSocketUrl(frameUrl: string, height: number, quality: "hi" | "std" | "lo" = "std"): string {
+export function frameSocketUrl(frameUrl: string, height: number, quality: Quality = "std"): string {
   const [base, query = ""] = frameUrl.split("?", 2) as [string, string?];
   const kept = query.split("&").filter((p) => p !== "" && !p.startsWith("h=") && !p.startsWith("q="));
   kept.push(`h=${Math.round(height)}`);

@@ -21,6 +21,7 @@ const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 
 pub const RTM_NEWLINK: u16 = 16;
+pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
@@ -372,6 +373,7 @@ impl Rtnl {
 }
 
 pub const RTM_NEWROUTE: u16 = 24;
+pub const RTM_DELROUTE: u16 = 25;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
@@ -475,13 +477,13 @@ pub struct DefaultRoute {
     pub source: Option<std::net::Ipv4Addr>,
 }
 
-/// The default route in an `RTM_NEWROUTE` message of the main table, or None when the
-/// message is another route.
-fn parse_default_route(message: &Message) -> Option<DefaultRoute> {
+/// The `family` default route in an `RTM_NEWROUTE` message of the main table, or None when
+/// the message is another route. `source` is an IPv4 route's only.
+fn parse_default_route(message: &Message, family: libc::c_int) -> Option<DefaultRoute> {
     const RT_TABLE_MAIN: u32 = 254;
     let header = message.payload.get(..12)?;
     // family, destination prefix length, table, type.
-    if header[0] != libc::AF_INET as u8 || header[1] != 0 || header[7] != RTN_UNICAST {
+    if header[0] != family as u8 || header[1] != 0 || header[7] != RTN_UNICAST {
         return None;
     }
     let mut table = u32::from(header[4]);
@@ -591,11 +593,23 @@ impl Rtnl {
     /// (strict checking is on); an IPv4 route dump is never marked interrupted. A multipath
     /// route gives its first next hop's link.
     pub fn default_route(&mut self) -> io::Result<Option<DefaultRoute>> {
+        self.default_route_of(libc::AF_INET)
+    }
+
+    /// `ip -6 route show default`, first line: the index of the link the first unicast IPv6
+    /// default route of the main table leaves by.
+    pub fn default_link6(&mut self) -> io::Result<Option<u32>> {
+        let route = self.default_route_of(libc::AF_INET6)?;
+        Ok(route.and_then(|route| route.oif))
+    }
+
+    fn default_route_of(&mut self, family: libc::c_int) -> io::Result<Option<DefaultRoute>> {
         const RT_TABLE_MAIN: u8 = 254;
-        let header = rtmsg(0, RT_TABLE_MAIN, 0, 0, RTN_UNICAST, 0);
+        let mut header = rtmsg(0, RT_TABLE_MAIN, 0, 0, RTN_UNICAST, 0);
+        header[0] = family as u8;
         let messages = self.dump(RTM_GETROUTE, &header)?;
         for message in messages.iter().filter(|m| m.kind == RTM_NEWROUTE) {
-            if let Some(route) = parse_default_route(message) {
+            if let Some(route) = parse_default_route(message, family) {
                 return Ok(Some(route));
             }
         }
@@ -698,6 +712,59 @@ impl Rtnl {
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
+    /// `ip -6 route replace ADDRESS/128 dev INDEX` in the main table.
+    pub fn replace_device_route6(
+        &mut self,
+        address: std::net::Ipv6Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        self.route6(Some(address), None, index, NLM_F_REPLACE)
+    }
+
+    /// `ip -6 route add default via GATEWAY dev INDEX` in the main table.
+    pub fn add_default_route6(
+        &mut self,
+        gateway: std::net::Ipv6Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        self.route6(None, Some(gateway), index, NLM_F_EXCL)
+    }
+
+    /// Make a unicast route of the main table: to one address, or the default route.
+    fn route6(
+        &mut self,
+        address: Option<std::net::Ipv6Addr>,
+        gateway: Option<std::net::Ipv6Addr>,
+        index: u32,
+        flags: u16,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        let prefix = if address.is_some() { 128 } else { 0 };
+        let mut payload = rtmsg(prefix, RT_TABLE_MAIN, RTPROT_BOOT, 0, RTN_UNICAST, 0);
+        payload[0] = libc::AF_INET6 as u8;
+        if let Some(address) = address {
+            attr(&mut payload, RTA_DST, &address.octets());
+        }
+        if let Some(gateway) = gateway {
+            attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        }
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | flags, &payload)
+    }
+
+    /// `ip -6 route del ADDRESS/128 dev INDEX` in the main table. ESRCH when there is none.
+    pub fn del_device_route6(&mut self, address: std::net::Ipv6Addr, index: u32) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RT_SCOPE_NOWHERE: u8 = 255;
+        // protocol and type 0: whichever the route has
+        let mut payload = rtmsg(128, RT_TABLE_MAIN, 0, RT_SCOPE_NOWHERE, 0, 0);
+        payload[0] = libc::AF_INET6 as u8;
+        attr(&mut payload, RTA_DST, &address.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_DELROUTE, 0, &payload)
+    }
+
     /// `ip -6 addr add ADDRESS/PREFIX dev INDEX nodad`: usable at once, with no duplicate
     /// detection run out of the link first.
     pub fn add_address6(
@@ -731,6 +798,35 @@ impl Rtnl {
         payload.push(0);
         attr(&mut payload, NDA_DST, &address.octets());
         self.change(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 neigh del proxy ADDRESS dev INDEX`. ENOENT when there is no such entry.
+    pub fn del_proxy_neighbour6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+    ) -> io::Result<()> {
+        const NTF_PROXY: u8 = 0x08;
+        // struct ndmsg: family, two pad bytes, a pad short, index, state, flags, type.
+        let mut payload = vec![libc::AF_INET6 as u8, 0, 0, 0];
+        payload.extend_from_slice(&(index as i32).to_ne_bytes());
+        payload.extend_from_slice(&[0, 0, NTF_PROXY, 0]);
+        attr(&mut payload, NDA_DST, &address.octets());
+        self.change(RTM_DELNEIGH, 0, &payload)
+    }
+
+    /// `ip link del NAME`, and of a veth its peer. ENODEV when there is no such link.
+    ///
+    /// Its addresses and routes go with it. The kernel answers only after two
+    /// `rcu_barrier`s in `netdev_run_todo`, 25 to 40 ms on Linux 7.0 in which the caller
+    /// sleeps: do not call it on a runtime worker.
+    pub fn del_link(&mut self, name: &str) -> io::Result<()> {
+        // struct ifinfomsg: family, pad, type, index, flags, change; the name says which.
+        let mut payload = vec![0u8; 16];
+        let mut ifname = name.as_bytes().to_vec();
+        ifname.push(0);
+        attr(&mut payload, IFLA_IFNAME, &ifname);
+        self.change(RTM_DELLINK, 0, &payload)
     }
 
     /// `ip addr del ADDRESS/PREFIX dev INDEX`.
@@ -1215,31 +1311,37 @@ mod tests {
         let oif = [(RTA_OIF, 2u32.to_ne_bytes().to_vec())];
         let src = (RTA_PREFSRC, vec![10, 20, 30, 40]);
         assert_eq!(
-            parse_default_route(&route(0, 254, RTN_UNICAST, &[oif[0].clone(), src.clone()])),
+            parse_default_route(
+                &route(0, 254, RTN_UNICAST, &[oif[0].clone(), src.clone()]),
+                libc::AF_INET
+            ),
             Some(DefaultRoute {
                 oif: Some(2),
                 source: Some(std::net::Ipv4Addr::new(10, 20, 30, 40))
             })
         );
         assert_eq!(
-            parse_default_route(&route(0, 254, RTN_UNICAST, &oif)),
+            parse_default_route(&route(0, 254, RTN_UNICAST, &oif), libc::AF_INET),
             Some(DefaultRoute {
                 oif: Some(2),
                 source: None
             })
         );
         assert_eq!(
-            parse_default_route(&route(30, 254, RTN_UNICAST, &oif)),
+            parse_default_route(&route(30, 254, RTN_UNICAST, &oif), libc::AF_INET),
             None
         );
         assert_eq!(
-            parse_default_route(&route(0, 1000, RTN_UNICAST, &oif)),
+            parse_default_route(&route(0, 1000, RTN_UNICAST, &oif), libc::AF_INET),
             None
         );
-        assert_eq!(parse_default_route(&route(0, 254, 7, &oif)), None);
+        assert_eq!(
+            parse_default_route(&route(0, 254, 7, &oif), libc::AF_INET),
+            None
+        );
         // A default route with no link (a nexthop object) is still the default route.
         assert_eq!(
-            parse_default_route(&route(0, 254, RTN_UNICAST, &[])),
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[]), libc::AF_INET),
             Some(DefaultRoute {
                 oif: None,
                 source: None
@@ -1253,7 +1355,10 @@ mod tests {
             hops.extend_from_slice(&index.to_ne_bytes());
         }
         assert_eq!(
-            parse_default_route(&route(0, 254, RTN_UNICAST, &[(RTA_MULTIPATH, hops)])),
+            parse_default_route(
+                &route(0, 254, RTN_UNICAST, &[(RTA_MULTIPATH, hops)]),
+                libc::AF_INET
+            ),
             Some(DefaultRoute {
                 oif: Some(5),
                 source: None

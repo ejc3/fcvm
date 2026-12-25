@@ -89,6 +89,7 @@ describe("connections", () => {
     expect(frameSocketUrl("ws://a/frames?x=1&h=90", 240)).toBe("ws://a/frames?x=1&h=240");
     expect(frameSocketUrl("ws://a/frames?h=90&q=lo", 90, "lo")).toBe("ws://a/frames?h=90&q=lo");
     expect(frameSocketUrl("ws://a/frames?h=90&q=lo", 90)).toBe("ws://a/frames?h=90");
+    expect(frameSocketUrl("ws://a/frames?h=90&q=lo", 90, "mid")).toBe("ws://a/frames?h=90&q=mid");
   });
 
   it("tells a height change, which a message carries, from any other change, which needs a new socket", () => {
