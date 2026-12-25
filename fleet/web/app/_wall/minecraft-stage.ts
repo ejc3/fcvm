@@ -329,7 +329,7 @@ export class McStage {
     const scene = this.scene(t, s, now, !f.reducedMotion, step);
     let gait = this.gaits.get(t.id);
     if (!gait) this.gaits.set(t.id, (gait = new McGait()));
-    const players = gait.step(s.players.map((p) => scenePlayer(s.world!.region, p)), now, still);
+    const players = gait.step(s.key, s.players.map((p) => scenePlayer(s.world!.region, p)), now, still);
     // The changed column this cut features is chosen when the cut begins and kept for it.
     const cue = still ? null : shotCue(this.cues.get(t.id) ?? null, { seed, timeMs: now, last: s.lastChange });
     if (cue !== null) this.cues.set(t.id, cue);
