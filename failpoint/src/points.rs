@@ -14,6 +14,7 @@ pub const HOST_POINTS: &[&str] = &[
     "fleet.agent.slot_running",
     "health.pre_persist_healthy",
     "lifecycle.before_ready_claim",
+    "memory_file.mark_in_use",
     "paths.dir_holding.pre_rename",
     "pool.post_claim",
     "pool.pre_reset",
@@ -26,6 +27,7 @@ pub const HOST_POINTS: &[&str] = &[
     "restore.pre_resume",
     "restore.unlocked",
     "snapshot.create.locked",
+    "snapshot.disk_copy",
     "snapshot.disk_only.frozen",
     "snapshot.export.pre_rename",
     "snapshot.import.externals_staged",
@@ -47,6 +49,9 @@ pub const HOST_POINTS: &[&str] = &[
     "uffd.refusal.pre_record",
     "working_set.pre_persist",
 ];
+
+/// Host points whose operation can be made to fail (`failpoint::fails`).
+pub const FALLIBLE_POINTS: &[&str] = &["memory_file.mark_in_use", "snapshot.disk_copy"];
 
 /// Points hit by fc-agent in the guest. They take `sleep` and `burn` only.
 pub const GUEST_POINTS: &[&str] = &[

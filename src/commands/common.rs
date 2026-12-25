@@ -6555,6 +6555,7 @@ async fn reflink_disks_to_snapshot(
     temp_snapshot_dir: &Path,
     commit_free: bool,
 ) -> Result<()> {
+    failpoint::fails("snapshot.disk_copy")?;
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(temp_snapshot_dir);
     let runtime_disks = runtime_disks_of(disk_path, &snapshot_config.vm_id);
     // `commit_free` (--memory-dir): disks with few extents are reflinked into an ordinary
