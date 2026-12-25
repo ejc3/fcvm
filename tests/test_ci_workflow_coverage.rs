@@ -416,8 +416,8 @@ fn fleet_web_changes_run_the_fleet_web_job() {
         .filter(|l| l.starts_with("emit true "))
     {
         assert!(
-            line == "emit true \"$scope\" \"$code\" \"$bench\" \"$fleet\" \"$web\" \"$confine\""
-                || line.ends_with(" true true true true true"),
+            line == "emit true \"$scope\" \"$code\" \"$bench\" \"$fleet\" \"$web\" \"$confine\" \"$docs\""
+                || line.ends_with(" true true true true true true"),
             "a fail-open branch of `changes` leaves a gate closed: {line}"
         );
     }
@@ -2899,10 +2899,10 @@ fn path_classification_holds_on_both_sides_of_the_bench_arm() {
         ("bench/chromium/test_reqbench.py", false, true),
         // A workspace member under bench/: lint builds and formats it.
         ("bench/start-rate/pieces/src/drive.rs", true, true),
-        // README.md and PERFORMANCE.md are LINTED by
-        // tests/test_documented_make_targets.rs, so they must reach the matrix.
-        ("README.md", true, false),
-        ("PERFORMANCE.md", true, false),
+        // The tests that read these two have a job of their own
+        // (a_linted_document_runs_its_tests_and_not_the_matrix).
+        ("README.md", false, false),
+        ("PERFORMANCE.md", false, false),
         // The Makefile is both code and the subject of MakefileBenchGraph.
         ("Makefile", true, true),
         ("AGENTS.md", false, false),
@@ -3040,10 +3040,14 @@ fn a_fail_open_opens_the_bench_gate_too() {
             outputs.contains("fleet=true"),
             "event {event}: fail-open left fleet unset, so fleet-renderer is skipped: {outputs:?}"
         );
+        assert!(
+            outputs.contains("docs=true"),
+            "event {event}: fail-open left docs unset, so documented-commands is skipped: {outputs:?}"
+        );
     }
     // A pull request whose file list comes back empty fails open the same way.
     let outputs = run_changes_step_with_files("pull_request", Some(&[]));
-    for gate in ["code", "bench", "fleet"] {
+    for gate in ["code", "bench", "fleet", "docs"] {
         assert!(
             outputs.lines().any(|l| l == format!("{gate}=true")),
             "an empty changed-file list left `{gate}` closed: {outputs:?}"
@@ -3131,6 +3135,65 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
         summary_needs.contains(&"fleet-renderer"),
         "`summary` does not depend on `fleet-renderer`, so a failing renderer test would not \
          fail the run's required check"
+    );
+}
+
+/// README.md and PERFORMANCE.md are read by tests/test_documented_make_targets.rs, which
+/// has its own job: a change to them runs it and not the VM matrix.
+#[test]
+fn a_linted_document_runs_its_tests_and_not_the_matrix() {
+    for file in ["README.md", "PERFORMANCE.md"] {
+        let outputs = run_changes_step_with_files("pull_request", Some(&[file]));
+        let lines: Vec<&str> = outputs.lines().collect();
+        for (gate, want) in [("code", "false"), ("docs", "true")] {
+            assert!(
+                lines.contains(&format!("{gate}={want}").as_str()),
+                "{file}: expected {gate}={want}, got {outputs:?}"
+            );
+        }
+    }
+
+    let ci = parse_workflow("ci.yml");
+    let job = workflow_job(&ci, "documented-commands");
+    let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
+    assert_eq!(
+        condition, "${{ needs.changes.outputs.docs == 'true' }}",
+        "`documented-commands` must run exactly when `changes.outputs.docs` does"
+    );
+    assert!(
+        format!("{job:?}").contains("--test test_documented_make_targets"),
+        "`documented-commands` does not run the tests that read the documents"
+    );
+    // Two more documents have a reader outside that file, run by name. A name that matches
+    // nothing runs zero tests and passes, so each must still be a test in its source.
+    for (source, test) in [
+        (
+            "fuse-pipe/src/client/mount.rs",
+            "the_quickstart_guard_accepts_exactly_what_this_mount_accepts",
+        ),
+        (
+            "tests/test_default_kernel_release.rs",
+            "the_x86_64_nested_notes_describe_the_flow_that_works",
+        ),
+    ] {
+        assert!(
+            read_file(repo_root().join(source)).contains(&format!("fn {test}(")),
+            "{source} has no test `{test}`; `documented-commands` names it"
+        );
+        assert!(
+            format!("{job:?}").contains(test),
+            "`documented-commands` does not run `{test}`"
+        );
+    }
+    let needs = workflow_job(&ci, "summary")
+        .get("needs")
+        .and_then(Value::as_sequence)
+        .expect("ci.yml `summary` job has no `needs:` list");
+    assert!(
+        needs
+            .iter()
+            .any(|n| n.as_str() == Some("documented-commands")),
+        "`summary` does not depend on `documented-commands`, so its failure leaves Summary green"
     );
 }
 
@@ -3268,10 +3331,12 @@ fn the_changes_job_emits_every_output_the_matrix_gates_on() {
         );
         // `emit` writes each output from its positional argument. A declared
         // output the function does not write is the empty string to every consumer.
-        let position = ["run", "reason", "code", "bench", "fleet", "web", "confine"]
-            .iter()
-            .position(|k| *k == name)
-            .unwrap_or_else(|| panic!("`changes` declares `{name}`, which `emit` does not write"))
+        let position = [
+            "run", "reason", "code", "bench", "fleet", "web", "confine", "docs",
+        ]
+        .iter()
+        .position(|k| *k == name)
+        .unwrap_or_else(|| panic!("`changes` declares `{name}`, which `emit` does not write"))
             + 1;
         assert!(
             scripts.contains(&format!("echo \"{name}=${position}\"")),

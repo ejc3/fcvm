@@ -89,6 +89,7 @@ jobs:
       fleet: ${{ steps.detect.outputs.fleet }}
       web: ${{ steps.detect.outputs.web }}
       confine: ${{ steps.detect.outputs.confine }}
+      docs: ${{ steps.detect.outputs.docs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -333,6 +334,64 @@ jobs:
         shell: bash
         working-directory: .
         run: python3 -B scripts/ci-trigger-paths.py check --job fleet-web-reads --output web
+
+  # tests/test_documented_make_targets.rs: the make targets and fcvm commands that README.md,
+  # PERFORMANCE.md and the other documents name must exist. Two tests read a document from
+  # elsewhere and are run by name: fuse-pipe's check of .claude/CLAUDE.md's fuse.conf guard,
+  # and test_default_kernel_release's check of NESTED.md. The host jobs run all of them, but a
+  # change to a document alone runs no VM lane (scripts/ci-pr-scope.sh, `docs`). It builds
+  # the fcvm library (the command checks read the CLI definition), not the guest or the VMMs.
+  documented-commands:
+    name: Documented Commands
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    defaults:
+      run:
+        shell: python3 scripts/ci-trigger-paths.py record --job documented-commands -- bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@48b64ba94bc1a6fe819fd9afc0799a7647efdc65 # 1.93.0
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Every `run:` step without a shell of its own runs under scripts/ci-trigger-paths.py,
+      # which records the tracked files it opens; the last step checks that a change to each
+      # of them runs this job. The build is not traced: rustc opens every source file, and a
+      # source change runs the host jobs.
+      - name: Install strace
+        shell: bash
+        run: command -v strace > /dev/null || { ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends strace; }
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
+      - name: Build the document tests
+        shell: bash
+        run: |
+          ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q libfuse3-dev libclang-dev clang
+          cargo test -p fcvm --test test_documented_make_targets --test test_default_kernel_release --no-run
+          cargo test -p fuse-pipe --lib --no-run
+      - name: Run the document tests
+        run: |
+          cargo test -p fcvm --test test_documented_make_targets
+          cargo test -p fcvm --test test_default_kernel_release -- --exact the_x86_64_nested_notes_describe_the_flow_that_works
+          cargo test -p fuse-pipe --lib -- --exact client::mount::tests::the_quickstart_guard_accepts_exactly_what_this_mount_accepts
+      - name: Every file the tests read runs this job
+        shell: bash
+        run: python3 -B scripts/ci-trigger-paths.py check --job documented-commands --output docs
 
   # Lints every workflow file. Lives here, not in claude-lint.yml, so `Summary`
   # gates it: a PR that changes only `.github/workflows/claude*.yml` skips the
@@ -1794,7 +1853,7 @@ jobs:
     # A fork's run skips every self-hosted job, so its report is not `Summary`: neither the
     # required check nor ci_pool.py may read it as a run that tested the lanes.
     name: ${{ needs.changes.outputs.run == 'false' && 'Summary (deferred)' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'Summary (fork, no self-hosted lanes)' || (github.event.inputs.lanes && 'Summary (some lanes)' || 'Summary') }}
-    needs: [changes, actionlint, skip-check, lint, packaging, fc-mock, bench-tests, fleet-renderer, fleet-minecraft, fleet-web, fleet-web-reads, host, host-root, container]
+    needs: [changes, actionlint, skip-check, lint, packaging, fc-mock, bench-tests, documented-commands, fleet-renderer, fleet-minecraft, fleet-web, fleet-web-reads, host, host-root, container]
     # Summary reports on every run but one that was itself cancelled: superseded by a newer
     # run of the same pull request, or stopped by a person. Under
     # `always()` such a run left a failed `Summary` on the head for good. GitHub sometimes
