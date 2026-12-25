@@ -4,8 +4,10 @@ No GPU, coordinator or image library: fake servers on loopback ports the kernel 
 
     make -C fleet/tools test
 """
+import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -993,3 +995,16 @@ class PathrunLighting(unittest.TestCase):
         v, i = pathrun.due(tods, 1, 13.5)
         self.assertEqual((v, i), (0.7118, 4))
         self.assertEqual(pathrun.due(tods, i, 14.0), (None, 4))
+
+
+class BroadcastLate(unittest.TestCase):
+    def test_it_runs_the_aggregator_with_the_broadcasts_arguments(self):
+        spec = importlib.util.spec_from_file_location("broadcast_late", os.path.join(HERE, "broadcast-late.py"))
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        with open(os.path.join(HERE, "..", "..", "src", "fleet", "coord", "broadcast.rs")) as f:
+            source = f.read()
+        late = re.search(r'^const LATE_MS: &str = "(\d+)";$', source, re.M).group(1)
+        body = re.search(r"^pub const DEFAULT_ARGS_FULL_HD: &\[&str\] = &\[\n(.*?)^\];$", source, re.M | re.S).group(1)
+        items = [line.strip().rstrip(",") for line in body.splitlines()]
+        self.assertEqual(tool.BROADCAST_ARGS, [late if i == "LATE_MS" else json.loads(i) for i in items])
