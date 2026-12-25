@@ -257,7 +257,7 @@ const NEAR_REACH: i32 = 6;
 /// The least time between two blocks placed or broken by one bot. A host runs 128 servers on
 /// a fixed CPU budget: this holds a bot to no more blocks a minute than walls and towers of one
 /// wool took (docs/fleet/minecraft.md).
-const BLOCK_MS: u64 = 2_000;
+const BLOCK_MS: u64 = 2_300;
 /// An op refused this many times is left out.
 const TRIES: u32 = 3;
 
@@ -869,7 +869,12 @@ fn fly(
                     *p = leave_out(doing);
                     return;
                 }
-                act(bot, op);
+                let in_the_way = block_at(&world.read(), op.at).is_some_and(|b| op.blocked_by(b));
+                if in_the_way {
+                    bot.start_mining(BlockPos::new(op.at.0, op.at.1, op.at.2));
+                } else {
+                    act(bot, op);
+                }
                 (tries, next) = (tries + 1, now + BLOCK_MS);
             }
             *p = Pilot::Build {

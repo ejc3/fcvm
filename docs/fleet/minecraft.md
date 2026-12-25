@@ -93,7 +93,7 @@ fcvm's lockfile.
   within reach, so no bot stands inside a wall. A block the server refuses is tried three times
   and then left, and the job is gone over once more at its end. A tile keeps at most 24 builds:
   past that, or with no room left, the oldest is taken down, the ground it lay in put back, and
-  another of its footprint built. A bot places or breaks at most one block per 2 s, which
+  another of its footprint built. A bot places or breaks at most one block per 2.3 s, which
   keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
   footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
   bot's targets and standing places are dry columns, and one that is in water swims or walks to

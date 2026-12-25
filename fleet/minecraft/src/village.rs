@@ -173,6 +173,17 @@ pub const MAX_PLOTS: usize = 24;
 /// Clear columns between two builds.
 pub const GAP: i32 = 2;
 
+impl Op {
+    /// Whether something else is where a placed block goes (a flower, mostly), to be broken
+    /// before the block is placed.
+    pub fn blocked_by(&self, there: Option<&str>) -> bool {
+        match self.work {
+            Work::Place { block, .. } => there.is_some_and(|name| name != block.name()),
+            Work::Dig { .. } => false,
+        }
+    }
+}
+
 impl Job {
     /// Whether op `i` needs nothing done, `there` being the block at its place (`None` for air):
     /// what it or a later op would put there is there, or it digs and the place is empty.
@@ -1473,6 +1484,25 @@ mod tests {
             }
         }
         assert!(found >= 30, "{found} of 40 found a build close by");
+    }
+
+    #[test]
+    fn a_flower_where_a_block_goes_is_broken_first() {
+        // the server places nothing into a flower
+        let op = |work| Op {
+            at: (0, 71, 0),
+            work,
+            stand: (1, 0),
+        };
+        let place = op(Work::Place {
+            block: Block::Cobblestone,
+            face: Face::Up,
+        });
+        assert!(place.blocked_by(Some("dandelion")));
+        assert!(!place.blocked_by(None));
+        assert!(!place.blocked_by(Some("cobblestone")));
+        let dig = op(Work::Dig { was: Block::Grass });
+        assert!(!dig.blocked_by(Some("grass_block")));
     }
 
     #[test]
