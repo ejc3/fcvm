@@ -9,7 +9,7 @@ use crate::bots::COLORS;
 use crate::map::Grid;
 use crate::palette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Block {
     Cobblestone,
     Stone,
@@ -224,10 +224,13 @@ impl Job {
     /// site may hold, or a block this job's lot has there.
     fn may_clear(&self, at: (i32, i32, i32), name: &str) -> bool {
         let material = palette::material(name);
-        natural(material).is_some()
-            || ["plant", "flower", "leaves", "water"]
-                .iter()
-                .any(|m| palette::index(m) == material)
+        TERRAIN.contains(&name)
+            || name.ends_with("_ore")
+            || !name.starts_with("potted_")
+                && name != "flower_pot"
+                && ["plant", "flower", "leaves", "water"]
+                    .iter()
+                    .any(|m| palette::index(m) == material)
             || self.ops.iter().any(|o| {
                 o.at == at
                     && match o.work {
@@ -552,6 +555,30 @@ fn design(kind: Kind, rng: &mut Rng, bot: usize) -> Design {
         Kind::Flag => flag(bot),
     }
 }
+
+/// The ground of a world as it was made. By name: a material also holds what is made of the
+/// block (`polished_andesite`) and what only sounds like it (`redstone_lamp`).
+const TERRAIN: [&str; 19] = [
+    "grass_block",
+    "dirt",
+    "coarse_dirt",
+    "rooted_dirt",
+    "podzol",
+    "mycelium",
+    "sand",
+    "suspicious_sand",
+    "sandstone",
+    "gravel",
+    "suspicious_gravel",
+    "snow",
+    "snow_block",
+    "powder_snow",
+    "moss_block",
+    "stone",
+    "granite",
+    "diorite",
+    "andesite",
+];
 
 /// The natural block whose material a column's ground is, and `None` for ground nothing is
 /// built on.
@@ -1134,10 +1161,12 @@ impl Village {
                 if lay_out(&design, turn, &mut lot, &mut ops).is_none() {
                     continue;
                 }
-                // What the old build has where this one places nothing stays listed: this
-                // job may end before it has taken it down.
-                let placed: std::collections::HashSet<_> = lot.built.iter().map(|b| b.0).collect();
-                let left = old.built.iter().filter(|b| !placed.contains(&b.0));
+                // What the old build has stays listed, also where this one places another block:
+                // this job may end before it has taken it down. A block is listed once a place,
+                // so the list is no longer than the kinds of block the bots have there.
+                let placed: std::collections::HashSet<_> =
+                    lot.built.iter().map(|b| (b.0, b.1)).collect();
+                let left = old.built.iter().filter(|b| !placed.contains(&(b.0, b.1)));
                 lot.built = left.copied().chain(lot.built).collect();
                 let job = Job {
                     plot: lot.id,
@@ -1779,6 +1808,93 @@ mod tests {
                 .collect();
             let left: Vec<_> = placed(&first).difference(&dug).copied().collect();
             assert!(left.is_empty(), "seed {seed}: left in no list {left:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_a_rebuild_never_got_to_is_still_the_builds_to_take_down() {
+        let g = terrain(1, 14, 0, 0);
+        let puts = |j: &Job| -> Vec<((i32, i32, i32), Block)> {
+            let mut last = HashMap::new();
+            for o in &j.ops {
+                if let Work::Place { block, .. } = o.work {
+                    last.insert(o.at, block);
+                }
+            }
+            last.into_iter().collect()
+        };
+        let mut replaced = 0;
+        for seed in 0..10 {
+            let mut v = Village::default();
+            let first = v.plan(&g, (-9, 39), 0, seed, 16).unwrap();
+            v.finished(first.plot);
+            let rebuild = |v: &mut Village| loop {
+                let job = v.plan(&g, (-9, 39), 0, seed + 1, 16).unwrap();
+                v.finished(job.plot);
+                if job.plot == first.plot {
+                    break job;
+                }
+            };
+            // the second changes nothing, so the first still stands when the third comes
+            let second: HashMap<_, _> = puts(&rebuild(&mut v)).into_iter().collect();
+            let third = rebuild(&mut v);
+            for (at, block) in puts(&first) {
+                replaced += usize::from(second.get(&at).is_some_and(|&b| b != block));
+                assert!(
+                    third
+                        .ops
+                        .iter()
+                        .any(|o| o.at == at && o.work == Work::Dig { was: block }),
+                    "seed {seed}: {block:?} at {at:?} is not taken down"
+                );
+            }
+        }
+        assert!(replaced > 0, "no seed put another block in a block's place");
+    }
+
+    #[test]
+    fn only_ground_and_plants_are_cleared_and_not_what_is_made_of_them() {
+        let job = Job {
+            plot: 0,
+            kind: Kind::Path,
+            rect: Rect {
+                x0: 0,
+                z0: 0,
+                x1: 0,
+                z1: 0,
+            },
+            ops: Vec::new(),
+        };
+        for name in [
+            "grass_block",
+            "coarse_dirt",
+            "sand",
+            "gravel",
+            "snow",
+            "moss_block",
+            "podzol",
+            "stone",
+            "andesite",
+            "iron_ore",
+            "short_grass",
+            "poppy",
+            "oak_leaves",
+            "water",
+        ] {
+            assert!(job.may_clear((0, 71, 0), name), "{name} is in the way");
+        }
+        for name in [
+            "redstone_lamp",
+            "smooth_stone",
+            "polished_andesite",
+            "cut_sandstone",
+            "stone_pressure_plate",
+            "lodestone",
+            "potted_poppy",
+            "flower_pot",
+            "red_wool",
+        ] {
+            assert!(!job.may_clear((0, 71, 0), name), "{name} was broken");
         }
     }
 
