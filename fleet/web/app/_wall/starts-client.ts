@@ -17,7 +17,6 @@ import {
   pinSpecificReceipt,
   pinTileSelection,
   rebaseStartsClock,
-  setFollowSelectedTile,
   type InspectedVmReceipt,
   type LiveTry,
   STREAM_FLAG_AUDIO_SYNC,
@@ -366,11 +365,6 @@ export class StartsClient {
 
   selectReceipt(receipt: InspectedVmReceipt): void {
     pinSpecificReceipt(this.state, receipt);
-    this.emitHud();
-  }
-
-  setFollowSelectedTile(follow: boolean): void {
-    setFollowSelectedTile(this.state, follow);
     this.emitHud();
   }
 

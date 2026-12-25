@@ -150,15 +150,16 @@ export interface StartsEngineState {
   waterfall: InspectedVmReceipt[];
   /** Currently inspected tile index (null if drawer closed). */
   selectedTile: number | null;
-  /** Immutable receipt snapshot pinned on inspection so live flips do not mutate under the reader. */
+  /**
+   * The VM the inspector shows: a copy of the one selected, or of the first to flip a tile that
+   * had none. Later flips do not change it.
+   */
   pinnedReceipt: InspectedVmReceipt | null;
   /**
    * Immutable lineage snapshot pinned alongside `pinnedReceipt`, or null when there was none to
    * pin: the inspector then reads the serving host's for the receipt it shows (`liveLineageFor`).
    */
   pinnedLineage: LineageSummary | null;
-  /** When true, inspector tracks the latest receipt on `selectedTile` instead of staying pinned. */
-  followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
   flipsInLastStep: number;
   /**
@@ -238,7 +239,6 @@ export function createStartsState(): StartsEngineState {
     selectedTile: null,
     pinnedReceipt: null,
     pinnedLineage: null,
-    followSelectedTile: false,
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
     holdIdentity: null,
@@ -575,6 +575,8 @@ function applyPendingEvent(state: StartsEngineState, ev: PendingEvent, animate: 
     tile.outlineGen = null;
   }
   tile.lastReceipt = r;
+  // A tile selected before any VM had flipped it shows its first one, and stays on it.
+  if (state.selectedTile === r.tile && state.pinnedReceipt === null) state.pinnedReceipt = { ...r };
   if (animate) {
     state.waterfall.push(r);
     if (state.waterfall.length > WATERFALL_CAP) {
@@ -646,11 +648,19 @@ export interface StartsHudSnapshot {
   selectedTile: number | null;
   selectedReceipt: InspectedVmReceipt | null;
   selectedLineage: LineageSummary | null;
-  followSelectedTile: boolean;
+  /** The receipt shown is of the VM that flipped its tile last. */
+  selectedIsLatest: boolean;
+  /** The VM that has flipped the tile since the one shown, or null. */
+  newerVmSeq: number | null;
   lastSummarySec: number | null;
   lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
+}
+
+/** A host numbers its own VMs, so a number names a VM only with its host. */
+function sameVm(a: InspectedVmReceipt, b: InspectedVmReceipt): boolean {
+  return a.vmSeq === b.vmSeq && a.auditOrigin === b.auditOrigin;
 }
 
 /** Pin the currently displayed receipt & lineage for `tile` so live flips do not mutate under the reader. */
@@ -659,11 +669,9 @@ export function pinTileSelection(state: StartsEngineState, tile: number | null):
     state.selectedTile = null;
     state.pinnedReceipt = null;
     state.pinnedLineage = null;
-    state.followSelectedTile = false;
     return;
   }
   state.selectedTile = tile;
-  state.followSelectedTile = false;
   const rec = state.tiles[tile]?.lastReceipt ?? null;
   state.pinnedReceipt = rec ? { ...rec } : null;
   state.pinnedLineage = pinLineageFor(state, tile, rec);
@@ -684,19 +692,8 @@ function pinLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmR
 /** Pin a specific historical receipt (e.g. from the rolling waterfall strip). */
 export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedVmReceipt): void {
   state.selectedTile = receipt.tile;
-  state.followSelectedTile = false;
   state.pinnedReceipt = { ...receipt };
   state.pinnedLineage = pinLineageFor(state, receipt.tile, receipt);
-}
-
-/** Toggle whether the inspector stays pinned to the clicked receipt or follows live updates on that tile. */
-export function setFollowSelectedTile(state: StartsEngineState, follow: boolean): void {
-  state.followSelectedTile = follow;
-  if (!follow && state.selectedTile !== null) {
-    const rec = state.tiles[state.selectedTile]?.lastReceipt ?? null;
-    if (rec) state.pinnedReceipt = { ...rec };
-    state.pinnedLineage = pinLineageFor(state, state.selectedTile, state.pinnedReceipt);
-  }
 }
 
 /** WCAG 2.1 linearized sRGB relative luminance (0..1). */
@@ -729,18 +726,15 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const s = state.lastSummary;
   const scene = SHOW_SCENES.find((sc) => sc.id === state.sceneId) ?? SHOW_SCENES[0]!;
   const tile = state.selectedTile;
-  const selectedReceipt =
-    tile === null
-      ? null
-      : state.followSelectedTile
-        ? (state.tiles[tile]?.lastReceipt ?? state.pinnedReceipt)
-        : (state.pinnedReceipt ?? state.tiles[tile]?.lastReceipt ?? null);
+  const last = tile === null ? null : (state.tiles[tile]?.lastReceipt ?? null);
+  const selectedReceipt = tile === null ? null : state.pinnedReceipt;
+  const selectedIsLatest = selectedReceipt !== null && last !== null && sameVm(selectedReceipt, last);
+  // By pong time, so that a receipt picked from the recent list is never offered an older one.
+  const newer = selectedReceipt !== null && last !== null && !selectedIsLatest && last.tPongUs >= selectedReceipt.tPongUs;
   const selectedLineage =
     tile === null
       ? null
-      : state.followSelectedTile || state.pinnedLineage === null
-        ? liveLineageFor(state, tile, selectedReceipt)
-        : state.pinnedLineage;
+      : (state.pinnedLineage ?? (selectedReceipt === null || selectedIsLatest ? liveLineageFor(state, tile, selectedReceipt) : null));
   return {
     mode: state.mode,
     sceneId: state.sceneId,
@@ -769,7 +763,8 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedTile: tile,
     selectedReceipt,
     selectedLineage,
-    followSelectedTile: state.followSelectedTile,
+    selectedIsLatest,
+    newerVmSeq: newer ? last.vmSeq : null,
     lastSummarySec: s ? s.secUnix : null,
     lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,

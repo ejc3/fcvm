@@ -959,16 +959,6 @@ export function Starts({
                     <button
                       type="button"
                       className="starts-btn starts-btn-compact"
-                      aria-pressed={hud.followSelectedTile}
-                      onClick={() => client.setFollowSelectedTile(!hud.followSelectedTile)}
-                      data-testid="starts-inspector-follow"
-                      title="Keep this receipt frozen or follow live flips on this card"
-                    >
-                      {hud.followSelectedTile ? "Following" : "Pinned"}
-                    </button>
-                    <button
-                      type="button"
-                      className="starts-btn starts-btn-compact"
                       onClick={() => client.selectTile(null)}
                       data-testid="starts-inspector-close"
                     >
@@ -976,6 +966,21 @@ export function Starts({
                     </button>
                   </div>
                 </div>
+
+                {hud.newerVmSeq !== null ? (
+                  <button
+                    type="button"
+                    className="starts-btn"
+                    onClick={() => client.selectTile(rec.tile)}
+                    data-testid="starts-inspector-latest"
+                  >
+                    Show the latest VM (#{hud.newerVmSeq.toLocaleString("en-US")})
+                  </button>
+                ) : hud.selectedIsLatest ? (
+                  <p className="starts-note">
+                    This flap&apos;s latest microVM.{hud.mode === "show" ? " Only flaps that change start one." : ""}
+                  </p>
+                ) : null}
 
                 <div className={`starts-status-banner${rec.verifiedMac ? " ok" : " bad"}`}>
                   <span>{rec.verifiedMac ? "PONG MAC VERIFIED" : "UNVERIFIED"}</span>
