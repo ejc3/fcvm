@@ -1330,10 +1330,13 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
     // every server's picture comes, and one that is reset is read again once it is back
     await expect.poll(async () => (await sweep()).own.length, { timeout: 60_000 }).toBeGreaterThan(500);
-    const n = 512;
+    // (one read early in the round, whose picture is older than its new launch)
+    const n = 40;
+    const before = (await sweep()).last[n]!;
     await page.evaluate((slot) => void window.__minecraft!.client.act("minecraft_reset", { slot }), `mc-${n}`);
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 10_000 }).toBe("restoring");
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 12_000 }).toBe("running");
+    await expect.poll(async () => (await sweep()).last[n], { timeout: 12_000 }).toBeGreaterThan(before);
     await expect.poll(async () => (await sweep()).own.includes(n), { timeout: 12_000 }).toBe(true);
     const s = await sweep();
     expect(s.failed).toBe(0);

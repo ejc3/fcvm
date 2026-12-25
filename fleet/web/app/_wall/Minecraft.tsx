@@ -68,7 +68,7 @@ declare global {
       /** The field's painter: how often it painted, and how many cells its last paint drew. */
       field: () => { paints: number; cells: number };
       /** What the field's pictures have cost so far, the sockets open for them, and the servers whose own picture is there. */
-      sweep: () => (McSweep["stats"] & { open: number; own: number[] }) | null;
+      sweep: () => (McSweep["stats"] & { open: number; own: number[]; last: Record<number, number> }) | null;
     };
   }
 }
@@ -755,7 +755,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           if (stage3d.current) stage3d.current.budgetOn = on;
         },
         field: () => ({ paints: fieldPainter.paints, cells: fieldPainter.lastCells }),
-        sweep: () => (sweep.current === null ? null : { ...sweep.current.stats, open: sweep.current.open, own: (viewRef.current?.field?.cells ?? []).filter((c) => sweep.current!.about(c, localNow()) !== null).map((c) => c.n) }),
+        sweep: () => (sweep.current === null ? null : { ...sweep.current.stats, open: sweep.current.open, own: (viewRef.current?.field?.cells ?? []).filter((c) => sweep.current!.about(c, localNow()) !== null).map((c) => c.n), last: sweep.current.readAt() }),
       };
     }
   }, [client, tiles, fieldPainter]);
