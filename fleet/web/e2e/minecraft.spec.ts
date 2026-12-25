@@ -720,8 +720,10 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
     expect(st.level).toBeGreaterThan(0);
     for (const slot of SLOTS) await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(/, reduced detail$/);
   }
-  // six draw calls a world
-  expect(st.calls).toBe(SLOTS.length * 6);
+  // a world is its sky, figures and shadows, and up to three draws for each of its sections that show
+  // (16 of them, and the one round a driven bot)
+  expect(st.calls).toBeGreaterThanOrEqual(SLOTS.length * 4);
+  expect(st.calls).toBeLessThanOrEqual(SLOTS.length * (3 + 17 * 3));
   // no two tiles look from the same place
   const eyes = Object.values(st.shots).map((s) => s.eye.map((v) => v.toFixed(1)).join());
   expect(new Set(eyes).size).toBe(SLOTS.length);
@@ -761,6 +763,77 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   await expect.poll(async () => (await stageNow(page))!.held).toBe(SLOTS.length);
   const dir = process.env.FLEET_SCREENSHOT_DIR;
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
+});
+
+test("a new level of detail is taken by one tile a frame, not by all of them in one", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  const [seen, start] = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const steps = () => Object.values(m.stage()!.steps);
+    const start = steps()[0]!;
+    // the guard off is full detail: every world is meshed again
+    m.setBudget(false);
+    const seen: { frames: number; done: number }[] = [];
+    return new Promise<[{ frames: number; done: number }[], number]>((resolve) => {
+      const look = () => {
+        const s = m.stage()!;
+        const done = steps().filter((x) => x === 1).length;
+        if (seen.at(-1)?.frames !== s.frames) seen.push({ frames: s.frames, done });
+        if (done === steps().length) resolve([seen, start]);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // this renderer is software: it starts at the coarsest step
+  expect(start).toBe(4);
+  for (const [i, s] of seen.entries()) {
+    const was = i === 0 ? { frames: s.frames, done: 0 } : seen[i - 1]!;
+    expect(s.done - was.done, JSON.stringify(seen)).toBeLessThanOrEqual(s.frames - was.frames);
+  }
+  expect(seen.at(-1)!.done).toBe(SLOTS.length);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
+test("a fork's picture in flight takes a new level of detail before it lands", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  await page.getByTestId("mc-fork-mc-3").click();
+  // the page itself watches it: the flight lasts under 3 s
+  const seen = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const flying = () => Object.entries(m.stage()!.steps).find(([id]) => id.includes(">"))?.[1] ?? null;
+    return new Promise<(number | null)[]>((resolve) => {
+      const seen: (number | null)[] = [];
+      const look = () => {
+        const step = flying();
+        if (step !== null && seen.length === 0) m.setBudget(false);
+        if (seen.length > 0 || step !== null) if (seen.at(-1) !== step || seen.length === 0) seen.push(step);
+        if (seen.length > 0 && step === null) resolve(seen);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // the coarsest step (this renderer is software), full detail, landed
+  expect(seen).toEqual([4, 1, null]);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
+test("a browser that cannot build the shaders gets the flat map, and its console says what it had against them", async ({ browser }) => {
+  const context = await browser.newContext();
+  await context.addInitScript(() => {
+    WebGL2RenderingContext.prototype.getShaderParameter = () => false;
+    WebGL2RenderingContext.prototype.getShaderInfoLog = () => "ERROR: 0:7: no such thing";
+  });
+  const page = await context.newPage();
+  const said: string[] = [];
+  page.on("console", (m) => m.type() === "error" && said.push(m.text()));
+  await openMinecraft(page);
+  expect(await renderer(page)).toBe("flat");
+  expect(said.filter((t) => t.includes("Minecraft 3D view"))).toEqual(["Minecraft 3D view: shader: ERROR: 0:7: no such thing"]);
+  await context.close();
 });
 
 test("a browser with no WebGL2 gets the flat map, and the page says so", async ({ browser }, info) => {
@@ -1618,5 +1691,27 @@ test("a hidden tab gives its place back, and the tab that waits for it starts by
     await expect.poll(() => worlds(first), { timeout: 5_000 }).toBe(0);
   } finally {
     await admin("/mock/seats", { seats: null });
+  }
+});
+
+test("asleep: the check before a wake covers no Wake card", async ({ page }, info) => {
+  const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
+  await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+  await admin("/mock/power", { sleep: true, hold: true });
+  try {
+    await page.addInitScript(() => {
+      (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+    });
+    await page.goto("/?mode=minecraft");
+    const check = page.locator(".verify-pop");
+    await expect(check).toContainText("One check, then the GPUs wake.");
+    const card = page.getByTestId("sleep-card");
+    await expect(card).toBeAttached();
+    await page.screenshot({ path: info.outputPath("check-asleep.png") });
+    await expect(card).toBeHidden();
+  } finally {
+    await admin("/mock/turnstile", { sitekey: null });
+    await admin("/mock/power", { wake: true });
+    await expect.poll(power, { timeout: 30_000 }).toBe("awake");
   }
 });

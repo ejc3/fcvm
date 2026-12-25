@@ -1,32 +1,37 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { MATERIALS, type McPlayer, type McWorld } from "../minecraft.ts";
+import { groundAt, sceneOf } from "../minecraft-scene.ts";
 import {
-  BOX_CANOPY,
   BOX_FLOATS,
-  BOX_TRUNK,
-  COLUMN_BYTES,
-  FLAG_CANOPY,
+  cameraRays,
   chaseCam,
-  countDiff,
+  CLOUD_NOISE,
+  CLOUD_REPEAT,
+  CLOUD_SPEED,
+  CLOUD_SQUARE,
+  MOTION_S,
+  motionTime,
+  stepTurn,
+  WATER_PIXELS,
+  WATER_SWAY_STEPS,
+  WATER_SWAYS,
   DEFAULT_DAY_TIME,
   figureBoxes,
-  FLAG_DIFF,
-  FLAG_RECENT,
-  ONE_BLOCK,
+  inView,
+  orbitCam,
   FLIGHT_LAND_MS,
   flightBox,
   flightProgress,
   FRAME_BUDGET_MS,
   displayTick,
   FrameBudget,
-  groundAt,
   labelsOf,
   onScreen,
   pixelScale,
   project,
-  sceneOf,
   scenePlayer,
+  shadowBox,
   shotOf,
   stillShotOf,
   shotCue,
@@ -38,7 +43,6 @@ import {
   viewProj,
   VIEW_FAR,
   wideCam,
-  type McScene,
   type ScenePlayer,
 } from "../minecraft3d.ts";
 
@@ -55,16 +59,7 @@ function world(put: Record<string, [number, number]> = {}, side = SIDE): McWorld
   }
   return { region: { x0: -8, z0: -8, w: side, h: side }, cells, seq: 1 };
 }
-/** The instances of `list` as [x, z, material, height, base, flags]. */
-const insts = (list: Uint8Array) => Array.from({ length: list.length / COLUMN_BYTES }, (_, k) => {
-  const b = list.subarray(k * COLUMN_BYTES, (k + 1) * COLUMN_BYTES);
-  return [b[0]! | (b[1]! << 8), b[2]! | (b[3]! << 8), b[4]!, b[5]!, b[6]!, b[7]!];
-});
-/** The ground column at (x, z): [material, height, base, flags]. */
-const col = (s: McScene, x: number, z: number) => insts(s.tops).find((q) => q[0] === x && q[1] === z && (q[5]! & FLAG_CANOPY) === 0)!.slice(2);
-const canopies = (s: McScene) => insts(s.tops).filter((q) => (q[5]! & FLAG_CANOPY) !== 0);
-const boxes = (s: McScene) => Array.from({ length: s.boxCount }, (_, k) => [...s.boxes.slice(k * BOX_FLOATS, (k + 1) * BOX_FLOATS)]);
-const bot = (x: number, z: number, y: number, yaw = 0, over: Partial<ScenePlayer> = {}): ScenePlayer => ({ name: "fcvm_bot1", x, y, z, yaw, bot: true, driven: false, ...over });
+const bot = (x: number, z: number, y: number, yaw = 0, over: Partial<ScenePlayer> = {}): ScenePlayer => ({ name: "fcvm_bot1", x, y, z, yaw, bot: true, driven: false, stride: 0, ...over });
 
 describe("the wide view", () => {
   it("keeps the middle of the world inside the fog and the far plane for every size a tile sends", () => {
@@ -90,173 +85,6 @@ describe("the wide view", () => {
   });
 });
 
-describe("a world as columns", () => {
-  it("gives every column its material, its height and a base at its lowest neighbour", () => {
-    const s = sceneOf(world({ "5,5": [M("stone"), 136], "6,5": [M("stone"), 133] }), null);
-    // one top a column; sides only where a column stands above a neighbour or the world's edge
-    expect(s.tops.length / COLUMN_BYTES).toBe(SIDE * SIDE);
-    expect(insts(s.sides).map((q) => `${q[0]},${q[1]}`).filter((k) => !/^(0|15),|,(0|15)$/.test(k))).toEqual(["5,5", "6,5"]);
-    expect(s.water).toHaveLength(0);
-    expect(s.step).toBe(1);
-    expect(col(s, 5, 5)).toEqual([M("stone"), 136, 130, 0]);
-    // the lower stone: one neighbour stands higher, its sides reach the grass
-    expect(col(s, 6, 5)).toEqual([M("stone"), 133, 130, 1]);
-    expect(col(s, 2, 2)).toEqual([M("grass"), 130, 130, 0]);
-  });
-
-  it("draws the world's edge down to a floor below its lowest column", () => {
-    const s = sceneOf(world({ "3,3": [M("stone"), 124] }), null);
-    expect(s.floor).toBe(114);
-    expect(col(s, 0, 7)[2]).toBe(114);
-    expect(col(s, 7, 7)[2]).toBe(130);
-  });
-
-  it("guesses the ground under leaves from the columns beside them, and stands a trunk under a canopy's top", () => {
-    const put: Record<string, [number, number]> = {};
-    for (let x = 4; x <= 8; x++) for (let z = 4; z <= 8; z++) put[`${x},${z}`] = [M("leaves"), x === 6 && z === 6 ? 138 : 136];
-    const s = sceneOf(world(put), null);
-    for (let x = 4; x <= 8; x++) for (let z = 4; z <= 8; z++) expect(col(s, x, z).slice(0, 2), `${x},${z}`).toEqual([M("grass"), 130]);
-    const b = boxes(s);
-    expect(canopies(s)).toHaveLength(25);
-    const trunks = b.filter((q) => q[10] === BOX_TRUNK);
-    // one under the top, and one for the flat stretch round it (its first column)
-    expect(trunks.map((q) => q.slice(0, 3))).toEqual([[4.5, 130, 4.5], [6.5, 130, 6.5]]);
-    // the canopy hangs above the ground, not down to it, and only its rim and its top show their sides
-    expect(Math.min(...canopies(s).map((q) => q[4]!))).toBeGreaterThanOrEqual(132);
-    const sided = insts(s.sides).filter((q) => (q[5]! & FLAG_CANOPY) !== 0);
-    expect(sided).toHaveLength(17);
-    expect(sided.find((q) => q[0] === 6 && q[1] === 6)!.slice(3, 5)).toEqual([138, 136]);
-    expect(sided.some((q) => q[0] === 5 && q[1] === 5)).toBe(false);
-  });
-
-  it("makes a lone column of leaves a small tree: a trunk and a crown wider than a block", () => {
-    const tree = sceneOf(world({ "7,7": [M("leaves"), 135] }), null);
-    expect(canopies(tree)).toHaveLength(0);
-    const b = boxes(tree);
-    expect(b.filter((q) => q[10] === BOX_TRUNK)).toHaveLength(1);
-    expect(Math.max(...b.filter((q) => q[10] === BOX_CANOPY).map((q) => q[3]!))).toBeGreaterThan(1.5);
-  });
-
-  it("deepens a lake from its shore when the data has no bed, and a plant is a small box on the block under it", () => {
-    const put: Record<string, [number, number]> = { "1,1": [M("flower"), 131] };
-    for (let x = 3; x <= 12; x++) for (let z = 3; z <= 12; z++) put[`${x},${z}`] = [M("water"), 126];
-    const s = sceneOf(world(put), null);
-    const depth = (x: number, z: number) => (col(s, x, z)[3]! >> 2) & 7;
-    expect([depth(3, 3), depth(4, 4), depth(5, 5), depth(7, 7), depth(2, 2)]).toEqual([1, 2, 3, 4, 0]);
-    expect(col(s, 7, 7).slice(0, 2)).toEqual([M("water"), 126]);
-    expect(s.water.length / COLUMN_BYTES).toBe(100);
-    // the shore's side reaches down to the bed beside it
-    expect(col(s, 2, 5)[2]).toBe(125);
-    expect(col(s, 1, 1).slice(0, 2)).toEqual([M("grass"), 130]);
-    const flower = boxes(s).find((q) => q[10] === 0)!;
-    expect(flower[1]).toBe(130);
-    expect(flower[4]).toBeLessThan(1);
-  });
-
-  it("uses the tile's ground where it sends one: a lake's true depth and the floor under a canopy", () => {
-    const put: Record<string, [number, number]> = { "9,9": [M("leaves"), 140], "9,10": [M("leaves"), 140] };
-    for (let x = 2; x <= 5; x++) put[`${x},2`] = [M("water"), 126];
-    const w = world(put);
-    const ground = w.cells.slice();
-    for (let x = 2; x <= 5; x++) ground.set([M("sand"), 126 - x], (2 * SIDE + x) * 2);
-    ground.set([M("stone"), 133], (9 * SIDE + 9) * 2);
-    ground.set([M("dirt"), 131], (10 * SIDE + 9) * 2);
-    const s = sceneOf(w, null, { ground });
-    expect([2, 3, 4, 5].map((x) => (col(s, x, 2)[3]! >> 2) & 7)).toEqual([2, 3, 4, 5]);
-    expect(col(s, 9, 9).slice(0, 2)).toEqual([M("stone"), 133]);
-    expect(col(s, 9, 10).slice(0, 2)).toEqual([M("dirt"), 131]);
-    // a ground of another size is not this map's: the guess stands
-    expect(col(sceneOf(w, null, { ground: ground.slice(2) }), 9, 9).slice(0, 2)).toEqual([M("grass"), 130]);
-  });
-
-  it("draws a material the page does not know as unknown, and a column not read yet at the floor", () => {
-    const remap = new Uint8Array(256);
-    remap[2] = M("stone");
-    const s = sceneOf(world({ "0,0": [0, 0] }), remap);
-    expect(col(s, 4, 4)[0]).toBe(M("stone"));
-    expect(col(s, 0, 0).slice(0, 3)).toEqual([0, s.floor, s.floor]);
-  });
-
-  it("flags the columns that differ from the fork's source and the ones that just changed", () => {
-    const src = world();
-    const copy = world({ "4,4": [M("red"), 133], "5,4": [M("blue"), 131] });
-    const s = sceneOf(copy, null, { diffFrom: src.cells, recent: new Set([4 * SIDE + 5]) });
-    expect(s.diff).toBe(2);
-    expect(countDiff(src.cells, copy.cells)).toBe(2);
-    expect(col(s, 4, 4)[3]! & FLAG_DIFF).toBe(FLAG_DIFF);
-    expect(col(s, 5, 4)[3]! & (FLAG_DIFF | FLAG_RECENT)).toBe(FLAG_DIFF | FLAG_RECENT);
-    expect(col(s, 6, 4)[3]! & (FLAG_DIFF | FLAG_RECENT)).toBe(0);
-    // worlds of different sizes are not compared
-    expect(countDiff(src.cells, world({}, 8).cells)).toBe(0);
-    expect(sceneOf(copy, null, { diffFrom: world({}, 8).cells }).diff).toBe(0);
-  });
-
-  it("draws one column for a square of blocks on a slow device, and keeps what the bots built", () => {
-    const put: Record<string, [number, number]> = { "5,7": [M("red"), 140], "4,6": [M("stone"), 150] };
-    for (let x = 8; x < 16; x++) for (let z = 8; z < 16; z++) put[`${x},${z}`] = [M("leaves"), 137];
-    const w = world(put);
-    const full = sceneOf(w, null);
-    const half = sceneOf(w, null, { step: 2 });
-    expect(half.step).toBe(2);
-    expect(half.tops.length / COLUMN_BYTES).toBe(64 + 16);
-    expect(full.tops.length / COLUMN_BYTES).toBe(256 + 64);
-    // the square holding the tower shows the tower, not its first column (the stone)
-    expect(col(half, 4, 6).slice(0, 2)).toEqual([M("red"), 140]);
-    expect(col(half, 0, 0).slice(0, 2)).toEqual([M("grass"), 130]);
-    expect(canopies(half).every((q) => q[0]! % 2 === 0 && q[1]! % 2 === 0)).toBe(true);
-    // the ground a figure stands on keeps every column
-    expect(groundAt(half, 4.5, 6.5)).toBe(150);
-    expect(sceneOf(w, null, { step: 4 }).tops.length / COLUMN_BYTES).toBe(16 + 4);
-    expect(sceneOf(w, null, { step: 3 }).step).toBe(1);
-  });
-
-  it("draws the blocks round the viewer's bot one for one at the coarsest detail, so what it places or digs shows", () => {
-    // (18, 17) is not the first column of its 4 x 4 square, so the coarse picture leaves it out
-    // (the lowest column, elsewhere, keeps the world's floor where it is)
-    const low: Record<string, [number, number]> = { "1,1": [M("stone"), 120] };
-    const before = world(low, 48);
-    const after = world({ ...low, "18,17": [M("dirt"), 129] }, 48);
-    const near = { x: 4, z: 4 };
-    const draw = (w: McWorld, n: typeof near | null) => [...sceneOf(w, null, { step: 4, near: n }).tops].join();
-    expect(draw(after, null) === draw(before, null)).toBe(true);
-    expect(draw(after, near) === draw(before, near)).toBe(false);
-    const s = sceneOf(after, null, { step: 4, near, recent: new Set([17 * 48 + 18]) });
-    const fine = insts(s.tops).filter((q) => (q[0]! & ONE_BLOCK) !== 0);
-    // five squares of sixteen blocks each way, and every other square still one column
-    expect(fine.length).toBe(400);
-    expect(insts(s.tops).length).toBe(400 + 144 - 25);
-    const hole = fine.find((q) => (q[0]! & 1023) === 18 && q[1] === 17)!;
-    expect(hole.slice(2, 4)).toEqual([M("dirt"), 129]);
-    expect(fine.filter((q) => (q[5]! & FLAG_RECENT) !== 0)).toEqual([hole]);
-    // the block beside the hole is drawn down to its floor
-    expect(insts(s.sides).some((q) => (q[0]! & 1023) === 17 && q[1] === 17 && q[4] === 129)).toBe(true);
-    // a dug leaf shows too, and full detail has no use for it
-    const crown = (h: number) => sceneOf(world({ "18,17": [M("leaves"), h] }, 48), null, { step: 4, near });
-    expect(insts(crown(140).tops).some((q) => (q[5]! & FLAG_CANOPY) !== 0 && q[3] === 140)).toBe(true);
-    expect(insts(sceneOf(after, null, { near }).tops).every((q) => q[0]! < 1024)).toBe(true);
-  });
-
-  it("outlines a coarse cell when any column in it differs from the fork's source, so the outline agrees with the count", () => {
-    const src = world();
-    // (5, 5) is not the first column of its 2 x 2 or 4 x 4 square, and holds nothing the bots built
-    const copy = world({ "5,5": [M("stone"), 131] });
-    for (const step of [2, 4]) {
-      const s = sceneOf(copy, null, { diffFrom: src.cells, step });
-      expect(s.diff, String(step)).toBe(1);
-      const flagged = insts(s.tops).filter((q) => (q[5]! & FLAG_DIFF) !== 0);
-      expect(flagged.map((q) => [q[0], q[1]]), String(step)).toEqual([[4, 4]]);
-    }
-  });
-
-  it("names where the bots built, the most built-up place first", () => {
-    const s = sceneOf(world({ "2,2": [M("red"), 134], "3,2": [M("red"), 133], "2,3": [M("blue"), 132], "13,13": [M("yellow"), 133] }, 32), null);
-    expect(s.sites).toHaveLength(2);
-    expect([2 * 32 + 2, 2 * 32 + 3, 3 * 32 + 2]).toContain(s.sites[0]);
-    expect(s.sites[1]).toBe(13 * 32 + 13);
-    expect(sceneOf(world(), null).sites).toEqual([]);
-  });
-});
-
 describe("figures", () => {
   it("puts a player in scene coordinates: feet on the column it stands on", () => {
     const p: McPlayer = { name: "fcvm_bot2", x: -3.5, y: 67, z: 2.25, yaw: 90, bot: true, driven: false };
@@ -265,23 +93,51 @@ describe("figures", () => {
     expect(q.yaw).toBeCloseTo(Math.PI / 2);
   });
 
-  it("faces its yaw: 0 is +z, a quarter turn is -x", () => {
-    const band = (yaw: number) => {
-      const out: number[] = [];
-      figureBoxes(out, bot(5, 5, 130, yaw), [1, 0, 0], 1, { glow: 0, beacon: false });
-      expect(out.length).toBe(7 * BOX_FLOATS);
-      return out.slice(6 * BOX_FLOATS, 6 * BOX_FLOATS + 3);
-    };
-    expect(band(0)[2]).toBeGreaterThan(5.1);
-    expect(band(0)[0]).toBeCloseTo(5);
-    expect(band(Math.PI / 2)[0]).toBeLessThan(4.9);
-    expect(band(Math.PI / 2)[2]).toBeCloseTo(5);
+  const parts = (p: ScenePlayer, o = { glow: 0, beacon: false }, scale = 1) => {
+    const out: number[] = [];
+    figureBoxes(out, p, [1, 0, 0], scale, o);
+    return Array.from({ length: out.length / BOX_FLOATS }, (_, k) => out.slice(k * BOX_FLOATS, (k + 1) * BOX_FLOATS));
+  };
+
+  it("is two legs, a body, two arms and a head, side by side across the way it faces", () => {
+    const at0 = parts(bot(5, 5, 130, 0));
+    expect(at0.map((b) => b[12])).toEqual([4, 4, 2, 3, 3, 1]);
+    // yaw 0 faces +z: the arms are apart in x; a quarter turn, in z
+    expect(Math.abs(at0[3]![0]! - at0[4]![0]!)).toBeCloseTo(0.72);
+    expect(at0[3]![2]).toBeCloseTo(at0[4]![2]!);
+    const turned = parts(bot(5, 5, 130, Math.PI / 2));
+    expect(Math.abs(turned[3]![2]! - turned[4]![2]!)).toBeCloseTo(0.72);
+    // every part turns with it, and the whole stands between its feet and 1.92 blocks up
+    expect(turned.every((b) => b[6] === Math.PI / 2)).toBe(true);
+    expect(Math.min(...at0.map((b) => b[1]!))).toBe(130);
+    expect(Math.max(...at0.map((b) => b[1]! + b[4]!))).toBeCloseTo(131.92);
+  });
+
+  it("swings each leg against the other, and each arm against the leg on its side", () => {
+    const swing = parts(bot(5, 5, 130, 0, { stride: 0.5 })).map((b) => b[7]!);
+    expect(swing[0]).toBe(0.5);
+    expect(swing[1]).toBe(-0.5);
+    expect(Math.sign(swing[3]!)).toBe(-1);
+    expect(Math.sign(swing[4]!)).toBe(1);
+    expect([swing[2], swing[5]]).toEqual([0, 0]);
+    expect(parts(bot(5, 5, 130)).every((b) => b[7] === 0 || Object.is(b[7], -0))).toBe(true);
   });
 
   it("adds a beacon for the far shots and a plate under a driven bot", () => {
-    const out: number[] = [];
-    figureBoxes(out, bot(5, 5, 130, 0, { driven: true }), [1, 0, 0], 2, { glow: 0, beacon: true });
-    expect(out.length).toBe(9 * BOX_FLOATS);
+    expect(parts(bot(5, 5, 130, 0, { driven: true }), { glow: 0, beacon: true }, 2)).toHaveLength(8);
+  });
+
+  it("stands a figure's shadow on the ground under it, smaller the higher it jumps", () => {
+    const s = sceneOf(world(), null);
+    const shadow = (y: number) => {
+      const out: number[] = [];
+      shadowBox(out, s, bot(5, 5, y), 1);
+      expect(out).toHaveLength(BOX_FLOATS);
+      return out;
+    };
+    expect(shadow(130)[1]).toBeCloseTo(130.02);
+    expect(shadow(131)[1]).toBeCloseTo(130.02);
+    expect(shadow(131)[3]).toBeLessThan(shadow(130)[3]!);
   });
 
   it("knows a figure under the lake or the ground from one that shows", () => {
@@ -399,9 +255,55 @@ describe("the camera", () => {
     const shots = Array.from({ length: 8 }, (_, k) => shotOf({ scene: s, players: sunk, seed: 0, timeMs: k * SHOT_MS, still: false }));
     expect(shots.every((x) => x.follows === null)).toBe(true);
     const orbit = shots.find((x) => x.kind === "orbit")!;
-    expect(orbit.cam.subject.slice(0, 3)).toEqual([40.5, 134, 40.5]);
+    expect(orbit.cam.subject.slice(0, 3)).toEqual([40.5, 135, 40.5]);
     const empty = sceneOf(world({}, 64), null);
     expect(new Set(Array.from({ length: 8 }, (_, k) => shotOf({ scene: empty, players: sunk, seed: 0, timeMs: k * SHOT_MS, still: false }).kind))).toEqual(new Set(["wide"]));
+  });
+
+  it("circles from where a figure's body shows, not only the top of its head", () => {
+    // a wall three blocks high, two blocks east of the point: from the east it hides the body
+    const wall: Record<string, [number, number]> = {};
+    for (let z = 34; z <= 46; z++) wall[`42,${z}`] = [M("planks"), 133];
+    const walled = sceneOf(world(wall, 80), null);
+    const { eye } = orbitCam(walled, { x: 40.5, z: 40.5 }, { az: 0, r: 15, up: 4 });
+    for (let k = 1; k < 200; k++) {
+      const t = k / 200;
+      const at = [0, 1, 2].map((c) => eye[c]! + ([40.5, 131, 40.5][c]! - eye[c]!) * t);
+      if (Math.hypot(at[0]! - 40.5, at[2]! - 40.5) > 1) expect(groundAt(walled, at[0]!, at[2]!), `${at}`).toBeLessThanOrEqual(at[1]!);
+    }
+  });
+
+  it("leaves out what is wholly outside the frame, and nothing that shows", () => {
+    const cam = wideCam(s, 0.7);
+    const vp = viewProj(cam, 1);
+    // every point of a grid of boxes that projects into the frame is in a box that is kept
+    let kept = 0;
+    for (let x = -256; x < 320; x += 32) {
+      for (let z = -256; z < 320; z += 32) {
+        const show = inView(vp, [x, 120, z], [x + 32, 150, z + 32]);
+        if (show) kept++;
+        for (const [px, py, pz] of [[x + 1, 121, z + 1], [x + 31, 149, z + 31], [x + 16, 135, z + 16]] as const) {
+          const q = project(vp, [px, py, pz]);
+          if (q !== null && Math.abs(q[0]) < 1 && Math.abs(q[1]) < 1) expect(show, `${x},${z}`).toBe(true);
+        }
+      }
+    }
+    expect(kept).toBeGreaterThan(4);
+    expect(kept).toBeLessThan(200);
+    // behind the eye
+    const back = [cam.eye[0] * 2 - cam.target[0], cam.eye[2] * 2 - cam.target[2]] as const;
+    expect(inView(vp, [back[0] - 1, 200, back[1] - 1], [back[0] + 1, 202, back[1] + 1])).toBe(false);
+  });
+
+  it("looks along each pixel's own ray: a point on it projects to that pixel", () => {
+    const cam = wideCam(s, 0.7);
+    const rays = cameraRays(cam, 1.6);
+    for (const [px, py] of [[0, 0], [0.5, -0.25], [-0.9, 0.8]] as const) {
+      const p = [0, 1, 2].map((k) => cam.eye[k]! + (rays.forward[k]! + rays.right[k]! * px + rays.up[k]! * py) * 50) as [number, number, number];
+      const q = project(viewProj(cam, 1.6), p)!;
+      expect(q[0]).toBeCloseTo(px, 4);
+      expect(q[1]).toBeCloseTo(py, 4);
+    }
   });
 
   it("cuts to a column that just changed, to the bot beside it when one shows", () => {
@@ -447,7 +349,7 @@ describe("the camera", () => {
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeGreaterThan(0);
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeLessThan(frame.indexOf("if (this.gl.busy(now)) return false;"));
     // a still view whose scene put a rebuild off (REBUILD_MIN_MS) is not yet the picture of its world
-    expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed) return false;");
+    expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;");
     expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS\) \{\s+this\.owed = true;\s+return cur\.scene;/);
   });
 
@@ -658,6 +560,27 @@ describe("drawing within a device's means", () => {
     from = t;
     while (b.level === 1) run(b, 5, (t += 1000));
     expect(t - from).toBe(20_000);
+  });
+
+  it("starts the seconds that move the clouds and the water over where every motion is back at its beginning", () => {
+    expect(motionTime(MOTION_S * 1000 * 5 + 2500)).toBe(2.5);
+    // the clouds have drifted a whole number of their own repeats
+    expect((CLOUD_SPEED * MOTION_S) / (CLOUD_SQUARE * CLOUD_NOISE * CLOUD_REPEAT)).toBeCloseTo(1, 9);
+    // the water's two pictures move by a half and a quarter of the texture's 16 pixels a step, and sway in their own steps
+    for (const part of [0.5, 0.25]) expect(((WATER_PIXELS * MOTION_S) / 16) * part % 1).toBe(0);
+    expect((WATER_SWAYS * MOTION_S) % WATER_SWAY_STEPS).toBe(0);
+    // the clouds' shape is one that repeats, and the stage keeps its time by this
+    const src = (f: string) => readFileSync(new URL(`../../app/_wall/${f}`, import.meta.url), "utf8");
+    expect(src("minecraft-gl.ts")).toContain("c.x = mod(c.x, ${CLOUD_REPEAT * CLOUD_NOISE}.0);");
+    expect(src("minecraft-stage.ts")).toContain("time: still ? 0 : motionTime(now),");
+  });
+
+  it("gives a new step to one tile a frame, the one its viewer plays first", () => {
+    const at = (steps: (number | null)[], plays = -1) => steps.map((step, i) => ({ id: `t${i}`, step, answering: i === plays }));
+    expect(stepTurn(at([2, 2, 2]), 2)).toBeNull();
+    expect(stepTurn(at([null, 2, 1, 1]), 2)).toBe("t2");
+    expect(stepTurn(at([1, 1, 1], 2), 2)).toBe("t2");
+    expect(stepTurn(at([1, 1, 2], 2), 2)).toBe("t0");
   });
 
   it("holds the stage's canvas to a pixel cap, and knows a tile that is off the screen", () => {

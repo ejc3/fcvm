@@ -170,9 +170,9 @@ from 170 the image is refused).
 
 **Minecraft** (PROTOCOL.md, "Minecraft mode"; `docs/fleet/minecraft.md`). Each tile opens its
 own WebSocket to the server's view socket, sends the page's direct token first, and draws the
-world in 3D on one WebGL2 canvas under the tiles (`core/minecraft3d.ts`,
-`app/_wall/minecraft-stage.ts`): one flat colour per material (`MATERIAL_COLORS` in
-`core/minecraft.ts`, no asset of the game), each player a block figure with its name. Without
+world in 3D on one WebGL2 canvas under the tiles (`core/minecraft-scene.ts`,
+`core/minecraft3d.ts`, `app/_wall/minecraft-stage.ts`): textured blocks (drawn in code by
+`core/minecraft-textures.ts`, no asset of the game), each player a figure with its name. Without
 WebGL2 it draws the map from above and says so. A tile shows its slot, ticks per second,
 "Up in X.XX s" and, for a copy, "Forked from mc-N in X.XX s". Reset, Fork and Take over sit on
 each tile; "Join" in the top row has the Java Edition version and a server's address. Take

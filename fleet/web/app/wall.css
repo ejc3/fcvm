@@ -308,6 +308,8 @@ h1, h2, h3, p { margin: 0; }
 .verify .error { color: var(--refused); }
 .turnstile { min-height: 65px; }
 .verify-pop { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 6; width: min(380px, 92vw); }
+/* The check wakes a sleeping fleet by itself, and stands where the Wake card is, except on the wall's image. */
+body:has(.verify-pop) .lower-third.asleep:not(.on-image) { visibility: hidden; }
 .refusal { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); z-index: 8; width: min(460px, 92vw); display: flex; flex-direction: column; gap: 14px; align-items: flex-start; padding: 18px 20px; border-radius: 12px; background: var(--panel); border: 1px solid var(--refused); font-size: 16px; }
 
 /* ---- one VM opened ------------------------------------------------------------- */

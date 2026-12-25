@@ -32,6 +32,7 @@ const mat = (name: string) => MATERIALS.indexOf(name as (typeof MATERIALS)[numbe
 const M = {
   water: mat("water"), grass: mat("grass"), sand: mat("sand"), stone: mat("stone"), snow: mat("snow"),
   leaves: mat("leaves"), flower: mat("flower"), dirt: mat("dirt"), gravel: mat("gravel"), plant: mat("plant"),
+  wood: mat("wood"), planks: mat("planks"), brick: mat("brick"), cobblestone: mat("cobblestone"), path: mat("path"),
 };
 /** What stands over a column's ground without being it (the tile's `palette::is_cover`). */
 const COVER = new Set([M.leaves, M.water, M.plant, M.flower]);
@@ -212,59 +213,108 @@ function hash2(x: number, z: number): number {
 export const MC_REGION = { x0: -56, z0: -56, w: MC_SIDE, h: MC_SIDE };
 
 /** The lake: its middle and how far it reaches, in blocks. */
-const LAKE = { x: -20, z: 18, r: 22 };
+const LAKE = { x: -22, z: 20, r: 24 };
 /** The day's tick in the gold snapshot; a restored server's clock runs on from it. */
 const GOLD_DAY_TIME = 2900;
 
+/** Smooth noise, 0 to 1, that changes over about `scale` blocks. */
+function noise(x: number, z: number, scale: number): number {
+  const ix = Math.floor(x / scale);
+  const iz = Math.floor(z / scale);
+  const ease = (t: number) => t * t * (3 - 2 * t);
+  const fx = ease(x / scale - ix);
+  const fz = ease(z / scale - iz);
+  const at = (dx: number, dz: number) => hash2(ix + dx + scale * 101, iz + dz);
+  return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
+}
+
+/** Houses beside the spawn: a corner, a size, how high the walls are, and what the roof is. */
+const HOUSES = [
+  { x: 14, z: -10, w: 7, d: 6, walls: 4, roof: M.planks },
+  { x: 24, z: -8, w: 6, d: 7, walls: 3, roof: M.brick },
+  { x: 16, z: 6, w: 9, d: 6, walls: 4, roof: M.brick },
+] as const;
+
 /**
- * The world every server is restored to, shaped as the real one is: hills, a lake, a beach, and a
- * forest whose canopies cover many columns each (a clearing round the spawn), with plants standing
- * on the ground. `cells` is what the view socket's `map` carries (each column's top block);
- * `ground` is the block under the leaves, plant or water, which a tile may send as `map.ground`.
+ * The world every server is restored to, shaped as the real one is: hills, a mountain, a lake, a
+ * beach, a wood of separate trees whose crowns meet (a clearing round the spawn), plants standing
+ * on the ground, and three houses by a path. `cells` is what the view socket's `map` carries (each
+ * column's top block); `ground` is the highest block that is not leaves, a plant or water, which a
+ * tile may send as `map.ground`: under the middle of a tree, its trunk.
  */
 export function goldLayers(): { cells: Uint8Array; ground: Uint8Array } {
-  const cells = new Uint8Array(MC_SIDE * MC_SIDE * 2);
-  const ground = new Uint8Array(MC_SIDE * MC_SIDE * 2);
-  for (let z = 0; z < MC_SIDE; z++) {
-    for (let x = 0; x < MC_SIDE; x++) {
-      const wx = x + MC_REGION.x0;
-      const wz = z + MC_REGION.z0;
-      const lake = Math.hypot(wx - LAKE.x, wz - LAKE.z) / LAKE.r;
-      let y = 66 + 9 * Math.sin(wx / 17) * Math.cos(wz / 23) + 5 * Math.sin((wx + wz) / 11) + 3 * hash2(wx >> 2, wz >> 2);
-      y += Math.max(0, (wx - 30) * 0.35) * Math.max(0, (wz + 10) / 60);
-      if (lake < 1) y = Math.min(y, 54 + 8 * lake);
-      const top = Math.round(y);
-      let m = M.grass;
-      let h = top;
-      let gm = M.grass;
-      if (top < 62) {
-        m = M.water;
-        h = 62;
-        gm = M.sand;
-      } else if (top <= 63) m = gm = M.sand;
-      else if (top >= 86) m = gm = M.snow;
-      else if (top >= 80) m = gm = M.stone;
-      else {
-        const r = hash2(wx, wz);
-        const canopy = 0.5 + 0.5 * Math.sin(wx / 7.3 + 1.7) * Math.cos(wz / 5.9) + (hash2(wx >> 1, wz >> 1) - 0.5) * 0.6;
-        const clearing = Math.hypot(wx - 5, wz - 3) < 12;
-        if (canopy > 0.56 && !clearing) {
-          m = M.leaves;
-          h = top + 4 + Math.round(3 * hash2(wx >> 2, wz >> 2));
-        } else if (r < 0.03) {
-          m = M.flower;
-          h = top + 1;
-        } else if (r < 0.08) {
-          m = M.plant;
-          h = top + 1;
-        } else if (r > 0.995) m = gm = M.gravel;
-      }
-      const i = z * MC_SIDE + x;
-      cells[i * 2] = m;
-      cells[i * 2 + 1] = Math.max(0, Math.min(255, h + 64));
-      ground[i * 2] = gm;
-      ground[i * 2 + 1] = Math.max(0, Math.min(255, top + 64));
+  const n = MC_SIDE * MC_SIDE;
+  const cells = new Uint8Array(n * 2);
+  const ground = new Uint8Array(n * 2);
+  const at = (wx: number, wz: number) => {
+    const x = wx - MC_REGION.x0;
+    const z = wz - MC_REGION.z0;
+    return x < 0 || z < 0 || x >= MC_SIDE || z >= MC_SIDE ? -1 : z * MC_SIDE + x;
+  };
+  const put = (map: Uint8Array, i: number, m: number, y: number) => map.set([m, Math.max(0, Math.min(255, y + 64))], i * 2);
+  const clearing = (wx: number, wz: number) => Math.hypot(wx - 5, wz - 3) < 12;
+  const nearHouse = (wx: number, wz: number, by: number) => HOUSES.some((h) => wx >= h.x - by && wx < h.x + h.w + by && wz >= h.z - by && wz < h.z + h.d + by);
+  const tops = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const wx = (i % MC_SIDE) + MC_REGION.x0;
+    const wz = Math.floor(i / MC_SIDE) + MC_REGION.z0;
+    const lake = Math.hypot(wx - LAKE.x, wz - LAKE.z) / LAKE.r + (noise(wx, wz, 7) - 0.5) * 0.25;
+    let y = 58 + 16 * noise(wx, wz, 29) + 4 * noise(wx, wz, 11);
+    y += Math.max(0, (wx - 30) * 0.5) * Math.max(0, (wz + 10) / 60) * (0.6 + 0.8 * noise(wx, wz, 9));
+    // the spawn and the houses are on level ground
+    const flat = Math.min(1, Math.max(0, Math.max(1.6 - Math.hypot(wx - 5, wz - 3) / 14, nearHouse(wx, wz, 2) ? 1 : nearHouse(wx, wz, 5) ? 0.6 : 0)));
+    y = y * (1 - flat) + 68 * flat;
+    if (lake < 1.15) y = Math.min(y, 53 + 9.5 * lake);
+    const top = (tops[i] = Math.round(y));
+    let m = M.grass;
+    if (top < 62) m = M.sand;
+    else if (top <= 63) m = M.sand;
+    else if (top >= 86) m = M.snow;
+    else if (top >= 80) m = M.stone;
+    else if (Math.abs(wz - 1) <= 1 && wx > 8 && wx < 30) m = M.path;
+    else if (noise(wx, wz, 5) > 0.93) m = M.gravel;
+    put(ground, i, m, top);
+    if (top < 62) put(cells, i, M.water, 62);
+    else {
+      put(cells, i, m, top);
+      const r = hash2(wx, wz);
+      if (m === M.grass && r < 0.13 && !nearHouse(wx, wz, 0)) put(cells, i, r < 0.02 ? M.flower : M.plant, top + 1);
     }
+  }
+  // Trees: a trunk of 4 to 6 blocks, two layers of leaves 5 across, then one 3 across and a cross.
+  const trunks: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const wx = (i % MC_SIDE) + MC_REGION.x0;
+    const wz = Math.floor(i / MC_SIDE) + MC_REGION.z0;
+    if (ground[i * 2] !== M.grass || clearing(wx, wz) || nearHouse(wx, wz, 4)) continue;
+    const wood = noise(wx, wz, 23) * 0.7 + noise(wx, wz, 13) * 0.3;
+    if (hash2(wx + 911, wz - 377) > (wood > 0.45 ? 0.08 : 0.006)) continue;
+    if (trunks.some(([x, z]) => Math.abs(x - wx) < 3 && Math.abs(z - wz) < 3)) continue;
+    trunks.push([wx, wz]);
+    const y = tops[i]! + 4 + Math.floor(hash2(wx, wz + 7) * 3);
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const j = at(wx + dx, wz + dz);
+        const reach = Math.max(Math.abs(dx), Math.abs(dz));
+        if (j < 0 || (Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2(wx + dx, wz + dz * 3) < 0.6)) continue;
+        const leaf = reach === 2 ? y - 1 : Math.abs(dx) + Math.abs(dz) === 2 ? y : y + 1;
+        if (leaf <= tops[j]! + 1 || (cells[j * 2] === M.leaves && cells[j * 2 + 1]! - 64 >= leaf)) continue;
+        put(cells, j, M.leaves, leaf);
+      }
+    }
+    put(ground, i, M.wood, y);
+  }
+  // Houses: walls of planks between posts, and a roof that rises from two sides to a ridge.
+  for (const h of HOUSES) {
+    for (let dz = -1; dz <= h.d; dz++) {
+      for (let dx = 0; dx < h.w; dx++) {
+        const i = at(h.x + dx, h.z + dz);
+        const rise = Math.min(dz + 1, h.d - dz);
+        for (const map of [cells, ground]) put(map, i, h.roof, 68 + h.walls + rise);
+      }
+    }
+    const chimney = at(h.x + 1, h.z + 1);
+    for (const map of [cells, ground]) put(map, chimney, M.cobblestone, 68 + h.walls + 5);
   }
   return { cells, ground };
 }
