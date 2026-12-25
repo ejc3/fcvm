@@ -57,8 +57,9 @@ enum Cmd {
         dir: std::path::PathBuf,
         #[arg(long, env = "MC_PORT", default_value_t = 25565)]
         mc_port: u16,
-        /// The world seed: every tile is the same world. "fcvm1" spawns in a forest by a lake.
-        #[arg(long, env = "MC_SEED", default_value = "fcvm1")]
+        /// The world seed: every tile is the same world. "fcvm5" spawns in a meadow with room to
+        /// build, trees and a beach.
+        #[arg(long, env = "MC_SEED", default_value = "fcvm5")]
         seed: String,
         #[arg(long, env = "MC_VIEW_DISTANCE", default_value_t = 6)]
         view_distance: u8,

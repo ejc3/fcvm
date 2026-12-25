@@ -60,8 +60,8 @@ servers with no vanilla mechanics (last push June 2026), and Feather has been st
 
 Pumpkin's configuration (`fleet/minecraft/src/pumpkin.rs`): offline mode (no account checks,
 so the bots need no accounts; see Licensing), creative mode for everyone, no spawn protection,
-a view distance of 6 chunks, a fixed seed (`fcvm1`, which spawns in a forest by a lake) so every
-tile is the same world, and nothing that reaches out: Pumpkin's telemetry heartbeat (on by
+a view distance of 6 chunks, a fixed seed (`fcvm5`, which spawns in a meadow with acacias, a
+beach and a low rise) so every tile is the same world, and nothing that reaches out: Pumpkin's telemetry heartbeat (on by
 default), the Bedrock listener, LAN discovery and plugins are off.
 
 ## The tile program: `mctile`
@@ -662,7 +662,7 @@ Each server is a VM of 1 vCPU and 1024 MiB with its three bots inside it, as
 branch at `86b7414e8` (main at `c083d7ec6` with this harness), and the steps run with
 `fleet/minecraft/bench/hostramp.py`; the records are in
 `fleet/minecraft/bench/results/2026-11-24-c8g-metal-48xl/` (`host.txt` names the kernel, the
-store and the tree). Two things differ from the fleet: networking was bridged (the fleet's is
+store and the tree). The world was the seed before this one, `fcvm1`, a forest. Two things differ from the fleet: networking was bridged (the fleet's is
 routed), and the store was a btrfs image in RAM (the host's only disk is a 30 GiB network
 volume), so the store's speed bounds nothing here and its contents come out of the host's
 memory.
