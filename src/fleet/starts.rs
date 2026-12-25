@@ -34,7 +34,7 @@ use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
     BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
     REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
-    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
+    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET, STREAM_FLAG_SIMULATED,
 };
 use fleet_starts::{
     chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
@@ -44,7 +44,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -86,6 +86,16 @@ const SHOW_PENDING_CAP: usize = BOARD_TILES * 2;
 const MAX_PAINT_RETRIES: u8 = 3;
 /// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
 const BEAT_PERIOD_US: u64 = 500_000;
+
+/// The mode and scene the board starts with, and returns to for a viewer who arrives while nobody
+/// else is connected: Show, on the Christmas scene. The page shows the same before its first
+/// keyframe (`DEFAULT_BOARD` in fleet/web/core/starts-scenes.ts).
+const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 1);
+
+/// The Show scenes with a song (Christmas, Firecracker, Fireworks): their VMs are held for the
+/// beat while a viewer has beat sync on. A `sync_reply` names them, and the page's scene table
+/// gives each its song (fleet/web/core/starts-scenes.ts).
+const MUSIC_SCENES: [u16; 3] = [1, 2, 3];
 
 /// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
 /// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
@@ -375,6 +385,102 @@ struct BoardState {
     board: Vec<u8>,
     tile_order: Vec<(u64, u32)>,
     lineages: Vec<LineageSummary>,
+    /// Viewers connected, one for each live [`ViewerSeat`]. Counted here and not by
+    /// `tx.receiver_count()`, so that asking whether a viewer is alone and counting it in are one
+    /// step under this lock.
+    viewers: usize,
+    /// Those of them that want the beat; it is held while there is one.
+    beat_wishes: usize,
+}
+
+impl BoardState {
+    /// Switch mode and advance `rev` only when `mode` actually changes.
+    fn set_mode(&mut self, mode: StartsMode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        self.rev += 1;
+        self.tile_order.fill((0, 0));
+        if mode == StartsMode::Remember {
+            for i in 0..BOARD_TILES {
+                let o = i * 4;
+                self.board[o] = 22;
+                self.board[o + 1] = 24;
+                self.board[o + 2] = 28;
+                self.board[o + 3] = b' ';
+            }
+            for l in &self.lineages {
+                let idx = usize::from(l.tile);
+                if idx < BOARD_TILES {
+                    let o = idx * 4;
+                    self.board[o] = l.r;
+                    self.board[o + 1] = l.g;
+                    self.board[o + 2] = l.b;
+                    self.board[o + 3] = b'0' + (l.gen % 10) as u8;
+                }
+            }
+        }
+        self.keyframe_dirty = true;
+        true
+    }
+
+    /// Switch scene and advance `rev` only when `scene_id` actually changes.
+    fn set_scene(&mut self, scene_id: u16) -> bool {
+        if self.scene_id == scene_id {
+            return false;
+        }
+        self.scene_id = scene_id;
+        self.rev += 1;
+        self.tile_order.fill((0, 0));
+        self.keyframe_dirty = true;
+        true
+    }
+}
+
+/// What a socket streams from: the frames broadcast from now on, and the keyframe they follow.
+type Subscription = (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>);
+
+/// One connected viewer, from [`SharedEngine::join`] until its socket ends.
+struct ViewerSeat {
+    engine: Arc<SharedEngine>,
+    /// This socket's own `audio_sync`.
+    wants_beat: bool,
+}
+
+impl ViewerSeat {
+    /// Take this socket's wish and hold the board to the beat while any socket wants it.
+    fn want_beat(&mut self, on: bool) {
+        let mut st = self
+            .engine
+            .board_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.wants_beat != on {
+            self.wants_beat = on;
+            if on {
+                st.beat_wishes += 1;
+            } else {
+                st.beat_wishes = st.beat_wishes.saturating_sub(1);
+            }
+        }
+        self.engine.hold_beat(&mut st);
+    }
+}
+
+impl Drop for ViewerSeat {
+    fn drop(&mut self) {
+        if self.wants_beat {
+            self.want_beat(false);
+        }
+        // A drop must not panic: with the lock poisoned that would abort the process.
+        let mut st = self
+            .engine
+            .board_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.viewers = st.viewers.saturating_sub(1);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -428,15 +534,18 @@ impl SharedEngine {
             board[i * 4 + 2] = 28;
             board[i * 4 + 3] = b' ';
         }
+        let (mode, scene_id) = DEFAULT_BOARD;
         Arc::new(Self {
             board_state: Mutex::new(BoardState {
-                mode: StartsMode::Ping,
-                scene_id: 0,
+                mode,
+                scene_id,
                 rev: 1,
                 keyframe_dirty: false,
                 board,
                 tile_order: vec![(0, 0); BOARD_TILES],
                 lineages: Vec::new(),
+                viewers: 0,
+                beat_wishes: 0,
             }),
             ram_disk: AtomicBool::new(true),
             audio_sync: AtomicBool::new(false),
@@ -471,48 +580,12 @@ impl SharedEngine {
 
     /// Switch mode and advance `board_rev` only when `mode` actually changes.
     fn set_mode(&self, mode: StartsMode) -> bool {
-        let mut st = self.board_state.lock().unwrap();
-        if st.mode == mode {
-            return false;
-        }
-        st.mode = mode;
-        st.rev += 1;
-        st.tile_order.fill((0, 0));
-        if mode == StartsMode::Remember {
-            for i in 0..BOARD_TILES {
-                let o = i * 4;
-                st.board[o] = 22;
-                st.board[o + 1] = 24;
-                st.board[o + 2] = 28;
-                st.board[o + 3] = b' ';
-            }
-            let lineages = st.lineages.clone();
-            for l in lineages {
-                let idx = usize::from(l.tile);
-                if idx < BOARD_TILES {
-                    let o = idx * 4;
-                    st.board[o] = l.r;
-                    st.board[o + 1] = l.g;
-                    st.board[o + 2] = l.b;
-                    st.board[o + 3] = b'0' + (l.gen % 10) as u8;
-                }
-            }
-        }
-        st.keyframe_dirty = true;
-        true
+        self.board_state.lock().unwrap().set_mode(mode)
     }
 
     /// Switch scene and advance `board_rev` only when `scene_id` actually changes.
     fn set_scene(&self, scene_id: u16) -> bool {
-        let mut st = self.board_state.lock().unwrap();
-        if st.scene_id == scene_id {
-            return false;
-        }
-        st.scene_id = scene_id;
-        st.rev += 1;
-        st.tile_order.fill((0, 0));
-        st.keyframe_dirty = true;
-        true
+        self.board_state.lock().unwrap().set_scene(scene_id)
     }
 
     #[cfg(test)]
@@ -580,6 +653,12 @@ impl SharedEngine {
         self.board_state.lock().unwrap().mode
     }
 
+    /// Set the board's beat from the wishes counted under the lock `st` holds.
+    fn hold_beat(&self, st: &mut BoardState) {
+        self.audio_sync.store(st.beat_wishes > 0, Ordering::Relaxed);
+        st.keyframe_dirty = true;
+    }
+
     fn stream_flags(&self) -> u8 {
         let mut f = 0u8;
         if self.audio_sync.load(Ordering::Relaxed) {
@@ -603,18 +682,47 @@ impl SharedEngine {
         z ^ (z >> 31)
     }
 
+    /// Count a new viewer in, subscribe it and snapshot the board. A viewer who arrives while
+    /// nobody else is connected finds the default board ([`DEFAULT_BOARD`], receipts written to
+    /// disk, beat sync off), whatever the last one left. Its pixels stay until the default
+    /// scene's VMs flip them.
+    fn join(self: &Arc<Self>, base_us: u64) -> (ViewerSeat, Subscription) {
+        let mut st = self.board_state.lock().unwrap();
+        let alone = st.viewers == 0;
+        if alone {
+            st.set_mode(DEFAULT_BOARD.0);
+            st.set_scene(DEFAULT_BOARD.1);
+            self.ram_disk.store(true, Ordering::Relaxed);
+            self.audio_sync.store(false, Ordering::Relaxed);
+            // Clicks the launcher has not taken yet belong to the last viewer's board.
+            self.injected_tiles.lock().unwrap().clear();
+        }
+        let reset = if alone { STREAM_FLAG_RESET } else { 0 };
+        // Subscribed before it is counted, so a panic here leaves nobody to give back. The seat
+        // is built once the lock is free, because its drop takes the lock.
+        let subscription = self.subscribe_locked(&st, base_us, reset);
+        st.viewers += 1;
+        drop(st);
+        let seat = ViewerSeat {
+            engine: Arc::clone(self),
+            wants_beat: false,
+        };
+        (seat, subscription)
+    }
+
     /// Atomically subscribe to the broadcast channel and snapshot the current board under
     /// `board_state`, serialized with `run_aggregator`'s broadcast sends so a new socket never
     /// receives an older keyframe after its initial hydration snapshot.
-    fn subscribe_with_keyframe(
-        &self,
-        base_us: u64,
-    ) -> (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>) {
+    fn subscribe_with_keyframe(&self, base_us: u64) -> Subscription {
         let st = self.board_state.lock().unwrap();
+        self.subscribe_locked(&st, base_us, 0)
+    }
+
+    fn subscribe_locked(&self, st: &BoardState, base_us: u64, flags: u8) -> Subscription {
         let rx = self.tx.subscribe();
         let frame = StreamFrame {
             mode: st.mode,
-            flags: self.stream_flags(),
+            flags: self.stream_flags() | flags,
             seq: 0,
             base_us,
             payload: StreamPayload::Keyframe {
@@ -1622,7 +1730,7 @@ async fn run_launcher(
             StartsMode::Show => {
                 let is_paint = scene_id == 4;
                 let armed =
-                    engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
+                    engine.audio_sync.load(Ordering::Relaxed) && MUSIC_SCENES.contains(&scene_id);
                 let cur = engine.board_copy();
                 show_state.refresh(board_rev, scene_id, &cur, count as usize);
                 {
@@ -2564,9 +2672,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(engine): State<Arc<SharedEngine>
 async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     let (mut sink, mut stream) = socket.split();
 
-    // Atomically subscribe and snapshot the current board under `board_state` (released BEFORE
-    // the async WebSocket send) so an earlier broadcast keyframe cannot arrive after hydration.
-    let (mut rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
+    // Atomically count the viewer in, subscribe and snapshot the board under `board_state`
+    // (released BEFORE the async WebSocket send) so an earlier broadcast keyframe cannot arrive
+    // after hydration. The seat is held until this socket ends.
+    let (mut seat, (mut rx, kf)) = engine.join(unix_us_now());
     if sink
         .send(Message::Binary((*kf).clone().into()))
         .await
@@ -2646,6 +2755,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                     "t_coord_ms": unix_ms_now(),
                     // This host answers `audit`.
                     "audit": true,
+                    "beat_scenes": MUSIC_SCENES,
                 });
                 let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
             }
@@ -2682,8 +2792,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
             }
             Some("audio_sync") => {
                 if let Some(on) = val.get("enabled").and_then(|v| v.as_bool()) {
-                    engine.audio_sync.store(on, Ordering::Relaxed);
-                    engine.mark_keyframe_dirty();
+                    seat.want_beat(on);
                 }
             }
             Some("inject_color") => {
@@ -4410,6 +4519,8 @@ mod tests {
     #[tokio::test]
     async fn stale_board_rev_completion_updates_audit_without_overwriting_new_scene() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
+        engine.set_scene(0);
         let (rec_tx, rec_rx) = mpsc::channel(16);
         let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
         let mut sub = engine.tx.subscribe();
@@ -4624,6 +4735,8 @@ mod tests {
     #[test]
     fn repeated_mode_and_scene_selections_keep_board_rev_unchanged() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
+        engine.set_scene(0);
         let rev0 = engine.current_board_rev();
         assert!(!engine.set_mode(StartsMode::Ping));
         assert!(!engine.set_scene(0));
@@ -4916,6 +5029,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_with_keyframe_orders_hydration_with_broadcast_publication() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
         engine.mark_keyframe_dirty();
         let (_rec_tx, rec_rx) = mpsc::channel(4);
         let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
@@ -5264,6 +5378,250 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    /// The first keyframe on a new socket to the plain listener.
+    async fn joined(addr: std::net::SocketAddr) -> (ViewerWs, StreamFrame) {
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        loop {
+            if let WsMsg::Binary(b) = ws.next().await.unwrap().unwrap() {
+                return (ws, StreamFrame::decode(&b).unwrap());
+            }
+        }
+    }
+
+    fn board_of(kf: &StreamFrame) -> (StartsMode, u16) {
+        let StreamPayload::Keyframe { scene_id, .. } = &kf.payload else {
+            panic!("not a keyframe");
+        };
+        (kf.mode, *scene_id)
+    }
+
+    /// Send `asks`, then wait for a sync answer: the host reads a socket's messages in order.
+    async fn choose(ws: &mut ViewerWs, asks: &[serde_json::Value]) {
+        for ask in asks {
+            ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
+        }
+        answer(ws, serde_json::json!({"type": "sync", "id": 1})).await;
+    }
+
+    /// Close and read to the end of the stream: the host has let go of the viewer by then.
+    async fn leave(mut ws: ViewerWs) {
+        ws.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await
+        .expect("the host closes its side");
+    }
+
+    #[tokio::test]
+    async fn a_new_board_is_show_on_the_christmas_scene() {
+        let engine = SharedEngine::new(1);
+        let (_rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
+        assert_eq!(
+            board_of(&StreamFrame::decode(&kf).unwrap()),
+            (StartsMode::Show, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_viewer_who_arrives_alone_gets_the_default_board() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut first, _) = joined(addr).await;
+        choose(
+            &mut first,
+            &[
+                serde_json::json!({"type": "mode", "mode": "ping"}),
+                serde_json::json!({"type": "scene", "scene_id": 3}),
+                serde_json::json!({"type": "ram_disk", "enabled": false}),
+                serde_json::json!({"type": "audio_sync", "enabled": true}),
+            ],
+        )
+        .await;
+        leave(first).await;
+        let (_next, kf) = joined(addr).await;
+        assert_eq!(board_of(&kf), (StartsMode::Show, 1));
+        assert_eq!(kf.flags & STREAM_FLAG_RAM_DISK, STREAM_FLAG_RAM_DISK);
+        assert_eq!(kf.flags & STREAM_FLAG_AUDIO_SYNC, 0);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_who_joins_others_gets_the_board_they_chose() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut first, _) = joined(addr).await;
+        choose(
+            &mut first,
+            &[serde_json::json!({"type": "mode", "mode": "remember"})],
+        )
+        .await;
+        let (second, kf) = joined(addr).await;
+        assert_eq!(kf.mode, StartsMode::Remember);
+        // One of the two leaving does not leave the next one alone.
+        leave(second).await;
+        let (_third, kf) = joined(addr).await;
+        assert_eq!(kf.mode, StartsMode::Remember);
+    }
+
+    /// The page offers music on these scenes, and says their flaps flip on the beat.
+    #[tokio::test]
+    async fn every_scene_with_a_song_holds_its_vms_for_the_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim_sock = dir.path().join("sim-beat.sock");
+        let listener = UnixListener::bind(&sim_sock).unwrap();
+        let guest_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9004)));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while stream.read_exact(&mut buf).await.is_ok() {
+                        let Ok(req) = GuestReq::decode(&buf) else {
+                            break;
+                        };
+                        let reply = st.lock().unwrap().handle(req, 100, None);
+                        if stream.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        for (scene, armed) in [(0u16, false), (1, true), (2, true), (3, true)] {
+            let cfg = test_cfg(dir.path(), Some(sim_sock.clone()), 4, 2_000);
+            let engine = SharedEngine::new_with_simulated(1, true);
+            engine.set_scene(scene);
+            engine.audio_sync.store(true, Ordering::Relaxed);
+            let (rec_tx, mut rec_rx) = mpsc::channel(128);
+            let launcher = tokio::spawn(run_launcher(Arc::clone(&engine), cfg, 40, false, rec_tx));
+            let done = tokio::time::timeout(Duration::from_secs(120), rec_rx.recv())
+                .await
+                .expect("a VM starts")
+                .expect("rec channel closed");
+            launcher.abort();
+            assert_eq!(
+                done.rec.flags & REC_FLAG_BEAT_ARMED != 0,
+                armed,
+                "scene {scene}"
+            );
+        }
+        guest_task.abort();
+    }
+
+    /// A page claims the beat only for the scenes its host says it holds.
+    #[tokio::test]
+    async fn a_sync_reply_names_the_scenes_held_for_the_beat() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut ws, _) = joined(addr).await;
+        let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+        assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3]));
+    }
+
+    /// The beat is held while any socket wants it, and each socket speaks only for itself.
+    #[tokio::test]
+    async fn the_beat_is_held_while_any_socket_wants_it() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let held = |engine: &SharedEngine| engine.stream_flags() & STREAM_FLAG_AUDIO_SYNC != 0;
+        let sync = |on: bool| [serde_json::json!({"type": "audio_sync", "enabled": on})];
+        // Somebody stays who never asks for it, so that nobody later arrives alone.
+        let (mut watcher, _) = joined(addr).await;
+        let (mut first, _) = joined(addr).await;
+        let (mut second, _) = joined(addr).await;
+        choose(&mut first, &sync(true)).await;
+        choose(&mut second, &sync(true)).await;
+        choose(&mut first, &sync(false)).await;
+        assert!(held(&engine), "the second socket still wants it");
+        // Off twice, and off from a socket that never asked, take nobody else's wish away.
+        choose(&mut first, &sync(false)).await;
+        choose(&mut watcher, &sync(false)).await;
+        assert!(held(&engine), "the second socket still wants it");
+        choose(&mut second, &sync(false)).await;
+        assert!(!held(&engine), "both turned it off");
+
+        choose(&mut first, &sync(true)).await;
+        engine.board_state.lock().unwrap().keyframe_dirty = false;
+        leave(first).await;
+        assert!(!held(&engine), "the socket that wanted it has gone");
+        assert!(
+            engine.board_state.lock().unwrap().keyframe_dirty,
+            "the others are told"
+        );
+    }
+
+    /// A page sends its choices again only to a host that says it went back to its default for
+    /// this socket. Bit 4 of the stream flags.
+    #[tokio::test]
+    async fn only_the_keyframe_of_a_viewer_who_arrives_alone_says_the_board_was_reset() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let (_first, kf) = joined(addr).await;
+        assert_eq!(kf.flags & 0x10, 0x10, "the viewer is alone");
+        let (_second, kf) = joined(addr).await;
+        assert_eq!(kf.flags & 0x10, 0, "somebody is watching");
+        let (_rx, resync) = engine.subscribe_with_keyframe(unix_us_now());
+        assert_eq!(StreamFrame::decode(&resync).unwrap().flags & 0x10, 0);
+    }
+
+    #[test]
+    fn a_seat_gives_its_place_back_on_a_poisoned_lock_and_never_below_zero() {
+        let engine = SharedEngine::new(1);
+        drop(ViewerSeat {
+            engine: Arc::clone(&engine),
+            wants_beat: false,
+        });
+        assert_eq!(engine.board_state.lock().unwrap().viewers, 0);
+        let poisoner = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.board_state.lock().unwrap();
+            panic!("poison the board");
+        })
+        .join();
+        drop(ViewerSeat {
+            engine: Arc::clone(&engine),
+            wants_beat: false,
+        });
+        let st = engine.board_state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.viewers, 0);
+    }
+
+    /// A join that panics must unwind: a seat built while the lock is held would take it again as
+    /// it drops.
+    #[test]
+    fn a_join_that_panics_unwinds_and_counts_nobody() {
+        let engine = SharedEngine::new(1);
+        // A board of the wrong size is refused by the keyframe's encoder.
+        engine.board_state.lock().unwrap().board.pop();
+        let joining = Arc::clone(&engine);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(joining.join(0));
+            }));
+            done_tx.send(joined.is_err()).unwrap();
+        });
+        let panicked = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the join never unwound");
+        assert!(panicked);
+        let st = engine.board_state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.viewers, 0);
+    }
+
+    /// The smokes prove a board by its verified starts, which in Show come only from tiles a
+    /// scene changes: the default scene has to go on changing.
+    #[test]
+    fn every_step_of_the_default_scene_changes_tiles() {
+        for step in 0..64 {
+            let now = render_scene_frame(1, step);
+            let next = render_scene_frame(1, step + 1);
+            assert!(!diff_board_frames(&now, &next).is_empty(), "step {step}");
+        }
     }
 
     #[tokio::test]
@@ -5865,7 +6223,7 @@ exit 1
             .await
             .unwrap();
         bad_ws
-            .send(WsMsg::Text(r#"{"type":"mode","mode":"show"}"#.into()))
+            .send(WsMsg::Text(r#"{"type":"mode","mode":"ping"}"#.into()))
             .await
             .unwrap();
         let close_msg = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
@@ -5878,7 +6236,7 @@ exit 1
             other => panic!("expected Close(1008) for unadmitted client, got {other:?}"),
         }
         assert_eq!(engine.tx.receiver_count(), 0);
-        assert_eq!(engine.current_mode(), StartsMode::Ping);
+        assert_eq!(engine.current_mode(), DEFAULT_BOARD.0);
 
         // 5. An admitted client presenting a valid direct token subscribes and receives Keyframe.
         let exp = SystemTime::now()

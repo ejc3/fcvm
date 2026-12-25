@@ -160,20 +160,20 @@ describe("the tiles", () => {
     expect([t.name, t.aria, t.url]).toEqual(["news.ycombinator.com ↗", "news.ycombinator.com: open the live site", "https://news.ycombinator.com/"]);
   });
 
-  it("shows the latest image, the render's time, the count and the meter from the host's figures", () => {
+  it("shows the latest image, the render's time and the count", () => {
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg());
     const v = pagesView(input({ frames: f, images: { [tileKey("fcvm", "example.com")]: loaded(SHA) } }));
     const t = tile(v, "fcvm", "example.com");
-    expect(t).toMatchObject({ img: `blob:https://fleet.example.test/${SHA}`, ms: "289 ms", count: "VM 40", meter: "1.7/s", status: null });
-    expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", meter: "every 2.5 s" });
+    expect(t).toMatchObject({ img: `blob:https://fleet.example.test/${SHA}`, time: "289 ms", count: "VM 40", status: null });
+    expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", time: "200 ms" });
   });
 
   it("says how long a tile's render has been out, over an empty tile and over its image", () => {
     const out = (ago: number) => framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg(), { type: "rendering", side: "fcvm", page: "example.com", since: T0 + HOST_AHEAD - ago });
     const images = { [tileKey("fcvm", "example.com")]: loaded(SHA) };
     const at = (ago: number, over: Partial<PagesInput> = {}) => tile(pagesView(input({ frames: out(ago), ...over })), "fcvm", "example.com");
-    expect(at(4_700)).toMatchObject({ status: "rendering 4 s", clock: null, rendering: null, ms: "289 ms" });
-    expect(at(4_700, { images })).toMatchObject({ status: null, rendering: "rendering 4 s", ms: "289 ms" });
+    expect(at(4_700)).toMatchObject({ status: "rendering 4 s", clock: null, rendering: null, time: "289 ms" });
+    expect(at(4_700, { images })).toMatchObject({ status: null, rendering: "rendering 4 s", time: "289 ms" });
     // once the socket is gone, nothing is said of it
     expect(at(4_700, { images, link: linkInit() }).rendering).toBeNull();
     // a host that says nothing of renders under way
@@ -203,7 +203,7 @@ describe("the tiles", () => {
     expect(t.failed).toBeNull(); // the host's count says 0 failed: the page never counts messages
   });
 
-  it("fills a tile's meter when its side is sooner on that page by more than the threshold, and counts the pages", () => {
+  it("fills a tile's time when its side is sooner on that page by more than the threshold, and counts the pages", () => {
     // fcvm 100 / 200 / 300 ms against Kitesurf 200 / 250 / 300 ms
     const v = pagesView(input());
     expect(tile(v, "fcvm", "example.com").filled).toBe(true);
@@ -211,7 +211,53 @@ describe("the tiles", () => {
     expect(tile(v, "fcvm", "news.ycombinator.com").filled).toBe(true); // 250 / 200 = 1.25
     expect(tile(v, "fcvm", "www.elmundo.es").filled).toBe(false);
     expect(v.centre.sooner).toEqual({ label: "Sooner on", values: ["2", "0"], of: `of ${PAGES.length} pages` });
-    expect(v.centre.legend).toEqual([`Filled meter: sooner on that page by more than ${FILLED_PERCENT}%.`, "Strip: one mark per render."]);
+  });
+
+  it("fills by the times the tiles show, not by an older report's", () => {
+    // the report says 100 against 200; since then a render of 289 ms came over the socket
+    const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg({ seq: 7, ms: 289, restore_ms: 41 }));
+    const v = pagesView(input({ frames: f }));
+    expect([tile(v, "fcvm", "example.com").time, tile(v, "kitesurf", "example.com").time]).toEqual(["289 ms", "200 ms"]);
+    expect([tile(v, "fcvm", "example.com").filled, tile(v, "kitesurf", "example.com").filled]).toEqual([false, true]);
+    expect(v.centre.legend).toEqual(["The time on a tile: how long its last render took.", `Filled time: faster on that page by more than ${FILLED_PERCENT}%.`, "Strip: one mark per render."]);
+  });
+});
+
+describe("a tile zoomed in on", () => {
+  const rows = (v: PagesView, side: "fcvm" | "kitesurf") => tile(v, side, "example.com").zoom.rows.map((r) => [r.label, r.value]);
+  const stats = { type: "stats", at: T0 + HOST_AHEAD, report: report() };
+  const images = { [tileKey("fcvm", "example.com")]: loaded(SHA) };
+
+  it("gives the times of the VM whose picture is shown, not of a later one still being fetched", () => {
+    const f = framesWith(hello, stats, renderMsg({ seq: 7, ms: 288.8, restore_ms: 41.2 }), renderMsg({ seq: 8, at: T0 + HOST_AHEAD + 1, ms: 999, restore_ms: 500, sha256: SHA2 }));
+    expect(rows(pagesView(input({ frames: f, images })), "fcvm")).toEqual([["VMs so far", "40"], ["Restored in", "41 ms"], ["Page drawn in", "248 ms"], ["Total", "289 ms"], ["Same page on Kitesurf", "200 ms"]]);
+  });
+
+  it("a render with no restore has a total alone, beside the fcvm side's", () => {
+    const v = pagesView(input());
+    expect(rows(v, "kitesurf")).toEqual([["Renders so far", "30"], ["Total", "200 ms"], ["Same page on fcvm", "100 ms"]]);
+    expect(tile(v, "kitesurf", "example.com").zoom.note).toBe(T.ZOOM_KITESURF);
+  });
+
+  it("a Chromium-only transform compares nothing", () => {
+    const overlay = { text: null, transform: "invert", chromium_only: true, until: T0 + 60_000, seq: 1 };
+    expect(rows(pagesView(input({ state: stateWith(fleetWith(renders({ overlay }))) })), "fcvm")).toEqual([["VMs so far", "40"], ["Total", "100 ms"]]);
+  });
+
+  it("a picture whose times the page no longer holds is given none: not another render's", () => {
+    // its mark is gone (only a later render's is held), then the socket is closed with the picture kept
+    const later = framesWith(hello, stats, renderMsg({ seq: 9, ms: 999, restore_ms: 500, sha256: SHA2 }));
+    const labels = (v: PagesView) => rows(v, "fcvm").map(([label]) => label);
+    expect(labels(pagesView(input({ frames: later, images })))).toEqual(["VMs so far"]);
+    const urls = { v6: "wss://a/frames", v4: "wss://b/frames" };
+    expect(labels(pagesView(input({ link: linkStart(linkInit(), urls, T0 - 4000), frames: framesInit(), images })))).toEqual(["VMs so far"]);
+  });
+
+  it("the other side's time is the one on that side's tile", () => {
+    const f = framesWith(hello, stats, renderMsg({ seq: 7, ms: 288.8, restore_ms: 41.2 }), renderMsg({ side: "kitesurf", seq: 3, ms: 431, restore_ms: null }));
+    const v = pagesView(input({ frames: f, images }));
+    expect(rows(v, "fcvm").at(-1)).toEqual(["Same page on Kitesurf", tile(v, "kitesurf", "example.com").time]);
+    expect(tile(v, "kitesurf", "example.com").time).toBe("431 ms");
   });
 });
 
@@ -348,7 +394,7 @@ describe("every tile says what is happening, with the last report's numbers and 
   it("a render whose image is still on its way: waiting, with the render's time already shown", () => {
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg());
     const t = tile(pagesView(input({ frames: f, images: { [tileKey("fcvm", "example.com")]: { ...NO_IMAGE, want: SHA, shown: SHA, fetchedAt: T0 } } })), "fcvm", "example.com");
-    expect(t).toMatchObject({ status: T.WAITING, ms: "289 ms", img: null });
+    expect(t).toMatchObject({ status: T.WAITING, time: "289 ms", img: null });
     expect(t.marks.length).toBe(1);
   });
 
@@ -434,26 +480,81 @@ describe("the overlay and the transforms", () => {
     expect(c.disabled).toBe(false);
   });
 
-  it("after this viewer's change the controls wait out the interval and say it", () => {
-    const st = fleetWith(renders({ overlay: { text: "hi", transform: null, chromium_only: false, until: T0 + 100_000, seq: 1 } }), {
-      actions: [{ at: T0 - 10_000, viewer: "v-1", id: "x1", name: "renders_overlay", args: { text: "hi" }, summary: "text", outcome: "committed" }],
-    });
-    let s = stateWith(st);
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "hello", viewer: "v-1", turnstile: null }), at: T0 });
-    const c = pagesView(input({ state: s })).controls!;
-    expect(c.disabled).toBe(true);
-    expect(c.note).toBe("One change every 30 s.");
-    const later = pagesView(input({ state: s, now: T0 + 20_001 })).controls!;
-    expect(later.disabled).toBe(false);
-    expect(later.note).toBeNull();
+  const acted = (name: string, at: number) => ({ at, viewer: "v-1", id: "x1", name, args: {}, summary: "text", outcome: "committed" as const });
+  const overlayOn = { text: "hi", transform: null, chromium_only: false, until: T0 + 100_000, seq: 1 };
+  const asViewer = (s: ClientState) => reduce(s, { type: "message", text: JSON.stringify({ type: "hello", viewer: "v-1", turnstile: null }), at: T0 });
+  const refusedWith = (s: ClientState, reason: string) => {
+    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
+    return reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason, version: 1 }), at: T0 });
+  };
+
+  it("after this viewer's change the controls wait out the interval and count it down", () => {
+    const s = asViewer(stateWith(fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 10_000)] })));
+    const at = (now: number) => pagesView(input({ state: s, now })).controls!;
+    expect(at(T0).disabled).toBe(true);
+    expect(at(T0).note).toBe("One change per visitor every 30 s. You can change the pages again in 20 s.");
+    expect(at(T0 + 2_400).note).toBe("One change per visitor every 30 s. You can change the pages again in 18 s.");
+    // rounded up, so never 0 while locked
+    expect(at(T0 + 19_999).note).toBe("One change per visitor every 30 s. You can change the pages again in 1 s.");
+    expect(at(T0 + 20_001).disabled).toBe(false);
+    expect(at(T0 + 20_001).note).toBeNull();
+    expect(T.isPageText(at(T0).note!)).toBe(true);
   });
 
-  it("a refusal's reason is shown", () => {
-    let s = stateWith(fleetWith(renders()));
-    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
-    expect(pagesView(input({ state: s })).controls!.disabled).toBe(true); // pending
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason: "the pages changed less than 10 s ago; try again", version: 1 }), at: T0 });
-    expect(pagesView(input({ state: s })).controls!.refused).toBe("Not shown: the pages changed less than 10 s ago; try again.");
+  it("Clear works while the controls wait, and waits only for an overlay, the connection and a change on its way", () => {
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    const locked = asViewer(stateWith(st));
+    expect(pagesView(input({ state: locked })).controls!.clear.disabled).toBe(false);
+    expect(pagesView(input({ state: asViewer(stateWith(st, "closed")) })).controls!.clear.disabled).toBe(true);
+    const sent = reduce(locked, { type: "intent-sent", intent: { type: "intent", id: "c1", name: "renders_clear", args: {} }, at: T0 });
+    expect(pagesView(input({ state: sent })).controls!.clear.disabled).toBe(true);
+    expect(pagesView(input({ state: asViewer(stateWith(fleetWith(renders()))) })).controls!.clear.disabled).toBe(true);
+  });
+
+  it("a clear does not lock the controls", () => {
+    const s = asViewer(stateWith(fleetWith(renders(), { actions: [acted("renders_clear", T0 - 1000)] })));
+    const c = pagesView(input({ state: s })).controls!;
+    expect(c.disabled).toBe(false);
+    expect(c.note).toBeNull();
+  });
+
+  it("a refused Clear says why while the countdown runs", () => {
+    // a coordinator that still counts a clear toward the intervals
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    let s = asViewer(stateWith(st));
+    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "c1", name: "renders_clear", args: {} }, at: T0 });
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "c1", outcome: "refused", reason: "one change every 30 s", version: 1 }), at: T0 });
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change per visitor every 30 s.");
+  });
+
+  it("the countdown is never longer than the interval", () => {
+    // no clock sample yet, and this browser's clock is behind the coordinator's
+    const s = asViewer(stateWith(fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 + 90_000)] })));
+    expect(pagesView(input({ state: s })).controls!.note).toBe("One change per visitor every 30 s. You can change the pages again in 30 s.");
+  });
+
+  it("another visitor's change that was too recent is said in plain words", () => {
+    const s = stateWith(fleetWith(renders()));
+    expect(pagesView(input({ state: reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 }) })).controls!.disabled).toBe(true); // pending
+    const c = pagesView(input({ state: refusedWith(s, "the pages changed less than 10 s ago; try again") })).controls!;
+    expect(c.refused).toBe("Another visitor just changed the pages. Try again in a few seconds.");
+    expect(T.isPageText(c.refused!)).toBe(true);
+  });
+
+  it("any other refusal's reason is shown", () => {
+    const s = refusedWith(stateWith(fleetWith(renders())), "nothing is set");
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("Not shown: nothing is set.");
+  });
+
+  it("while the countdown shows, a rate limit's refusal adds no second line", () => {
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    for (const reason of ["one change every 30 s", "the pages changed less than 10 s ago; try again"]) {
+      const c = pagesView(input({ state: refusedWith(asViewer(stateWith(st)), reason) })).controls!;
+      expect(c.note).not.toBeNull();
+      expect(c.refused).toBeNull();
+    }
+    // with no countdown of its own to show, the limit is said
+    expect(pagesView(input({ state: refusedWith(stateWith(fleetWith(renders())), "one change every 30 s") })).controls!.refused).toBe("One change per visitor every 30 s.");
   });
 });
 
@@ -589,7 +690,7 @@ describe("review fixes: the view", () => {
     const r = report();
     r.tiles = r.tiles.map((t) => (t.page === "example.com" && t.side === "fcvm" ? { ...t, failed: 2 } : t));
     const t = tile(pagesView(input({ frames: framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: r }) })), "fcvm", "example.com");
-    expect(t.line).toEqual(["VM 40", "100 ms", "2 failed"]);
+    expect([t.time, t.line]).toEqual(["100 ms", ["VM 40", "2 failed"]]);
   });
 
   it("nothing blank: a side with under two levels says so on its curve; a roster with no pages says so", () => {
@@ -638,7 +739,7 @@ describe("review fixes: the view", () => {
     let s = stateWith(fleetWith(renders()));
     s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
     s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason: "one change every 2 s", version: 1 }), at: T0 });
-    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change every 2 s.");
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change per visitor every 2 s.");
   });
 
   it("the table's row labels TEXT.md does not give are listed apart, and the tab title is the mode's title", () => {

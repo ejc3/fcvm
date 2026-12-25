@@ -9,12 +9,12 @@ import { serverNow } from "./clock.ts";
 import { hostNowOf, IMAGE_FAILURES_SAID, linkReach, SIDES, tileKey, type FramesState, type LinkState, type Mark, type Side, type TileImage } from "./pages-frames.ts";
 import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
 import * as T from "./pages-text.ts";
-import { sameViewer, type Renders, type RendersReport, type RendersSide, type RendersTile } from "./protocol.ts";
+import { sameViewer, type Renders, type RendersSide, type RendersTile } from "./protocol.ts";
 import { RENDERS_REFERENCE } from "./renders-reference.gen.ts";
 import type { ClientState } from "./store.ts";
 import { sleepView, verifyView, type SleepView } from "./view.ts";
 
-/** A tile's meter is filled when its side is sooner on the page by more than this (the council's 10 percent). */
+/** A tile's time is filled when its side is sooner on the page by more than this (the council's 10 percent). */
 export const FILLED_PERCENT = 10;
 /**
  * After a back-off a side holds its level this long before it tries one more render in flight
@@ -82,13 +82,13 @@ export interface PageTileView {
   url: string;
   name: string;
   aria: string;
-  meter: string | null;
+  /** How long the last render took: the figure on the tile. */
+  time: string | null;
   /** Its side is sooner on this page by more than FILLED_PERCENT. */
   filled: boolean;
   count: string;
-  ms: string | null;
   failed: string | null;
-  /** The count line as drawn: the count, the last render's time, and the failed count beside it. */
+  /** The count line as drawn: the count, and the failed count beside it. */
   line: string[];
   /** What is happening, when the tile does not show a live image. */
   status: string | null;
@@ -101,6 +101,15 @@ export interface PageTileView {
   /** The image is the last one seen, not live. */
   dim: boolean;
   marks: MarkView[];
+  zoom: ZoomView;
+}
+
+/** A tile zoomed in on: how many VMs (or renders) drew the page so far, and the times of the render whose picture is shown. */
+export interface ZoomView {
+  /** What the control that opens it is called. */
+  aria: string;
+  rows: { label: string; value: string }[];
+  note: string;
 }
 
 export interface SetupItem {
@@ -292,12 +301,6 @@ function curveSide(points: readonly { in_flight: number; renders_per_s: number; 
 
 // ---- pieces -------------------------------------------------------------------------------
 
-function meterOf(r: number): string | null {
-  if (!(r > 0)) return null;
-  if (r >= 1) return T.rate(n1(r));
-  return T.every(n1(1 / r));
-}
-
 /** Each side's mark positions on the strip, stacked in lanes where renders overlap. */
 export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): MarkView[] {
   if (hostNow === null) return [];
@@ -331,12 +334,11 @@ export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): Mar
   return out;
 }
 
-/** For each page, which side is sooner by more than FILLED_PERCENT, from each tile's last render time. */
-function soonerBy(report: RendersReport | null, pages: readonly string[]): Map<string, Side | null> {
+/** For each page, which side is sooner by more than FILLED_PERCENT, from the last render time each tile shows. */
+function soonerBy(lastMs: (side: Side, page: string) => number | null, pages: readonly string[]): Map<string, Side | null> {
   const out = new Map<string, Side | null>();
   for (const p of pages) {
-    const f = report?.tiles.find((t) => t.page === p && t.side === "fcvm")?.last_ms ?? null;
-    const k = report?.tiles.find((t) => t.page === p && t.side === "kitesurf")?.last_ms ?? null;
+    const [f, k] = [lastMs("fcvm", p), lastMs("kitesurf", p)];
     let s: Side | null = null;
     if (f !== null && k !== null && f > 0 && k > 0) {
       const t = 1 + FILLED_PERCENT / 100;
@@ -346,6 +348,25 @@ function soonerBy(report: RendersReport | null, pages: readonly string[]): Map<s
     out.set(p, s);
   }
   return out;
+}
+
+/**
+ * The zoomed tile's figures. The times are of the render whose picture is shown (`drawn`), and are
+ * left out when the page no longer holds them: another render's are not put under it. With no
+ * picture yet, the last render's total (`lastMs`) stands alone.
+ */
+function zoomRows(side: Side, count: string, drawn: Mark | null, lastMs: number | null, otherMs: number | null): ZoomView["rows"] {
+  const rows = [{ label: side === "fcvm" ? T.ZOOM_VM : T.ZOOM_RENDER, value: count }];
+  const ms = (label: string, v: number) => rows.push({ label, value: T.msText(n0(v)) });
+  if (drawn !== null && drawn.restoreMs !== null && drawn.restoreMs > 0) {
+    ms(T.ZOOM_RESTORED, drawn.restoreMs);
+    ms(T.ZOOM_DRAWN, Math.max(0, drawn.ms - drawn.restoreMs));
+  }
+  const total = drawn?.ms ?? lastMs;
+  if (total !== null) ms(T.ZOOM_TOTAL, total);
+  // beside this side's own total only: alone it would read as this picture's
+  if (total !== null && otherMs !== null) ms(T.zoomOther(T.SIDE_NAMES[side === "fcvm" ? "kitesurf" : "fcvm"]), otherMs);
+  return rows;
 }
 
 function stateLine(sd: RendersSide | undefined, hostNow: number | null): string | null {
@@ -406,11 +427,11 @@ function setupOf(side: Side, r: Renders, sd: RendersSide | undefined): SetupItem
   return items;
 }
 
-/** This viewer's latest committed overlay change, by the coordinator's clock. */
+/** This viewer's latest committed change that the interval counts, by the coordinator's clock: a clear is none. */
 function lastChangeAt(s: ClientState): number | null {
   let best: number | null = null;
   for (const a of s.accepted?.actions ?? []) {
-    if (!a.name.startsWith("renders_") || a.outcome === "refused" || !sameViewer(a.viewer, s.you)) continue;
+    if (!a.name.startsWith("renders_") || a.name === "renders_clear" || a.outcome === "refused" || !sameViewer(a.viewer, s.you)) continue;
     if (best === null || a.at > best) best = a.at;
   }
   return best;
@@ -419,7 +440,10 @@ function lastChangeAt(s: ClientState): number | null {
 function controlsOf(s: ClientState, r: Renders, srvNow: number, overlayOn: boolean, current: string | null): ControlsView {
   const pending = s.pending.some((p) => p.intent.name.startsWith("renders_"));
   const last = lastChangeAt(s);
-  const locked = last !== null && srvNow < last + r.change_interval_s * 1000;
+  // How long this viewer's interval still holds the controls: over 0 while it does.
+  // No longer than the interval: before the first clock sample this browser's clock may be behind.
+  const lockedMs = last === null ? 0 : Math.min(r.change_interval_s * 1000, last + r.change_interval_s * 1000 - srvNow);
+  const locked = lockedMs > 0;
   const disabled = s.connection !== "open" || pending || locked;
   const group = (heading: string, names: readonly string[]) => ({
     heading,
@@ -432,20 +456,23 @@ function controlsOf(s: ClientState, r: Renders, srvNow: number, overlayOn: boole
   for (let i = s.notices.length - 1; i >= 0; i--) {
     const n = s.notices[i]!;
     if (n.kind === "refused" && n.intent.startsWith("renders_")) {
-      // The rate limit reads as the limit; any other refusal says why the change was not shown.
-      const limit = /^one change every (\d+) s$/.exec(n.reason ?? "");
-      refused = limit ? T.oneChangeEvery(limit[1]!) : T.notShown(n.reason ?? "refused");
+      // The two rate limits read in plain words, and beside the countdown only for a Clear, which
+      // the countdown does not hold; any other refusal says why the change was not shown.
+      const mine = /^one change every (\d+) s$/.exec(n.reason ?? "");
+      const anyones = /^the pages changed less than \d+ s ago; try again$/.test(n.reason ?? "");
+      if (mine || anyones) refused = locked && n.intent !== "renders_clear" ? null : mine ? T.oneChangeEvery(mine[1]!) : T.JUST_CHANGED;
+      else refused = T.notShown(n.reason ?? "refused");
       break;
     }
   }
   return {
     placeholder: T.PLACEHOLDER,
     add: { label: T.ADD, disabled },
-    clear: { label: T.CLEAR, disabled: disabled || !overlayOn },
+    clear: { label: T.CLEAR, disabled: s.connection !== "open" || pending || !overlayOn },
     maxChars: r.max_overlay_chars,
     groups: [group(T.GROUP_BOTH, r.transforms.both), group(T.GROUP_CHROMIUM, r.transforms.chromium_only)],
     disabled,
-    note: locked ? T.oneChangeEvery(n0(r.change_interval_s)) : null,
+    note: locked ? T.lockedNote(n0(r.change_interval_s), n0(Math.ceil(lockedMs / 1000))) : null,
     refused,
   };
 }
@@ -481,7 +508,6 @@ export function pagesView(inp: PagesInput): PagesView {
   const cut = current === null || asleep || reach === "unreachable" || reach === "none" || (draining && reach !== "open");
   const sleep = st === null ? null : sleepView(st, srvNow, online, s.pending.some((p) => p.intent.name === "wake"));
   const pages = r?.pages ?? [];
-  const sooner = soonerBy(report, pages.map((p) => p.id));
 
   const empty =
     st === null
@@ -494,13 +520,23 @@ export function pagesView(inp: PagesInput): PagesView {
           ? T.NOT_IN_TEXT.noPages
           : null;
 
+  /** How long a tile's last render took: the socket's figure while it is open, else the report's. */
+  const lastMsOf = (side: Side, page: string): number | null =>
+    (fromSocket || reach === "open" ? inp.frames.tiles[tileKey(side, page)]?.ms : undefined) ?? report?.tiles.find((t) => t.page === page && t.side === side)?.last_ms ?? null;
+  const sooner = soonerBy(lastMsOf, pages.map((p) => p.id));
+
   const tileOf = (side: Side, page: { id: string; url: string }): PageTileView => {
     const key = tileKey(side, page.id);
     const rt: RendersTile | undefined = report?.tiles.find((t) => t.page === page.id && t.side === side);
     const fr = fromSocket || reach === "open" ? inp.frames.tiles[key] : undefined;
     const img = inp.images[key];
     const src = img?.loadedSrc ?? null;
-    const lastMs = fr?.ms ?? rt?.last_ms ?? null;
+    const lastMs = lastMsOf(side, page.id);
+    // The render the picture on the tile came from: the page fetches fewer pictures than there are renders.
+    const drawn = img?.loaded ? ([...(fr?.marks ?? [])].reverse().find((m) => m.sha === img.loaded) ?? null) : null;
+    const across: Side = side === "fcvm" ? "kitesurf" : "fcvm";
+    // the time on that side's own tile
+    const otherMs = chromiumOnly ? null : lastMsOf(across, page.id);
     // The host says so of a render that has been out for 2 s.
     const since = reach === "open" ? inp.frames.rendering[key] : undefined;
     const outFor = since !== undefined && hostNow !== null ? Math.floor((hostNow - since) / 1000) : 0;
@@ -521,7 +557,7 @@ export function pagesView(inp: PagesInput): PagesView {
     }
     const done = rt?.done ?? 0;
     const count = side === "fcvm" ? T.vmCount(n0(done)) : T.renderCount(n0(done));
-    const ms = lastMs !== null ? T.msText(n0(lastMs)) : null;
+    const time = lastMs !== null ? T.msText(n0(lastMs)) : null;
     const failed = rt && rt.failed > 0 ? T.failedCount(n0(rt.failed)) : null;
     return {
       key,
@@ -530,12 +566,11 @@ export function pagesView(inp: PagesInput): PagesView {
       url: page.url,
       name: T.tileName(page.id),
       aria: T.tileAria(page.id),
-      meter: rt ? meterOf(rt.renders_per_s) : null,
+      time,
       filled: !chromiumOnly && sooner.get(page.id) === side,
       count,
-      ms,
       failed,
-      line: [count, ...(ms !== null ? [ms] : []), ...(failed !== null ? [failed] : [])],
+      line: [count, ...(failed !== null ? [failed] : [])],
       status,
       clock: tileClock,
       rendering: status === null ? rendering : null,
@@ -543,6 +578,7 @@ export function pagesView(inp: PagesInput): PagesView {
       img: src,
       dim: (status === T.UNREACHABLE || status === NO_VIDEO_TILE) && src !== null,
       marks: fr ? pageMarksOf(fr.marks, hostNowOf(inp.frames, inp.now)) : [],
+      zoom: { aria: T.zoomIn(page.id, T.SIDE_NAMES[side]), rows: zoomRows(side, n0(done), drawn, src === null ? lastMs : null, otherMs), note: side === "fcvm" ? T.ZOOM_FCVM : T.ZOOM_KITESURF },
     };
   };
 
@@ -588,7 +624,7 @@ export function pagesView(inp: PagesInput): PagesView {
     around: [f ? T.microVms(n0(f.done + f.failed)) : null, k && k.engines !== null ? T.engines(n0(k.engines)) : null],
     failed: f && k ? T.failedLine(...failedTotal(f), ...failedTotal(k)) : null,
     curve: f && k ? { caption: T.CURVE_CAPTION, sides: [curveSide(f.search.curve), curveSide(k.search.curve)] } : null,
-    legend: [T.legendFilled(String(FILLED_PERCENT)), T.LEGEND_STRIP],
+    legend: [T.LEGEND_TIME, T.legendFilled(String(FILLED_PERCENT)), T.LEGEND_STRIP],
   };
 
   const label = (name: string | null) => (name === null ? null : (T.TRANSFORM_LABELS[name] ?? null));
