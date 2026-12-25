@@ -6170,6 +6170,29 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(detail["secondsMeasured"], self.WINDOW)
         self.assertEqual((detail["readyP50Ms"], detail["readyP90Ms"]), (10.0, 10.0))
 
+    def test_the_rate_probe_selects_ping_on_a_host_that_starts_in_show(self):
+        # The host's default board is Show, where only the tiles a scene changes start VMs: the
+        # rate is Ping's, so the probe asks for Ping itself. A host already in Ping ignores it.
+        show, ping = self.stream(20), self.stream(1100)
+
+        class Host:
+            def __init__(self):
+                self.frames, self.sent = list(show), []
+            def send(self, message):
+                self.sent.append(message)
+                if message == {"type": "mode", "mode": "ping"}:
+                    self.frames = list(ping)
+            def message(self, deadline):
+                if not self.frames:
+                    raise TimeoutError()
+                return self.frames.pop(0)
+
+        host = Host()
+        detail = smoke.prove_starts_rate(host, time.monotonic() + 60, smoke.Probe("starts", "starts-host", "v4"),
+                                         warm=self.WARM, seconds=self.WINDOW)
+        self.assertEqual(detail["meanPerS"], 1100)
+        self.assertIn({"type": "mode", "mode": "ping"}, host.sent)
+
     def test_ready_times_come_from_the_window_only(self):
         # A slow second in the warm-up does not show; two slow seconds of five in the window set p90.
         detail, _, error = self.prove(self.stream(1100, ready={1: 90_000}))

@@ -1351,7 +1351,8 @@ STARTS_RATE_HANG_SECONDS = STARTS_WARM_SECONDS + STARTS_WINDOW_SECONDS + 120
 
 def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, seconds=STARTS_WINDOW_SECONDS,
                       least=STARTS_LEAST_PER_SECOND):
-    """A Starts socket's rate: its keyframe and a sync round trip, then `seconds` consecutive second
+    """A Starts socket's rate. The board starts in Show, where only changed tiles start VMs, so the
+    probe selects Ping, the mode the rate is for. Then: its keyframe and a sync round trip, then `seconds` consecutive second
     summaries after `warm` of them. The receipts are counted from the tick records themselves, each in
     the second its pong came back (as the server buckets them), and the summaries must say what was
     counted. The mean must reach `least` a second and every start in the window must be verified.
@@ -1383,6 +1384,7 @@ def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, sec
                 raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
             if not saw_keyframe:
                 saw_keyframe = True
+                connection.send({"type": "mode", "mode": "ping"})
                 connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
                 probe.step = "starts rate"
         elif frame_type == 0:  # FRAME_TICK
