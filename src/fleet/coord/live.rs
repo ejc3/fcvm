@@ -790,6 +790,9 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let mut machines = app.handle.machines.subscribe();
     machines.mark_changed();
     let away = hidden.clone();
+    // Rung when a hidden page is shown again: it missed what changed meanwhile.
+    let shown = Arc::new(tokio::sync::Notify::new());
+    let back = shown.clone();
     let writer = tokio::spawn(async move {
         let mut sent: Option<u64> = None;
         let mut status_sent = 0u64;
@@ -845,6 +848,14 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                         }
                     }
                     status_sent = set.seq;
+                }
+                _ = back.notified() => {
+                    let latest = machines.borrow_and_update().clone();
+                    if let Some(text) = latest {
+                        if sink.send(Message::Text(text.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
                 }
                 changed = machines.changed() => {
                     if changed.is_err() {
@@ -972,7 +983,9 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                 starts,
             }) => {
                 wants_minecraft.store(minecraft, Ordering::Relaxed);
-                hidden.store(!visible, Ordering::Relaxed);
+                if hidden.swap(!visible, Ordering::Relaxed) && visible {
+                    shown.notify_one();
+                }
                 if !verified.load(Ordering::SeqCst) {
                     before_join = Some((visible, starts));
                 } else {

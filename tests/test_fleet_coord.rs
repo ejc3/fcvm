@@ -2318,6 +2318,56 @@ async fn machines(page: &mut Viewer, f: impl Fn(&Value) -> bool) -> Value {
         .expect("a machines message within 120 s")
 }
 
+/// A hidden page is sent no machines message; shown again, it is sent what there is then, not
+/// left with the hosts it last heard of.
+#[tokio::test]
+async fn a_page_hidden_while_a_host_goes_is_told_when_it_is_shown() {
+    let (url, handle) = coordinator(allow_all()).await;
+    let agent = FakeAgent::connect_hello(&handle, bare_hello("host-a"));
+    let mut hidden = Viewer::connect(&url).await;
+    let mut shown = Viewer::connect(&url).await;
+    agent
+        .to_coord
+        .send(AgentMsg::Health(fleet_core::protocol::HealthReport {
+            id: fleet_core::machine::REPORT_ID.into(),
+            fps: 0.0,
+            gpu: Value::Null,
+            budget_fit: None,
+            t: None,
+            render_ms_max: None,
+            budget_every_pixel: None,
+            boot_id: None,
+            minecraft: None,
+            machine: Some(fleet_core::machine::MachineReport {
+                cpus: Some(64),
+                ..Default::default()
+            }),
+            vm_stats: None,
+        }))
+        .unwrap();
+    let there = |m: &Value| m["hosts"] != json!([]);
+    machines(&mut hidden, there).await;
+    machines(&mut shown, there).await;
+    hidden
+        .send(json!({"type": "visibility", "visible": false}))
+        .await;
+    hidden
+        .intent("after-hide", "no_such_intent", json!({}))
+        .await;
+    hidden.receipt("after-hide").await;
+    drop(agent);
+    machines(&mut shown, |m| m["hosts"] == json!([])).await;
+    // Two round trips, in which the hidden page's writer takes the change it does not send.
+    for id in ["first", "second"] {
+        hidden.intent(id, "no_such_intent", json!({})).await;
+        hidden.receipt(id).await;
+    }
+    hidden
+        .send(json!({"type": "visibility", "visible": true}))
+        .await;
+    machines(&mut hidden, |m| m["hosts"] == json!([])).await;
+}
+
 #[tokio::test]
 async fn a_machine_report_reaches_a_page_and_leaves_with_its_agent() {
     let (url, handle) = coordinator(allow_all()).await;
