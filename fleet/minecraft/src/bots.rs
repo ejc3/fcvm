@@ -257,7 +257,7 @@ const NEAR_REACH: i32 = 6;
 /// The least time between two blocks placed or broken by one bot. A host runs 128 servers on
 /// a fixed CPU budget: this holds a bot to no more blocks a minute than walls and towers of one
 /// wool took (docs/fleet/minecraft.md).
-const BLOCK_MS: u64 = 900;
+const BLOCK_MS: u64 = 2_000;
 /// An op refused this many times is left out.
 const TRIES: u32 = 3;
 

@@ -671,8 +671,13 @@ fn lay_out(design: &Design, turn: u64, lot: &mut Lot, ops: &mut Vec<Op>) -> Opti
     let mut stand = ops.last().map(|o| o.stand);
     let mut last = stand.unwrap_or((rect.x0, rect.z0));
     let mut there = std::collections::HashSet::new();
+    // Where the next block has to go: the wheat on farmland just laid.
+    let mut sow: Option<(i32, i32, i32)> = None;
     while !parts.is_empty() {
-        let k = parts.iter().map(|p| p.0.1).min()?;
+        let k = match sow {
+            Some(at) => at.1,
+            None => parts.iter().map(|p| p.0.1).min()?,
+        };
         let support = |&((x, y, z), _, replace): &((i32, i32, i32), Block, bool)| {
             let below = replace
                 || lot.ground.get(&(x, z)).is_some_and(|g| y - 1 <= g.0)
@@ -690,7 +695,7 @@ fn lay_out(design: &Design, turn: u64, lot: &mut Lot, ops: &mut Vec<Op>) -> Opti
         let (i, face) = parts
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.0.1 == k)
+            .filter(|(_, p)| p.0.1 == k && sow.is_none_or(|at| p.0 == at))
             .filter_map(|(i, p)| support(p).map(|f| (i, f)))
             .min_by_key(|&(i, _)| {
                 let at = parts[i].0;
@@ -713,6 +718,7 @@ fn lay_out(design: &Design, turn: u64, lot: &mut Lot, ops: &mut Vec<Op>) -> Opti
         });
         lot.built.push((at, block, was));
         there.insert(at);
+        sow = (block == Block::Farmland).then(|| (at.0, at.1 + 1, at.2));
         stand = Some(s);
         last = (at.0, at.2);
     }
@@ -1545,6 +1551,43 @@ mod tests {
             // from further off, onto the ring first
             assert_eq!(route(rect, (0, 0), (ring.x0, ring.z1)), (ring.x0, ring.z0));
         }
+    }
+
+    #[test]
+    fn wheat_is_sown_as_soon_as_its_farmland_is_laid() {
+        // Bare farmland with no water by it turns back to dirt, and then takes no seed.
+        let g = terrain(3, 128, 0, 0);
+        let mut sown = 0;
+        for seed in 0..60 {
+            let Some(job) = Village::default().plan(&g, (64, 64), 0, seed, 128) else {
+                continue;
+            };
+            for (i, op) in job.ops.iter().enumerate() {
+                if matches!(
+                    op.work,
+                    Work::Place {
+                        block: Block::Farmland,
+                        ..
+                    }
+                ) {
+                    let next = job.ops[i + 1];
+                    assert_eq!(
+                        next.at,
+                        (op.at.0, op.at.1 + 1, op.at.2),
+                        "seed {seed} op {i}"
+                    );
+                    assert!(matches!(
+                        next.work,
+                        Work::Place {
+                            block: Block::Wheat,
+                            ..
+                        }
+                    ));
+                    sown += 1;
+                }
+            }
+        }
+        assert!(sown >= 24, "{sown} farm cells planned");
     }
 
     #[test]
