@@ -3,12 +3,13 @@
 //! (`village`), and the first of them is the one a viewer drives when they take the tile over.
 //! Their shared view of the world is what the map is read from.
 
+use crate::builder::{Builder, Doing, Eyes, Plans, Step};
 use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
 use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
 use crate::plan;
 use crate::tile::{Player, Tile, unix_ms};
-use crate::village::{self, Block, Face, Job, Op, Village, Work};
+use crate::village::{self, Block, Face, Op, Rect, Work};
 use azalea::block::BlockState;
 use azalea::core::direction::Direction;
 use azalea::inventory::ItemStack;
@@ -171,6 +172,7 @@ fn item_of(block: Block) -> ItemKind {
         Block::Dirt => ItemKind::Dirt,
         Block::Sand => ItemKind::Sand,
         Block::Snow => ItemKind::SnowBlock,
+        Block::SnowLayer => ItemKind::Snow,
         Block::Moss => ItemKind::MossBlock,
         Block::Podzol => ItemKind::Podzol,
         Block::Wool(n) => match COLORS[n % COLORS.len()] {
@@ -186,15 +188,6 @@ fn item_of(block: Block) -> ItemKind {
     }
 }
 
-/// A job and how far a bot is through it.
-#[derive(Debug, Clone)]
-struct Doing {
-    job: Job,
-    at: usize,
-    /// Whether the job has been gone over again for what did not take.
-    again: bool,
-}
-
 /// What a bot that nobody drives is doing.
 #[derive(Debug, Clone)]
 enum Pilot {
@@ -208,17 +201,8 @@ enum Pilot {
     /// In the water: swimming straight for a dry column (up, and forward) until it stands on
     /// land or the time runs out.
     Swim { x: i32, z: i32, until: u64 },
-    /// Building: the job's ops, one at a time.
-    Build {
-        doing: Doing,
-        /// Walking to the op's standing column until this time; 0 when it stands there.
-        walk_until: u64,
-        /// The pathfinder was asked to get there.
-        pathed: bool,
-        /// Times this op was tried.
-        tries: u32,
-        next: u64,
-    },
+    /// Building: the job's ops, one at a time (`builder`).
+    Build(Builder),
     /// Standing until `until`. `near`: the next build or walk is close by (a bot just restored
     /// or forked builds at once, so a copy and its source differ within seconds).
     Idle { until: u64, near: bool },
@@ -229,24 +213,8 @@ impl Pilot {
     fn doing(&self) -> Option<Doing> {
         match self {
             Pilot::Walk { doing, .. } => doing.clone(),
-            Pilot::Build { doing, .. } => Some(doing.clone()),
+            Pilot::Build(b) => Some(b.doing.clone()),
             _ => None,
-        }
-    }
-}
-
-/// What the bots have built, and the job each has put down (reseeded, or driven).
-#[derive(Default)]
-struct Plans {
-    village: Village,
-    put_down: Vec<Option<Doing>>,
-}
-
-impl Plans {
-    /// Bot `n` stops what it is doing until it next looks for work.
-    fn put_down(&mut self, n: usize, p: &Pilot) {
-        if let Some(d) = p.doing() {
-            self.put_down[n] = Some(d);
         }
     }
 }
@@ -254,13 +222,6 @@ impl Plans {
 /// How far a walk goes: across the map, or a few columns for a bot that has just been reseeded.
 const WALK_REACH: i32 = 28;
 const NEAR_REACH: i32 = 6;
-/// The least time between two blocks placed or broken by one bot. A host runs 128 servers on
-/// a fixed CPU budget: this holds a bot to no more blocks a minute than walls and towers of one
-/// wool took (docs/fleet/minecraft.md).
-const BLOCK_MS: u64 = 2_300;
-/// An op refused this many times is left out.
-const TRIES: u32 = 3;
-
 /// What the bots' choices are reseeded on: a new session (the bots joined again) or a new scene
 /// (the agent posted this tile's own name and generation, as it does to a fork's copy).
 fn reseed_key(tile: &Tile) -> (u64, u64, String) {
@@ -297,10 +258,7 @@ pub async fn control(tile: Arc<Tile>) {
         tile.cfg.bots
     ];
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed(&tile));
-    let mut plans = Plans {
-        put_down: vec![None; tile.cfg.bots],
-        ..Plans::default()
-    };
+    let mut plans = Plans::new(tile.cfg.bots);
     // Choices are reseeded on each new session and each new scene: a restore keeps the bots
     // connected (their loopback connections survive it), so the scene the agent posts to the
     // copy, with its own name and generation, is what tells a fork from its source.
@@ -316,8 +274,9 @@ pub async fn control(tile: Arc<Tile>) {
         if s != session {
             session = s;
             rng = rand::rngs::StdRng::seed_from_u64(seed(&tile));
+            plans.reseeded();
             pilots.iter_mut().enumerate().for_each(|(n, p)| {
-                plans.put_down(n, p);
+                plans.put_down(n, p.doing());
                 *p = Pilot::Idle {
                     until: now + 300,
                     near: true,
@@ -350,7 +309,7 @@ pub async fn control(tile: Arc<Tile>) {
             if driven {
                 drive_bot(&tile, bot, now);
                 reach_tick(&tile, bot, now);
-                plans.put_down(n, &pilots[n]);
+                plans.put_down(n, pilots[n].doing());
                 pilots[n] = Pilot::Idle {
                     until: now + 2_000,
                     near: false,
@@ -578,7 +537,7 @@ fn column(
         y -= 1;
     };
     let top = Cell::new(material, y);
-    if !palette::is_cover(material) {
+    if !covers(name, material) {
         return Some((top, top, name, y));
     }
     if let Some((was, ground)) = prev
@@ -595,15 +554,22 @@ fn column(
             break;
         };
         if !s.is_air() {
-            let m = palette::material(block_name(s));
+            let name = block_name(s);
+            let m = palette::material(name);
             ground = Cell::new(m, below);
-            if !palette::is_cover(m) {
+            if !covers(name, m) {
                 break;
             }
         }
         below -= 1;
     }
     Some((top, ground, name, y))
+}
+
+/// Whether a column's ground is under this block: what `palette::is_cover` says, and a layer of
+/// snow (a block of it is ground; the two share a material).
+fn covers(name: &str, material: u8) -> bool {
+    palette::is_cover(material) || name == "minecraft:snow"
 }
 
 fn block_name(s: azalea::block::BlockState) -> &'static str {
@@ -670,31 +636,10 @@ fn fly(
                 };
                 return;
             }
-            // The next job: just reseeded, a small one close by if there is room for one; then
-            // what was put down; then a new one, anywhere on the map.
+            // The next job (`Plans::next_job`).
             if !wet {
-                let reach = if short {
-                    NEAR_REACH
-                } else {
-                    region.w.max(region.h) as i32
-                };
-                let fresh = |plans: &mut Plans, seed| {
-                    plans
-                        .village
-                        .plan(grid, (x, z), n, seed, reach)
-                        .map(|job| Doing {
-                            job,
-                            at: 0,
-                            again: false,
-                        })
-                };
-                let doing = if short {
-                    fresh(plans, rng.random()).or_else(|| plans.put_down[n].take())
-                } else {
-                    plans.put_down[n]
-                        .take()
-                        .or_else(|| fresh(plans, rng.random()))
-                };
+                let reach = region.w.max(region.h) as i32;
+                let doing = plans.next_job(grid, (x, z), n, rng.random(), short, reach, now);
                 if let Some(doing) = doing {
                     *p = start(bot, doing, (x, z), now);
                     return;
@@ -768,10 +713,10 @@ fn fly(
                     .is_some_and(|g| plan::land(g, bx, bz).is_some())
             });
             *p = match doing {
-                Some(doing) if dry => build(doing, now + 300),
+                Some(doing) if dry => Pilot::Build(Builder::new(doing, now + 300)),
                 // The walk ended in the water or on a tree: go on to dry ground at once.
                 doing => {
-                    plans.put_down[n] = doing.or(plans.put_down[n].take());
+                    plans.put_down(n, doing);
                     Pilot::Idle {
                         until: now + if dry { 500 } else { 0 },
                         near: false,
@@ -779,121 +724,76 @@ fn fly(
                 }
             };
         }
-        Pilot::Build {
-            mut doing,
-            mut walk_until,
-            mut pathed,
-            mut tries,
-            next,
-        } => {
+        Pilot::Build(mut b) => {
             let Ok(world) = bot.world() else { return };
-            // Past what needs nothing done.
-            {
+            let step = {
                 let world = world.read();
-                while let Some(op) = doing.job.ops.get(doing.at) {
-                    let Some(there) = block_at(&world, op.at) else {
-                        return;
+                b.step(now, &Sight { bot, world: &world })
+            };
+            let rect = b.doing.job.rect;
+            *p = Pilot::Build(b);
+            match step {
+                Step::Wait => {}
+                Step::Halt => halt(bot),
+                Step::Straight(to) => walk_round(tile, bot, rect, to),
+                Step::Path((x, z)) => {
+                    halt(bot);
+                    goto(bot, x, z);
+                }
+                Step::Place(op) => act(bot, op),
+                Step::Break(at) => {
+                    let at = BlockPos::new(at.0, at.1, at.2);
+                    bot.look_at(at.center());
+                    bot.start_mining(at);
+                }
+                Step::Finish(plot) => {
+                    halt(bot);
+                    plans.village.finished(plot);
+                    *p = Pilot::Idle {
+                        until: now + rng.random_range(500..2_500),
+                        near: false,
                     };
-                    if !doing.job.done(doing.at, there) {
-                        break;
-                    }
-                    (doing.at, tries, walk_until, pathed) = (doing.at + 1, 0, 0, false);
-                }
-                if doing.at == doing.job.ops.len() {
-                    let missed = (0..doing.at).any(|i| {
-                        block_at(&world, doing.job.ops[i].at)
-                            .is_some_and(|there| !doing.job.done(i, there))
-                    });
-                    if missed && !doing.again {
-                        (doing.at, doing.again) = (0, true);
-                        *p = build(doing, now);
-                    } else {
-                        plans.village.finished(doing.job.plot);
-                        *p = Pilot::Idle {
-                            until: now + rng.random_range(500..2_500),
-                            near: false,
-                        };
-                    }
-                    return;
                 }
             }
-            let op = doing.job.ops[doing.at];
-            let leave_out = |mut doing: Doing| {
-                doing.at += 1;
-                build(doing, now)
-            };
-            // Walk to the standing column first: round the build, a few steps over level
-            // ground. The pathfinder is for the long walk: a search for every block took 7%
-            // more CPU at 256 servers, and it shares the guest's one CPU with the server.
-            if !near(bot, op.stand.0, op.stand.1, 0.35) {
-                if walk_until == 0 {
-                    walk_until = now + 6_000;
-                }
-                if now >= walk_until {
-                    bot.walk(WalkDirection::None);
-                    let _ = bot.set_jumping(false);
-                    if pathed {
-                        bot.stop_pathfinding();
-                        *p = leave_out(doing);
-                        return;
-                    }
-                    goto(bot, op.stand.0, op.stand.1);
-                    (pathed, walk_until) = (true, now + 15_000);
-                } else if !pathed || bot.is_goto_target_reached() {
-                    bot.stop_pathfinding();
-                    let Some(from) = column_of(bot) else { return };
-                    let (x, z) = village::route(doing.job.rect, from, op.stand);
-                    step_toward(tile, bot, x, z);
-                }
-                *p = Pilot::Build {
-                    doing,
-                    walk_until,
-                    pathed,
-                    tries,
-                    next,
-                };
-                return;
-            }
-            if walk_until != 0 {
-                bot.stop_pathfinding();
-                bot.walk(WalkDirection::None);
-                let _ = bot.set_jumping(false);
-                (walk_until, pathed) = (0, false);
-            }
-            let mut next = next;
-            if now >= next {
-                if tries >= TRIES {
-                    *p = leave_out(doing);
-                    return;
-                }
-                let in_the_way = block_at(&world.read(), op.at).is_some_and(|b| op.blocked_by(b));
-                if in_the_way {
-                    bot.start_mining(BlockPos::new(op.at.0, op.at.1, op.at.2));
-                } else {
-                    act(bot, op);
-                }
-                (tries, next) = (tries + 1, now + BLOCK_MS);
-            }
-            *p = Pilot::Build {
-                doing,
-                walk_until,
-                pathed,
-                tries,
-                next,
-            };
         }
     }
 }
 
-/// A job from its op `doing.at`, the next block not before `next`.
-fn build(doing: Doing, next: u64) -> Pilot {
-    Pilot::Build {
-        doing,
-        walk_until: 0,
-        pathed: false,
-        tries: 0,
-        next,
+/// The bot's view of the world, for `builder`.
+struct Sight<'a> {
+    bot: &'a Client,
+    world: &'a azalea::world::World,
+}
+
+impl Eyes for Sight<'_> {
+    fn there(&self, at: (i32, i32, i32)) -> Option<Option<&str>> {
+        block_at(self.world, at)
     }
+
+    fn stands_at(&self, (x, z): (i32, i32)) -> bool {
+        near(self.bot, x, z, 0.35)
+    }
+
+    fn columns_off(&self, (x, z): (i32, i32)) -> i32 {
+        column_of(self.bot).map_or(i32::MAX, |(bx, bz)| (bx - x).abs().max((bz - z).abs()))
+    }
+
+    fn path_done(&self) -> bool {
+        self.bot.is_goto_target_reached()
+    }
+}
+
+fn halt(bot: &Client) {
+    bot.stop_pathfinding();
+    bot.walk(WalkDirection::None);
+    let _ = bot.set_jumping(false);
+}
+
+fn walk_round(tile: &Tile, bot: &Client, rect: Rect, to: (i32, i32)) {
+    bot.stop_pathfinding();
+    let Some(from) = column_of(bot) else { return };
+    let (x, z) = village::route(rect, from, to);
+    step_toward(tile, bot, x, z);
 }
 
 /// Start on a job from column `from`: walk there first when its first block is further off than
@@ -909,7 +809,7 @@ fn start(bot: &Client, doing: Doing, from: (i32, i32), now: u64) -> Pilot {
                 doing: Some(doing),
             }
         }
-        _ => build(doing, now + 300),
+        _ => Pilot::Build(Builder::new(doing, now + 300)),
     }
 }
 
@@ -948,10 +848,8 @@ fn name_there(s: azalea::block::BlockState) -> &'static str {
 /// Break the op's block, or place its block against the face the op names. The server checks
 /// that the block clicked is in reach, not that it can be seen, so the click is sent as it is.
 fn act(bot: &Client, op: Op) {
-    let at = BlockPos::new(op.at.0, op.at.1, op.at.2);
-    bot.look_at(at.center());
+    bot.look_at(BlockPos::new(op.at.0, op.at.1, op.at.2).center());
     let Work::Place { block, face } = op.work else {
-        bot.start_mining(at);
         return;
     };
     let Some((x, y, z)) = op.support() else {
@@ -1129,6 +1027,7 @@ mod tests {
             (BlockKind::Dirt, Block::Dirt),
             (BlockKind::Sand, Block::Sand),
             (BlockKind::SnowBlock, Block::Snow),
+            (BlockKind::Snow, Block::SnowLayer),
             (BlockKind::MossBlock, Block::Moss),
             (BlockKind::Podzol, Block::Podzol),
             (BlockKind::RedWool, Block::Wool(0)),
@@ -1416,6 +1315,20 @@ mod tests {
         d.server_said(pos, BlockState::AIR);
         let new = whole_map(&world);
         assert_eq!(told(&mut d, &world, &new, 200), [(1, Outcome::Changed)]);
+    }
+
+    #[test]
+    fn a_layer_of_snow_covers_the_ground_and_a_block_of_it_is_ground() {
+        let (world, _chunk) = grove();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(BlockPos::new(x, 70, z), BlockState::AIR);
+            }
+        }
+        world.set_block_state(BlockPos::new(1, 65, 1), BlockKind::Snow.into());
+        world.set_block_state(BlockPos::new(2, 65, 2), BlockKind::SnowBlock.into());
+        let ground = |x| column(&world, x, x, None).unwrap().1.height as i32 - 64;
+        assert_eq!((ground(1), ground(2)), (64, 65));
     }
 
     /// A block placed under leaves leaves the column's top as it was, and the map kept its ground

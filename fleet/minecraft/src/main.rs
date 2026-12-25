@@ -7,6 +7,7 @@
 
 mod admit;
 mod bots;
+mod builder;
 mod drive;
 mod map;
 mod palette;

@@ -32,6 +32,8 @@ pub enum Block {
     Moss,
     Podzol,
     /// By bot number.
+    /// One layer of fallen snow.
+    SnowLayer,
     Wool(usize),
 }
 
@@ -57,6 +59,7 @@ impl Block {
             Block::Dirt => "dirt",
             Block::Sand => "sand",
             Block::Snow => "snow_block",
+            Block::SnowLayer => "snow",
             Block::Moss => "moss_block",
             Block::Podzol => "podzol",
             Block::Wool(n) => return format!("{}_wool", COLORS[n % COLORS.len()]),
@@ -251,6 +254,10 @@ pub fn route(rect: Rect, from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
 /// A search no wider than this is a bot just restored or forked: it takes a small build close
 /// by and takes nothing down.
 pub const NEAR: i32 = 8;
+/// How far a bot just reseeded looks for room for something small of its own.
+const OWN_REACH: i32 = 24;
+/// Lots a village may hold over [`MAX_PLOTS`], taken by those builds.
+pub const SPARE_PLOTS: usize = 6;
 /// How far a site's middle is moved from where the bot stands, so builds do not fill one side.
 const JITTER: i32 = 10;
 
@@ -527,14 +534,23 @@ fn natural(material: u8) -> Option<Block> {
     .map(|(_, b)| b)
 }
 
-/// A column's ground: the y of its top block and what that is, under a tuft or a flower.
-type Surface = (i32, Block);
+/// A column's ground: the y of its top block, what that is, under a tuft, a flower or a layer
+/// of snow, and whether that layer is there.
+type Surface = (i32, Block, bool);
 
 fn surface(grid: &Grid, x: i32, z: i32) -> Option<Surface> {
     let (top, ground) = grid.at(x, z)?;
-    let under = top.material == palette::index("plant") || top.material == palette::index("flower");
+    // The map's ground is under a layer of snow, and is a block of snow itself (`bots.rs`).
+    let snowy = top.material == palette::index("snow") && ground.height < top.height;
+    let under = snowy
+        || top.material == palette::index("plant")
+        || top.material == palette::index("flower");
     let c = if under { ground } else { top };
-    Some((c.height as i32 - 64, natural(c.material)?))
+    // A height held at the top of its byte may be any height above.
+    if c.height == u8::MAX {
+        return None;
+    }
+    Some((c.height as i32 - 64, natural(c.material)?, snowy))
 }
 
 /// No build comes within two columns of this: water, lava, a tree, or a column not read yet.
@@ -620,6 +636,9 @@ pub struct Village {
     /// Oldest build first.
     lots: Vec<Lot>,
     next_id: u32,
+    /// Searches for free land made.
+    #[cfg(test)]
+    pub searches: u32,
 }
 
 /// The column of the ring round `rect` that a bot places `at` from: `from` while it reaches,
@@ -631,7 +650,7 @@ fn stand_for(
     from: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     let reaches = |s: (i32, i32)| {
-        ground.get(&s).is_some_and(|&(y, _)| {
+        ground.get(&s).is_some_and(|&(y, ..)| {
             let (dx, dz) = ((s.0 - at.0) as f64, (s.1 - at.2) as f64);
             // eyes 1.62 over the top of the block stood on, to the block's middle
             let dy = at.1 as f64 + 0.5 - (y as f64 + 2.62);
@@ -760,6 +779,22 @@ fn take_down(lot: &Lot) -> Option<Vec<Op>> {
             });
         }
     }
+    // The snow that lay there.
+    let rect = lot.rect;
+    for (&(x, z), &(y, _, snowy)) in &lot.ground {
+        if snowy && rect.contains(x, z) {
+            let at = (x, y + 1, z);
+            let stand = stand_for(rect, &lot.ground, at, ops.last().map(|o| o.stand))?;
+            ops.push(Op {
+                at,
+                work: Work::Place {
+                    block: Block::SnowLayer,
+                    face: Face::Up,
+                },
+                stand,
+            });
+        }
+    }
     Some(ops)
 }
 
@@ -783,14 +818,45 @@ impl Village {
         let mut rng = Rng(seed);
         let near = reach <= NEAR;
         if self.lots.len() < MAX_PLOTS
-            && let Some(job) = self.found(grid, from, bot, &mut rng, reach)
+            && let Some(job) = self.found(grid, from, bot, &mut rng, reach, near)
         {
             return Some(job);
         }
         if near {
             return None;
         }
-        self.rebuild(bot, &mut rng)
+        let oldest = self.lots.iter().position(|l| l.done)?;
+        self.rebuild(oldest, bot, &mut rng)
+    }
+
+    /// Something of a bot's own, started at once: a small build on free land near it, or, with
+    /// no room, one of the finished builds near it redone, not the oldest, which is the one
+    /// any other copy of this tile takes down next.
+    pub fn own(&mut self, grid: &Grid, from: (i32, i32), bot: usize, seed: u64) -> Option<Job> {
+        let mut rng = Rng(seed);
+        if self.lots.len() < MAX_PLOTS + SPARE_PLOTS
+            && let Some(job) = self.found(grid, from, bot, &mut rng, OWN_REACH, true)
+        {
+            return Some(job);
+        }
+        let mut done: Vec<usize> = (0..self.lots.len())
+            .filter(|&i| self.lots[i].done)
+            .collect();
+        if done.len() > 1 {
+            done.remove(0);
+        }
+        done.sort_by_key(|&i| {
+            let r = self.lots[i].rect;
+            (r.x0 - from.0).abs() + (r.z0 - from.1).abs()
+        });
+        done.truncate(3);
+        let at = *done.get(rng.below(done.len().max(1) as u64) as usize)?;
+        self.rebuild(at, bot, &mut rng)
+    }
+
+    /// The lots, and those finished: what a search's answer turns on besides the map.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.lots.len(), self.lots.iter().filter(|l| l.done).count())
     }
 
     /// The job's build is done: it may be taken down later.
@@ -798,6 +864,11 @@ impl Village {
         if let Some(l) = self.lots.iter_mut().find(|l| l.id == plot) {
             l.done = true;
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_done(&self, plot: u32) -> bool {
+        self.lots.iter().any(|l| l.id == plot && l.done)
     }
 
     #[cfg(test)]
@@ -813,8 +884,12 @@ impl Village {
         bot: usize,
         rng: &mut Rng,
         reach: i32,
+        near: bool,
     ) -> Option<Job> {
-        let near = reach <= NEAR;
+        #[cfg(test)]
+        {
+            self.searches += 1;
+        }
         let kinds: &[(Kind, u64)] = if near {
             &[
                 (Kind::Fence, 35),
@@ -954,9 +1029,8 @@ impl Village {
         Some(job)
     }
 
-    /// Take down the oldest finished build and put another of its size there.
-    fn rebuild(&mut self, bot: usize, rng: &mut Rng) -> Option<Job> {
-        let at = self.lots.iter().position(|l| l.done)?;
+    /// Take down the finished build of lot `at` and put another of its size there.
+    fn rebuild(&mut self, at: usize, bot: usize, rng: &mut Rng) -> Option<Job> {
         let old = &self.lots[at];
         let (w, d) = (old.rect.x1 - old.rect.x0 + 1, old.rect.z1 - old.rect.z0 + 1);
         let down = take_down(old)?;
@@ -1506,6 +1580,67 @@ mod tests {
         assert!(!place.blocked_by(Some("cobblestone")));
         let dig = op(Work::Dig { was: Block::Grass });
         assert!(!dig.blocked_by(Some("grass_block")));
+    }
+
+    /// A column read as 255 may be any height above it: a peak looked level.
+    #[test]
+    fn nothing_is_built_where_the_height_is_held_at_its_top() {
+        let mut g = terrain(1, 64, 0, 0);
+        for c in g.cells.iter_mut().chain(g.ground.iter_mut()) {
+            *c = Cell::new(palette::index("grass"), 200);
+        }
+        let mut v = Village::default();
+        for seed in 0..20 {
+            assert!(v.plan(&g, (16, 64), 0, seed, 64).is_none(), "seed {seed}");
+        }
+    }
+
+    /// Grass at y 70 with a layer of snow on it, everywhere.
+    fn snowfield(side: i32) -> Grid {
+        let mut g = terrain(1, side, 0, 0);
+        g.cells.fill(Cell::new(palette::index("snow"), 71));
+        g.ground.fill(Cell::new(palette::index("grass"), 70));
+        g
+    }
+
+    #[test]
+    fn a_layer_of_snow_is_not_ground_and_is_put_back() {
+        let g = snowfield(14);
+        let mut v = Village::default();
+        // on the ground under the snow, not on the snow
+        for seed in 0..10 {
+            let job = Village::default().plan(&g, (-9, 39), 0, seed, 16).unwrap();
+            let lowest = job.ops.iter().map(|o| o.at.1).min().unwrap();
+            assert!(lowest <= 71, "seed {seed}: {lowest}");
+        }
+        let job = v.plan(&g, (-9, 39), 0, 3, 16).unwrap();
+        v.finished(job.plot);
+        let again = loop {
+            let next = v.plan(&g, (-9, 39), 0, 4, 16).unwrap();
+            if next.plot == job.plot {
+                break next;
+            }
+            v.finished(next.plot);
+        };
+        let restored: HashSet<(i32, i32)> = again
+            .ops
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.work,
+                    Work::Place {
+                        block: Block::SnowLayer,
+                        ..
+                    }
+                ) && o.at.1 == 71
+            })
+            .map(|o| (o.at.0, o.at.2))
+            .collect();
+        for x in job.rect.x0..=job.rect.x1 {
+            for z in job.rect.z0..=job.rect.z1 {
+                assert!(restored.contains(&(x, z)), "no snow put back at {x} {z}");
+            }
+        }
     }
 
     #[test]

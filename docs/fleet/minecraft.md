@@ -91,14 +91,18 @@ fcvm's lockfile.
   ground), stays two columns clear of water, trees and other builds, and is raised from the
   ground up, each block against one that is there, from a column outside its footprint and
   within reach, so no bot stands inside a wall. A block the server refuses is tried three times
-  and then left, and the job is gone over once more at its end. A tile keeps at most 24 builds:
-  past that, or with no room left, the oldest is taken down, the ground it lay in put back, and
-  another of its footprint built. A bot places or breaks at most one block per 2.3 s, which
+  and then left, and the job is gone over once more at its end. A site the bot cannot get to is
+  given up after three blocks in a row, and so is one the server has sent no chunk for. A tile
+  keeps at most 24 builds: past that, or with no room left, the oldest is taken down, the ground
+  it lay in (and any snow on it) put back, and another of its footprint built. A search for room
+  that found none is not repeated until the map or the builds change, and then no sooner than a
+  wait that doubles from 2 s to 60 s. A bot places or breaks at most one block per 2.3 s, which
   keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
   footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
   bot's targets and standing places are dry columns, and one that is in water swims or walks to
-  the nearest shore before anything else. After a restore or a new scene a bot builds something small within 6
-  columns where there is room, or takes its job up again, so a
+  the nearest shore before anything else. After a restore or a new scene a bot first builds something small of
+  its own within 24 columns (a full village may hold up to 6 more lots for these), or with no
+  room redoes a build near it that is not the next one due, and then takes its job up again, so a
   copy starts building, and differs from its source, within seconds. A restore keeps
   the bots connected: their connections to Pumpkin are loopback inside the guest, which fcvm's
   restore keeps (it retires only sockets whose peer is outside the guest). When the agent posts
