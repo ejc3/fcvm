@@ -427,11 +427,11 @@ function setupOf(side: Side, r: Renders, sd: RendersSide | undefined): SetupItem
   return items;
 }
 
-/** This viewer's latest committed overlay change, by the coordinator's clock. */
+/** This viewer's latest committed change that the interval counts, by the coordinator's clock: a clear is none. */
 function lastChangeAt(s: ClientState): number | null {
   let best: number | null = null;
   for (const a of s.accepted?.actions ?? []) {
-    if (!a.name.startsWith("renders_") || a.outcome === "refused" || !sameViewer(a.viewer, s.you)) continue;
+    if (!a.name.startsWith("renders_") || a.name === "renders_clear" || a.outcome === "refused" || !sameViewer(a.viewer, s.you)) continue;
     if (best === null || a.at > best) best = a.at;
   }
   return best;
@@ -440,7 +440,10 @@ function lastChangeAt(s: ClientState): number | null {
 function controlsOf(s: ClientState, r: Renders, srvNow: number, overlayOn: boolean, current: string | null): ControlsView {
   const pending = s.pending.some((p) => p.intent.name.startsWith("renders_"));
   const last = lastChangeAt(s);
-  const locked = last !== null && srvNow < last + r.change_interval_s * 1000;
+  // How long this viewer's interval still holds the controls: over 0 while it does.
+  // No longer than the interval: before the first clock sample this browser's clock may be behind.
+  const lockedMs = last === null ? 0 : Math.min(r.change_interval_s * 1000, last + r.change_interval_s * 1000 - srvNow);
+  const locked = lockedMs > 0;
   const disabled = s.connection !== "open" || pending || locked;
   const group = (heading: string, names: readonly string[]) => ({
     heading,
@@ -453,20 +456,23 @@ function controlsOf(s: ClientState, r: Renders, srvNow: number, overlayOn: boole
   for (let i = s.notices.length - 1; i >= 0; i--) {
     const n = s.notices[i]!;
     if (n.kind === "refused" && n.intent.startsWith("renders_")) {
-      // The rate limit reads as the limit; any other refusal says why the change was not shown.
-      const limit = /^one change every (\d+) s$/.exec(n.reason ?? "");
-      refused = limit ? T.oneChangeEvery(limit[1]!) : T.notShown(n.reason ?? "refused");
+      // The two rate limits read in plain words, and beside the countdown only for a Clear, which
+      // the countdown does not hold; any other refusal says why the change was not shown.
+      const mine = /^one change every (\d+) s$/.exec(n.reason ?? "");
+      const anyones = /^the pages changed less than \d+ s ago; try again$/.test(n.reason ?? "");
+      if (mine || anyones) refused = locked && n.intent !== "renders_clear" ? null : mine ? T.oneChangeEvery(mine[1]!) : T.JUST_CHANGED;
+      else refused = T.notShown(n.reason ?? "refused");
       break;
     }
   }
   return {
     placeholder: T.PLACEHOLDER,
     add: { label: T.ADD, disabled },
-    clear: { label: T.CLEAR, disabled: disabled || !overlayOn },
+    clear: { label: T.CLEAR, disabled: s.connection !== "open" || pending || !overlayOn },
     maxChars: r.max_overlay_chars,
     groups: [group(T.GROUP_BOTH, r.transforms.both), group(T.GROUP_CHROMIUM, r.transforms.chromium_only)],
     disabled,
-    note: locked ? T.oneChangeEvery(n0(r.change_interval_s)) : null,
+    note: locked ? T.lockedNote(n0(r.change_interval_s), n0(Math.ceil(lockedMs / 1000))) : null,
     refused,
   };
 }
