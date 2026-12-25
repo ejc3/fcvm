@@ -4111,6 +4111,14 @@ zero across hit kinds, and the sky and every pixel whose first hit is a cloud
 (over the sky, land or water; round 16) are one surface that only the
 luminance stops.
 
+A pixel whose samples hit different kinds (land, water, sky; two clouds count as
+one kind) is not filtered, and its neighbours do not read it. The kinds have no
+albedo in common (forest 0.05, water and sky 1), so the light of the land beside
+it, multiplied by the pixel's mean albedo, is up to ten times too bright: every
+shore was a dotted line of bright pixels in a hold's first frames (#3000). The
+mark follows the samples through a checkerboard's fill, the reprojected frames
+and the motion a hold starts from.
+
 Every input of that rule is a whole-image pixel, a frame time or the scene, and
 every pixel it can read lies inside the drawing renderer's guard band (the
 denoiser reads 16 pixels past the overlap, whose reprojection reads `g + 1`

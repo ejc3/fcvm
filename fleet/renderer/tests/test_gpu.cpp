@@ -27,6 +27,8 @@
 // detail (0.20% of the hold's pixels stand out there, 1.55% here).
 #define SPECKLE_CLOUDS 0.40
 #define SPECKLE_SNOW 0.60
+// Section 10b's bound on pixels brighter than all of the converged picture around them.
+#define EDGE_DOTS_MAX 40
 // Section 10c's bounds. Measured on a T4: main (93c33125) 80 pixels flickering and a rim of
 // 8.19; with the four-point cut and the glow toward the letters' color, 35 and 3.33.
 #define TEXT_FLICKER_MAX 60
@@ -559,6 +561,57 @@ int main(int argc, char** argv) {
               name[c], sm, share(dm, nullptr), share(dr, nullptr));
       CHECK(sm < bound[c], "%s: speckle %.3f%% (< %.2f%%)", name[c], sm, bound[c]);
     }
+  }
+
+  // 10b'. The edge between land and water, and between land and sky, where a pixel's samples hit
+  // both: in a hold's first frames, in a hold that starts from motion, and moving at 2 samples.
+  // Counted: pixels brighter by 20 than all 3 x 3 of the 1024-sample hold there. Two 480 x 270
+  // tiles of a 1080-line image, a far shore and a ridge against the sky.
+  {
+    Scene f = s;
+    f.words.clear();
+    f.lights.clear();
+    f.time_of_day = 0.76;
+    f.camera = {{0, {-109.0, 0.35, -123.5}, {-98.0, 0.35, -122.9}, 64}, {10, {-108.4, 0.35, -123.3}, {-97.4, 0.35, -122.7}, 64}};
+    const double t = 5.0;
+    // the same path, stopping at t
+    Scene stop = f, still = held_reference(f, t);
+    stop.camera[1] = still.camera[0];
+    const Rect rects[2] = {{0.5, 0.5, 0.25, 0.25}, {0.25, 0.25, 0.25, 0.25}};
+    const char* at[2] = {"far shore", "ridge"};
+    r.set_text_overlay(false);
+    r.set_quality(0);
+    auto lum8 = [](const Img& im, int x, int y) {
+      const uint8_t* q = &im.rgba[4 * ((size_t)y * im.tile.w + x)];
+      return 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
+    };
+    for (int k = 0; k < 2; k++) {
+      std::vector<std::pair<double, int>> ref, cold, moving, stopped;
+      for (int n = 0; n < 16; n++) ref.push_back({t, 64});
+      for (int n = 0; n < 3; n++) cold.push_back({t, 1});
+      for (int n = 11; n >= 0; n--) moving.push_back({t - n / 30.0, 2});
+      for (int n = 11; n > 0; n--) stopped.push_back({t - n / 30.0, 1});
+      for (int n = 0; n < 4; n++) stopped.push_back({t + n / 30.0, 1});
+      Img c = draw(r, still, rects[k], 270, ref, true);
+      const char* how[3] = {"3 samples into a hold", "moving at 2 samples", "4 samples into a hold after motion"};
+      Img im[3] = {draw(r, still, rects[k], 270, cold, true), draw(r, f, rects[k], 270, moving, true), {}};
+      CHECK(!r.stats().hold, "the moving sequence is not a hold");
+      im[2] = draw(r, stop, rects[k], 270, stopped, true);
+      CHECK(r.stats().hold && r.stats().hold_samples == 4, "the motion ended in a hold (%d samples)", r.stats().hold_samples);
+      for (int m = 0; m < 3; m++) {
+        long dots = 0;
+        for (int y = 1; y < c.tile.h - 1; y++)
+          for (int x = 1; x < c.tile.w - 1; x++) {
+            float hi = 0.0f;
+            for (int q = 0; q < 9; q++) hi = std::max(hi, lum8(c, x + q % 3 - 1, y + q / 3 - 1));
+            dots += lum8(im[m], x, y) > hi + 20.0f;
+          }
+        fprintf(stderr, "%s, %s: %ld bright dots\n", at[k], how[m], dots);
+        if (k == 0) CHECK(dots <= EDGE_DOTS_MAX, "%s, %s: %ld pixels brighter than all around them (<= %d)", at[k], how[m], dots, EDGE_DOTS_MAX);
+      }
+    }
+    r.set_text_overlay(true);
+    r.set_quality(-1);
   }
 
   // 10c. A lockup word where a ridge cuts it, at the wall's scale (one tile of
