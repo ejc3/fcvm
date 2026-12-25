@@ -6170,6 +6170,79 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(detail["secondsMeasured"], self.WINDOW)
         self.assertEqual((detail["readyP50Ms"], detail["readyP90Ms"]), (10.0, 10.0))
 
+    def test_the_rate_probe_selects_ping_on_a_host_that_starts_in_show(self):
+        # The host's default board is Show, where only the tiles a scene changes start VMs: the
+        # rate is Ping's, so the probe asks for Ping itself. A host already in Ping ignores it.
+        show, ping = self.stream(20), self.stream(1100)
+
+        class Host:
+            def __init__(self):
+                self.frames, self.sent = list(show), []
+            def send(self, message):
+                self.sent.append(message)
+                if message == {"type": "mode", "mode": "ping"}:
+                    self.frames = list(ping)
+            def message(self, deadline):
+                if not self.frames:
+                    raise TimeoutError()
+                return self.frames.pop(0)
+
+        host = Host()
+        detail = smoke.prove_starts_rate(host, time.monotonic() + 60, smoke.Probe("starts", "starts-host", "v4"),
+                                         warm=self.WARM, seconds=self.WINDOW)
+        self.assertEqual(detail["meanPerS"], 1100)
+        self.assertIn({"type": "mode", "mode": "ping"}, host.sent)
+
+    def test_the_rate_probe_puts_the_board_back_as_it_found_it(self):
+        # The board is shared: a probe that left it in Ping would leave every viewer there.
+        show = b"FSTR" + bytes([1, 1, 2, 0]) + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 1) + bytes(40 * 25 * 4)
+        back = [{"type": "mode", "mode": "show"}, {"type": "scene", "scene_id": 1}]
+        for per_second, passes in ((1100, True), (20, False)):
+            frames = self.stream(per_second)
+            frames[0] = (2, show)
+
+            class Host:
+                def __init__(self):
+                    self.frames, self.sent = list(frames), []
+                def send(self, message):
+                    self.sent.append(message)
+                def message(self, deadline):
+                    if not self.frames:
+                        raise TimeoutError()
+                    return self.frames.pop(0)
+
+            host = Host()
+            prove = lambda: smoke.prove_starts_rate(host, time.monotonic() + 60,
+                                                    smoke.Probe("starts", "starts-host", "v4"),
+                                                    warm=self.WARM, seconds=self.WINDOW)
+            if passes:
+                prove()
+            else:
+                self.assertRaises(AssertionError, prove)
+            self.assertEqual(host.sent[-2:], back, "passes: %s" % passes)
+
+    def test_the_rate_probe_leaves_a_mode_somebody_chose_during_it(self):
+        frames = self.stream(1100)
+        frames[0] = (2, b"FSTR" + bytes([1, 1, 2, 0]) + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 1) + bytes(40 * 25 * 4))
+        # The last second's summary is in Remember: a viewer pressed it while the probe read.
+        opcode, last = frames[-1]
+        frames[-1] = (opcode, last[:6] + bytes([1]) + last[7:])
+
+        class Host:
+            def __init__(self):
+                self.frames, self.sent = list(frames), []
+            def send(self, message):
+                self.sent.append(message)
+            def message(self, deadline):
+                if not self.frames:
+                    raise TimeoutError()
+                return self.frames.pop(0)
+
+        host = Host()
+        smoke.prove_starts_rate(host, time.monotonic() + 60, smoke.Probe("starts", "starts-host", "v4"),
+                                warm=self.WARM, seconds=self.WINDOW)
+        self.assertEqual(host.sent, [{"type": "mode", "mode": "ping"}, {"type": "sync", "id": 1, "t_client_ms": 0}])
+
     def test_ready_times_come_from_the_window_only(self):
         # A slow second in the warm-up does not show; two slow seconds of five in the window set p90.
         detail, _, error = self.prove(self.stream(1100, ready={1: 90_000}))
