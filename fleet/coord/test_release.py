@@ -613,10 +613,10 @@ class FakeViewerServer:
     """A tile on loopback as a viewer meets it: TCP, then TLS with a throwaway CA, the
     WebSocket upgrade, the client's first message, then what `behave` sends."""
 
-    def __init__(self, test, family, behave, tls=True):
+    def __init__(self, test, family, behave, tls=True, refuse=None):
         import ssl as _ssl
         import threading
-        self.behave, self.first = behave, []
+        self.behave, self.first, self.refuse = behave, [], refuse
         af, host = (socket.AF_INET, "127.0.0.1") if family == "v4" else (socket.AF_INET6, "::1")
         self.listener = socket.socket(af, socket.SOCK_STREAM)
         self.listener.bind((host, 0))
@@ -648,6 +648,10 @@ class FakeViewerServer:
             head = b""
             while b"\r\n\r\n" not in head:
                 head += s.recv(1)
+            if self.refuse is not None:
+                s.sendall(f"HTTP/1.1 {self.refuse} Refused\r\nContent-Length: 0\r\n\r\n".encode())
+                s.close()
+                return
             key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
             accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
             s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -808,6 +812,24 @@ class ViewerPathTests(unittest.TestCase):
             for mode in ("wall", "phones", "windows"):
                 self.probe(mode, self.tile(mode), ports={20208})
         self.assertEqual(asked, ["h=180&q=mid", "h=180", "h=180"])
+        asked.clear()
+        with patch.object(smoke, "Socket", Refused):
+            self.probe("wall", self.tile("wall"), ports={20208}, std=True)
+        self.assertEqual(asked, ["h=180"], "std is the renderer's default: no q")
+
+    def test_a_400_from_one_wall_tile_counts_against_its_image(self):
+        for status in (400, 401, 403, 503):
+            server = FakeViewerServer(self, "v4", None, refuse=status)
+            for mode, half, extra, counts in (("wall", "fcvm", {"host": "h-1"}, status == 400),
+                                              ("wall", "ec2", {"half": "ec2", "vm": "us-east-1/i-" + "0" * 17}, status == 400),
+                                              ("wall", "fcvm", {}, False),
+                                              ("windows", "fcvm", {"host": "h-1"}, False),
+                                              ("aggregate", "fcvm", {"host": "h-1"}, False)):
+                with self.subTest(status=status, mode=mode, half=half, extra=extra):
+                    p = self.probe(mode, self.tile(mode, server, **extra), server=server, half=half)
+                    self.assertEqual(p.attributed()["verdict"], "image_failure" if counts else "inconclusive", p.line())
+                    self.assertEqual((p.step, p.line()["error"], p.line()["seen"]),
+                                     ("connect", f"WebSocket upgrade refused with status {status}", {"status": status}))
 
     def test_a_tile_with_no_url_in_the_family_fails(self):
         # Minecraft before #1833: view sockets on IPv6 names only.
@@ -1625,6 +1647,11 @@ class ViewerPathFlowTests(unittest.TestCase):
     """main() with modes: it waits for every mode to settle, probes every tile, borrows a
     Minecraft server and gives it back, and needs a potato catch it saw."""
 
+    def test_one_wall_tile_is_also_asked_for_std_alone_after_the_others(self):
+        failed, _, probed, lines = self.run_flow()
+        swept = [p[0] for p in probed if not p[3]]  # without the take-over, which comes last
+        self.assertEqual((failed, swept.count("wall std"), swept[-1]), (0, 1, "wall std"), lines)
+
     def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
                  refused=None):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
@@ -1680,8 +1707,8 @@ class ViewerPathFlowTests(unittest.TestCase):
                     return 1, json.dumps({"type": "snapshot", "state": copy.deepcopy(state)}).encode()
                 return 1, json.dumps(self.queue.pop(0)).encode()
             def close(self): pass
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
-            probed.append((mode, t["id"], admit, bool(takeover)))
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
+            probed.append(("wall std" if std else mode, t["id"], admit, bool(takeover)))
             p = smoke.Probe(mode, t["id"], family)
             if refused is not None and mode == "wall":
                 p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
@@ -1733,7 +1760,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["renders", "starts", "t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["renders", "starts", "t:1", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1945,7 +1972,7 @@ class QuotaHoldTests(unittest.TestCase):
                     return 1, json.dumps(self.queue.pop(0)).encode()
                 return 1, json.dumps({"type": "snapshot", "state": state()}).encode()
             def close(self): pass
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             p = smoke.Probe(mode, t["id"], family)
             p.ok = True
             return p
@@ -2299,7 +2326,7 @@ class SilentReleaseTests(unittest.TestCase):
         def get(url, headers=None):
             return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
                 302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             p = smoke.Probe(mode, t["id"], family)
             p.ok = True
             return p

@@ -20,6 +20,11 @@ describe("LinkBudget", () => {
     expect(new LinkBudget().budgetBps).toBe(BANDWIDTH_BUDGET_BPS);
   });
 
+  it("refuses a policy whose rungs lack the wall's fixed budget", () => {
+    const rungs = LOW_RUNGS_BPS;
+    expect(() => new LinkBudget({ ...PHONES_LINK, rungs, startBps: rungs[0] })).toThrow(`no rung of ${BANDWIDTH_BUDGET_BPS} bits per second`);
+  });
+
   it("steps up a rung after UP_AFTER_MS on time, and on to the top", () => {
     const b = new LinkBudget();
     expect(run(b, 0, UP_AFTER_MS - 500, () => 80)).toBe(LINK_RUNGS_BPS[0]);

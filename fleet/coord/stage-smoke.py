@@ -78,6 +78,8 @@ def describe(error):
     name; None for anything else (its text could name an endpoint). An SSLError's errno is the
     ssl module's own code, not the system's: `fixed` names its reason."""
     message = str(error)
+    if isinstance(error, UpgradeRefused):
+        return message
     if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
         return message
     if isinstance(error, OSError) and not isinstance(error, ssl.SSLError) and error.errno in errno.errorcode:
@@ -149,6 +151,16 @@ class WebSocketClosed(RuntimeError):
 LOST = (WebSocketClosed, ConnectionError, ssl.SSLEOFError)
 
 
+class UpgradeRefused(RuntimeError):
+    """The server answered the WebSocket upgrade with something else. `status` is its HTTP
+    status, None when the status line names none. The text holds nothing else of the request or
+    the answer."""
+
+    def __init__(self, text, status):
+        super().__init__(text + (f" with status {status}" if status else ""))
+        self.status = status
+
+
 class InvalidViewerPayload(AssertionError):
     """Invalid data sent after the expected application identified its stream or tile.
 
@@ -190,7 +202,8 @@ class Socket:
         accepted = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         response = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line)}
         if " 101 " not in lines[0] or response.get("sec-websocket-accept") != accepted:
-            raise RuntimeError("WebSocket upgrade refused")
+            status = re.match(r"HTTP/\d\.\d (\d{3})(?: |$)", lines[0])
+            raise UpgradeRefused("WebSocket upgrade refused", status=int(status.group(1)) if status else None)
 
     # Bytes read but not yet consumed, and the bytes the current message() call consumed: a
     # deadline that expires mid-frame puts those back, so the next read starts at a frame header.
@@ -854,6 +867,8 @@ class Probe:
         self.hosts, self.instances = list(attribution[0]), list(attribution[1])
         # Why the fleet runs no such tile, when its snapshot says (`fleet_cause`), fixed text.
         self.cause = None
+        # "std" for the one wall stream asked for without the page's large-screen quality.
+        self.quality = None
 
     def attributed(self):
         verdict = "pass" if self.ok else "image_failure" if self.image_failure else "inconclusive"
@@ -863,6 +878,8 @@ class Probe:
 
     def line(self):
         out = {"mode": self.mode, "tile": self.tile, "family": self.family, "ok": self.ok}
+        if self.quality is not None:
+            out["q"] = self.quality
         if self.ok:
             out.update(self.detail)
         else:
@@ -1888,10 +1905,12 @@ class RendersNames:
         return int(probe is not None and not probe.ok)
 
 
-def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False):
+def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False, std=False):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
-    viewer has borrowed; `rate` makes a Starts probe measure the host's rate."""
+    viewer has borrowed; `rate` makes a Starts probe measure the host's rate; `std` asks a
+    wall tile for std instead of mid."""
     probe = Probe(mode, tile.get("id"), family, tile_attribution(tile))
+    probe.quality = "std" if std else None
     try:
         probe.step = "published URL"
         url = tile.get(FAMILIES[family][2])
@@ -1900,7 +1919,7 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         host, port = endpoint(url, mode, family, half)
         probe.step = "connect"
         socket_url = url if mode in ("minecraft", "starts", "pages") else url + "?h=180"
-        if mode == "wall":
+        if mode == "wall" and not std:
             socket_url += "&q=mid"  # What the page asks for on a large screen. The other modes' stay std.
         open_tls = opener(family, resolvers)
         connection = Socket(socket_url, opener=open_tls)
@@ -1934,7 +1953,13 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         # source can blame a host or tile image for invalid data.
         gpu_host = half == "fcvm" and len(probe.hosts) == 1 and not probe.instances
         ec2_tile = half == "ec2" and mode == "wall" and len(probe.instances) == 1 and not probe.hosts
-        probe.image_failure = isinstance(error, InvalidViewerPayload) and mode != "aggregate" and (gpu_host or ec2_tile)
+        # A 400 is the renderer refusing the stream's options, which are the page's own: on a
+        # wall tile published directly, that is its image. Any other refused upgrade is not.
+        bad_options = isinstance(error, UpgradeRefused) and error.status == 400
+        if isinstance(error, UpgradeRefused) and error.status:
+            probe.seen = {"status": error.status}
+        invalid = isinstance(error, InvalidViewerPayload) or (mode == "wall" and bad_options)
+        probe.image_failure = invalid and mode != "aggregate" and (gpu_host or ec2_tile)
         probe.error = fixed(error)
     return probe
 
@@ -3044,7 +3069,13 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     replacements = Replacements([(job[0], job[2]) for job in jobs])
     if watchers is not None:
         watchers.append(replacements.see)
-    probes = probe_all(jobs) + probes
+    swept = probe_all(jobs)
+    # A wall tile is also asked for std, which the page takes where the link carries it. The
+    # renderer keeps one stream a viewer, so this one is opened alone, after the rest.
+    wall = next((job for job, p in zip(jobs, swept) if job[0] == "wall" and p.ok), None)
+    if wall:
+        swept.append(probe_tile(*wall, std=True))
+    probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
     if "potato" in modes:
