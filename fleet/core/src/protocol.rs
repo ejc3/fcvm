@@ -478,13 +478,17 @@ pub enum AgentMsg {
     },
     /// The agent took a GPU out of rotation: its reset, scrub or attach failed. `report`
     /// names this report (random per quarantine), so a replay of it is told apart from a
-    /// new failure of the same GPU.
+    /// new failure of the same GPU. `gone`: the GPU left the PCIe link (its config space
+    /// read all ones), so the fleet replaces the host; an agent built before the field
+    /// never says it.
     Quarantine {
         slot: String,
         sbdf: String,
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gone: bool,
     },
 }
 
@@ -674,6 +678,10 @@ pub enum CoordMsg {
     /// Potato mode: the round the host's players play, or none.
     Potato {
         round: Option<crate::potato::PotatoRound>,
+        /// Report the steps of the players' snapshot with no round too. An agent built before
+        /// it ignores it and reports them during a round only (`PotatoRound::snapshot_steps`).
+        #[serde(default)]
+        snapshot_steps: bool,
     },
     /// Pages mode: whether to render, and the overlay to put into every page. Sent only to
     /// a host whose hello carried `renders`: an agent built before the mode ends its

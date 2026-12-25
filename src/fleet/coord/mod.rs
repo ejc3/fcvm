@@ -45,13 +45,14 @@ use crate::fleet::now_ms;
 use crate::fleet::tunnel;
 use anyhow::{bail, Context, Result};
 use fleet_core::protocol::{AgentMsg, AssignSlot, BudgetPlan, ClaimMsg, CoordMsg, SharedScene};
+use fleet_core::state::{Fleet, ReplaceStep};
 use fleet_core::tiling::Rect;
 use fleet_core::view::{
     ec2_assignment, host_assignments, host_regions, lambda_assignment, shared_scene,
 };
 use fleet_core::{apply, view, Config, Event, Receipt, State};
 pub use snapshot::Snapshot;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -286,6 +287,9 @@ impl Actor {
             .out
             .snapshot
             .send_replace(snapshot_of(None, &actor.state));
+        // Before a launcher's first pass, which would find a replacement one host too many.
+        let notices = host_notices(&actor.state.fleet);
+        actor.out.draining.publish(notices);
         actor
     }
 
@@ -352,6 +356,7 @@ impl Actor {
         let potato_marks = potato_log::Marks::of(&self.state);
         let minecraft_marks = minecraft_log::Marks::of(&self.state);
         let was_asleep = self.state.fleet.power.state == "asleep";
+        let replacing = self.state.fleet.replacing.clone();
         let state = std::mem::replace(&mut self.state, State::new(Config::default(), 0));
         self.state = apply(state, &event);
         self.name_launches();
@@ -359,6 +364,24 @@ impl Actor {
         potato_log::log_rounds(&potato_log::notes(&potato_marks, &self.state));
         minecraft_log::log(&minecraft_log::notes(&minecraft_marks, &self.state));
         let f = &self.state.fleet;
+        for (host, r) in &f.replacing {
+            match replacing.get(host) {
+                None => tracing::warn!(%host, sbdf = %r.sbdf,
+                    "a GPU left the PCIe link and will not come back: replacing its host, which serves until the replacement does"),
+                Some(old) if r.step != old.step => match &r.step {
+                    ReplaceStep::Waiting => {}
+                    ReplaceStep::Draining => tracing::info!(%host, sbdf = %r.sbdf,
+                        "the replacement serves: draining the host with the dead GPU"),
+                    ReplaceStep::Late => tracing::warn!(%host, sbdf = %r.sbdf,
+                        "the replacement does not serve all that the host with the dead GPU does, in the time it has; it has more working GPUs, so the old host drains"),
+                    ReplaceStep::Kept { surplus } => {
+                        tracing::warn!(%host, sbdf = %r.sbdf, %surplus,
+                        "the replacement has no more working GPUs than the host with the dead GPU, in the time it has: keeping the old host, and draining the replacement")
+                    }
+                },
+                Some(_) => {}
+            }
+        }
         if !was_asleep && f.power.state == "asleep" {
             tracing::info!(
                 viewers = f.viewers.len(),
@@ -433,16 +456,18 @@ impl Actor {
                 conn.last_budget = Some(b);
             }
             // Potato mode: the potato host's round, and none for a host that runs players
-            // but is not the potato host.
+            // but is not the potato host. Every one is asked how far its snapshot is.
             let potato = (self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str()))
                 .then(|| self.state.fleet.potato.order())
                 .flatten();
             let runs_players = conn.last_potato.is_some()
-                || self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str());
+                || self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str())
+                || self.state.fleet.potato.others.contains_key(&conn.host);
             if runs_players && conn.last_potato.as_ref() != Some(&potato) {
                 tracing::info!(host = %conn.host, round = ?potato.as_ref().map(|r| r.round), "potato round sent");
                 let _ = conn.tx.send(CoordMsg::Potato {
                     round: potato.clone(),
+                    snapshot_steps: true,
                 });
                 conn.last_potato = Some(potato);
             }
@@ -515,24 +540,7 @@ impl Actor {
             *cur = starts_power.to_string();
             changed
         });
-        // The wall's hosts, the Starts-only hosts and pages mode's host: each launcher keeps
-        // the notices of its own instances.
-        let f = &self.state.fleet;
-        self.out.draining.publish(
-            f.hosts
-                .iter()
-                .chain(&f.starts_hosts)
-                .filter(|(_, h)| h.draining)
-                .map(|(name, _)| name.clone())
-                .chain(
-                    f.renders
-                        .hosts
-                        .iter()
-                        .filter(|(_, h)| h.draining)
-                        .map(|(name, _)| name.clone()),
-                )
-                .collect(),
-        );
+        self.out.draining.publish(host_notices(&self.state.fleet));
         let ec2 = ec2_assignment(&self.state);
         self.out.ec2.send_if_modified(|cur| {
             if *cur == ec2 {
@@ -1260,34 +1268,55 @@ impl Handle {
     }
 }
 
-/// Spot interruption notices, each host's sent once to every host launcher (one per host
-/// group) on a channel that keeps every notice until the launcher reads it. A watch of the
-/// draining hosts would lose a notice whose host left the state (its agent disconnected)
-/// before the launcher looked. A launcher keeps only the notices of its own instances.
+/// Notices of hosts that drain or are to be replaced, each sent once to every host launcher
+/// (one per host group) on a channel that keeps every notice until the launcher reads it. A
+/// watch of the draining hosts would lose a notice whose host left the state (its agent
+/// disconnected) before the launcher looked. A launcher keeps only the notices of its own
+/// instances.
 #[derive(Default)]
 pub struct DrainNotices {
-    tx: Vec<mpsc::UnboundedSender<String>>,
-    /// The hosts draining now whose notice was sent.
-    sent: std::collections::BTreeSet<String>,
+    tx: Vec<mpsc::UnboundedSender<hosts::HostNotice>>,
+    /// The notices that hold now and were sent.
+    sent: BTreeSet<hosts::HostNotice>,
 }
 
 impl DrainNotices {
     /// A launcher's channel: every notice published from now on.
-    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<String> {
+    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<hosts::HostNotice> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.tx.push(tx);
         rx
     }
 
-    /// Send the notice of every host in `draining` not sent yet.
-    fn publish(&mut self, draining: std::collections::BTreeSet<String>) {
-        for id in draining.difference(&self.sent) {
+    /// Send every notice of `now` not sent yet.
+    fn publish(&mut self, now: BTreeSet<hosts::HostNotice>) {
+        for notice in now.difference(&self.sent) {
             for tx in &self.tx {
-                let _ = tx.send(id.clone());
+                let _ = tx.send(notice.clone());
             }
         }
-        self.sent = draining;
+        self.sent = now;
     }
+}
+
+/// The notices that hold in `f`: of the wall's hosts, the Starts-only hosts and pages mode's
+/// host. Each launcher keeps those of its own instances.
+fn host_notices(f: &Fleet) -> BTreeSet<hosts::HostNotice> {
+    let starts = f.starts_hosts.iter().filter(|(_, h)| h.draining);
+    let renders = f.renders.hosts.iter().filter(|(_, h)| h.draining);
+    fleet_core::apply::leaving_hosts(f)
+        .into_iter()
+        .chain(starts.map(|(name, _)| name.clone()))
+        .chain(renders.map(|(name, _)| name.clone()))
+        .map(hosts::HostNotice::Draining)
+        .chain(f.replacing.iter().map(|(host, r)| match &r.step {
+            ReplaceStep::Kept { surplus } => hosts::HostNotice::Keep {
+                host: host.clone(),
+                surplus: surplus.clone(),
+            },
+            _ => hosts::HostNotice::Replace(host.clone()),
+        }))
+        .collect()
 }
 
 /// Agent hellos, each host's name sent to every host launcher (one per host group) as its
@@ -1852,6 +1881,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         max_tiles: args.max_tiles,
         fcvm_tiles: args.fcvm_tiles.min(args.max_tiles),
         fill_from_serving_hosts: args.awake_hosts > 1,
+        replace_dead_gpu_hosts: !args.host_templates.is_empty(),
         ec2_max: match args.ec2 {
             FleetEc2::None => 0,
             FleetEc2::Fake | FleetEc2::Aws => args.ec2_tiles.min(args.max_tiles),
@@ -2900,6 +2930,109 @@ mod store_tests {
         tx.send(true).unwrap();
         assert!(store_lost(&lost));
         assert!(!owns_the_state(true, &lost), "another writer took it");
+    }
+
+    fn outputs(draining: DrainNotices) -> Outputs {
+        Outputs {
+            machines: Default::default(),
+            minecraft_status: Default::default(),
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
+            draining,
+            hellos: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: None,
+            store: None,
+            owned: watch::channel(true).0,
+        }
+    }
+
+    /// A restarted coordinator has told the launchers which hosts are being replaced before
+    /// any of them runs: `start_with_groups` builds the actor first. A launcher that did not
+    /// know would find the replacement one host too many and terminate one of the hosts.
+    #[tokio::test]
+    async fn the_hosts_being_replaced_are_told_before_a_launcher_starts() {
+        use fleet_core::state::Replacing;
+        use hosts::HostNotice;
+        let entry = |step| Replacing {
+            sbdf: "0000:01:00.0".into(),
+            since: 1,
+            beside: Default::default(),
+            next: Default::default(),
+            next_since: None,
+            step,
+        };
+        let mut state = State::new(Config::default(), 0);
+        let surplus = "c".to_string();
+        let kept = ReplaceStep::Kept {
+            surplus: surplus.clone(),
+        };
+        for (host, step) in [
+            ("a", kept),
+            ("b", ReplaceStep::Draining),
+            ("d", ReplaceStep::Waiting),
+        ] {
+            state.fleet.replacing.insert(host.into(), entry(step));
+        }
+        let mut draining = DrainNotices::default();
+        let mut rx = draining.subscribe();
+        let _actor = Actor::new(state, Keys::default(), outputs(draining), Box::new(|| 1));
+        let told: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let host = "a".to_string();
+        assert_eq!(
+            told,
+            [
+                HostNotice::Replace("b".into()),
+                HostNotice::Replace("d".into()),
+                HostNotice::Keep { host, surplus },
+                HostNotice::Draining("b".into()),
+                HostNotice::Draining("c".into()),
+            ]
+        );
+        let src = include_str!("mod.rs");
+        let start = src.split("fn start_with_groups").nth(1).expect("it");
+        let at = |what: &str| start.find(what).unwrap_or_else(|| panic!("no {what}"));
+        assert!(at("Actor::new(") < at("hosts::run_from("));
+    }
+
+    /// Every host with players is asked how far its snapshot is, the one that does not run the
+    /// ring too: the ring's host is replaced only once another can start.
+    #[tokio::test]
+    async fn a_host_that_waits_for_the_ring_is_asked_for_its_snapshot() {
+        let state = State::new(Config::default(), 0);
+        let out = outputs(DrainNotices::default());
+        let mut actor = Actor::new(state, Keys::default(), out, Box::new(|| 1_000));
+        for (conn, host) in [(1, "a"), (2, "b")] {
+            let msg = serde_json::from_value(serde_json::json!({"type": "hello", "host": host,
+                "arch": "x86_64", "capacity": 0, "gpus": [], "potato_players": 4}))
+            .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (reply, accepted) = oneshot::channel();
+            actor.handle(Cmd::AgentHello {
+                conn,
+                msg,
+                tx,
+                reply,
+            });
+            assert!(accepted.await.unwrap());
+            let asked = std::iter::from_fn(|| rx.try_recv().ok()).any(|m| {
+                matches!(
+                    m,
+                    CoordMsg::Potato {
+                        round: None,
+                        snapshot_steps: true
+                    }
+                )
+            });
+            assert!(asked, "{host}");
+        }
+        assert_eq!(actor.state.fleet.potato.host.as_deref(), Some("a"));
     }
 
     /// A committed claim comes back with its receipt, read in the turn that applied it: a

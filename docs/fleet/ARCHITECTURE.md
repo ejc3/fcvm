@@ -733,13 +733,13 @@ slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
 wait).
 
-A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes
-over, and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot
-and the longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every
-tile at its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming
-composite keeps at most 17 decoded frames a tile until it is ready, then composes as any other
-and holds its encoded output, 60 slots at most. The peak resident memory with re-tiles was 353
-to 449 MiB on 4 CPUs and 184 to 187 on 8.
+A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes over,
+and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot and the
+longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every tile at
+its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming composite keeps at
+most 17 decoded frames a tile until it is ready, then composes as any other and holds its
+encoded output, at most the 60 slots a swap can take at this wait. The peak resident memory with
+re-tiles was 353 to 449 MiB on 4 CPUs and 184 to 187 on 8.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,
@@ -3114,6 +3114,9 @@ All of it is Terraform in ejc3/aws, applied by the jumpbox:
 - **Coordinator:** a dedicated ECS cluster, one Fargate service with the coordinator and a
   `cloudflared` container, its S3 state object, and the Secrets Manager entries (the
   certificate, the Cloudflare DNS token, the Access service token for agents).
+- **Coordinator rollback while a host is replaced:** with `host_replacing` in `failures`, a
+  coordinator built before it does not know which host is being replaced: it is left to it which
+  host is surplus, and it can terminate one that serves.
 - **Coordinator releases:** `.github/workflows/fleet-coordinator-deploy.yml` builds and tests
   the ARM64 image after relevant changes reach main. Its main-only `fleet-stage-deploy`
   environment admits OIDC credentials that can publish that image and invoke one image-only
@@ -3164,7 +3167,8 @@ cleared between customers). DECIDED, all owner-approved:
 
 - **GPU memory is scrubbed twice:** inside each new VM before its workload runs (fails
   closed), and on the host before a GPU returns to the pool. A GPU whose reset or scrub fails
-  is quarantined and the wall re-tiles around it. The residue test and both scrub times are
+  is quarantined and the wall re-tiles around it; when the GPU has left the PCIe link, its
+  host is replaced too (`fleet/PROTOCOL.md`, `host_replacing`). The residue test and both scrub times are
   published.
 - **A standby pool:** GPUs beyond `max_tiles` stay reset, scrubbed and bound, ready for a
   failed or reclaimed tile or a claim.
