@@ -1686,8 +1686,14 @@ impl ShowSessionState {
 
     /// Full board: queue viewers' colors, up to a board of them; the rest are dropped.
     fn dab(&mut self, dabs: impl IntoIterator<Item = TileTarget>) {
-        let room = BOARD_TILES.saturating_sub(self.dabs.len());
-        self.dabs.extend(dabs.into_iter().take(room));
+        for dab in dabs {
+            let waiting = self.dabs.iter().position(|queued| queued.tile == dab.tile);
+            match waiting {
+                Some(at) => self.dabs[at] = dab,
+                None if self.dabs.len() < BOARD_TILES => self.dabs.push_back(dab),
+                None => {}
+            }
+        }
     }
 
     /// Full board's flaps waiting for a start.
@@ -2213,7 +2219,7 @@ async fn execute_remember_step(
         g: lin.g,
         b: lin.b,
         phase: 1,
-        flags: chosen_flag(lin.chosen),
+        flags: chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
         gen: lin.gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -2352,7 +2358,9 @@ async fn execute_remember_step(
             g: next_g,
             b: next_b,
             phase: 2,
-            flags: 1 | if disk_ok { 2 } else { 0 } | chosen_flag(lin.chosen),
+            flags: 1
+                | if disk_ok { 2 } else { 0 }
+                | chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
             gen: next_gen,
             last_pid: lin.last_pid,
             prev_pid: lin.prev_pid,
@@ -2726,7 +2734,9 @@ async fn execute_remember_step(
         g: next_g,
         b: next_b,
         phase: 2,
-        flags: 1 | if disk_ok { 2 } else { 0 } | chosen_flag(lin.chosen),
+        flags: 1
+            | if disk_ok { 2 } else { 0 }
+            | chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
         gen: next_gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -6800,6 +6810,53 @@ exit 1
         drop(second);
         let _alone = engine.join(0);
         assert_eq!(engine.held_remember_color(2), None);
+        assert!(!says_chosen(&engine, tile));
+    }
+
+    #[test]
+    fn one_flap_dabbed_over_and_over_leaves_room_for_the_others() {
+        let dab = |tile: u16, r: u8| TileTarget {
+            tile,
+            r,
+            g: 2,
+            b: 3,
+            glyph: 32,
+        };
+        let mut show = ShowSessionState::new();
+        show.dab((0..=BOARD_TILES).map(|i| dab(7, (i % 251) as u8)));
+        show.dab([dab(8, 9)]);
+        let mut got = Vec::new();
+        while let Some((target, flying)) = show.pop_wave() {
+            drop(flying);
+            got.push((target.tile, target.r));
+        }
+        assert_eq!(got, [(7, (BOARD_TILES % 251) as u8), (8, 9)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_in_flight_over_a_board_reset_does_not_mark_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let mut cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        Arc::get_mut(&mut cfg).unwrap().sim_remember_hold = Duration::from_secs(1);
+        let tile = remember_tile_index(2);
+        let lin = lineage_at(2);
+        engine.hold_remember_color(tile, (11, 22, 33));
+        let step = tokio::spawn({
+            let (engine, cfg, lin) = (Arc::clone(&engine), Arc::clone(&cfg), Arc::clone(&lin));
+            async move { step_of(&engine, &cfg, &lin).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _alone = engine.join(0);
+        let rec = step.await.unwrap();
+        assert_eq!(rec.r, 11, "the step began with the colour");
+        assert!(!says_chosen(&engine, tile), "no card holds a colour");
+        step_of(&engine, &cfg, &lin).await;
         assert!(!says_chosen(&engine, tile));
     }
 }

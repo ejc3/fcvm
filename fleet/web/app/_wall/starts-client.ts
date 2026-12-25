@@ -81,6 +81,8 @@ interface Conn {
   answered: boolean;
   /** A scene the viewer had, to ask this host for once it says it draws it. */
   askScene: number | null;
+  /** The latest keyframe the hold kept off the board while `askScene` waited, to take after all. */
+  heldKeyframe: Extract<StreamFrame, { kind: "keyframe" }> | null;
   opened: boolean;
   ended: boolean;
   openTimer: ReturnType<typeof setTimeout> | null;
@@ -426,6 +428,7 @@ export class StartsClient {
       scenes: UNSTATED_SCENE_COUNT,
       answered: false,
       askScene: null,
+      heldKeyframe: null,
       opened: false,
       ended: false,
       openTimer: null,
@@ -531,13 +534,31 @@ export class StartsClient {
   /** Offer the serving host's scenes, and ask it for the one held back until it said. */
   private offerScenes(conn: Conn): void {
     const wanted = conn.askScene;
+    const kept = conn.heldKeyframe;
     conn.askScene = null;
+    conn.heldKeyframe = null;
     if (wanted !== null) {
       if (wanted < conn.scenes) this.sendScene(wanted);
-      else this.state.holdIdentity = null;
+      else if (kept !== null) this.takeHostsScene(kept);
     }
     if (this.state.sceneCount === conn.scenes) return;
     this.state.sceneCount = conn.scenes;
+    this.emitHud();
+  }
+
+  /**
+   * The host has said it does not draw the viewer's scene: the page takes the host's. A host sends
+   * a keyframe at subscribe, before it answers anything, and may send no other, so `kept` is drawn
+   * now, unless the viewer's mode is still on its way, which the hold then waits for.
+   */
+  private takeHostsScene(kept: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const held = this.state.holdIdentity;
+    if (held !== null && kept.mode !== held.mode) {
+      this.state.holdIdentity = { mode: held.mode, sceneId: kept.sceneId };
+      return;
+    }
+    this.state.holdIdentity = null;
+    ingestStreamFrame(this.state, kept);
     this.emitHud();
   }
 
@@ -615,6 +636,7 @@ export class StartsClient {
           // other board is one somebody chose, the default included, and the page takes it.
           if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(conn, this.choices(), frame);
         }
+        if (conn.askScene !== null && frame.kind === "keyframe") conn.heldKeyframe = frame;
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
         if (frame.kind === "summary" || frame.kind === "keyframe" || frame.kind === "gap") {
@@ -795,7 +817,10 @@ export class StartsClient {
     if (first.sceneId !== sceneId) {
       // A scene not every host draws waits for this one to say it does.
       if (sceneId < conn.scenes) this.sendScene(sceneId);
-      else conn.askScene = sceneId;
+      else {
+        conn.askScene = sceneId;
+        conn.heldKeyframe = first;
+      }
     }
     if (first.mode !== prev.mode || first.sceneId !== sceneId) {
       this.state.holdIdentity = { mode: prev.mode, sceneId };

@@ -102,6 +102,9 @@ export class MockStarts {
   private sceneStep = 0;
   private lastSceneAdvanceMs = 0;
   private pendingDeltas: TileDelta[] = [];
+  /** Full board: viewers' colours waiting, one for each flap, and whether the last start took one. */
+  private readonly dabs = new Map<number, TileDelta>();
+  private dabbedLast = false;
   private board = new Uint8Array(BOARD_TILES * 4);
   private readonly tileCounts = new Uint16Array(BOARD_TILES);
 
@@ -201,6 +204,7 @@ export class MockStarts {
   private enterMode(mode: StartsSubMode): void {
     this.mode = mode;
     this.pendingDeltas = [];
+    this.dabs.clear();
     if (mode === "remember") {
       this.clearBoardToCharcoal();
       for (const l of this.lineages) {
@@ -217,6 +221,7 @@ export class MockStarts {
 
   private showScene(): void {
     this.sceneStep = 0;
+    this.dabs.clear();
     this.pendingDeltas = this.sceneDeltas(0);
     this.lastSceneAdvanceMs = this.coordNowMs();
   }
@@ -451,10 +456,29 @@ export class MockStarts {
       } else if (typeof tileArg === "number" && tileArg >= 0 && tileArg < BOARD_TILES) {
         const dab = { tile: tileArg, r, g, b, glyph };
         // Behind a whole picture a colour would wait a second and be painted over at once.
-        if (this.mode === "show" && SHOW_SCENES[this.sceneId]?.everyFlap) this.pendingDeltas.unshift(dab);
+        if (this.mode === "show" && SHOW_SCENES[this.sceneId]?.everyFlap) this.dabs.set(dab.tile, dab);
         else this.pendingDeltas.push(dab);
       }
     }
+  }
+
+  /** The next `n` flips: a viewer's colour or the scene's, by turns while both wait. */
+  private takeFlips(n: number): TileDelta[] {
+    const batch: TileDelta[] = [];
+    while (batch.length < n) {
+      const dab = this.dabs.values().next().value;
+      if (dab && (!this.dabbedLast || this.pendingDeltas.length === 0)) {
+        this.dabs.delete(dab.tile);
+        this.dabbedLast = true;
+        batch.push(dab);
+        continue;
+      }
+      const flip = this.pendingDeltas.shift();
+      if (!flip) break;
+      this.dabbedLast = false;
+      batch.push(flip);
+    }
+    return batch;
   }
 
   private makeRecord(
@@ -599,7 +623,7 @@ export class MockStarts {
           this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
         }
       }
-      const batch = this.pendingDeltas.splice(0, perTick);
+      const batch = this.takeFlips(perTick);
       const armed = this.audioSyncActive && this.beatScenesArmed.includes(scene.id);
       for (let i = 0; i < batch.length; i++) {
         const d = batch[i]!;
