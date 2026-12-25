@@ -305,7 +305,7 @@ pub async fn create_podman_snapshot(
             crate::commands::common::acquire_snapshot_create_generation_locks(
                 &snapshot_dir,
                 expected_parent_dir.as_deref(),
-                false,
+                crate::commands::common::ParentLock::Shared,
             ),
         )
         .await?;

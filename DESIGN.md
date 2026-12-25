@@ -1923,6 +1923,26 @@ A clone restored the default way (`snapshot run --snapshot TAG`, whose memory ma
 snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
 before anything is saved, and the VM is left running.
 
+With `--memory-dir DIR` in place of `--full`, for a VM restored from a snapshot whose memory file is in
+DIR, the parent's file is not given back but becomes the new snapshot's (`src/storage/in_place.rs`):
+
+```bash
+fcvm snapshot run --snapshot p7 --name p7
+fcvm snapshot create --pid <p7 pid> --tag p7 --stop --memory-dir /dev/shm/x --consume-parent
+```
+
+Firecracker saves the VM's state alone, and fcvm writes the VM's own pages over the file. A private file
+mapping has a page of its own for each page the VM wrote, so those are the pages `/proc/PID/pagemap` shows as
+present or swapped and not of the file. The VM is paused and never resumes, and the pages are looked up after the
+state is saved, since saving a device can write to guest memory. The parent is marked `memory.consumed` before the
+first byte of its file changes, and the file gets a new name. From then on every restore, serve and export of the
+parent is refused, also when the create is killed half way.
+
+Where the file cannot be taken over, the create writes a whole new file, leaves the parent as it was and logs the
+reason: the parent's file is not in DIR (a VM's first sleep, whose parent is the snapshot all of them are made from),
+anything else reads it, a memory server serves the VM, the VM has a balloon or huge pages, or its Firecracker does not
+say `mem-map` in its version.
+
 The two ways to write a diff:
 
 - **In place.** Before the pause, fcvm clones the parent's `memory.bin` into the new snapshot with FICLONE

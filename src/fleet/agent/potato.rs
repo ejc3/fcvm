@@ -175,6 +175,12 @@ impl PotatoCfg {
     /// `fcvm snapshot create` for putting player `n`, whose fcvm is `pid`, to sleep, its memory
     /// in `memory_dir` when given.
     ///
+    /// `--consume-parent`, there: a player that woke from its own snapshot is the only VM on it,
+    /// so the sleep writes what it changed over that snapshot's memory file and nothing else. A
+    /// first sleep, whose parent is the gold all players boot from, writes a file of its own. A
+    /// save that fails half way costs the player's snapshot, and the player then boots from the
+    /// gold as after any failed save.
+    ///
     /// `--no-probe`: a sleep whose parent gives it no write set (a first sleep from a gold
     /// that has none) would otherwise restore the new snapshot once to record one, about 2.2 s
     /// of the sleep (#2482, #2840). That set is never used: a player's snapshot is restored
@@ -196,6 +202,7 @@ impl PotatoCfg {
         if let Some(dir) = memory_dir {
             args.push("--memory-dir".into());
             args.push(dir.display().to_string());
+            args.push("--consume-parent".into());
         }
         args
     }
@@ -2902,7 +2909,8 @@ mod tests {
     }
 
     /// A sleep keeps the player's memory in the memory directory when the agent has one, so it
-    /// commits no btrfs transaction, and on the store when it has none.
+    /// commits no btrfs transaction, and there writes what the player changed over its last
+    /// snapshot's file. It is on the store when the agent has none.
     #[test]
     fn a_sleep_puts_the_memory_in_the_sleep_memory_dir() {
         assert_eq!(
@@ -2920,6 +2928,7 @@ mod tests {
                 "--no-probe",
                 "--memory-dir",
                 "/dev/shm/fcvm-potato",
+                "--consume-parent",
             ]
         );
         assert_eq!(

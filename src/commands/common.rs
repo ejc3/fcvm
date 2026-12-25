@@ -7286,19 +7286,39 @@ pub async fn acquire_snapshot_stage_lock(
 /// It also holds the parent's stage lock shared ([`acquire_snapshot_stage_lock`]).
 pub struct SnapshotCreateGenerationLocks {
     _files: Vec<std::fs::File>,
+    parent_is_exclusive: bool,
+}
+
+impl SnapshotCreateGenerationLocks {
+    /// Whether the parent's generation is held exclusively, as the target's or for itself.
+    pub fn parent_is_exclusive(&self) -> bool {
+        self.parent_is_exclusive
+    }
+}
+
+/// How a snapshot create locks the generation of its VM's parent snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentLock {
+    /// The create reads the parent.
+    Shared,
+    /// The create changes the parent, and waits for everyone else to be done with it.
+    Exclusive,
+    /// The create would change the parent, and can do without: exclusive when nobody holds the
+    /// lock, and shared otherwise. A `snapshot serve` holds it for as long as it runs.
+    ExclusiveIfFree,
 }
 
 fn snapshot_create_lock_requests(
     target_dir: &Path,
     parent_dir: Option<&Path>,
-    consume_parent: bool,
-) -> Vec<(PathBuf, bool)> {
-    let mut requests = vec![(target_dir.to_path_buf(), true)];
+    parent_lock: ParentLock,
+) -> Vec<(PathBuf, ParentLock)> {
+    let mut requests = vec![(target_dir.to_path_buf(), ParentLock::Exclusive)];
     if let Some(parent_dir) = parent_dir {
         // Re-creating the VM's current parent uses the target's exclusive lock for both
         // roles. Trying to flock the same inode through a second fd can self-deadlock.
         if parent_dir != target_dir {
-            requests.push((parent_dir.to_path_buf(), consume_parent));
+            requests.push((parent_dir.to_path_buf(), parent_lock));
         }
     }
     // Two creates may have inverse target/parent relationships. A single canonical order
@@ -7308,24 +7328,46 @@ fn snapshot_create_lock_requests(
 }
 
 /// Pin a snapshot create's target generation exclusively and its distinct parent generation
-/// shared, or exclusively when the create gives its memory file back (`consume_parent`). Locks are
-/// always acquired in canonical path order to prevent AB/BA deadlocks.
+/// as `parent_lock` says. Locks are always acquired in canonical path order to prevent AB/BA
+/// deadlocks.
 pub async fn acquire_snapshot_create_generation_locks(
     target_dir: &Path,
     parent_dir: Option<&Path>,
-    consume_parent: bool,
+    parent_lock: ParentLock,
 ) -> Result<SnapshotCreateGenerationLocks> {
     let mut files = Vec::new();
-    for (snapshot_dir, exclusive) in
-        snapshot_create_lock_requests(target_dir, parent_dir, consume_parent)
-    {
+    let mut parent_is_exclusive = parent_dir.is_some();
+    for (snapshot_dir, lock) in snapshot_create_lock_requests(target_dir, parent_dir, parent_lock) {
+        let exclusive = match lock {
+            ParentLock::Shared => false,
+            ParentLock::Exclusive => true,
+            ParentLock::ExclusiveIfFree => {
+                let path = snapshot_sibling(&snapshot_dir, "lock");
+                let file = open_lock_file(&path)
+                    .with_context(|| format!("creating snapshot lock: {}", path.display()))?;
+                match file.try_lock().map_err(std::io::Error::from) {
+                    Ok(()) => {
+                        files.push(file);
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("locking {}", path.display()))
+                    }
+                }
+            }
+        };
+        parent_is_exclusive &= exclusive;
         files.push(acquire_snapshot_dir_lock(&snapshot_dir, exclusive).await?);
     }
     // After the generation locks, in the order a memory file rewrite takes them.
     if let Some(parent_dir) = parent_dir {
         files.push(acquire_snapshot_stage_lock(parent_dir, false).await?);
     }
-    Ok(SnapshotCreateGenerationLocks { _files: files })
+    Ok(SnapshotCreateGenerationLocks {
+        _files: files,
+        parent_is_exclusive,
+    })
 }
 
 /// Refuse a snapshot of a restored VM whose restore has not been acknowledged.
@@ -9150,6 +9192,10 @@ pub enum ParentMemory<'a> {
     /// `Source`, and give it back to the store behind the save (`storage::consume`). The caller
     /// holds the parent's generation lock exclusively and a `SoleReader` of its memory file.
     Consumed(&'a Path),
+    /// Write only the VM's own pages, over the file itself, which the new snapshot takes over
+    /// (`--consume-parent` with `--memory-dir`, `storage::in_place`), or write a whole new file
+    /// where that cannot be. The caller holds what it holds for `Consumed`.
+    TakenOver(&'a Path),
     /// Write no memory file, only what the VM changed in it (`--overlay`,
     /// `super::snapshot_overlay`). The save leaves the VM's record of what it changed since its
     /// last snapshot as it is, so its diff parent stays the same.
@@ -9191,7 +9237,9 @@ async fn whole_file_from_parent(
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
 ) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused | ParentMemory::Overlay(_) => return Err(None),
+        ParentMemory::Unused | ParentMemory::TakenOver(_) | ParentMemory::Overlay(_) => {
+            return Err(None)
+        }
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
@@ -9352,6 +9400,76 @@ fn hand_memory_file_to_publication(
     )
 }
 
+/// The parent's memory file in `memory_dir`, when the VM's own pages can be written over it for the
+/// snapshot of `config`. Otherwise a whole new file is written, the parent is left as it is, and
+/// the log says why.
+async fn parents_file_to_take_over(
+    client: &crate::firecracker::FirecrackerClient,
+    parent: &Path,
+    memory_dir: &Path,
+    config: &crate::storage::snapshot::SnapshotConfig,
+) -> Option<crate::storage::in_place::InPlace> {
+    let prepared = async {
+        let version = client.version().await?;
+        anyhow::ensure!(
+            parse_firecracker_version(&version)?.mem_map,
+            "its Firecracker ({version}) cannot say where its memory is"
+        );
+        anyhow::ensure!(!client.memory_facts().await?.balloon, "it has a balloon");
+        anyhow::ensure!(!config.metadata.hugepages, "it is on huge pages");
+        let vmm = api_socket_peer_pid(client.socket_path())
+            .await
+            .context("finding its Firecracker")?;
+        crate::storage::in_place::InPlace::prepare(
+            vmm,
+            parent,
+            memory_dir,
+            u64::from(config.metadata.memory_mib) << 20,
+        )
+    };
+    match prepared.await {
+        Ok(prepared) => Some(prepared),
+        Err(error) => {
+            info!(
+                snapshot = %config.name,
+                parent = %parent.display(),
+                reason = %format!("{error:#}"),
+                "not saving over the parent's memory file; writing a whole new one"
+            );
+            None
+        }
+    }
+}
+
+/// Write the VM's own pages over the parent's memory file, which becomes the file behind `link`, the
+/// new snapshot's `memory.bin`. Returns the file's reclaim record and its path.
+async fn write_in_place(
+    save: crate::storage::in_place::InPlace,
+    map: PathBuf,
+    memory_dir: &Path,
+    link: PathBuf,
+    snapshot: &str,
+) -> Result<(crate::reclaim::Owner, PathBuf)> {
+    let next = crate::storage::disk::linked_memory_target(memory_dir);
+    let (written, owner, next) = tokio::task::spawn_blocking(move || {
+        save.write(&map, &next, &link, || begin_memory_file_owner(&next))
+            .map(|(written, owner)| (written, owner, next))
+    })
+    .await
+    .context("the thread that saves the VM's memory ended")?
+    .context("writing the VM's memory over its parent's")?;
+    info!(
+        snapshot = %snapshot,
+        memory_file = %next.display(),
+        written_bytes = written.bytes,
+        runs = written.runs,
+        lookup_us = written.lookup_us,
+        write_us = written.write_us,
+        "memory file written over the parent's"
+    );
+    Ok((owner, next))
+}
+
 /// How long a memory snapshot's pause and save may take: `max(300, mem_gib * 10)` seconds
 /// (64 GiB is 640 s, 128 GiB 1280 s). 64 GiB at about 500 MB/s takes 128 s for a full
 /// snapshot, and dirty-page tracking costs two to three times that.
@@ -9482,6 +9600,13 @@ pub async fn create_snapshot_core(
         );
     }
 
+    let mut in_place = match (parent_memory, memory_dir) {
+        (ParentMemory::TakenOver(parent), Some(dir)) => {
+            parents_file_to_take_over(client, parent, dir, &snapshot_config).await
+        }
+        _ => None,
+    };
+
     // Determine base memory for diff snapshot support.
     //
     // Firecracker resets the dirty bitmap after each snapshot, so the diff only
@@ -9538,6 +9663,7 @@ pub async fn create_snapshot_core(
                 .await
                 .context("reading the extents of the parent's memory file")?
             }
+            _ if in_place.is_some() => in_place.as_ref().map_or(0, |it| it.space_required()),
             // An overlay is no longer than a diff.
             _ => snapshot_space_required(
                 snapshot_config.metadata.memory_mib,
@@ -9681,7 +9807,13 @@ pub async fn create_snapshot_core(
         _ => None,
     };
     let mut overlay_disks = None;
-    if !has_base && overlay_save.is_none() {
+    // Where Firecracker says where the VM's memory is, for a save over the parent's file.
+    let memory_map_path = temp_snapshot_dir.join("memory.map");
+    // The state of a snapshot whose memory is gone after a reboot needs no flush.
+    let sync_snapshot_files = in_place
+        .is_some()
+        .then(|| !memory_dir.is_some_and(crate::storage::in_place::is_lost_at_a_reboot));
+    if !has_base && overlay_save.is_none() && in_place.is_none() {
         let created = match memory_dir {
             Some(dir) => {
                 // Recorded before it exists: a create killed before it publishes leaves the
@@ -9849,9 +9981,12 @@ pub async fn create_snapshot_core(
             // failpoint: hold between the read of the balloon and the save, where a
             // target set by `fcvm balloon` must not land.
             failpoint::hit_async("snapshot.post_balloon_read_pre_save").await;
-            let map = overlay_save
-                .as_ref()
-                .map(|it| it.map().display().to_string());
+            let map = match &overlay_save {
+                Some(save) => Some(save.map().display().to_string()),
+                None => in_place
+                    .is_some()
+                    .then(|| memory_map_path.display().to_string()),
+            };
             let save = |base: Option<&PathBuf>| {
                 snapshot_client.create_snapshot(SnapshotCreate {
                     snapshot_type: Some(snapshot_type.to_string()),
@@ -9861,6 +9996,7 @@ pub async fn create_snapshot_core(
                         .then(|| temp_memory_path.display().to_string()),
                     mem_map_path: map.clone(),
                     base_mem_file_path: base.map(|base| base.display().to_string()),
+                    sync_snapshot_files,
                 })
             };
             let consume = match &whole_file_base {
@@ -9910,6 +10046,17 @@ pub async fn create_snapshot_core(
             .memory(&temp_snapshot_dir)
             .await
             .map(|disks| overlay_disks = Some(disks));
+    }
+    if let (true, Some(save), Some(dir)) = (snapshot_result.is_ok(), in_place.take(), memory_dir) {
+        snapshot_result = write_in_place(
+            save,
+            memory_map_path.clone(),
+            dir,
+            temp_memory_path.clone(),
+            &snapshot_config.name,
+        )
+        .await
+        .map(|owned| memory_file_owner = Some(owned));
     }
 
     // Validate diff snapshot: detect KVM dirty page tracking failure.
@@ -9979,6 +10126,7 @@ pub async fn create_snapshot_core(
                                 mem_file_path: Some(full_memory_path.display().to_string()),
                                 mem_map_path: None,
                                 base_mem_file_path: None,
+                                sync_snapshot_files: None,
                             })
                             .await
                     }
@@ -12571,12 +12719,15 @@ mod tests {
         let parent = Path::new("/snapshots/a-parent");
         let target = Path::new("/snapshots/z-target");
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(parent), false),
-            vec![(parent.to_path_buf(), false), (target.to_path_buf(), true)]
+            snapshot_create_lock_requests(target, Some(parent), ParentLock::Shared),
+            vec![
+                (parent.to_path_buf(), ParentLock::Shared),
+                (target.to_path_buf(), ParentLock::Exclusive)
+            ]
         );
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(target), true),
-            vec![(target.to_path_buf(), true)]
+            snapshot_create_lock_requests(target, Some(target), ParentLock::Shared),
+            vec![(target.to_path_buf(), ParentLock::Exclusive)]
         );
     }
 
@@ -12585,9 +12736,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let parent = tmp.path().join("a-parent");
         let target = tmp.path().join("z-target");
-        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent), false)
-            .await
-            .unwrap();
+        let locks =
+            acquire_snapshot_create_generation_locks(&target, Some(&parent), ParentLock::Shared)
+                .await
+                .unwrap();
+        assert!(!locks.parent_is_exclusive());
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let contender_parent = parent.clone();
@@ -12615,12 +12768,41 @@ mod tests {
         // attempting a second flock on the same inode.
         let self_parent = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_snapshot_create_generation_locks(&target, Some(&target), false),
+            acquire_snapshot_create_generation_locks(&target, Some(&target), ParentLock::Shared),
         )
         .await
         .expect("target==parent lock acquisition self-deadlocked")
         .unwrap();
+        assert!(self_parent.parent_is_exclusive());
         drop(self_parent);
+    }
+
+    /// A create that can do without changing the parent takes it exclusively when nobody has it,
+    /// and does not wait for a `snapshot serve`, which holds it for as long as it runs.
+    #[tokio::test]
+    async fn a_parent_that_a_serve_holds_is_not_waited_for() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (parent, target) = (tmp.path().join("a-parent"), tmp.path().join("z-target"));
+        let take = || {
+            acquire_snapshot_create_generation_locks(
+                &target,
+                Some(&parent),
+                ParentLock::ExclusiveIfFree,
+            )
+        };
+        let locks = take().await.unwrap();
+        assert!(locks.parent_is_exclusive());
+        let other = open_lock_file(&snapshot_sibling(&parent, "lock")).unwrap();
+        assert!(other.try_lock_shared().is_err(), "the parent is not held");
+        drop(locks);
+
+        let serve = acquire_snapshot_dir_lock(&parent, false).await.unwrap();
+        let locks = tokio::time::timeout(std::time::Duration::from_secs(120), take())
+            .await
+            .expect("the create waited for the serve")
+            .unwrap();
+        assert!(!locks.parent_is_exclusive());
+        drop(serve);
     }
 
     #[test]

@@ -2372,6 +2372,7 @@ pub struct SnapshotHoldArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("whole_memory").args(["full", "memory_dir"]).multiple(true))]
 pub struct SnapshotCreateArgs {
     /// VM name to snapshot (mutually exclusive with --pid)
     #[arg(conflicts_with = "pid")]
@@ -2485,15 +2486,25 @@ pub struct SnapshotCreateArgs {
     /// again, and delete the parent afterwards. The save asks for less free space: the memory less
     /// what the parent gives back, and 8 GiB.
     ///
-    /// Only with `--full` and `--stop`: the new snapshot then holds every page itself, and the VM
-    /// never asks its memory server for another one. Only a VM restored through fcvm's own
+    /// Only with `--stop`, and with `--full` or `--memory-dir`. With `--full` the new snapshot holds
+    /// every page itself, and the VM never asks its memory server for another one. Only a VM restored through fcvm's own
     /// memory server in copy mode can be consumed: `FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy fcvm
     /// snapshot run --snapshot TAG`. A restore the default way maps the snapshot's file, and
     /// is refused. The create refuses, gives nothing back and leaves the VM running when another
     /// clone or a memory server reads the parent's memory file, when a separate `snapshot
     /// serve` serves the VM, and where the memory file cannot be completed from the parent's;
     /// the error says why. It waits for an export of the parent.
-    #[arg(long, requires_all = ["full", "stop"], conflicts_with_all = ["disk_only", "gpu_warm", "memory_dir"])]
+    ///
+    /// With `--memory-dir`, for a VM restored from a snapshot whose memory file is in that
+    /// directory, as one that sleeps and wakes is: the pages the VM wrote are written over that
+    /// file, which becomes the new snapshot's, under a new name. Nothing else is written, and no
+    /// second file is held. The new snapshot can have the parent's name. A save that fails after
+    /// the first page costs the parent, as above. Where the file cannot be written over, a whole
+    /// new one is written, the parent stays as it was, and the log says why: a parent whose
+    /// memory file is not in the directory or that anything else reads, a VM served by a memory
+    /// server, one with a balloon or on huge pages, and a Firecracker that does not say `mem-map`
+    /// in its version.
+    #[arg(long, requires_all = ["stop", "whole_memory"], conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub consume_parent: bool,
 
     /// How long to wait, in seconds, for the restore of a VM that was restored from a

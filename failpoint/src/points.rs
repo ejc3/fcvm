@@ -30,6 +30,8 @@ pub const HOST_POINTS: &[&str] = &[
     "snapshot.export.pre_rename",
     "snapshot.import.externals_staged",
     "snapshot.import.pre_publish",
+    "snapshot.in_place.half_written",
+    "snapshot.in_place.marked",
     "snapshot.install.pre_rename",
     "snapshot.install.post_rename",
     "snapshot.parent_reader_refused",
