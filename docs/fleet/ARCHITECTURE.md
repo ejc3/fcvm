@@ -2670,8 +2670,9 @@ starts nothing of the mode.
   rule and the lock to the reaper and the stages. The module applies each later order itself.
 - **An overlay order** is written to each side's injected file by rename (a Chromium-only
   transform to the fcvm side's alone) when its content or its `seq` differs from what the
-  replays serve, and the next reports carry its `seq` as `overlay_seq`. A new `seq` also starts
-  both searches again. An order equal to the one the replays serve writes nothing.
+  replays serve, and the next reports carry its `seq` as `overlay_seq`. A new `seq` also has
+  every page rendered again on both sides; the searches keep what they found (PROTOCOL.md,
+  "Pages mode"). An order equal to the one the replays serve writes nothing.
 - **An order to stop** ends the module: during its start the start is dropped where it is
   (every child it started is killed with its handle; the only tasks the start spawns are the
   workers' output readers, which end with the workers' output and start no process, and the

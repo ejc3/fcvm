@@ -1835,11 +1835,19 @@ on another snapshot or engine build, searches from nothing.
 renders once, all at once up to its most in flight, so the tiles show the change soon. Those
 renders count toward nothing in the search. The side then goes on at its level, phase, limit,
 curve and hold, and starts the interrupted dwell again. A page whose refresh render fails is
-left to the rotation. Another change starts another pass. The baseline is of the pages it was
-taken on: while a side's pages carry other content, a level is judged on CPU pressure and
-failures only, and once they carry the same content again (a clear) the render time counts
-again. A side takes its baseline again, after the other side found its limit, only with no
-overlay up.
+left to the rotation. Another change starts another pass.
+
+The baseline is of the pages it was taken on. While a side's pages carry other content, the
+render time says nothing: the side raises no level (a climb starts its dwell again, a hold is
+renewed) and still backs off on CPU pressure or a failure, and no curve point is added. What
+a dwell had on the baseline's content is kept for when that content is back (a clear), so a
+climb goes on between changes. A dwell that changes keep interrupting ends after 90 s once
+half the pages have a render, and the first baseline takes the plain pages' renders when they
+cover that many. A climbing side whose baseline was taken under an overlay takes it again
+once the pages have been plain for 90 s. A side also takes its baseline again after the other
+side found its limit, again only once the pages have been plain for 90 s; an overlay that
+lands in such a baseline sends the side straight back to its level, to hold, and the
+baseline is taken later.
 
 `state.renders` is absent while no host runs the mode. With one:
 
