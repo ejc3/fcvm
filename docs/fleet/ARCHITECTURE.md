@@ -667,6 +667,7 @@ encodes one small extra stream for it (`q=std`) and one decoder thread keeps up 
 region aggregator's stream is a near-lossless region a whole image tall, which one decoder
 thread does not keep up with (a 1280x720 renderer stream at `q=hi` fell 3 s behind on a
 g4dn.2xlarge). The aggregator waits for every tile at each slot as a region aggregator does,
+but for up to 500 ms past the slot's time instead of 150 (`--late-ms`; "The wait" below),
 draws a tile with nothing to send black, and encodes the image once: 1920x1080, libx264
 `veryfast`, zero-latency, High profile, no B-frames, a keyframe every 2 s, CRF 18 capped at
 7.5 Mbit/s (under the standard channel's 8.5 Mbit/s input limit). IVS's standard channel
@@ -702,6 +703,43 @@ channel's input price is unchanged ($2.00 an hour live, standard), and a viewer 
 rendition is billed at Full HD, $0.144 a viewer-hour against HD's $0.072 (North America, first
 10,000 hours a month, 2026-11-03); a viewer whose player picks 720p or lower is billed as
 before. Each renderer encodes its broadcast stream at 270 lines instead of 180.
+
+The wait. The `ffmpeg` that decodes a tile hands out each picture 35 ms after its last byte
+arrived (one frame and the work), or a frame or two later than that when units queued while it
+started up, for as long as it runs: 42 of 200 decoders fed from their start by a stream already
+running. That, the render and the network come out of the wait, so at 150 ms a tile whose
+frames reach the aggregator 100 ms after their slot is often drawn a frame or more behind its
+neighbours. Between re-tiles CPU is not what limits it. Measured with
+`fleet/tools/broadcast-late.py`, 20 tiles at 3 Mbit/s on 4 CPUs of a c8g.8xlarge (2026-12-25),
+the share of tile places drawn at another slot than the frame's, or black:
+
+| tile frames arrive after their slot | 150 ms wait | 500 ms wait |
+|---|---|---|
+| 40 ms | 0 to 2% | 0 |
+| 70 ms | 1 to 6% | 0 |
+| 100 ms | 7 to 17% | 0 |
+| 40 to 140 ms, each frame its own | 74 to 77% | 0 |
+| 40 ms, one tile of the 20 300 ms | 5 to 7% (that tile black) | 0 |
+| 40 ms, a re-tile every 10 s | 7 to 8%, 21 to 24 slots skipped in 40 s | 0.8 to 2.2%, none skipped |
+
+Three runs a cell of 20 s, 40 s with re-tiles (six runs for the last cell at 500 ms). Without
+re-tiles they took 2.2 to 2.3 cores for 30 frames a second. A frame goes out as soon as every
+tile has it, so the longer wait changed the output's delay only where a tile was late (median
+162 ms after the slot at 70 ms, 359 ms instead of 166 with the tile 300 ms late).
+A tile that stops delivering while connected holds the composite back by the whole wait, once:
+from then on it runs 500 ms behind, under the 2.2 s viewers are behind, until the tile
+delivers again or a new layout leaves it out. Meanwhile each other tile keeps the wait's 15
+slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 MB for 20
+tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
+wait).
+
+A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes
+over, and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot
+and the longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every
+tile at its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming
+composite keeps at most 17 decoded frames a tile until it is ready, then composes as any other
+and holds its encoded output, 60 slots at most. The peak resident memory with re-tiles was 353
+to 449 MiB on 4 CPUs and 184 to 187 on 8.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,
