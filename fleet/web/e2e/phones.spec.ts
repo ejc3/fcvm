@@ -347,6 +347,39 @@ test("taking a phone over gives the ten fixed actions; Rotate reaches the phone,
   await expect.poll(async () => (await mockPhones()).tiles[2]!.borrowed).toBeNull();
 });
 
+test("a phone taken over is given back from the top of its panel, in view however far the panel is scrolled", async ({ page }) => {
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: 640 });
+  await openPhones(page);
+  await page.getByTestId("phone-hit-phone:3").click();
+  await page.getByTestId("phone-take").click();
+  const back = page.getByTestId("phone-give-back");
+  await expect(back).toBeInViewport({ ratio: 1 });
+  await page.getByTestId("phone-restore-total").scrollIntoViewIfNeeded();
+  await expect(back).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("phone-countdown")).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("phone-back")).toBeInViewport({ ratio: 1 });
+  // the two buttons share a row
+  const [give, leave] = [(await back.boundingBox())!, (await page.getByTestId("phone-back").boundingBox())!];
+  expect(Math.abs(give.y - leave.y)).toBeLessThan(4);
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/phone-back-${page.viewportSize()!.width}.png` });
+  await back.click();
+  await expect.poll(async () => (await mockPhones()).tiles[2]!.borrowed).toBeNull();
+  await expect(back).toHaveCount(0);
+  await expect(page.getByTestId("phone-back")).toBeFocused();
+});
+
+test("a claim that ends by itself, with one of the phone's buttons focused, leaves the focus in the panel", async ({ page }) => {
+  await openPhones(page);
+  await page.getByTestId("phone-hit-phone:3").click();
+  await page.getByTestId("phone-take").click();
+  await page.getByTestId("phone-action-open_browser").focus();
+  await expect(page.getByTestId("phone-action-open_browser")).toBeFocused();
+  const claim = (await mockPhones()).tiles[2]!.borrowed!.session;
+  await page.evaluate((c) => void window.__phones!.client.act("release_phone", { claim: c }), claim);
+  await expect(page.getByTestId("phone-give-back")).toHaveCount(0);
+  await expect(page.getByTestId("phone-back")).toBeFocused();
+});
+
 test("Open nvidia.com and Robot Park reach the phone taken over, in order, as their own actions", async ({ page }) => {
   await openPhones(page);
   await page.getByTestId("phone-hit-phone:3").click();
