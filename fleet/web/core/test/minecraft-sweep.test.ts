@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextRead, pictureIsCurrent, pictureText, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, type PictureState } from "../minecraft-sweep.ts";
+import { nextRead, pictureIsCurrent, pictureText, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, sweepWindow, type PictureState } from "../minecraft-sweep.ts";
 import { fieldKey, type FieldCell } from "../minecraft-field.ts";
 
 const NOW = 1_000_000_000;
@@ -23,11 +23,21 @@ describe("whose world is read next", () => {
     }
     const all = cells.map((c) => c.n);
     for (const round of [0, 1, 2]) expect(order.slice(round * 128, (round + 1) * 128)).toEqual(all);
-    // the first round at the quick pace, the later ones over a minute
-    expect(began[127]! - began[0]!).toBe(127 * SWEEP_MIN_GAP_MS);
+    // the first round as fast as the sockets allow (sweepWindow), the later ones over a minute
+    expect(began[127]! - began[0]!).toBe(0);
+    expect(SWEEP_ROUND_MS / 128).toBeGreaterThan(SWEEP_MIN_GAP_MS);
     expect(began[383]! - began[255]!).toBeCloseTo(SWEEP_ROUND_MS, -2);
-    // and never more sockets than the 3D tiles have
-    expect(SWEEP_SOCKETS).toBeLessThanOrEqual(6);
+  });
+
+  it("reads eight at once, half as many after a read that failed, and works its way back", () => {
+    expect([SWEEP_SOCKETS, sweepWindow(8, true)]).toEqual([8, 8]);
+    expect([8, 4, 2, 1].map((w) => sweepWindow(w, false))).toEqual([4, 2, 1, 1]);
+    // one more socket for each window's worth of reads that came
+    let w = 4;
+    for (let k = 0; k < 5; k++) w = sweepWindow(w, true);
+    expect(Math.floor(w)).toBe(5);
+    for (let k = 0; k < 40; k++) w = sweepWindow(w, true);
+    expect(w).toBe(8);
   });
 
   it("puts a server that was reset or forked first, and takes its old picture off its cell", () => {

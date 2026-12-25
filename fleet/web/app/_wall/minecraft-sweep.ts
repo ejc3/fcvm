@@ -17,6 +17,7 @@ import {
   startingCells,
   SWEEP_READ_MS,
   SWEEP_SOCKETS,
+  sweepWindow,
   wholeWindow,
   worldFromMap,
   type FieldCell,
@@ -62,6 +63,8 @@ export class McSweep {
   private pictures = new Map<number, Picture>();
   private reading = new Map<number, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>();
   private last = 0;
+  /** How many reads may be open now. */
+  private window = SWEEP_SOCKETS;
   private full = document.createElement("canvas");
   private pixels: Uint8ClampedArray | undefined;
   /** The world the servers start from, as the worlds read so far agree, and its picture whole. */
@@ -95,7 +98,7 @@ export class McSweep {
       this.draw(p);
       left--;
     }
-    if (this.reading.size >= SWEEP_SOCKETS) return;
+    if (this.reading.size >= Math.floor(this.window)) return;
     const turn = nextRead(inp.cells, this.pictures, new Set([...this.reading.keys(), ...inp.held.keys()]), this.last, now);
     if (turn === null || now < turn.at) return;
     const c = inp.cells.find((x) => x.n === turn.n)!;
@@ -121,6 +124,7 @@ export class McSweep {
       if (r?.ws !== ws) return;
       this.end(n);
       this.stats[read ? "read" : "failed"]++;
+      this.window = sweepWindow(this.window, read);
     };
     this.reading.set(n, { ws, timer: setTimeout(() => done(false), SWEEP_READ_MS) });
     this.stats.mostOpen = Math.max(this.stats.mostOpen, this.reading.size);

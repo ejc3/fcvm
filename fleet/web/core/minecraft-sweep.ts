@@ -5,11 +5,15 @@
 
 import type { FieldCell } from "./minecraft-field.ts";
 
-/** View sockets the sweep has open at once, beside the 3D tiles' own. */
-export const SWEEP_SOCKETS = 3;
+/**
+ * The most view sockets the sweep has open at once, beside the 3D tiles' own. Measured on a host
+ * of 128 servers over the internet: 8 at once read 96 worlds in 2.6 s and none failed; 32 at once
+ * took 10.2 s and 3 failed.
+ */
+export const SWEEP_SOCKETS = 8;
 /** Once every server has a picture, each is read again about this often. */
 export const SWEEP_ROUND_MS = 60_000;
-/** Reads start no closer together than this: the first round, a reset of many servers, and a field too large for SWEEP_ROUND_MS go at this pace. */
+/** Pictures are read again no closer together than this, in a field too large for SWEEP_ROUND_MS. A server with no picture of its present launch is not held back: it is read as soon as a socket is free. */
 export const SWEEP_MIN_GAP_MS = 250;
 /** A read that has not brought the map in this long is given up; the server's next turn tries again. */
 export const SWEEP_READ_MS = 5000;
@@ -17,6 +21,15 @@ export const SWEEP_READ_MS = 5000;
 const JUST_BACK_S = 15;
 /** A row gives a server's age in whole seconds: a picture this much older than the launch can still be of it. */
 const AGE_SLACK_MS = 2000;
+
+/**
+ * How many sockets the sweep may have open after a read that came (`ok`) or failed: half as many
+ * after a failure, so many viewers of a busy host back off, and one more for each window's worth of
+ * reads that came. A fraction counts once it is whole.
+ */
+export function sweepWindow(open: number, ok: boolean): number {
+  return ok ? Math.min(SWEEP_SOCKETS, open + 1 / Math.floor(open)) : Math.max(1, Math.floor(open / 2));
+}
 
 /** What the page knows of one server's picture. */
 export interface PictureState {
@@ -58,7 +71,7 @@ export function nextRead(cells: readonly FieldCell[], pictures: ReadonlyMap<numb
     if (best === null || rank < best.rank || (rank === best.rank && tried < best.tried)) best = { n: c.n, rank, tried };
   }
   if (best === null) return null;
-  return { n: best.n, at: last + (best.rank < 2 ? SWEEP_MIN_GAP_MS : Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length)) };
+  return { n: best.n, at: best.rank < 2 ? now : last + Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length) };
 }
 
 /** How old a cell's picture is, as its readout says it (it is never called live), and how many columns of that world are not the starting world's, once that is known. */

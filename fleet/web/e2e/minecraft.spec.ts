@@ -1298,7 +1298,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 
-  test("each cell is its server's own world once read, a few sockets at a time, a reset server first, and nothing is read while the tab is hidden", async ({ page }, info) => {
+  test("each cell is its server's own world once read, eight sockets at a time, a reset server again, and nothing is read while the tab is hidden", async ({ page }, info) => {
     const views = { open: 0, most: 0 };
     page.on("websocket", (ws) => {
       if (!ws.url().endsWith("/view")) return;
@@ -1328,19 +1328,18 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
       await page.mouse.move(box.x + ((i % f.layout!.cols) + 0.5) * f.layout!.cellW, box.y + (Math.floor(i / f.layout!.cols) + 0.5) * f.layout!.cellH);
       await expect(page.getByTestId("mc-cell-readout")).toHaveText(new RegExp(`^mc-${i + 1} · .* · picture \\d+ s old, \\d+ columns? changed$`));
     }
-    // a server far down the queue is reset: its new world is read next, before hundreds never read
-    const far = Array.from({ length: 100 }, (_, k) => 512 - k);
-    const before = await sweep();
-    const n = far.find((x) => !before.own.includes(x))!;
+    // every server's picture comes, and one that is reset is read again once it is back
+    await expect.poll(async () => (await sweep()).own.length, { timeout: 60_000 }).toBeGreaterThan(500);
+    const n = 512;
     await page.evaluate((slot) => void window.__minecraft!.client.act("minecraft_reset", { slot }), `mc-${n}`);
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 10_000 }).toBe("restoring");
+    await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 12_000 }).toBe("running");
     await expect.poll(async () => (await sweep()).own.includes(n), { timeout: 12_000 }).toBe(true);
     const s = await sweep();
-    expect(s.own.length, "it did not wait for the others").toBeLessThan(400);
     expect(s.failed).toBe(0);
-    // the 3D tiles' six and the sweep's three; a tile's cut may have the old one closing yet
-    expect(s.mostOpen).toBeLessThanOrEqual(3);
-    expect(views.most).toBeLessThanOrEqual(12);
+    // the 3D tiles' six and the sweep's eight; a tile's cut may have the old one closing yet
+    expect(s.mostOpen).toBeLessThanOrEqual(8);
+    expect(views.most).toBeLessThanOrEqual(17);
     // the tab is hidden: what is being read is dropped, and nothing more is
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
