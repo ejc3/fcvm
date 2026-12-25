@@ -638,9 +638,10 @@ impl Round {
     }
 }
 
-/// The potato game's state. `ladder`, `rung`, `records`, `round_count` and `last_drop` are
-/// acknowledged state and stay in the coordinator's state file across a restart; the round,
-/// the players and the host do not, because no agent connection survives one.
+/// The potato game's state. `ladder`, `rung`, `records`, `round_count`, `last_drop` and
+/// `next_start_ms` are acknowledged state and stay in the coordinator's state file across a
+/// restart; the round, the players and the host do not, because no agent connection survives
+/// one.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Potato {
     /// The ladder being played: one rung for each of `sizes`, and any earlier size of the

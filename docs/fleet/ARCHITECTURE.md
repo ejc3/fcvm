@@ -2264,8 +2264,15 @@ and every sleep of a player ends a namespace.
   its own drops, which is three trips round the ladder. So the next round also starts no
   closer than 1.25 times the hold of the latest drop the pace caused, whatever its size, and
   1.5 times when that drop was in its round's first lap, where the start itself was past the
-  edge by an amount nobody measured (`Potato::next_start_ms`, #2969). Each such drop replaces
-  the last one's, so one early drop costs the next round a few more laps and no more.
+  edge by an amount nobody measured (`Potato::next_start_ms`, #2969). It holds until the
+  next drop the pace causes, which replaces it, or until a host with another allotment
+  connects. A round that ends another way (its deadline, a failed player, a viewer's
+  restart, a host that connects again) leaves it, and it is in the state file, so it
+  outlives a restart of the coordinator.
+  This rests on the sizes' edges being close together: beside Starts at 150 a second the
+  median drop of each of the four sizes was between 37 and 48 ms. Where they differ, a drop
+  of a slower size starts the next, faster size further from its edge, which costs that
+  round extra laps.
 - **The start never passes the configured one.** A ring with one player that cannot keep up
   drops every ball in its first lap at whatever hold the round started with, and each such
   drop would raise the next start by a quarter without end (two laps shrink the hold to
