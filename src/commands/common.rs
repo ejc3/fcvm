@@ -3168,14 +3168,11 @@ async fn cleanup_vm_inner(
     failures.record("reaping namespace holder process", holder_reaped);
     failures.record("stopping health monitor", health_stopped);
     failures.record("stopping VM listeners", listeners_stopped);
-    failures.record(
-        "verifying VM process reap",
-        verify_process_reaped("VM", vm_process_identity),
-    );
-    failures.record(
-        "verifying namespace holder process reap",
-        verify_process_reaped("namespace holder", holder_process_identity),
-    );
+    let vm_reaped = verify_process_reaped("VM", vm_process_identity);
+    let holder_gone = verify_process_reaped("namespace holder", holder_process_identity);
+    let processes_reaped = vm_reaped.is_ok() && holder_gone.is_ok();
+    failures.record("verifying VM process reap", vm_reaped);
+    failures.record("verifying namespace holder process reap", holder_gone);
 
     // Sampled HERE, before network cleanup reaps pasta, so the delta covers exactly the two
     // processes whose pre-kill CPU we subtracted. Anything reaped later (pasta) would add
@@ -3195,6 +3192,10 @@ async fn cleanup_vm_inner(
         }
     };
     failures.record("cleaning network", cleaned);
+    if !processes_reaped {
+        // Cleanup may have left the veth to go with the namespace, which such a process holds.
+        network.delete_left_link().await;
+    }
 
     // --- Phase 4: on-disk reaping. Synchronous — cleanup_vm does not return until every
     // one of these is done. They are independent of each other, so they run concurrently;
@@ -12129,7 +12130,10 @@ mod tests {
             at("let health_stopped = health_stopped.await;"),
             at("true => Some((network.cleanup().await"),
             at("tokio::join!(processes_gone, health_then_network)"),
+            at("let processes_reaped = vm_reaped.is_ok() && holder_gone.is_ok();"),
             at("let cleaned = network.cleanup().await;"),
+            at("if !processes_reaped {"),
+            at("network.delete_left_link().await;"),
         ];
         assert!(order.is_sorted(), "{order:?}");
         assert_eq!(cleanup.matches("network.cleanup()").count(), 2);

@@ -523,6 +523,8 @@ pub struct RoutedNetwork {
     host_veth: Option<String>,
     /// Cleanup leaves the veth to the kernel ([`NetworkManager::leave_link_to_kernel`]).
     link_goes_with_namespace: bool,
+    /// Cleanup left the veth ([`NetworkManager::delete_left_link`]).
+    link_left: bool,
     vm_ipv6: Option<String>,
     /// Held from the moment `vm_ipv6` is chosen until `cleanup` has removed everything
     /// that names it.
@@ -590,6 +592,7 @@ impl RoutedNetwork {
             namespace_id: None,
             host_veth: None,
             link_goes_with_namespace: false,
+            link_left: false,
             vm_ipv6: None,
             address_lease: None,
             default_iface: None,
@@ -1478,6 +1481,12 @@ impl NetworkManager for RoutedNetwork {
         self.link_goes_with_namespace = self.ipv6_prefix.is_some();
     }
 
+    async fn delete_left_link(&mut self) {
+        if std::mem::take(&mut self.link_left) {
+            self.delete_veth().await;
+        }
+    }
+
     async fn cleanup(&mut self) -> Result<()> {
         info!(vm_id = %self.vm_id, "cleaning up routed network resources");
 
@@ -1563,9 +1572,11 @@ impl NetworkManager for RoutedNetwork {
                 warn!(error = %e, namespace = %ns_name, "namespace cleanup failed");
                 if link_left {
                     self.delete_veth().await;
+                    link_left = false;
                 }
             }
         }
+        self.link_left = link_left;
 
         Ok(())
     }
@@ -2794,7 +2805,8 @@ mod tests {
     /// Cleanup leaves the veth to the kernel only in a process that said it exits next. Its
     /// route and the namespace's name are gone when cleanup returns, and the veth goes when
     /// the last holder of the namespace does. In any other process the veth is gone too, even
-    /// while something still holds the namespace. No TCP socket is left to be such a holder.
+    /// while something still holds the namespace. No TCP socket is left to be such a holder. A
+    /// veth that was left is deleted when a process of the VM turns out to be still there.
     ///
     /// RED BEFORE the sockets were destroyed: FIN-WAIT-1 after cleanup.
     #[cfg(feature = "privileged-tests")]
@@ -2809,9 +2821,10 @@ mod tests {
             assert!(out.status.success(), "{out:?}");
             String::from_utf8(out.stdout).unwrap()
         };
-        for (leaves, name, address) in [
-            (true, "fcvm-test-left", "2001:db8:51ef::7"),
-            (false, "fcvm-test-gone", "2001:db8:51ef::8"),
+        for (leaves, stays, name, address) in [
+            (true, false, "fcvm-test-left", "2001:db8:51ef::7"),
+            (false, false, "fcvm-test-gone", "2001:db8:51ef::8"),
+            (true, true, "fcvm-test-stay", "2001:db8:51ef::9"),
         ] {
             let host_veth = format!("{}-h", &name[5..]);
             assert_eq!(
@@ -2876,6 +2889,11 @@ mod tests {
             assert_eq!(route(address), "");
             assert!(!namespace::namespace_path(name).exists());
             assert_eq!(link_index(&host_veth).is_ok(), leaves);
+            if stays {
+                // A process of the VM did not exit, and holds the namespace.
+                network.delete_left_link().await;
+                assert!(link_index(&host_veth).is_err(), "{host_veth} is left");
+            }
             drop(holder);
             let started = std::time::Instant::now();
             while link_index(&host_veth).is_ok() {
