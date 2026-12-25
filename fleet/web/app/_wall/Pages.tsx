@@ -122,6 +122,7 @@ function Tile({ t, onZoom }: { t: PageTileView; onZoom: (key: string) => void })
 function Zoom({ t, onClose }: { t: PageTileView; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement | null>(null);
   const close = useRef<HTMLButtonElement | null>(null);
+  const onGround = useRef(false);
   // A layout effect: its cleanup runs while the dialog is still in the document. The focus is moved
   // here and not by `autoFocus`, which React applies before the dialog is modal.
   useLayoutEffect(() => {
@@ -146,9 +147,13 @@ function Zoom({ t, onClose }: { t: PageTileView; onClose: () => void }) {
         e.preventDefault();
         onClose();
       }}
-      // A press on the dialog itself is a press on the ground around the panel.
+      // A press that begins and ends on the dialog itself is on the ground around the panel; one
+      // that began inside (text being selected) and ends out there is not.
+      onPointerDown={(e) => {
+        onGround.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (onGround.current && e.target === e.currentTarget) onClose();
       }}
     >
       <div className="pg-zoom-panel">

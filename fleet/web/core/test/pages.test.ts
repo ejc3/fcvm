@@ -211,6 +211,14 @@ describe("the tiles", () => {
     expect(tile(v, "fcvm", "news.ycombinator.com").filled).toBe(true); // 250 / 200 = 1.25
     expect(tile(v, "fcvm", "www.elmundo.es").filled).toBe(false);
     expect(v.centre.sooner).toEqual({ label: "Sooner on", values: ["2", "0"], of: `of ${PAGES.length} pages` });
+  });
+
+  it("fills by the times the tiles show, not by an older report's", () => {
+    // the report says 100 against 200; since then a render of 289 ms came over the socket
+    const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg({ seq: 7, ms: 289, restore_ms: 41 }));
+    const v = pagesView(input({ frames: f }));
+    expect([tile(v, "fcvm", "example.com").time, tile(v, "kitesurf", "example.com").time]).toEqual(["289 ms", "200 ms"]);
+    expect([tile(v, "fcvm", "example.com").filled, tile(v, "kitesurf", "example.com").filled]).toEqual([false, true]);
     expect(v.centre.legend).toEqual(["The time on a tile: how long its last render took.", `Filled time: faster on that page by more than ${FILLED_PERCENT}%.`, "Strip: one mark per render."]);
   });
 });

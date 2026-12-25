@@ -9,7 +9,7 @@ import { serverNow } from "./clock.ts";
 import { hostNowOf, IMAGE_FAILURES_SAID, linkReach, SIDES, tileKey, type FramesState, type LinkState, type Mark, type Side, type TileImage } from "./pages-frames.ts";
 import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
 import * as T from "./pages-text.ts";
-import { sameViewer, type Renders, type RendersReport, type RendersSide, type RendersTile } from "./protocol.ts";
+import { sameViewer, type Renders, type RendersSide, type RendersTile } from "./protocol.ts";
 import { RENDERS_REFERENCE } from "./renders-reference.gen.ts";
 import type { ClientState } from "./store.ts";
 import { sleepView, verifyView, type SleepView } from "./view.ts";
@@ -334,12 +334,11 @@ export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): Mar
   return out;
 }
 
-/** For each page, which side is sooner by more than FILLED_PERCENT, from each tile's last render time. */
-function soonerBy(report: RendersReport | null, pages: readonly string[]): Map<string, Side | null> {
+/** For each page, which side is sooner by more than FILLED_PERCENT, from the last render time each tile shows. */
+function soonerBy(lastMs: (side: Side, page: string) => number | null, pages: readonly string[]): Map<string, Side | null> {
   const out = new Map<string, Side | null>();
   for (const p of pages) {
-    const f = report?.tiles.find((t) => t.page === p && t.side === "fcvm")?.last_ms ?? null;
-    const k = report?.tiles.find((t) => t.page === p && t.side === "kitesurf")?.last_ms ?? null;
+    const [f, k] = [lastMs("fcvm", p), lastMs("kitesurf", p)];
     let s: Side | null = null;
     if (f !== null && k !== null && f > 0 && k > 0) {
       const t = 1 + FILLED_PERCENT / 100;
@@ -503,7 +502,6 @@ export function pagesView(inp: PagesInput): PagesView {
   const cut = current === null || asleep || reach === "unreachable" || reach === "none" || (draining && reach !== "open");
   const sleep = st === null ? null : sleepView(st, srvNow, online, s.pending.some((p) => p.intent.name === "wake"));
   const pages = r?.pages ?? [];
-  const sooner = soonerBy(report, pages.map((p) => p.id));
 
   const empty =
     st === null
@@ -519,6 +517,7 @@ export function pagesView(inp: PagesInput): PagesView {
   /** How long a tile's last render took: the socket's figure while it is open, else the report's. */
   const lastMsOf = (side: Side, page: string): number | null =>
     (fromSocket || reach === "open" ? inp.frames.tiles[tileKey(side, page)]?.ms : undefined) ?? report?.tiles.find((t) => t.page === page && t.side === side)?.last_ms ?? null;
+  const sooner = soonerBy(lastMsOf, pages.map((p) => p.id));
 
   const tileOf = (side: Side, page: { id: string; url: string }): PageTileView => {
     const key = tileKey(side, page.id);

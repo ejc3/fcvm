@@ -94,6 +94,23 @@ test("a press on a tile zooms in on its VM: the picture at full size, following 
   }
 });
 
+test("the zoom closes on a press beside its panel, not on a drag that begins inside it", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const t = tile(page, "fcvm", r.pages[0]!.id);
+  await expect(t.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await t.getByTestId("pg-open").click();
+  const zoom = page.getByTestId("pg-zoom");
+  const note = (await zoom.locator(".pg-zoom-note").boundingBox())!;
+  await page.mouse.move(note.x + 20, note.y + note.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(3, 3);
+  await page.mouse.up();
+  await expect(zoom).toBeVisible();
+  await page.mouse.click(3, 3);
+  await expect(zoom).toHaveCount(0);
+});
+
 test("on a phone held sideways the zoomed picture is beside its figures, larger than the tile, and all of it is on the screen", async ({ page }) => {
   for (const [width, height] of [[844, 390], [568, 320]] as const) {
     await page.setViewportSize({ width, height });
