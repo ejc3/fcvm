@@ -20,9 +20,9 @@ const title = (page: Page) => page.getByTestId("starts-inspector").locator(".sta
 
 test("a flap that flips again offers its latest VM, and moves there only when asked", async ({ page }) => {
   await open(page);
-  // The flap of the newest VM: a twinkle or a snowflake, which flips again.
-  await page.waitForFunction(() => window.__starts!.client.state.waterfall.length > 0);
-  await select(page, await page.evaluate(() => window.__starts!.client.state.waterfall.at(-1)!.tile));
+  // The star's tip, flap (19, 1): its colour changes at every step of the scene, so it always
+  // flips again. The newest VM's flap may not: while the scene is first drawn it can be any one.
+  await select(page, 1 * 40 + 19);
   const shown = await title(page).textContent();
   const latest = page.getByTestId("starts-inspector-latest");
   await expect(latest).toHaveText(/^Show the latest VM \(#[\d,]+\)$/);

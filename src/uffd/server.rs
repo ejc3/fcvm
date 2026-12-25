@@ -1615,15 +1615,10 @@ impl UffdServer {
         // another snapshot drops from the page cache every memory file nothing holds
         // (`uffd::release`). The server keeps this descriptor until it is dropped and lends
         // it to whichever mode reads the file, so the mark lasts as long as the server.
-        if let Err(error) = super::release::mark_in_use(&mem_file).await {
-            warn!(
-                target: "uffd",
-                snapshot = %snapshot_id,
-                error = %error,
-                "could not mark the memory file in use: a server that starts for another \
-                 snapshot may drop its cached pages"
-            );
-        }
+        // Without it a create of the file's one VM could write into it (`mark_in_use`).
+        super::release::mark_in_use(&mem_file)
+            .await
+            .with_context(|| format!("marking {} in use", mem_file_path.display()))?;
 
         info!(
             target: "uffd",

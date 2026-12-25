@@ -460,6 +460,32 @@ fn maps_line(line: &str) -> Option<(u64, u64, &str, u64, u64, &str)> {
     ))
 }
 
+/// A private mapping of a part of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mapping {
+    /// Its address in the process.
+    pub address: u64,
+    pub len: u64,
+    /// Where in the file it begins.
+    pub offset: u64,
+}
+
+/// The private mappings in `maps`, a process's `/proc/<pid>/maps`, of the file `path` with the
+/// inode `inode`.
+pub(crate) fn private_mappings(maps: &str, path: &Path, inode: u64) -> Vec<Mapping> {
+    maps.lines()
+        .filter_map(maps_line)
+        .filter(|(_, _, perms, _, of, name)| {
+            *of == inode && Path::new(name) == path && perms.ends_with('p')
+        })
+        .map(|(start, end, _, offset, _, _)| Mapping {
+            address: start,
+            len: end - start,
+            offset,
+        })
+        .collect()
+}
+
 /// The runs, in byte offsets of the file `path` (inode `inode`), of the pages that `maps` maps
 /// privately from it and that `pagemap` reports present and no longer file pages: the pages
 /// the process wrote. None when no mapping of that file is in `maps`.
@@ -472,14 +498,10 @@ fn written_runs(
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut matched = false;
     let mut entries = vec![0u8; PAGEMAP_CHUNK * 8];
-    for (start, end, perms, file_offset, line_inode, line_path) in
-        maps.lines().filter_map(maps_line)
-    {
-        if line_inode != inode || Path::new(line_path) != path || !perms.ends_with('p') {
-            continue;
-        }
+    for mapping in private_mappings(maps, path, inode) {
+        let (start, file_offset) = (mapping.address, mapping.offset);
         matched = true;
-        let pages = (end - start) / PAGE;
+        let pages = mapping.len / PAGE;
         let mut done = 0u64;
         while done < pages {
             let count = (pages - done).min(PAGEMAP_CHUNK as u64) as usize;

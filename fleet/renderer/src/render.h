@@ -135,9 +135,10 @@ class Renderer {
   void* fill_a_ = nullptr;
   void* fill_g_ = nullptr;
   void* th_ = nullptr;     // float over the drawn region: the first sample's eye-ray march (k_march)
-  void* ring_g_[TEMPORAL_WINDOW] = {};  // float4: frame's mean albedo guide + packed normal of the first sample
-  void* hold_g_ = nullptr;     // float4: hold's albedo guide sum + packed normal
-  void* display_g_ = nullptr;  // float4 over the resolved region: resolved albedo guide
+  void* ring_g_[TEMPORAL_WINDOW] = {};  // float4: frame's mean albedo guide + packed normal of the first sample and its bits (denoise.h)
+  void* hold_g_ = nullptr;     // float4: hold's albedo guide sum + packed normal and its bits (denoise.h)
+  void* display_g_ = nullptr;  // float4 over the resolved region: resolved albedo guide and the pixel's kind (pixel_kind, denoise.h)
+  void* hold_blend_g_ = nullptr;  // display_g_ as it was when the current hold began
   void* dn_[2] = {};           // float4 over the resolved region: the denoiser's ping-pong (E, variance)
   void* dn_gp_ = nullptr;      // float4 over the resolved region: the denoiser's guide (k_resolve)
   void* stream_ = nullptr;

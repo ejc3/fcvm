@@ -100,7 +100,12 @@ const IN_USE_RETRY: Duration = Duration::from_millis(10);
 ///
 /// The mark is a shared `flock`. A release pass holds the file exclusively only around one
 /// `posix_fadvise` call, so the wait here is that call's length.
+///
+/// A reader that cannot take the mark must not read: `snapshot create --consume-parent` takes a
+/// memory file without another mark as one that only its own VM reads, and gives its blocks back
+/// or writes that VM's pages into it.
 pub async fn mark_in_use(file: &File) -> std::io::Result<()> {
+    failpoint::fails("memory_file.mark_in_use")?;
     loop {
         // Fully qualified: `std::fs::File` has inherent `try_lock_*` methods with another
         // error type, and inherent methods win over trait methods.

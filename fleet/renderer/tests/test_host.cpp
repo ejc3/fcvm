@@ -37,6 +37,7 @@
 #include "../src/relief.h"
 #include "check.h"
 #include "clouds_check.h"
+#include "denoise_check.h"
 #include "tls_check.h"
 
 struct ServerTest {
@@ -742,6 +743,7 @@ static void check_autopilot_lap() {
 
 int main() {
   clouds::run();
+  denoise::check();
   // --- direct-stream admission (fleet/PROTOCOL.md "admission"; the same vector is in
   // src/fleet/coord/admission.rs: key 07 x 32, viewer v-3, expiry 1000)
   {
@@ -2089,6 +2091,18 @@ int main() {
     for (auto& l : source_lines("../src/render.cu"))
       passed = passed || l.find("occ.cloud = cloud_bit(cur_g[") != std::string::npos;
     CHECK(passed, "k_finish gives occ_vis the pixel's cloud bit");
+  }
+
+  {
+    // Every place that puts samples together says when they are of two kinds (denoise.h): the
+    // samples of a frame and of a hold, a checkerboard's fill, the frames before, and the motion
+    // a hold starts from.
+    int n = 0;
+    for (auto& l : source_lines("../src/render.cu"))
+      for (const char* w : {"else nrm = with_mixed(nrm, mixes(id,", "ga.w = with_mixed(ga.w, mixes(aux.y,", "with_mixed(nrm, mixed_bit(gk.w))",
+                            "hc_mixed = hc_mixed || mixed_bit(hg.w)", "mixes_pixel(cur_aux[eidx].y, g0.w, hg.w)"})
+        n += l.find(w) != std::string::npos;
+    CHECK(n == 5, "%d of the 5 places mark a pixel mixed from two kinds", n);
   }
 
   // The baked ground (relief.h): gullies' spurs, rock and trees stand above surface_h.

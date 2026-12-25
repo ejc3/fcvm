@@ -9,9 +9,9 @@
 //!
 //! The cpuset ([`RingCgroup`]) makes the K physical. It is a cgroup under the agent's
 //! delegated unit whose `cpuset.cpus` is exactly K host CPUs. Every process the agent starts
-//! for the ring joins it before it executes, and fcvm puts each VM's own scope under it
-//! (`FCVM_CGROUP_PARENT`), so the VMMs, the restores and the `fcvm snapshot create` commands
-//! run on those K CPUs and nowhere else. A host where the cgroup cannot be made (no
+//! for the ring joins it before it executes, and fcvm keeps each VM under it, in the cgroup
+//! it joined or in a scope of the VM's own (`FCVM_CGROUP_PARENT`), so the VMMs, the restores
+//! and the `fcvm snapshot create` commands run on those K CPUs and nowhere else. A host where the cgroup cannot be made (no
 //! delegation, no cpuset controller, fewer than K CPUs) keeps the ledger alone, and the
 //! agent says so (`confined: false`).
 
@@ -116,8 +116,8 @@ pub struct RingCgroup {
     /// cgroup2 root is the `FCVM_CGROUP_PARENT` of the ring's fcvm commands.
     group: CpuCgroup,
     /// `<potato>/tools`: a process the agent starts for the ring writes itself here before
-    /// it executes. `fcvm snapshot create` stays there; an fcvm that runs a VM then moves to
-    /// its own scope under the ring's cgroup.
+    /// it executes. `fcvm snapshot create` and the players' VMs stay there; the gold's fcvm
+    /// moves to its own scope under the ring's cgroup.
     join: Join,
 }
 
@@ -179,6 +179,15 @@ impl RingCgroup {
     pub fn confine(&self, cmd: &mut std::process::Command) {
         cmd.env(crate::cgroup::PARENT_ENV, self.group.below());
         self.join.confine(cmd);
+    }
+
+    /// [`Self::confine`] for the fcvm of a player's VM: the VM stays in the cgroup the fcvm
+    /// joins and gets no scope of its own. The kernel takes 10 to 20 ms to move a process
+    /// between cgroups when it has not just moved another, and a scope is two moves, in and
+    /// out, on every wake.
+    pub fn confine_player(&self, cmd: &mut std::process::Command) {
+        self.confine(cmd);
+        cmd.env(crate::cgroup::PARENT_ENV, "none");
     }
 
     /// The CPU time the ring's processes have used, in microseconds (`cpu.stat`'s
@@ -355,6 +364,14 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim(),
             "system.slice/agent.service/potato"
         );
+        assert_eq!(std::fs::read_to_string(&procs).unwrap(), "0");
+        // a player's VM joins as every other does, and makes no scope: no move out of it
+        std::fs::write(&procs, "").unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo $FCVM_CGROUP_PARENT"]);
+        ring.confine_player(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "none");
         assert_eq!(std::fs::read_to_string(&procs).unwrap(), "0");
         std::fs::remove_file(&procs).unwrap();
         let mut cmd = std::process::Command::new("/bin/true");
