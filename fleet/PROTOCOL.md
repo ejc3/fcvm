@@ -81,7 +81,7 @@ that first message; any other first message is admitted without a ticket and han
 usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything else counts as
 none) that every tab of one browser reads from its storage; it says which seats are one
 person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
-broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
+broadcast to show instead (Phones, Starts, Windows, Minecraft, Pages): while it is visible it is seated as soon
 as there is room, without a reload. `patches` asks for `patch` messages in place of snapshots
 (below); a connection that does not say it is sent snapshots alone.
 

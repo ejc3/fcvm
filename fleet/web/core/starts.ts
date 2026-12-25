@@ -26,6 +26,7 @@ import {
   type VmRecord,
   LINEAGE_FLAG_VIEWER_COLOR,
 } from "./starts-proto.ts";
+import type { NoVideo } from "./novideo.ts";
 import { BEAT_SCENES_UNSAID, DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
@@ -843,18 +844,17 @@ export interface StartsWaitInput {
   connected: boolean;
   /** The page has the coordinator's state (its first snapshot arrived). */
   hasState: boolean;
-  /** The admission locked this page out of a live seat, and whether one is free now. */
-  locked: boolean;
-  seatFree: boolean;
-  /** The admission asks for the human check and the page has no direct token yet. */
+  /** The coordinator's reason for no live video here (`noVideo`); null with a place, or before the check. */
+  noVideo: NoVideo | null;
+  /** The admission asks for the human check first. */
   verifyNeeded: boolean;
 }
 
 export interface StartsWaitText {
   title: string;
   sub: string;
-  /** Offer the reload that takes a free seat. */
-  reload: boolean;
+  /** Moves the live board here from another tab of this browser; null when none has it. */
+  button: string | null;
 }
 
 export function startsWaitText(i: StartsWaitInput): StartsWaitText {
@@ -862,34 +862,21 @@ export function startsWaitText(i: StartsWaitInput): StartsWaitText {
     return {
       title: "Connecting to fleet coordinator…",
       sub: "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.",
-      reload: false,
+      button: null,
     };
   }
-  if (i.locked) {
-    return i.seatFree
-      ? {
-          title: "A live seat is now open",
-          sub: "A new connection is required to take the open seat on the live microVM board.",
-          reload: true,
-        }
-      : {
-          title: "All live seats are full",
-          sub: "All direct seats are currently held. A new connection is required when one frees up; a reload prompt will appear here.",
-          reload: false,
-        };
-  }
+  // Before the check every page is locked out, whatever room there is: the check comes first.
   if (i.verifyNeeded) {
-    return {
-      title: "Verification required for live stream",
-      sub: "Complete the check to connect to the live dual-stack microVM board.",
-      reload: false,
-    };
+    return { title: "One check first", sub: "The live board starts here once you pass it.", button: null };
+  }
+  if (i.noVideo !== null) {
+    return { title: "No live board in this tab", sub: i.noVideo.text, button: i.noVideo.button };
   }
   // The fleet is awake (asleep and waking draw the wake card) and no host has published Starts.
   // Nothing says one will: a host on an image without the Starts service never does.
   return {
     title: "No host runs the Starts board now.",
     sub: "The board appears here when a fleet host starts serving it.",
-    reload: false,
+    button: null,
   };
 }
