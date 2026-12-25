@@ -595,6 +595,9 @@ struct Survey {
     unfit: Marked,
 }
 
+/// A block of a build: where, what, and the ground it took the place of.
+type Built = ((i32, i32, i32), Block, Option<Block>);
+
 /// A piece of land some build has taken: its footprint never changes, so what is built there
 /// next is the same size.
 #[derive(Debug)]
@@ -607,7 +610,7 @@ struct Lot {
     /// The ground as it was, over the footprint and the ring round it.
     ground: std::collections::BTreeMap<(i32, i32), Surface>,
     /// What stands there, in the order it was placed, with the ground it took the place of.
-    built: Vec<((i32, i32, i32), Block, Option<Block>)>,
+    built: Vec<Built>,
     done: bool,
 }
 
@@ -977,7 +980,7 @@ impl Village {
             for _ in 0..12 {
                 let design = design(kind, rng, bot);
                 let turn = rng.below(2) * 2 + u64::from(design.w != w || design.d != d);
-                let fits = if turn % 2 == 0 {
+                let fits = if turn.is_multiple_of(2) {
                     (design.w, design.d) == (w, d)
                 } else {
                     (design.d, design.w) == (w, d)
@@ -1070,7 +1073,7 @@ mod tests {
             blot(&mut s, 0, &mut |k| m[k] = "wood");
         }
         for k in 0..n {
-            let cover = m[k] == "grass" && rng(&mut s) % 9 == 0;
+            let cover = m[k] == "grass" && rng(&mut s).is_multiple_of(9);
             let top = if cover {
                 Cell::new(palette::index("plant"), y[k] + 1)
             } else if m[k] == "leaves" || m[k] == "wood" {

@@ -790,10 +790,7 @@ fn fly(
             // Past what needs nothing done.
             {
                 let world = world.read();
-                loop {
-                    let Some(op) = doing.job.ops.get(doing.at) else {
-                        break;
-                    };
+                while let Some(op) = doing.job.ops.get(doing.at) {
                     let Some(there) = block_at(&world, op.at) else {
                         return;
                     };
