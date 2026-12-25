@@ -171,8 +171,9 @@ from 170 the image is refused).
 **Minecraft** (PROTOCOL.md, "Minecraft mode"; `docs/fleet/minecraft.md`). Each tile opens its
 own WebSocket to the server's view socket, sends the page's direct token first, and draws the
 world in 3D on one WebGL2 canvas under the tiles (`core/minecraft-scene.ts`,
-`core/minecraft3d.ts`, `app/_wall/minecraft-stage.ts`): textured blocks (drawn in code by
-`core/minecraft-textures.ts`, no asset of the game), each player a figure with its name. Without
+`core/minecraft3d.ts`, `app/_wall/minecraft-stage.ts`): the blocks each column holds, asked
+for in the first message (`core/minecraft-blocks.ts`; a server from before them is drawn from its
+top blocks), with textures drawn in code by `core/minecraft-textures.ts` (no asset of the game), each player a figure with its name. Without
 WebGL2 it draws the map from above and says so. A tile shows its slot, ticks per second,
 "Up in X.XX s" and, for a copy, "Forked from mc-N in X.XX s". Reset, Fork and Take over sit on
 each tile; "Join" in the top row has the Java Edition version and a server's address. Take
@@ -183,8 +184,8 @@ and names every server in `minecraft.field`, and the page draws the field: every
 cell, six of them in 3D tiles (`FIELD_TILES`, `core/minecraft-field.ts`). Mock:
 `FLEET_MOCK_MINECRAFT=<n>` with `FLEET_MOCK_MINECRAFT_PORT`; `POST /mock/minecraft
 {"servers": 512, "per_host": 512}` runs that many in place of the ones there,
-`{"status_off": true}` stops the hosts' status rows, and `{"failed": [5]}` has them say server
-5 failed.
+`{"status_off": true}` stops the hosts' status rows, `{"failed": [5]}` has them say server
+5 failed, and `{"blocks_off": true}` makes them servers from before blocks were sent.
 
 **Potato** (PROTOCOL.md, "Potato mode"; ARCHITECTURE.md, "Potato mode"). A ring of CPU-only
 player VMs, each in its colour, bright while awake, dim while asleep and with a bar while it

@@ -9,6 +9,7 @@
     "0000:01:00.0"
   ],
   "gpus-host-scrubbed": true,
+  "gpus-reset-confirmed": true,
   "host-ipv6": "2001:db8:b::1",
   "dns": {
     "servers": [

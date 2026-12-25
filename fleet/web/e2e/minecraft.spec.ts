@@ -564,7 +564,7 @@ test("the page sends only the four intents and, on a view socket, its admission 
   expect(intents).toEqual(["claim_minecraft", "release_minecraft"]);
   for (const m of onView) {
     const keys = Object.keys(m).sort();
-    if (keys.length === 1) expect(keys).toEqual(["admit"]);
+    if (keys.includes("admit")) expect(keys).toEqual(["admit", "blocks"]);
     else {
       expect(keys).toEqual(["action", "keys", "pitch", "seq", "type", "yaw"]);
       for (const k of m["keys"] as string[]) expect(["forward", "back", "left", "right", "jump", "sprint"]).toContain(k);
@@ -765,6 +765,30 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
 });
 
+test("a tile asks for its server's blocks and draws them, and draws a server from before them from its top blocks", async ({ page }) => {
+  const firsts = async () => ((await (await fetch(`${COORD}/mock/minecraft-record`)).json()) as { firsts: Record<string, unknown>[] }).firsts;
+  try {
+    for (const old of [false, true]) {
+      await admin("/mock/minecraft", { release_all: true, blocks_off: old });
+      await openMinecraft(page);
+      expect(await renderer(page)).toBe("3d");
+      expect((await firsts()).length).toBeGreaterThanOrEqual(SLOTS.length);
+      for (const m of await firsts()) expect(m["blocks"]).toBe(true);
+      expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => !old));
+      for (const slot of SLOTS) {
+        await expect.poll(async () => (await drawnShare(page, slot)).share, { message: `${slot} old ${old}` }).toBeGreaterThan(0.9);
+        expect((await drawnShare(page, slot)).colours, slot).toBeGreaterThan(8);
+      }
+      // and what the bots build goes on arriving, in either form
+      const seq = (await tilesNow(page))["mc:1"]!.worldSeq!;
+      await expect.poll(async () => (await tilesNow(page))["mc:1"]!.worldSeq!, { timeout: 30_000 }).toBeGreaterThan(seq);
+      expect(Object.values(await tilesNow(page)).map((t) => t.errors)).toEqual(SLOTS.map(() => 0));
+    }
+  } finally {
+    await admin("/mock/minecraft", { blocks_off: false });
+  }
+});
+
 test("a new level of detail is taken by one tile a frame, not by all of them in one", async ({ page }) => {
   await openMinecraft(page);
   await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
@@ -849,6 +873,8 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   expect(await renderer(page)).toBe("flat");
   await expect(page.getByTestId("mc-gl")).toHaveCount(0);
   expect(await stageNow(page)).toBeNull();
+  // a map from above needs no blocks, and does not ask for them
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => false));
   await expect(page.getByTestId("mc-note")).toHaveText("Flat map: no WebGL2 in this browser.");
   expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
   for (const slot of SLOTS) {
@@ -862,7 +888,7 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   await context.close();
 });
 
-test("with reduced motion every tile is one still 3D view, drawn again only when its world changes", async ({ browser }, info) => {
+test("with reduced motion every tile is a still 3D view from behind a bot, drawn again only when its world changes", async ({ browser }, info) => {
   const context = await browser.newContext({ ...info.project.use, reducedMotion: "reduce" });
   const page = await context.newPage();
   await openMinecraft(page);
@@ -871,8 +897,21 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // the stage's count of frames drawn, with the page's own clock at that moment
   const drawn = () => page.evaluate(() => ({ st: window.__minecraft!.stage()!, at: performance.now() }));
   const { st: a, at: aAt } = await drawn();
-  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "wide"));
-  // the bots move and the page draws them again, from the same place
+  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "chase"));
+  // every place each tile's camera stands in, at each of the page's ticks
+  await page.evaluate(() => {
+    const seen: Record<string, string[]> = {};
+    (window as unknown as { __eyes: typeof seen }).__eyes = seen;
+    const look = () => {
+      for (const [id, s] of Object.entries(window.__minecraft!.stage()!.shots)) {
+        const at = (seen[id] ??= []);
+        if (at.at(-1) !== s.eye.join()) at.push(s.eye.join());
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  // the bots move and the page draws them again
   const where = async () => JSON.stringify((await tilesNow(page))["mc:1"]!.players.map((p) => [p.x, p.z]));
   const before = await where();
   await expect.poll(where, { timeout: 30_000 }).not.toBe(before);
@@ -880,7 +919,10 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // long enough to count frames against time
   await expect.poll(async () => (await drawn()).at - aAt, { timeout: 10_000 }).toBeGreaterThan(3000);
   const { st: b, at: bAt } = await drawn();
-  for (const id of Object.keys(a.shots)) expect(b.shots[id]!.eye, id).toEqual(a.shots[id]!.eye);
+  // the camera does not move with its bot: it stands still, for 4 s at least, until the bot has left the picture
+  const eyes = await page.evaluate(() => (window as unknown as { __eyes: Record<string, string[]> }).__eyes);
+  const most = 2 + Math.floor((bAt - aAt) / 4000);
+  for (const id of Object.keys(a.shots)) expect(eyes[id]!.length, id).toBeLessThanOrEqual(most);
   // never more than four frames a second: the frames drawn over the page's own elapsed time
   // (the pacer lets a frame go 4 ms early, so 246 ms apart; one more for a frame at either end)
   expect(b.frames - a.frames).toBeLessThanOrEqual(Math.ceil((bAt - aAt) / 246) + 1);
@@ -997,11 +1039,17 @@ test("a lost WebGL context gives the flat map and says the 3D view was lost; a r
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
   // the tile taking the copy shows its own timer, or the world once it runs: never nothing
   await expect(page.getByTestId("mc-tile-mc-2")).not.toHaveClass(/\btaking\b/);
+  // a server reset while the view is lost: its new socket asks for the blocks the view will draw
+  expect((await tilesNow(page))["mc:3"]!.worldSeq).not.toBeNull();
+  await page.getByTestId("mc-reset-mc-3").click();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null).toBeNull();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null, { timeout: 15_000 }).not.toBeNull();
   await page.evaluate(() => (window as unknown as { __lose: WEBGL_lose_context }).__lose.restoreContext());
   await expect.poll(() => renderer(page), { timeout: 15_000 }).toBe("3d");
   await expect.poll(async () => (await stageNow(page))?.held ?? 0, { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(page.getByText("3D view lost; showing the flat map.")).toHaveCount(0);
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => true));
 });
 
 // ---- a fleet of hundreds: the field ----------------------------------------------------------

@@ -1,19 +1,27 @@
 //! The tile's bots (azalea): they join the server, walk about the dry land of the map's region
-//! and build walls, the outlines of houses and towers of their own colour (`plan`), and the
-//! first of them is the one a viewer drives when they take the tile over. Their shared view of
-//! the world is what the map is read from.
+//! (`plan`) and build a village on it, each build with a little wool of its bot's colour
+//! (`village`), and the first of them is the one a viewer drives when they take the tile over.
+//! Their shared view of the world is what the map is read from.
 
+use crate::blocks;
+use crate::builder::{Builder, Doing, Eyes, Plans, Step, WALK_MS, walk_over};
 use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
 use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
-use crate::plan::{self, Shape, Step};
+use crate::plan::{self, Off};
 use crate::tile::{Player, Tile, unix_ms};
+use crate::village::{self, Block, Face, Op, Rect, Work};
 use azalea::block::BlockState;
-use azalea::pathfinder::PathfinderClientExt;
+use azalea::core::direction::Direction;
+use azalea::inventory::ItemStack;
 use azalea::pathfinder::goals::XZGoal;
+use azalea::pathfinder::{PathfinderClientExt, PathfinderOpts};
 use azalea::prelude::*;
 use azalea::protocol::address::ResolvedAddr;
-use azalea::protocol::packets::game::ClientboundGamePacket;
+use azalea::protocol::packets::game::s_interact::InteractionHand;
+use azalea::protocol::packets::game::s_use_item_on::{BlockHit, ServerboundUseItemOn};
+use azalea::protocol::packets::game::{ClientboundGamePacket, ServerboundSetCreativeModeSlot};
+use azalea::registry::builtin::ItemKind;
 use azalea::swarm::prelude::*;
 use azalea::{BlockPos, WalkDirection};
 use rand::{Rng, SeedableRng};
@@ -22,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// The wool each bot builds with, by bot number.
+/// The wool each bot's builds are marked with, by bot number.
 pub const COLORS: [&str; 8] = [
     "red", "blue", "yellow", "lime", "magenta", "orange", "cyan", "purple",
 ];
@@ -94,20 +102,7 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
                 tile.tps.lock().clear();
             }
         }
-        Event::Spawn => {
-            give_wool(&bot, state.n);
-            let mut t = tile.times.lock();
-            let spawned = tile
-                .bots
-                .lock()
-                .iter()
-                .flatten()
-                .filter(|c| c.logged_in())
-                .count();
-            if spawned >= tile.cfg.bots && t.bots_spawned.is_none() {
-                t.bots_spawned = Some(unix_ms());
-            }
-        }
+        Event::Spawn => give_wool(&bot, state.n),
         Event::Packet(p) if state.n == 0 => match &*p {
             ClientboundGamePacket::SetTime(t) => {
                 tile.tps.lock().sample(tile.mono_ms(), t.game_time)
@@ -120,9 +115,16 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
             p => {
                 for (pos, state) in server_blocks(p) {
                     tile.drive.lock().server_said(pos, state);
+                    tile.blocks.lock().touch(pos);
                 }
             }
         },
+        // The server tells each bot only of the blocks near it.
+        Event::Packet(p) => {
+            for (pos, _) in server_blocks(&p) {
+                tile.blocks.lock().touch(pos);
+            }
+        }
         Event::Disconnect(_) if state.n == 0 => {
             tile.drive.lock().keys.clear();
         }
@@ -133,56 +135,88 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
 
 /// A stack of the bot's wool in its first hotbar slot (the servers run in creative mode).
 fn give_wool(bot: &Client, n: usize) {
-    use azalea::inventory::ItemStack;
-    use azalea::protocol::packets::game::ServerboundSetCreativeModeSlot;
-    use azalea::registry::builtin::ItemKind;
-    let item = match COLORS[n % COLORS.len()] {
-        "red" => ItemKind::RedWool,
-        "blue" => ItemKind::BlueWool,
-        "yellow" => ItemKind::YellowWool,
-        "lime" => ItemKind::LimeWool,
-        "magenta" => ItemKind::MagentaWool,
-        "orange" => ItemKind::OrangeWool,
-        "cyan" => ItemKind::CyanWool,
-        _ => ItemKind::PurpleWool,
-    };
+    give(bot, Block::Wool(n));
+}
+
+/// A stack of `block`'s item in the first hotbar slot, held.
+fn give(bot: &Client, block: Block) {
     bot.write_packet(ServerboundSetCreativeModeSlot {
         slot_num: 36,
-        item_stack: ItemStack::new(item, 64),
+        item_stack: ItemStack::new(item_of(block), 64),
     });
     bot.set_selected_hotbar_slot(0);
+}
+
+fn item_of(block: Block) -> ItemKind {
+    match block {
+        Block::Cobblestone => ItemKind::Cobblestone,
+        Block::Stone => ItemKind::Stone,
+        Block::OakLog => ItemKind::OakLog,
+        Block::SpruceLog => ItemKind::SpruceLog,
+        Block::OakPlanks => ItemKind::OakPlanks,
+        Block::SprucePlanks => ItemKind::SprucePlanks,
+        Block::Bricks => ItemKind::Bricks,
+        Block::Glass => ItemKind::Glass,
+        Block::OakFence => ItemKind::OakFence,
+        Block::BlueIce => ItemKind::BlueIce,
+        Block::Gravel => ItemKind::Gravel,
+        Block::DirtPath => ItemKind::DirtPath,
+        Block::Farmland => ItemKind::Farmland,
+        Block::Wheat => ItemKind::WheatSeeds,
+        Block::Grass => ItemKind::GrassBlock,
+        Block::Dirt => ItemKind::Dirt,
+        Block::Sand => ItemKind::Sand,
+        Block::Snow => ItemKind::SnowBlock,
+        Block::SnowLayer => ItemKind::Snow,
+        Block::Moss => ItemKind::MossBlock,
+        Block::Podzol => ItemKind::Podzol,
+        Block::Wool(n) => match COLORS[n % COLORS.len()] {
+            "red" => ItemKind::RedWool,
+            "blue" => ItemKind::BlueWool,
+            "yellow" => ItemKind::YellowWool,
+            "lime" => ItemKind::LimeWool,
+            "magenta" => ItemKind::MagentaWool,
+            "orange" => ItemKind::OrangeWool,
+            "cyan" => ItemKind::CyanWool,
+            _ => ItemKind::PurpleWool,
+        },
+    }
 }
 
 /// What a bot that nobody drives is doing.
 #[derive(Debug, Clone)]
 enum Pilot {
-    /// Walking to a column.
-    Walk { x: i32, z: i32, until: u64 },
-    /// In the water: swimming straight for a dry column (up, and forward) until it stands on
-    /// land or the time runs out.
-    Swim { x: i32, z: i32, until: u64 },
-    /// Building: the columns left to raise, the one it is on, and its progress there.
-    Build {
-        steps: Vec<Step>,
-        at: usize,
-        /// Walking to the column's standing place until this time; 0 when not yet sent there.
-        walk_until: u64,
-        /// Blocks tried on this column.
-        tries: u32,
-        next: u64,
+    /// Walking to a column, with the job to start there.
+    Walk {
+        x: i32,
+        z: i32,
+        until: u64,
+        doing: Option<Doing>,
     },
-    /// Standing until `until`. `near`: the next walk is a short one (a bot just restored or
-    /// forked builds at once, so a copy and its source differ within seconds).
+    /// In the water or on a tree's crown: straight for a dry column (up, and forward) until it
+    /// is over land or the time runs out.
+    Leave { x: i32, z: i32, until: u64 },
+    /// Building: the job's ops, one at a time (`builder`).
+    Build(Builder),
+    /// Standing until `until`. `near`: the next build or walk is close by (a bot just restored
+    /// or forked builds at once, so a copy and its source differ within seconds).
     Idle { until: u64, near: bool },
+}
+
+impl Pilot {
+    /// The job it was on, to be taken up again.
+    fn doing(&self) -> Option<Doing> {
+        match self {
+            Pilot::Walk { doing, .. } => doing.clone(),
+            Pilot::Build(b) => Some(b.doing.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// How far a walk goes: across the map, or a few columns for a bot that has just been reseeded.
 const WALK_REACH: i32 = 28;
 const NEAR_REACH: i32 = 6;
-/// A bot places a block on a column no further than this from its eyes (the server refuses a
-/// block out of reach).
-const REACH: f64 = 4.0;
-
 /// What the bots' choices are reseeded on: a new session (the bots joined again) or a new scene
 /// (the agent posted this tile's own name and generation, as it does to a fork's copy).
 fn reseed_key(tile: &Tile) -> (u64, u64, String) {
@@ -219,6 +253,7 @@ pub async fn control(tile: Arc<Tile>) {
         tile.cfg.bots
     ];
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed(&tile));
+    let mut plans = Plans::new(tile.cfg.bots);
     // Choices are reseeded on each new session and each new scene: a restore keeps the bots
     // connected (their loopback connections survive it), so the scene the agent posts to the
     // copy, with its own name and generation, is what tells a fork from its source.
@@ -234,7 +269,9 @@ pub async fn control(tile: Arc<Tile>) {
         if s != session {
             session = s;
             rng = rand::rngs::StdRng::seed_from_u64(seed(&tile));
-            pilots.iter_mut().for_each(|p| {
+            plans.reseeded();
+            pilots.iter_mut().enumerate().for_each(|(n, p)| {
+                plans.put_down(n, p.doing());
                 *p = Pilot::Idle {
                     until: now + 300,
                     near: true,
@@ -245,6 +282,13 @@ pub async fn control(tile: Arc<Tile>) {
         let Some(first) = bots.iter().flatten().find(|c| c.logged_in()).cloned() else {
             continue;
         };
+        if tile.times.lock().bots_spawned.is_none() {
+            let own: Vec<_> = bots.iter().map(|b| b.as_ref().map(|b| b.entity)).collect();
+            let spawned = all_spawned(&first.ecs.read(), &own);
+            if spawned {
+                tile.times.lock().bots_spawned = Some(unix_ms());
+            }
+        }
         let region = {
             let mut r = tile.region.write();
             if r.is_none()
@@ -267,12 +311,14 @@ pub async fn control(tile: Arc<Tile>) {
             if driven {
                 drive_bot(&tile, bot, now);
                 reach_tick(&tile, bot, now);
+                plans.put_down(n, pilots[n].doing());
                 pilots[n] = Pilot::Idle {
                     until: now + 2_000,
                     near: false,
                 };
             } else {
-                fly(&tile, bot, &mut pilots[n], region, &mut rng, now);
+                let pilot = &mut pilots[n];
+                fly(&tile, bot, n, pilot, &mut plans, region, &mut rng, now);
             }
         }
         if n_tick.is_multiple_of(2) {
@@ -280,6 +326,16 @@ pub async fn control(tile: Arc<Tile>) {
         }
         status_tick(&tile, &bots, now);
     }
+}
+
+/// Whether every bot stands in a loaded chunk. Read from the clients and not from their `Spawn`
+/// events: each comes once, and with one of them lost or early the tile was never ready.
+fn all_spawned(
+    ecs: &azalea::ecs::world::World,
+    own: &[Option<azalea::ecs::entity::Entity>],
+) -> bool {
+    own.iter()
+        .all(|b| b.is_some_and(|b| ecs.get::<azalea::entity::InLoadedChunk>(b).is_some()))
 }
 
 fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
@@ -335,7 +391,11 @@ fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
         }
     }
     match action {
-        Action::Place => bot.start_use_item(),
+        Action::Place => {
+            // It may hold what it last built with.
+            give_wool(bot, 0);
+            bot.start_use_item();
+        }
         Action::Dig => bot.start_mining(first),
     }
 }
@@ -424,9 +484,12 @@ fn reach_tick(tile: &Tile, bot: &Client, now: u64) {
     let Some(g) = cur.as_mut() else { return };
     if tile.drive.lock().driving(now) {
         let (cells, ground) = reread(&world, g, x, z);
-        if !cells.is_empty() || !ground.is_empty() {
+        let mut runs = tile.blocks.lock();
+        let moved = cells.iter().map(|c| c[0] as usize);
+        let changed = runs.changes(&world, moved, None, |i| g.top(i));
+        if !cells.is_empty() || !ground.is_empty() || !changed.is_empty() {
             let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            tile.send(&map::delta_message(&cells, &ground, seq));
+            tile.send_change(&cells, &ground, runs.watched().then_some(&changed), seq);
         }
     }
     let told = tile
@@ -489,7 +552,7 @@ fn column(
         y -= 1;
     };
     let top = Cell::new(material, y);
-    if !palette::is_cover(material) {
+    if !covers(name, material) {
         return Some((top, top, name, y));
     }
     if let Some((was, ground)) = prev
@@ -506,9 +569,10 @@ fn column(
             break;
         };
         if !s.is_air() {
-            let m = palette::material(block_name(s));
+            let name = block_name(s);
+            let m = palette::material(name);
             ground = Cell::new(m, below);
-            if !palette::is_cover(m) {
+            if !covers(name, m) {
                 break;
             }
         }
@@ -517,9 +581,10 @@ fn column(
     Some((top, ground, name, y))
 }
 
-/// The y of a column's highest non-air block.
-fn top_y(world: &azalea::world::World, x: i32, z: i32) -> Option<i32> {
-    column(world, x, z, None).map(|c| c.3)
+/// Whether a column's ground is under this block: what `palette::is_cover` says, and a layer of
+/// snow (a block of it is ground; the two share a material).
+fn covers(name: &str, material: u8) -> bool {
+    palette::is_cover(material) || name == "minecraft:snow"
 }
 
 fn block_name(s: azalea::block::BlockState) -> &'static str {
@@ -527,27 +592,19 @@ fn block_name(s: azalea::block::BlockState) -> &'static str {
     k.to_str()
 }
 
-/// A build carried on from its column `at`, not before `next`.
-fn build_from(steps: &[Step], at: usize, next: u64) -> Pilot {
-    Pilot::Build {
-        steps: steps.to_vec(),
-        at,
-        walk_until: 0,
-        tries: 0,
-        next,
-    }
+/// The column a position is in.
+fn column_at(p: azalea::Vec3) -> (i32, i32) {
+    (p.x.floor() as i32, p.z.floor() as i32)
 }
 
 /// The column a bot stands in.
 fn column_of(bot: &Client) -> Option<(i32, i32)> {
-    let p = bot.position().ok()?;
-    Some((p.x.floor() as i32, p.z.floor() as i32))
+    bot.position().ok().map(column_at)
 }
 
-fn near(bot: &Client, x: i32, z: i32, within: f64) -> bool {
-    bot.position().is_ok_and(|q| {
-        (q.x - x as f64 - 0.5).abs() < within && (q.z - z as f64 - 0.5).abs() < within
-    })
+/// Whether a position is less than `by` off the middle of column (x, z), along x and along z.
+fn within(p: azalea::Vec3, x: i32, z: i32, by: f64) -> bool {
+    (p.x - x as f64 - 0.5).abs() < by && (p.z - z as f64 - 0.5).abs() < by
 }
 
 /// A bot that found no dry column in reach looks again this long after.
@@ -561,65 +618,99 @@ fn after_miss(now: u64, near: bool) -> Pilot {
     }
 }
 
-fn fly(tile: &Tile, bot: &Client, p: &mut Pilot, region: Region, rng: &mut impl Rng, now: u64) {
-    let _ = region;
+/// What a bot with nothing in hand does next.
+enum Next {
+    /// Straight for the nearest land, off the water or a tree.
+    Straight((i32, i32)),
+    /// A job (`Plans::next_job`).
+    Job(Doing),
+    /// By the pathfinder, if there is anywhere to go.
+    Walk(Option<(i32, i32)>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fly(
+    tile: &Tile,
+    bot: &Client,
+    n: usize,
+    p: &mut Pilot,
+    plans: &mut Plans,
+    region: Region,
+    rng: &mut impl Rng,
+    now: u64,
+) {
     match p.clone() {
         Pilot::Idle { until, near: short } if now >= until => {
             let Some((x, z)) = column_of(bot) else { return };
-            let grid = tile.grid.read();
-            let Some(grid) = grid.as_ref() else { return };
-            // A bot in the water leaves it before anything else: half the time it swims
-            // straight for the nearest shore, half the time the pathfinder takes it there (one
-            // gets it out where the other is stuck). The shore is looked for once.
-            let wet = plan::in_water(grid, x, z);
-            let shore = if wet {
-                plan::nearest_land(grid, x, z, 64)
-            } else {
-                None
+            let feet = bot.position().map_or(i32::MIN, |q| q.y.round() as i32);
+            // Chosen under the map's lock, and done after it: nothing asks the bot under a lock.
+            let next = {
+                let grid = tile.grid.read();
+                let Some(grid) = grid.as_ref() else { return };
+                // A bot in the water or on a tree's crown leaves it before anything else: straight
+                // for the nearest land, or by the pathfinder (one gets it out where the other is
+                // stuck; the pathfinder seldom finds a way down a tree). The land is looked for
+                // once.
+                if let Some(off) = plan::off_land(grid, x, z, feet) {
+                    let straight = if off == Off::Crown { 7 } else { 4 };
+                    match plan::nearest_land(grid, x, z, 64) {
+                        Some(to) if rng.random_ratio(straight, 8) => Next::Straight(to),
+                        shore => Next::Walk(shore),
+                    }
+                } else {
+                    let reach = region.w.max(region.h) as i32;
+                    match plans.next_job(grid, (x, z), n, rng.random(), short, reach, now) {
+                        Some(doing) => Next::Job(doing),
+                        None => {
+                            let reach = if short { NEAR_REACH } else { WALK_REACH };
+                            let picks: Vec<(i32, i32)> = (0..24)
+                                .map(|_| {
+                                    (
+                                        rng.random_range(-reach..=reach),
+                                        rng.random_range(-reach..=reach),
+                                    )
+                                })
+                                .filter(|(dx, dz)| !plans.village.covers(x + dx, z + dz))
+                                .collect();
+                            Next::Walk(plan::walk_target(grid, x, z, reach, &picks))
+                        }
+                    }
+                }
             };
-            if let Some((tx, tz)) = shore
-                && rng.random::<bool>()
-            {
-                bot.stop_pathfinding();
-                *p = Pilot::Swim {
-                    x: tx,
-                    z: tz,
-                    until: now + 8_000,
-                };
-                return;
-            }
-            let target = if wet {
-                shore
-            } else {
-                let reach = if short { NEAR_REACH } else { WALK_REACH };
-                let picks: Vec<(i32, i32)> = (0..24)
-                    .map(|_| {
-                        (
-                            rng.random_range(-reach..=reach),
-                            rng.random_range(-reach..=reach),
-                        )
-                    })
-                    .collect();
-                plan::walk_target(grid, x, z, reach, &picks)
+            let target = match next {
+                Next::Straight((x, z)) => {
+                    bot.stop_pathfinding();
+                    *p = Pilot::Leave {
+                        x,
+                        z,
+                        until: now + 8_000,
+                    };
+                    return;
+                }
+                Next::Job(doing) => {
+                    *p = start(bot, doing, (x, z), now);
+                    return;
+                }
+                Next::Walk(to) => to,
             };
             match target {
                 Some((tx, tz)) if (tx, tz) != (x, z) => {
-                    bot.start_goto(XZGoal { x: tx, z: tz });
+                    goto(bot, tx, tz);
                     *p = Pilot::Walk {
                         x: tx,
                         z: tz,
-                        until: now + 25_000,
+                        until: now + WALK_MS,
+                        doing: None,
                     };
                 }
-                // Already there: build where it stands.
-                Some(_) => *p = Pilot::Walk { x, z, until: now },
+                Some(_) => *p = after_miss(now, false),
                 // Nothing dry in reach (the map still loading, a region of water, a driven bot
                 // far outside the map): look again in a while, not at the next tick.
                 None => *p = after_miss(now, short),
             }
         }
         Pilot::Idle { .. } => {}
-        Pilot::Swim { x, z, until } => {
+        Pilot::Leave { x, z, until } => {
             let Some((bx, bz)) = column_of(bot) else {
                 return;
             };
@@ -637,145 +728,232 @@ fn fly(tile: &Tile, bot: &Client, p: &mut Pilot, region: Region, rng: &mut impl 
                 };
                 return;
             }
-            // Head for the shore at eye level; holding jump in water is swimming up.
+            // Head for the land at eye level; holding jump in water is swimming up.
             let eye = bot.position().map_or(64, |q| q.y.floor() as i32 + 1);
             bot.look_at(BlockPos::new(x, eye, z).center());
             bot.walk(WalkDirection::Forward);
             let _ = bot.set_jumping(true);
         }
-        Pilot::Walk { x, z, until } => {
-            if !(near(bot, x, z, 2.0) || now >= until || bot.is_goto_target_reached()) {
+        Pilot::Walk { x, z, until, doing } => {
+            if !walk_over(
+                bot.position().is_ok_and(|p| within(p, x, z, 2.0)),
+                bot.is_goto_target_reached(),
+                now,
+                until,
+            ) {
                 return;
             }
             bot.stop_pathfinding();
-            let Some((bx, bz)) = column_of(bot) else {
-                return;
-            };
-            let grid = tile.grid.read();
-            let Some(grid) = grid.as_ref() else { return };
-            if plan::land(grid, bx, bz).is_none() {
+            let dry = column_of(bot).is_some_and(|(bx, bz)| {
+                tile.grid
+                    .read()
+                    .as_ref()
+                    .is_some_and(|g| plan::land(g, bx, bz).is_some())
+            });
+            *p = match doing {
+                Some(doing) if dry => Pilot::Build(Builder::new(doing, now + 300)),
                 // The walk ended in the water or on a tree: go on to dry ground at once.
-                *p = Pilot::Idle {
-                    until: now,
-                    near: false,
-                };
-                return;
-            }
-            // Mostly walls and houses; the first shape that has a column to raise here.
-            let dir = rng.random_range(0..4usize);
-            let first = match rng.random_range(0..10u32) {
-                0..=3 => Shape::Wall,
-                4..=7 => Shape::House,
-                _ => Shape::Tower,
-            };
-            let steps = [first, Shape::Wall, Shape::Tower]
-                .into_iter()
-                .map(|shape| {
-                    let (len, rise) = match shape {
-                        Shape::Wall => (rng.random_range(4..=7), 2),
-                        Shape::House => (rng.random_range(4..=5), 2),
-                        Shape::Tower => (1, plan::MAX_RISE),
-                    };
-                    plan::plan(shape, grid, bx, bz, dir, len, rise)
-                })
-                .find(|s| !s.is_empty());
-            *p = match steps {
-                Some(steps) => Pilot::Build {
-                    steps,
-                    at: 0,
-                    walk_until: 0,
-                    tries: 0,
-                    next: now + 300,
-                },
-                None => Pilot::Idle {
-                    until: now + 500,
-                    near: false,
-                },
+                doing => {
+                    plans.put_down(n, doing);
+                    Pilot::Idle {
+                        until: now + if dry { 500 } else { 0 },
+                        near: false,
+                    }
+                }
             };
         }
-        Pilot::Build {
-            steps,
-            at,
-            walk_until,
-            tries,
-            next,
-        } => {
-            let Some(step) = steps.get(at).copied() else {
-                *p = Pilot::Idle {
-                    until: now + rng.random_range(500..2_500),
-                    near: false,
+        Pilot::Build(mut b) => {
+            let Ok(world) = bot.world() else { return };
+            // Before the world is locked: the client's tick holds the ECS, which these read, while
+            // it waits to write the world.
+            let at = bot.position().ok();
+            let path_done = bot.is_goto_target_reached();
+            let step = {
+                let world = world.read();
+                let sight = Sight {
+                    at,
+                    path_done,
+                    world: &world,
                 };
-                return;
+                b.step(now, &sight)
             };
-            // Walk to the column's standing place first: straight there, a step or two over
-            // level ground. The pathfinder is for the long walk: a search for every column
-            // (and a block every 350 ms) took 7% more CPU at 256 servers, and the search shares
-            // the guest's one CPU with the server.
-            if !near(bot, step.stand.0, step.stand.1, 0.4) {
-                if walk_until != 0 && now >= walk_until {
-                    // It could not get there: leave this column out.
-                    bot.walk(WalkDirection::None);
-                    let _ = bot.set_jumping(false);
-                    *p = build_from(&steps, at + 1, now);
-                    return;
+            let rect = b.doing.job.rect;
+            *p = Pilot::Build(b);
+            if let Some(at) = changes(&step) {
+                tile.blocks.lock().touch(at);
+            }
+            match step {
+                Step::Wait => {}
+                Step::Halt => halt(bot),
+                Step::Straight(to) => walk_round(tile, bot, rect, to),
+                Step::Path((x, z)) => {
+                    halt(bot);
+                    goto(bot, x, z);
                 }
-                let Ok(q) = bot.position() else { return };
-                let feet = q.y.floor() as i32;
-                // Jump when the place is higher than where it stands.
-                let up = tile.grid.read().as_ref().is_some_and(|g| {
-                    plan::land(g, step.stand.0, step.stand.1).is_some_and(|y| y + 1 > feet)
-                });
-                bot.look_at(BlockPos::new(step.stand.0, feet + 1, step.stand.1).center());
-                bot.walk(WalkDirection::Forward);
-                let _ = bot.set_jumping(up);
-                if walk_until == 0 {
-                    *p = Pilot::Build {
-                        steps,
-                        at,
-                        walk_until: now + 4_000,
-                        tries,
-                        next,
+                Step::Place(op) => act(bot, op),
+                Step::Break(at) => {
+                    let at = BlockPos::new(at.0, at.1, at.2);
+                    bot.look_at(at.center());
+                    bot.start_mining(at);
+                }
+                step @ (Step::Finish(plot) | Step::GiveUp(plot)) => {
+                    halt(bot);
+                    if matches!(step, Step::GiveUp(_)) {
+                        plans.village.given_up(plot);
+                    } else {
+                        plans.village.finished(plot);
+                    }
+                    *p = Pilot::Idle {
+                        until: now + rng.random_range(500..2_500),
+                        near: false,
                     };
                 }
-                return;
             }
-            if walk_until != 0 {
-                bot.walk(WalkDirection::None);
-                let _ = bot.set_jumping(false);
-            }
-            if now < next {
-                return;
-            }
-            let Ok(world) = bot.world() else { return };
-            let Some(y) = top_y(&world.read(), step.x, step.z) else {
-                *p = build_from(&steps, at + 1, now);
-                return;
-            };
-            // Raised to its height, or more blocks tried than it needs: the next column.
-            if y >= step.top || tries > (plan::MAX_RISE as u32) + 2 {
-                *p = build_from(&steps, at + 1, now + 300);
-                return;
-            }
-            let block = BlockPos::new(step.x, y, step.z);
-            let in_reach = bot
-                .eye_position()
-                .is_ok_and(|e| e.distance_to(block.center()) <= REACH);
-            if in_reach {
-                // Facing the column and looking far over it, so that the bot is not looking at
-                // the block: the click is then on the block's top face, and the new block goes
-                // on top of it (looking at its side would put the block beside it).
-                bot.look_at(BlockPos::new(step.x, y + 40, step.z).center());
-                bot.block_interact(block);
-            }
-            *p = Pilot::Build {
-                steps,
-                at,
-                walk_until: 0,
-                tries: tries + 1,
-                next: now + 600,
-            };
         }
     }
+}
+
+/// The block a step changes. Its column is read again though the server says nothing of it: the
+/// client takes a block it digs out of its own world at once.
+fn changes(step: &Step) -> Option<BlockPos> {
+    let (x, y, z) = match step {
+        Step::Place(op) => op.at,
+        Step::Break(at) => *at,
+        Step::Wait
+        | Step::Halt
+        | Step::Straight(_)
+        | Step::Path(_)
+        | Step::Finish(_)
+        | Step::GiveUp(_) => return None,
+    };
+    Some(BlockPos::new(x, y, z))
+}
+
+/// The bot's view of the world, for `builder`. It holds no `Client`: the world is locked while
+/// this is used, and a client may not be asked anything then.
+struct Sight<'a> {
+    at: Option<azalea::Vec3>,
+    path_done: bool,
+    world: &'a azalea::world::World,
+}
+
+impl Eyes for Sight<'_> {
+    fn there(&self, at: (i32, i32, i32)) -> Option<Option<&str>> {
+        block_at(self.world, at)
+    }
+
+    fn stands_at(&self, (x, z): (i32, i32)) -> bool {
+        self.at.is_some_and(|at| within(at, x, z, 0.35))
+    }
+
+    fn columns_off(&self, (x, z): (i32, i32)) -> i32 {
+        self.at
+            .map(column_at)
+            .map_or(i32::MAX, |(bx, bz)| (bx - x).abs().max((bz - z).abs()))
+    }
+
+    fn path_done(&self) -> bool {
+        self.path_done
+    }
+}
+
+fn halt(bot: &Client) {
+    bot.stop_pathfinding();
+    bot.walk(WalkDirection::None);
+    let _ = bot.set_jumping(false);
+}
+
+fn walk_round(tile: &Tile, bot: &Client, rect: Rect, to: (i32, i32)) {
+    bot.stop_pathfinding();
+    let Some(from) = column_of(bot) else { return };
+    let (x, z) = village::route(rect, from, to);
+    step_toward(tile, bot, x, z);
+}
+
+/// Start on a job from column `from`: walk there first when its first block is further off than
+/// a few steps.
+fn start(bot: &Client, doing: Doing, from: (i32, i32), now: u64) -> Pilot {
+    match doing.job.ops.get(doing.at) {
+        Some(&Op { stand: (x, z), .. }) if (x - from.0).abs().max((z - from.1).abs()) > 3 => {
+            goto(bot, x, z);
+            Pilot::Walk {
+                x,
+                z,
+                until: now + WALK_MS,
+                doing: Some(doing),
+            }
+        }
+        _ => Pilot::Build(Builder::new(doing, now + 300)),
+    }
+}
+
+/// Ask the pathfinder for column (x, z). It breaks nothing on the way: in creative mode a path
+/// through a wall would take the wall.
+fn goto(bot: &Client, x: i32, z: i32) {
+    bot.start_goto_with_opts(XZGoal { x, z }, PathfinderOpts::new().allow_mining(false));
+}
+
+/// Walk straight at column (x, z), jumping when it stands higher than the bot.
+fn step_toward(tile: &Tile, bot: &Client, x: i32, z: i32) {
+    let Ok(q) = bot.position() else { return };
+    let feet = q.y.floor() as i32;
+    let up = tile
+        .grid
+        .read()
+        .as_ref()
+        .is_some_and(|g| plan::land(g, x, z).is_some_and(|y| y + 1 > feet));
+    bot.look_at(BlockPos::new(x, feet + 1, z).center());
+    bot.walk(WalkDirection::Forward);
+    let _ = bot.set_jumping(up);
+}
+
+/// The block at `at`: `Some(None)` for air, `None` where the chunk is not loaded.
+fn block_at(world: &azalea::world::World, at: (i32, i32, i32)) -> Option<Option<&'static str>> {
+    let s = world.get_block_state(BlockPos::new(at.0, at.1, at.2))?;
+    Some((!s.is_air()).then(|| name_there(s)))
+}
+
+/// A block's name as a job spells it (`village::Block::name`).
+fn name_there(s: azalea::block::BlockState) -> &'static str {
+    let name = block_name(s);
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+/// Break the op's block, or place its block against the face the op names. The server checks
+/// that the block clicked is in reach, not that it can be seen, so the click is sent as it is.
+fn act(bot: &Client, op: Op) {
+    bot.look_at(BlockPos::new(op.at.0, op.at.1, op.at.2).center());
+    let Work::Place { block, face } = op.work else {
+        return;
+    };
+    let Some((x, y, z)) = op.support() else {
+        return;
+    };
+    give(bot, block);
+    let support = BlockPos::new(x, y, z);
+    let (dx, dy, dz) = face.offset();
+    let mut location = support.center();
+    location.x += f64::from(dx) * 0.5;
+    location.y += f64::from(dy) * 0.5;
+    location.z += f64::from(dz) * 0.5;
+    bot.write_packet(ServerboundUseItemOn {
+        hand: InteractionHand::MainHand,
+        block_hit: BlockHit {
+            block_pos: support,
+            direction: match face {
+                Face::Up => Direction::Up,
+                Face::North => Direction::North,
+                Face::South => Direction::South,
+                Face::West => Direction::West,
+                Face::East => Direction::East,
+            },
+            location,
+            inside: false,
+            world_border: false,
+        },
+        // Below any sequence the client's own prediction counts from.
+        seq: 0,
+    });
 }
 
 /// Every this many map reads, a row's ground is read again from the world whatever its top
@@ -783,48 +961,105 @@ fn fly(tile: &Tile, bot: &Client, p: &mut Pilot, region: Region, rng: &mut impl 
 const GROUND_REFRESH: u64 = 16;
 
 fn map_tick(tile: &Tile, bot: &Client, region: Region, tick: u64) {
-    let Ok(world) = bot.world() else { return };
-    let world = world.read();
+    if let Ok(world) = bot.world() {
+        read_world(tile, &world, region, tick);
+    }
+}
+
+/// Read the map from the bots' world, and send what changed since the last read.
+pub fn read_world(
+    tile: &Tile,
+    shared: &Arc<parking_lot::RwLock<azalea::world::World>>,
+    region: Region,
+    tick: u64,
+) {
+    let world = shared.read();
     let mut g = Grid::new(region);
     let mut names: std::collections::BTreeMap<&'static str, u32> = Default::default();
-    // What the map held: a column whose top block has not changed keeps its ground.
+    // What the map held: a column whose top block has not changed keeps its ground, and one whose
+    // chunk the bots have all walked away from keeps what was last read of it.
     let prev = tile.grid.read().clone().filter(|p| p.region == region);
     for j in 0..region.h as i32 {
         let fresh = j as u64 % GROUND_REFRESH == tick % GROUND_REFRESH;
         for i in 0..region.w as i32 {
             let at = (j * region.w as i32 + i) as usize;
-            let was = prev
-                .as_ref()
-                .filter(|_| !fresh)
-                .map(|p| (p.cells[at], p.ground[at]));
-            if let Some((top, ground, name, _)) = column(&world, region.x0 + i, region.z0 + j, was)
-            {
+            let was = prev.as_ref().map(|p| (p.cells[at], p.ground[at]));
+            let same = was.filter(|_| !fresh);
+            let read = column(&world, region.x0 + i, region.z0 + j, same);
+            if let Some((_, _, name, _)) = read {
                 *names.entry(name).or_default() += 1;
+            }
+            let read = read.map(|(top, ground, ..)| (top, ground));
+            if let Some((top, ground)) = read.or(was.filter(|w| w.0 != Cell::default())) {
                 g.cells[at] = top;
                 g.ground[at] = ground;
                 g.known += 1;
             }
         }
     }
-    drop(world);
+    if !tile
+        .world
+        .read()
+        .as_ref()
+        .is_some_and(|w| Arc::ptr_eq(w, shared))
+    {
+        *tile.world.write() = Some(shared.clone());
+    }
     let mut top_blocks: Vec<(&'static str, u32)> = names.into_iter().collect();
     top_blocks.sort_by_key(|b| std::cmp::Reverse(b.1));
     top_blocks.truncate(16);
     *tile.top_blocks.lock() = top_blocks;
     let mut cur = tile.grid.write();
     let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    // Under the grid's lock and the blocks': a socket that joins now reads this map or the one
+    // before, and the changes from it.
+    let mut runs = tile.blocks.lock();
     match cur.as_ref() {
         Some(old) if old.region == g.region => {
-            if let Some(d) = old.delta_message(&g, seq) {
-                tile.send(&d);
+            let (cells, ground) = (old.delta(&g), old.ground_delta(&g));
+            let moved = cells.iter().map(|c| c[0] as usize);
+            let changed = runs.changes(&world, moved, Some(tick), |i| g.top(i));
+            if blocks::is_most(&changed, region) {
+                let tops = map::delta_message(&cells, &ground, seq);
+                tile.send_map(tops.as_ref(), &g, &world, &mut runs, seq);
+            } else {
+                let changed = runs.watched().then_some(&changed);
+                tile.send_change(&cells, &ground, changed, seq);
             }
+        }
+        // The first map, or another region's.
+        _ if runs.wanted() => {
+            tile.send_map(Some(&g.map_message(seq)), &g, &world, &mut runs, seq);
         }
         _ => tile.send(&g.map_message(seq)),
     }
+    drop(runs);
+    drop(world);
     if g.known == g.cells.len() && tile.times.lock().map_ready.is_none() {
         tile.times.lock().map_ready = Some(unix_ms());
     }
     *cur = Some(g);
+}
+
+/// Where every player is and which way it looks, once for each. A client keeps an entity of its
+/// own for itself, and one more for it may come from what the server told another bot's client,
+/// which holds a place that is not kept up: the client's own (`own`) is the one that counts.
+fn places(
+    ecs: &mut azalea::ecs::world::World,
+    own: &[azalea::ecs::entity::Entity],
+) -> Vec<(azalea::entity::EntityUuid, azalea::Vec3, f32)> {
+    use azalea::ecs::prelude::{Entity, With};
+    use azalea::entity::{EntityUuid, LookDirection, Position, metadata::Player as PlayerMarker};
+    let mut q = ecs
+        .query_filtered::<(Entity, &EntityUuid, &Position, &LookDirection), With<PlayerMarker>>();
+    let mut all: Vec<_> = q
+        .iter(ecs)
+        .map(|(entity, uuid, at, look)| (!own.contains(&entity), *uuid, **at, look.y_rot()))
+        .collect();
+    all.sort_by_key(|p| p.0);
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|p| seen.insert(*p.1));
+    all.into_iter().map(|p| (p.1, p.2, p.3)).collect()
 }
 
 fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
@@ -834,17 +1069,11 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
         .iter()
         .find(|b| b.as_ref().is_some_and(|c| c.logged_in()))
     {
-        use azalea::ecs::prelude::With;
-        use azalea::entity::{LookDirection, Position, metadata::Player as PlayerMarker};
         if let Ok(list) = b.tab_list() {
-            let mut ecs = b.ecs.write();
-            let mut q = ecs.query_filtered::<(&azalea::entity::EntityUuid, &Position, &LookDirection), With<PlayerMarker>>();
-            let mut seen = std::collections::HashSet::new();
-            for (uuid, pos, look) in q.iter(&ecs) {
-                if !seen.insert(**uuid) {
-                    continue;
-                }
-                let Some(info) = list.get(&**uuid) else {
+            let own: Vec<_> = bots.iter().flatten().map(|b| b.entity).collect();
+            let at = places(&mut b.ecs.write(), &own);
+            for (uuid, pos, yaw) in at {
+                let Some(info) = list.get(&*uuid) else {
                     continue;
                 };
                 let name = info.profile.name.clone();
@@ -856,7 +1085,7 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
                     x: pos.x,
                     y: pos.y,
                     z: pos.z,
-                    yaw: look.y_rot(),
+                    yaw,
                 });
             }
         }
@@ -901,6 +1130,96 @@ mod tests {
 
     /// The tile's own server is joined without a DNS query: azalea sends one for port 25565 when
     /// it is given the address as text.
+    #[test]
+    fn a_placed_block_is_known_by_the_name_its_job_asked_for() {
+        use azalea::registry::builtin::BlockKind;
+        for (kind, block) in [
+            (BlockKind::Cobblestone, Block::Cobblestone),
+            (BlockKind::Stone, Block::Stone),
+            (BlockKind::OakLog, Block::OakLog),
+            (BlockKind::SpruceLog, Block::SpruceLog),
+            (BlockKind::OakPlanks, Block::OakPlanks),
+            (BlockKind::SprucePlanks, Block::SprucePlanks),
+            (BlockKind::Bricks, Block::Bricks),
+            (BlockKind::Glass, Block::Glass),
+            (BlockKind::OakFence, Block::OakFence),
+            (BlockKind::BlueIce, Block::BlueIce),
+            (BlockKind::Gravel, Block::Gravel),
+            (BlockKind::DirtPath, Block::DirtPath),
+            (BlockKind::Farmland, Block::Farmland),
+            (BlockKind::Wheat, Block::Wheat),
+            (BlockKind::GrassBlock, Block::Grass),
+            (BlockKind::Dirt, Block::Dirt),
+            (BlockKind::Sand, Block::Sand),
+            (BlockKind::SnowBlock, Block::Snow),
+            (BlockKind::Snow, Block::SnowLayer),
+            (BlockKind::MossBlock, Block::Moss),
+            (BlockKind::Podzol, Block::Podzol),
+            (BlockKind::RedWool, Block::Wool(0)),
+            (BlockKind::BlueWool, Block::Wool(1)),
+            (BlockKind::PurpleWool, Block::Wool(7)),
+        ] {
+            assert_eq!(name_there(kind.into()), block.name());
+        }
+    }
+
+    /// One real tile stayed not ready for good with its three bots at work: what counted them was
+    /// an event each client sends once.
+    #[test]
+    fn the_bots_have_spawned_when_each_stands_in_a_loaded_chunk() {
+        let mut ecs = azalea::ecs::world::World::new();
+        let bots: Vec<_> = (0..3).map(|_| Some(ecs.spawn_empty().id())).collect();
+        for b in &bots {
+            assert!(!all_spawned(&ecs, &bots));
+            ecs.entity_mut(b.unwrap())
+                .insert(azalea::entity::InLoadedChunk);
+        }
+        assert!(all_spawned(&ecs, &bots));
+        assert!(!all_spawned(&ecs, &[bots[0], None, bots[2]]), "not joined");
+        // the control loop asks each tick until it is so, and nothing else decides it
+        let src = include_str!("bots.rs");
+        let code = src.split("mod tests {").next().unwrap();
+        let set = "bots_spawned = Some(";
+        assert_eq!(code.matches(set).count(), 1);
+        assert!(code.find(set) > code.find("pub async fn control("));
+    }
+
+    /// The page drew a bot 30 blocks over the one that was building: the place of another
+    /// client's entity for it, whichever of the two was made first.
+    #[test]
+    fn a_bot_is_where_its_own_client_has_it() {
+        use azalea::entity::{EntityUuid, LookDirection, Position, metadata};
+        let at = |x: f64, y: f64| Position::new(azalea::Vec3::new(x, y, 0.5));
+        let (bot, visitor) = (1, 2);
+        for own_first in [true, false] {
+            let mut ecs = azalea::ecs::world::World::new();
+            let mut spawn = |uuid: u128, p: Position| {
+                ecs.spawn((
+                    metadata::Player,
+                    EntityUuid::new(format!("{uuid:032x}").parse().unwrap()),
+                    p,
+                    LookDirection::default(),
+                ))
+                .id()
+            };
+            let own = if own_first {
+                let own = spawn(bot, at(4.0, 65.0));
+                spawn(bot, at(0.0, 100.0));
+                own
+            } else {
+                spawn(bot, at(0.0, 100.0));
+                spawn(bot, at(4.0, 65.0))
+            };
+            spawn(visitor, at(9.0, 66.0));
+            let mut got: Vec<_> = places(&mut ecs, &[own])
+                .into_iter()
+                .map(|(uuid, p, _)| (uuid.as_u128(), p.x, p.y))
+                .collect();
+            got.sort_by_key(|p| p.0);
+            assert_eq!(got, [(bot, 4.0, 65.0), (visitor, 9.0, 66.0)], "{own_first}");
+        }
+    }
+
     #[test]
     fn a_server_given_as_an_ip_needs_no_dns() {
         let addr = known("127.0.0.1:25565").expect("an IP and a port");
@@ -994,13 +1313,286 @@ mod tests {
             w: 16,
             h: 16,
         };
+        read_map(world, region)
+    }
+
+    /// A region with a corner at (0, 0).
+    fn read_map(world: &azalea::world::World, region: Region) -> Grid {
         let mut g = Grid::new(region);
-        for i in 0..256 {
-            let (top, ground, ..) = column(world, i % 16, i / 16, None).unwrap();
+        let w = region.w as i32;
+        for i in 0..region.len() as i32 {
+            let (top, ground, ..) = column(world, i % w, i / w, None).unwrap();
             g.cells[i as usize] = top;
             g.ground[i as usize] = ground;
         }
         g
+    }
+
+    /// The bots walk away from a chunk and the client lets it go: the map keeps it as it was, for
+    /// the sockets open and for one that joins, and says what changed there once it is back.
+    #[test]
+    fn a_chunk_the_bots_walked_away_from_stays_in_the_map_until_it_is_read_again() {
+        use crate::blocks::tests::decode;
+        let region = Region {
+            x0: 0,
+            z0: 0,
+            w: 16,
+            h: 16,
+        };
+        let tile = Tile::new(crate::tile::Cfg {
+            bots: 0,
+            server: "127.0.0.1:1".into(),
+            region_side: 16,
+            bot_prefix: "b".into(),
+        });
+        let mut rx = tile.tx.subscribe();
+        let deep = || {
+            let (world, chunk) = grove();
+            for i in 0..256 {
+                for y in 62..64 {
+                    world
+                        .set_block_state(BlockPos::new(i % 16, y, i / 16), BlockKind::Stone.into());
+                }
+            }
+            (world, chunk)
+        };
+        let (world, chunk) = deep();
+        // the same chunk again, for when the server sends it once more
+        let (_, again) = deep();
+        let saved = Arc::try_unwrap(again).ok().unwrap().into_inner();
+        let shared = Arc::new(parking_lot::RwLock::new(world));
+        read_world(&tile, &shared, region, 0);
+        tile.blocks.lock().join();
+        let runs = |map: &serde_json::Value| decode(map["blocks"].as_str().unwrap(), 256);
+        let (map, _) = tile.map_message(true).unwrap();
+        let held = runs(&map);
+        let known = tile.grid.read().clone().unwrap();
+        assert_eq!(known.known, 256);
+        while rx.try_recv().is_ok() {}
+        drop(chunk);
+        // every row of the region is read for its blocks again in 64 reads
+        for tick in 1..=64 {
+            read_world(&tile, &shared, region, tick);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing changed, so nothing is sent"
+        );
+        assert_eq!(tile.grid.read().clone().unwrap(), known);
+        // leaves, the air under them and the ground
+        let (map, _) = tile.map_message(true).unwrap();
+        assert!(runs(&map) == held);
+        // it is back, with a block dug meanwhile
+        let _back = shared
+            .write()
+            .chunks
+            .upsert(azalea::core::position::ChunkPos::new(0, 0), saved);
+        shared
+            .read()
+            .set_block_state(BlockPos::new(3, 70, 2), BlockKind::Air.into());
+        read_world(&tile, &shared, region, 65);
+        let crate::tile::Told::Change { tops, runs } = rx.try_recv().unwrap() else {
+            panic!("a change");
+        };
+        for (told, field) in [(tops, "cells"), (runs, "blocks")] {
+            let v: serde_json::Value = serde_json::from_str(&told.unwrap()).unwrap();
+            assert_eq!(v[field].as_array().unwrap().len(), 1, "{v}");
+            assert_eq!(v[field][0][0], 2 * 16 + 3);
+        }
+    }
+
+    /// A bot's own view of the world, standing wherever it needs to.
+    struct There<'a>(&'a azalea::world::World);
+
+    impl Eyes for There<'_> {
+        fn there(&self, at: (i32, i32, i32)) -> Option<Option<&str>> {
+            block_at(self.0, at)
+        }
+        fn stands_at(&self, _: (i32, i32)) -> bool {
+            true
+        }
+        fn columns_off(&self, _: (i32, i32)) -> i32 {
+            0
+        }
+        fn path_done(&self) -> bool {
+            true
+        }
+    }
+
+    /// What a page holds from a map and the changes after it is what a map read afresh says,
+    /// through builds, blocks broken for them and take-downs, with nothing said by the server and
+    /// no column's new top given.
+    #[test]
+    fn every_block_a_job_places_or_breaks_is_sent_to_a_page_that_watches() {
+        use crate::blocks::{Blocks, tests::decode};
+        use azalea::core::heightmap_kind::HeightmapKind;
+        use azalea::core::position::ChunkPos;
+        const SIDE: i32 = 48;
+        let mut world = azalea::world::World::default();
+        world.chunks = azalea::world::ChunkStorage::new(256, 0);
+        let kind = HeightmapKind::WorldSurface;
+        let mut held = vec![];
+        for i in 0..9 {
+            let map = azalea::world::heightmap::Heightmap::new(kind, 256, 0, vec![0; 37].into());
+            let mut chunk = azalea::world::Chunk {
+                sections: vec![Default::default(); 16].into(),
+                heightmaps: Default::default(),
+            };
+            chunk.heightmaps.insert(kind, map);
+            held.push(world.chunks.upsert(ChunkPos::new(i % 3, i / 3), chunk));
+        }
+        let set = |x, y, z, k: BlockKind| {
+            world.set_block_state(BlockPos::new(x, y, z), k.into());
+        };
+        for (x, z) in (0..SIDE).flat_map(|x| (0..SIDE).map(move |z| (x, z))) {
+            for y in 60..70 {
+                set(x, y, z, BlockKind::Dirt);
+            }
+            set(x, 70, z, BlockKind::GrassBlock);
+            // flowers, broken where a block goes
+            if (x * 7 + z * 3) % 11 == 0 {
+                set(x, 71, z, BlockKind::Poppy);
+            }
+        }
+        let region = Region {
+            x0: 0,
+            z0: 0,
+            w: SIDE as u32,
+            h: SIDE as u32,
+        };
+        let whole = |g: &Grid| {
+            let all = Blocks::default().whole(&world, region, |i| g.top(i), |_| vec![]);
+            decode(&all.unwrap(), region.len())
+        };
+        let mut grid = read_map(&world, region);
+        let mut blocks = Blocks::default();
+        blocks.join();
+        let first = blocks
+            .whole(&world, region, |i| grid.top(i), |_| vec![])
+            .unwrap();
+        let mut page = decode(&first, region.len());
+        // the first reads look at every column, and this tick's at no row of the region
+        for _ in 0..2 {
+            assert!(
+                blocks
+                    .changes(&world, [], Some(63), |i| grid.top(i))
+                    .is_empty()
+            );
+        }
+        let mut plans = Plans::new(1);
+        let (mut placed, mut broken, mut now) = (0, 0, 0);
+        for seed in 0..24 {
+            let Some(doing) = plans.next_job(&grid, (24, 24), 0, seed, false, SIDE, now) else {
+                panic!("job {seed}: no room and nothing to take down");
+            };
+            let kind = doing.job.kind;
+            let mut b = Builder::new(doing, now);
+            loop {
+                now += crate::builder::BLOCK_MS;
+                let step = b.step(now, &There(&world));
+                match &step {
+                    Step::Place(Op {
+                        at,
+                        work: Work::Place { block, .. },
+                        ..
+                    }) => {
+                        let name = format!("minecraft:{}", block.name());
+                        set(at.0, at.1, at.2, name.parse().unwrap());
+                        placed += 1;
+                    }
+                    Step::Break(at) => {
+                        set(at.0, at.1, at.2, BlockKind::Air);
+                        broken += 1;
+                    }
+                    Step::Finish(plot) => {
+                        plans.village.finished(*plot);
+                        break;
+                    }
+                    Step::Wait | Step::Halt => {}
+                    other => panic!("{kind:?}: {other:?}"),
+                }
+                if let Some(at) = changes(&step) {
+                    blocks.touch(at);
+                }
+                // the map itself is read whole, whatever is marked
+                grid = read_map(&world, region);
+                for (i, runs) in blocks.changes(&world, [], Some(63), |i| grid.top(i)) {
+                    page[i as usize] = runs;
+                }
+                assert!(page == whole(&grid), "job {seed}, {kind:?}: {step:?}");
+            }
+        }
+        assert!(placed > 300 && broken > 100, "{placed} {broken}");
+        // the control loop marks what a step changes before it acts on it
+        let src = include_str!("bots.rs");
+        let turn = &src[src.find("Pilot::Build(mut b) =>").unwrap()..];
+        let mark = turn.find("tile.blocks.lock().touch(at);").unwrap();
+        assert!(mark < turn.find("Step::Place(op) => act(bot, op)").unwrap());
+    }
+
+    /// The client's tick holds the ECS while it waits to write the world, so a thread that reads
+    /// the world and then asks the bot anything (its position is in the ECS) stops both for good.
+    /// Nor is the bot asked under the map's lock, which others wait for.
+    #[test]
+    fn nothing_asks_the_bot_while_the_world_or_the_map_is_locked() {
+        let files = [
+            ("bots.rs", include_str!("bots.rs")),
+            ("tile.rs", include_str!("tile.rs")),
+            ("blocks.rs", include_str!("blocks.rs")),
+        ];
+        let asks = |code: &str| {
+            code.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "bot")
+        };
+        let depth = |l: &str| l.len() - l.trim_start().len();
+        // how many guards of the world, one of its chunks or the map each file takes
+        let mut locked = [0; 3];
+        for (f, (name, src)) in files.into_iter().enumerate() {
+            let code: Vec<&str> = src
+                .split("mod tests {")
+                .next()
+                .unwrap()
+                .lines()
+                .map(|l| l.split("//").next().unwrap().trim_end())
+                .collect();
+            for (n, line) in code.iter().enumerate() {
+                if !line.contains(".read()") && !line.contains(".write()") {
+                    continue;
+                }
+                // the statement round it, or the head of an `if`, a `match` or a loop
+                let ends = |l: &str| l.is_empty() || l.ends_with([';', '{', '}']);
+                let first = (0..n).rev().find(|&k| ends(code[k])).map_or(0, |k| k + 1);
+                let last = (n..code.len()).find(|&k| ends(code[k])).unwrap();
+                let whole: String = code[first..=last].concat().split_whitespace().collect();
+                if !["world", "shared", "chunk", "grid"]
+                    .iter()
+                    .any(|w| whole.contains(w))
+                {
+                    continue;
+                }
+                locked[f] += 1;
+                let guard = whole.find(".read()").or(whole.find(".write()")).unwrap();
+                assert!(!asks(&whole[guard..]), "{name}:{}: {whole}", n + 1);
+                // how long it is held: to the end of the block, for one bound to a name (also by
+                // `.map(|w| w.read())`); for the head's block; else no further than the statement
+                let bound = whole.starts_with("let")
+                    && [".read();", ".write();", ".read());", ".write());"]
+                        .iter()
+                        .any(|e| whole.ends_with(e));
+                let inside = depth(code[first]) + usize::from(whole.ends_with('{'));
+                if bound || whole.ends_with('{') {
+                    let held = code[last + 1..]
+                        .iter()
+                        .enumerate()
+                        .take_while(|(_, l)| l.is_empty() || depth(l) >= inside);
+                    for (k, l) in held {
+                        assert!(!asks(l), "{name}:{}: {}", last + k + 2, l.trim());
+                    }
+                }
+            }
+        }
+        let [bots, tile, blocks] = locked;
+        assert!(bots >= 15 && tile >= 4 && blocks >= 1, "{locked:?}");
     }
 
     /// A viewer's drive with one action on the blocks `at`, sent at 0.
@@ -1178,6 +1770,20 @@ mod tests {
         d.server_said(pos, BlockState::AIR);
         let new = whole_map(&world);
         assert_eq!(told(&mut d, &world, &new, 200), [(1, Outcome::Changed)]);
+    }
+
+    #[test]
+    fn a_layer_of_snow_covers_the_ground_and_a_block_of_it_is_ground() {
+        let (world, _chunk) = grove();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(BlockPos::new(x, 70, z), BlockState::AIR);
+            }
+        }
+        world.set_block_state(BlockPos::new(1, 65, 1), BlockKind::Snow.into());
+        world.set_block_state(BlockPos::new(2, 65, 2), BlockKind::SnowBlock.into());
+        let ground = |x| column(&world, x, x, None).unwrap().1.height as i32 - 64;
+        assert_eq!((ground(1), ground(2)), (64, 65));
     }
 
     /// A block placed under leaves leaves the column's top as it was, and the map kept its ground

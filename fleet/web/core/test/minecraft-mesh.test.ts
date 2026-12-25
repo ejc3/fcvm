@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { changedSections, DIR, FACE_WORDS, isCube, levelsFor, makeVolume, MAX_RUN, meshSection, topsOf, unpackFace, type McFace, type McSection, type Volume } from "../minecraft-mesh.ts";
 import { layer } from "../minecraft-textures.ts";
-import { MATERIALS } from "../minecraft.ts";
+import { BLOCKS } from "../minecraft.ts";
 
-/** A block's code in a volume: its material's index plus one. */
-const B = (name: (typeof MATERIALS)[number]) => MATERIALS.indexOf(name) + 1;
+/** A block's code in a volume: its place in the table plus one. */
+const B = (name: (typeof BLOCKS)[number]) => BLOCKS.indexOf(name) + 1;
 const FLOOR = 100;
 
 /** A volume `w` x `h` with a floor of stone one block thick (its top at 101), and what `put` adds: [x, height byte, z, block]. */
@@ -98,7 +98,7 @@ describe("blocks to faces", () => {
   it("joins equal faces in a row into one, up to MAX_RUN, and never across a different picture or light", () => {
     const flat = mesh(volume([], 80, 1));
     const tops = facesOf(flat).filter((f) => f.dir === DIR.up);
-    expect(tops.map((f) => [f.x, f.run])).toEqual([[0, MAX_RUN], [MAX_RUN, 80 - MAX_RUN]]);
+    expect(tops.map((f) => [f.x, f.run])).toEqual([[0, MAX_RUN], [MAX_RUN, MAX_RUN], [2 * MAX_RUN, 80 - 2 * MAX_RUN]]);
     const mixed = facesOf(mesh(volume([[3, 101, 0, B("sand")]], 8, 1))).filter((f) => f.dir === DIR.up);
     expect(mixed.map((f) => [f.x, f.run, f.layer])).toEqual([[0, 3, layer("stone")], [3, 1, layer("sand")], [4, 4, layer("stone")]]);
     // a tall wall is one face a side: its lowest block stands in a corner, the rest are alike
@@ -143,15 +143,44 @@ describe("blocks to faces", () => {
     expect(meshSection(v, topsOf(v), 0, 0, 8, 8, 2, [0, 0], false, 1).cut).toBe(0);
   });
 
-  it("marks a tree's leaves and trunk as canopy, which the shader cuts open round what the camera follows, and nothing else with holes", () => {
-    const s = mesh(volume([[1, 102, 1, B("plant")], [2, 102, 5, B("flower")], [3, 102, 3, B("leaves")], [5, 102, 5, B("wood")], [6, 102, 1, B("glass")], [1, 102, 6, B("crop")]]));
+  it("marks a tree's leaves and trunk as canopy, which the shader cuts open round what the camera follows, and a log with no leaves over it as no tree", () => {
+    const s = mesh(volume([[1, 102, 1, B("plant")], [2, 102, 5, B("flower")], [3, 102, 3, B("leaves")], [5, 102, 5, B("wood")], [5, 103, 5, B("leaves")], [7, 102, 7, B("wood")], [6, 102, 1, B("glass")], [1, 102, 6, B("crop")]]));
     const canopy = new Map<string, Set<boolean>>();
     for (const f of facesOf(s).slice(s.solid, s.solid + s.cut)) canopy.set(`${f.x},${f.z}`, (canopy.get(`${f.x},${f.z}`) ?? new Set()).add(f.canopy));
-    expect(Object.fromEntries([...canopy].map(([k, v]) => [k, [...v]]))).toEqual({ "1,1": [false], "2,5": [false], "3,3": [true], "5,5": [true], "6,1": [false], "1,6": [false] });
+    expect(Object.fromEntries([...canopy].map(([k, v]) => [k, [...v]]))).toEqual({ "1,1": [false], "2,5": [false], "3,3": [true], "5,5": [true], "7,7": [false], "6,1": [false], "1,6": [false] });
     // and the shader leaves out no other face
     const gl = readFileSync(new URL("../../app/_wall/minecraft-gl.ts", import.meta.url), "utf8");
-    const cut = gl.slice(gl.indexOf("whole blocks of a tree between"), gl.indexOf("discard;"));
-    expect(cut).toContain("if (uCut > 0.0 && (vFlags & 4u) != 0u)");
+    const cut = gl.slice(gl.indexOf("Whole blocks of a tree between"), gl.indexOf("discard;"));
+    expect(cut).toContain("if (uCut > 0.0 && (vFlags & (uOpen ? 9u : 8u)) != 0u && block.y + 1.5 > uSubject.y)");
+  });
+
+  it("joins a fence or a pane to what is beside it, turns it round a corner, and stands it alone as a post", () => {
+    const parts = (put: [number, number, number, number][], x: number, z: number) => {
+      const s = mesh(volume(put));
+      return facesOf(s).slice(s.solid, s.solid + s.cut).filter((f) => f.x === x && f.z === z).map((f) => [f.dir, f.part, f.layer]);
+    };
+    const F = B("fence");
+    const L = layer("fence");
+    // a run along x: whole panels between, half ones at its ends
+    const line: [number, number, number, number][] = [[2, 102, 4, F], [3, 102, 4, F], [4, 102, 4, F]];
+    expect(parts(line, 3, 4)).toEqual([[DIR.crossA, "whole", L]]);
+    expect(parts(line, 2, 4)).toEqual([[DIR.crossA, "high", L]]);
+    expect(parts(line, 4, 4)).toEqual([[DIR.crossA, "low", L]]);
+    // a corner is one half each way; a post alone is seen from every side
+    const corner: [number, number, number, number][] = [[2, 102, 4, F], [3, 102, 4, F], [2, 102, 5, F]];
+    expect(parts(corner, 2, 4)).toEqual([[DIR.crossA, "high", L], [DIR.crossB, "high", L]]);
+    expect(parts([[4, 102, 4, F]], 4, 4)).toEqual([[DIR.crossA, "post", L], [DIR.crossB, "post", L]]);
+    // a window joins the wall it is in
+    expect(parts([[3, 102, 4, B("brick")], [4, 102, 4, B("pane")], [5, 102, 4, B("brick")]], 4, 4)).toEqual([[DIR.crossA, "whole", layer("pane")]]);
+  });
+
+  it("hangs a door in its wall, one leaf of a lower and an upper half", () => {
+    for (const [a, b, dir] of [[[3, 4], [5, 4], DIR.crossA], [[4, 3], [4, 5], DIR.crossB]] as const) {
+      const wall = [a, b].flatMap(([x, z]) => [102, 103].map((y) => [x, y, z, B("planks")] as const));
+      const s = mesh(volume([...wall, [4, 102, 4, B("door")], [4, 103, 4, B("door")]]));
+      const door = facesOf(s).slice(s.solid, s.solid + s.cut).filter((f) => f.x === 4 && f.z === 4);
+      expect(door.map((f) => [f.dir, f.y, f.layer, f.part])).toEqual([[dir, 102, layer("door_bottom"), "whole"], [dir, 103, layer("door_top"), "whole"]]);
+    }
   });
 
   it("leaves out what stands over byte 255, the highest a face can say", () => {
