@@ -77,6 +77,8 @@ interface Conn {
   clock: Clock;
   /** How many scenes this socket's host has said it draws. */
   scenes: number;
+  /** Whether it has answered a sync, so `scenes` is its own word. */
+  answered: boolean;
   /** A scene the viewer had, to ask this host for once it says it draws it. */
   askScene: number | null;
   opened: boolean;
@@ -419,6 +421,7 @@ export class StartsClient {
       url,
       clock: { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY },
       scenes: UNSTATED_SCENE_COUNT,
+      answered: false,
       askScene: null,
       opened: false,
       ended: false,
@@ -500,6 +503,7 @@ export class StartsClient {
       const msg = JSON.parse(data) as Record<string, unknown>;
       if (msg["type"] === "sync_reply") {
         if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        conn.answered = true;
         if (typeof msg["scenes"] === "number") conn.scenes = msg["scenes"];
         if (conn === this.serving) this.offerScenes(conn);
         this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
@@ -773,15 +777,18 @@ export class StartsClient {
     // What the viewer chose is the page's, not the host's: tell the new host where they differ.
     if (prev.shown) {
       if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
-      if (first.sceneId !== prev.sceneId) {
+      // A host that has said it does not draw the viewer's scene keeps its own.
+      const undrawn = conn.answered && prev.sceneId >= conn.scenes;
+      const sceneId = undrawn ? first.sceneId : prev.sceneId;
+      if (first.sceneId !== sceneId) {
         // A scene not every host draws waits for this one to say it does.
         if (prev.sceneId < conn.scenes) this.sendScene(prev.sceneId);
         else conn.askScene = prev.sceneId;
       }
       if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
       if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
-      if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
-        this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
+      if (first.mode !== prev.mode || first.sceneId !== sceneId) {
+        this.state.holdIdentity = { mode: prev.mode, sceneId };
         if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
         this.adoptTimer = setTimeout(() => {
           this.adoptTimer = null;

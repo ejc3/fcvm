@@ -2184,6 +2184,9 @@ being the card's flap. In Remember a host ignores one without a tile or whose ti
 The lineage sets that colour at every step for 60 s, or until the card is given another, and its
 summary then has flags bit 2 (4). A page that names no tile changes nothing.
 
+A viewer's color on a Full board takes at most every other start, so dabs cannot stop the wave.
+At most 1,000 wait; a host drops the rest.
+
 A host says how many scenes it draws, `"scenes": 6`, in every `sync_reply`; it draws the ids
 below that and ignores a `scene` message with any other. A `sync_reply` without `scenes` is from
 a host that draws 0 to 4, and a page offers a later scene only to a host that says it has it. A

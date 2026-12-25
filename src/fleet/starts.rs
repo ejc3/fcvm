@@ -768,7 +768,7 @@ fn remember_slots(rate: u32, admission_slots: usize) -> usize {
 const REMEMBER_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// A lineage's turn in a step. Dropping it puts the lineage back in the launcher's queue, at the
-/// back, also when the step's task panics.
+/// back. It counts as failed until the step says otherwise, so a task that panics waits too.
 struct RememberTurn {
     idx: usize,
     failed: bool,
@@ -820,7 +820,7 @@ impl RememberQueue {
                 let (idx, _) = self.idle.remove(at)?;
                 return Some(RememberTurn {
                     idx,
-                    failed: false,
+                    failed: true,
                     back: self.back.clone(),
                 });
             }
@@ -1481,6 +1481,10 @@ struct ShowSessionState {
     show_step: u32,
     last_advance: Instant,
     pending: VecDeque<TileTarget>,
+    /// Full board: viewers' colors waiting, apart from the wave, and whether the last start took
+    /// one.
+    dabs: VecDeque<TileTarget>,
+    dabbed_last: bool,
     paint_desired: HashMap<u16, (TileTarget, u8)>,
     paint_in_flight: HashSet<u16>,
     /// Full board: the flaps in flight.
@@ -1495,6 +1499,8 @@ impl ShowSessionState {
             show_step: 0,
             last_advance: Instant::now(),
             pending: VecDeque::new(),
+            dabs: VecDeque::new(),
+            dabbed_last: false,
             paint_desired: HashMap::new(),
             paint_in_flight: HashSet::new(),
             flying: Arc::new((0..BOARD_TILES).map(|_| AtomicBool::new(false)).collect()),
@@ -1567,12 +1573,35 @@ impl ShowSessionState {
         None
     }
 
-    /// Full board's next flap: the first queued one whose last start has come back. The flap is
-    /// busy until the returned guard is dropped. A busy one is passed over rather than waited
-    /// for, so that an older start cannot answer after a newer one and leave the older colour.
+    /// Full board: queue viewers' colors, up to a board of them; the rest are dropped.
+    fn dab(&mut self, dabs: impl IntoIterator<Item = TileTarget>) {
+        let room = BOARD_TILES.saturating_sub(self.dabs.len());
+        self.dabs.extend(dabs.into_iter().take(room));
+    }
+
+    /// Full board's flaps waiting for a start.
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.pending.len() + self.dabs.len()
+    }
+
+    /// Full board's next flap: a viewer's color or the wave's, by turns while both wait, so that
+    /// dabs cannot stop the wave however fast they come. The flap is busy until the returned
+    /// guard is dropped. A busy one is passed over rather than waited for, so that an older start
+    /// cannot answer after a newer one and leave the older colour.
     fn pop_wave(&mut self) -> Option<(TileTarget, InFlight)> {
-        let at = self.pending.iter().position(|p| !self.is_flying(p.tile))?;
-        let target = self.pending.remove(at)?;
+        let ready = |q: &VecDeque<TileTarget>| q.iter().position(|p| !self.is_flying(p.tile));
+        let target = match (ready(&self.dabs), ready(&self.pending)) {
+            (Some(dab), wave) if wave.is_none() || !self.dabbed_last => {
+                self.dabbed_last = true;
+                self.dabs.remove(dab)?
+            }
+            (_, Some(wave)) => {
+                self.dabbed_last = false;
+                self.pending.remove(wave)?
+            }
+            _ => return None,
+        };
         let tile = usize::from(target.tile);
         self.flying[tile].store(true, Ordering::Relaxed);
         Some((target, InFlight(Arc::clone(&self.flying), tile)))
@@ -1604,6 +1633,7 @@ impl ShowSessionState {
             self.last_scene_id = scene_id;
             self.show_step = 0;
             self.pending.clear();
+            self.dabs.clear();
             self.paint_desired.clear();
             self.paint_in_flight.clear();
             if scene_id == FULL_BOARD_SCENE {
@@ -1785,12 +1815,12 @@ async fn run_launcher(
                 }
                 {
                     let mut q = engine.injected_tiles.lock().unwrap();
+                    if full_board {
+                        show_state.dab(q.drain(..));
+                    }
                     while let Some(t) = q.pop_front() {
                         if is_paint {
                             show_state.enqueue_paint(t);
-                        } else if full_board {
-                            // Behind a whole frame the color would be painted over at once.
-                            show_state.pending.push_front(t);
                         } else {
                             if show_state.pending.len() >= SHOW_PENDING_CAP {
                                 show_state.pending.pop_front();
@@ -6325,5 +6355,63 @@ exit 1
             assert_ne!(rec.r, 11, "card {idx} took a colour sent to no card");
             assert!(!says_chosen(&engine, remember_tile_index(idx)));
         }
+    }
+
+    #[test]
+    fn a_flood_of_dabs_neither_grows_full_boards_queue_nor_stops_its_wave() {
+        let board = vec![0u8; BOARD_TILES * 4];
+        let mut show = ShowSessionState::new();
+        let dabs = |n: usize| {
+            (0..n).map(|i| TileTarget {
+                tile: (i % BOARD_TILES) as u16,
+                r: 1,
+                g: 2,
+                b: 3,
+                glyph: 32,
+            })
+        };
+        // 100 ticks of the 53 starts of 1,050/s, with 10,000 dabs before each.
+        let (mut dabbed, mut waved) = (0, 0);
+        for _ in 0..100 {
+            show.refresh(1, FULL_BOARD_SCENE, &board, 53);
+            show.dab(dabs(10_000));
+            assert!(
+                show.queued() <= SHOW_PENDING_CAP + BOARD_TILES,
+                "{} flaps queued",
+                show.queued()
+            );
+            for _ in 0..53 {
+                let (target, flying) = show.pop_wave().expect("a next flap");
+                drop(flying);
+                if (target.r, target.g, target.b) == (1, 2, 3) {
+                    dabbed += 1;
+                } else {
+                    waved += 1;
+                }
+            }
+        }
+        assert!(show.show_step >= 2, "the wave stood at {}", show.show_step);
+        assert!(waved >= 2_600 && dabbed >= 2_600, "{waved} {dabbed}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remember_step_that_panics_waits_before_its_lineage_runs_again() {
+        let mut queue = RememberQueue::new();
+        let now = tokio::time::Instant::now;
+        let mut turns = Vec::new();
+        for _ in 0..REMEMBER_COUNT {
+            turns.push(queue.next(now()).await.expect("an idle lineage"));
+        }
+        let turn = turns.pop().unwrap();
+        let idx = turn.idx;
+        let step = tokio::spawn(async move {
+            let _turn = turn;
+            panic!("a step that panics");
+        });
+        assert!(step.await.unwrap_err().is_panic());
+        let soon = now() + REMEMBER_RETRY_AFTER / 2;
+        assert!(queue.next(soon).await.is_none(), "tried again at once");
+        let later = now() + REMEMBER_RETRY_AFTER;
+        assert_eq!(queue.next(later).await.expect("it runs again").idx, idx);
     }
 }
