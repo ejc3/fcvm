@@ -28,6 +28,7 @@ import {
   type VmRecord,
 } from "../core/starts-proto.ts";
 import {
+  DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
   REMEMBER_COUNT,
@@ -72,8 +73,11 @@ const PING_PALETTE: readonly [number, number, number][] = [
 export class MockStarts {
   private readonly clients = new Set<WebSocket>();
   private timer: ReturnType<typeof setInterval> | null = null;
-  private mode: StartsSubMode = "ping";
-  private sceneId = 0;
+  private mode: StartsSubMode = DEFAULT_BOARD.mode;
+  private sceneId = DEFAULT_BOARD.sceneId;
+  /** The board this host starts with, and returns to for a viewer who arrives alone. */
+  private readonly home: { mode: StartsSubMode; sceneId: number };
+  private readonly resetWhenAlone: boolean;
   private ramDiskMode = true;
   private audioSyncActive = false;
 
@@ -108,19 +112,24 @@ export class MockStarts {
   private readonly ignoreChoices: boolean;
 
   /**
-   * `mode` and `sceneId` start a host somewhere other than Ping; `ignoreChoices` makes it deaf to a
-   * page's mode, scene, RAM disk and audio sync messages, as a host that has not answered yet.
+   * `mode` and `sceneId` are the host's default board (`DEFAULT_BOARD` without them);
+   * `resetWhenAlone: false` keeps the board as it is when a viewer arrives, as a host from before
+   * that rule does; `ignoreChoices` makes it deaf to a page's mode, scene, RAM disk and audio
+   * sync messages, as a host that has not answered yet.
    */
   constructor(
     targetRate = 1000,
     {
       clockSkewMs = 0,
       firstSeq = 1,
-      mode = "ping",
-      sceneId = 0,
+      mode = DEFAULT_BOARD.mode,
+      sceneId = DEFAULT_BOARD.sceneId,
+      resetWhenAlone = true,
       ignoreChoices = false,
-    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; ignoreChoices?: boolean } = {},
+    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; resetWhenAlone?: boolean; ignoreChoices?: boolean } = {},
   ) {
+    this.home = { mode, sceneId };
+    this.resetWhenAlone = resetWhenAlone;
     this.ignoreChoices = ignoreChoices;
     this.epochBaseMs = Date.now() + clockSkewMs;
     this.seq = firstSeq;
@@ -153,11 +162,39 @@ export class MockStarts {
         nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
       });
     }
-    if (mode === "show") {
-      this.mode = "show";
-      this.sceneId = sceneId;
-      this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(sceneId, 0));
+    this.sceneId = sceneId;
+    this.enterMode(mode);
+  }
+
+  private enterMode(mode: StartsSubMode): void {
+    this.mode = mode;
+    this.pendingDeltas = [];
+    if (mode === "remember") {
+      this.clearBoardToCharcoal();
+      for (const l of this.lineages) {
+        const o = l.tile * 4;
+        this.board[o] = l.r;
+        this.board[o + 1] = l.g;
+        this.board[o + 2] = l.b;
+        this.board[o + 3] = 48 + (l.gen % 10);
+      }
+    } else if (mode === "show") {
+      this.showScene();
     }
+  }
+
+  private showScene(): void {
+    this.sceneStep = 0;
+    this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(this.sceneId, 0));
+    this.lastSceneAdvanceMs = this.coordNowMs();
+  }
+
+  private returnToDefault(): void {
+    this.ramDiskMode = true;
+    this.audioSyncActive = false;
+    if (this.mode === this.home.mode && this.sceneId === this.home.sceneId) return;
+    this.sceneId = this.home.sceneId;
+    this.enterMode(this.home.mode);
   }
 
   private coordNowMs(): number {
@@ -187,6 +224,7 @@ export class MockStarts {
   }
 
   connect(ws: WebSocket): void {
+    if (this.resetWhenAlone && this.clients.size === 0) this.returnToDefault();
     this.clients.add(ws);
     // Send immediate keyframe so UI hydrates board & lineages cleanly.
     const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000));
@@ -280,6 +318,15 @@ export class MockStarts {
     } catch {
       return;
     }
+    this.apply(ws, msg);
+  }
+
+  /** A choice another viewer makes, applied at once. */
+  choose(msg: Record<string, unknown>): void {
+    this.apply(null, msg);
+  }
+
+  private apply(ws: WebSocket | null, msg: Record<string, unknown>): void {
     const type = msg["type"];
     if (type === "sync") {
       const reply = JSON.stringify({
@@ -289,10 +336,11 @@ export class MockStarts {
         t_coord_ms: this.coordNowMs(),
         audit: true,
       });
-      if (ws.readyState === ws.OPEN) ws.send(reply);
+      if (ws?.readyState === ws?.OPEN) ws?.send(reply);
       return;
     }
     if (type === "audit") {
+      if (ws === null) return;
       const sec = Number(msg["sec"]);
       const grant = randomUUID();
       this.auditGrants.set(grant, { ws, sec });
@@ -304,23 +352,7 @@ export class MockStarts {
     if (type === "mode") {
       const m = msg["mode"];
       if (m === "ping" || m === "remember" || m === "show") {
-        this.mode = m;
-        this.pendingDeltas = [];
-        if (m === "remember") {
-          this.clearBoardToCharcoal();
-          for (const l of this.lineages) {
-            const o = l.tile * 4;
-            this.board[o] = l.r;
-            this.board[o + 1] = l.g;
-            this.board[o + 2] = l.b;
-            this.board[o + 3] = 48 + (l.gen % 10);
-          }
-        } else if (m === "show") {
-          this.sceneStep = 0;
-          const next = renderSceneFrame(this.sceneId, 0);
-          this.pendingDeltas = diffBoardFrames(this.board, next);
-          this.lastSceneAdvanceMs = this.coordNowMs();
-        }
+        this.enterMode(m);
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
       }
       return;
@@ -329,10 +361,7 @@ export class MockStarts {
       const id = Number(msg["scene_id"]);
       if (Number.isInteger(id) && id >= 0 && id < SHOW_SCENES.length) {
         this.sceneId = id;
-        this.sceneStep = 0;
-        const next = renderSceneFrame(this.sceneId, 0);
-        this.pendingDeltas = diffBoardFrames(this.board, next);
-        this.lastSceneAdvanceMs = this.coordNowMs();
+        this.showScene();
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
       }
       return;

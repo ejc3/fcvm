@@ -7,6 +7,7 @@ import {
   afterLiveFailure,
   buildHudSnapshot,
   createStartsState,
+  DEFAULT_BOARD,
   decodeStreamFrame,
   FIRST_LIVE_TRY,
   ingestStreamFrame,
@@ -82,6 +83,8 @@ interface Conn {
   syncId: number;
   /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
   pendingAdopt?: boolean;
+  /** Reopened on the page's host: its first keyframe says whether the host went back to its default. */
+  pendingReturn?: boolean;
   /** Takes the socket's `audit` answers, by second, while one is asked for. */
   auditAsked: Map<number, (grant: string | null) => void>;
 }
@@ -542,6 +545,7 @@ export class StartsClient {
       } else {
         this.lastHost = entry.host;
         this.state.auditOrigin = entry.coordUrl;
+        conn.pendingReturn = this.state.appliedBoardMode !== null;
       }
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.clock = moved ? conn.clock : { offsetMs: this.clock.offsetMs, bestRttMs: Number.POSITIVE_INFINITY };
@@ -566,6 +570,14 @@ export class StartsClient {
             this.moveTo(conn, frame);
           }
           return;
+        }
+        if (conn.pendingReturn && frame.kind === "keyframe") {
+          conn.pendingReturn = false;
+          // A host that nobody else watched goes back to its default board for this socket.
+          // Any other board is one somebody chose, and the page takes it.
+          if (frame.mode === DEFAULT_BOARD.mode && frame.sceneId === DEFAULT_BOARD.sceneId) {
+            this.carryChoices(this.choices(), frame);
+          }
         }
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
@@ -716,16 +728,43 @@ export class StartsClient {
     this.tryNext();
   }
 
-  /** The new socket's first keyframe is in: it serves from here, and the old one is let go. */
-  private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
-    const old = this.serving;
-    const prev = {
+  /** What the page shows of the viewer's choices; `shown` once a board has been drawn. */
+  private choices() {
+    return {
       mode: this.state.mode,
       sceneId: this.state.sceneId,
       ram: this.state.ramDiskMode,
       audio: this.state.audioSyncActive,
       shown: this.state.appliedBoardMode !== null,
     };
+  }
+
+  /**
+   * What the viewer chose is the page's, not the host's: tell the serving socket's host where its
+   * first keyframe differs, and hold the board until it answers in that mode and scene.
+   */
+  private carryChoices(prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    if (!prev.shown) return;
+    // The switches go first: the hold below ends at the keyframe in the chosen mode and scene, and
+    // by then the host has taken them.
+    if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
+    if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
+    if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
+    if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
+    if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
+      this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
+      if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+      this.adoptTimer = setTimeout(() => {
+        this.adoptTimer = null;
+        this.state.holdIdentity = null;
+      }, this.timings.adoptDeadlineMs);
+    }
+  }
+
+  /** The new socket's first keyframe is in: it serves from here, and the old one is let go. */
+  private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const old = this.serving;
+    const prev = this.choices();
     this.attempt = null;
     this.switchRounds = 0;
     if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);
@@ -746,21 +785,7 @@ export class StartsClient {
     rebaseStartsClock(this.state);
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
-    // What the viewer chose is the page's, not the host's: tell the new host where they differ.
-    if (prev.shown) {
-      if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
-      if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
-      if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
-      if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
-      if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
-        this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
-        if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
-        this.adoptTimer = setTimeout(() => {
-          this.adoptTimer = null;
-          this.state.holdIdentity = null;
-        }, this.timings.adoptDeadlineMs);
-      }
-    }
+    this.carryChoices(prev, first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);
     this.emitHud();

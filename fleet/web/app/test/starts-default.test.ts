@@ -1,0 +1,103 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { MockStartsHost } from "../../mock/starts-host.ts";
+import { StartsClient } from "../_wall/starts-client.ts";
+
+// What the page shows and asks for around the host's default board: before its first keyframe,
+// and when its socket blips and the host, with nobody else watching, goes back to the default.
+
+const hosts: MockStartsHost[] = [];
+const clients: StartsClient[] = [];
+
+afterEach(async () => {
+  for (const c of clients.splice(0)) c.stop();
+  for (const h of hosts.splice(0)) await h.stop();
+});
+
+async function open(opts: ConstructorParameters<typeof MockStartsHost>[1] = {}) {
+  const host = new MockStartsHost(200, opts);
+  hosts.push(host);
+  const client = new StartsClient(await host.start(), null);
+  clients.push(client);
+  return { host, client };
+}
+
+/** Resolve at the first HUD update, or now, at which `met` holds; the guard only ends a hang. */
+function until(client: StartsClient, what: string, met: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (met()) return resolve();
+    const guard = setTimeout(() => reject(new Error(`never happened: ${what}`)), 15_000);
+    const off = client.subscribeHud(() => {
+      if (!met()) return;
+      clearTimeout(guard);
+      off();
+      resolve();
+    });
+  });
+}
+
+const identity = (c: StartsClient) => [c.state.mode, c.state.sceneId, c.state.ramDiskMode, c.state.audioSyncActive];
+const chosen = (host: MockStartsHost) => host.received.filter((m) => m["type"] !== "sync").map((m) => m["type"]);
+/** A summary of a second at least two past the newest one now: the stream has moved on. */
+function later(client: StartsClient): Promise<void> {
+  const from = client.state.lastSummary?.secUnix ?? 0;
+  return until(client, "two more seconds of stream", () => (client.state.lastSummary?.secUnix ?? 0) >= from + 2);
+}
+
+/** Drop every socket of the host and wait for the page's next one; `meanwhile` runs between. */
+async function blip(host: MockStartsHost, client: StartsClient, meanwhile: () => void = () => {}): Promise<void> {
+  const gone = until(client, "the socket closes", () => !client.connected);
+  host.dropConnections();
+  await gone;
+  meanwhile();
+  await until(client, "the page reconnects", () => client.connected);
+}
+
+describe("StartsClient and the default board", () => {
+  it("shows Show and Christmas while no keyframe has arrived, and asks the host for nothing", async () => {
+    const { host, client } = await open({ silent: true });
+    client.start();
+    await until(client, "connected", () => client.connected);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(chosen(host)).toEqual([]);
+  });
+
+  it("keeps a lone viewer's choices across a blip, and never shows the default meanwhile", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    client.sendMode("ping");
+    client.sendRamDisk(false);
+    client.sendAudioSync(true);
+    await until(client, "the choices", () => client.state.mode === "ping" && !client.state.ramDiskMode && client.state.audioSyncActive);
+    const seen = new Set<string>();
+    client.subscribeHud(() => seen.add(JSON.stringify(identity(client))));
+    host.received.length = 0;
+    await blip(host, client);
+    await later(client);
+    expect([...seen]).toEqual([JSON.stringify(["ping", 1, false, true])]);
+    expect(client.state.appliedBoardMode).toBe("ping");
+    expect(chosen(host).sort()).toEqual(["audio_sync", "mode", "ram_disk"]);
+  });
+
+  it("asks for nothing after a blip when the viewer was on the default", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    await blip(host, client);
+    await later(client);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(chosen(host)).toEqual([]);
+  });
+
+  it("takes a board somebody else chose during its blip, as it did before", async () => {
+    // A host that keeps its board when a viewer arrives: another viewer's, or an older host's.
+    const { host, client } = await open({ mode: "ping", resetWhenAlone: false });
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "ping");
+    expect(chosen(host)).toEqual([]);
+    await blip(host, client, () => host.choose({ type: "mode", mode: "remember" }));
+    await later(client);
+    expect(client.state.mode).toBe("remember");
+    expect(chosen(host)).toEqual([]);
+  });
+});

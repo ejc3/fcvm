@@ -923,6 +923,7 @@ export function Starts({
                         </button>
                       </div>
                     ) : null}
+                    <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>
                   </div>
                 </div>
               ) : null}

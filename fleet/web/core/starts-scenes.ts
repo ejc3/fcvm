@@ -1,7 +1,7 @@
 // Deterministic 40x25 Solari split-flap scenes and frame delta calculator.
 // Pure TypeScript: shared by the UI preview/paint controls and the mock/live coordinator.
 
-import { BOARD_COLS, BOARD_ROWS, BOARD_TILES } from "./starts-proto.ts";
+import { BOARD_COLS, BOARD_ROWS, BOARD_TILES, type StartsSubMode } from "./starts-proto.ts";
 
 export interface SplitFlapSceneInfo {
   id: number;
@@ -12,6 +12,13 @@ export interface SplitFlapSceneInfo {
   fps: number;
   hasMusic: boolean;
 }
+
+/**
+ * The board a Starts host starts with and returns to for a viewer who arrives alone, and what the
+ * page shows before its first keyframe: Show, on the Christmas scene. `DEFAULT_BOARD` in
+ * src/fleet/starts.rs is the same (core/test/starts-default.test.ts).
+ */
+export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 1 };
 
 export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
   {

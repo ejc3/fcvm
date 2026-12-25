@@ -25,7 +25,7 @@ import {
   type StreamFrame,
   type VmRecord,
 } from "./starts-proto.ts";
-import { FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
+import { DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
 export const DEFAULT_PLAYOUT_DELAY_MS = 300;
@@ -203,8 +203,8 @@ export function createStartsState(): StartsEngineState {
     tiles[i] = emptyTile();
   }
   return {
-    mode: "ping",
-    sceneId: 0,
+    mode: DEFAULT_BOARD.mode,
+    sceneId: DEFAULT_BOARD.sceneId,
     ramDiskMode: false,
     audioSyncActive: false,
     simulated: false,
