@@ -386,14 +386,15 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         // browser can give the context back.
         st?.dispose();
         st = stage3d.current = null;
-        tiles.blocks = false;
         setLost(true);
         setRenderer("flat");
       });
       stage3d.current = st;
-      tiles.blocks = st !== null;
       setRenderer(st === null ? "flat" : "3d");
-      if (st !== null) setLost(false);
+      if (st === null) return;
+      // from now on, through a lost context too: a socket opened then is still open when the view is back
+      tiles.blocks = true;
+      setLost(false);
     };
     start();
     const restored = () => {

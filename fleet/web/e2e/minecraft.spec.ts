@@ -1020,11 +1020,17 @@ test("a lost WebGL context gives the flat map and says the 3D view was lost; a r
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
   // the tile taking the copy shows its own timer, or the world once it runs: never nothing
   await expect(page.getByTestId("mc-tile-mc-2")).not.toHaveClass(/\btaking\b/);
+  // a server reset while the view is lost: its new socket asks for the blocks the view will draw
+  expect((await tilesNow(page))["mc:3"]!.worldSeq).not.toBeNull();
+  await page.getByTestId("mc-reset-mc-3").click();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null).toBeNull();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null, { timeout: 15_000 }).not.toBeNull();
   await page.evaluate(() => (window as unknown as { __lose: WEBGL_lose_context }).__lose.restoreContext());
   await expect.poll(() => renderer(page), { timeout: 15_000 }).toBe("3d");
   await expect.poll(async () => (await stageNow(page))?.held ?? 0, { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(page.getByText("3D view lost; showing the flat map.")).toHaveCount(0);
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => true));
 });
 
 // ---- a fleet of hundreds: the field ----------------------------------------------------------
