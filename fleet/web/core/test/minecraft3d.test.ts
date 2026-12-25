@@ -304,6 +304,13 @@ describe("the camera", () => {
     expect(shots.every((x) => x.follows === null)).toBe(true);
     const orbit = shots.find((x) => x.kind === "orbit")!;
     expect(orbit.cam.subject.slice(0, 3)).toEqual([40.5, 135, 40.5]);
+    // the camera looks down at the build, so the sky is never more than the upper half of the tile
+    for (let k = 0; k < 40; k++) {
+      const { cam, kind } = shotOf({ scene: s, players: sunk, seed: k, timeMs: 0, still: false });
+      if (kind !== "orbit") continue;
+      const over = project(viewProj(cam, 1), [2 * cam.subject[0] - cam.eye[0], 131, 2 * cam.subject[2] - cam.eye[2]])!;
+      expect(over[1], `seed ${k}`).toBeGreaterThan(0);
+    }
     const empty = sceneOf(world({}, 64), null);
     expect(new Set(Array.from({ length: 8 }, (_, k) => shotOf({ scene: empty, players: sunk, seed: 0, timeMs: k * SHOT_MS, still: false }).kind))).toEqual(new Set(["wide"]));
   });

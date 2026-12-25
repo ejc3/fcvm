@@ -3,7 +3,7 @@ import WebSocket from "ws";
 import { innerRect, parseFrame, parseStreamHeader, splitNals, nalType, NAL_SPS, NAL_IDR } from "../../core/frame.ts";
 import { MockCoordinator } from "../coordinator.ts";
 import { MockWindows } from "../windows.ts";
-import { MATERIALS } from "../../core/minecraft.ts";
+import { blockCodes, MATERIALS, parseViewMsg, worldFromMap } from "../../core/minecraft.ts";
 import { fieldCells } from "../../core/minecraft-field.ts";
 import { parseMinecraftField, parseServerMsg, type MinecraftStatusMsg } from "../../core/protocol.ts";
 import { gridIn, mockLayout } from "../layout.ts";
@@ -1570,6 +1570,37 @@ describe("mock minecraft", () => {
     expect(all.took_ms).toBe(Math.max(...mcNow().tiles.map((t) => t.last_relaunch.first_frame_at!)) - all.clicked_at);
     a.ws.close();
     b.ws.close();
+  });
+
+  it("sends blocks to the view socket that asks, and to one that does not the map it always had", async () => {
+    await settle();
+    const a = await live();
+    const t = await token(a);
+    const plain = await view(tile("mc-1").frame_url, { admit: t });
+    const asked = await view(tile("mc-1").frame_url, { admit: t, blocks: true });
+    expect(await plain.next((m) => m["type"] === "hello")).not.toHaveProperty("blocks");
+    expect(await plain.next((m) => m["type"] === "map")).not.toHaveProperty("blocks");
+    const hello = parseViewMsg(JSON.stringify(await asked.next((m) => m["type"] === "hello")));
+    const map = parseViewMsg(JSON.stringify(await asked.next((m) => m["type"] === "map")));
+    if (hello?.type !== "hello" || map?.type !== "map") throw new Error("not a hello and a map");
+    expect(map.blocksError ?? null).toBeNull();
+    // every column's first run is its top block, as the map's cells name it
+    const world = worldFromMap(map, blockCodes(hello.blocks!));
+    const runs = world.blocks!.runs;
+    expect(runs).toHaveLength(map.region.w * map.region.h);
+    expect(runs.every((r) => r.length >= 2 && r[0] !== 0)).toBe(true);
+    // a tower goes up: each socket hears of it in its own form, and the page's world has the block
+    expect(await send(a, "claim_minecraft", { slot: "mc-1" })).toMatchObject({ outcome: "committed" });
+    expect(await drive(asked, { action: "place" })).toMatchObject({ ok: true });
+    const red = MATERIALS.indexOf("red");
+    const has = (m: Record<string, unknown>) => m["type"] === "delta" && (m["cells"] as number[][]).some((c) => c[1] === red);
+    expect(await plain.next(has)).not.toHaveProperty("blocks");
+    const delta = await asked.next(has);
+    const col = (delta["cells"] as number[][]).find((c) => c[1] === red)![0]!;
+    expect((delta["blocks"] as number[][]).find((b) => b[0] === col)!.slice(0, 2)).toEqual([col, red + 1]);
+    for (const x of [plain, asked]) x.ws.close();
+    a.ws.close();
+    await settle();
   });
 
   it("forks a running server into the next one on its host: the copy holds the source's world, and the source keeps running", async () => {

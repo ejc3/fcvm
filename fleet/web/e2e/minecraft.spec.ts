@@ -561,7 +561,7 @@ test("the page sends only the four intents and, on a view socket, its admission 
   expect(intents).toEqual(["claim_minecraft", "release_minecraft"]);
   for (const m of onView) {
     const keys = Object.keys(m).sort();
-    if (keys.length === 1) expect(keys).toEqual(["admit"]);
+    if (keys.includes("admit")) expect(keys).toEqual(["admit", "blocks"]);
     else {
       expect(keys).toEqual(["action", "keys", "pitch", "seq", "type", "yaw"]);
       for (const k of m["keys"] as string[]) expect(["forward", "back", "left", "right", "jump", "sprint"]).toContain(k);
@@ -762,6 +762,30 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
 });
 
+test("a tile asks for its server's blocks and draws them, and draws a server from before them from its top blocks", async ({ page }) => {
+  const firsts = async () => ((await (await fetch(`${COORD}/mock/minecraft-record`)).json()) as { firsts: Record<string, unknown>[] }).firsts;
+  try {
+    for (const old of [false, true]) {
+      await admin("/mock/minecraft", { release_all: true, blocks_off: old });
+      await openMinecraft(page);
+      expect(await renderer(page)).toBe("3d");
+      expect((await firsts()).length).toBeGreaterThanOrEqual(SLOTS.length);
+      for (const m of await firsts()) expect(m["blocks"]).toBe(true);
+      expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => !old));
+      for (const slot of SLOTS) {
+        await expect.poll(async () => (await drawnShare(page, slot)).share, { message: `${slot} old ${old}` }).toBeGreaterThan(0.9);
+        expect((await drawnShare(page, slot)).colours, slot).toBeGreaterThan(8);
+      }
+      // and what the bots build goes on arriving, in either form
+      const seq = (await tilesNow(page))["mc:1"]!.worldSeq!;
+      await expect.poll(async () => (await tilesNow(page))["mc:1"]!.worldSeq!, { timeout: 30_000 }).toBeGreaterThan(seq);
+      expect(Object.values(await tilesNow(page)).map((t) => t.errors)).toEqual(SLOTS.map(() => 0));
+    }
+  } finally {
+    await admin("/mock/minecraft", { blocks_off: false });
+  }
+});
+
 test("a new level of detail is taken by one tile a frame, not by all of them in one", async ({ page }) => {
   await openMinecraft(page);
   await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
@@ -846,6 +870,8 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   expect(await renderer(page)).toBe("flat");
   await expect(page.getByTestId("mc-gl")).toHaveCount(0);
   expect(await stageNow(page)).toBeNull();
+  // a map from above needs no blocks, and does not ask for them
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => false));
   await expect(page.getByTestId("mc-note")).toHaveText("Flat map: no WebGL2 in this browser.");
   expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
   for (const slot of SLOTS) {

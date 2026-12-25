@@ -178,6 +178,8 @@ void main() {
   if (uCut > 0.0 && (vFlags & (uOpen ? 9u : 8u)) != 0u && block.y + 1.5 > uSubject.y) {
     vec3 c = block + 0.5 - uEye, l = uSubject - uEye;
     float t = clamp(dot(c, l) / dot(l, l), 0.0, 1.0);
+    // and all of a build that is over that line, so that no part of it is left in the air
+    if ((vFlags & 1u) != 0u) { t = clamp(dot(c.xz, l.xz) / max(dot(l.xz, l.xz), 0.01), 0.0, 1.0); c.y = min(c.y, l.y * t); }
     if (distance(c, l * t) < uCut * (0.75 + 0.6 * t) || dot(c, c) < 16.0) discard;
   }
 #endif

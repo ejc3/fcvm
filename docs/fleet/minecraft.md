@@ -104,6 +104,17 @@ fcvm's lockfile.
   keeps the ground it had; one row in 16 is read again each time, so a block another bot places
   under a canopy shows within 3.2 s. While a viewer drives, the columns within 6 blocks of
   their bot are read every 100 ms, ground included, and sent when they change.
+- **The blocks under the top one**, for the page's 3D view alone. A view socket that asks
+  (`"blocks": true` in its first message) gets each column's runs of blocks from the top down to
+  a little below the ground (`blocks.rs`), and the runs of a column again when one of its blocks
+  changes. They are read from the world the bots already hold, first when such a socket opens
+  and then where the server says a block changed; with no such socket open nothing is read or
+  held. On a real world of 128 x 128 the map grew from 87 KB to 102 KB (its `blocks` are 58 KB
+  and the 43 KB of `ground` are left out), and a minute's changes from 3.5 to 6.2 KB to 8.1 to
+  10.7 KB. The page's sweep over a field does not ask, so its reads are as they were. On a shared
+  development host the program used 142 to 147 ms of CPU a second with one viewer of blocks and
+  146 with four, against 129 to 149 for the program before it; its resident memory, 133 to 173 MB
+  in both, differed more from run to run than between the two.
 - **Ticks per second**, as a client measures them: the server's game time in its `set_time`
   packets against the program's own clock over 10 s.
 - **The view socket** (`GET /view`, fleet/PROTOCOL.md "Minecraft tile"): the page's only route to
@@ -358,7 +369,7 @@ namespace's):
 ### The page in 3D
 
 In `fleet/web/core`, pure and unit-tested: `minecraft-scene.ts` (a tile's columns to blocks),
-`minecraft-mesh.ts` (blocks to faces), `minecraft-textures.ts` (the pictures), `minecraft-gait.ts`
+`minecraft-blocks.ts` (the runs a tile sends), `minecraft-mesh.ts` (blocks to faces), `minecraft-textures.ts` (the pictures), `minecraft-gait.ts`
 (figures between two messages) and `minecraft3d.ts` (figures, cameras, sky, the fork's flight, the
 frame guard). In `fleet/web/app/_wall`: `minecraft-gl.ts` and `minecraft-stage.ts` (WebGL2, no
 library).
@@ -380,10 +391,14 @@ library).
   1,024 a side, which is the largest region a tile serves (512 x 512). In node, on a shared development host, one changed
   block took 4 ms for the tile's 128 x 128, 13 ms for 256 x 256 and 50 ms for 512 x 512; a whole
   world, as after a launch, took 15, 56 and 218 ms.
-- **The textures** are 70 pictures of 16 x 16 pixels, in one texture array with smaller copies for
-  the distance. Every material the tile can send has one for its top, its sides and its underside,
-  which differ where they do in the game (`MATERIAL_FACES`). Up close a pixel has a sharp edge.
-- **What one block per column cannot say is guessed**: a grass column is three or four blocks of
+- **The textures** are 91 pictures of 16 x 16 pixels, in one texture array with smaller copies for
+  the distance. Every block the tile can send has one for its top, its sides and its underside,
+  which differ where they do in the game (`BLOCK_FACES`). Up close a pixel has a sharp edge.
+- **Real blocks where the tile sends them** (`map.blocks`): trees with the trunks and crowns they
+  have, overhangs, and houses with roofs, rooms, windows and doorways. A fence, a pane and a door
+  are thin sheets that join what stands beside them. Only what is under a column's last run is
+  filled in, with soil and stone.
+- **Where a tile sends one block per column the rest is guessed**: a grass column is three or four blocks of
   dirt on stone; the ground under leaves and builds is taken from the columns beside them,
   spreading inward; leaves are up to four blocks thick over open air, with a trunk under each
   crown's top; a lake's bed deepens up to 4 blocks from its shore; a plant is two crossed
@@ -391,7 +406,10 @@ library).
   door. The optional `map.ground` (fleet/PROTOCOL.md, "Minecraft tile") replaces the guesses of
   the ground, the trunks and the lake beds; the rest stay.
 - **The camera** keeps above the ground, leaves out the leaves and logs between it and what it
-  looks at, and circles from a side its subject can be seen from when a hill is in the way.
+  looks at, and circles from a side its subject can be seen from when a hill is in the way. With
+  real blocks it knows the land from what was put up on it: a tower or a house that hides the
+  player it follows, or stands within 3 blocks of the eye, is drawn cut open there, and the
+  camera goes under a roof with its bot instead of over it.
 - **The figures** have a head with a face, arms and legs, and a shirt of the player's colour.
   They move smoothly between two messages, and their limbs swing as far as they walk.
 - **The sky** is the world's time of day when the tile sends `status.day_time`, else mid-morning:
@@ -427,9 +445,9 @@ library).
   uploaded again when next drawn. No WebGL2 is the flat map with "Flat map: no WebGL2 in this
   browser." on each tile; a lost context is the flat map with "3D view lost; showing the flat
   map.", and the 3D view returns when the browser restores the context.
-- **What is drawn from data and what is filled in** is said once under the header: "Drawn from
-  each column's top block; trunks are filled in, and so are the forest floor and lake beds of a
-  server that does not send them." The sky does not move until a server sends its clock.
+- **What is drawn from data and what is filled in** is said once in "What is this?": "The 3D view
+  is drawn from the blocks each server sends, down to a little below the ground; where a server
+  sends only the top one of each column, the rest is filled in." The sky does not move until a server sends its clock.
 - **Reduced motion:** one still wide view per tile, each from its own side, drawn again (at most
   four times a second) only when its world or its players change; no flight for a fork. A bot
   another viewer drives does not move the tile; the viewer who drives it keeps the view from

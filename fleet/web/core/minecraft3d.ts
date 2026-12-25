@@ -262,7 +262,8 @@ export function shotOf(inp: ShotInput): McShot {
   const turn = hash2(cut, inp.seed) * Math.PI * 2;
   const shown = inp.players.filter((p) => showsAbove(s, p));
   const siteOf = (i: number) => ({ x: (i % s.w) + 0.5, z: Math.floor(i / s.w) + 0.5 });
-  const orbit = (p: { x: number; z: number; y?: number }, name: string | null, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u * 1.0, r, up: r * (pick % 2 === 0 ? 0.55 : 0.3), look: pick % 2 === 0 ? 2 : 3 }), figScale: r > 16 ? 1.4 : 1.15, follows: name });
+  // round a figure from high or from low; round a build always from high, looking down at it and not over it
+  const orbit = (p: { x: number; z: number; y?: number }, name: string | null, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u * 1.0, r, up: r * (name === null || pick % 2 === 0 ? 0.55 : 0.3), look: name === null ? -2 : pick % 2 === 0 ? 2 : 3 }), figScale: r > 16 ? 1.4 : 1.15, follows: name });
   const cue = inp.cue ?? null;
   const recent = cue !== null && cue >= 0 && cue < s.w * s.h ? siteOf(cue) : null;
   if (recent !== null) {
