@@ -75,6 +75,8 @@ function Row({ r, titled }: { r: MachineRow; titled: boolean }) {
   );
 }
 
+const titleOf = (view: MachineView) => (view.rows.length > 1 ? "Host machines" : "Host machine");
+
 function Body({ view }: { view: MachineView }) {
   return (
     <>
@@ -115,9 +117,9 @@ export function MachineLine({ client, mode }: { client: WallClient | null; mode:
         {view.lineCpu ? <span className="machine-cpu">{view.lineCpu}</span> : null}
       </button>
       {/* A native dialog: Escape closes it and focus goes back to the line. */}
-      <dialog ref={dialog} className="machine-dialog" aria-label="The machine this runs on" data-testid="machine-dialog" onClose={() => setOpen(false)} onKeyDown={(e) => e.stopPropagation()} onKeyUp={(e) => e.stopPropagation()}>
+      <dialog ref={dialog} className="machine-dialog" aria-label={titleOf(view)} data-testid="machine-dialog" onClose={() => setOpen(false)} onKeyDown={(e) => e.stopPropagation()} onKeyUp={(e) => e.stopPropagation()}>
         <div className="machine-head">
-          <h2>{view.rows.length > 1 ? "The machines this runs on" : "The machine this runs on"}</h2>
+          <h2>{titleOf(view)}</h2>
           <form method="dialog">
             <button type="submit" className="btn quiet" autoFocus>
               Close
@@ -135,8 +137,8 @@ export function MachinePanel({ client, mode }: { client: WallClient | null; mode
   const view = useMachine(client, mode);
   if (view === null) return null;
   return (
-    <section className="machine-panel" aria-label="The machine this runs on" data-testid="machine-panel">
-      <h2>{view.rows.length > 1 ? "The machines this runs on" : "The machine this runs on"}</h2>
+    <section className="machine-panel" aria-label={titleOf(view)} data-testid="machine-panel">
+      <h2 className="starts-rail-heading">{titleOf(view)}</h2>
       <Body view={view} />
     </section>
   );

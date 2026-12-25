@@ -31,6 +31,7 @@ test.describe("Starts, wide", () => {
     await expect(page.getByTestId("machine-line")).toContainText(/CPU \d+%/);
     const panel = page.getByTestId("machine-panel");
     await expect(panel).toBeVisible();
+    await expect(panel.getByRole("heading", { level: 2 })).toHaveText("Host machine");
     await expect(panel.getByRole("meter", { name: "CPU" })).toBeVisible();
     await expect(panel.getByRole("meter", { name: "Memory" })).toBeVisible();
     await expect(panel).toContainText("Network out");
@@ -53,6 +54,7 @@ test("the wall's line opens the panel with a row per machine, and Escape gives f
   await line.focus();
   await page.keyboard.press("Enter");
   await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "Host machines" })).toBeVisible();
   await expect(dialog.getByTestId("machine-host")).toHaveCount(2);
   await expect(dialog.getByRole("meter", { name: "GPU" })).toHaveCount(2);
   await expect(dialog.getByTestId("machine-also")).toContainText("7 EC2 GPU instances");
