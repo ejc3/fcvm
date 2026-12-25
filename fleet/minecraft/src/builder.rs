@@ -22,6 +22,15 @@ const SETTLE_MS: u64 = 1_000;
 const MISS_MIN_MS: u64 = 2_000;
 const MISS_MAX_MS: u64 = 60_000;
 
+/// How long the walk to a new job may take.
+pub const WALK_MS: u64 = 25_000;
+
+/// Whether the walk to a new job, due to end at `until`, is over.
+pub fn walk_over(arrived: bool, path_done: bool, now: u64, until: u64) -> bool {
+    // No goal is the answer too before the pathfinder has taken the goal up.
+    arrived || now >= until || (path_done && now + WALK_MS >= until + SETTLE_MS)
+}
+
 /// A job and how far a bot is through it.
 #[derive(Debug, Clone)]
 pub struct Doing {
@@ -438,6 +447,15 @@ mod tests {
         }
         assert!(straight > 0);
         assert_eq!(b.doing.at, 0);
+    }
+
+    #[test]
+    fn a_walk_just_asked_for_is_not_over_because_the_pathfinder_has_no_goal_yet() {
+        let until = 1_000 + WALK_MS;
+        assert!(!walk_over(false, true, 1_050, until));
+        assert!(walk_over(false, true, 3_000, until));
+        assert!(walk_over(true, false, 1_050, until));
+        assert!(walk_over(false, false, until, until));
     }
 
     #[test]

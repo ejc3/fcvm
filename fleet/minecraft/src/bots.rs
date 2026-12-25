@@ -3,7 +3,7 @@
 //! (`village`), and the first of them is the one a viewer drives when they take the tile over.
 //! Their shared view of the world is what the map is read from.
 
-use crate::builder::{Builder, Doing, Eyes, Plans, Step};
+use crate::builder::{Builder, Doing, Eyes, Plans, Step, WALK_MS, walk_over};
 use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
 use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
@@ -666,7 +666,7 @@ fn fly(
                     *p = Pilot::Walk {
                         x: tx,
                         z: tz,
-                        until: now + 25_000,
+                        until: now + WALK_MS,
                         doing: None,
                     };
                 }
@@ -702,7 +702,12 @@ fn fly(
             let _ = bot.set_jumping(true);
         }
         Pilot::Walk { x, z, until, doing } => {
-            if !(near(bot, x, z, 2.0) || now >= until || bot.is_goto_target_reached()) {
+            if !walk_over(
+                near(bot, x, z, 2.0),
+                bot.is_goto_target_reached(),
+                now,
+                until,
+            ) {
                 return;
             }
             bot.stop_pathfinding();
@@ -805,7 +810,7 @@ fn start(bot: &Client, doing: Doing, from: (i32, i32), now: u64) -> Pilot {
             Pilot::Walk {
                 x,
                 z,
-                until: now + 25_000,
+                until: now + WALK_MS,
                 doing: Some(doing),
             }
         }
