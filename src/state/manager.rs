@@ -981,10 +981,49 @@ fn layout_2_state_named_by(bucket: &Path, name: &std::ffi::OsStr) -> Option<Path
     Some(bucket.join(format!("{vm_id}.json")))
 }
 
+/// The states in the bucket `bucket` (`vms/<b>`) of the state directory `state_dir`, as paths
+/// from there: the store is marked through that descriptor, so its running VMs are looked for
+/// through it too, whatever is at its path by then. A bucket that cannot be listed is
+/// returned as itself, which `refuse_other_layouts` then cannot read.
+fn older_states_in(state_dir: &HeldDir, bucket: &str) -> Vec<PathBuf> {
+    let path = Path::new(bucket);
+    match state_dir.list(bucket) {
+        Ok((_, names)) => names
+            .iter()
+            .filter_map(|name| layout_2_state_named_by(path, name))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => vec![path.to_path_buf()],
+    }
+}
+
+/// The states in `vms/` of the state directory `state_dir`, marked with layout 3, whose files
+/// are this layout's: each `<vm_id>.json`, or `.json.lock` for a state a rename hid from the
+/// listing (as in `list_vms`). Read only while the store is marked `3`, which the first
+/// writer of this build changes.
+fn layout_3_states(state_dir: &HeldDir) -> Result<Vec<PathBuf>> {
+    let buckets = match state_dir.list(VMS_DIR) {
+        Ok((_, names)) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            let vms = state_dir.path().join(VMS_DIR);
+            return Err(error).with_context(|| format!("listing {} of layout 3", vms.display()));
+        }
+    };
+    let mut states: Vec<_> = buckets
+        .iter()
+        .filter_map(|bucket| bucket.to_str().filter(|name| is_bucket(name)))
+        .flat_map(|bucket| older_states_in(state_dir, &format!("{VMS_DIR}/{bucket}")))
+        .collect();
+    states.sort();
+    states.dedup();
+    Ok(states)
+}
+
 /// What the state directory's own entries say about its layout (`StateManager::scan_layout`).
 #[derive(Default)]
 struct LayoutScan {
-    /// The directory that was scanned, which the names of layout 1 are in.
+    /// The directory that was scanned, which every name and path here is in.
     dir: Option<Arc<HeldDir>>,
     /// The content of the `layout` file, when there is one.
     marker: Option<String>,
@@ -1207,6 +1246,12 @@ pub struct StateManager {
     /// The bucket each kind was last used in, held open (`StateManager::bucket`). A start
     /// works in one bucket of each, so it opens each once; one per kind is kept, so a manager
     /// that goes through many VMs holds no more.
+    ///
+    /// The store's owner can move a bucket away and put another directory at its path. A
+    /// manager goes on in the one it holds, name claims included, and the sweeps, which judge
+    /// other VMs' entries, open what is at the path. Checking the path before each use would
+    /// not keep a name to one VM: its token went away with the bucket, so any later claim of
+    /// it succeeds. Buckets are moved only while no VM of the store runs.
     buckets: std::sync::Mutex<Vec<KeptBucket>>,
     /// Set once the state directory's filesystem has refused to give a directory to its owner
     /// (`StateManager::shared_dir`): the next one is not tried.
@@ -1373,6 +1418,11 @@ impl StateManager {
         let kept = self.kept.get();
         if kept.is_some_and(|kept| Arc::ptr_eq(kept, state_dir)) {
             let mut buckets = self.kept_buckets();
+            // Another thread kept one first: a manager works in one directory.
+            let known = |(of, name, _): &&KeptBucket| *of == kind && name == bucket;
+            if let Some((.., first)) = buckets.iter().find(known) {
+                return first.clone();
+            }
             buckets.retain(|(of, ..)| *of != kind);
             buckets.push((kind, bucket.to_string(), held.clone()));
         }
@@ -1536,20 +1586,8 @@ impl StateManager {
         };
         let vms = layout_2_buckets(VMS_DIR)?;
         for (kind, bucket) in &vms {
-            let bucket = &self.dir().join(kind).join(bucket);
-            match std::fs::read_dir(bucket) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = entry.with_context(|| {
-                            format!("listing the layout 2 bucket {}", bucket.display())
-                        })?;
-                        scan.layout_2_states
-                            .extend(layout_2_state_named_by(bucket, &entry.file_name()));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => scan.layout_2_states.push(bucket.clone()),
-            }
+            let states = older_states_in(&held, &format!("{kind}/{bucket}"));
+            scan.layout_2_states.extend(states);
         }
         scan.layout_2_states.sort();
         scan.layout_2_states.dedup();
@@ -1559,48 +1597,10 @@ impl StateManager {
             scan.layout_2_buckets.extend(layout_2_buckets(PIDS_DIR)?);
         }
         if scan.marked() == Some(LAYOUT_3) {
-            scan.layout_3_states = self.layout_3_states()?;
+            scan.layout_3_states = layout_3_states(&held)?;
         }
         scan.dir = Some(held);
         Ok(Some(scan))
-    }
-
-    /// The states in `vms/` of a store marked with layout 3, whose files are this layout's:
-    /// each `<vm_id>.json`, or `.json.lock` for a state a rename hid from the listing (as in
-    /// `list_vms`). A bucket that cannot be listed is returned as itself. Read only while
-    /// the store is marked `3`, which the first writer of this build changes.
-    fn layout_3_states(&self) -> Result<Vec<PathBuf>> {
-        let vms = self.dir().join(VMS_DIR);
-        let buckets = match std::fs::read_dir(&vms) {
-            Ok(buckets) => buckets,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("listing {} of layout 3", vms.display()))
-            }
-        };
-        let mut states = Vec::new();
-        for bucket in buckets {
-            let bucket = bucket.with_context(|| format!("listing {}", vms.display()))?;
-            if !bucket.file_name().to_str().is_some_and(is_bucket) {
-                continue;
-            }
-            let bucket = bucket.path();
-            match std::fs::read_dir(&bucket) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = entry.with_context(|| {
-                            format!("listing the layout 3 bucket {}", bucket.display())
-                        })?;
-                        states.extend(layout_2_state_named_by(&bucket, &entry.file_name()));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => states.push(bucket),
-            }
-        }
-        states.sort();
-        states.dedup();
-        Ok(states)
     }
 
     /// Fail when the state directory is not one this build may use as `scan` found it: its
@@ -1640,13 +1640,10 @@ impl StateManager {
         }
         let mut running = Vec::new();
         if let Some(dir) = &scan.dir {
-            for name in &scan.old_states {
-                running.extend(older_state_running(dir, Path::new(name), dir.path())?);
-            }
-        }
-        for path in scan.layout_2_states.iter().chain(&scan.layout_3_states) {
-            if let Some(vm) = older_state_running(&nix::fcntl::AT_FDCWD, path, Path::new(""))? {
-                running.push(vm);
+            let old_states = scan.old_states.iter().map(Path::new);
+            let bucketed = scan.layout_2_states.iter().chain(&scan.layout_3_states);
+            for state in old_states.chain(bucketed.map(PathBuf::as_path)) {
+                running.extend(older_state_running(dir, state, dir.path())?);
             }
         }
         if !running.is_empty() {
@@ -2591,6 +2588,7 @@ impl StateManager {
     /// (`bucket_entries`), since they run again.
     #[doc(hidden)]
     pub fn state_files(&self) -> Result<Vec<PathBuf>> {
+        self.bind_runtime_dir(crate::runtime_dir::Access::Read)?;
         let vms = self.dir().join(VMS_DIR);
         let buckets = match std::fs::read_dir(&vms) {
             Ok(buckets) => buckets,
@@ -2672,8 +2670,12 @@ impl StateManager {
                 let Ok(pid) = pid.parse::<u32>() else {
                     continue;
                 };
-                let files = match self.vm_files(vm_id) {
-                    Ok(Some(files)) => files,
+                // What is at the path now, not the bucket kept for this manager's own VM.
+                let vms = self.held().map_err(anyhow::Error::from).and_then(|held| {
+                    self.look_below(&held, &format!("{VMS_DIR}/{}", bucket_of(vm_id)))
+                });
+                let files = match vms {
+                    Ok(Some(vms)) => VmFiles::new(Arc::new(vms), vm_id),
                     Ok(None) => {
                         // No VM of that bucket was ever saved, so there is no state for the
                         // entry.
@@ -6057,6 +6059,48 @@ mod tests {
         }
     }
 
+    /// Two threads that open one bucket at once go on in one descriptor of it, the one kept
+    /// first, as with the state directory. RED BEFORE THE FIX: the later one replaced it.
+    #[test]
+    fn a_bucket_opened_twice_at_once_is_kept_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let first = manager.bucket_to_write(VMS_DIR, "ab").unwrap();
+        let late = HeldDir::open(first.path()).unwrap();
+        let kept = manager.keep_bucket(&manager.held().unwrap(), VMS_DIR, "ab", late);
+        assert!(Arc::ptr_eq(&kept, &first));
+        let after = manager.bucket(VMS_DIR, "ab").unwrap().unwrap();
+        assert!(Arc::ptr_eq(&after, &first));
+    }
+
+    /// A sweep judges a PID entry by the state that is at its path, not by the bucket this
+    /// manager holds for its own VM, which may have been moved away. RED BEFORE THE FIX: the
+    /// entry of a live VM was removed.
+    #[tokio::test]
+    async fn a_sweep_keeps_the_pid_entry_of_a_vm_in_a_bucket_put_where_a_held_one_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let vm = |vm_id: &str| {
+            let mut state = named_state(vm_id, vm_id);
+            state.pid = Some(me);
+            state
+        };
+        let bucket = bucket_of("vm-own");
+        let other = (0..)
+            .map(|n| format!("vm-{n}"))
+            .find(|id| bucket_of(id) == bucket)
+            .unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        manager.save_state(&vm("vm-own")).await.unwrap();
+        let path = dir.path().join(VMS_DIR).join(&bucket);
+        std::fs::rename(path, dir.path().join("moved")).unwrap();
+        let second = StateManager::new(dir.path().to_path_buf());
+        second.save_state(&vm(&other)).await.unwrap();
+
+        manager.sweep_pid_index();
+        assert!(manager.pid_entry(me, &other).exists());
+    }
+
     /// The state directory's owner can remove it and put a link to another directory at its
     /// path. A manager that has it open makes nothing behind the link. RED BEFORE THE FIX: it
     /// opened the path again and wrote the claim and the state there.
@@ -6111,6 +6155,102 @@ mod tests {
         assert_eq!(tree(&victim), before, "{converted:?}");
         converted.unwrap();
         assert_eq!(top_level(&moved), [LAYOUT_FILE, "names.lock"]);
+    }
+
+    /// The state directory is moved away and another put at its path once the conversion has
+    /// it open: the running VMs of an older layout are looked for in the one that would be
+    /// marked. RED BEFORE THE FIX: they were looked for at the path, and the store with the
+    /// running VM was marked.
+    #[tokio::test]
+    async fn a_conversion_looks_for_running_vms_in_the_directory_it_marks() {
+        let me = std::process::id();
+        let vm_id = "vm-moved";
+        for (marker, bucket) in [
+            (LAYOUT_3, bucket_of(vm_id)),
+            (LAYOUT_2, bucket_of(vm_id)[..1].to_string()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let [dir, moved] = ["state", "moved"].map(|n| root.path().join(n));
+            let vms = dir.join(VMS_DIR).join(bucket);
+            std::fs::create_dir_all(&vms).unwrap();
+            std::fs::write(dir.join(LAYOUT_FILE), format!("{marker}\n")).unwrap();
+            let mut running = named_state(vm_id, "moved-web");
+            running.pid = Some(me);
+            running.pid_start_time = process_start_time(me);
+            let state = serde_json::to_string(&running).unwrap();
+            std::fs::write(vms.join(format!("{vm_id}.json")), state).unwrap();
+
+            let manager = StateManager::new(dir.clone());
+            manager.held().unwrap();
+            std::fs::rename(&dir, &moved).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            let refused = manager.init().await;
+            assert_eq!(
+                std::fs::read_to_string(moved.join(LAYOUT_FILE)).unwrap(),
+                format!("{marker}\n"),
+                "marked with a VM of layout {marker} running: {refused:?}"
+            );
+            let refused = format!("{:#}", refused.unwrap_err());
+            assert!(refused.contains("'moved-web'"), "{refused}");
+        }
+    }
+
+    /// The listing of state files is of the directory the store is bound to, also when
+    /// another first writer bound it elsewhere after this manager was made. RED BEFORE THE
+    /// FIX: it listed the directory this process would have bound, and found nothing.
+    ///
+    /// The check runs in a child, this test again: the store is the process's, and a
+    /// FCVM_RUNTIME_DIR of the lane would settle where it is bound.
+    #[test]
+    fn listing_state_files_of_a_store_bound_elsewhere_lists_that_directory() {
+        use crate::runtime_dir::{bind, Access, Host, Place, RuntimeDir};
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "FCVM_TEST_STATE_FILES_ROOT";
+        const RAN: &str = "listed the bound directory";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "state::manager::tests::listing_state_files_of_a_store_bound_elsewhere_lists_that_directory",
+                    "--nocapture",
+                ])
+                .env(CHILD, root.path())
+                .env_remove("FCVM_RUNTIME_DIR")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // A name that matches no test exits 0 with nothing run.
+            assert!(
+                out.status.success() && stdout.contains(RAN),
+                "{}:\n{stdout}\n{stderr}",
+                out.status
+            );
+            return;
+        };
+        // The bind refuses a base that others can write, which a umask of 002 makes.
+        std::fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        crate::paths::init_with_paths(&data, root.join("assets"));
+        let manager = StateManager::new(crate::paths::state_dir());
+        assert!(manager.of_store && manager.state_files().unwrap().is_empty());
+
+        let elsewhere = RuntimeDir {
+            dir: root.join("elsewhere"),
+            place: Place::Named,
+            followed: false,
+        };
+        let bound = bind(&data, &elsewhere, Access::Write, &Host::current().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(bound.dir.join("state"), manager.dir());
+        write_state_file(&bound.dir.join("state"), &named_state("vm-there", "there"));
+        let listed = manager.state_files().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].starts_with(&bound.dir), "{listed:?}");
+        println!("{RAN}");
     }
 
     /// A state directory removed under a manager that has it open has no state to delete.
