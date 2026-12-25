@@ -32,6 +32,9 @@ MEM = int(os.environ.get("POTATO_MEM", "256"))
 CPU = os.environ.get("POTATO_CPU", "1")
 PROFILE = os.environ.get("POTATO_PROFILE", "")
 STOP = os.environ.get("POTATO_STOP", "1") == "1"
+# More arguments for every sleep's `snapshot create`, only for the sleeps of a player that woke
+# from its own snapshot, and for every wake's `snapshot run`. An arm of a burst can set them.
+CREATE_ARGS, OWN_CREATE_ARGS, RESTORE_ARGS = "POTATO_CREATE_ARGS", "POTATO_OWN_CREATE_ARGS", "POTATO_RESTORE_ARGS"
 
 
 ENV = dict(os.environ, RUST_LOG=os.environ.get("POTATO_RUST_LOG", "fcvm=info"))
@@ -79,10 +82,11 @@ def parse_create(path):
         tr, _ = first(ls, "disposable source remains paused")
     tf, _ = first(ls, "snapshot created successfully")
     _, dl = first(ls, "diff written in place")
+    _, ol = first(ls, "memory file written over the parent's")
     _, kl = first(ls, "creating diff snapshot")
     _, sl = first(ls, "stopped the VM after its snapshot")
     _, bl = first(ls, "snapshot boundary timings")
-    out = {"create_kind": "diff" if kl else "full", "diff_written_bytes": field(dl, "written_bytes"),
+    out = {"create_kind": "in_place" if ol else "diff" if kl else "full", "diff_written_bytes": field(dl or ol, "written_bytes"),
            "stop_ms": field(sl, "stop_ms")}
     for k in ("prepare_ms", "pause_ms", "save_ms", "disk_ms", "resume_ms"):
         out["boundary_" + k] = field(bl, k)
@@ -221,8 +225,8 @@ class Player:
     def log(self, what):
         return open(self.logpath(what), "ab")
 
-    async def boot(self):
-        args = [FCVM, "podman", "run", "--name", self.name, "--network", "routed",
+    async def boot(self, env=None):
+        args = [(env or ENV).get("FCVM_BIN", FCVM), "podman", "run", "--name", self.name, "--network", "routed",
                 "--ipv6-prefix", self.prefix, "--ipv6-address", self.addr,
                 "--mem", str(MEM), "--cpu", CPU, "--forward-localhost", str(REPORT_PORT),
                 "--env", f"POTATO_PLAYER={self.k}", "--env", f"POTATO_COLOURS={COLOURS}"]
@@ -232,7 +236,7 @@ class Player:
         t = now()
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL, stdout=self.log("run"), stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True, env=ENV)
+            start_new_session=True, env=env or ENV)
         self.phase = "booting"
         _, hello = await self.hello(600)
         self.adopt(hello)
@@ -273,6 +277,8 @@ class Player:
             t, msg = await asyncio.wait_for(self.queue.get(), left)
             if msg["type"] == kind:
                 return t, msg
+            if msg["type"] == "dropped":
+                raise RuntimeError(f"{self.name}: dropped the ball: {json.dumps(msg)}")
 
     async def sleep(self, env=None):
         """`fcvm snapshot create --stop` (POTATO_STOP=0: create, then SIGTERM to the VM's fcvm).
@@ -286,6 +292,9 @@ class Player:
                 "--await-restore", "10"]
         if STOP:
             args.append("--stop")
+        args += (env or ENV).get(CREATE_ARGS, "").split()
+        if self.lives:
+            args += (env or ENV).get(OWN_CREATE_ARGS, "").split()
         p = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL, stdout=self.log("create"), stderr=asyncio.subprocess.STDOUT, env=env or ENV)
         rc = await p.wait()
@@ -319,6 +328,7 @@ class Player:
                 "--ipv6-prefix", self.prefix, "--ipv6-address", self.addr]
         if full:
             args.append("--no-dirty-tracking")
+        args += (env or ENV).get(RESTORE_ARGS, "").split()
         self.lives += 1
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL, stdout=self.log("run"), stderr=asyncio.subprocess.STDOUT,
@@ -421,8 +431,15 @@ class Host:
         t = now()
         w.write(b'{"type":"ok"}\n')
         await w.drain()
-        w.close()
         await self.sink.put((t, json.loads(line)))
+        # The player closes first. A close here would leave the connection in TIME_WAIT on the
+        # host, and a restored player picks its source ports from the same state again: its next
+        # connection from that port was answered with an old ACK and the ball dropped.
+        try:
+            await asyncio.wait_for(r.read(), 5)
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+        w.close()
 
 
 async def tell(addr, msg):
@@ -565,9 +582,12 @@ async def cmd_cycles(a):
     await host.start()
     sink = f"[{host_ipv6(prefix)}]:{SINK_PORT}"
     rec = open(os.path.join(a.out, "cycles.jsonl"), "a")
+    # a player lives all its lives in one arm, so its VM is woken, saved and torn down by one build
+    arms = parse_arms(a.arm)
+    env = [dict(ENV, **arms[k % len(arms)][1]) for k in range(a.players)]
     for p in host.players:
-        b = await p.boot()
-        print(f"{p.name} booted in {b:.0f} ms", flush=True)
+        b = await p.boot(env[p.k])
+        print(f"{p.name} ({arms[p.k % len(arms)][0]}) booted in {b:.0f} ms", flush=True)
     for i in range(a.cycles):
         p = host.players[i % len(host.players)]
         exp_colour, exp_counter = expected_after_catch(p)
@@ -579,11 +599,11 @@ async def cmd_cycles(a):
         await host.sink.get()
         ok_catch = catch_ok(p.colour, p.counter, p.chain, caught)
         p.colour, p.counter, p.chain = caught["colour"], caught["counter"], caught["chain"]
-        s = await p.sleep()
-        t_w, hello_t, hello, probe_t, probe, refusals = await p.wake(full=a.full)
+        s = await p.sleep(env=env[p.k])
+        t_w, hello_t, hello, probe_t, probe, refusals = await p.wake(full=a.full, env=env[p.k])
         ok_wake = (hello["colour"], hello["counter"], hello["chain"]) == (p.colour, p.counter, p.chain) \
             and (probe["colour"], probe["counter"]) == (p.colour, p.counter)
-        row = {"cycle": i, "player": p.k, "full": a.full, "ball_in_ms": in_ms,
+        row = {"cycle": i, "arm": arms[p.k % len(arms)][0], "player": p.k, "full": a.full, "ball_in_ms": in_ms,
                "catch_report_ms": ms(t0, tc), "throw_send_ms": threw["send_ms"],
                "threw_report_ms": ms(t0, tt), **s,
                "restore_to_hello_ms": ms(t_w, hello_t), "restore_to_listen_ms": ms(t_w, probe_t),
@@ -599,7 +619,7 @@ async def cmd_cycles(a):
             print(f"PROOF MISMATCH: caught={caught} hello={hello} probe={probe}", flush=True)
     for p in host.players:
         if p.proc:
-            await p.sleep()
+            await p.sleep(env=env[p.k])
 
 
 async def cmd_memory(a):
@@ -861,6 +881,15 @@ def wake_steps(run_log):
     return out
 
 
+def parse_arms(specs):
+    """The arms of a run: the base, with this process's environment, then each NAME=VAR=VALUE,..."""
+    arms = [("base", {})]
+    for spec in specs:
+        name, _, kv = spec.partition("=")
+        arms.append((name, dict(x.split("=", 1) for x in kv.split(",") if x)))
+    return arms
+
+
 def burst_arm(trial, arms):
     """The arm of a burst trial, and whether its wakes are compared: arms rotate every two
     trials, and only the second trial's sleeps belong to VMs its own arm woke."""
@@ -875,10 +904,7 @@ async def cmd_burst(a):
     teardown with the build and environment it was started with. The first trial of a
     block sleeps the previous arm's VMs, so only the second trial's wakes are compared
     (`settled`: true); both are written."""
-    arms = [("base", {})]
-    for spec in a.arm:
-        name, _, kv = spec.partition("=")
-        arms.append((name, dict(x.split("=", 1) for x in kv.split(",") if x)))
+    arms = parse_arms(a.arm)
     prefix = host_prefix()
     k = a.concurrency
     host = Host(a.out, 2 * k, prefix)
@@ -921,6 +947,8 @@ def main():
     c.add_argument("--players", type=int, default=4)
     c.add_argument("--cycles", type=int, default=200)
     c.add_argument("--full", action="store_true", help="restore with --no-dirty-tracking, so every sleep is a full snapshot")
+    c.add_argument("--arm", action="append", default=[], help="NAME=VAR=VALUE,... : environment of an arm; "
+                   "the players take turns between the base arm and these")
     c.add_argument("out")
     m = sub.add_parser("memory")
     m.add_argument("--players", type=int, default=96)
