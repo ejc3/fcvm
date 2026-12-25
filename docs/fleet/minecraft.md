@@ -103,9 +103,9 @@ fcvm's lockfile.
   keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
   footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
   bot's targets and standing places are dry columns, and one that is in water, or on top of a
-  tree (the spawn point can be), makes for the nearest land before anything else. After a restore or a new scene a bot first builds something small of
-  its own within 24 columns (a full village may hold up to 6 more lots for these), or with no
-  room redoes a build near it that is not the next one due, and then takes its job up again, so a
+  tree (the spawn point can be), makes for the nearest land before anything else. After a restore
+  or a new scene a bot first builds something small of its own within 24 columns (a full village
+  may hold up to 6 more lots for these), or with no room redoes a build near it that is not the next one due, and then takes its job up again, so a
   copy starts building, and differs from its source, within seconds. A restore keeps
   the bots connected: their connections to Pumpkin are loopback inside the guest, which fcvm's
   restore keeps (it retires only sockets whose peer is outside the guest). When the agent posts
@@ -127,9 +127,10 @@ fcvm's lockfile.
   a little below the ground (`blocks.rs`), and the runs of a column again when one of its blocks
   changes. They are read from the world the bots already hold, first when such a socket opens
   and then where the server says a block changed; with no such socket open nothing is read or
-  held. On a real world of 128 x 128 the map grew from 87 KB to 102 KB (its `blocks` are 58 KB
-  and the 43 KB of `ground` are left out), and a minute's changes from 3.5 to 6.2 KB to 8.1 to
-  10.7 KB. The page's sweep over a field does not ask, so its reads are as they were. On a shared
+  held. A column whose chunk the bots have all walked away from keeps what was last read of it.
+  On the real world of 128 x 128 the map is 87 KB with blocks and without (its `blocks` are 44 KB,
+  and the 43 KB of `ground` are left out; a forest's was 105 KB), and a minute's changes, over two
+  runs of six minutes, were 6.8 to 10.8 KB against 4.5 to 5.8 KB. The page's sweep over a field does not ask, so its reads are as they were. On a shared
   development host the program used 142 to 147 ms of CPU a second with one viewer of blocks and
   146 with four, against 129 to 149 for the program before it; its resident memory, 133 to 173 MB
   in both, differed more from run to run than between the two.
