@@ -2152,7 +2152,16 @@ decide.
 
 `/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
-host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
+host has no admission key.
+
+The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
+2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
+on and `audio_sync` off, whatever the last viewer left. Its pixels are not cleared: what was there
+stays until the scene's VMs flip it. A page shows the same before its first keyframe, and one that
+reconnects to the default board sends the choices it held before (`mode`, `scene`, `ram_disk`,
+`audio_sync`) again. The rate is Ping's, so a probe of the rate selects Ping itself.
+
+A later list with no usable key (`POST /admit-keys`: `422`) changes
 nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo
 the last list that had a usable key, and posts one the demo refuses again after waits that double
 from 250 ms to 30 s. The demo's plain listener, on

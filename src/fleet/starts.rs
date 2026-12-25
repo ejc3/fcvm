@@ -87,6 +87,11 @@ const MAX_PAINT_RETRIES: u8 = 3;
 /// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
 const BEAT_PERIOD_US: u64 = 500_000;
 
+/// The mode and scene the board starts with, and returns to for a viewer who arrives while nobody
+/// else is connected: Show, on the Christmas scene. The page shows the same before its first
+/// keyframe (`DEFAULT_BOARD` in fleet/web/core/starts-scenes.ts).
+const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 1);
+
 /// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
 /// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
 fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
@@ -375,6 +380,67 @@ struct BoardState {
     board: Vec<u8>,
     tile_order: Vec<(u64, u32)>,
     lineages: Vec<LineageSummary>,
+    /// Viewers connected, one for each live [`ViewerSeat`]. Counted here and not by
+    /// `tx.receiver_count()`, so that asking whether a viewer is alone and counting it in are one
+    /// step under this lock.
+    viewers: usize,
+}
+
+impl BoardState {
+    /// Switch mode and advance `rev` only when `mode` actually changes.
+    fn set_mode(&mut self, mode: StartsMode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        self.rev += 1;
+        self.tile_order.fill((0, 0));
+        if mode == StartsMode::Remember {
+            for i in 0..BOARD_TILES {
+                let o = i * 4;
+                self.board[o] = 22;
+                self.board[o + 1] = 24;
+                self.board[o + 2] = 28;
+                self.board[o + 3] = b' ';
+            }
+            for l in &self.lineages {
+                let idx = usize::from(l.tile);
+                if idx < BOARD_TILES {
+                    let o = idx * 4;
+                    self.board[o] = l.r;
+                    self.board[o + 1] = l.g;
+                    self.board[o + 2] = l.b;
+                    self.board[o + 3] = b'0' + (l.gen % 10) as u8;
+                }
+            }
+        }
+        self.keyframe_dirty = true;
+        true
+    }
+
+    /// Switch scene and advance `rev` only when `scene_id` actually changes.
+    fn set_scene(&mut self, scene_id: u16) -> bool {
+        if self.scene_id == scene_id {
+            return false;
+        }
+        self.scene_id = scene_id;
+        self.rev += 1;
+        self.tile_order.fill((0, 0));
+        self.keyframe_dirty = true;
+        true
+    }
+}
+
+/// What a socket streams from: the frames broadcast from now on, and the keyframe they follow.
+type Subscription = (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>);
+
+/// One connected viewer, from [`SharedEngine::join`] until its socket ends.
+struct ViewerSeat(Arc<SharedEngine>);
+
+impl Drop for ViewerSeat {
+    fn drop(&mut self) {
+        self.0.board_state.lock().unwrap().viewers -= 1;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -428,15 +494,17 @@ impl SharedEngine {
             board[i * 4 + 2] = 28;
             board[i * 4 + 3] = b' ';
         }
+        let (mode, scene_id) = DEFAULT_BOARD;
         Arc::new(Self {
             board_state: Mutex::new(BoardState {
-                mode: StartsMode::Ping,
-                scene_id: 0,
+                mode,
+                scene_id,
                 rev: 1,
                 keyframe_dirty: false,
                 board,
                 tile_order: vec![(0, 0); BOARD_TILES],
                 lineages: Vec::new(),
+                viewers: 0,
             }),
             ram_disk: AtomicBool::new(true),
             audio_sync: AtomicBool::new(false),
@@ -471,48 +539,12 @@ impl SharedEngine {
 
     /// Switch mode and advance `board_rev` only when `mode` actually changes.
     fn set_mode(&self, mode: StartsMode) -> bool {
-        let mut st = self.board_state.lock().unwrap();
-        if st.mode == mode {
-            return false;
-        }
-        st.mode = mode;
-        st.rev += 1;
-        st.tile_order.fill((0, 0));
-        if mode == StartsMode::Remember {
-            for i in 0..BOARD_TILES {
-                let o = i * 4;
-                st.board[o] = 22;
-                st.board[o + 1] = 24;
-                st.board[o + 2] = 28;
-                st.board[o + 3] = b' ';
-            }
-            let lineages = st.lineages.clone();
-            for l in lineages {
-                let idx = usize::from(l.tile);
-                if idx < BOARD_TILES {
-                    let o = idx * 4;
-                    st.board[o] = l.r;
-                    st.board[o + 1] = l.g;
-                    st.board[o + 2] = l.b;
-                    st.board[o + 3] = b'0' + (l.gen % 10) as u8;
-                }
-            }
-        }
-        st.keyframe_dirty = true;
-        true
+        self.board_state.lock().unwrap().set_mode(mode)
     }
 
     /// Switch scene and advance `board_rev` only when `scene_id` actually changes.
     fn set_scene(&self, scene_id: u16) -> bool {
-        let mut st = self.board_state.lock().unwrap();
-        if st.scene_id == scene_id {
-            return false;
-        }
-        st.scene_id = scene_id;
-        st.rev += 1;
-        st.tile_order.fill((0, 0));
-        st.keyframe_dirty = true;
-        true
+        self.board_state.lock().unwrap().set_scene(scene_id)
     }
 
     #[cfg(test)]
@@ -603,14 +635,36 @@ impl SharedEngine {
         z ^ (z >> 31)
     }
 
+    /// Count a new viewer in, subscribe it and snapshot the board. A viewer who arrives while
+    /// nobody else is connected finds the default board ([`DEFAULT_BOARD`], receipts written to
+    /// disk, beat sync off), whatever the last one left. Its pixels stay until the default
+    /// scene's VMs flip them.
+    fn join(self: &Arc<Self>, base_us: u64) -> (ViewerSeat, Subscription) {
+        let mut st = self.board_state.lock().unwrap();
+        if st.viewers == 0 {
+            st.set_mode(DEFAULT_BOARD.0);
+            st.set_scene(DEFAULT_BOARD.1);
+            self.ram_disk.store(true, Ordering::Relaxed);
+            self.audio_sync.store(false, Ordering::Relaxed);
+            // Clicks the launcher has not taken yet belong to the last viewer's board.
+            self.injected_tiles.lock().unwrap().clear();
+        }
+        st.viewers += 1;
+        (
+            ViewerSeat(Arc::clone(self)),
+            self.subscribe_locked(&st, base_us),
+        )
+    }
+
     /// Atomically subscribe to the broadcast channel and snapshot the current board under
     /// `board_state`, serialized with `run_aggregator`'s broadcast sends so a new socket never
     /// receives an older keyframe after its initial hydration snapshot.
-    fn subscribe_with_keyframe(
-        &self,
-        base_us: u64,
-    ) -> (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>) {
+    fn subscribe_with_keyframe(&self, base_us: u64) -> Subscription {
         let st = self.board_state.lock().unwrap();
+        self.subscribe_locked(&st, base_us)
+    }
+
+    fn subscribe_locked(&self, st: &BoardState, base_us: u64) -> Subscription {
         let rx = self.tx.subscribe();
         let frame = StreamFrame {
             mode: st.mode,
@@ -2505,9 +2559,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(engine): State<Arc<SharedEngine>
 async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     let (mut sink, mut stream) = socket.split();
 
-    // Atomically subscribe and snapshot the current board under `board_state` (released BEFORE
-    // the async WebSocket send) so an earlier broadcast keyframe cannot arrive after hydration.
-    let (mut rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
+    // Atomically count the viewer in, subscribe and snapshot the board under `board_state`
+    // (released BEFORE the async WebSocket send) so an earlier broadcast keyframe cannot arrive
+    // after hydration. The seat is held until this socket ends.
+    let (_seat, (mut rx, kf)) = engine.join(unix_us_now());
     if sink
         .send(Message::Binary((*kf).clone().into()))
         .await
@@ -5137,6 +5192,102 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    /// The first keyframe on a new socket to the plain listener.
+    async fn joined(addr: std::net::SocketAddr) -> (ViewerWs, StreamFrame) {
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        loop {
+            if let WsMsg::Binary(b) = ws.next().await.unwrap().unwrap() {
+                return (ws, StreamFrame::decode(&b).unwrap());
+            }
+        }
+    }
+
+    fn board_of(kf: &StreamFrame) -> (StartsMode, u16) {
+        let StreamPayload::Keyframe { scene_id, .. } = &kf.payload else {
+            panic!("not a keyframe");
+        };
+        (kf.mode, *scene_id)
+    }
+
+    /// Send `asks`, then wait for a sync answer: the host reads a socket's messages in order.
+    async fn choose(ws: &mut ViewerWs, asks: &[serde_json::Value]) {
+        for ask in asks {
+            ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
+        }
+        answer(ws, serde_json::json!({"type": "sync", "id": 1})).await;
+    }
+
+    /// Close and read to the end of the stream: the host has let go of the viewer by then.
+    async fn leave(mut ws: ViewerWs) {
+        ws.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await
+        .expect("the host closes its side");
+    }
+
+    #[tokio::test]
+    async fn a_new_board_is_show_on_the_christmas_scene() {
+        let engine = SharedEngine::new(1);
+        let (_rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
+        assert_eq!(
+            board_of(&StreamFrame::decode(&kf).unwrap()),
+            (StartsMode::Show, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_viewer_who_arrives_alone_gets_the_default_board() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut first, _) = joined(addr).await;
+        choose(
+            &mut first,
+            &[
+                serde_json::json!({"type": "mode", "mode": "ping"}),
+                serde_json::json!({"type": "scene", "scene_id": 3}),
+                serde_json::json!({"type": "ram_disk", "enabled": false}),
+                serde_json::json!({"type": "audio_sync", "enabled": true}),
+            ],
+        )
+        .await;
+        leave(first).await;
+        let (_next, kf) = joined(addr).await;
+        assert_eq!(board_of(&kf), (StartsMode::Show, 1));
+        assert_eq!(kf.flags & STREAM_FLAG_RAM_DISK, STREAM_FLAG_RAM_DISK);
+        assert_eq!(kf.flags & STREAM_FLAG_AUDIO_SYNC, 0);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_who_joins_others_gets_the_board_they_chose() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut first, _) = joined(addr).await;
+        choose(
+            &mut first,
+            &[serde_json::json!({"type": "mode", "mode": "remember"})],
+        )
+        .await;
+        let (second, kf) = joined(addr).await;
+        assert_eq!(kf.mode, StartsMode::Remember);
+        // One of the two leaving does not leave the next one alone.
+        leave(second).await;
+        let (_third, kf) = joined(addr).await;
+        assert_eq!(kf.mode, StartsMode::Remember);
+    }
+
+    /// The smokes prove a board by its verified starts, which in Show come only from tiles a
+    /// scene changes: the default scene has to go on changing.
+    #[test]
+    fn every_step_of_the_default_scene_changes_tiles() {
+        for step in 0..64 {
+            let now = render_scene_frame(1, step);
+            let next = render_scene_frame(1, step + 1);
+            assert!(!diff_board_frames(&now, &next).is_empty(), "step {step}");
+        }
     }
 
     #[tokio::test]

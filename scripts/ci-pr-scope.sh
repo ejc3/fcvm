@@ -256,7 +256,7 @@ while IFS= read -r f; do
   # A fifth: whether fleet web's tests read it outside the paths the arms above send to it.
   # The fleet-web-reads job's last step fails when a tracked file they opened is not sent here.
   case "$f" in
-    .gitignore|fleet/minecraft/src/*|src/fleet/coord/*|src/fleet/renders/frames.rs)
+    .gitignore|fleet/minecraft/src/*|src/fleet/coord/*|src/fleet/renders/frames.rs|src/fleet/starts.rs)
       web=true; echo "the fleet web tests read it: $f" ;;
   esac
 done <<< "$files"
