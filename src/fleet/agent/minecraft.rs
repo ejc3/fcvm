@@ -722,6 +722,7 @@ async fn status_loop(
             budget_every_pixel: None,
             boot_id: None,
             minecraft: Some(status),
+            machine: None,
             vm_stats: None,
         };
         if out.send(AgentMsg::Health(report)).is_err() {
