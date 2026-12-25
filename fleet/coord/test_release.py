@@ -4023,7 +4023,7 @@ class SmokeCommitTests(unittest.TestCase):
     def test_the_agents_mode_prints_the_agents_record_and_nothing_else(self):
         source = (HERE / "stage-smoke.py").read_text()
         body = source.split("\ndef main(", 1)[1]
-        check = body.index('raise AssertionError("the CI token reached the agents-only endpoint")')
+        check = body.index('raise AssertionError("the agents-only endpoint did not refuse the CI token")')
         attribution = body.index("commit_attribution(api, headers")
         guard = body.rindex("if not agents:", check, attribution)
         self.assertLess(check, guard)

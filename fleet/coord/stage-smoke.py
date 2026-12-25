@@ -2709,7 +2709,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         agents_url = (os.environ["PROD_PUBLIC_URL"].rstrip("/") if target == "prod" else api) + "/agent"
         code, _, _ = get(agents_url, headers)
         if code not in (401, 403, 302):
-            raise AssertionError("the CI token reached the agents-only endpoint")
+            raise AssertionError("the agents-only endpoint did not refuse the CI token")
         # --agents prints the agents record and nothing else (the release gate reads it).
         if not agents:
             step("coordinator commit")
