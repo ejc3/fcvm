@@ -709,30 +709,37 @@ arrived (one frame and the work), or a frame or two later than that when units q
 started up, for as long as it runs: 42 of 200 decoders fed from their start by a stream already
 running. That, the render and the network come out of the wait, so at 150 ms a tile whose
 frames reach the aggregator 100 ms after their slot is often drawn a frame or more behind its
-neighbours. CPU is not what limits it. Measured with
+neighbours. Between re-tiles CPU is not what limits it. Measured with
 `fleet/tools/broadcast-late.py`, 20 tiles at 3 Mbit/s on 4 CPUs of a c8g.8xlarge (2026-12-25),
 the share of tile places drawn at another slot than the frame's, or black:
 
 | tile frames arrive after their slot | 150 ms wait | 500 ms wait |
 |---|---|---|
-| 40 ms | 0 to 5% | 0 |
-| 70 ms | 1.0 to 1.1% | 0 |
-| 100 ms | 12 to 22% | 0 |
-| 40 to 140 ms, each frame its own | 73 to 78% | 0 |
-| 40 ms, one tile of the 20 300 ms | 5 to 6% (that tile, black) | 0 |
+| 40 ms | 0 to 2% | 0 |
+| 70 ms | 1 to 6% | 0 |
+| 100 ms | 7 to 17% | 0 |
+| 40 to 140 ms, each frame its own | 74 to 77% | 0 |
+| 40 ms, one tile of the 20 300 ms | 5 to 7% (that tile black) | 0 |
+| 40 ms, a re-tile every 10 s | 7 to 8%, 21 to 24 slots skipped in 40 s | 0.8 to 2.2%, none skipped |
 
-Three runs of 20 s each. Every one sent 30 frames a second from 2.2 to 2.4 cores; on 3 CPUs
-it still did, on 2 it fell behind. A frame goes out as soon as every tile has it, so the
-longer wait changed the output's delay only where a tile was late (median 162 ms after the
-slot at 70 ms with either wait, 359 ms instead of 166 with the tile 300 ms late).
+Three runs a cell of 20 s, 40 s with re-tiles (six runs for the last cell at 500 ms). Without
+re-tiles they took 2.2 to 2.3 cores for 30 frames a second. A frame goes out as soon as every
+tile has it, so the longer wait changed the output's delay only where a tile was late (median
+162 ms after the slot at 70 ms, 359 ms instead of 166 with the tile 300 ms late).
 A tile that stops delivering while connected holds the composite back by the whole wait, once:
 from then on it runs 500 ms behind, under the 2.2 s viewers are behind, until the tile
 delivers again or a new layout leaves it out. Meanwhile each other tile keeps the wait's 15
 slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 MB for 20
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
-wait). At a re-tile the new layout's tiles are kept beside them, at most 17 frames each until
-every tile has one and 55 while the old composite sends its last slots (1.25 s at most): up to
-440 MB more for 20 tiles.
+wait).
+
+A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes
+over, and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot
+and the longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every
+tile at its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming
+composite keeps at most 17 decoded frames a tile until it is ready, then composes as any other
+and holds its encoded output, 60 slots at most. The peak resident memory with re-tiles was 353
+to 449 MiB on 4 CPUs and 184 to 187 on 8.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,

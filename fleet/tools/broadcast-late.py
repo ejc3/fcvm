@@ -13,8 +13,12 @@ aggregator and its ffmpeg children took. A run that decides something needs a qu
 A case is `<tile>=<ms>[~<ms>]` joined by commas: a delay, and with `~` a random extra of up to
 that much per frame (frames stay in order). `all` is every tile; a later entry replaces an
 earlier one for its tile. `<tile>=stop@<s>` stops a tile <s> seconds into the measurement,
-connected and silent. Arguments this script does not know go to the aggregator, after the
-broadcast's (src/fleet/coord/broadcast.rs, DEFAULT_ARGS_FULL_HD): `--late-ms 150`.
+connected and silent. `retile=<s>` posts the layout again every <s> seconds as a new generation
+that takes effect 45 slots later, as the coordinator does. A viewer reads the output: `skipped`
+and `repeated` count its slots left out and sent again (or out of order), `longest_ms` is the
+longest it waited for a frame. A re-tile replaces the ffmpeg children, so `cores` is null then.
+Arguments this script does not know go to the aggregator, after the broadcast's
+(src/fleet/coord/broadcast.rs, DEFAULT_ARGS_FULL_HD): `--late-ms 150`.
 """
 import argparse
 import asyncio
@@ -28,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -35,6 +40,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "renderer/tools"))
 import aggstream  # noqa: E402
+import fleetclient  # noqa: E402
 
 FPS = 30
 MARGIN = 16
@@ -80,9 +86,12 @@ def cut_tiles(a, out):
 
 
 def parse_case(text, n):
-    delays = [(0.0, 0.0, None)] * n
+    delays, retile = [(0.0, 0.0, None)] * n, None
     for part in text.split(","):
         who, what = part.split("=")
+        if who == "retile":
+            retile = float(what)
+            continue
         if what.startswith("stop@"):
             old = delays[int(who)]
             delays[int(who)] = (old[0], old[1], float(what[5:]))
@@ -91,7 +100,7 @@ def parse_case(text, n):
         d = (float(ms), float(extra or 0), None)
         for i in range(n) if who == "all" else [int(who)]:
             delays[i] = d
-    return delays
+    return delays, retile
 
 
 def ws_frame(op, b):
@@ -144,8 +153,38 @@ def get_stats(port):
     return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=10))
 
 
+class Viewer:
+    """The output's slots and when each arrived."""
+
+    def __init__(self, port):
+        self.got = []
+        self.stream = fleetclient.Stream("127.0.0.1", port, FULL[1])
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            while True:
+                op, payload = self.stream.recv()
+                if op == 2:
+                    self.got.append((round(fleetclient.parse_fcvf(payload)[0]["t"] * FPS), time.time()))
+        except (OSError, ConnectionError):
+            pass
+
+    def summary(self, since):
+        got = [g for g in self.got if g[1] >= since]
+        steps = [b[0] - a[0] for a, b in zip(got, got[1:])]
+        return {"skipped": sum(s - 1 for s in steps if s > 1), "repeated": sum(s < 1 for s in steps),
+                "longest_ms": round(1000 * max(b[1] - a[1] for a, b in zip(got, got[1:])))}
+
+
+def post_layout(port, layout):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/layout", json.dumps(layout).encode(),
+                                 {"content-type": "application/json"})
+    urllib.request.urlopen(req, timeout=10).read()
+
+
 async def run_case(a, text, tiles, extra_args, tmp):
-    delays = parse_case(text, len(tiles))
+    delays, retile = parse_case(text, len(tiles))
     clock = {"epoch": int(time.time()) - 5, "start": None}
     servers, specs = [], []
     for i, (t, d) in enumerate(zip(tiles, delays)):
@@ -156,8 +195,9 @@ async def run_case(a, text, tiles, extra_args, tmp):
     sink = await asyncio.start_server(drain, "127.0.0.1", 0)
     servers.append(sink)
     layout = tmp / "layout.json"
-    layout.write_text(json.dumps({"epoch_unix_ms": clock["epoch"] * 1000, "image_aspect": 16 / 9,
-                                  "region": {"x": 0, "y": 0, "w": 1, "h": 1}, "tiles": specs}))
+    spec = {"epoch_unix_ms": clock["epoch"] * 1000, "image_aspect": 16 / 9,
+            "region": {"x": 0, "y": 0, "w": 1, "h": 1}, "tiles": specs}
+    layout.write_text(json.dumps(spec))
     argv = ["taskset", "-c", a.cpus, a.fcvm, "fleet", "aggregate", "--listen", "127.0.0.1:0", "--layout", str(layout),
             *BROADCAST_ARGS, "--push-url-env", "BROADCAST_LATE_SINK", *extra_args]
     env = {**os.environ, "BROADCAST_LATE_SINK": f"tcp://127.0.0.1:{sink.sockets[0].getsockname()[1]}"}
@@ -176,10 +216,19 @@ async def run_case(a, text, tiles, extra_args, tmp):
             while line := await p.stderr.readline():
                 sys.stderr.write(line.decode())
         logging = asyncio.create_task(log())
+
+        async def re_tile():
+            for generation in range(1, 1 << 30):
+                await asyncio.sleep(retile / 2 if generation == 1 else retile)
+                k = int((time.time() - clock["epoch"]) * FPS) + 45
+                await asyncio.to_thread(post_layout, port, {**spec, "generation": generation, "from_frame": k})
         await asyncio.sleep(a.settle)
-        cpu0, _ = aggstream.proc_cpu(p.pid)
+        viewer = Viewer(port)
+        await asyncio.sleep(1)
         f0 = (await asyncio.to_thread(get_stats, port))["frames"]
+        cpu0, _ = aggstream.proc_cpu(p.pid)
         clock["start"] = t0 = time.time()
+        re_tiling = asyncio.create_task(re_tile()) if retile else None
         exact = held = black = 0
         rows = []
         # /stats covers its last 10 s.
@@ -201,10 +250,13 @@ async def run_case(a, text, tiles, extra_args, tmp):
         print(json.dumps({
             "case": text, "args": extra_args, "cpus": a.cpus, "fps": round((rows[-1]["frames"] - f0) / took, 1),
             "exact_pct": round(100 * exact / total, 2), "held_pct": round(100 * held / total, 2),
-            "black_pct": round(100 * black / total, 2), "cores": round((cpu1 - cpu0) / took, 2), "peak_rss_mib": rss,
+            "black_pct": round(100 * black / total, 2), "cores": None if retile else round((cpu1 - cpu0) / took, 2), "peak_rss_mib": rss,
+            **viewer.summary(t0),
             **{k: worst(k) for k in ("tile_lateness_ms", "decode_ms", "wait_ms", "encode_ms", "out_lateness_ms")},
         }), flush=True)
         logging.cancel()
+        if re_tiling:
+            re_tiling.cancel()
     finally:
         os.killpg(p.pid, signal.SIGKILL)
         await p.wait()
