@@ -53,10 +53,14 @@ pub fn state_dir() -> PathBuf {
 const NVIDIA_VENDOR: &str = "0x10de";
 /// `NV_PMC_BOOT_0`: bits 28:24 are the architecture.
 const PMC_BOOT_0: u64 = 0x0;
-/// VBIOS scratch 22: set before the reset, it must read 0 after it.
+/// VBIOS scratch 22: set before a reset, it must read 0 after it. Software may write it, a
+/// VM's driver included.
 const RESET_SCRATCH: u64 = 0x1458;
 const BOOT_COMPLETE: u64 = 0x118234;
 const BOOT_COMPLETE_MASK: u32 = 0x3ff;
+/// Bit 0 reads 0 from the end of a reset's boot until the GPU has cleared its memory. Writes
+/// to it change nothing (measured from the host and from a guest, T4). Until boot is complete
+/// it means nothing: it read 1 twice in the first 80 ms after a reset.
 const MEMORY_CLEAR_FINISHED: u64 = 0x100b20;
 /// The registers above all sit in the first 2 MiB of BAR0.
 const BAR0_MAP_BYTES: usize = 2 << 20;
@@ -344,25 +348,12 @@ fn scrub_device_marked(
             (boot0 >> 24) & 0x1f
         );
     };
-    bar0.write32(RESET_SCRATCH, 1);
-    let scratch = bar0.read32(RESET_SCRATCH);
-    if scratch != 1 {
-        bail!(
-            "GPU {sbdf}: the reset scratch register ({RESET_SCRATCH:#x}) reads {scratch:#x} \
-             after writing 1, so the reset could not be confirmed"
-        );
-    }
+    mark(&bar0, sbdf)?;
 
     let reset_started = Instant::now();
     reset(&device).with_context(|| format!("resetting GPU {sbdf}"))?;
     let reset_ms = ms(reset_started);
-    let scratch = bar0.wait_readable(RESET_SCRATCH, timeout);
-    if scratch != 0 {
-        bail!(
-            "GPU {sbdf} was not reset: the scratch register ({RESET_SCRATCH:#x}) set before the \
-             reset still reads {scratch:#x}"
-        );
-    }
+    confirm_reset(&bar0, sbdf, timeout)?;
     let boot_ms = bar0.poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)?;
     let clear_ms = bar0.poll("memory clear finished", MEMORY_CLEAR_FINISHED, 1, timeout)?;
     Ok(ScrubTimings {
@@ -372,6 +363,88 @@ fn scrub_device_marked(
         clear_ms,
         total_ms: ms(started),
     })
+}
+
+/// Set the reset scratch, which the next bus reset sets back to 0.
+fn mark(bar0: &Bar0, sbdf: &str) -> Result<()> {
+    bar0.write32(RESET_SCRATCH, 1);
+    let scratch = bar0.read32(RESET_SCRATCH);
+    if scratch != 1 {
+        bail!(
+            "GPU {sbdf}: the reset scratch register ({RESET_SCRATCH:#x}) reads {scratch:#x} \
+             after writing 1, so the reset could not be confirmed"
+        );
+    }
+    Ok(())
+}
+
+/// After a reset of a GPU that was marked: the scratch must read 0.
+fn confirm_reset(bar0: &Bar0, sbdf: &str, timeout: Duration) -> Result<()> {
+    let scratch = bar0.wait_readable(RESET_SCRATCH, timeout);
+    if scratch != 0 {
+        bail!(
+            "GPU {sbdf} was not reset: the scratch register ({RESET_SCRATCH:#x}) set before the \
+             reset still reads {scratch:#x}"
+        );
+    }
+    Ok(())
+}
+
+/// A GPU no VM holds, awake and readable, for a restore's reset (src/gpu/reset.rs). The caller
+/// holds its VFIO group for as long as this exists. Dropping it puts the command register and
+/// `power/control` back; the scratch and a running clear survive the D3 the GPU then enters.
+pub(crate) struct IdleGpu {
+    bar0: Bar0,
+    sbdf: String,
+    // Dropped in this order: memory decoding, then power control.
+    _command: CommandRestore,
+    _power: PowerRestore,
+}
+
+impl IdleGpu {
+    /// Fails for a GPU that does not answer, or whose clear this module cannot read.
+    pub(crate) fn wake(device: &Path, sbdf: &str) -> Result<Self> {
+        let power = hold_in_d0(device)?;
+        let command = enable_memory_decoding(&device.join("config"))?;
+        let bar0 = Bar0::open(&device.join("resource0"))?;
+        let boot0 = bar0.read32(PMC_BOOT_0);
+        if unreadable(boot0) || architecture(boot0).is_none() {
+            bail!("GPU {sbdf} reports no memory clear (PMC_BOOT_0 = {boot0:#010x})");
+        }
+        Ok(Self {
+            bar0,
+            sbdf: sbdf.to_string(),
+            _command: command,
+            _power: power,
+        })
+    }
+
+    /// Whether the GPU has been reset since [`Self::mark`] and is still clearing its memory.
+    /// A clear that has finished is not enough: software can write the scratch, and the
+    /// finished bit reads 1 in a GPU nobody reset. Only a reset makes that bit read 0 on a
+    /// booted GPU.
+    pub(crate) fn is_clearing_after_a_reset(&self, timeout: Duration) -> bool {
+        self.bar0
+            .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)
+            .is_ok()
+            && self.bar0.read32(RESET_SCRATCH) == 0
+            && {
+                let clear = self.bar0.read32(MEMORY_CLEAR_FINISHED);
+                !unreadable(clear) && clear & 1 == 0
+            }
+    }
+
+    /// Mark the GPU, once it has booted (the boot writes registers).
+    pub(crate) fn mark(&self, timeout: Duration) -> Result<()> {
+        self.bar0
+            .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)?;
+        mark(&self.bar0, &self.sbdf)
+    }
+
+    /// Whether a reset since [`Self::mark`] happened.
+    pub(crate) fn confirm_reset(&self, timeout: Duration) -> Result<()> {
+        confirm_reset(&self.bar0, &self.sbdf, timeout)
+    }
 }
 
 /// One GPU's record: what the fleet agent counts.
@@ -705,7 +778,7 @@ pub fn scrub_and_record_with(
     // The token follows the recorded success. A token that cannot be written leaves the GPU
     // usable, scrubbed by the next VM's guest as well.
     if recorded.is_ok() && outcome.is_ok() {
-        if let Err(error) = write_clean_token(state_dir, sbdf) {
+        if let Err(error) = write_token(state_dir, sbdf, Vouched::Cleared) {
             tracing::warn!(sbdf, error = %format!("{error:#}"), "could not write the GPU's clean token");
         }
     }
@@ -729,6 +802,28 @@ pub fn scrub_and_record_with(
     }
 }
 
+/// What a GPU's token says about it, for the one restore that takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vouched {
+    /// No valid token: the GPU is reset and the guest scrubs it.
+    Nothing,
+    /// The last VM's restore marked the GPU before that VM opened it, so the GPU's registers
+    /// can say whether it was reset when the VM let go ([`IdleGpu::is_clearing_after_a_reset`]).
+    Marked,
+    /// A host scrub reset the GPU and saw its memory cleared, and no VM has had it since.
+    Cleared,
+}
+
+impl Vouched {
+    /// What the token's text starts with.
+    fn prefix(self) -> &'static str {
+        match self {
+            Vouched::Marked => "marked:",
+            Vouched::Nothing | Vouched::Cleared => "",
+        }
+    }
+}
+
 /// The GPU's clean token, `<state_dir>/<sbdf>.clean`: present only between a successful host
 /// scrub and the first VM given the GPU after it. A scrub removes it before it touches the GPU
 /// and writes it, synced, once the outcome recording a success is written; a VM takes it by
@@ -736,12 +831,16 @@ pub fn scrub_and_record_with(
 /// says the GPU's memory was cleared and no VM has had the GPU since, and anything that
 /// interrupts either side (a failed or killed scrub, a VM killed after taking it) leaves no
 /// token, which costs the next VM its in-guest scrub and never skips one that was needed.
+///
+/// A restore writes the same file, saying [`Vouched::Marked`], before its VM opens the GPU. Every
+/// rule of the token holds for it: one restore takes it, a rootless one voids it, a scrub removes
+/// it and it is valid in this boot only.
 fn clean_token_path(state_dir: &Path, sbdf: &str) -> PathBuf {
     state_dir.join(format!("{sbdf}.clean"))
 }
 
 /// Remove the clean token, durably. Called under the scrub's lock before the GPU is touched.
-fn remove_clean_token(state_dir: &Path, sbdf: &str) -> Result<()> {
+pub(crate) fn remove_clean_token(state_dir: &Path, sbdf: &str) -> Result<()> {
     for path in [
         clean_token_path(state_dir, sbdf),
         clean_key_path(state_dir, sbdf),
@@ -774,16 +873,22 @@ fn clean_key_path(state_dir: &Path, sbdf: &str) -> PathBuf {
     state_dir.join(format!("{sbdf}.clean-key"))
 }
 
-/// Write the clean token, durably. Called under the scrub's lock after a success is recorded.
+/// Write the GPU's token, durably. Called under the scrub's lock after a success is recorded, and
+/// by a restore that holds the GPU's lease and handoff once it has marked the GPU.
 /// The handoff lock file is created first, so wherever a token exists every restore can take
 /// the GPU's handoff ([`begin_handoff`]). A token names this boot and a random nonce, and is
 /// valid only while it matches the key, which holds the same and which only root can read.
 /// The token is mode 0622: any user can empty it (a rootless restore does, which voids it),
 /// and no one but root can read it, so no one but root can write a valid one.
-fn write_clean_token(state_dir: &Path, sbdf: &str) -> Result<()> {
+pub(crate) fn write_token(state_dir: &Path, sbdf: &str, says: Vouched) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     create_handoff_file(state_dir, sbdf)?;
-    let secret = format!("{}:{}", boot_id()?, uuid::Uuid::new_v4().simple());
+    let secret = format!(
+        "{}{}:{}",
+        says.prefix(),
+        boot_id()?,
+        uuid::Uuid::new_v4().simple()
+    );
     // Each file is created new with mode 0600, so no other user can hold a descriptor that
     // reads the nonce; the token is opened up for emptying (`mode`) only once it is written.
     let write = |path: &Path, mode: u32| {
@@ -850,7 +955,7 @@ pub struct GpuHandoff {
 /// Take the handoff lock of every GPU in `sbdfs`, exclusively and in address order (so two
 /// restores of the same GPUs cannot deadlock), waiting for a restore that holds one. A root
 /// run creates a missing lock file. A rootless run skips a missing one: lock files exist
-/// wherever a host scrub ever wrote a token ([`write_clean_token`]), so a GPU without one has
+/// wherever a token was ever written ([`write_token`]), so a GPU without one has
 /// no token to race for.
 pub fn begin_handoff(state_dir: &Path, sbdfs: &[String]) -> Result<GpuHandoff> {
     begin_handoff_as(state_dir, sbdfs, nix::unistd::geteuid().is_root())
@@ -883,7 +988,7 @@ pub fn begin_handoff_as(
     Ok(GpuHandoff { _locks: locks })
 }
 
-/// Take the GPU's clean token, for a VM holding its lease and its handoff: `Ok(true)` when a
+/// Take the GPU's token, for a VM holding its lease and its handoff: [`Vouched::Cleared`] when a
 /// host scrub cleared the GPU's memory and no VM has had the GPU since, and this caller is the
 /// one VM that gets it that way. The guest's own scrub is then redundant. A root caller
 /// unlinks the token, so two VMs cannot both see it clean; any other caller empties it, which
@@ -895,12 +1000,12 @@ pub fn take_clean_token(
     sbdf: &str,
     _lease: &GpuLease,
     _handoff: &GpuHandoff,
-) -> Result<bool> {
+) -> Result<Vouched> {
     take_clean_token_as(state_dir, sbdf, nix::unistd::geteuid().is_root())
 }
 
 /// [`take_clean_token`] with whether the caller can unlink the token supplied.
-fn take_clean_token_as(state_dir: &Path, sbdf: &str, root: bool) -> Result<bool> {
+fn take_clean_token_as(state_dir: &Path, sbdf: &str, root: bool) -> Result<Vouched> {
     let path = clean_token_path(state_dir, sbdf);
     let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     if !root {
@@ -910,8 +1015,8 @@ fn take_clean_token_as(state_dir: &Path, sbdf: &str, root: bool) -> Result<bool>
             .truncate(true)
             .open(&path)
         {
-            Ok(_) => Ok(false),
-            Err(error) if gone(&error) => Ok(false),
+            Ok(_) => Ok(Vouched::Nothing),
+            Err(error) if gone(&error) => Ok(Vouched::Nothing),
             Err(error) => Err(error).with_context(|| {
                 format!(
                     "emptying {}, which would let a later VM skip its scrub of a GPU this VM used",
@@ -920,15 +1025,15 @@ fn take_clean_token_as(state_dir: &Path, sbdf: &str, root: bool) -> Result<bool>
             }),
         };
     }
-    // Only a scrub writes the token and the key, and none can run while the caller holds a
-    // lease; a rootless restore can empty the token only under the handoff the caller holds.
-    // So the contents read here are the contents unlinked below.
+    // Only a scrub, which cannot run while the caller holds a lease, and a restore holding the
+    // handoff write the token and the key; a rootless restore can empty the token only under
+    // the handoff the caller holds. So the contents read here are the contents unlinked below.
     let key_path = clean_key_path(state_dir, sbdf);
     let written = std::fs::read_to_string(&path);
     let key = std::fs::read_to_string(&key_path).unwrap_or_default();
     match std::fs::remove_file(&path) {
         Ok(()) => {}
-        Err(error) if gone(&error) => return Ok(false),
+        Err(error) if gone(&error) => return Ok(Vouched::Nothing),
         Err(error) => {
             return Err(error).with_context(|| {
                 format!(
@@ -943,8 +1048,15 @@ fn take_clean_token_as(state_dir: &Path, sbdf: &str, root: bool) -> Result<bool>
     let synced = std::fs::File::open(state_dir)
         .and_then(|dir| dir.sync_all())
         .is_ok();
-    let this_boot = boot_id().is_ok_and(|boot| key.split(':').next() == Some(boot.as_str()));
-    Ok(synced && this_boot && !key.is_empty() && written.is_ok_and(|w| w == key))
+    if !synced || key.is_empty() || !written.is_ok_and(|w| w == key) {
+        return Ok(Vouched::Nothing);
+    }
+    let (says, rest) = match key.strip_prefix(Vouched::Marked.prefix()) {
+        Some(rest) => (Vouched::Marked, rest),
+        None => (Vouched::Cleared, key.as_str()),
+    };
+    let this_boot = boot_id().is_ok_and(|boot| rest.split(':').next() == Some(boot.as_str()));
+    Ok(if this_boot { says } else { Vouched::Nothing })
 }
 
 /// Refuse a quarantined GPU. Called for every `--gpu` before the VM starts.
@@ -1272,9 +1384,13 @@ mod tests {
         let (report, _) = scrub_recorded(&fake, &state, &|| {});
         assert_eq!(report.outcome, "scrubbed", "{:?}", report.error);
         assert!(token.exists(), "a successful scrub left no clean token");
-        assert!(take_clean_token_as(&state, sbdf, true).unwrap());
-        assert!(
-            !take_clean_token_as(&state, sbdf, true).unwrap(),
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Cleared
+        );
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Nothing,
             "a second VM was told the GPU is clean"
         );
         // A token left from an earlier scrub is gone before the next scrub touches the GPU.
@@ -1290,27 +1406,36 @@ mod tests {
         // A token from another boot is taken (so it cannot be taken again) but vouches for
         // nothing.
         std::fs::write(&token, "another-boot").unwrap();
-        assert!(
-            !take_clean_token_as(&state, sbdf, true).unwrap(),
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Nothing,
             "a token from another boot was honoured"
         );
         assert!(!token.exists());
         // A rootless VM that gets the GPU voids the token for every VM after it.
         let (report, _) = scrub_recorded(&fake, &state, &|| {});
         assert_eq!(report.outcome, "scrubbed", "{:?}", report.error);
-        assert!(!take_clean_token_as(&state, sbdf, false).unwrap());
-        assert!(
-            !take_clean_token_as(&state, sbdf, true).unwrap(),
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, false).unwrap(),
+            Vouched::Nothing
+        );
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Nothing,
             "a token survived a rootless VM"
         );
         // A token anyone could write (this boot's id, readable by all) is not a valid one:
         // only the key, which only root can read, makes it valid.
         let (report, _) = scrub_recorded(&fake, &state, &|| {});
         assert_eq!(report.outcome, "scrubbed", "{:?}", report.error);
-        assert!(!take_clean_token_as(&state, sbdf, false).unwrap());
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, false).unwrap(),
+            Vouched::Nothing
+        );
         std::fs::write(&token, boot_id().unwrap()).unwrap();
-        assert!(
-            !take_clean_token_as(&state, sbdf, true).unwrap(),
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Nothing,
             "a token rewritten with the boot id was honoured"
         );
         // The key is root's alone and the token cannot be read back by others.
@@ -1320,7 +1445,10 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&clean_key_path(&state, sbdf)), 0o600);
         assert_eq!(mode(&token), 0o622);
-        assert!(take_clean_token_as(&state, sbdf, true).unwrap());
+        assert_eq!(
+            take_clean_token_as(&state, sbdf, true).unwrap(),
+            Vouched::Cleared
+        );
         // A scrub that fails after the reset leaves no token.
         let failed = scrub_and_record_with(
             &fake.root.path().join("sys"),
@@ -1355,15 +1483,43 @@ mod tests {
         );
     }
 
+    /// A restore's token says the GPU was marked, never that it is clean; one restore takes it
+    /// and a rootless one voids it.
+    #[test]
+    fn a_marked_token_never_says_the_gpu_is_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, sbdf) = (root.path(), "0000:18:00.0");
+        write_token(state, sbdf, Vouched::Marked).unwrap();
+        let written = std::fs::read_to_string(clean_token_path(state, sbdf)).unwrap();
+        assert_ne!(
+            written.split(':').next(),
+            Some(boot_id().unwrap().as_str()),
+            "an fcvm that knows only clean tokens would take this one as clean"
+        );
+        assert_eq!(
+            take_clean_token_as(state, sbdf, true).unwrap(),
+            Vouched::Marked
+        );
+        assert_eq!(
+            take_clean_token_as(state, sbdf, true).unwrap(),
+            Vouched::Nothing
+        );
+        write_token(state, sbdf, Vouched::Marked).unwrap();
+        take_clean_token_as(state, sbdf, false).unwrap();
+        assert_eq!(
+            take_clean_token_as(state, sbdf, true).unwrap(),
+            Vouched::Nothing,
+            "a rootless restore did not void the mark"
+        );
+    }
+
     /// The token and its key are created new with mode 0600 and written before the token is
     /// opened up, so no other user can hold a descriptor that reads the nonce. A race on file
     /// modes has no runtime test; the source pins it.
     #[test]
     fn the_clean_token_is_created_private_before_it_is_written() {
         let source = include_str!("scrub.rs");
-        let start = source
-            .find("fn write_clean_token(")
-            .expect("no write_clean_token");
+        let start = source.find("fn write_token(").expect("no write_token");
         let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("no `{needle}`"));
         assert!(

@@ -3720,7 +3720,9 @@ for the first context, 64 MiB for each further one), and the tool sets
 context from about 230 to about 185 MiB. A failed scrub, a missing tool, or
 fewer GPUs zeroed than the host attached fails the attach, so the clone is
 never acknowledged. This layer holds even when the previous VM was killed and
-nothing ran on the host in between.
+nothing ran on the host in between. It is skipped when a host scrub vouches for the GPUs
+(the clean token, below) and when each GPU reports that its own clear after a confirmed
+reset has finished (see "The reset at the last VM's release").
 
 **On the host, between VMs.** `sudo fcvm gpu scrub <sbdf>...`
 (`src/gpu/scrub.rs`), for the fleet agent to run after a VM's Firecracker has
@@ -3844,27 +3846,28 @@ tenants), confirms through the GPU's own registers that its memory was
 cleared, and quarantines a GPU that does not, but it runs only when the fleet
 agent runs it and only on Turing to Ada with a bus reset.
 
-**The clean token.** When the host scrub has run, the guest's scrub zeroes memory that
-is already zero, on the restore's path. A successful host scrub therefore leaves a
-token, `/var/lib/fcvm/gpu/<sbdf>.clean`: it removes any token (and its key) before it
-touches the GPU (with the quarantine mark) and writes the new pair, synced, after it
-records the success. The token holds this boot's id and a random nonce, and is valid
-only while it equals `<sbdf>.clean-key`, which holds the same and which only root can
-read (mode 0600). The token is mode 0622, so any user can empty it and none but root
-can read it, which means none but root can write a valid one. A restore that holds the GPU's lease takes the GPU's
-handoff lock (`<sbdf>.handoff`, exclusively, in address order), takes the token by
-unlinking it (`take_clean_token`) and keeps the handoff until its snapshot load has
-opened the GPU, which VFIO then holds for that VM alone. So exactly one VM gets the GPU
-as clean, and no other restore can open and use the GPU between that VM's token and its
-open. The restore document then says `gpus-host-scrubbed` (only when every GPU's token
-was taken). fc-agent skips its scrub on that word and scrubs on every other restore and
-on the source's unpark. A rootless restore cannot unlink the token in the root-owned
-directory, so it empties it, which voids it for every VM after it, and scrubs in its
-own guest. A scrub that fails or dies, a VM killed after taking
-the token, a reboot, or a host image baked with a token (another boot's id) all leave
-the next VM without the word, so the cost of any of them is one in-guest scrub, never a
-skipped one. The token speaks for fcvm's restores only: a process that opens the VFIO
-device some other way is not covered, and on the fleet hosts nothing does.
+**The clean token.** When the host scrub has run, the guest's scrub zeroes memory that is
+already zero, on the restore's path. A successful host scrub therefore leaves a token,
+`/var/lib/fcvm/gpu/<sbdf>.clean`: it removes any token (and its key) before it touches the GPU
+(with the quarantine mark) and writes the new pair, synced, after it records the success. The
+token holds this boot's id and a random nonce, and is valid only while it equals
+`<sbdf>.clean-key`, which holds the same and which only root can read (mode 0600). The token is
+mode 0622, so any user can empty it and none but root can read it, which means none but root
+can write a valid one. A restore that holds the GPU's lease takes the GPU's handoff lock
+(`<sbdf>.handoff`, exclusively, in address order), takes the token by unlinking it
+(`take_clean_token`) and keeps the handoff until its snapshot load has opened the GPU, which
+VFIO then holds for that VM alone. So exactly one VM gets the GPU as clean, and no other
+restore can open and use the GPU between that VM's token and its open. The restore document
+then says `gpus-host-scrubbed` (only when every GPU's token was taken). fc-agent skips its
+scrub on that word. Otherwise it scrubs, unless the restore confirmed the GPUs' reset and each
+GPU says it has cleared its memory since ("The reset at the last VM's release", below); the
+source's unpark always scrubs. A rootless restore cannot unlink the token in the root-owned
+directory, so it empties it, which voids it for every VM after it, and scrubs in its own guest.
+A scrub that fails or dies, a VM killed after taking the token, a reboot, or a host image baked
+with a token (another boot's id) all leave the next VM without the word, so the cost of any of
+them is one in-guest scrub, never a skipped one. The token speaks for fcvm's restores only: a
+process that opens the VFIO device some other way is not covered, and on the fleet hosts
+nothing does.
 
 Measured on 2026-11-13 on one g4dn.metal, prefilled hugepage restores (above), five per
 arm onto one T4, with and without `fcvm gpu scrub` of that GPU before each restore. The
@@ -4037,15 +4040,15 @@ beside the prefill, and writes an empty `reset_method` so that neither the open 
 ioctl resets it again; the guard puts `bus` back once the load has opened the GPU
 (`src/gpu/reset.rs`). When the GPU's clean token says a host scrub reset and cleared it
 since its last VM, it is not reset at all. A rootless restore cannot write sysfs and keeps
-the reset at the open.
+the reset at the open. Since 2026-12-25 a root restore also keeps the reset vfio-pci did when
+the last VM let the GPU go, when it can prove it (next section).
 
-Every VM still gets a GPU reset since its last tenant, and the place that holds it is the
-GPU's handoff: the restore takes it (with its lease) before the token and the reset, and
-keeps it until its load has opened the GPU, which VFIO then keeps to that VM; the reset is
-this restore's own or the host scrub's that the token stands for. A restore killed while
-the method is empty leaves it empty: the next root restore and the next host scrub put
-`bus` back before they rely on it, and the guest's scrub, which runs unless the token says
-otherwise, does not depend on any reset. vfio-pci still resets the GPU at release (its
+Every VM still gets a GPU reset since its last tenant, and the place that holds it is the GPU's
+handoff: the restore takes it (with its lease) before the token and the reset, and keeps it
+until its load has opened the GPU, which VFIO then keeps to that VM; the reset is this
+restore's own, the host scrub's that the token stands for, or the last VM's release's. A
+restore killed while the method is empty leaves it empty: the next root restore and the next
+host scrub put `bus` back before they rely on it. vfio-pci still resets the GPU at release (its
 device-set bus reset), since the open recorded that the function reset was off.
 
 Measured on 2026-11-13 on one g4dn.metal, one boot, five restores per arm onto one T4,
@@ -4083,6 +4086,78 @@ pending, which is the guest driver bringing the adapter up and cannot start befo
 runs. A warm snapshot of a clone restored this way (`snapshot create --gpu-warm`, whose
 re-attach finds the device's reset off) took 11.4 s, the source answered after it, and a clone
 of that snapshot answered on another GPU.
+
+#### The reset at the last VM's release
+
+vfio-pci also resets the GPU when the last descriptor of its VMM closes, however the VMM ended,
+and the T4 starts clearing its memory then. A tile that restarts on its own GPU used to reset
+it again about 0.3 s later, which started the 0.9 s clear over, and its guest then zeroed the
+same memory once more. The kernel does not report whether the release's reset happened
+(`vfio_pci_dev_set_try_reset` drops a failed trylock), so a root restore proves it from the
+GPU's registers (BAR0, `src/gpu/reset.rs`, `IdleGpu` in `src/gpu/scrub.rs`):
+
+- The mark: VBIOS scratch 22 (0x1458), which a bus reset sets to 0. Each root restore sets it
+  to 1 before its VM opens the GPU, reads it back, and then writes `marked:` in the GPU's
+  token (`/var/lib/fcvm/gpu/<sbdf>.clean`), which follows every rule of the clean token: one
+  restore takes it under the handoff, a rootless one voids it, a scrub removes it, and it is
+  valid in this boot only. An fcvm that knows only clean tokens does not take it as one.
+- The next root restore keeps the release's reset when the token says marked, the GPU has
+  booted (0x118234), the mark reads 0 and the clear is still running (0x100b20 bit 0 reads 0).
+  A finished clear is not enough: a guest can write the mark, and the bit reads 1 on a GPU
+  nobody reset. Without all four the restore resets the GPU as before, and the mark then says
+  whether that reset happened; one that did not fails the restore.
+- Either way the restore document says `gpus-reset-confirmed`, and the guest, once
+  nvidia-persistenced has started (the driver waits for the clear), reads bit 0 of 0x100b20
+  from each GPU. 1 on every GPU: it does not scrub. Anything else: it scrubs.
+
+Checked on a T4: writes to 0x100b20 change nothing, from the host or from a guest; the bit
+means nothing until the GPU has booted (it read 1 twice in the first 80 ms after a reset); the
+clear goes on, and the mark stays, while the idle GPU is in D3hot; and it finished 1.17 s after
+the SIGTERM (1.20 s after a SIGKILL of fcvm), 0.9 s after fcvm had exited.
+
+| step | who resets | who proves it | who may open the GPU | if it dies here |
+|---|---|---|---|---|
+| the VMM exits or is killed | the kernel, at the last close | nobody yet; without a reset the clear's bit stays 1 | nobody until the close returns | no fcvm code runs in this step |
+| a restore is killed before its load | nobody since the mark | the mark reads 1 | the next handoff holder | the next restore resets |
+| a restore keeps the release's reset | nobody again | token, booted, mark 0, clear running, read with the VFIO group held | that restore's VMM (handoff) | the next restore resets |
+| a restore resets | that restore | the mark, 1 before and 0 after | that restore's VMM (handoff) | the next restore resets, and repairs `reset_method` |
+| the guest, before its workload | nobody | each GPU's bit, only on a confirmed reset | this VM | the release resets |
+| rootless restore | the VFIO open | nobody | its VMM | the guest scrubs; the token is void, so the next root restore resets |
+| reboot | the platform | nobody: the token names another boot | the first restore | the first restore resets |
+
+What this trusts: the GPU's report of its own clear, as the host scrub does. A GPU on another
+reset method or architecture is reset and scrubbed as before.
+
+Measured on 2026-12-25 on one g4dn.metal, one boot, through the fleet agent (root, routed, the
+wall's renderer), the fcvm before and after this change alternating, ten measured restarts of
+one tile and ten of all eight per arm, median (range), ms:
+
+| | one tile, before | after | all eight, before | after |
+|---|---|---|---|---|
+| teardown | 275 (265-316) | 278 (263-284) | 296 (269-327) | 299 (267-319) |
+| restore | 1,821 (1,788-1,840) | 1,178 (1,160-1,189) | 1,982 (1,775-2,181) | 1,158 (1,124-1,233) |
+| `gpu_ms` | 1,452 (1,420-1,467) | 995 (970-1,014) | 1,453 (1,415-1,495) | 816 (679-1,027) |
+| nvidia-persistenced | 1,060 (1,053-1,066) | 874 (862-888) | 1,060 (1,047-1,072) | 684 (565-898) |
+| guest scrub | 222 (213-225) | 0 | 224 (213-243) | 0 |
+| click to first frame | 2,797 (2,730-2,872) | 2,138 (2,081-2,221) | 2,989 (2,743-3,288) | 2,189 (2,115-2,307) |
+
+In every measured restart of the new arm the release's reset stood, and the host's part took 31
+ms at the median, where the old restore's own reset held up the snapshot load. The restarts
+after each switch from the old arm, whose restores left no mark, reset the GPU themselves and
+skipped only the guest's scrub: over 45 of them, 40 from races of all eight, restore was 1,763
+ms against 1,959 for the old arm and 1,162 for a kept reset. So the scrub is worth about 0.2 s
+and the second reset about 0.6 s.
+
+The residue test (`scripts/gpu-residue`) on this path, as root: 0 marker words and 0 non-zero
+words in all nine cases, with no guest scrub in any of them; the three `kill` cases kept the
+release's reset. Then thirteen rounds in which A filled the GPU and was SIGKILLed, a restore of
+the GPU was SIGKILLed 0.05 to 1.3 s after it started (none in the first round), and B scanned:
+0 marker words in all. The killed restore had marked the GPU and not yet opened it in one round
+(0.1 s), and B reset the GPU there. A rootless `kill` case scrubbed in its guest (223 ms),
+found nothing and voided the token; the root restore after it reset the GPU. As above, this
+test found nothing on this driver without either layer too, so it shows no leak on this path
+but cannot by itself show that a check is needed; the unit tests in `src/gpu/reset.rs` and
+fc-agent hold each check.
 
 Measured on 2026-10-23 on a g4dn.metal (eight T4) with Qwen2.5-0.5B-Instruct and two
 servers: vLLM 0.32.0 (`vllm/vllm-openai:v0.32.0-cu129`, fp16, TRITON_ATTN,

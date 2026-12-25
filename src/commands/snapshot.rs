@@ -4667,7 +4667,7 @@ async fn cmd_snapshot_run_inner(
         // zero memory that is already zero. Every token is taken, not only up to the first
         // missing one: a GPU this VM gets must not keep a token that tells the next VM it is
         // clean. A token that cannot be voided stops the restore before any GPU is opened.
-        let taken: Result<Vec<bool>> = _gpu_leases
+        let taken: Result<Vec<crate::gpu::scrub::Vouched>> = _gpu_leases
             .iter()
             .zip(&gpus)
             .map(|(lease, sbdf)| {
@@ -4675,13 +4675,14 @@ async fn cmd_snapshot_run_inner(
             })
             .collect();
         let taken = taken?;
-        gpus_host_scrubbed = taken.iter().all(|&clean| clean);
-        // A root restore resets the GPUs now (unless the host scrub just did) and keeps the
-        // open from resetting them again; a rootless one cannot, and leaves it to the open.
+        gpus_host_scrubbed = taken
+            .iter()
+            .all(|&says| says == crate::gpu::scrub::Vouched::Cleared);
+        // A root restore resets the GPUs now (unless one was reset since its last VM) and keeps
+        // the open from resetting them again; a rootless one cannot, and leaves it to the open.
         if nix::unistd::geteuid().is_root() {
             gpu_reset = Some(crate::gpu::reset::EarlyReset::start(
-                gpus.clone(),
-                gpus_host_scrubbed,
+                gpus.iter().cloned().zip(taken).collect(),
             )?);
         }
     }
@@ -5736,6 +5737,18 @@ async fn cmd_snapshot_run_inner(
     // steps its clock to the value it reads, so a stamp taken here would leave
     // that clock behind by however long the restore takes.
     let restore_epoch = super::common::new_restore_epoch();
+    // The early reset has finished (it ran beside the prefill); the guard keeps the open from
+    // resetting the GPUs again until the load is over. Joined before the document, which tells
+    // the guest whether the reset was confirmed.
+    let gpu_open = match gpu_reset.take() {
+        Some(task) => {
+            // The reset ran beside the prefill and has finished or is about to; this waits for
+            // it on the restore's own task, so no way out leaves it running.
+            let prepared = task.finish();
+            Some(setup_try!(prepared))
+        }
+        None => None,
+    };
     if gpus_host_scrubbed && !gpus.is_empty() {
         info!(gpus = ?gpus, "every GPU was scrubbed on the host since its last VM");
     }
@@ -5762,6 +5775,7 @@ async fn cmd_snapshot_run_inner(
         restore_hook: vm_state.config.restore_hook.as_deref(),
         gpus: &gpus,
         gpus_host_scrubbed,
+        gpus_reset_confirmed: gpu_open.as_ref().is_some_and(|open| open.reset_confirmed),
         transparent_hugepage: &restore_thp_mode(&vm_state.config.guest_thp),
         identity: &restore_identity,
     }
@@ -5830,17 +5844,6 @@ async fn cmd_snapshot_run_inner(
             .context("cleaning cancelled clone setup")?;
         anyhow::bail!("interrupted by signal during clone setup");
     }
-    // The early reset has finished (it ran beside the prefill); the guard keeps the open from
-    // resetting the GPUs again until the load is over.
-    let gpu_open = match gpu_reset.take() {
-        Some(task) => {
-            // The reset ran beside the prefill and has finished or is about to; this waits for
-            // it on the restore's own task, so no way out leaves it running.
-            let prepared = task.finish();
-            Some(setup_try!(prepared))
-        }
-        None => None,
-    };
     // Before the clone takes them, and while the locks of the snapshot and of the image are held.
     let arriving_disks = arriving_disks_of(&snapshot_config);
     // Host-observed end-to-end restore clock: from the start of the restore
@@ -8854,6 +8857,9 @@ mod tests {
         let load = code
             .find("super::common::restore_from_snapshot(")
             .expect("no load");
+        let document = code
+            .find("gpus_reset_confirmed: gpu_open.as_ref()")
+            .expect("the guest is not told whether the reset was confirmed");
         let released = code
             .find("drop(gpu_handoff);")
             .expect("the handoff is never released");
@@ -8894,7 +8900,8 @@ mod tests {
         assert!(
             take < reset
                 && reset < setup
-                && joined < load
+                && joined < document
+                && document < load
                 && load < restored
                 && restored < released,
             "the early reset must start before the setup, be joined before the load, and its \
@@ -8904,7 +8911,9 @@ mod tests {
         let collect = rest
             .find(".collect();")
             .expect("the takes are not collected");
-        let all = rest.find(".all(|&clean| clean)").expect("no decision");
+        let all = rest
+            .find(".all(|&says| says == crate::gpu::scrub::Vouched::Cleared)")
+            .expect("no decision");
         assert!(collect < all, "the decision short-circuits the takes");
     }
 

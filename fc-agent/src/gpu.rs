@@ -250,6 +250,86 @@ pub async fn rescan_for_gpus(sysfs: &Path, announced: &[String]) -> Result<Vec<P
     }
 }
 
+/// What the restoring host says of the GPUs it attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostWord {
+    /// Nothing: the guest scrubs.
+    Nothing,
+    /// It saw every GPU reset, and booted, since its last VM: each GPU's own clear of its memory
+    /// is under way or finished, and the GPU says which ([`gpus_report_cleared`]).
+    Reset,
+    /// A host scrub cleared every GPU since its last VM.
+    Scrubbed,
+}
+
+/// Bit 0 of this BAR0 register reads 0 from a reset until the GPU has cleared its memory
+/// (Turing to Ada). Writes do not change it.
+const MEMORY_CLEAR_FINISHED: u64 = 0x100b20;
+
+/// Whether every one of `gpus` reports its memory cleared. A GPU that cannot be read has not.
+fn gpus_report_cleared(sysfs: &Path, gpus: &[PciFunction]) -> bool {
+    !gpus.is_empty()
+        && gpus.iter().all(|gpu| {
+            let bar0 = sysfs
+                .join("bus/pci/devices")
+                .join(&gpu.address)
+                .join("resource0");
+            match read_register(&bar0, MEMORY_CLEAR_FINISHED) {
+                // All ones and 0xbadfxxxx are reads that did not reach the register.
+                Ok(value) if value != u32::MAX && value >> 16 != 0xbadf && value & 1 == 1 => true,
+                Ok(value) => {
+                    eprintln!(
+                        "[fc-agent] gpu: {gpu} does not report its memory cleared ({value:#010x})"
+                    );
+                    false
+                }
+                Err(error) => {
+                    eprintln!("[fc-agent] gpu: WARNING reading {gpu}: {error:#}");
+                    false
+                }
+            }
+        })
+}
+
+/// One 32-bit register of a PCI function's BAR, through its sysfs resource file.
+fn read_register(resource: &Path, offset: u64) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(resource)
+        .with_context(|| format!("opening {}", resource.display()))?;
+    // SAFETY: sysconf reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let (base, within) = (offset / page * page, (offset % page) as usize);
+    anyhow::ensure!(
+        file.metadata()?.len() >= base + page,
+        "{} ends before {offset:#x}",
+        resource.display()
+    );
+    // SAFETY: a fresh read-only mapping of one page inside the file, unmapped below.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            page as usize,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            base as _,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("mapping {}", resource.display()));
+    }
+    // SAFETY: `within` is 4-byte aligned and inside the page mapped above.
+    let value = unsafe {
+        let value = map.cast::<u8>().add(within).cast::<u32>().read_volatile();
+        libc::munmap(map, page as usize);
+        value
+    };
+    Ok(value)
+}
+
 /// Character majors from `/proc/devices`, by name.
 pub fn parse_char_majors(proc_devices: &str) -> BTreeMap<String, u32> {
     let mut majors = BTreeMap::new();
@@ -542,13 +622,13 @@ pub async fn preload(driver_root: &Path) -> Result<()> {
 /// memory: for it the GPUs are brought up again and those processes restored
 /// onto them ([`crate::gpu_park::unpark`]) instead of going through the launch
 /// gate, which refuses a GPU for a running container.
-pub async fn attach(announced: &[String], host_scrubbed: bool) -> Result<AttachReport> {
+pub async fn attach(announced: &[String], host_word: HostWord) -> Result<AttachReport> {
     anyhow::ensure!(!announced.is_empty(), "attach called with no GPUs");
     if let Some(parked) = crate::gpu_park::Parked::load(Path::new(crate::gpu_park::PARKED_RECORD))?
     {
-        return crate::gpu_park::unpark(&parked, announced, host_scrubbed).await;
+        return crate::gpu_park::unpark(&parked, announced, host_word).await;
     }
-    GATE.attach(announced.len(), || attach_devices(announced, host_scrubbed))
+    GATE.attach(announced.len(), || attach_devices(announced, host_word))
         .await
 }
 
@@ -604,8 +684,8 @@ impl StepClock {
     }
 }
 
-async fn attach_devices(announced: &[String], host_scrubbed: bool) -> Result<AttachReport> {
-    let up = bring_up(announced, true, host_scrubbed, None).await?;
+async fn attach_devices(announced: &[String], host_word: HostWord) -> Result<AttachReport> {
+    let up = bring_up(announced, true, host_word, None).await?;
     let mut report = up.report;
     report.steps.clocks_ms = up.clocks.wait().await;
     Ok(report)
@@ -654,7 +734,7 @@ impl Clocks {
 pub async fn bring_up(
     announced: &[String],
     cdi: bool,
-    host_scrubbed: bool,
+    host_word: HostWord,
     mut usable: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<BroughtUp> {
     let mut tell_usable = || {
@@ -700,21 +780,30 @@ pub async fn bring_up(
     let proc_devices = std::fs::read_to_string("/proc/devices").context("reading /proc/devices")?;
     create_device_nodes(&device_nodes(&parse_char_majors(&proc_devices), &minors)?)?;
     steps.nodes_ms = clock.lap("device-nodes");
-    if host_scrubbed {
+    if host_word == HostWord::Scrubbed {
         tell_usable();
     }
 
     // When the guest scrubs, the scrub is the first CUDA process, and its exit would otherwise
     // tear down UVM's per-GPU state that the container's first CUDA call then builds again
     // (`persistenced_keeps_uvm_registered_when_the_guest_scrubs`).
-    start_persistenced(driver_root, !host_scrubbed).await?;
+    start_persistenced(driver_root, host_word != HostWord::Scrubbed).await?;
     steps.persistenced_ms = clock.lap("persistenced");
 
     // Zero the memory the previous VM on these GPUs left, before anything can
-    // hand them to the container, unless the host says a scrub cleared every GPU and no VM
-    // has had one since (`fcvm` takes the GPU's clean token, src/gpu/scrub.rs).
-    if host_scrubbed {
-        eprintln!("[fc-agent] gpu: the host scrubbed every GPU since its last VM; not scrubbing");
+    // hand them to the container, unless it is cleared already: the host says a scrub cleared
+    // every GPU and no VM has had one since (`fcvm` takes the GPU's clean token,
+    // src/gpu/scrub.rs), or it saw every GPU reset since its last VM and each GPU says it has
+    // cleared its memory since that reset, which the daemon's start waited for.
+    let cleared = match host_word {
+        HostWord::Scrubbed => true,
+        HostWord::Reset => gpus_report_cleared(Path::new("/sys"), &gpus),
+        HostWord::Nothing => false,
+    };
+    if cleared {
+        eprintln!(
+            "[fc-agent] gpu: every GPU is cleared since its last VM ({host_word:?}); not scrubbing"
+        );
     } else {
         let parallel = scrub_parallelism(mem_available_kib()?, announced.len());
         steps.scrub_ms = scrub_gpus(scrub_command(driver_root, parallel), announced.len()).await?;
@@ -1073,7 +1162,8 @@ mod tests {
         assert_eq!(args(true), ["--uvm-persistence-mode"]);
         assert!(args(false).is_empty());
         assert!(
-            attach_devices_body().contains("start_persistenced(driver_root, !host_scrubbed)"),
+            attach_devices_body()
+                .contains("start_persistenced(driver_root, host_word != HostWord::Scrubbed)"),
             "bring_up does not keep UVM registered exactly when the guest scrubs"
         );
     }
@@ -1088,7 +1178,7 @@ mod tests {
             .expect("no attach_devices")..];
         let attach = &attach[..attach.find("\n}\n").expect("attach_devices does not end")];
         assert!(
-            attach.contains("bring_up(announced, true, host_scrubbed, None)"),
+            attach.contains("bring_up(announced, true, host_word, None)"),
             "attach_devices does not bring the GPUs up with the CDI spec"
         );
         let body = &code[code.find("pub async fn bring_up(").expect("no bring_up")..];
@@ -1214,7 +1304,7 @@ mod tests {
         let list = at("list_gpus(driver_root)");
         assert!(nodes < calls[0] && calls[0] < daemon);
         assert!(
-            body[nodes..calls[0]].contains("if host_scrubbed {"),
+            body[nodes..calls[0]].contains("if host_word == HostWord::Scrubbed {"),
             "the GPUs are usable before the daemon starts without a host scrub"
         );
         assert!(scrub < calls[1] && calls[1] < list);
@@ -1224,14 +1314,59 @@ mod tests {
         );
     }
 
+    /// A GPU is cleared only when its register says so: a clear still running, a read that did
+    /// not reach the register, a missing BAR or no GPU at all means the guest scrubs.
+    #[test]
+    fn a_gpu_is_cleared_only_when_it_says_so() {
+        use std::os::unix::fs::FileExt;
+        let sysfs = tempfile::tempdir().unwrap();
+        let gpu = |address: &str| super::PciFunction {
+            address: address.into(),
+            vendor: super::NVIDIA_VENDOR,
+            device: 0x1eb8,
+            class: 0x030200,
+        };
+        let set = |address: &str, value: u32| {
+            let dir = sysfs.path().join("bus/pci/devices").join(address);
+            std::fs::create_dir_all(&dir).unwrap();
+            let bar = std::fs::File::create(dir.join("resource0")).unwrap();
+            bar.set_len(16 << 20).unwrap();
+            bar.write_all_at(&value.to_le_bytes(), 0x100b20).unwrap();
+        };
+        let cleared = |gpus: &[super::PciFunction]| super::gpus_report_cleared(sysfs.path(), gpus);
+        let (a, b) = (gpu("0000:00:07.0"), gpu("0000:00:08.0"));
+        assert!(!cleared(&[]));
+        assert!(!cleared(std::slice::from_ref(&a)), "no BAR to read");
+        for (value, expected) in [
+            (1, true),
+            (0, false),
+            (u32::MAX, false),
+            (0xbadf_1001, false),
+        ] {
+            set(&a.address, value);
+            assert_eq!(cleared(std::slice::from_ref(&a)), expected, "{value:#x}");
+        }
+        set(&a.address, 1);
+        set(&b.address, 0);
+        assert!(!cleared(&[a, b]), "one GPU still clearing");
+    }
+
     /// The guest's scrub is skipped only on the host's word that a scrub cleared every GPU
     /// and no VM has had one since; every other bring-up scrubs.
     #[test]
     fn the_guest_scrub_is_skipped_only_when_the_host_vouches() {
         let body = attach_devices_body();
-        let gate = body
-            .find("if host_scrubbed {")
-            .expect("the scrub is not gated");
+        let gate = body.find("if cleared {").expect("the scrub is not gated");
+        let word = body.find("let cleared = match host_word {").unwrap();
+        assert!(
+            body.find("start_persistenced(").unwrap() < word && word < gate,
+            "the GPUs' word is read before the daemon has waited for their clear"
+        );
+        assert!(
+            body[word..gate].contains("HostWord::Reset => gpus_report_cleared(")
+                && body[word..gate].contains("HostWord::Nothing => false,"),
+            "a reset alone skips the scrub"
+        );
         let otherwise = body[gate..].find("} else {").map(|at| gate + at).unwrap();
         let scrub = body.find("scrub_gpus(scrub_command(").expect("no scrub");
         assert!(
@@ -1239,11 +1374,11 @@ mod tests {
             "the scrub runs when the host vouched for the GPUs"
         );
         let source = include_str!("restore.rs");
-        assert!(source.contains("crate::gpu::attach(&gpus, gpus_host_scrubbed)"));
-        assert!(source.contains("let gpus_host_scrubbed = metadata.gpus_host_scrubbed;"));
+        assert!(source.contains("crate::gpu::attach(&gpus, gpus_host_word)"));
+        assert!(source.contains("let gpus_host_word = metadata.gpus_host_word();"));
         let park = include_str!("gpu_park.rs");
         assert!(
-            park.contains("unpark(parked, &parked.addresses, false)"),
+            park.contains("unpark(parked, &parked.addresses, gpu::HostWord::Nothing)"),
             "the source must scrub"
         );
     }
