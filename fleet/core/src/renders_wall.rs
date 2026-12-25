@@ -781,7 +781,7 @@ mod tests {
             assert_eq!((s.in_flight, s.phase), (14, SearchPhase::Starting));
         }
         // a side's most bounds the pass
-        let mut w = changed_wall(5);
+        let w = changed_wall(5);
         assert_eq!(w.levels(), [5, 5]);
         assert_eq!(
             w.report(1_000, None, None).sides[SIDE_FCVM]

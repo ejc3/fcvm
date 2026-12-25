@@ -9,8 +9,10 @@
 //! The rule:
 //!
 //! - **Baseline.** At one in flight, each page's median render time.
-//! - **Step.** One more render in flight. Pages are taken in rotation by the caller, so
-//!   every page has its turn at every level.
+//! - **Step.** Until the side has first spiked, the renders in flight double (1, 2, 4, up
+//!   to its most). The first spike or failure on a doubled step goes back to the last level
+//!   that held, and from there, as after it, a step is one more render in flight. Pages are
+//!   taken in rotation by the caller, so every page has its turn at every level.
 //! - **Dwell.** A level is judged once every page has `min_renders` renders that started at
 //!   it (the slowest page sets the time), or after `dwell_max_ms`.
 //! - **Spike.** For each page, its median at the level over its own baseline; the level's
@@ -136,6 +138,13 @@ pub struct LimitSearch {
     /// Render times of the renders that started at the current level, by page.
     at_level: Vec<Vec<f64>>,
     failed_at_level: u32,
+    /// Still doubling: no step has spiked and no limit has been held.
+    doubling: bool,
+    /// The last level that held on the way up.
+    held: u32,
+    /// Gone back from a doubled step, and no render of the dwell has ended: the ones above
+    /// its level may still run.
+    draining: bool,
     /// Renders completed since the current level began, whatever level they started at:
     /// the level's rate.
     completed: u32,
@@ -194,6 +203,9 @@ impl LimitSearch {
             baseline_work: Work::default(),
             at_level: vec![Vec::new(); pages],
             failed_at_level: 0,
+            doubling: true,
+            held: 1,
+            draining: false,
             completed: 0,
             since_ms: None,
             pressure_at: None,
@@ -221,6 +233,7 @@ impl LimitSearch {
         let most = self.params.max_in_flight;
         self.limit = self.limit.map(|l| l.min(most));
         self.return_to = self.return_to.map(|l| l.min(most));
+        self.held = self.held.min(most);
         if self.level > self.params.max_in_flight {
             self.level = self.params.max_in_flight;
             for v in &mut self.at_level {
@@ -394,7 +407,21 @@ impl LimitSearch {
         }
     }
 
+    /// A doubled step spiked or failed with untried levels below it: back to the last one
+    /// that held and up from there by one. No limit is found yet.
+    fn overshot(&mut self, now_ms: u64, pressure: Option<u64>) -> bool {
+        if !(self.doubling && self.level > self.held + 1) {
+            return false;
+        }
+        self.doubling = false;
+        self.level = self.held + 1;
+        self.begin(now_ms, pressure);
+        self.draining = true;
+        true
+    }
+
     fn back_off(&mut self, cause: SpikeCause, m: &Measured, now_ms: u64, pressure: Option<u64>) {
+        self.doubling = false;
         let from = self.level;
         self.level = if cause == SpikeCause::Failed {
             (from / 2).max(1)
@@ -415,6 +442,7 @@ impl LimitSearch {
     }
 
     fn hold(&mut self, now_ms: u64, pressure: Option<u64>) {
+        self.doubling = false;
         self.phase = Phase::Holding;
         self.hold_until_ms = now_ms + self.params.hold_ms;
         self.begin(now_ms, pressure);
@@ -435,8 +463,25 @@ impl LimitSearch {
             return self.level;
         }
         if self.failed_at_level > 0 && self.phase != Phase::Baseline && self.level > 1 {
-            let m = self.measure(now_ms, pressure_usec);
-            self.back_off(SpikeCause::Failed, &m, now_ms, pressure_usec);
+            if !self.overshot(now_ms, pressure_usec) {
+                let m = self.measure(now_ms, pressure_usec);
+                self.back_off(SpikeCause::Failed, &m, now_ms, pressure_usec);
+            }
+            return self.level;
+        }
+        if self.draining {
+            // A render of this dwell starts only once fewer than its level are in flight,
+            // so one that has ended says the excess is gone: measure from here.
+            let waited_out = self
+                .since_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= self.params.dwell_max_ms);
+            if waited_out || self.failed_at_level > 0 || self.at_level.iter().any(|v| !v.is_empty())
+            {
+                self.draining = false;
+                self.since_ms = Some(now_ms);
+                self.pressure_at = pressure_usec;
+                self.completed = 0;
+            }
             return self.level;
         }
         match self.phase {
@@ -474,14 +519,21 @@ impl LimitSearch {
                 let m = self.measure(now_ms, pressure_usec);
                 self.record(&m);
                 if let Some(cause) = self.spiked(&m) {
-                    self.back_off(cause, &m, now_ms, pressure_usec);
+                    if !self.overshot(now_ms, pressure_usec) {
+                        self.back_off(cause, &m, now_ms, pressure_usec);
+                    }
                 } else if self.level >= self.params.max_in_flight || self.backed_off.is_some() {
                     // The most the side may run, or a probe that held: this is the limit now,
                     // held for a whole hold before the next probe.
                     self.limit = Some(self.level);
                     self.hold(now_ms, pressure_usec);
                 } else {
-                    self.level += 1;
+                    self.held = self.level;
+                    self.level = if self.doubling {
+                        self.params.max_in_flight.min(self.level.saturating_mul(2))
+                    } else {
+                        self.level + 1
+                    };
                     self.begin(now_ms, pressure_usec);
                 }
             }
@@ -726,6 +778,203 @@ mod tests {
         (s, now, waited)
     }
 
+    /// The levels a side ran, from its first step until it held a limit.
+    fn levels(sim: &Sim, most: u32) -> (Option<u32>, u64, Vec<u32>) {
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        s.set_max_in_flight(most);
+        let (mut now, mut waited) = (0, 0);
+        s.step(now, Some(waited));
+        let first = s.epoch();
+        let mut levels = vec![s.in_flight()];
+        while !s.settled() {
+            sim.second(&mut s, &mut now, &mut waited);
+            levels.push(s.in_flight());
+            assert!(now < 1_000_000, "never settled: {:?}", s.view());
+        }
+        (s.limit(), s.epoch() - first, levels)
+    }
+
+    /// Doubling finds the limit that climbing by one found, in fewer dwells once the limit
+    /// is above a few: at a limit of 2 it spends one dwell more, on the 4 it overshot to.
+    /// The limits and dwells of climbing by one are what that rule gave on these sides.
+    #[test]
+    fn doubling_finds_the_limit_of_climbing_by_one_in_fewer_dwells() {
+        let flat = Sim::default();
+        for (name, sim, most, limit, by_one, doubling) in [
+            (
+                "time past 18",
+                Sim {
+                    time_from: 19,
+                    ..flat
+                },
+                64,
+                18,
+                19,
+                9,
+            ),
+            (
+                "cpus past 38",
+                Sim {
+                    pressure_from: 39,
+                    ..flat
+                },
+                48,
+                38,
+                39,
+                14,
+            ),
+            (
+                "spike at 2",
+                Sim {
+                    time_from: 2,
+                    ..flat
+                },
+                64,
+                1,
+                2,
+                2,
+            ),
+            (
+                "spike at 3",
+                Sim {
+                    time_from: 3,
+                    ..flat
+                },
+                64,
+                2,
+                3,
+                4,
+            ),
+            (
+                "past a doubled level",
+                Sim {
+                    time_from: 17,
+                    ..flat
+                },
+                64,
+                16,
+                17,
+                7,
+            ),
+            (
+                "on the capped most",
+                Sim {
+                    pressure_from: 40,
+                    ..flat
+                },
+                40,
+                39,
+                40,
+                15,
+            ),
+            ("never", flat, 40, 40, 40, 7),
+            (
+                "fails past 12",
+                Sim {
+                    fails_from: 13,
+                    ..flat
+                },
+                64,
+                6,
+                13,
+                10,
+            ),
+            (
+                "fails past 1",
+                Sim {
+                    fails_from: 2,
+                    ..flat
+                },
+                64,
+                1,
+                2,
+                2,
+            ),
+        ] {
+            let (found, dwells, ran) = levels(&sim, most);
+            println!("{name}: limit {found:?}, {by_one} dwells by one, {dwells} doubling");
+            assert_eq!(found, Some(limit), "{name}: {ran:?}");
+            assert_eq!(dwells, doubling, "{name}: {ran:?}");
+        }
+    }
+
+    #[test]
+    fn a_spike_on_a_doubled_step_goes_back_and_climbs_by_one() {
+        let sim = Sim {
+            time_from: 12,
+            ..Sim::default()
+        };
+        let (limit, _, ran) = levels(&sim, 64);
+        // a second at 9 passes before the measuring starts
+        assert_eq!(ran, [1, 2, 4, 8, 16, 9, 9, 10, 11, 12, 11]);
+        assert_eq!(limit, Some(11));
+    }
+
+    /// Going back from 16 to 9 leaves renders of the 16 running, and the CPUs they wait for
+    /// are not the 9's. Nothing of the 9 starts until they have ended, so its dwell is
+    /// measured from when the first of its renders has.
+    #[test]
+    fn a_dwell_after_going_back_is_measured_once_the_excess_has_ended() {
+        let sim = Sim {
+            time_from: 12,
+            ..Sim::default()
+        };
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        let (mut now, mut waited) = (0, 0);
+        s.step(now, Some(waited));
+        while !(s.in_flight() == 9) {
+            sim.second(&mut s, &mut now, &mut waited);
+        }
+        // three seconds of the excess draining, every task waiting
+        for _ in 0..3 {
+            now += 1_000;
+            waited += 1_000_000;
+            s.step(now, Some(waited));
+        }
+        sim.second(&mut s, &mut now, &mut waited);
+        sim.second(&mut s, &mut now, &mut waited);
+        assert_eq!(s.in_flight(), 10, "{:?}", s.view());
+    }
+
+    /// Going back waits for a render to end, and no longer than the longest dwell: a side
+    /// whose renders never end still steps on.
+    #[test]
+    fn going_back_waits_no_longer_than_a_dwell() {
+        let sim = Sim {
+            time_from: 12,
+            ..Sim::default()
+        };
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        let (mut now, mut waited) = (0, 0);
+        s.step(now, Some(waited));
+        while s.in_flight() != 9 {
+            sim.second(&mut s, &mut now, &mut waited);
+        }
+        s.step(now + 90_000, Some(waited));
+        s.step(now + 180_000, Some(waited));
+        assert_eq!(s.in_flight(), 10, "{:?}", s.view());
+    }
+
+    /// A probe after a hold is one more, however the side got there.
+    #[test]
+    fn a_probe_after_a_hold_is_one_more() {
+        let sim = Sim {
+            time_from: 7,
+            ..Sim::default()
+        };
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        sim.settle(&mut s);
+        let mut now = 10_000_000;
+        let mut waited = 0;
+        sim.second(&mut s, &mut now, &mut waited);
+        assert_eq!(s.in_flight(), 7);
+        // and one that holds is the limit, held, not doubled from
+        let higher = Sim::default();
+        higher.second(&mut s, &mut now, &mut waited);
+        higher.second(&mut s, &mut now, &mut waited);
+        assert_eq!((s.limit(), s.in_flight()), (Some(7), 7));
+    }
+
     #[test]
     fn a_change_of_pages_starts_the_dwell_again_and_nothing_else() {
         let sim = Sim::default();
@@ -761,7 +1010,7 @@ mod tests {
         let (mut s, mut now, mut waited) = climbing(&plain);
         s.pages_changed(words("a"));
         let level = s.in_flight();
-        for _ in 0..4 {
+        for _ in 0..2 {
             slow.second(&mut s, &mut now, &mut waited);
         }
         assert!(s.in_flight() > level, "{:?}", s.view());
@@ -775,18 +1024,17 @@ mod tests {
         };
         busy.second(&mut pressed, &mut t, &mut w);
         busy.second(&mut pressed, &mut t, &mut w);
-        assert!(
-            pressed.in_flight() < s.in_flight() + 2,
-            "{:?}",
-            pressed.view()
-        );
-        assert_eq!(pressed.view().backed_off.map(|b| b.ratio), Some(None));
+        assert!(pressed.in_flight() < s.in_flight(), "{:?}", pressed.view());
         // cleared: the same content as the baseline's, and the slow renders spike
         s.pages_changed(Work::default());
+        let before = s.in_flight();
         slow.second(&mut s, &mut now, &mut waited);
         slow.second(&mut s, &mut now, &mut waited);
-        let spike = s.view().backed_off.expect("the ratio counts again");
-        assert_eq!(spike.cause, SpikeCause::RenderTime);
+        assert!(
+            s.in_flight() < before,
+            "the ratio counts again: {:?}",
+            s.view()
+        );
     }
 
     #[test]
@@ -1006,7 +1254,7 @@ mod tests {
         }
         assert_eq!(s.step(7_000, Some(0)), 2, "no render of this level yet");
         feed(&mut s, 2, 3, 1100.0);
-        assert_eq!(s.step(10_000, Some(0)), 3);
+        assert_eq!(s.step(10_000, Some(0)), 4);
         let at = s.view().curve[1].clone();
         assert_eq!(at.in_flight, 2);
         assert!((at.renders_per_s - 2.0).abs() < 1e-9, "{at:?}");
@@ -1085,7 +1333,7 @@ mod tests {
         assert_eq!(s.view().phase, SearchPhase::Adding);
         // and no longer than the longest dwell
         assert_eq!(s.step(2000 + 89_999, Some(0)), 2);
-        assert_eq!(s.step(2000 + 90_000, Some(0)), 3);
+        assert_eq!(s.step(2000 + 90_000, Some(0)), 4);
     }
 
     #[test]
@@ -1150,7 +1398,7 @@ mod tests {
             s.step(now * 1000, Some(0));
         }
         assert!(s.view().backed_off.is_none());
-        assert_eq!(s.in_flight(), 5);
+        assert_eq!(s.in_flight(), 12);
     }
 
     #[test]
@@ -1158,6 +1406,8 @@ mod tests {
         let mut s = LimitSearch::new(params(), 2);
         let (mut now, mut psi) = (0u64, 0u64);
         s.step(now, Some(psi));
+        // a step of one, as after a side's first spike
+        s.doubling = false;
         while s.in_flight() < 8 {
             feed(&mut s, 2, 3, 100.0);
             now += 1000;

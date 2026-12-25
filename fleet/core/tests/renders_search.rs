@@ -171,15 +171,21 @@ fn changes(levels: &[u32]) -> usize {
     levels.windows(2).filter(|w| w[0] != w[1]).count()
 }
 
-/// Steps up: after the first back-off each one is a probe.
+/// The first step back by one: the side has found its limit. Before it the side doubles,
+/// overshoots and goes back further than that.
+fn first_step_back_by_one(levels: &[u32]) -> Option<usize> {
+    levels.windows(2).position(|w| w[0] == w[1] + 1)
+}
+
+/// Steps up: after the limit is found each one is a probe.
 fn probes(levels: &[u32]) -> usize {
     levels.windows(2).filter(|w| w[1] > w[0]).count()
 }
 
-/// The shortest time, in simulated seconds, between two steps up after the side first
-/// stepped back: the time between two probes. None with fewer than two probes.
+/// The shortest time, in simulated seconds, between two steps up after the side found its
+/// limit: the time between two probes. None with fewer than two probes.
 fn shortest_time_between_probes(levels: &[u32]) -> Option<usize> {
-    let first_back = levels.windows(2).position(|w| w[1] < w[0])?;
+    let first_back = first_step_back_by_one(levels)?;
     let ups: Vec<usize> = levels
         .windows(2)
         .enumerate()
@@ -210,7 +216,7 @@ fn a_settled_side_probes_once_per_hold() {
             );
             // Any ten minutes after the climb hold at most two probes: four level changes
             // when both spiked, and one more when a held level stepped down at a hold's end.
-            let settled = r.levels.windows(2).position(|w| w[1] < w[0]).unwrap() + 1;
+            let settled = first_step_back_by_one(&r.levels).unwrap() + 1;
             for start in (settled..secs - 600).step_by(60) {
                 let window = &r.levels[start..start + 600];
                 assert!(
@@ -274,8 +280,11 @@ fn the_search_finds_where_the_fcvm_ladder_bends() {
         assert!((17..=20).contains(&back.from), "seed {seed}: {back:?}");
         let limit = v.limit.unwrap();
         assert!((16..=19).contains(&limit), "seed {seed}: limit {limit}");
+        // doubling overshoots once, to 32, and everything after stays at or under the bend
+        let found = first_step_back_by_one(&r.levels).unwrap();
+        assert!(r.levels.iter().all(|l| *l <= 32), "seed {seed}");
         assert!(
-            r.levels.iter().all(|l| *l <= 20),
+            r.levels[found..].iter().all(|l| *l <= 20),
             "seed {seed}: went past the bend"
         );
         let late = &r.levels[600..];
@@ -308,8 +317,11 @@ fn the_search_finds_where_the_kitesurf_ladder_bends() {
         assert!((38..=44).contains(&back.from), "seed {seed}: {back:?}");
         let limit = v.limit.unwrap();
         assert!((36..=43).contains(&limit), "seed {seed}: limit {limit}");
+        // doubling overshoots once, to 64, and everything after stays at or under the bend
+        let found = first_step_back_by_one(&r.levels).unwrap();
+        assert!(r.levels.iter().all(|l| *l <= 64), "seed {seed}");
         assert!(
-            r.levels.iter().all(|l| *l <= 45),
+            r.levels[found..].iter().all(|l| *l <= 45),
             "seed {seed}: went past the bend"
         );
         let late = &r.levels[1200..];
@@ -325,15 +337,16 @@ fn the_search_finds_where_the_kitesurf_ladder_bends() {
 }
 
 /// The curve the page draws is what each level measured, and it follows the ladder: more
-/// renders a second with every render added until the bend.
+/// renders a second at every level run until the bend.
 #[test]
 fn the_curve_follows_the_ladder_up_to_the_bend() {
     let l = ladder("fcvm", 85.0);
     let r = run(&l, SearchParams::default(), 7, 600);
     let curve = r.search.view().curve;
     assert_eq!(curve[0].in_flight, 1);
-    assert!(curve.len() >= 16);
-    for w in curve.windows(2).take_while(|w| w[1].in_flight <= 14) {
+    let ran: Vec<u32> = curve.iter().map(|c| c.in_flight).collect();
+    assert_eq!(ran[..5], [1, 2, 4, 8, 16], "{ran:?}");
+    for w in curve.windows(2).take_while(|w| w[1].in_flight <= 16) {
         assert!(
             w[1].renders_per_s > w[0].renders_per_s * 0.97,
             "{:?} then {:?}",
