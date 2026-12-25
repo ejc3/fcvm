@@ -1528,6 +1528,15 @@ impl NetworkManager for RoutedNetwork {
         // takes the VM's route from it: its peer is in the namespace, and the kernel destroys
         // both with that.
         let mut link_left = self.link_goes_with_namespace && self.namespace_id.is_some();
+        // The relays' connections to the guest are closed, but the guest is gone and answers no
+        // FIN: the kernel would repeat it for about 100 s, and keep the namespace that long.
+        if let Some(ref ns) = self.namespace_id {
+            let destroy = || super::sock_destroy::destroy_tcp_sockets().map_err(Into::into);
+            if let Err(e) = namespace::within_namespace(ns, destroy).await {
+                warn!(error = %format!("{e:#}"), "the namespace's TCP connections are left to time out");
+                link_left = false;
+            }
+        }
         if link_left {
             if let Err(e) = self.remove_host_route() {
                 warn!(error = %e, "host route cleanup failed, so the veth is deleted");
@@ -1580,12 +1589,6 @@ impl NetworkManager for RoutedNetwork {
     }
 }
 
-/// Run a host-namespace command, returning whether it succeeded.
-///
-/// Failures are logged with the command's stderr instead of bailing — some of
-/// these commands legitimately fail on re-runs (e.g. a stale proxy-NDP entry
-/// left by a previous VM). Callers should only log success messages when this
-/// returns true.
 /// Write host sysctls (paths under /proc/sys, and values) from this process, where each
 /// was a `sysctl` process. Logs and goes on when one fails, as a failed `sysctl` did.
 async fn write_host_sysctls(what: &str, values: &[(&str, &str)]) -> bool {
@@ -1600,6 +1603,12 @@ async fn write_host_sysctls(what: &str, values: &[(&str, &str)]) -> bool {
     ok
 }
 
+/// Run a host-namespace command, returning whether it succeeded.
+///
+/// Failures are logged with the command's stderr instead of bailing — some of
+/// these commands legitimately fail on re-runs (e.g. a stale proxy-NDP entry
+/// left by a previous VM). Callers should only log success messages when this
+/// returns true.
 async fn run_host_command(what: &str, program: &str, args: &[&str]) -> bool {
     match tokio::process::Command::new(program)
         .args(args)
@@ -2785,7 +2794,9 @@ mod tests {
     /// Cleanup leaves the veth to the kernel only in a process that said it exits next. Its
     /// route and the namespace's name are gone when cleanup returns, and the veth goes when
     /// the last holder of the namespace does. In any other process the veth is gone too, even
-    /// while something still holds the namespace.
+    /// while something still holds the namespace. No TCP socket is left to be such a holder.
+    ///
+    /// RED BEFORE the sockets were destroyed: FIN-WAIT-1 after cleanup.
     #[cfg(feature = "privileged-tests")]
     #[tokio::test]
     async fn a_veth_left_to_the_kernel_has_no_route_and_goes_with_its_namespace() {
@@ -2823,6 +2834,32 @@ mod tests {
             assert!(route(address).contains(&host_veth));
             // holds the namespace as the VM's last process does
             let holder = std::fs::File::open(namespace::namespace_path(name)).unwrap();
+            // a connection of a relay whose peer is gone: closed, and its FIN is not answered
+            namespace::exec_in_namespace_checked(name, &["ip", "link", "set", "lo", "up"])
+                .await
+                .unwrap();
+            let connection = namespace::within_namespace(name, || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+                Ok((client, listener.accept()?.0))
+            })
+            .await
+            .unwrap();
+            namespace::exec_in_namespace_checked(name, &["ip", "link", "set", "lo", "down"])
+                .await
+                .unwrap();
+            drop(connection);
+            let sockets = || {
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&holder);
+                let out = std::process::Command::new("nsenter")
+                    .arg(format!("--net=/proc/{}/fd/{fd}", std::process::id()))
+                    .args(["ss", "-tanH"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            assert!(sockets().contains("FIN-WAIT-1"), "{}", sockets());
 
             let mut network = RoutedNetwork::new(name.into(), "tap0".into(), Vec::new());
             network.ipv6_prefix = Some("2001:db8:51ef::/64".into());
@@ -2835,6 +2872,7 @@ mod tests {
             }
             network.cleanup().await.unwrap();
 
+            assert_eq!(sockets(), "", "a socket keeps the namespace");
             assert_eq!(route(address), "");
             assert!(!namespace::namespace_path(name).exists());
             assert_eq!(link_index(&host_veth).is_ok(), leaves);
