@@ -618,6 +618,16 @@ fn after_miss(now: u64, near: bool) -> Pilot {
     }
 }
 
+/// What a bot with nothing in hand does next.
+enum Next {
+    /// Straight for the nearest land, off the water or a tree.
+    Straight((i32, i32)),
+    /// A job (`Plans::next_job`).
+    Job(Doing),
+    /// By the pathfinder, if there is anywhere to go.
+    Walk(Option<(i32, i32)>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fly(
     tile: &Tile,
@@ -633,51 +643,55 @@ fn fly(
         Pilot::Idle { until, near: short } if now >= until => {
             let Some((x, z)) = column_of(bot) else { return };
             let feet = bot.position().map_or(i32::MIN, |q| q.y.round() as i32);
-            let grid = tile.grid.read();
-            let Some(grid) = grid.as_ref() else { return };
-            // A bot in the water or on a tree's crown leaves it before anything else: straight
-            // for the nearest land, or by the pathfinder (one gets it out where the other is
-            // stuck; the pathfinder seldom finds a way down a tree). The land is looked for once.
-            let off = plan::off_land(grid, x, z, feet);
-            let shore = if off.is_some() {
-                plan::nearest_land(grid, x, z, 64)
-            } else {
-                None
+            // Chosen under the map's lock, and done after it: nothing asks the bot under a lock.
+            let next = {
+                let grid = tile.grid.read();
+                let Some(grid) = grid.as_ref() else { return };
+                // A bot in the water or on a tree's crown leaves it before anything else: straight
+                // for the nearest land, or by the pathfinder (one gets it out where the other is
+                // stuck; the pathfinder seldom finds a way down a tree). The land is looked for
+                // once.
+                if let Some(off) = plan::off_land(grid, x, z, feet) {
+                    let straight = if off == Off::Crown { 7 } else { 4 };
+                    match plan::nearest_land(grid, x, z, 64) {
+                        Some(to) if rng.random_ratio(straight, 8) => Next::Straight(to),
+                        shore => Next::Walk(shore),
+                    }
+                } else {
+                    let reach = region.w.max(region.h) as i32;
+                    match plans.next_job(grid, (x, z), n, rng.random(), short, reach, now) {
+                        Some(doing) => Next::Job(doing),
+                        None => {
+                            let reach = if short { NEAR_REACH } else { WALK_REACH };
+                            let picks: Vec<(i32, i32)> = (0..24)
+                                .map(|_| {
+                                    (
+                                        rng.random_range(-reach..=reach),
+                                        rng.random_range(-reach..=reach),
+                                    )
+                                })
+                                .filter(|(dx, dz)| !plans.village.covers(x + dx, z + dz))
+                                .collect();
+                            Next::Walk(plan::walk_target(grid, x, z, reach, &picks))
+                        }
+                    }
+                }
             };
-            if let Some((tx, tz)) = shore
-                && rng.random_ratio(if off == Some(Off::Crown) { 7 } else { 4 }, 8)
-            {
-                bot.stop_pathfinding();
-                *p = Pilot::Leave {
-                    x: tx,
-                    z: tz,
-                    until: now + 8_000,
-                };
-                return;
-            }
-            // The next job (`Plans::next_job`).
-            if off.is_none() {
-                let reach = region.w.max(region.h) as i32;
-                let doing = plans.next_job(grid, (x, z), n, rng.random(), short, reach, now);
-                if let Some(doing) = doing {
+            let target = match next {
+                Next::Straight((x, z)) => {
+                    bot.stop_pathfinding();
+                    *p = Pilot::Leave {
+                        x,
+                        z,
+                        until: now + 8_000,
+                    };
+                    return;
+                }
+                Next::Job(doing) => {
                     *p = start(bot, doing, (x, z), now);
                     return;
                 }
-            }
-            let target = if off.is_some() {
-                shore
-            } else {
-                let reach = if short { NEAR_REACH } else { WALK_REACH };
-                let picks: Vec<(i32, i32)> = (0..24)
-                    .map(|_| {
-                        (
-                            rng.random_range(-reach..=reach),
-                            rng.random_range(-reach..=reach),
-                        )
-                    })
-                    .filter(|(dx, dz)| !plans.village.covers(x + dx, z + dz))
-                    .collect();
-                plan::walk_target(grid, x, z, reach, &picks)
+                Next::Walk(to) => to,
             };
             match target {
                 Some((tx, tz)) if (tx, tz) != (x, z) => {
@@ -1518,28 +1532,67 @@ mod tests {
 
     /// The client's tick holds the ECS while it waits to write the world, so a thread that reads
     /// the world and then asks the bot anything (its position is in the ECS) stops both for good.
+    /// Nor is the bot asked under the map's lock, which others wait for.
     #[test]
-    fn nothing_asks_the_bot_while_the_world_is_locked() {
-        let src = include_str!("bots.rs");
-        let code: Vec<&str> = src.split("mod tests {").next().unwrap().lines().collect();
-        let mut locked = 0;
-        for (n, line) in code.iter().enumerate() {
-            if !line.trim_start().starts_with("let world = ") || !line.contains(".read();") {
-                continue;
-            }
-            locked += 1;
-            let depth = |l: &str| l.len() - l.trim_start().len();
-            let scope = code[n + 1..]
-                .iter()
-                .take_while(|l| l.trim().is_empty() || depth(l) >= depth(line));
-            for (k, l) in scope.enumerate() {
-                let asks = l
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|word| word == "bot");
-                assert!(!asks, "bots.rs:{}: {}", n + k + 2, l.trim());
+    fn nothing_asks_the_bot_while_the_world_or_the_map_is_locked() {
+        let files = [
+            ("bots.rs", include_str!("bots.rs")),
+            ("tile.rs", include_str!("tile.rs")),
+            ("blocks.rs", include_str!("blocks.rs")),
+        ];
+        let asks = |code: &str| {
+            code.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "bot")
+        };
+        let depth = |l: &str| l.len() - l.trim_start().len();
+        // how many guards of the world, one of its chunks or the map each file takes
+        let mut locked = [0; 3];
+        for (f, (name, src)) in files.into_iter().enumerate() {
+            let code: Vec<&str> = src
+                .split("mod tests {")
+                .next()
+                .unwrap()
+                .lines()
+                .map(|l| l.split("//").next().unwrap().trim_end())
+                .collect();
+            for (n, line) in code.iter().enumerate() {
+                if !line.contains(".read()") && !line.contains(".write()") {
+                    continue;
+                }
+                // the statement round it, or the head of an `if`, a `match` or a loop
+                let ends = |l: &str| l.is_empty() || l.ends_with([';', '{', '}']);
+                let first = (0..n).rev().find(|&k| ends(code[k])).map_or(0, |k| k + 1);
+                let last = (n..code.len()).find(|&k| ends(code[k])).unwrap();
+                let whole: String = code[first..=last].concat().split_whitespace().collect();
+                if !["world", "shared", "chunk", "grid"]
+                    .iter()
+                    .any(|w| whole.contains(w))
+                {
+                    continue;
+                }
+                locked[f] += 1;
+                let guard = whole.find(".read()").or(whole.find(".write()")).unwrap();
+                assert!(!asks(&whole[guard..]), "{name}:{}: {whole}", n + 1);
+                // how long it is held: to the end of the block, for one bound to a name (also by
+                // `.map(|w| w.read())`); for the head's block; else no further than the statement
+                let bound = whole.starts_with("let")
+                    && [".read();", ".write();", ".read());", ".write());"]
+                        .iter()
+                        .any(|e| whole.ends_with(e));
+                let inside = depth(code[first]) + usize::from(whole.ends_with('{'));
+                if bound || whole.ends_with('{') {
+                    let held = code[last + 1..]
+                        .iter()
+                        .enumerate()
+                        .take_while(|(_, l)| l.is_empty() || depth(l) >= inside);
+                    for (k, l) in held {
+                        assert!(!asks(l), "{name}:{}: {}", last + k + 2, l.trim());
+                    }
+                }
             }
         }
-        assert!(locked >= 4, "{locked}");
+        let [bots, tile, blocks] = locked;
+        assert!(bots >= 15 && tile >= 4 && blocks >= 1, "{locked:?}");
     }
 
     /// A viewer's drive with one action on the blocks `at`, sent at 0.

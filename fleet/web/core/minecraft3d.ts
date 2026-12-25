@@ -43,6 +43,17 @@ export function scenePlayer(region: McRegion, p: McPlayer): ScenePlayer {
   return { name: p.name, x: p.x - region.x0, y: p.y + 63, z: p.z - region.z0, yaw: (p.yaw * Math.PI) / 180, bot: p.bot, driven: p.driven, stride: 0 };
 }
 
+/**
+ * The square of `step` blocks whose surroundings a coarse picture draws block for block
+ * (SceneOpts.near): the one the followed player stands in, on the tile the viewer drives or has
+ * opened. The rest of a wall does without it: every step a bot takes meshes its square again.
+ */
+export function nearOf(t: { mine?: boolean; opened?: boolean }, players: readonly McPlayer[], follows: string | null, region: McRegion, step: number): { x: number; z: number } | null {
+  if (step === 1 || !(t.mine || t.opened)) return null;
+  const p = players.find((q) => q.name === follows);
+  return p === undefined ? null : { x: Math.floor((p.x - region.x0) / step), z: Math.floor((p.z - region.z0) / step) };
+}
+
 /** Whether any of a figure shows above the land or water it stands in; a roof over it is no matter, the camera sees past that (McCamera.open). */
 export function showsAbove(s: McScene, p: ScenePlayer): boolean {
   return p.x >= 0 && p.z >= 0 && p.x < s.w && p.z < s.h && p.y + 1.7 >= landAt(s, p.x, p.z);
@@ -110,6 +121,15 @@ export interface McShot {
   follows: string | null;
   /** When a still view was taken. */
   at?: number;
+  /** Which way a view that follows a player looks: the next one of the same cut turns on from it. */
+  look?: McLook;
+}
+
+interface McLook {
+  cut: number;
+  /** Along the ground, radians from east to south. */
+  angle: number;
+  at: number;
 }
 
 /** Leaves over more than this share of the ground within 4 blocks of a player: the camera stays close to it, under them. */
@@ -192,14 +212,33 @@ function edgeFadeAt(s: McScene, x: number, z: number): number {
 /** With the region's edge nearer than this ahead of a player, the camera looks past it into the world instead. */
 const EDGE_NEAR = 24;
 
-/** The way (dx, dz), a length of one, turned towards the middle of the region the nearer the edge is that way from (x, z). */
+/** The way (dx, dz), a length of one, bent towards the middle of the region the nearer the edge is that way from (x, z), and all of it at half EDGE_NEAR. */
 function inward(s: McScene, x: number, z: number, dx: number, dz: number): [number, number] {
   const ahead = Math.min(dx > 0 ? (s.w - x) / dx : dx < 0 ? -x / dx : Infinity, dz > 0 ? (s.h - z) / dz : dz < 0 ? -z / dz : Infinity);
   if (ahead >= EDGE_NEAR) return [dx, dz];
-  const to = Math.atan2(s.h / 2 - z, s.w / 2 - x);
-  const at = Math.atan2(dz, dx);
-  const turn = Math.atan2(Math.sin(to - at), Math.cos(to - at)) * Math.min(1, 2 - (2 * Math.max(0, ahead)) / EDGE_NEAR);
-  return [Math.cos(at + turn), Math.sin(at + turn)];
+  const k = Math.min(1, 2 - (2 * Math.max(0, ahead)) / EDGE_NEAR);
+  const [mx, mz] = [s.w / 2 - x, s.h / 2 - z];
+  const m = Math.max(1, Math.hypot(mx, mz));
+  const [vx, vz] = [dx * (1 - k) + (mx / m) * k, dz * (1 - k) + (mz / m) * k];
+  const l = Math.hypot(vx, vz);
+  // straight out and half way, the two cancel: neither way is better
+  return l < 1e-6 ? [dx, dz] : [vx / l, vz / l];
+}
+
+/** A view that follows a player turns at most this fast within a shot, radians a second. */
+const TURN_RATE = Math.PI / 2;
+
+/**
+ * The way a shot looks along the ground, given the way it would look (dx, dz) and the picture
+ * before it in the same shot. Inland a view may point any way and at the edge only inwards, so
+ * somewhere between the two a view straight out has to turn round: it does so at TURN_RATE.
+ */
+function turned(last: McLook | null, dx: number, dz: number, timeMs: number): number {
+  const to = Math.atan2(dz, dx);
+  if (last === null) return to;
+  const by = Math.atan2(Math.sin(to - last.angle), Math.cos(to - last.angle));
+  const most = (TURN_RATE * Math.max(0, timeMs - last.at)) / 1000;
+  return last.angle + Math.max(-most, Math.min(most, by));
 }
 
 /** Behind and above a player, looking past it at what it faces. */
@@ -266,6 +305,8 @@ export interface ShotInput {
   cue?: number | null;
   /** The player a still view already follows, if it does. */
   keep?: string | null;
+  /** The shot before this one. */
+  last?: McShot | null;
 }
 
 /** The cut a tile is in at `timeMs`: tiles cut at different times by their seed. */
@@ -312,10 +353,15 @@ export function shotOf(inp: ShotInput): McShot {
   const pick = cut + inp.seed;
   const turn = hash2(cut, inp.seed) * Math.PI * 2;
   const shown = inp.players.filter((p) => showsAbove(s, p));
+  const lookOf = (kind: ShotKind, p: ScenePlayer, dx: number, dz: number): McLook => {
+    const l = inp.last ?? null;
+    const on = !inp.still && l !== null && l.kind === kind && l.follows === p.name && l.look?.cut === cut ? l.look : null;
+    return { cut, angle: turned(on, ...inward(s, p.x, p.z, dx, dz), inp.timeMs), at: inp.timeMs };
+  };
   const near = (p: ScenePlayer, side: number): McShot => {
-    const [fx, fz] = inward(s, p.x, p.z, -Math.sin(p.yaw), Math.cos(p.yaw));
-    const cam = chaseCam(s, { ...p, yaw: Math.atan2(-fx, fz) }, wooded(s, p) ? { back: 6, up: 2.6, side: side * 0.7 } : { side });
-    return { kind: "chase", cam, figScale: 1, follows: p.name };
+    const look = lookOf("chase", p, -Math.sin(p.yaw), Math.cos(p.yaw));
+    const cam = chaseCam(s, { ...p, yaw: look.angle - Math.PI / 2 }, wooded(s, p) ? { back: 6, up: 2.6, side: side * 0.7 } : { side });
+    return { kind: "chase", cam, figScale: 1, follows: p.name, ...(inp.still ? {} : { look }) };
   };
   if (inp.still && shown.length > 0) {
     const own = shown.filter((p) => !p.driven);
@@ -326,8 +372,8 @@ export function shotOf(inp: ShotInput): McShot {
   const site = (p: { x: number; z: number }, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u, r, up: r * 0.55, look: -2 }), figScale: 1.15, follows: null });
   const round = (p: ScenePlayer): McShot => {
     const [r, up] = wooded(s, p) ? [7 + (pick % 3), 3] : [9 + (pick % 3) * 3, 3.5 + (pick % 3)];
-    const [lx, lz] = inward(s, p.x, p.z, -Math.cos(turn + u), -Math.sin(turn + u));
-    return { kind: "orbit", cam: orbitCam(s, p, { az: Math.atan2(-lz, -lx), r, up, look: 1.5 }), figScale: 1, follows: p.name };
+    const look = lookOf("orbit", p, -Math.cos(turn + u), -Math.sin(turn + u));
+    return { kind: "orbit", cam: orbitCam(s, p, { az: look.angle + Math.PI, r, up, look: 1.5 }), figScale: 1, follows: p.name, ...(inp.still ? {} : { look }) };
   };
   const cue = inp.cue ?? null;
   const recent = cue !== null && cue >= 0 && cue < s.w * s.h ? siteOf(cue) : null;
@@ -357,7 +403,7 @@ export const STILL_MIN_MS = 4000;
  * of the eye, which it then clears.
  */
 export function stillShotOf(prev: McShot | null, inp: ShotInput): McShot {
-  const next = shotOf({ ...inp, keep: prev?.follows ?? null });
+  const next = shotOf({ ...inp, keep: prev?.follows ?? null, last: prev });
   if (!inp.still) return next;
   const taken = { ...next, at: inp.timeMs };
   if (prev === null || (inp.mine === true && inp.players.some((p) => p.driven))) return taken;

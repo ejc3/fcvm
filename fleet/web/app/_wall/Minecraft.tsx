@@ -681,7 +681,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           st.frame(localNow(), {
             stage: area,
             dpr,
-            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
+            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, opened: c.opened, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
             reducedMotion,
             labels: (tid) => canvases.current.get(tid),
             flights: flightsRef.current,

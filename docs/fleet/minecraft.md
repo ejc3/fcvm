@@ -431,7 +431,8 @@ library).
   15 blocks off. In woods (leaves over 30 percent of the columns round it) it is under the crowns,
   6 blocks behind or 7 to 9 round, and 3 up. With a slope at the bot's back it comes closer rather than climb. Each tile
   of a world takes another bot, and the bots take turns. With the region's edge within 24 blocks
-  ahead it turns towards the middle, so it never looks out past a bot at an empty sky. It looks over the region from above only
+  ahead it turns towards the middle, so it never looks out past a bot at an empty sky, and it turns
+  at most 90 degrees a second within a shot, also where a bot faces straight out. It looks over the region from above only
   when nobody is in it and nothing is built. The camera keeps above the ground, leaves out the leaves and logs between it and what it
   looks at, and circles from a side its subject can be seen from when a hill is in the way. With
   real blocks it knows the land from what was put up on it: a tower or a house that hides the
@@ -460,7 +461,9 @@ library).
   not at each pixel. A reduced view says
   "Reduced detail" on its tile, and a coarse column is outlined when any column it stands for
   differs from the fork's source, so the outline agrees with the count. Whatever the level,
-  the squares round the bot the camera follows (two each way) are drawn block for block, and while the
+  on the tile the viewer drives or has opened the squares round the bot the camera follows (two each
+  way) are drawn block for block (on all of six tiles they would be most of the meshing: 40,000 to
+  60,000 vertices a second against 16,000 to 20,000 with one such tile), and while the
   viewer holds a key, and for 1.5 s after it is let go, the page draws up to 10 times a second,
   so what they place or break shows when the tile sends it; with reduced motion it is up to 4
   times a second. After 20 s of frames

@@ -17,6 +17,7 @@ import {
   McGait,
   McMesher,
   motionTime,
+  nearOf,
   BOT_DYES,
   onScreen,
   REBUILD_MIN_MS,
@@ -60,6 +61,8 @@ export interface StageTile {
   dark: boolean;
   /** This page's viewer holds the server: its bot is theirs to drive. */
   mine?: boolean;
+  /** The viewer has opened it: it fills the stage. */
+  opened?: boolean;
   /** They hold a key or pressed one a moment ago: the change is drawn when it arrives. */
   answering?: boolean;
 }
@@ -88,7 +91,8 @@ interface Held {
   scene: McScene;
   builtAt: number;
   near: string;
-  follows: string | null;
+  /** Whose surroundings are drawn block for block. */
+  round: string | null;
 }
 
 interface Flight {
@@ -205,8 +209,8 @@ export class McStage {
   /**
    * The tile's world as faces: rebuilt when the world, its fork's source, its glowing columns
    * or the detail changed, and at most every REBUILD_MIN_MS (a new launch is built at once, a new
-   * detail when the tile's turn comes, and at once when the camera turns to another player:
-   * `follows`).
+   * detail when the tile's turn comes, and at once when the camera turns to another player whose
+   * surroundings are drawn block for block: `follows`, nearOf).
    */
   private scene(t: StageTile, s: TileState, now: number, glow: boolean, step: number, follows: string | null): McScene {
     const w = s.world!;
@@ -214,16 +218,15 @@ export class McStage {
     const recentSig = glow ? [...s.recent.keys()].join() : "";
     const from = t.forkOf === null ? null : this.tiles.source(t.id);
     const fromSeq = from?.seq ?? -1;
-    // The blocks round the player the camera follows are drawn one for one, whatever the detail.
-    const bot = step === 1 ? null : (s.players.find((p) => p.name === follows) ?? null);
-    const near = bot === null ? null : { x: Math.floor((bot.x - w.region.x0) / step), z: Math.floor((bot.z - w.region.z0) / step) };
+    const near = nearOf(t, s.players, follows, w.region, step);
+    const round = near === null ? null : follows;
     const nearSig = near === null ? "" : `${near.x},${near.z}`;
     const cur = this.scenes.get(t.id);
     if (cur && cur.key === s.key && cur.scene.step !== step && this.turn !== t.id) return cur.scene;
     if (cur && cur.key === s.key && cur.scene.step === step && cur.scene.w === w.region.w && cur.scene.h === w.region.h) {
       const same = cur.seq === w.seq && cur.recentSig === recentSig && cur.from === (from?.cells ?? null) && cur.fromSeq === fromSeq && cur.near === nearSig;
       if (same) return cur.scene;
-      if (!t.answering && now - cur.builtAt < REBUILD_MIN_MS && cur.follows === follows) {
+      if (!t.answering && now - cur.builtAt < REBUILD_MIN_MS && cur.round === round) {
         this.owed = true;
         return cur.scene;
       }
@@ -231,7 +234,7 @@ export class McStage {
     let mesher = this.meshers.get(t.id);
     if (!mesher) this.meshers.set(t.id, (mesher = new McMesher()));
     const scene = mesher.build(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
-    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig, follows });
+    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig, round });
     this.rebuilds++;
     return scene;
   }

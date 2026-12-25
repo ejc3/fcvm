@@ -12,6 +12,7 @@ import {
   CLOUD_SQUARE,
   MOTION_S,
   motionTime,
+  nearOf,
   stepTurn,
   WATER_PIXELS,
   WATER_SWAY_STEPS,
@@ -45,6 +46,8 @@ import {
   viewProj,
   VIEW_FAR,
   wideCam,
+  type McCamera,
+  type McShot,
   type ScenePlayer,
 } from "../minecraft3d.ts";
 
@@ -325,6 +328,48 @@ describe("the camera", () => {
     }
   });
 
+  it("turns the view by the edge no faster than it turns anywhere, and without a jump where a player faces straight out", () => {
+    const flat = sceneOf(world({}, 96), null);
+    const angle = (cam: McCamera) => Math.atan2(cam.target[2] - cam.eye[2], cam.target[0] - cam.eye[0]);
+    /** The most a view of the player `at` each frame turned from one to the next, in degrees a second. */
+    const fastest = (seed: number, from: number, frames: number, ms: number, kind: string, at: (k: number) => { x: number; z?: number; yaw: number }): number => {
+      let last: McShot | null = null;
+      let most = 0;
+      for (let k = 0; k < frames; k++) {
+        const { x, z, yaw } = at(k);
+        const shot = stillShotOf(last, { scene: flat, players: [bot(x, z ?? 48, 130, yaw)], seed, timeMs: from + k * ms, still: false });
+        expect(shot.kind).toBe(kind);
+        if (last !== null) {
+          const turn = angle(shot.cam) - angle(last.cam);
+          most = Math.max(most, (Math.abs(Math.atan2(Math.sin(turn), Math.cos(turn))) * 180) / Math.PI / (ms / 1000));
+        }
+        last = shot;
+      }
+      return most;
+    };
+    // The first picture of a cut of `seed`'s tile that is of this kind.
+    const cut = (seed: number, kind: string): number => {
+      for (let k = 1; ; k++) {
+        const t = k * SHOT_MS - ((seed * 3700) % SHOT_MS) + 1;
+        if (shotOf({ scene: flat, players: [bot(48, 48, 130)], seed, timeMs: t, still: false }).kind === kind) return t;
+      }
+    };
+    // a player that turns on the spot, 20 degrees either side of straight out, at each distance from the east edge
+    const chase = cut(0, "chase");
+    for (let d = 1; d <= 30; d += 0.5) {
+      expect(fastest(0, chase, 80, 33, "chase", (k) => ({ x: 96 - d, yaw: -Math.PI / 2 + ((k - 40) * Math.PI) / 360 })), `${d} from the edge`).toBeLessThan(91);
+    }
+    // one that walks straight out, a little off it, and past where the view turns round
+    for (const off of [0, 0.01, -0.3]) expect(fastest(0, chase, 290, 33, "chase", (k) => ({ x: 66 + k * 0.1, yaw: -Math.PI / 2 + off }))).toBeLessThan(91);
+    // a whole shot in a circle round a player, for many tiles
+    for (let seed = 0; seed < 48; seed++) {
+      const orbit = cut(seed, "orbit");
+      for (const d of [2, 12, 15, 18, 21, 30]) {
+        expect(fastest(seed, orbit, 99, 100, "orbit", () => ({ x: 96 - d, yaw: 0 })), `seed ${seed}, ${d} from the edge`).toBeLessThan(91);
+      }
+    }
+  });
+
   it("does not fade a player at the edge of the region with that edge", () => {
     const at = (x: number, z: number) => chaseCam(s, bot(x, z, 130)).edgeFade;
     expect(at(32, 32)).toBe(14);
@@ -522,7 +567,7 @@ describe("the camera", () => {
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeLessThan(frame.indexOf("if (this.gl.busy(now)) return false;"));
     // a still view whose scene put a rebuild off (REBUILD_MIN_MS) is not yet the picture of its world
     expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;");
-    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS && cur\.follows === follows\) \{\s+this\.owed = true;\s+return cur\.scene;/);
+    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS && cur\.round === round\) \{\s+this\.owed = true;\s+return cur\.scene;/);
   });
 
   it("a tile's socket remembers changed columns by what changed, forgets them with their grid, and counts bots only", () => {
@@ -551,6 +596,22 @@ describe("the camera", () => {
     const over = { ...cam, eye: [25, 133, 12] as [number, number, number], target: [25, 132, 31.5] as [number, number, number] };
     expect(labelsOf(s, [hidden], over, 400, 400, 1)).toEqual([]);
     expect(labelsOf(s, [bot(25, 16, 130, 0, { name: "front" })], over, 400, 400, 1).map((l) => l.name)).toEqual(["front"]);
+  });
+});
+
+describe("the blocks round the followed player in a coarse picture", () => {
+  it("are drawn one for one on the tile the viewer drives or has opened, and on no other", () => {
+    const region = { x0: 100, z0: -40, w: 96, h: 96 };
+    const at = (name: string, x: number, z: number): McPlayer => ({ name, x, y: 66, z, yaw: 0, bot: true, driven: false });
+    const players = [at("a", 110.5, -30.5), at("b", 131, 7)];
+    expect(nearOf({ opened: true }, players, "a", region, 2)).toEqual({ x: 5, z: 4 });
+    expect(nearOf({ mine: true }, players, "b", region, 4)).toEqual({ x: 7, z: 11 });
+    for (const t of [{}, { mine: false, opened: false }]) expect(nearOf(t, players, "a", region, 2)).toBeNull();
+    // at full detail every block is; with nobody followed there is no such place
+    expect(nearOf({ opened: true }, players, "a", region, 1)).toBeNull();
+    for (const who of [null, "gone"]) expect(nearOf({ opened: true }, players, who, region, 2)).toBeNull();
+    // the page says which tile that is
+    expect(readFileSync(new URL("../../app/_wall/Minecraft.tsx", import.meta.url), "utf8")).toContain("mine: c.mine, opened: c.opened, answering:");
   });
 });
 
