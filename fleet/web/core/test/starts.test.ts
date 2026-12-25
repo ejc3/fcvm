@@ -1632,12 +1632,12 @@ describe("starts binary protocol", () => {
     expect(src).toContain("client.setAdmitToken(");
   });
 
-  it("offers reload when seat_free opens after a locked admission instead of claiming automatic retry", () => {
+  // The overlay says the board starts here by itself once there is room. The coordinator seats
+  // a late page without a reload only when its first message says that it waits.
+  it("waits for a place, as its overlay says it does", () => {
     const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
-    expect(src).not.toContain("Retrying automatically as soon as a direct stream seat opens.");
-    expect(src).toContain("seat_free");
-    expect(src).toContain("starts-seat-reload");
-    expect(src).toContain("window.location.reload()");
+    expect(src).toMatch(/new WallClient\([^\n]*starts: true, waits: true \}\)/);
+    expect(src).not.toContain("window.location.reload()");
   });
 });
 

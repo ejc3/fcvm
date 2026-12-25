@@ -11,6 +11,7 @@ import {
   BOARD_TILES,
   FLAP_PALETTE,
   fmtVmDuration,
+  noVideo,
   REMEMBER_COLS,
   REMEMBER_COUNT,
   REMEMBER_ROWS,
@@ -139,7 +140,7 @@ export function Starts({
   // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
   // published dual-stack `/starts/v1` endpoints.
   const fleetClient = useMemo(
-    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl, { starts: true }) : null),
+    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl, { starts: true, waits: true }) : null),
     [startsUrl, coordUrl, directUrl],
   );
   const fleetState = useSyncExternalStore(
@@ -195,8 +196,7 @@ export function Starts({
   const waitText = startsWaitText({
     connected: fleetState?.connection === "open",
     hasState: fleetState?.accepted != null,
-    locked: fleetAdmission?.locked === true,
-    seatFree: fleetAdmission?.seat_free === true,
+    noVideo: fleetState === null ? null : noVideo(fleetState),
     verifyNeeded: fleetAdmission?.verify === true && directToken === null,
   });
   // A page of the fleet with no stream URL has nothing to connect to: its overlay says why,
@@ -831,14 +831,9 @@ export function Starts({
                       <div className="starts-wait-card" role="status">
                         <span className="starts-wait-title">{waitText.title}</span>
                         <span className="starts-wait-sub">{waitText.sub}</span>
-                        {waitText.reload ? (
-                          <button
-                            type="button"
-                            className="starts-btn"
-                            onClick={() => window.location.reload()}
-                            data-testid="starts-seat-reload"
-                          >
-                            Reload for live seat
+                        {waitText.button ? (
+                          <button type="button" className="starts-btn" onClick={() => fleetClient.takeSeat()}>
+                            {waitText.button}
                           </button>
                         ) : null}
                       </div>

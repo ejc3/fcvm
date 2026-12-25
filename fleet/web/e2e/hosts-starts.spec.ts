@@ -405,6 +405,8 @@ test("a page that loses its seat stops streaming; a coordinator that lists no ho
   const before = a.host.accepted;
   // The board stays drawn, and the page does not go back to the host while it has no seat.
   await expectBoardKept(page);
+  // It says why, in the coordinator's words, and starts again by itself.
+  await expect(page.getByTestId("starts-fleet-overlay")).toContainText("the most one network may have. It starts here by itself as soon as there is room.");
   await lock(false);
   await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(true);
   expect(a.host.accepted).toBe(before + 1);
