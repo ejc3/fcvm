@@ -20,6 +20,7 @@ use fcvm::fleet::coord::poster;
 use fleet_core::tiling::Rect;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -43,6 +44,13 @@ struct FakeTile {
     switch: Option<(i64, Header)>,
     /// Milliseconds each frame goes out after its slot's wall time (a slower renderer).
     lag_ms: f64,
+    /// It stays connected and sends nothing from this slot on.
+    silent_from: Arc<AtomicI64>,
+}
+
+/// A tile that never goes silent.
+fn never() -> Arc<AtomicI64> {
+    Arc::new(AtomicI64::new(i64::MAX))
 }
 
 fn now_ms() -> u64 {
@@ -92,6 +100,11 @@ async fn serve_tile(mut s: WebSocket, mut t: FakeTile) {
         let wait = due - now_ms() as f64;
         if wait > 0.0 {
             tokio::time::sleep(Duration::from_micros((wait * 1000.0) as u64)).await;
+        }
+        if k >= t.silent_from.load(Ordering::SeqCst) {
+            // Until the aggregator closes the connection.
+            while let Some(Ok(_)) = s.recv().await {}
+            return;
         }
         if let Some((_, h)) = t.switch.clone().filter(|(at, _)| k >= *at) {
             t.header = h;
@@ -166,6 +179,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
             from_k: i64::MIN,
             switch: None,
             lag_ms: 0.0,
+            silent_from: never(),
         }
     };
     let urls = [
@@ -450,6 +464,7 @@ async fn the_poster_refuses_a_region_with_a_black_tile() {
                 from_k,
                 switch: None,
                 lag_ms: 0.0,
+                silent_from: never(),
             })
             .await;
             tiles.push(TileSpec {
@@ -569,6 +584,7 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
         from_k,
         switch,
         lag_ms: 0.0,
+        silent_from: never(),
     };
     let region = Rect {
         x: 0.0,
@@ -707,6 +723,19 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
 /// 200 ms behind the others: no slot of the image is skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
+    re_tile_skips_no_slot(Options::default().late, false).await;
+}
+
+/// A re-tile that drops a tile gone silent skips no slot either, though the old composite is
+/// by then the whole wait (the broadcast's 500 ms) behind the new one's first frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_tile_away_from_a_silent_tile_skips_no_slot() {
+    re_tile_skips_no_slot(Duration::from_millis(500), true).await;
+}
+
+/// Re-tile two streaming tiles, the second 200 ms behind; with `silent` the second stops
+/// sending 10 slots before the new generation's frame, which leaves its place dark.
+async fn re_tile_skips_no_slot(late: Duration, silent: bool) {
     let epoch = now_ms() - 10_000;
     let queries = Arc::new(Mutex::new(Vec::new()));
     let head = |x0: u32, w: u32| Header {
@@ -725,6 +754,7 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
             bottom: 0,
         },
     };
+    let silent_from = never();
     let tile = |header: Header, id_u: u8, lag_ms: f64| FakeTile {
         header,
         id_u,
@@ -733,6 +763,11 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
         from_k: i64::MIN,
         switch: None,
         lag_ms,
+        silent_from: if lag_ms > 0.0 {
+            silent_from.clone()
+        } else {
+            never()
+        },
     };
     let region = Rect {
         x: 0.0,
@@ -769,6 +804,7 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     let cancel = CancellationToken::new();
     let opts = Options {
         image_height: 72,
+        late,
         encode: EncodeParams {
             keyint: 15,
             ..Default::default()
@@ -786,14 +822,16 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
     // The same tiles in a new generation (as a re-tile elsewhere on the wall makes one).
     let f = ((now_ms() - epoch) as f64 * FPS as f64 / 1000.0) as i64 + 45;
+    let mut second = spec("slot-b", half(0.25), &b);
+    if silent {
+        silent_from.store(f - 10, Ordering::SeqCst);
+        second.url = None;
+    }
     shared.set_layout(Layout {
         epoch_unix_ms: epoch,
         image_aspect: 16.0 / 9.0,
         region,
-        tiles: vec![
-            spec("slot-a", half(0.0), &a),
-            spec("slot-b", half(0.25), &b),
-        ],
+        tiles: vec![spec("slot-a", half(0.0), &a), second],
         generation: 2,
         from_frame: f,
         admit_keys: Vec::new(),
@@ -1408,6 +1446,7 @@ async fn with_admission_keys_frames_need_a_direct_token_and_tiles_get_one() {
         from_k: i64::MIN,
         switch: None,
         lag_ms: 0.0,
+        silent_from: never(),
     };
     let url = start_tile(tile).await;
     let whole = Rect {

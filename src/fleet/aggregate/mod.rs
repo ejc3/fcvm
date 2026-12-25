@@ -106,6 +106,31 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    pub fn from_args(args: &FleetAggregateArgs) -> Self {
+        Options {
+            image_height: args.image_height,
+            tile_query: args.tile_query.clone(),
+            late: Duration::from_millis(args.late_ms),
+            encode: EncodeParams {
+                preset: args.preset.clone(),
+                crf: args.crf,
+                maxrate_kbps: args.maxrate_kbps,
+                keyint: 60,
+            },
+            ..Options::default()
+        }
+    }
+
+    /// How far the newest tile frame may be ahead of the next slot before the compositor skips
+    /// to it: the slots `late` lets a frame wait and two more, at least twice `hold_slots`
+    /// (both are 6 at 150 ms). A tile on time is up to `late` ahead of the slot that waits for
+    /// a late one, so a smaller number would drop the slots the wait is for.
+    fn skip_ahead(&self) -> i64 {
+        ((self.late.as_secs_f64() * self.fps as f64) as i64 + 2).max(2 * self.hold_slots)
+    }
+}
+
 /// One output message, already serialized.
 #[derive(Debug, Clone)]
 pub enum Out {
@@ -406,6 +431,9 @@ const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(30);
 const RESTART_RESET: Duration = Duration::from_secs(60);
 
+/// How long a new pipeline waits for the old one to send its last slots.
+const FINISH_WAIT: Duration = Duration::from_secs(1);
+
 /// A running pipeline and the controls the swap uses.
 struct Live {
     token: CancellationToken,
@@ -415,6 +443,9 @@ struct Live {
     publish: watch::Sender<bool>,
     /// It composes slots before this one only.
     until: watch::Sender<i64>,
+    /// Its replacement is ready: it composes what is left before `until` without waiting for
+    /// late tiles, and ends.
+    finish: watch::Sender<bool>,
     /// The layout it composes, to start it again with.
     layout: Layout,
     started: Instant,
@@ -432,10 +463,12 @@ fn start(
     let token = CancellationToken::new();
     let (publish_tx, publish_rx) = watch::channel(publish);
     let (until_tx, until_rx) = watch::channel(i64::MAX);
+    let (finish_tx, finish_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
     let gate = Gate {
         publish: publish_rx,
         until: until_rx,
+        finish: finish_rx,
         ready: Some(ready_tx),
     };
     let (exit_tx, exit_rx) = oneshot::channel();
@@ -444,6 +477,7 @@ fn start(
         generation: layout.generation,
         publish: publish_tx,
         until: until_tx,
+        finish: finish_tx,
         layout: layout.clone(),
         started: Instant::now(),
         exited: exit_rx,
@@ -537,6 +571,10 @@ pub async fn run(
                     continue;
                 }
                 if let Some(c) = current.take() {
+                    // It can be `late` behind (a tile gone silent): let it send the slots
+                    // before the new one's first, which are otherwise a gap.
+                    c.finish.send_replace(true);
+                    let _ = tokio::time::timeout(FINISH_WAIT, c.exited).await;
                     c.token.cancel();
                 }
                 restart = None;
@@ -575,6 +613,7 @@ pub async fn run(
 struct Gate {
     publish: watch::Receiver<bool>,
     until: watch::Receiver<i64>,
+    finish: watch::Receiver<bool>,
     /// Sent once every tile has a frame at or after `from_frame`, or `swap_wait` passed.
     ready: Option<oneshot::Sender<()>>,
 }
@@ -660,15 +699,14 @@ async fn pipeline(
     codec: Arc<dyn Codec>,
     opts: Options,
     layout: Layout,
-    mut gate: Gate,
+    gate: Gate,
     cancel: CancellationToken,
 ) -> Result<()> {
     let g = geometry(layout.region, layout.image_aspect, opts.image_height);
-    let (enc_tx, mut enc_rx) = codec
+    let encoder = codec
         .encoder(g.width, g.height, opts.fps, &opts.encode)
         .context("starting the encoder")?;
-    let (ev_tx, mut ev_rx) = mpsc::channel::<TileEvent>(256);
-    let n = layout.tiles.len();
+    let (ev_tx, ev_rx) = mpsc::channel::<TileEvent>(256);
     for (i, t) in layout.tiles.iter().enumerate() {
         if let Some(url) = &t.url {
             let sep = if url.contains('?') { '&' } else { '?' };
@@ -690,13 +728,43 @@ async fn pipeline(
         }
     }
     drop(ev_tx);
+    let now = || now_ms() as f64;
+    composite(
+        shared,
+        (codec.name(), encoder),
+        opts,
+        layout,
+        gate,
+        cancel,
+        ev_rx,
+        now,
+    )
+    .await
+}
+
+/// The compositor: tile frames in, encoded frames of the region out, through the encoder (its
+/// codec's name with it). `now` is the wall clock, unix ms (tests run it on tokio's paused
+/// clock).
+#[allow(clippy::too_many_arguments)]
+async fn composite(
+    shared: Arc<Shared>,
+    (codec_name, (enc_tx, mut enc_rx)): (&'static str, codec::EncoderIo),
+    opts: Options,
+    layout: Layout,
+    mut gate: Gate,
+    cancel: CancellationToken,
+    mut ev_rx: mpsc::Receiver<TileEvent>,
+    now: impl Fn() -> f64,
+) -> Result<()> {
+    let g = geometry(layout.region, layout.image_aspect, opts.image_height);
+    let n = layout.tiles.len();
     let tile_ids: Vec<String> = layout.tiles.iter().map(|t| t.id.clone()).collect();
     let mut out = Emitter {
         shared: shared.clone(),
         g,
         fps: opts.fps,
         epoch_unix_ms: layout.epoch_unix_ms,
-        codec_name: codec.name(),
+        codec_name,
         tile_ids: tile_ids.clone(),
         header_sent: false,
         frame_no: 0,
@@ -710,7 +778,7 @@ async fn pipeline(
     let mut catch_up_until = i64::MIN;
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     // A warming pipeline gives up waiting for a silent tile at this wall time.
-    let swap_by = (now_ms() as f64).max(wall_of(layout.epoch_unix_ms, layout.from_frame, opts.fps))
+    let swap_by = now().max(wall_of(layout.epoch_unix_ms, layout.from_frame, opts.fps))
         + opts.swap_wait.as_secs_f64() * 1000.0;
     let streams: Vec<usize> = (0..n).filter(|i| layout.tiles[*i].url.is_some()).collect();
     // With no tile streaming no reader holds a sender, and a closed channel is always
@@ -752,7 +820,7 @@ async fn pipeline(
                 }
             }
             let all = streams.iter().all(|i| !frames[*i].is_empty());
-            if all || now_ms() as f64 >= swap_by {
+            if all || now() >= swap_by {
                 if let Some(r) = gate.ready.take() {
                     let _ = r.send(());
                 }
@@ -773,10 +841,11 @@ async fn pipeline(
         }
         // With no tile streaming, keep the region going in black on the slot clock.
         if next.is_none() && !live.iter().any(|l| *l) {
-            let now_t = (now_ms() as f64 - layout.epoch_unix_ms as f64) / 1000.0;
+            let now_t = (now() - layout.epoch_unix_ms as f64) / 1000.0;
             next = Some(slot(now_t, opts.fps));
         }
-        // Compose every slot that is complete or overdue.
+        // Compose every slot that is complete or overdue, or each one left once told to finish.
+        let finish = *gate.finish.borrow();
         while let Some(k) = next {
             if k >= *gate.until.borrow() {
                 break;
@@ -785,7 +854,7 @@ async fn pipeline(
             let complete =
                 (0..n).all(|i| !live[i] || frames[i].keys().next_back().is_some_and(|m| *m >= k));
             let any_live = live.iter().any(|l| *l);
-            if !(any_live && complete) && (now_ms() as f64) < due {
+            if !(any_live && complete) && !finish && now() < due {
                 break;
             }
             let mut canvas = Picture::filled(g.width, g.height, BLACK);
@@ -864,11 +933,14 @@ async fn pipeline(
                 .filter_map(|f| f.keys().next_back().copied())
                 .max();
             next = Some(match newest {
-                Some(m) if m - (k + 1) > 2 * opts.hold_slots && k >= catch_up_until => {
+                Some(m) if m - (k + 1) > opts.skip_ahead() && k >= catch_up_until => {
                     m - opts.hold_slots
                 }
                 _ => k + 1,
             });
+        }
+        if finish && out.pending.is_empty() {
+            return Ok(());
         }
         let tiles: Vec<serde_json::Value> = (0..n)
             .map(|i| serde_json::json!({"id": tile_ids[i], "streaming": live[i], "newest": frames[i].keys().next_back()}))
@@ -876,6 +948,31 @@ async fn pipeline(
         let mut st = shared.stats.lock().unwrap();
         st.tiles = tiles;
         st.rounds += 1;
+    }
+}
+
+/// Between two of the broadcast's log lines on its tiles.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Log what the last 10 s of composed frames held ([`Shared::stats_json`]), every
+/// [`REPORT_EVERY`]. The broadcast's `/stats` answers on loopback only, inside the coordinator's
+/// task, so its log is where late tiles show.
+async fn report(shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(REPORT_EVERY).await;
+        let s = shared.stats_json();
+        let n = |k: &str| s[k].as_f64().unwrap_or(0.0);
+        let places = (n("tiles_exact") + n("tiles_held") + n("tiles_black")).max(1.0);
+        let pct = |k: &str| (n(k) / places * 1000.0).round() / 10.0;
+        tracing::info!(
+            frames = %s["window_frames"],
+            held_pct = pct("tiles_held"),
+            black_pct = pct("tiles_black"),
+            tile_lateness_ms = %s["tile_lateness_ms"],
+            decode_ms = %s["decode_ms"],
+            encode_ms = %s["encode_ms"],
+            "broadcast tiles, last 10 s"
+        );
     }
 }
 
@@ -1177,18 +1274,7 @@ pub async fn cmd(args: FleetAggregateArgs) -> Result<()> {
         }),
         FleetAggregateCodec::Raw => Arc::new(codec::Raw),
     };
-    let opts = Options {
-        image_height: args.image_height,
-        tile_query: args.tile_query,
-        late: Duration::from_millis(args.late_ms),
-        encode: EncodeParams {
-            preset: args.preset,
-            crf: args.crf,
-            maxrate_kbps: args.maxrate_kbps,
-            keyint: 60,
-        },
-        ..Options::default()
-    };
+    let opts = Options::from_args(&args);
     let shared = Shared::new();
     if let Some(t) = std::env::var(LAYOUT_TOKEN_ENV)
         .ok()
@@ -1234,6 +1320,7 @@ pub async fn cmd(args: FleetAggregateArgs) -> Result<()> {
             url,
             cancel.clone(),
         ));
+        tokio::spawn(report(shared.clone()));
     }
     tokio::spawn(run(shared.clone(), codec, opts, cancel.clone()));
     let listener = crate::fleet::plain::bind(&args.listen).await?;
@@ -1256,6 +1343,209 @@ pub async fn cmd(args: FleetAggregateArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The options of `fcvm fleet aggregate <argv>`, for a small image.
+    fn parsed(argv: &[&str]) -> Options {
+        use clap::Parser;
+        let base = ["fcvm", "fleet", "aggregate", "--listen", "127.0.0.1:1"];
+        let cli = crate::cli::Cli::try_parse_from(base.iter().chain(argv)).unwrap();
+        let crate::cli::Commands::Fleet(f) = cli.cmd else {
+            panic!("not a fleet command")
+        };
+        let crate::cli::FleetCommand::Aggregate(a) = f.cmd else {
+            panic!("not the aggregator")
+        };
+        Options {
+            image_height: 36,
+            ..Options::from_args(&a)
+        }
+    }
+
+    /// One composed frame: its slot, the slot each of the two tiles was drawn at (`None`:
+    /// black), and how long after the slot's time it came out, ms.
+    type Composed = (i64, [Option<i64>; 2], f64);
+
+    /// Compose two tiles, each the half of the region, on tokio's paused clock: frame `k` of
+    /// tile `i` reaches the compositor `lag[i]` ms after its slot's time, and tile 1 sends
+    /// nothing from slot `silent_from` on. Returns the frames of 120 slots from the first with
+    /// both tiles, and the most pictures alive at once.
+    async fn compose_two(opts: Options, lag: [u64; 2], silent_from: i64) -> (Vec<Composed>, usize) {
+        const SLOTS: i64 = 120;
+        let epoch = 1_000_000u64;
+        let began = tokio::time::Instant::now();
+        let now = move || epoch as f64 + began.elapsed().as_secs_f64() * 1000.0;
+        let mut layout = black(1, epoch, 0);
+        let half = |x: f64| Rect {
+            x,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        };
+        layout.tiles = (0..2)
+            .map(|i| TileSpec {
+                id: format!("t{i}"),
+                rect: half(i as f64 / 2.0),
+                url: Some("ws://unused".into()),
+            })
+            .collect();
+        let pictures: Arc<Mutex<Vec<std::sync::Weak<Picture>>>> = Arc::default();
+        let (ev_tx, ev_rx) = mpsc::channel(256);
+        for (tile, lag) in lag.into_iter().enumerate() {
+            let (ev, pictures) = (ev_tx.clone(), pictures.clone());
+            let header = Header {
+                codec: "raw".into(),
+                width: 32,
+                height: 36,
+                full_width: 64,
+                full_height: 36,
+                x0: 32 * tile as u32,
+                y0: 0,
+                fps: 30,
+                crop: Default::default(),
+            };
+            tokio::spawn(async move {
+                let up = TileEvent::Up {
+                    tile,
+                    header: header.clone(),
+                };
+                ev.send(up).await.ok().unwrap();
+                let header = Arc::new(header);
+                for k in 0.. {
+                    if tile == 1 && k >= silent_from {
+                        // Connected and silent.
+                        std::future::pending::<()>().await;
+                    }
+                    let due = Duration::from_micros(k as u64 * 1_000_000 / 30 + lag * 1000);
+                    tokio::time::sleep_until(began + due).await;
+                    let pic = Arc::new(Picture::filled(32, 36, [20 + (k % 200) as u8, 60, 60]));
+                    pictures.lock().unwrap().push(Arc::downgrade(&pic));
+                    let frame = TileEvent::Frame {
+                        tile,
+                        k,
+                        pic,
+                        header: header.clone(),
+                        arrived: Instant::now(),
+                        arrived_unix_ms: now(),
+                    };
+                    if ev.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(ev_tx);
+        let shared = Shared::new();
+        let mut out = shared.out.subscribe();
+        let encoder = codec::Codec::encoder(&codec::Raw, 64, 36, 30, &opts.encode).unwrap();
+        let (_publish_tx, publish) = watch::channel(true);
+        let (_until_tx, until) = watch::channel(i64::MAX);
+        let gate = Gate {
+            publish,
+            until,
+            finish: watch::channel(false).1,
+            ready: None,
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(composite(
+            shared,
+            ("raw", encoder),
+            opts,
+            layout,
+            gate,
+            cancel.clone(),
+            ev_rx,
+            now,
+        ));
+        let (mut frames, mut most) = (Vec::new(), 0);
+        while frames.len() < SLOTS as usize {
+            let m = tokio::time::timeout(Duration::from_secs(120), out.recv())
+                .await
+                .expect("a composed frame")
+                .unwrap();
+            let Out::Frame { bytes, .. } = &*m else {
+                continue;
+            };
+            let f = Frame::parse(bytes).unwrap();
+            let k = slot(f.t, 30);
+            let pic = Picture {
+                width: 64,
+                height: 36,
+                data: f.au,
+            };
+            let drawn = [8, 40].map(|x| match pic.get(x, 18) {
+                BLACK => None,
+                [y, ..] => Some(y as i64 - 20),
+            });
+            most = most.max({
+                let mut p = pictures.lock().unwrap();
+                p.retain(|w| w.strong_count() > 0);
+                p.len()
+            });
+            if frames.is_empty() && drawn.contains(&None) && k < 30 {
+                continue; // the second tile's first frame is still to come
+            }
+            frames.push((k, drawn, now() - wall_of(epoch, k, 30)));
+        }
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        (frames, most)
+    }
+
+    /// The broadcast's own arguments, on a small machine and on a large one.
+    fn broadcast_options() -> [Options; 2] {
+        [2, 4].map(|cpus| parsed(crate::fleet::coord::broadcast::default_args(cpus)))
+    }
+
+    /// The broadcast draws a tile that runs 300 ms behind the others at its own slot in every
+    /// frame, and drops no slot, though the tile on time is by then 9 slots ahead.
+    #[tokio::test(start_paused = true)]
+    async fn the_broadcast_draws_a_tile_300_ms_late_at_its_own_slot() {
+        for opts in broadcast_options() {
+            let (frames, _) = compose_two(opts, [0, 300], i64::MAX).await;
+            for (i, (k, drawn, _)) in frames.iter().enumerate() {
+                assert_eq!(*k, frames[0].0 + i as i64, "a slot was dropped");
+                assert_eq!(
+                    *drawn,
+                    [Some(*k); 2],
+                    "slot {k}: a tile drawn at another slot"
+                );
+            }
+        }
+    }
+
+    /// A tile that stays connected and stops delivering holds each frame up for the wait at
+    /// most (500 ms in the broadcast, 150 ms in a band), drops no slot, and is held for 3 slots
+    /// and then black, as before. Meanwhile the other tile's frames pile up to the wait's
+    /// slots and the 3 held ones, and no further.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_tile_delays_the_composite_by_the_wait_at_most() {
+        let [small, large] = broadcast_options();
+        for (opts, wait_ms) in [(parsed(&[]), 150.0), (small, 500.0), (large, 500.0)] {
+            assert_eq!(opts.late.as_millis() as f64, wait_ms);
+            let silent = 40;
+            let (frames, most) = compose_two(opts, [0, 0], silent).await;
+            let mut latest: f64 = 0.0;
+            for (i, (k, drawn, late)) in frames.iter().enumerate() {
+                assert_eq!(*k, frames[0].0 + i as i64, "a slot was dropped");
+                let second = match k - (silent - 1) {
+                    ..=0 => Some(*k),
+                    1..=3 => Some(silent - 1),
+                    _ => None,
+                };
+                assert_eq!(*drawn, [Some(*k), second], "slot {k}");
+                latest = latest.max(*late);
+            }
+            // The compositor looks at the clock every 5 ms.
+            assert!(
+                (wait_ms..wait_ms + 10.0).contains(&latest),
+                "a frame came out {latest} ms after its slot, with a wait of {wait_ms} ms"
+            );
+            // One tile's: the waiting slot, the slots of the wait after it, 3 behind it; and
+            // the silent tile's last few.
+            let bound = (wait_ms * 30.0 / 1000.0) as usize + 1 + 3 + 4;
+            assert!(most <= bound, "{most} pictures kept, more than {bound}");
+        }
+    }
 
     /// A layout with nothing to stream (every tile black) drops the tile-event channel's
     /// last sender before the loop starts; the loop must still sleep on its timers.
@@ -1294,6 +1584,7 @@ mod tests {
         let gate = Gate {
             publish,
             until,
+            finish: watch::channel(false).1,
             ready: None,
         };
         let cancel = CancellationToken::new();
@@ -1475,6 +1766,7 @@ mod tests {
         let gate = Gate {
             publish,
             until,
+            finish: watch::channel(false).1,
             ready: None,
         };
         let cancel = CancellationToken::new();
