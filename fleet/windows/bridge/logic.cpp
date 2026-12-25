@@ -13,6 +13,7 @@
 #include <iterator>
 
 #include "admit.h"
+#include "h264.h"
 #include "json.h"
 
 double unix_ms_now() {
@@ -574,13 +575,18 @@ std::string settings_violation(const RdpSettingsView& v) {
 
 uint32_t quality_rate_bps(int q, int w, int h, int fps) {
   const char* bpp_env = getenv("ENC_BPP");
-  double bpp = q == 0 ? 0.25 : q == 2 ? 4.0 : (bpp_env && atof(bpp_env) > 0 ? atof(bpp_env) : 0.8);
-  double floor_bps = q == 0 ? 150000.0 : q == 2 ? 2000000.0 : 600000.0;
-  double cap_bps = q == 2 ? 160000000.0 : 20000000.0;
+  double bpp = q == kQualityLo    ? 0.25
+               : q == kQualityMid ? 0.45
+               : q == kQualityHi  ? 4.0
+                                  : (bpp_env && atof(bpp_env) > 0 ? atof(bpp_env) : 0.8);
+  double floor_bps = q == kQualityLo ? 150000.0 : q == kQualityMid ? 300000.0 : q == kQualityHi ? 2000000.0 : 600000.0;
+  double cap_bps = q == kQualityHi ? 160000000.0 : 20000000.0;
   return (uint32_t)std::max(floor_bps, std::min(cap_bps, (double)w * h * fps * bpp));
 }
 
-float quality_crf(int q) { return q == 0 ? 28.f : q == 2 ? 16.f : 21.f; }
+float quality_crf(int q) {
+  return q == kQualityLo ? 28.f : q == kQualityMid ? 24.f : q == kQualityHi ? 16.f : 21.f;
+}
 
 std::string bridge_header_json(int w, int h, const std::string& codec, int fps, const char* q, uint32_t bitrate) {
   char b[512];
@@ -670,7 +676,7 @@ std::string bridge_health_json(const BridgeHealth& h) {
   for (size_t i = 0; i < h.streams.size(); i++) {
     int q = h.streams[i].second;
     streams += (i ? "," : "") + std::string("{\"h\":") + std::to_string(h.streams[i].first) + ",\"q\":\"" +
-               (q == 0 ? "lo" : q == 2 ? "hi" : "std") + "\"}";
+               quality_name(q) + "\"}";
   }
   streams += "]";
   std::string heights = h.streams.empty() || !h.surface_h ? "[]" : "[" + std::to_string(h.surface_h) + "]";

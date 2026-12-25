@@ -18,16 +18,22 @@ scene and its whole-image coordinates. The built-in scene is at golden hour (sun
 degrees up):
 
 - **Terrain**, ray marched: continents and seas, mountain massifs of eroded fbm (octaves
-  damped by the accumulated slope) with domain-warped ridges, more octaves for shading normals
-  as the pixel footprint shrinks. The large-scale fields (land, massif, warp) are baked once at
-  start into a filtered 2048 x 2048 texture over +-512 km (`MACRO_N`, `MACRO_KM`,
-  `src/world.h`), which halves the cost of a march step; outside it they are computed directly.
-  Shading reads the same fields through a quadratic B-spline, because the hardware's bilinear
-  filter is not smooth enough for normals. Bare rock gets ridged detail normals (gullies a few
-  tens of metres across), faded out where a pixel is larger than them.
-- **Materials** by height, slope and noise: two rock colours in strata, scree below cliffs,
-  meadow, heath and dry grass, mottled forest canopy, beach, and snow on flatter high ground,
-  with albedo detail down to tens of metres; Lambert plus GGX.
+  damped by the accumulated slope) with domain-warped ridges (`src/world.h`), and on top of
+  them gullies running down the slopes from 1.9 km apart to a few metres, broken rock on steep
+  faces, and conifers up to 21 m tall (`src/relief.h`). None of it is computed per ray: it is
+  baked around the camera into 15 square levels of 2048 x 2048 texels, the finest 25 cm a
+  texel and each next one twice as coarse, enough to reach the horizon from 1,000 km up. A level holds the ground with its trees, the water
+  level, the normal and the material. A texel depends only on its place in the world and its
+  level, so tiles that share a point agree on it. As the camera moves, only the strips that come
+  into range are baked; levels finer than any ground in view are skipped, and so are the ones
+  that lie past where rays end. On the first frame, or after a jump, a live renderer bakes the
+  squares the whole image sees at once and the rest over the next frames, coarse levels first;
+  a hold starts to accumulate when all of it is there. A point is read from the level its distance to the camera asks for, eased
+  into the next.
+- **Materials** by height, slope, gullies and noise: rock from warm to grey with height, scree,
+  dry and lush grass, heath, forest, beach, and snow that lies in gullies and slides off faces.
+  Where rock, growth and snow meet is decided per sample from the baked scores plus noise a few
+  texels wide, so the edges stay crisp at every distance; Lambert plus GGX.
 - **Water**: the sea at altitude 0 and lakes in mountain basins (the basin floor carved a few
   tens of metres down, the lake's surface a few metres below the floor's level). Animated wave
   normals with gusts (patches a few hundred metres across of rough and of mirror-calm water),
@@ -44,19 +50,21 @@ degrees up):
   lanes; along it, plates with seams and lights. It is lit by the sun and by the planet's day
   side, dark in the planet's shadow, hides the sun and stars where it is opaque, and shades the
   ground where it crosses the sun.
-- **Clouds**: a cumulus layer (2.7 to 5.6 km, `src/clouds.h`) ray marched through a tileable
-  Perlin-Worley volume (128^3, generated at start), its lookup warped by a ground-fixed noise
-  and its second octave rotated, so the 14 km tile (`CLOUD_TILE_KM`, `src/params.h`) does not
-  repeat visibly from high up: two octaves for the body, two finer ones eroding the edges
-  (billows on top, wisps below), flat bases, denser cores rising higher, and a soft fringe
-  where the eroded edge thins out. The march takes coarse steps through empty air and steps of
-  2% of the distance (120 to 800 m) inside clouds, from a jittered start, and never over what
-  it already walked in small steps; lit by a four-step light march toward the sun with four
-  scattering orders, each a dual-lobe Henyey-Greenstein phase (a strong forward lobe for the
-  silver lining, a weak back lobe), the later orders reaching deeper so the inside of a cloud
-  keeps a gradient; a powder term on rims facing the sun; sky light through the cloud above
-  each point (two samples straight up), which darkens the underside of every lump against its
-  top. They drift with the wind and cast shadows on the ground.
+- **Clouds** (`src/clouds.h`): cumulus on a flat base at 2.7 km, tops to 5.6 km. A 56 km map
+  of cells of four sizes (`CLOUD_TILE_KM`, 1024^2, made at start) says where a dome stands,
+  how wide it is and how high for its width; the weather's cover is the threshold a cell has
+  to pass. The dome is a signed distance in km, which two tileable volumes of billows (128^3
+  each, repeating every 7 and 1.75 km, bumps from 900 m down to 50 m, with the finer one read
+  again near the eye) push out and in, and tear at the base. The march steps as far as the
+  nearest cloud, so its steps gather at the surfaces, and lengthens them as it uses them up
+  (at most 96; 40 for a reflection, without the finer volume). Light: a five-step march toward
+  the sun, taken afresh on entering each cloud, four scattering orders, each a dual-lobe
+  Henyey-Greenstein phase (a strong forward lobe for the silver lining, a weak back lobe), a
+  diffusion term that keeps shaded sides and bases grey, a powder term on rims facing the sun,
+  and sky light that falls off under the dome's top and in the creases between billows. They
+  drift with the wind and cast shadows on the ground.
+- **Cirrus**: one crossing of a thin sheet at 9.5 km, streaked along the wind, from the map's
+  fourth channel. Water does not reflect it.
 - **Weather** (the scene's `weather` keys, PROTOCOL.md "Weather"): cloud cover, towering
   cumulus (the cells of strongest coverage grow to 9.6 km), crepuscular rays (haze below the
   cloud base lit by the sun only through the gaps, 12 jittered steps over the first 40 km) and
@@ -106,6 +114,7 @@ src/main.cpp       commands and the serve process's environment
 src/render.cu      kernels: tables, path tracer, accumulation, denoiser, tone map, NV12
 src/clouds.h       the clouds' shape and the march through them, shared by GPU and host tests
 src/world.h        terrain and noise, shared by GPU and host (host keeps the eye above ground)
+src/relief.h       the ground near the camera: gullies, rock, trees and materials, baked into levels
 src/params.h       the scene's per-frame constants and tuning
 src/checker.h      which pixels a checkerboard frame draws
 src/budget.h       the budget's fit, the cost model and the height guard
@@ -160,7 +169,7 @@ container user (`/home/ubuntu`, `/var/cache/apt/archives/partial`); fcvm fails w
 | `FPS` | 30 | frame slots per second |
 | `MARGIN` | 16 | overlap pixels each stream carries around its tile |
 | `ADAPT`, `ACCUMULATE`, `FIT_SCALE` | 1, 1, 1.0 | test switches: a whole-image renderer adapting its own budget, sample accumulation, a factor on the reported fit |
-| `ENC_BPP` | 0.8 | bits per pixel of a `std` stream (`lo` is 0.25, `hi` 4; `src/nvenc.cpp`) |
+| `ENC_BPP` | 0.8 | bits per pixel of a `std` stream (`lo` is 0.25, `mid` 0.45, `hi` 4; `src/nvenc.cpp`) |
 
 Other commands: `still OUT.ppm [--t T] [--h H] [--scene FILE] [--spp N] [--frames N] [--seq
 N]` renders one frame (or a hold of N frames, or a sequence) to a file; `bench [--h H ...]`
@@ -170,9 +179,20 @@ without touching the GPU. `quality OUTDIR --t T [--scene FILE] [--h H] [--cols C
 draws a moving frame of a C x R grid, each tile in a fresh renderer with its history, against
 the same pose held to 1024 samples, and prints each tile's samples per pixel, render ms and
 RMSE (`BUDGET`, `MARGIN` as for `serve`); it writes the stitched frame and reference as PPM.
+`reel OUTDIR --scene FILE --secs S [--h H] [--spp N] [--part I/N]` draws every frame of a
+camera move at N samples a pixel, without the clock, to numbered PPMs, skipping the ones
+already there.
+
+The video on the first screen while the GPU hosts are off is made with it, from the camera
+moves in `fleet/media/shots`:
+
+```bash
+fleet/tools/render-reel.sh frames build/fleet-renderer FRAMES 0/8   # on each of 8 GPUs, part 0/8 to 7/8
+fleet/tools/render-reel.sh encode FRAMES fleet/web/public/media      # AV1 and H.264 files and the poster
+```
 With `--encode SH` every moving frame also goes through the stream path at height SH, as
 `serve` sends it (the tile plus its overlap, scaled from the drawn frame), into
-`tile<I>-lo.h264`, `-std` and `-hi`, and the log gives each stream's crop and the bit rate it
+`tile<I>-lo.h264`, `-mid`, `-std` and `-hi`, and the log gives each stream's crop and the bit rate it
 used over the second half of the frames; `tile<I>-samples.pgm` holds the samples each pixel
 resolved, history included (capped at 255).
 
@@ -183,7 +203,7 @@ docstring has its arguments):
 python3 tools/smoke.py HOST 8080                     # health, 60 frames at h=240 decoded, GET /still, h=9 refused
 curl -o poster.jpg 'http://HOST:8080/still?h=540'    # this rectangle's next frame as JPEG
 TLS=1 python3 tools/smoke.py HOST 443               # the same over HTTPS/WSS (TLS_CA=... to verify)
-Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|lo picks the stream quality
+Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|mid|lo picks the stream quality
 python3 tools/measure.py HOST 8080 8 136 240 1080    # fps per height, moving camera
 python3 tools/tlscost.py HOST 8080 443 8 540 hi 10   # CPU and delay per stream, plain vs TLS
 python3 tools/relaunch.py FCVM r1 <sbdf> TAG 5       # stop/start the VM, time to first frame
@@ -282,6 +302,39 @@ before that round's change and "this round" or "here" the tree with it; figures 
 hardware and the command the record names. Code cites some of these sections by name ("GPU
 clocks", "Viewers per renderer", "Grid-wide budget"), so keep their headings.
 
+### The baked ground and new clouds (round 22, 2026-12-24)
+
+The ground was a few octaves of noise computed at every step of every ray, so it had no detail
+under a few tens of metres and most of a frame went into it. It is now baked around the camera
+(`src/relief.h`), and the clouds are domes marched by distance (`src/clouds.h`). "Terrain",
+"Materials" and "Clouds" above describe both.
+
+Moving frames of a 4 x 4 grid at 3072 x 1728 (432-line tiles, one sample a pixel, `quality` with
+a 64-sample reference), main and this round in one session on a g4dn.metal, a scene per T4.
+Mean over the 16 tiles, and the worst tile:
+
+| scene | main: render ms | this round | main: RMSE | this round |
+|---|---|---|---|---|
+| flight | 10.34, 16.61 | 6.92, 9.06 | 5.39 | 5.61 |
+| lake | 10.83, 18.33 | 7.54, 13.50 | 5.79 | 4.06 |
+| peak | 9.36, 15.75 | 5.68, 9.05 | 3.09 | 5.03 |
+| plains | 9.59, 16.21 | 4.62, 6.80 | 2.88 | 3.81 |
+| ridges | 11.37, 19.13 | 5.49, 7.94 | 5.08 | 3.97 |
+| valley | 10.91, 17.86 | 6.27, 8.26 | 3.35 | 2.89 |
+
+Three scenes have a higher error. In peak a cloud now drifts close to the camera, and a near
+cloud's edge is ragged at one sample a pixel while the camera moves; in plains the error is spread
+over the forest, the grass and the clouds, which are all new detail.
+
+- **Checkerboard frames** save less than before: 0.76 and 0.51 of a full frame's trace at strides
+  2 and 4, against 0.58 and 0.34 on main. Much of a ray's time is now reads of the baked ground,
+  and pixels further apart share fewer of them.
+- **The first frame** (`startup`, five runs each, alternating) is drawn 175 to 191 ms after the
+  process starts, against 137 to 159 ms: the ground the image sees is baked first. Baking every
+  level whole before the first frame took it to 243 to 249 ms.
+- **From 300 km up** a 1280 x 720 frame at 32 samples takes 236 ms, against 1,040: past the old
+  baked square the ground was computed at every step.
+
 ### The trace's code size (round 21, 2026-11-05)
 
 Round 20 left the heavy terrain tiles 1.53 (432 lines) and 1.68 (540 lines) times short of one
@@ -348,10 +401,9 @@ What is left: the heaviest tiles of st1, st4 and st5 trace at 37 to 47 ns a samp
 median frame, and one sample a pixel at 432 lines needs about 39 (a 23.3 ms frame at the fit's
 0.70 of the slot, less 1.8 ms of resolve and denoise), at 540 about 33. Of `k_moving`'s time on
 those tiles, terrain shading (the sun's shadow march and the bounce march among it) is 45 to
-83%, clouds 12 to 51%, and water up to half on a tile that shows a lake. The cloud march takes
-27 to 46 fine steps a sample there and finds cloud in few of them (under one light march a
-sample): it walks where `cloud_maybe` passes and the density is zero, until its cap of 64 fine
-steps. That cap decides which clouds behind are drawn, so a cheaper walk changes the picture.
+83%, clouds 12 to 51%, and water up to half on a tile that shows a lake. The cloud march of
+that round (since replaced by one that steps by distance, "Clouds" above) took 27 to 46 fine
+steps a sample there and found cloud in few of them (under one light march a sample).
 Tried and dropped, each measured
 the same way: octaves added only while the march is near the surface (4.5% slower), fetching
 each octave's texel two octaves ahead (2 to 7% slower), a half-precision noise table (within
@@ -388,7 +440,7 @@ What held the budget:
   297,302, which draws 550,896 samples on the heaviest 432-line tile.
 
 Now a renderer reports its fit as the largest budget whose frame draws no more than the fit's
-samples (`budget_for_samples`, budget.h): that tile reports 275,172, which keeps the grid at
+samples (`budget_for_work`, budget.h; since round 22 a checkerboard's samples count for what they cost): that tile reports 275,172, which keeps the grid at
 250,000 here and lets it rise in a view where every tile affords one sample a pixel (a tile
 fitting 1.2 times its pixels reports up to 1.5 times them). A drawn-size change keeps the cost
 model and scales its fixed part (`CostModel::rescale`), so a tile the height guard moves keeps
@@ -484,7 +536,8 @@ clocks: 180 took 6.2 ms to render (5.9 ms of it the trace), 432 took 8.5 to 12.2
 ms, and the guard kept 180, predicting 28 ms.
 
 A height is now predicted part by part from the frames drawn now: the trace in
-proportion to the samples the budget draws at that height (`samples_for`), the
+proportion to the samples the budget draws at that height (`trace_work`, since round
+22 weighted by what a checkerboard's cost), the
 rest of the render in proportion to the drawn pixels, the encodes as they are.
 The same tile then draws 432 (8.4 to 12.0 ms render, frame p99 10.8 to 15.4 ms
 over 12 s), and so does a sky tile asked both (7.1 ms at 585 MHz). A heavy

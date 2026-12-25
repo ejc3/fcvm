@@ -1,4 +1,4 @@
 WEBVTT
 
-00:00.000 --> 00:26.000
-The live wall: 14 Tesla T4 GPUs path-tracing the same scene, fcvm restored from a snapshot on the left, EC2 launched from an AMI on the right.
+00:00.000 --> 00:21.200
+A flight over the wall's world, drawn ahead of time by the same renderer: a forest lake under snow peaks, a sea of clouds, a fjord and the last sun over water.

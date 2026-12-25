@@ -141,9 +141,12 @@ std::string avc_codec_string(const uint8_t* sps, size_t n) {
 }
 
 int quality_from_name(const std::string& n) {
-  if (n == "lo") return 0;
-  if (n == "std") return 1;
-  if (n == "hi") return 2;
+  if (n == "lo") return kQualityLo;
+  if (n == "mid") return kQualityMid;
+  if (n == "std") return kQualityStd;
+  if (n == "hi") return kQualityHi;
   return -1;
 }
-const char* quality_name(int q) { return q == 0 ? "lo" : q == 2 ? "hi" : "std"; }
+const char* quality_name(int q) {
+  return q == kQualityLo ? "lo" : q == kQualityMid ? "mid" : q == kQualityHi ? "hi" : "std";
+}

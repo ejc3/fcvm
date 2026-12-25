@@ -20,6 +20,16 @@ struct SpsReorder {
 };
 SpsReorder sps_reorder(const uint8_t* sps, size_t n);
 
+// The stream qualities (fleet/PROTOCOL.md, "Stream quality"), in order of bit rate: code
+// compares them with < and >.
+enum StreamQuality : int { kQualityLo, kQualityMid, kQualityStd, kQualityHi };
+constexpr int kQualityCount = kQualityHi + 1;
+
+// An encoder's key: the height and the quality, ordered by height first.
+constexpr int encoder_key(int h, int q) { return h * kQualityCount + q; }
+constexpr int encoder_key_height(int key) { return key / kQualityCount; }
+constexpr int encoder_key_quality(int key) { return key % kQualityCount; }
+
 // Quality names for the q parameter; -1 for an unknown name.
 int quality_from_name(const std::string& n);
 const char* quality_name(int q);

@@ -15,6 +15,7 @@
 
 #include "nvenc.h"
 #include "pipeline.h"
+#include "ppm.h"
 #include "render.h"
 #include "scene.h"
 #include "server.h"
@@ -27,6 +28,9 @@ static void usage() {
           "       fleet-renderer bench [--h H]... [--frames N]   time render + encode per height\n"
           "       fleet-renderer quality OUTDIR --t T [--scene FILE] [--h H] [--cols C --rows R] [--frames N] [--ref N] [--tile I] [--encode SH]\n"
           "                                                     a moving frame of a C x R grid against a held reference: RMSE, render ms\n"
+          "       fleet-renderer reel OUTDIR --scene FILE --secs S [--h H] [--spp N] [--part I/N]\n"
+          "                                                     every 1/30 s of a scene without its clock, each frame N samples a pixel,\n"
+          "                                                     as OUTDIR/00000.ppm on; part I of N draws every Nth, skipping files that exist\n"
           "       fleet-renderer test [H]                       the seam test (whole image vs 2x2 tiles)\n"
           "       fleet-renderer startup [H]                    ms from process start to GPU ready, first frame, first encode\n"
           "       fleet-renderer sleep                          wait forever without using the GPU\n"
@@ -78,9 +82,9 @@ static int cmd_still(int argc, char** argv) {
   for (int f = 0; f < frames; f++) {
     double tf = seq > 0 ? (std::llround(t * 30) - (seq - 1 - f)) / 30.0 : t;
     r.render(sc, tile, tf, frames > 1, spp);
-    fprintf(stderr, "frame %d: %dx%d spp %d hq %d hold %d (%d samples) %.1f ms, %u bad samples\n", f, tile.w, tile.h,
+    fprintf(stderr, "frame %d: %dx%d spp %d hq %d hold %d (%d samples) %.1f ms, %u bad samples, %.2fM texels\n", f, tile.w, tile.h,
             r.stats().spp, (int)r.stats().hq, (int)r.stats().hold, r.stats().hold_samples, r.stats().render_ms,
-            r.stats().bad_samples);
+            r.stats().bad_samples, r.stats().relief_texels * 1e-6);
   }
   std::vector<uint8_t> px;
   r.download_rgba(&px);
@@ -99,14 +103,6 @@ static int cmd_bench(int argc, char** argv);
 // same frame (the same pose and scene time held and accumulated to --ref
 // samples). Prints per-tile and whole-image RMSE (8-bit RGB) and render times;
 // writes frame.ppm and ref.ppm, the whole image stitched from the tiles.
-static void write_ppm(const std::string& path, int w, int h, const std::vector<uint8_t>& rgb) {
-  FILE* fp = fopen(path.c_str(), "wb");
-  if (!fp) throw std::runtime_error("cannot write " + path);
-  fprintf(fp, "P6\n%d %d\n255\n", w, h);
-  fwrite(rgb.data(), 1, rgb.size(), fp);
-  fclose(fp);
-}
-
 static int cmd_quality(int argc, char** argv) {
   if (argc < 3) { usage(); return 2; }
   std::string out = argv[2];
@@ -184,11 +180,11 @@ static int cmd_quality(int argc, char** argv) {
       };
       even(&el, &er);
       even(&et, &eb);
-      for (int q = 0; q < 3; q++) {
+      for (int q = 0; q < kQualityCount; q++) {
         auto e = std::make_unique<QEnc>();
         int ew = eg.w + el + er, eh = eg.h + et + eb;
         e->nv = r.alloc_nv12(ew, eh, &e->pitch);
-        if (!e->enc.open(r.cu_context(), e->nv, e->pitch, ew, eh, 30, q, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+        if (!e->enc.open(r.cu_context(), e->nv, e->pitch, ew, eh, 30, StreamQuality(q), &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
         std::string path = out + "/tile" + std::to_string(ti) + "-" + quality_name(q) + ".h264";
         e->fp = fopen(path.c_str(), "wb");
         if (!e->fp) throw std::runtime_error("cannot write " + path);
@@ -267,11 +263,61 @@ static int cmd_quality(int argc, char** argv) {
     first = false;
   }
   printf("],\"rmse\":%.3f}\n", std::sqrt(se_all / std::max(1L, n_all)));
-  write_ppm(out + "/frame.ppm", W, H, img);
-  write_ppm(out + "/ref.ppm", W, H, refimg);
+  if (!write_ppm(out + "/frame.ppm", W, H, img) || !write_ppm(out + "/ref.ppm", W, H, refimg))
+    throw std::runtime_error("cannot write to " + out);
   return 0;
 }
 
+
+// A scene as numbered frames, each drawn alone from its own samples: no history, so no frame
+// carries another's noise or lag (fleet/tools/render-reel.sh makes the first screen's video of them).
+static int cmd_reel(int argc, char** argv) {
+  if (argc < 3) { usage(); return 2; }
+  std::string out = argv[2];
+  int h = 2160, spp = 128, part = 0, parts = 1;
+  double secs = 0;
+  Scene sc;
+  for (int i = 3; i + 1 < argc; i += 2) {
+    std::string k = argv[i];
+    if (k == "--h") h = atoi(argv[i + 1]);
+    else if (k == "--spp") spp = atoi(argv[i + 1]);
+    else if (k == "--secs") secs = atof(argv[i + 1]);
+    else if (k == "--scene") sc = parse_scene(read_file(argv[i + 1]));
+    else if (k == "--part") { if (sscanf(argv[i + 1], "%d/%d", &part, &parts) != 2) { usage(); return 2; } }
+    else { usage(); return 2; }
+  }
+  // (every option takes a value; a hold draws HOLD_MAX_SAMPLES at most)
+  if (argc % 2 == 0 || sc.camera.empty() || secs <= 0 || parts < 1 || part < 0 || part >= parts || spp < 1 || spp > HOLD_MAX_SAMPLES) { usage(); return 2; }
+  sc.clock = false;
+  Renderer r;
+  r.set_quality(1);
+  std::string err;
+  if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
+  std::vector<uint8_t> px, rgb(3 * (size_t)tl.w * tl.h);
+  int n = (int)std::llround(secs * 30);
+  for (int k = part; k < n; k += parts) {
+    char name[32];
+    snprintf(name, sizeof name, "/%05d.ppm", k);
+    std::string path = out + name;
+    if (access(path.c_str(), F_OK) == 0) continue;
+    Scene hs = held_reference(sc, k / 30.0);
+    r.reset_history();
+    double ms = 0;
+    unsigned bad = 0;
+    for (int d = 0; d < spp; d += 64) {
+      r.render(hs, tl, k / 30.0, true, std::min(64, spp - d));
+      ms += r.stats().render_ms;
+      bad += r.stats().bad_samples;
+    }
+    r.download_rgba(&px);
+    for (size_t i = 0; i < rgb.size() / 3; i++)
+      for (int c = 0; c < 3; c++) rgb[3 * i + c] = px[4 * i + c];
+    if (!publish_ppm(path, tl.w, tl.h, rgb)) { perror(path.c_str()); return 1; }
+    fprintf(stderr, "frame %d of %d: %dx%d, %d samples, %.0f ms, %u bad\n", k, n, tl.w, tl.h, r.stats().hold_samples, ms, bad);
+  }
+  return 0;
+}
 
 // Process start to: GPU ready, first frame drawn, first frame encoded. The
 // same steps `serve` takes before its first frame, without the network.
@@ -281,6 +327,7 @@ static int cmd_startup(int argc, char** argv) {
   Renderer r;
   std::string err;
   if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  r.set_relief_per_frame(4000000);  // as serve does (pipeline.cpp)
   double ready = (boottime_s() - start) * 1000.0;
   Scene sc = default_scene();
   Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
@@ -289,7 +336,7 @@ static int cmd_startup(int argc, char** argv) {
   size_t pitch = 0;
   void* nv = r.alloc_nv12(tl.w, tl.h, &pitch);
   H264Encoder enc;
-  if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, 1, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+  if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, kQualityStd, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
   r.to_nv12(nv, pitch, tl.w, tl.h, tl.x0, tl.y0, tl.full_h);
   std::vector<uint8_t> au;
   bool key;
@@ -306,6 +353,7 @@ int main(int argc, char** argv) {
     if (cmd == "still") return cmd_still(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
     if (cmd == "quality") return cmd_quality(argc, argv);
+    if (cmd == "reel") return cmd_reel(argc, argv);
     if (cmd == "startup") return cmd_startup(argc, argv);
     if (cmd == "sleep") {  // hold the container open without touching the GPU
       for (;;) pause();
@@ -389,15 +437,22 @@ static int cmd_bench(int argc, char** argv) {
   r.set_budget(envd("BUDGET", 2.5e5));
   std::string err;
   if (!r.init(&err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+  int min_w = 0, min_h = 0;
+  if (!H264Encoder::min_size(r.cu_context(), &min_w, &min_h, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+  int rows = 0;
   printf("height,width,spp,render_ms_mean,encode_ms_mean,fps_capacity,mode\n");
   for (int h : hs) {
     for (int mode = 0; mode < 2; mode++) {  // 0: moving camera, 1: held camera
       sc.rect = h >= 720 ? Rect{} : wall;
       Tile tl = tile_geometry(sc.rect, sc.image_aspect, h);
+      if (tl.w < min_w || tl.h < min_h) {
+        fprintf(stderr, "skipped --h %d: %dx%d is under this GPU's smallest H.264 frame, %dx%d\n", h, tl.w, tl.h, min_w, min_h);
+        break;
+      }
       size_t pitch = 0;
       void* nv = r.alloc_nv12(tl.w, tl.h, &pitch);
       H264Encoder enc;
-      if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, 1, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
+      if (!enc.open(r.cu_context(), nv, pitch, tl.w, tl.h, 30, kQualityStd, &err)) { fprintf(stderr, "encoder: %s\n", err.c_str()); return 1; }
       r.reset_history();
       double rsum = 0, esum = 0;
       int spp = 0;
@@ -418,8 +473,9 @@ static int cmd_bench(int argc, char** argv) {
       double rm = rsum / n, em = esum / n;
       printf("%d,%d,%d,%.2f,%.2f,%.1f,%s\n", tl.h, tl.w, spp, rm, em, 1000.0 / (rm + em), mode ? "held" : "moving");
       fflush(stdout);
+      rows++;
       r.free_dev(nv);
     }
   }
-  return 0;
+  return rows ? 0 : 1;  // every size skipped is not a result
 }

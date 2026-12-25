@@ -53,7 +53,7 @@ class Stream:
     def __init__(self, host, port, h, timeout=30.0, q=None, tls=None):
         self.s = _wrap(socket.create_connection((host, port), timeout=timeout), host, tls)
         key = base64.b64encode(os.urandom(16)).decode()
-        q = q or os.environ.get("Q")  # stream quality: hi, std or lo
+        q = q or os.environ.get("Q")  # stream quality: hi, std, mid or lo
         req = (f"GET /frames?h={h}{'&q=' + q if q else ''} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
         self.s.sendall(req.encode())

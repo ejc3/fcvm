@@ -3313,7 +3313,7 @@ them (`fleet/renderer/src/access.h`):
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only.
+  page asks for `std` and `lo` only; `mid` is open to every viewer too.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same
@@ -3371,14 +3371,15 @@ and closes one past its cap without a response:
   `z` are horizontal, the second number is the altitude above sea level. The
   renderer bends the world into a planet (radius 6360 km) itself, so altitudes
   stay altitudes anywhere on the map. The default flight works around
-  `x, z in [-60, 0]`; land, sea and mountains continue in every direction
-  (the GPU's baked terrain covers |x|, |z| < 512 km and is computed directly
-  beyond, at a higher cost per frame).
-- The eye is kept at least 60 m above the ground and the sea; a keyframe
-  below that is lifted. It may go as high as you like: above about 10 km the
-  terrain march reaches the horizon, and above 60 km the camera is outside the
-  atmosphere, which is then drawn as a limb around the curved planet
-  (`tools/scene-high.json` holds at 80 km).
+  `x, z in [-60, 0]`; land, sea and mountains continue in every direction, at
+  the same cost per frame.
+- The eye is kept at least 120 m above the sea, the lakes and the broad shape
+  of the ground, and about 80 m above any spur that stands higher than that; a
+  keyframe below is lifted. One above 1,000 km is lowered to it, and a scene
+  with a camera more than 10,000 km from `x, z = 0, 0` is refused. Above about
+  10 km the terrain march reaches the horizon, and above 60 km the camera is
+  outside the atmosphere, which is then drawn as a limb around the curved
+  planet (`tools/scene-high.json` holds at 80 km).
 - The world has one fixed landmark: an orbital ring, a band 120 km wide at
   420 km above the surface on an axis through the planet's centre, seen as an
   arc over the southern sky: lanes of plating and solar panels, lattice edges
@@ -3386,7 +3387,7 @@ and closes one past its cap without a response:
   the sun and is dark where the planet's shadow falls on it. It is part of the
   world, like the terrain, and needs nothing in the scene.
 - Round 6: mountain basins hold lakes (water at a level of their own, a few
-  metres below the basin floor); the sea is at altitude 0. The eye is kept 60 m
+  metres below the basin floor); the sea is at altitude 0. The eye is kept 120 m
   above either.
 - **`t`** is seconds since `epoch_unix_ms` on the VM's clock (chrony keeps the
   VMs in step): `t = (now_unix_ms - epoch_unix_ms) / 1000`.
@@ -3565,7 +3566,7 @@ the field. A change of the weather a hold draws starts a new hold.
 ### `GET /frames?h=<height>&q=<quality>` (WebSocket)
 
 `h` is 16 to 2160 (16 to 1080 on a fleet renderer). `q` is optional: `hi`, `std` (the
-default) or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
+default), `mid` or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
 renderer answers `503` while no scene has brought `admit_keys` ("Access"). With them the client's first message must be
 `{"admit": "<direct token>"}` (the coordinator's `admission` message), made with one of
 them and not expired, within 5 s; anything else closes the socket with 1008 before a
@@ -3686,10 +3687,12 @@ Then binary messages, each one access unit:
 |---|---|---|---|---|---|
 | `hi` | 4 | 2 Mbit/s | 160 Mbit/s | P4 | an aggregator on the same host that decodes and re-encodes once: near-lossless, so its own encode sees no tile edges |
 | `std` | 0.8 (`ENC_BPP`) | 0.6 Mbit/s | 20 Mbit/s | P6 | the default; tile edges decode within the seam ratio of the unencoded image |
+| `mid` | 0.45 | 0.3 Mbit/s | 20 Mbit/s | P6 | between `std` and `lo`: a wall whose `std` streams do not fit the viewer's link |
 | `lo` | 0.25 | 0.15 Mbit/s | 20 Mbit/s | P6 | direct mode at high tile counts, where a browser receives many small tiles |
 
-All three are CBR with no B-frames and the same keyframe rules. Measured
-seam ratios and rates per quality are in the PR and `fleet/renderer/README.md`.
+All four are CBR with no B-frames and the same keyframe rules. Measured
+seam ratios and rates for `hi`, `std` and `lo` are in the PR and
+`fleet/renderer/README.md`; `mid` has not been measured.
 
 #### Tile geometry
 
@@ -3820,11 +3823,13 @@ frame can draw in 70% of a slot, on the fast path below `HQ_SPP` samples per dra
 high-quality path from it; until a renderer has drawn a high-quality frame it
 assumes that path costs `HQ_COST_PRIOR` (1.0) times the fast one per sample.
 So a tile that cannot afford the high-quality path fits just under
-`HQ_SPP` samples per pixel. The fit is reported as the largest budget whose frame
-draws no more than those samples (`budget_for_samples`): a frame's samples step with
-its budget (a quarter of the pixels under 0.3 per drawn pixel, half under 0.5, then
-every pixel at round(budget / pixels) samples), so a budget just over half a sample a
-pixel draws twice the samples of one just under it.
+`HQ_SPP` samples per pixel. Samples here are those of a frame that draws every pixel:
+one on a checkerboard costs more, and counts as 1.5 at half the pixels and 2 at a
+quarter. The fit is reported as the largest budget whose frame costs no more than that
+(`budget_for_work`): a frame's samples step with its budget (a quarter of the pixels
+under 0.3 per drawn pixel, half under 0.5, then every pixel at round(budget / pixels)
+samples), so a budget just over half a sample a pixel draws twice the samples of one
+just under it.
 
 One controller sets one budget for all tiles of a grid. Every 2 s it reads
 every tile's `budget_fit`, takes the smallest (the slowest tile governs) and
@@ -4453,8 +4458,8 @@ Each frame is one access unit of H.264 from x264: preset ultrafast with zero-lat
 the main profile or lower (ultrafast's tools fit the constrained baseline), one slice, no
 B-frames, Annex B, SPS and PPS before every keyframe, BT.709 limited range in the VUI, and a
 VUI `bitstream_restriction` with `max_num_reorder_frames` 0 (the bridge refuses an encoder
-that does not write one). The rate control is constant quality (CRF 28 for `lo`, 21 for `std`,
-16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
+that does not write one). The rate control is constant quality (CRF 28 for `lo`, 24 for `mid`,
+21 for `std`, 16 for `hi`) under a VBV cap of the renderer's rate for that quality at the desktop's size,
 holding half a second; the header's `bitrate` is that cap. A stream starts with a keyframe, a
 reader dropped behind restarts at one, and keyframes follow at least every 2 s.
 

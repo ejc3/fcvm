@@ -386,6 +386,7 @@ let plan: DrawPlan = {
   darkFadeMs: 0,
   suspended: false,
   posterFull: false,
+  posterFixed: false,
   gen: 0,
   atT: 0,
 };
@@ -405,7 +406,7 @@ const wasDark = new Set<string>();
 const darkAt = new Map<string, number>();
 /** Draws recorded for a test: the t drawn, the mode, regions drawn without a frame, tiles fading dark. */
 let trace: TraceEntry[] | null = null;
-/** The coordinator's poster, drawn where no stream has shown a frame yet. */
+/** The still (the coordinator's poster, or the video's first frame), drawn where no stream has shown a frame yet. */
 let poster: ImageBitmap | null = null;
 /** The last picture drawn before the streams closed (a hidden tab), shown until they are back. */
 let held: ImageBitmap | null = null;
@@ -515,13 +516,13 @@ function syncStreams(): void {
   }
 }
 
-function loadPoster(url: string | null): void {
+function loadPoster(url: string | null, fixed: boolean): void {
   if (url === posterUrl) return;
   posterUrl = url;
   if (url === null) return;
   void (async () => {
     try {
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: fixed ? "default" : "no-store" });
       if (!res.ok || posterUrl !== url) return;
       const bmp = await createImageBitmap(await res.blob());
       if (posterUrl !== url) {
@@ -548,9 +549,11 @@ function drawPoster(b: Box): void {
   if (!ctx || !poster || !plan.image) return;
   const img = plan.image;
   const [x, y, w, h] = devBox(b);
-  const sx = ((b.x - img.x) / img.w) * poster.width;
-  const sy = ((b.y - img.y) / img.h) * poster.height;
-  ctx.drawImage(poster, sx, sy, (b.w / img.w) * poster.width, (b.h / img.h) * poster.height, x, y, w, h);
+  // It covers the image, as the video does (wall.css).
+  const px = Math.max(img.w / poster.width, img.h / poster.height);
+  const sx = (poster.width - img.w / px) / 2 + (b.x - img.x) / px;
+  const sy = (poster.height - img.h / px) / 2 + (b.y - img.y) / px;
+  ctx.drawImage(poster, sx, sy, b.w / px, b.h / px, x, y, w, h);
 }
 
 /** What fills a region with no frame: the held picture while the live one fades in, the poster at first, dark after. */
@@ -606,9 +609,9 @@ function applyPlan(p: DrawPlan): void {
     heldFadeFrom = null;
   }
   if (p.posterFull && !plan.posterFull) {
-    // Asleep or waking: the poster comes back, fetched again for the latest picture.
+    // Asleep or waking: the poster comes back; the coordinator's is fetched again for the latest picture.
     posterRetired = false;
-    posterUrl = null;
+    if (!p.posterFixed) posterUrl = null;
   }
   resetPacing(p);
   const genChanged = p.gen !== plan.gen;
@@ -621,7 +624,8 @@ function applyPlan(p: DrawPlan): void {
   }
   // Taken at once (nothing on screen yet, or suspended): the page's overlays follow now.
   if (genChanged) post({ type: "gen-shown", gen: plan.gen });
-  loadPoster(p.poster);
+  // Once the live image is whole the poster is drawn no more, until the fleet sleeps again.
+  if (!posterRetired) loadPoster(p.poster, p.posterFixed);
   dirty = true;
   needsClear = true;
   // Before anything is on screen there is nothing to keep: start in the wanted mode, and say so

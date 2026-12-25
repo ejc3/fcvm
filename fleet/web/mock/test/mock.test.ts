@@ -16,6 +16,7 @@ import type http from "node:http";
 import net from "node:net";
 import { expectedRgb, frameCtx, renderI420 } from "../pattern.ts";
 import { ensureReel } from "../media.ts";
+import { parseReelMeta } from "../../core/reel.ts";
 
 const MEDIA = "node_modules/.cache/fleet-mock-media-test";
 let coord: MockCoordinator;
@@ -770,7 +771,11 @@ describe("mock race, second design review", () => {
   it("serves the recording with byte ranges, and answers 404 when it is missing", async () => {
     const base = `http://localhost:${coord.port}/media`;
     const meta = (await (await fetch(`${base}/wall-reel.json`)).json()) as Record<string, unknown>;
-    expect(meta).toMatchObject({ duration_s: 4, measured: null });
+    expect(meta).toMatchObject({ kind: "recorded", duration_s: 4, measured: null, poster: "wall-reel-poster.jpg" });
+    expect(parseReelMeta(meta)!.tiers.map((t) => t.height)).toEqual([180]);
+    const still = await fetch(`${base}/wall-reel-poster.jpg`);
+    expect(still.headers.get("content-type")).toBe("image/jpeg");
+    expect((await still.arrayBuffer()).byteLength).toBeGreaterThan(500);
     const full = await fetch(`${base}/wall-reel.mp4`);
     expect(full.headers.get("content-type")).toBe("video/mp4");
     const size = Number(full.headers.get("content-length"));
