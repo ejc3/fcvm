@@ -46,6 +46,7 @@ import {
   type ZoomStep,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { canDecodeH264, newClaimToken, WallClient } from "./wall-client.ts";
 import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
 import { FocusPanel } from "./FocusPanel.tsx";
@@ -962,6 +963,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             </p>
           ) : null}
           {info}
+          <MachineLine client={client} mode="wall" />
           <Landing landing={view.landing} colour="" sheet="top" />
           {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. Its row has no room for the About icon: the card opens from What is this? (Landing.tsx). */}
           <ModeSwitch current="wall" showStarts={showStarts} about={false} />
@@ -1031,7 +1033,11 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             {restart ? <div className="restart-box" data-hud-box="">{restart}</div> : null}
             <div className="words">
               <PageCaption title={view.title} landing={view.landing} />
-              {info}
+              {/* One line with the facts: the race clocks sit just above this block. */}
+              <div className="facts-row">
+                {info}
+                <MachineLine client={client} mode="wall" />
+              </div>
             </div>
           </footer>
         </main>

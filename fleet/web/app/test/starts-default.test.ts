@@ -149,9 +149,10 @@ describe("StartsClient and its own wish for the beat", () => {
     await blip(host, client, async () => {
       other = await watcher(client);
     });
-    await until(client, "the beat again", () => client.state.audioSyncActive);
+    // Frames the host sent before it heard the wish may still come, so its answer is what is awaited.
+    await until(client, "the wish at the host", () => chosen(host).length > 0);
     await later(client);
-    expect(client.state.audioSyncActive).toBe(true);
+    await until(client, "the beat again", () => client.state.audioSyncActive);
     expect(chosen(host)).toEqual(["audio_sync"]);
     other!.close();
   });
@@ -182,5 +183,54 @@ describe("StartsClient and the scenes a host holds for the beat", () => {
     older.client.start();
     await later(older.client);
     expect(scenes(older.client)).toEqual([1, 3]);
+  });
+});
+
+describe("StartsClient and the host its board comes from", () => {
+  it("names the old host until the new one has sent a board", async () => {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200, { silent: true });
+    hosts.push(second);
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts([
+      { host: "first", urls: [await first.start()] },
+      { host: "second", urls: [await second.start()] },
+    ]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    expect(client.servingHost()).toBe("first");
+    const gone = until(client, "the socket closes", () => !client.connected);
+    await first.stop();
+    await gone;
+    expect(client.servingHost(), "between sockets the board is still the first's").toBe("first");
+    await until(client, "the second host's socket opens", () => client.connected);
+    expect(client.servingHost()).toBe("first");
+  });
+});
+
+describe("StartsClient, a move the new host has not caught up with", () => {
+  it("names the old host while the board is held for the new one's answer", async () => {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200);
+    hosts.push(second);
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts([
+      { host: "first", urls: [await first.start()] },
+      { host: "second", urls: [await second.start()] },
+    ]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    client.sendMode("ping");
+    await until(client, "the viewer's mode", () => client.state.mode === "ping");
+    const seen: [boolean, string | null][] = [];
+    client.subscribeHud(() => seen.push([client.state.holdIdentity !== null, client.servingHost()]));
+    await first.stop();
+    await until(client, "the second host's board", () => client.servingHost() === "second");
+    expect(seen.some(([held]) => held), "the move held the board").toBe(true);
+    expect(seen.filter(([held, host]) => held && host !== "first")).toEqual([]);
+    expect(client.state.holdIdentity).toBeNull();
+    expect(client.state.mode).toBe("ping");
   });
 });

@@ -44,6 +44,7 @@ import { McField } from "./minecraft-field.ts";
 import { McSweep } from "./minecraft-sweep.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { ExplainerContext } from "./ExplainerButton.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
@@ -391,7 +392,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
       });
       stage3d.current = st;
       setRenderer(st === null ? "flat" : "3d");
-      if (st !== null) setLost(false);
+      if (st === null) return;
+      // from now on, through a lost context too: a socket opened then is still open when the view is back
+      tiles.blocks = true;
+      setLost(false);
     };
     start();
     const restored = () => {
@@ -678,7 +682,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           st.frame(localNow(), {
             stage: area,
             dpr,
-            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
+            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, opened: c.opened, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
             reducedMotion,
             labels: (tid) => canvases.current.get(tid),
             flights: flightsRef.current,
@@ -810,6 +814,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
             {h?.join ? <Join join={h.join} /> : null}
           </div>
         </header>
+        <MachineLine client={client} mode="minecraft" />
         {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
         {view.banner ? (
           <p className="win-banner" role="status" data-testid="mc-banner">

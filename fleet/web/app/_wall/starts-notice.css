@@ -1,0 +1,4 @@
+/* Starts, while the shared GPU host serves it (StartsNotice.tsx). */
+.starts-shared { margin: 0; padding: 0 24px 6px; font-size: 14px; line-height: 1.4; color: var(--text); }
+.starts-shared-short { display: block; font-size: 14px; color: var(--muted); }
+@media (max-width: 700px) { .starts-shared { padding-inline: 12px; } }

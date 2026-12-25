@@ -234,7 +234,8 @@ describe("starts binary protocol", () => {
       const f0 = renderSceneFrame(scene.id, 0);
       const f1 = renderSceneFrame(scene.id, 1);
       expect(f0.byteLength).toBe(BOARD_TILES * 4);
-      if (scene.fps > 0) {
+      // Full board is the one that changes every flap (starts-full.test.ts).
+      if (scene.fps > 0 && !scene.everyFlap) {
         const deltas = diffBoardFrames(f0, f1);
         expect(deltas.length).toBeGreaterThan(0);
         expect(deltas.length).toBeLessThan(BOARD_TILES);

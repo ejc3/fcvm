@@ -28,6 +28,7 @@ import {
 } from "./protocol.ts";
 import type { Family, FamilyVia } from "./net.ts";
 import type { LagStats } from "./lag.ts";
+import { machinesReceived, NO_MACHINES, type MachinesState } from "./machine.ts";
 
 export interface PendingIntent {
   intent: IntentMsg;
@@ -248,6 +249,8 @@ export interface ClientState {
   lastProtocolError: string | null;
   /** Minecraft mode: each host's last status rows (by the host's key), with when they arrived (local ms). */
   minecraftStatus: Record<string, MinecraftStatusMsg & { at: number }>;
+  /** The hosts the fleet runs on, from `machines` messages, with their recent CPU use. */
+  machines: MachinesState;
   /** The last message the coordinator sent as {type:"error"}. */
   serverError: string | null;
   /** This connection's viewer id, once the coordinator says it. */
@@ -332,6 +335,7 @@ export function initialState(): ClientState {
     lastInputLatencyMs: null,
     protocolErrors: 0,
     minecraftStatus: {},
+    machines: NO_MACHINES,
     lastProtocolError: null,
     serverError: null,
     you: null,
@@ -537,6 +541,8 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
       switch (msg.type) {
         case "clock":
           return { ...s, clock: clockReceived(s.clock, msg.server_unix_ms, e.at, msg.client_unix_ms) };
+        case "machines":
+          return { ...s, machines: machinesReceived(s.machines, msg.hosts) };
         case "minecraft_status":
           return { ...s, minecraftStatus: { ...s.minecraftStatus, [msg.host]: { ...msg, at: e.at } } };
         case "error":

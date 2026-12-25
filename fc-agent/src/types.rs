@@ -175,6 +175,10 @@ pub struct LatestMetadata {
     /// own scrub (`gpu::bring_up`). Absent means scrub.
     #[serde(rename = "gpus-host-scrubbed", default)]
     pub gpus_host_scrubbed: bool,
+    /// The host saw every GPU in `gpus` reset since its last VM, so a GPU that reports its
+    /// memory clear finished holds nothing of that VM's (`gpu::bring_up`). Absent means scrub.
+    #[serde(rename = "gpus-reset-confirmed", default)]
+    pub gpus_reset_confirmed: bool,
     /// Transparent huge page mode for this clone (`--guest-thp`), applied before
     /// the restore is acknowledged; `default` is the kernel's boot-time mode.
     #[serde(rename = "transparent-hugepage", default)]
@@ -197,6 +201,18 @@ pub struct LatestMetadata {
     /// The restoring host's identity, which replaces the preparing host's.
     #[serde(flatten)]
     pub identity: RestoreIdentity,
+}
+
+impl LatestMetadata {
+    /// What the host says of the GPUs' memory, for `gpu::attach`.
+    pub fn gpus_host_word(&self) -> crate::gpu::HostWord {
+        use crate::gpu::HostWord;
+        match (self.gpus_host_scrubbed, self.gpus_reset_confirmed) {
+            (true, _) => HostWord::Scrubbed,
+            (false, true) => HostWord::Reset,
+            (false, false) => HostWord::Nothing,
+        }
+    }
 }
 
 /// What a restored guest takes from the host that restores it rather than the
@@ -263,7 +279,7 @@ mod tests {
         assert_eq!(read.gateway_through_egress_proxy, Some(true));
         assert_eq!(read.restore_hook.as_deref(), Some("true"));
         assert_eq!(read.gpus, ["0000:01:00.0"]);
-        assert!(read.gpus_host_scrubbed && read.agent_log);
+        assert!(read.gpus_host_scrubbed && read.gpus_reset_confirmed && read.agent_log);
         let identity = read.identity;
         assert_eq!(identity.host_ipv6.as_deref(), Some("2001:db8:b::1"));
         let dns = identity.dns.unwrap();
@@ -547,6 +563,14 @@ mod tests {
         )
         .unwrap();
         assert!(vouched.gpus_host_scrubbed);
+        use crate::gpu::HostWord;
+        assert_eq!(plain.gpus_host_word(), HostWord::Nothing);
+        assert_eq!(vouched.gpus_host_word(), HostWord::Scrubbed);
+        let reset: LatestMetadata = serde_json::from_str(
+            r#"{"host-time-ns": "1", "restore-epoch": "e", "gpus": ["0000:01:00.0"], "gpus-reset-confirmed": true}"#,
+        )
+        .unwrap();
+        assert_eq!(reset.gpus_host_word(), HostWord::Reset);
     }
 
     #[test]

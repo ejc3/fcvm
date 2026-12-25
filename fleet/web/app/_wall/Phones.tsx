@@ -36,6 +36,7 @@ import type { MirrorIn, MirrorOut, MirrorStatsMsg } from "./mirror/mirror-msgs.t
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { Timeline } from "./FocusPanel.tsx";
@@ -639,6 +640,7 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
             ) : null}
           </div>
         </header>
+        <MachineLine client={client} mode="phones" />
         {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
         {view.banner ? (
           <p className="phones-banner" role="status" data-testid="phones-banner">
