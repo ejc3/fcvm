@@ -942,8 +942,8 @@ test("aggregated is the default: no seam, and tile state drawn exactly as in dir
 
 test("over the bandwidth budget, every direct tile asks for q=lo", async ({ page }) => {
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
-  // Under what 15 streams cost at std's floor (9 Mbit/s), whatever the screen.
-  await page.goto("/?debug=1&budget=5");
+  // Under what 15 streams cost at mid's floor (4.5 Mbit/s), whatever the screen.
+  await page.goto("/?debug=1&budget=4");
   await page.waitForFunction(() => window.__fleet !== undefined && window.__fleet.view().plan.direct.length > 0);
   const urls = await page.evaluate(() => window.__fleet!.view().plan.direct.map((d) => d.url!));
   // All of them, so no lo tile sits beside a std one.

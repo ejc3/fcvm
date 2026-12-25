@@ -27,8 +27,11 @@ import { BANDWIDTH_BUDGET_BPS } from "./bandwidth.ts";
 
 /** The budget's rungs, bits per second. The first is the wall's fixed budget. */
 export const LINK_RUNGS_BPS = [BANDWIDTH_BUDGET_BPS, 160_000_000, 320_000_000] as const;
-/** The rungs under it, for a link that does not carry the fixed budget. */
-export const LOW_RUNGS_BPS = [10_000_000, 20_000_000, 40_000_000] as const;
+/**
+ * The rungs under it, for a link that does not carry the fixed budget. The highest is what the
+ * 16-tile wall needs at lo (43 Mbit/s) with room: a link that carries lo but not mid keeps its heights.
+ */
+export const LOW_RUNGS_BPS = [10_000_000, 20_000_000, 40_000_000, 56_000_000] as const;
 const RUNGS: readonly number[] = [...LOW_RUNGS_BPS, ...LINK_RUNGS_BPS];
 /** The index of the wall's fixed budget. */
 const FIXED = LOW_RUNGS_BPS.length;

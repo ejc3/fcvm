@@ -118,9 +118,9 @@ describe("LinkBudget on a link that does not carry the fixed budget", () => {
     const b = new LinkBudget();
     b.observe(wall(0, 9, 0));
     expect(b.observe(wall(500, 9, 1))).toBe(BANDWIDTH_BUDGET_BPS);
-    expect(b.observe(wall(3000, 9, 2))).toBe(LOW_RUNGS_BPS[2]);
+    expect(b.observe(wall(3000, 9, 2))).toBe(LOW_RUNGS_BPS.at(-1));
     // on time from there on, it comes back once the hold is over
-    for (let at = 3500; at < 3000 + HOLD_MS; at += 500) expect(b.observe(wall(at, 9, 2))).toBe(LOW_RUNGS_BPS[2]);
+    for (let at = 3500; at < 3000 + HOLD_MS; at += 500) expect(b.observe(wall(at, 9, 2))).toBe(LOW_RUNGS_BPS.at(-1));
     expect(b.observe(wall(3000 + HOLD_MS, 9, 2))).toBe(BANDWIDTH_BUDGET_BPS);
   });
 
@@ -136,14 +136,15 @@ describe("LinkBudget on a link that does not carry the fixed budget", () => {
     for (let i = 1; i < 20; i++) expect(late.observe(wall(i * 500, 0, 0, 480, 0.5))).toBe(BANDWIDTH_BUDGET_BPS);
   });
 
-  it("has rungs the wall can use: the owner's 16 tiles get smaller on each one down", () => {
+  it("has rungs the wall can use: the owner's 16 tiles keep their height at lo on the first one down, and get smaller on each after it", () => {
     const aspect = 16 / 9;
     const asks = Array.from({ length: 16 }, (_, k) => {
       const rect = { x: (k % 4) / 4, y: Math.floor(k / 4) / 4, w: 0.25, h: 0.25 };
       return { id: `t${k}`, rect, height: streamHeightFor(1946 / 4, tileAspectOf(rect, aspect)), keep: false };
     });
     const at = (bps: number) => fitBandwidth(asks, aspect, bps);
-    expect([BANDWIDTH_BUDGET_BPS, ...[...LOW_RUNGS_BPS].reverse()].map((bps) => at(bps).heights.get("t0"))).toEqual([432, 360, 270, 180]);
+    const asked = [BANDWIDTH_BUDGET_BPS, ...[...LOW_RUNGS_BPS].reverse()].map((bps) => [at(bps).quality.get("t0"), at(bps).heights.get("t0")]);
+    expect(asked).toEqual([["mid", 432], ["lo", 432], ["lo", 360], ["lo", 270], ["lo", 180]]);
     for (const bps of LOW_RUNGS_BPS) expect(at(bps).bps).toBeLessThanOrEqual(bps);
   });
 });

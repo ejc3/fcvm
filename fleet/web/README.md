@@ -601,7 +601,7 @@ median tile's arrival time 150 ms over its own lowest) or a quarter of the tiles
 two reports in a row step it back down and hold that rung off for 60 s, doubling to 10
 minutes. A browser that asks to save data keeps 80 Mbit/s. A link that does not carry 80
 Mbit/s makes the renderers drop the streams' queues and restart them at a keyframe. When more
-than half of the streams restart twice within 10 s the budget steps down to 40, 20 and 10
+than half of the streams restart twice within 10 s the budget steps down to 56, 40, 20 and 10
 Mbit/s, one step at a time, and comes back up the same way. With a tile opened, the tiles
 still on screen around it keep their wall height at `q=lo`, the ones the zoom pushed off
 screen keep streaming at the smallest height (72) so closing it is instant, and the opened
