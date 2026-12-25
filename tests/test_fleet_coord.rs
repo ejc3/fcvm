@@ -8184,9 +8184,15 @@ async fn a_claims_watcher_stays_with_its_own_session() {
 struct CoordProcess {
     child: tokio::process::Child,
     url: String,
+    /// Its stderr, the agent commands' included, until the last writer closes it.
+    stderr: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
 async fn coord_process(state: &std::path::Path) -> CoordProcess {
+    coord_process_with(state, &[]).await
+}
+
+async fn coord_process_with(state: &std::path::Path, extra: &[&str]) -> CoordProcess {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
     // Nothing from the shell that runs the test: an operator's FLEET_* or AWS settings would
@@ -8211,14 +8217,17 @@ async fn coord_process(state: &std::path::Path) -> CoordProcess {
     .stderr(std::process::Stdio::piped())
     .kill_on_drop(true);
     arm_test_pdeathsig(&mut cmd);
+    cmd.args(extra);
     let mut child = cmd.spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
+    let (line_tx, stderr) = tokio::sync::mpsc::unbounded_channel();
     // Read stderr to its end, so the process never blocks on a full pipe.
     tokio::spawn(async move {
         let mut addr_tx = Some(addr_tx);
         while let Ok(Some(l)) = lines.next_line().await {
             eprintln!("coord: {l}");
+            let _ = line_tx.send(l.clone());
             if let Some(a) = l.strip_prefix("fleet coordinator listening on ") {
                 if let Some(t) = addr_tx.take() {
                     let _ = t.send(a.trim().to_string());
@@ -8233,7 +8242,76 @@ async fn coord_process(state: &std::path::Path) -> CoordProcess {
     CoordProcess {
         child,
         url: format!("ws://{addr}/live"),
+        stderr,
     }
+}
+
+/// SIGTERM to a coordinator process stops its agent commands before it exits (#3002): it
+/// closes an agent's input, waits for the agent's cleanup and logs its exit. The agent holds
+/// its cleanup until the test has seen the input end, so a coordinator that does not wait
+/// cannot log that exit.
+#[tokio::test]
+async fn a_coordinator_process_stops_its_agent_commands_on_sigterm() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("agent.sh");
+    std::fs::write(
+        &script,
+        "echo agent-up >&2\ncat >/dev/null\necho agent-input-ended >&2\n\
+         read go < \"$1/gate\"\n: > \"$1/cleaned\"\n",
+    )
+    .unwrap();
+    let gate = dir.path().join("gate");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    // Opened for both directions, so that neither this open nor the write blocks.
+    let mut gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
+    let agent = format!("sh {} {}", script.display(), dir.path().display());
+    let mut coord =
+        coord_process_with(&dir.path().join("fleet.json"), &["--agent-cmd", &agent]).await;
+    // A viewer's first snapshot: the coordinator is serving, so its signal handlers are set.
+    let mut viewer = Viewer::connect(&coord.url).await;
+    viewer.until_within(|_| true).await;
+
+    async fn line(coord: &mut CoordProcess, wanted: &str) {
+        let read = async {
+            while let Some(l) = coord.stderr.recv().await {
+                if l == wanted {
+                    return;
+                }
+            }
+            panic!("the coordinator's stderr closed with no line {wanted:?}");
+        };
+        tokio::time::timeout(Duration::from_secs(120), read)
+            .await
+            .unwrap_or_else(|_| panic!("no line {wanted:?} in 120 s"));
+    }
+    line(&mut coord, "agent-up").await;
+    let pid = nix::unistd::Pid::from_raw(coord.child.id().unwrap() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    line(&mut coord, "agent-input-ended").await;
+    gate.write_all(b"go\n").unwrap();
+
+    let ended = async {
+        let status = coord.child.wait().await.unwrap();
+        let mut rest = Vec::new();
+        while let Some(l) = coord.stderr.recv().await {
+            rest.push(l);
+        }
+        (status, rest)
+    };
+    let (status, rest) = tokio::time::timeout(Duration::from_secs(120), ended)
+        .await
+        .expect("the coordinator exits");
+    assert!(status.success(), "{status}");
+    assert!(
+        rest.iter().any(|l| l.contains("agent exited")),
+        "the coordinator exited without waiting for its agent command"
+    );
+    assert!(dir.path().join("cleaned").exists(), "the agent was killed");
 }
 
 /// An agent on the coordinator's `/agent` socket with two GPUs: with one tile on the wall, the
