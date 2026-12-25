@@ -600,7 +600,11 @@ pub fn sleep_stages(log: &str) -> BTreeMap<String, f64> {
                 ("disk_ms", "disk_ms"),
             ]
         } else if line.contains("snapshot created successfully") {
-            &[("stage_ms", "stage_ms"), ("publish_ms", "publish_ms")]
+            &[
+                ("stage_ms", "stage_ms"),
+                ("memory_ms", "memory_ms"),
+                ("publish_ms", "publish_ms"),
+            ]
         } else if line.contains("stopped the VM after its snapshot") {
             &[("stop_ms", "stop_ms")]
         } else if line.contains("diff written in place") || line.contains("memory file written") {
@@ -2755,10 +2759,11 @@ mod tests {
     fn sleep_stages_reads_the_boundary_and_the_stop() {
         let log = "2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot boundary timings snapshot=potato-3 prepare_ms=20.1 pause_ms=0.3 save_ms=61.5 disk_ms=40.2 resume_ms=0\n\
                    2026-11-05T04:00:00Z  INFO fcvm::commands::common: diff written in place, building atomic update snapshot=potato-3 written_bytes=20971520 ranges=2\n\
-                   2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot created successfully snapshot=potato-3 snapshot_type=\"Diff\" disk=/s/potato-3/disk/disk.raw stage_ms=412.5 publish_ms=7218.3\n\
+                   2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot created successfully snapshot=potato-3 snapshot_type=\"Diff\" disk=/s/potato-3/disk/disk.raw stage_ms=412.5 memory_ms=6.4 publish_ms=7218.3\n\
                    2026-11-05T04:00:00Z  INFO fcvm::commands::snapshot: stopped the VM after its snapshot pid=7 stop_ms=96.4 killed=false\n";
         let s = sleep_stages(log);
         assert_eq!(s["stage_ms"], 412.5);
+        assert_eq!(s["memory_ms"], 6.4);
         assert_eq!(s["publish_ms"], 7218.3);
         assert_eq!(s["prepare_ms"], 20.1);
         assert_eq!(s["save_ms"], 61.5);

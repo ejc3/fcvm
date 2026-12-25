@@ -87,7 +87,7 @@ def parse_create(path):
     _, sl = first(ls, "stopped the VM after its snapshot")
     _, bl = first(ls, "snapshot boundary timings")
     out = {"create_kind": "in_place" if ol else "diff" if kl else "full", "diff_written_bytes": field(dl or ol, "written_bytes"),
-           "stop_ms": field(sl, "stop_ms")}
+           "stop_ms": field(sl, "stop_ms"), "memory_ms": field(first(ls, "snapshot created successfully")[1], "memory_ms")}
     for k in ("prepare_ms", "pause_ms", "save_ms", "disk_ms", "resume_ms"):
         out["boundary_" + k] = field(bl, k)
     if None not in (t0, tp, td, tr, tf):
