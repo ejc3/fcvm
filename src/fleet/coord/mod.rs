@@ -1259,8 +1259,9 @@ impl Handle {
 
 /// Notices of hosts that drain or are to be replaced, each sent once to every host launcher
 /// (one per host group) on a channel that keeps every notice until the launcher reads it. A
-/// watch of the draining hosts would lose a notice whose host left the state (its agent disconnected)
-/// before the launcher looked. A launcher keeps only the notices of its own instances.
+/// watch of the draining hosts would lose a notice whose host left the state (its agent
+/// disconnected) before the launcher looked. A launcher keeps only the notices of its own
+/// instances.
 #[derive(Default)]
 pub struct DrainNotices {
     tx: Vec<mpsc::UnboundedSender<hosts::HostNotice>>,
