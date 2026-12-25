@@ -941,19 +941,21 @@ pub fn read_world(
     let world = shared.read();
     let mut g = Grid::new(region);
     let mut names: std::collections::BTreeMap<&'static str, u32> = Default::default();
-    // What the map held: a column whose top block has not changed keeps its ground.
+    // What the map held: a column whose top block has not changed keeps its ground, and one whose
+    // chunk the bots have all walked away from keeps what was last read of it.
     let prev = tile.grid.read().clone().filter(|p| p.region == region);
     for j in 0..region.h as i32 {
         let fresh = j as u64 % GROUND_REFRESH == tick % GROUND_REFRESH;
         for i in 0..region.w as i32 {
             let at = (j * region.w as i32 + i) as usize;
-            let was = prev
-                .as_ref()
-                .filter(|_| !fresh)
-                .map(|p| (p.cells[at], p.ground[at]));
-            if let Some((top, ground, name, _)) = column(&world, region.x0 + i, region.z0 + j, was)
-            {
+            let was = prev.as_ref().map(|p| (p.cells[at], p.ground[at]));
+            let same = was.filter(|_| !fresh);
+            let read = column(&world, region.x0 + i, region.z0 + j, same);
+            if let Some((_, _, name, _)) = read {
                 *names.entry(name).or_default() += 1;
+            }
+            let read = read.map(|(top, ground, ..)| (top, ground));
+            if let Some((top, ground)) = read.or(was.filter(|w| w.0 != Cell::default())) {
                 g.cells[at] = top;
                 g.ground[at] = ground;
                 g.known += 1;
@@ -1219,6 +1221,79 @@ mod tests {
         g
     }
 
+    /// The bots walk away from a chunk and the client lets it go: the map keeps it as it was, for
+    /// the sockets open and for one that joins, and says what changed there once it is back.
+    #[test]
+    fn a_chunk_the_bots_walked_away_from_stays_in_the_map_until_it_is_read_again() {
+        use crate::blocks::tests::decode;
+        let region = Region {
+            x0: 0,
+            z0: 0,
+            w: 16,
+            h: 16,
+        };
+        let tile = Tile::new(crate::tile::Cfg {
+            bots: 0,
+            server: "127.0.0.1:1".into(),
+            region_side: 16,
+            bot_prefix: "b".into(),
+        });
+        let mut rx = tile.tx.subscribe();
+        let deep = || {
+            let (world, chunk) = grove();
+            for i in 0..256 {
+                for y in 62..64 {
+                    world
+                        .set_block_state(BlockPos::new(i % 16, y, i / 16), BlockKind::Stone.into());
+                }
+            }
+            (world, chunk)
+        };
+        let (world, chunk) = deep();
+        // the same chunk again, for when the server sends it once more
+        let (_, again) = deep();
+        let saved = Arc::try_unwrap(again).ok().unwrap().into_inner();
+        let shared = Arc::new(parking_lot::RwLock::new(world));
+        read_world(&tile, &shared, region, 0);
+        tile.blocks.lock().join();
+        let runs = |map: &serde_json::Value| decode(map["blocks"].as_str().unwrap(), 256);
+        let (map, _) = tile.map_message(true).unwrap();
+        let held = runs(&map);
+        let known = tile.grid.read().clone().unwrap();
+        assert_eq!(known.known, 256);
+        while rx.try_recv().is_ok() {}
+        drop(chunk);
+        // every row of the region is read for its blocks again in 64 reads
+        for tick in 1..=64 {
+            read_world(&tile, &shared, region, tick);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing changed, so nothing is sent"
+        );
+        assert_eq!(tile.grid.read().clone().unwrap(), known);
+        // leaves, the air under them and the ground
+        let (map, _) = tile.map_message(true).unwrap();
+        assert!(runs(&map) == held);
+        // it is back, with a block dug meanwhile
+        let _back = shared
+            .write()
+            .chunks
+            .upsert(azalea::core::position::ChunkPos::new(0, 0), saved);
+        shared
+            .read()
+            .set_block_state(BlockPos::new(3, 70, 2), BlockKind::Air.into());
+        read_world(&tile, &shared, region, 65);
+        let crate::tile::Told::Change { tops, runs } = rx.try_recv().unwrap() else {
+            panic!("a change");
+        };
+        for (told, field) in [(tops, "cells"), (runs, "blocks")] {
+            let v: serde_json::Value = serde_json::from_str(&told.unwrap()).unwrap();
+            assert_eq!(v[field].as_array().unwrap().len(), 1, "{v}");
+            assert_eq!(v[field][0][0], 2 * 16 + 3);
+        }
+    }
+
     /// A bot's own view of the world, standing wherever it needs to.
     struct There<'a>(&'a azalea::world::World);
 
@@ -1279,13 +1354,15 @@ mod tests {
             h: SIDE as u32,
         };
         let whole = |g: &Grid| {
-            let all = Blocks::default().whole(&world, region, |i| g.top(i));
+            let all = Blocks::default().whole(&world, region, |i| g.top(i), |_| vec![]);
             decode(&all.unwrap(), region.len())
         };
         let mut grid = read_map(&world, region);
         let mut blocks = Blocks::default();
         blocks.join();
-        let first = blocks.whole(&world, region, |i| grid.top(i)).unwrap();
+        let first = blocks
+            .whole(&world, region, |i| grid.top(i), |_| vec![])
+            .unwrap();
         let mut page = decode(&first, region.len());
         // the first reads look at every column, and this tick's at no row of the region
         for _ in 0..2 {

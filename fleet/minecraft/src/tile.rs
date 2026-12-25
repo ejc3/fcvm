@@ -1,7 +1,7 @@
 //! What a tile's parts share: the scene the agent set, the take-over, the bots' handles, the map
 //! and the status the page is sent, and the times the agent reads from `/health`.
 
-use crate::blocks::{Blocks, Changed};
+use crate::blocks::{self, Blocks, Changed};
 use crate::drive::Drive;
 use crate::map::{self, Grid, Region};
 use crate::tps::Tps;
@@ -112,7 +112,8 @@ fn whole(
     blocks: &mut Blocks,
     seq: u64,
 ) -> (serde_json::Value, bool) {
-    match blocks.whole(world, g.region, |i| g.top(i)) {
+    let known = |i: usize| blocks::known(g.cells[i], g.ground[i]);
+    match blocks.whole(world, g.region, |i| g.top(i), known) {
         Some(runs) => (g.blocks_message(seq, &runs), true),
         None => (g.map_message(seq), false),
     }

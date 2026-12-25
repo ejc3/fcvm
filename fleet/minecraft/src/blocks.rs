@@ -8,7 +8,7 @@
 //! a cliff, a doorway in a tower and the room behind it are all there. The page takes the lowest
 //! block for everything under it.
 
-use crate::map::Region;
+use crate::map::{Cell, Region};
 use crate::palette::{self, MATERIALS};
 use azalea::BlockPos;
 use azalea::block::BlockState;
@@ -251,6 +251,28 @@ fn runs(at: &dyn Fn(i32) -> Option<u8>, top: i32, floor: i32) -> Vec<u8> {
     out
 }
 
+/// A column's runs as far as the map knows them, for one whose chunk is not loaded: its top block
+/// (all of the way down where it is water), and its ground.
+pub fn known(top: Cell, ground: Cell) -> Vec<u8> {
+    if top == Cell::default() {
+        return vec![];
+    }
+    let code = |c: Cell| c.material + 1;
+    let mut out = vec![code(top), 1];
+    let gap = top.height.saturating_sub(ground.height).saturating_sub(1);
+    if top == ground {
+        out[1] = COVER as u8;
+        return out;
+    }
+    if top.material == palette::index("water") {
+        out[1] += gap;
+    } else if gap > 0 {
+        out.extend([AIR, gap]);
+    }
+    out.extend([code(ground), COVER as u8]);
+    out
+}
+
 fn hash(runs: &[u8]) -> u64 {
     runs.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3)
@@ -299,21 +321,17 @@ impl Watch {
             .map(move |(x, z)| (z * w + x) as usize)
     }
 
-    /// Column `i`'s runs, from the top block the map has for it (`top`, as `y`).
-    fn runs(&self, r: &Reader, i: usize, top: Option<i32>) -> Vec<u8> {
-        let (Some(top), (x, z)) = (top, self.place(i)) else {
-            return vec![];
-        };
+    /// Column `i`'s runs, from the top block the map has for it (`top`, as `y`); `None` when its
+    /// chunk is not loaded.
+    fn runs(&self, r: &Reader, i: usize, top: Option<i32>) -> Option<Vec<u8>> {
+        let (top, (x, z)) = (top?, self.place(i));
         let floor = self.round(i).map(|j| self.floors[j]).min().unwrap_or(top);
         r.column(x, z, |at| runs(at, top, floor.min(self.floors[i])))
-            .unwrap_or_default()
     }
 
-    fn floor(&self, r: &Reader, i: usize, top: Option<i32>) -> i32 {
-        let (Some(top), (x, z)) = (top, self.place(i)) else {
-            return i32::MAX;
-        };
-        r.column(x, z, |at| surface(at, top)).unwrap_or(i32::MAX)
+    fn floor(&self, r: &Reader, i: usize, top: Option<i32>) -> Option<i32> {
+        let (top, (x, z)) = (top?, self.place(i));
+        r.column(x, z, |at| surface(at, top))
     }
 }
 
@@ -357,12 +375,13 @@ impl Blocks {
 
     /// Every column's runs, for a socket that has just joined or fell behind, as a `map` carries
     /// them; `None` for a world too large to send. `top` is the y of a column's top block, `None`
-    /// for one not read yet.
+    /// for one not read yet, and `known` the runs of one whose chunk is not loaded.
     pub fn whole(
         &mut self,
         world: &World,
         region: Region,
         top: impl Fn(usize) -> Option<i32>,
+        known: impl Fn(usize) -> Vec<u8>,
     ) -> Option<String> {
         let r = Reader::new(world);
         let mut w = Watch {
@@ -372,8 +391,12 @@ impl Blocks {
             touched: HashMap::new(),
             fresh: 2,
         };
-        w.floors = (0..region.len()).map(|i| w.floor(&r, i, top(i))).collect();
-        let all: Vec<Vec<u8>> = (0..region.len()).map(|i| w.runs(&r, i, top(i))).collect();
+        w.floors = (0..region.len())
+            .map(|i| w.floor(&r, i, top(i)).unwrap_or(i32::MAX))
+            .collect();
+        let all: Vec<Vec<u8>> = (0..region.len())
+            .map(|i| w.runs(&r, i, top(i)).unwrap_or_else(|| known(i)))
+            .collect();
         match &mut self.watch {
             // The sockets already open count from what they were sent, not from this one's map.
             // Where the two differ the column goes to them all at the next read, though it be
@@ -397,7 +420,7 @@ impl Blocks {
 
     /// The columns whose runs changed since they were last sent. Read again are `moved` (their
     /// top blocks changed), those the server gave a block of, and with `tick`, on a map read, a
-    /// row in [`REFRESH`].
+    /// row in [`REFRESH`]. A column whose chunk is not loaded stays as it was sent.
     pub fn changes(
         &mut self,
         world: &World,
@@ -430,15 +453,18 @@ impl Blocks {
         let r = Reader::new(world);
         let mut again = look.clone();
         for &i in &look {
-            let floor = w.floor(&r, i, top(i));
-            if floor != w.floors[i] {
+            if let Some(floor) = w.floor(&r, i, top(i))
+                && floor != w.floors[i]
+            {
                 w.floors[i] = floor;
                 again.extend(w.round(i));
             }
         }
         let mut out = vec![];
         for i in again {
-            let runs = w.runs(&r, i, top(i));
+            let Some(runs) = w.runs(&r, i, top(i)) else {
+                continue;
+            };
             let h = Some(hash(&runs));
             if h != w.sent[i] {
                 w.sent[i] = h;
@@ -652,7 +678,7 @@ pub mod tests {
         }
         let mut b = Blocks::default();
         b.join();
-        let all = b.whole(&world, REGION, top(&world)).unwrap();
+        let all = b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         let wall = [("brick", 1), ("planks", 1), ("door", 2), ("stone", 3)];
         assert_eq!(read(&all, 4, 4), list(&wall));
         let room = [("brick", 1), ("air", 2), ("workbench", 1), ("stone", 3)];
@@ -662,7 +688,7 @@ pub mod tests {
         for y in 65..=80 {
             put_block(&world, 10, y, 10, BlockKind::RedWool);
         }
-        let all = b.whole(&world, REGION, top(&world)).unwrap();
+        let all = b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         assert_eq!(read(&all, 10, 10), list(&[("red", 16), ("stone", 3)]));
     }
 
@@ -678,12 +704,12 @@ pub mod tests {
             put_block(&world, 3, y, 3, kind);
         }
         let mut b = Blocks::default();
-        let all = b.whole(&world, REGION, top(&world)).unwrap();
+        let all = b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         assert_eq!(read(&all, 3, 3).len(), MAX_RUNS);
         for y in 65..=200 {
             put_block(&world, 3, y, 3, BlockKind::Glass);
         }
-        let all = b.whole(&world, REGION, top(&world)).unwrap();
+        let all = b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         assert_eq!(read(&all, 3, 3), list(&[("glass", MAX_DEPTH as u8)]));
         // every column different, and long
         let odd: Vec<Vec<u8>> = (0..=255u8)
@@ -701,14 +727,14 @@ pub mod tests {
         let (world, _hold) = stone();
         let mut b = Blocks::default();
         b.join();
-        let old = b.whole(&world, REGION, top(&world)).unwrap();
+        let old = b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         for _ in 0..2 {
             assert!(b.changes(&world, [], Some(63), top(&world)).is_empty());
         }
         let before = |_| Some(64);
         put_block(&world, 8, 64, 8, BlockKind::Air);
         b.join();
-        let new = b.whole(&world, REGION, before).unwrap();
+        let new = b.whole(&world, REGION, before, |_| vec![]).unwrap();
         assert_eq!(read(&old, 8, 8), list(&[("stone", 3)]));
         assert_eq!(read(&new, 8, 8), list(&[("air", 1), ("stone", 3)]));
         // the next read: the map has the column's new top
@@ -718,7 +744,7 @@ pub mod tests {
                 page[i as usize] = runs.clone();
             }
         }
-        let after = Blocks::default().whole(&world, REGION, top(&world));
+        let after = Blocks::default().whole(&world, REGION, top(&world), |_| vec![]);
         let after = decode(&after.unwrap(), REGION.len());
         for (page, who) in pages.iter().zip(["watched before", "joined between"]) {
             assert_eq!(page[8 * 16 + 8], after[8 * 16 + 8], "{who}");
@@ -738,7 +764,7 @@ pub mod tests {
         assert!(b.changes(&world, [], Some(5), top(&world)).is_empty());
         assert!(b.watch.is_none());
         b.join();
-        b.whole(&world, REGION, top(&world)).unwrap();
+        b.whole(&world, REGION, top(&world), |_| vec![]).unwrap();
         // what was said before anyone listened is looked for on the first two reads
         put_block(&world, 9, 65, 9, BlockKind::Furnace);
         let c = b.changes(&world, [], Some(5), top(&world));
