@@ -1899,6 +1899,8 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         host, port = endpoint(url, mode, family, half)
         probe.step = "connect"
         socket_url = url if mode in ("minecraft", "starts", "pages") else url + "?h=180"
+        if mode == "wall":
+            socket_url += "&q=mid"  # What the page asks for on a large screen. The other modes' stay std.
         open_tls = opener(family, resolvers)
         connection = Socket(socket_url, opener=open_tls)
         try:

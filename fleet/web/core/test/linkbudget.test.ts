@@ -175,6 +175,14 @@ describe("LinkBudget for the phones", () => {
     }
   });
 
+  it("reaches std in three steps with four phones: every step changes what they ask for", () => {
+    const b = new LinkBudget(PHONES_LINK);
+    const seen: number[] = [];
+    for (let at = 0; at <= 3 * PHONES_UP_AFTER_MS; at += 500) seen.push(b.observe(phones(at, [{}, {}, {}, {}])));
+    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, BANDWIDTH_BUDGET_BPS]);
+    expect(phonesQuality(4, b.budgetBps)).toBe("std");
+  });
+
   it("the recorded run of two phones at std over 28 Mbit/s puts them back at lo within two seconds", () => {
     const { b, at } = climbed(2);
     expect(phonesQuality(2, b.budgetBps)).toBe("std");
@@ -209,7 +217,7 @@ describe("LinkBudget for the phones", () => {
     const seen: number[] = [];
     replay(recorded("lo4"), 0, drawer, (t) => seen.push(b.observe(drawer.report(t, 4 * STD))));
     expect(Object.values(drawer.report(30_000).tiles).map((x) => x.restarts)).toEqual([0, 0, 0, 0]);
-    expect([...new Set(seen)]).toEqual([...LOW_RUNGS_BPS, BANDWIDTH_BUDGET_BPS]);
+    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, BANDWIDTH_BUDGET_BPS]);
   });
 
   it("over 28 Mbit/s two phones try std, are back at lo within two seconds, and try again ever more rarely", () => {

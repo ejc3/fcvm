@@ -32,11 +32,13 @@ export const LINK_RUNGS_BPS = [BANDWIDTH_BUDGET_BPS, 160_000_000, 320_000_000] a
  * 16-tile wall needs at lo (43 Mbit/s) with room: a link that carries lo but not mid keeps its heights.
  */
 export const LOW_RUNGS_BPS = [10_000_000, 20_000_000, 40_000_000, 56_000_000] as const;
-const RUNGS: readonly number[] = [...LOW_RUNGS_BPS, ...LINK_RUNGS_BPS];
-/** The index of the wall's fixed budget. */
-const FIXED = LOW_RUNGS_BPS.length;
+const WALL_RUNGS_BPS: readonly number[] = [...LOW_RUNGS_BPS, ...LINK_RUNGS_BPS];
+/** Without the wall's step between lo and mid: every count of phones asks the same at 56 as at 40 Mbit/s. */
+const PHONES_RUNGS_BPS = WALL_RUNGS_BPS.filter((bps) => bps !== 56_000_000);
 
 export interface LinkPolicy {
+  /** What the budget steps through, ascending. */
+  rungs: readonly number[];
   startBps: number;
   /** On time this long before trying the next rung. */
   upAfterMs: number;
@@ -54,8 +56,8 @@ export const UP_AFTER_MS = 10_000;
  * reach std, so they climb faster; a step the link does not carry costs the same either way.
  */
 export const PHONES_UP_AFTER_MS = 5_000;
-export const WALL_LINK: LinkPolicy = { startBps: BANDWIDTH_BUDGET_BPS, upAfterMs: UP_AFTER_MS, apart: false };
-export const PHONES_LINK: LinkPolicy = { startBps: LOW_RUNGS_BPS[0], upAfterMs: PHONES_UP_AFTER_MS, apart: true };
+export const WALL_LINK: LinkPolicy = { rungs: WALL_RUNGS_BPS, startBps: BANDWIDTH_BUDGET_BPS, upAfterMs: UP_AFTER_MS, apart: false };
+export const PHONES_LINK: LinkPolicy = { rungs: PHONES_RUNGS_BPS, startBps: LOW_RUNGS_BPS[0], upAfterMs: PHONES_UP_AFTER_MS, apart: true };
 /**
  * A stream restarted twice within this long is one the link does not carry. For the first
  * RESTART_WINDOW_MS on a new rung one restart is enough: a step that fails must end in a
@@ -109,6 +111,8 @@ export interface LinkReport {
 
 export class LinkBudget {
   private readonly policy: LinkPolicy;
+  /** The rung of the wall's fixed budget. */
+  private readonly fixed: number;
   /** Lateness steps the budget down above this rung, the one it started at. */
   private readonly start: number;
   private rung: number;
@@ -124,19 +128,20 @@ export class LinkBudget {
 
   constructor(policy: LinkPolicy = WALL_LINK) {
     this.policy = policy;
-    this.start = RUNGS.indexOf(policy.startBps);
+    this.fixed = policy.rungs.indexOf(BANDWIDTH_BUDGET_BPS);
+    this.start = policy.rungs.indexOf(policy.startBps);
     if (this.start < 0) throw new Error(`no rung of ${policy.startBps} bits per second`);
     this.rung = this.start;
   }
 
   get budgetBps(): number {
-    return RUNGS[this.rung]!;
+    return this.policy.rungs[this.rung]!;
   }
 
   /** The first rung that covers everything the page could ask for. */
   private enough(r: LinkReport): number {
-    const i = r.bestBps === undefined ? -1 : RUNGS.findIndex((bps) => bps >= r.bestBps!);
-    return i < 0 ? RUNGS.length - 1 : i;
+    const i = r.bestBps === undefined ? -1 : this.policy.rungs.findIndex((bps) => bps >= r.bestBps!);
+    return i < 0 ? this.policy.rungs.length - 1 : i;
   }
 
   private stepDown(r: LinkReport): void {
@@ -184,7 +189,7 @@ export class LinkBudget {
       this.late = 0;
       return this.budgetBps;
     }
-    if (this.restarting(r) && (this.policy.apart || this.rung <= FIXED)) {
+    if (this.restarting(r) && (this.policy.apart || this.rung <= this.fixed)) {
       this.stepDown(r);
       return this.budgetBps;
     }

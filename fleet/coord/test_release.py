@@ -798,6 +798,17 @@ class ViewerPathTests(unittest.TestCase):
                 self.assertGreaterEqual(p.detail["lumaSpread"], smoke.FLAT_SPREAD)
                 self.assertEqual(server.first, [{"admit": "v1.9.v-1.mac"}], "the token is the first message")
 
+    def test_a_tile_is_asked_for_the_quality_its_page_asks_for(self):
+        asked = []
+        class Refused:
+            def __init__(self, url, **kwargs):
+                asked.append(url.split("?", 1)[1])
+                raise OSError("the test ends here")
+        with patch.object(smoke, "Socket", Refused):
+            for mode in ("wall", "phones", "windows"):
+                self.probe(mode, self.tile(mode), ports={20208})
+        self.assertEqual(asked, ["h=180&q=mid", "h=180", "h=180"])
+
     def test_a_tile_with_no_url_in_the_family_fails(self):
         # Minecraft before #1833: view sockets on IPv6 names only.
         tile = {"id": "mc:1", "slot": "mc-1", "phase": "running",
