@@ -1821,6 +1821,34 @@ is measured on the host from completed renders. Screenshots and per-render event
 host to the page on the host's frame socket ("The frame socket", below); the coordinator carries
 the summary below.
 
+**The search.** A side takes each page's render time at one render in flight as its baseline.
+Then the renders in flight double (1, 2, 4, up to the side's most) until a level spikes: render
+time over 1.25 times the baseline, more than 0.15 of the time with a task waiting for a CPU, or
+a failed render. The first spike on a doubled step goes back to the last level that held and
+climbs from there by one; after going back, the dwell is measured once a render has ended at
+the new level, so the renders still over it do not count against it. A level that spikes on a
+step of one sends the side back to the level below, its limit (half the level on a failure),
+which it holds for five minutes before trying one more. A stop and a start, or a host started
+on another snapshot or engine build, searches from nothing.
+
+**After an overlay change** (set, transform, clear, expiry) each side renders every page it
+renders once, all at once up to its most in flight, so the tiles show the change soon. Those
+renders count toward nothing in the search. The side then goes on at its level, phase, limit,
+curve and hold. A page whose refresh render fails is
+left to the rotation. Another change starts another pass.
+
+A dwell is a sum over the time a side renders the pages as captured: its render times, its
+time, its CPU pressure and its completed renders add up over those stretches, and it ends and
+is judged as a dwell in one piece would be (every page has its renders, or 90 s). While a side's
+pages carry other content, a refresh pass runs, or the renders over a level drain, nothing is
+added and nothing is decided but a failed render, which still backs off. So a side raises no
+level and gets no curve point under an overlay, a set and a clear in turn only slow it down,
+and visitors who keep other content up without a break hold it where it is: a side that has no
+baseline yet stays at one in flight until they stop (an overlay goes two minutes after its last
+change). A side takes its baseline again, after the other side found its limit, once the pages
+have been plain for 90 s; an overlay that lands in that baseline sends the side straight back
+to its level, to hold, and the baseline is taken later.
+
 `state.renders` is absent while no host runs the mode. With one:
 
 | field | what |
@@ -1834,7 +1862,7 @@ the summary below.
 | `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's; absent while the last report says `serving: false` |
 | `overlay` | `{"text"?, "transform"?, "chromium_only", "until", "seq"}`: what viewers put on every page; absent with none |
 | `transforms` | `{"both": [...], "chromium_only": [...]}`: the names a viewer may pick from |
-| `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two changes from one viewer |
+| `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two texts or transforms from one viewer |
 
 The host is no host of the wall's: it is not in `fleet.hosts` (the hosts the phones, Windows
 and Minecraft pages count), it has no slot and no entry in `fleet.power.hosts`, and its spot
@@ -1851,8 +1879,11 @@ sides render different work, and a page compares nothing across them.
 | `renders_transform` | `{"name": "mirror"}` | one of `transforms`; any other name is refused |
 | `renders_clear` | `{}` | the text and the transform go; refused with nothing set |
 
-A change is refused with no host of the mode, within 30 s of the same client's last change, and
-within 10 s of anyone's (every change starts both sides' searches again). A change keeps the
+A text or a transform is refused with no host of the mode, within 30 s of the same client's last
+one, and within 10 s of anyone's (every change renders every page again on both sides). A clear
+is refused only with no host of the mode or nothing set: it waits out neither interval, and it
+does not count toward them, so it neither holds up the next change nor lets it in sooner. A
+change keeps the
 other part of the overlay and sets `until` to two minutes on, so an overlay goes two minutes
 after its last change, whoever made it. A change that arrives at `until` or after it starts
 from nothing. The overlay leaves `/live` and the hosts' order at the coordinator's next tick, up to
@@ -2152,11 +2183,36 @@ decide.
 
 `/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
-host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
+host has no admission key.
+
+The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
+2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
+on and `audio_sync` off, whatever the last viewer left. Its pixels are not cleared: what was there
+stays until the scene's VMs flip it. A page shows the same before its first keyframe.
+
+The host says when it did that: bit 4 (`0x10`) of the flags (byte 7) is set in the keyframe it
+sends a socket that found no other socket open, and in no other frame. A page that reconnects and
+reads the bit sends the choices it held before (`mode`, `scene`, `ram_disk`) again.
+Without the bit it takes the board as it finds it, the default board included, because others are
+watching it. A host from before the bit never sets it, and a page from before it ignores it.
+
+The rate is Ping's, so a probe of the rate selects Ping itself. When it is done, whether or not
+the rate passed, it puts back the `mode` and `scene` it found if the board is still in that Ping.
+
+A later list with no usable key (`POST /admit-keys`: `422`) changes
 nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo
 the last list that had a usable key, and posts one the demo refuses again after waits that double
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
+
+`audio_sync` is each socket's own wish (`{"type": "audio_sync", "enabled": true}`). The board's
+beat, flag bit 1, is on while any open socket wants it; a socket's wish ends with the socket. A
+page sends `false` when its viewer turns the music off or mutes it, and sends `true` again on a
+new socket while its viewer still wants the music.
+
+While the beat is on, a host holds each VM of the scenes with a song until the next beat (every
+500 ms) before it sends the VM its ping. Every `sync_reply` names those scenes, `"beat_scenes":
+[1, 2, 3]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
 
 #### Content of an admitted socket
 
@@ -2357,10 +2413,12 @@ counts as serving, so a rolling deploy in either order keeps a serving host's na
 coordinator built before the field ignores it.
 
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
-  now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
+  now; `phase` `starting` (no baseline at one in flight yet, or the pass after an overlay change,
+  when `in_flight` is the renders of the pass not yet ended, up to the side's most), `adding` or
+  `holding`;
   `backed_off`, the last step back (`from`, `cause` one of `render_time`, `cpu_pressure`,
-  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`
-  below the most the side may run, when the hold ends and the side probes the level above (Unix
+  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding` on the
+  captured pages below the most the side may run, when the hold ends and the side probes the level above (Unix
   ms; a hold starts at a back-off and again after a probe that held); `limit`, the highest level that
   held, absent before a side has found one; `curve`, what each level last measured. The rest
   is over the host's window: `renders_per_s`, `render_ms` (the mean over the pages of each
@@ -2666,8 +2724,8 @@ for none: `text` (plain text; the host escapes it), `transform` (a name; the sty
 the host's), `chromium_only` (the transform goes into the `fcvm` side's pages only), and `seq`,
 which the host's reports repeat as `overlay_seq` once its replays serve it. A render sees the
 old overlay or the new one whole. An overlay whose content or `seq` differs from the one the
-replays serve is written again; one with another `seq` (a clear included) also starts both
-sides' searches again. The same order sent again changes nothing.
+replays serve is written again; one with another `seq` (a clear included) also has every page
+rendered again ("Pages mode", above). The same order sent again changes nothing.
 
 ### Grid budget
 

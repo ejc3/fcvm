@@ -79,7 +79,7 @@ bool PhoneSource::open_enc(Enc& e, int q, const PhoneGeo& g, std::string* err) {
   CUresult r = cuMemAllocPitch(&p, &pitch, (size_t)g.w, (size_t)g.h * 3 / 2, 16);
   if (r != CUDA_SUCCESS) { *err = cu_err("cuMemAllocPitch", r); return false; }
   e.enc.reset(new H264Encoder());
-  if (!e.enc->open(ctx_, (void*)p, pitch, g.w, g.h, opt_.fps, q, err)) {
+  if (!e.enc->open(ctx_, (void*)p, pitch, g.w, g.h, opt_.fps, (StreamQuality)q, err)) {
     e.enc.reset();
     cuMemFree(p);
     return false;

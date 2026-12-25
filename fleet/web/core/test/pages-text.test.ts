@@ -71,7 +71,9 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.band("hello", null, "5")).toBe('On every page: "hello" · 5 s left');
     expect(T.band(null, "Blur", "5")).toBe("On every page: Blur · 5 s left");
     expect(T.notShown("one change every 30 s")).toBe("Not shown: one change every 30 s.");
-    expect(T.oneChangeEvery("30")).toBe("One change every 30 s.");
+    expect(T.oneChangeEvery("30")).toBe("One change per visitor every 30 s.");
+    expect(T.lockedNote("30", "18")).toBe("One change per visitor every 30 s. You can change the pages again in 18 s.");
+    expect(T.JUST_CHANGED).toBe("Another visitor just changed the pages. Try again in a few seconds.");
   });
 
   it("the Setup lists: items, no sentences", () => {
