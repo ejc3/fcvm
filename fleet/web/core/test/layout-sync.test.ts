@@ -376,33 +376,39 @@ describe("stream overlap and bandwidth", () => {
   });
 
   it("prices streams as fleet/PROTOCOL.md's quality table: bits per pixel, floor and cap per q", () => {
-    // 0.25 / 0.8 / 4 bits per delivered pixel at 30 fps.
+    // 0.25 / 0.45 / 0.8 / 4 bits per delivered pixel at 30 fps.
     const r = { x: 0.25, y: 0, w: 0.25, h: 0.5 };
     const px = 512 * 556; // deliveredGeometry at h=540, as the renderer's example
     expect(streamBitrate(r, 16 / 9, 540, "lo")).toBeCloseTo(px * 0.25 * 30, 0);
+    expect(streamBitrate(r, 16 / 9, 540, "mid")).toBeCloseTo(px * 0.45 * 30, 0);
     expect(streamBitrate(r, 16 / 9, 540, "std")).toBeCloseTo(px * 0.8 * 30, 0);
     expect(streamBitrate(r, 16 / 9, 540, "hi")).toBeCloseTo(px * 4 * 30, 0);
-    // Floors: 0.15, 0.6 and 2 Mbit/s.
-    expect(MIN_STREAM_BPS).toEqual({ hi: 2_000_000, std: 600_000, lo: 150_000 });
-    // Caps: 20 Mbit/s for std and lo, 160 for hi.
+    // Floors: 0.15, 0.3, 0.6 and 2 Mbit/s.
+    expect(MIN_STREAM_BPS).toEqual({ hi: 2_000_000, std: 600_000, mid: 300_000, lo: 150_000 });
+    // Caps: 20 Mbit/s for std, mid and lo, 160 for hi.
     const whole = { x: 0, y: 0, w: 1, h: 1 };
     expect(streamBitrate(whole, 16 / 9, 1080, "std")).toBe(20_000_000);
     expect(streamBitrate(whole, 16 / 9, 1080, "lo")).toBeLessThanOrEqual(20_000_000);
+    expect(streamBitrate(whole, 16 / 9, 2160, "mid")).toBe(20_000_000);
     expect(streamBitrate(whole, 16 / 9, 2160, "hi")).toBe(160_000_000);
-    expect(ENC_BPP).toEqual({ hi: 4, std: 0.8, lo: 0.25 });
-    expect(MAX_STREAM_BPS).toEqual({ hi: 160_000_000, std: 20_000_000, lo: 20_000_000 });
+    expect(ENC_BPP).toEqual({ hi: 4, std: 0.8, mid: 0.45, lo: 0.25 });
+    expect(MAX_STREAM_BPS).toEqual({ hi: 160_000_000, std: 20_000_000, mid: 20_000_000, lo: 20_000_000 });
   });
 
-  it("moves every tile together: all to q=lo, then all down a height, keeping the opened one", () => {
+  it("moves every tile together: all to q=mid, then lo, then all down a height, keeping the opened one", () => {
     const rect = (x: number, w: number) => ({ x, y: 0, w, h: 1 / 9 });
     const asks = Array.from({ length: 16 }, (_, i) => ({ id: `t${i}`, rect: rect(i / 32, i < 8 ? 1 / 32 : 1 / 16), height: 540, keep: i === 0 }));
     const before = asks.reduce((a, x) => a + streamBitrate(x.rect, 16 / 9, x.height), 0);
     const mild = fitBandwidth(asks, 16 / 9, before * 0.85);
     expect(mild.bps).toBeLessThanOrEqual(before * 0.85);
-    // No patchwork: every tile but the opened one is at lo, none at std beside it, and no height changed.
-    expect(asks.slice(1).every((a) => mild.quality.get(a.id) === "lo")).toBe(true);
+    // No patchwork: every tile but the opened one is at mid, none at std beside it, and no height changed.
+    expect(asks.slice(1).every((a) => mild.quality.get(a.id) === "mid")).toBe(true);
     expect(mild.quality.get("t0")).toBe("std");
     expect([...mild.heights.values()].every((h) => h === 540)).toBe(true);
+    // Over what mid costs too: every tile but the opened one is at lo, still at its height.
+    const lower = fitBandwidth(asks, 16 / 9, mild.bps - 1);
+    expect(asks.slice(1).every((a) => lower.quality.get(a.id) === "lo")).toBe(true);
+    expect([...lower.heights.values()].every((h) => h === 540)).toBe(true);
     // A tight budget: everyone but the opened tile at lo, then heights fall.
     const tight = fitBandwidth(asks, 16 / 9, 30e6);
     expect(tight.bps).toBeLessThanOrEqual(30e6);
@@ -416,6 +422,14 @@ describe("stream overlap and bandwidth", () => {
     const easy = fitBandwidth(asks, 16 / 9, 1e12);
     expect(easy.heights.get("t5")).toBe(540);
     expect(easy.quality.get("t5")).toBe("std");
+  });
+
+  it("keeps a dimmed tile at lo while the others step to mid", () => {
+    const rect = { x: 0, y: 0, w: 1 / 4, h: 1 / 4 };
+    const asks = Array.from({ length: 4 }, (_, i) => ({ id: `t${i}`, rect, height: 540, keep: false, dim: i === 0 }));
+    const std = fitBandwidth(asks, 16 / 9, 1e12);
+    const fit = fitBandwidth(asks, 16 / 9, std.bps - 1);
+    expect(asks.map((a) => fit.quality.get(a.id))).toEqual(["lo", "mid", "mid", "mid"]);
   });
 
   it("stops at the smallest height, over budget if it must", () => {

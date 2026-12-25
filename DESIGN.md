@@ -1186,13 +1186,27 @@ ip netns exec curl → br0 (10.0.2.1) → L2 forward → TAP → Guest (10.0.2.1
 - fd00::1 on the bridge serves as the VM's IPv6 gateway
 - Proxy NDP advertises the VM's IPv6 on the host's physical interface
 
+**Setup** makes the links, addresses, neighbours and routes with netlink requests from fcvm's own process, and
+the switches with writes under `/proc/sys`. What is inside the namespace is made in one visit by a thread that
+enters it. Three processes are left: `ip netns add`, `ip link add` for the veth pair, and the look for a host route
+to the address. Without `--ipv6-prefix` there are two more: the look for a default IPv6 route, and the `ip6tables`
+MASQUERADE rule.
+
 **Cleanup** (on VM exit):
 1. Stop TCP proxy relays and wait for them, which closes their listeners and ends their connections (in-process, no external PIDs)
-2. Remove ip6tables MASQUERADE rule (scoped to vm_ipv6/128)
+2. Remove ip6tables MASQUERADE rule (scoped to vm_ipv6/128), when there is one
 3. Remove proxy NDP entry
-4. Remove host route (uses `dev` qualifier for parallel safety)
-5. Delete veth pair (auto-deletes peer)
-6. Delete namespace
+4. Destroy every TCP socket in the namespace. Only this VM uses it. A connection whose guest is dead otherwise repeats
+   its FIN for about 100 s, and the kernel keeps the namespace that long
+5. Delete the veth pair, which takes the VM's host route and the peer with it
+6. Delete the namespace's name
+
+Deleting a veth waits 25 to 40 ms for the kernel (two `rcu_barrier` calls). `fcvm snapshot run` exits after its last
+VM, so with `--ipv6-prefix` step 5 removes only the route there: the peer is in the namespace, and the kernel destroys
+the pair with the namespace once its last process is gone. Without a prefix the pair is deleted. In both cases nothing
+on the host names the address when its lease is given back. Steps 2 to 6 run beside the wait for the VMM's exit. When
+step 4 fails, or the VMM is still there after that wait, the pair is deleted. An fcvm killed during that wait leaves a
+pair that nothing records, which goes when the VMM, already sent SIGKILL, does.
 
 **Characteristics**:
 - Requires root and global IPv6 on host
@@ -1922,6 +1936,31 @@ fcvm snapshot create --pid <big1 pid> --tag big2 --full --stop --consume-parent
 A clone restored the default way (`snapshot run --snapshot TAG`, whose memory maps the
 snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
 before anything is saved, and the VM is left running.
+
+With `--memory-dir DIR` in place of `--full`, for a VM restored from a snapshot whose memory file is in
+DIR, the parent's file is not given back but becomes the new snapshot's (`src/storage/in_place.rs`):
+
+```bash
+fcvm snapshot run --snapshot p7 --name p7
+fcvm snapshot create --pid <p7 pid> --tag p7 --stop --memory-dir /dev/shm/x --consume-parent
+```
+
+Firecracker saves the VM's state alone, and fcvm writes the VM's own pages over the file. A private file
+mapping has a page of its own for each page the VM wrote, so those are the pages `/proc/PID/pagemap` shows as
+present or swapped and not of the file. The VM is paused and never resumes, and the pages are looked up after the
+state is saved, since saving a device can write to guest memory. The pages are written last, after the disk is copied
+and everything else of the new snapshot is in place, so a create that fails before then leaves the parent whole. The
+parent is marked `memory.consumed`, the file gets a new name, and then its bytes change. A create that cannot rename the
+file takes the mark back. From the new name on every restore, serve and export of the parent is refused, also when the create is killed half way.
+
+Whether anything else reads the file is known from the shared lock (`flock`) that a restore's VMM and a memory server
+hold on it. A restore or a serve that cannot take that lock fails, so a store on a filesystem without `flock` cannot
+be restored from.
+
+Where the file cannot be taken over, the create writes a whole new file, leaves the parent as it was and logs the
+reason: the parent's file is not in DIR (a VM's first sleep, whose parent is the snapshot all of them are made from),
+anything else reads it, a memory server serves the VM, the VM has a balloon or huge pages, or its Firecracker does not
+say `mem-map` in its version.
 
 The two ways to write a diff:
 

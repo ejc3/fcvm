@@ -416,6 +416,7 @@ where
         .load_snapshot_with_generation(tag)
         .await
         .context("loading snapshot configuration")?;
+    crate::storage::consume::ensure_not_consumed(tag, &dir)?;
     // The walk of the directory leaves out a disk's taken marker, so an extra disk at such a
     // name would be missing from an archive whose config names it (#2725).
     crate::storage::snapshot::check_extra_disk_names(&config, &format!("snapshot '{tag}'"))?;
@@ -2324,8 +2325,12 @@ pub(crate) mod tests {
 
         let dir = fake.dir();
         let mut create = tokio::spawn(async move {
-            crate::commands::common::acquire_snapshot_create_generation_locks(&dir, None, false)
-                .await
+            crate::commands::common::acquire_snapshot_create_generation_locks(
+                &dir,
+                None,
+                crate::commands::common::ParentLock::Shared,
+            )
+            .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(500), &mut create)
@@ -2559,7 +2564,7 @@ pub(crate) mod tests {
             let _create = crate::commands::common::acquire_snapshot_create_generation_locks(
                 &fake.host.snapshots_dir.join(TAG),
                 None,
-                false,
+                crate::commands::common::ParentLock::Shared,
             )
             .await
             .unwrap();

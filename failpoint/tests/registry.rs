@@ -15,17 +15,19 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Names in `failpoint::hit("x")`, `hit_async("x")` and `hit_scoped("x")` calls. A call
+/// Names in `failpoint::hit("x")`, `hit_async("x")`, `hit_scoped("x")` and `fails("x")` calls. A call
 /// quoted inside a string literal (`"failpoint::hit_async(\"x\")"`, in source-order tests)
 /// has a backslash before its quote and is not a call.
 fn hit_names(source: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for (at, _) in source.match_indices("failpoint::hit") {
-        let rest = &source[at + "failpoint::hit".len()..];
-        let rest = rest
-            .strip_prefix("_async")
-            .or_else(|| rest.strip_prefix("_scoped"))
-            .unwrap_or(rest);
+    for (at, _) in source.match_indices("failpoint::") {
+        let rest = &source[at + "failpoint::".len()..];
+        let Some(rest) = ["hit_async", "hit_scoped", "hit", "fails"]
+            .iter()
+            .find_map(|call| rest.strip_prefix(call))
+        else {
+            continue;
+        };
         if let Some(rest) = rest.strip_prefix("(\"") {
             if let Some(end) = rest.find('"') {
                 names.push(rest[..end].to_string());
@@ -68,6 +70,22 @@ fn host_points_match_the_sources() {
     assert_same("host", points_in(&["src"]), failpoint::HOST_POINTS);
 }
 
+/// A point armed to fail does nothing unless its call is `fails`.
+#[test]
+fn fallible_points_are_hit_with_fails() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let sources: Vec<String> = files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .collect();
+    for point in failpoint::FALLIBLE_POINTS {
+        let call = format!("failpoint::fails(\"{point}\")?");
+        assert!(sources.iter().any(|s| s.contains(&call)), "no {call}");
+    }
+}
+
 #[test]
 fn guest_points_match_the_sources() {
     assert_same(
@@ -81,8 +99,8 @@ fn guest_points_match_the_sources() {
 fn a_quoted_call_is_not_a_call() {
     assert_eq!(
         hit_names(
-            r#"failpoint::hit("a"); "failpoint::hit_async(\"b\")"; failpoint::hit_scoped("c")"#
+            r#"failpoint::hit("a"); "failpoint::hit_async(\"b\")"; failpoint::hit_scoped("c"); failpoint::fails("d")?"#
         ),
-        vec!["a", "c"]
+        vec!["a", "c", "d"]
     );
 }

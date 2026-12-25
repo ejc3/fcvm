@@ -2095,6 +2095,52 @@ transaction commit: the snapshot's staged copy of the previous snapshot (before 
 the snapshot's disk (while the VM is paused), or the clone's disk (during the wake). One ring
 at 2 players loses the ball to one such stall.
 
+### Measured: a shorter cycle (2026-12-25)
+
+c8gd.metal-24xl (96 vCPU), `uname -r` 7.0.0-1018-aws, the store btrfs on a RAID0 of the box's three instance NVMe
+disks, sleeping players' memory in a tmpfs. One player at a time, two players and 178 cycles in each arm, the arms
+taking turns in one session that began with the 1 minute load at 0.84 (`potatobench.py cycles`). A player's first
+sleep, which writes a whole memory file, is left out. "Before" is the build this work started from. Each cell is p50 /
+p99, in ms.
+
+| stage | before | after |
+|---|---|---|
+| sleep: `fcvm snapshot create --stop`, less its wait for the VM to end | 153.1 / 164.9 | 33.3 / 40.7 |
+| of which: the guest closes its network gate | 32.6 / 34.9 | 11.7 / 12.4 |
+| of which: save of the VMM's state and the memory | 99.9 / 104.2 | 6.6 / 7.8 |
+| of which: the disk | 5.5 / 11.1 | 5.9 / 9.8 |
+| of which: publish | 3.0 / 6.6 | 3.2 / 5.9 |
+| teardown, until the VM's fcvm has exited | 82.1 / 101.7 | 12.0 / 13.1 |
+| of which: the VM's processes | 45.5 / 49.4 | 10.0 / 10.9 |
+| of which: its network | 34.5 / 56.7 | 7.6 / 8.3 |
+| wake: `fcvm snapshot run` to the ball port accepting | 106.2 / 113.2 | 54.0 / 56.0 |
+| of which: routed network setup | 57.6 / 70.7 | 8.7 / 9.4 |
+| of which: guest restore until fc-agent acknowledges | 31.4 / 36.2 | 27.8 / 31.2 |
+| whole cycle, ball in to awake again | 343.0 / 373.0 | 100.6 / 109.1 |
+| CPU time of the host for the cycle, less its idle use | 353.6 / 698.2 | 204.7 / 513.5 |
+
+- **The memory save** wrote 256 MiB; it writes the pages the player changed, over the file it was woken from ("Only the
+  changed pages are saved", below).
+- **The guest's gate** took ten iptables processes and a second read of every file the restore path uses. It takes one
+  `iptables-restore` per address family, and reads a file again only when it changed.
+- **The processes' end** freed the memory file the player was woken from, 256 MiB of a tmpfs that nothing but the VMM still
+  held once the sleep had replaced it. The file is now kept and written over. (In the build before, a first sleep, whose
+  parent is the snapshot all players share, ended in 21 ms where later ones took 47.)
+- **The network's removal** waited for the kernel to unregister a veth (two `rcu_barrier` calls, no CPU). The kernel now
+  does that after fcvm has exited, when it destroys the namespace. What is left is mostly the listing of the namespace's
+  TCP sockets, beside the wait for the processes. The CPU row counts it: the whole host's time per cycle
+  went down with the wall time, so the work is less and not only later.
+- **The network's setup** ran 13 processes one after another, and runs three. Its median before moves with the next
+  point: 20 ms in two sessions in which fewer of the wakes met the sweep.
+- **The wake's tail** was one start a second that sweeps the records of killed fcvm processes. It held 256 directories
+  open at once, the kernel enlarged its descriptor table three times, and each time waited for a grace period: 45 ms. It
+  now holds one or two.
+- **`favordynmods`**, the cgroup mount option that makes a move between cgroups cheap, is not needed. Two
+  sessions of an earlier build of this work, one with the option and one without, had a whole cycle of 98.4 and
+  98.0 ms p50 (350.7 and 351.3 for the build this started from).
+- **The disk** costs the same as before. It grows with the extents of a player's disk image: 3.6 to 8.8 ms for images of
+  300 to 1,000 extents, in both arms.
+
 ### Measured: 96 players on one host
 
 The same host, 96 players booted at 8 at a time, then all put to sleep, then woken one at a
@@ -2236,6 +2282,29 @@ An earlier run on the box's stock kernel (7.0.0-1013-aws) is not shown: that ker
 network namespace cleanup stalls every network operation when namespaces die together,
 and every sleep of a player ends a namespace.
 
+### Measured: the ladder with the shorter cycle (2026-12-25)
+
+64 players with `--potato-cpus 8`, the ladder limited to 16, 32 and 64, on the box of "a shorter cycle" above. Six
+runs of 5 minutes in the order before, after, more awake, more awake, after, before, each started with the 1 minute
+load under 1.0 and at the same starting hold. "More awake" is "after" with up to 24 machines not asleep on the same 8
+CPUs, which is not shipped. Each cell is before / after / more awake; the pace is in catches a second.
+
+| ring | rounds | median pace at the drop | best lap pace | median hold at the drop, ms |
+|---|---|---|---|---|
+| 16 | 14 / 14 / 14 | 16.9 / 34.5 / 40.3 | 17.8 / 42.3 / 47.1 | 50 / 22 / 18 |
+| 32 | 14 / 13 / 14 | 17.1 / 34.1 / 37.8 | 17.9 / 37.9 / 42.1 | 51 / 24 / 20 |
+| 64 | 12 / 12 / 12 | 16.5 / 34.4 / 35.2 | 17.0 / 40.1 / 43.4 | 53 / 24 / 22 |
+
+- **In the ring**, a wake took 84 ms p50 and 126 p95 before, and 56 and 78 after. A sleep took 284 and 327, and
+  86 and 128. Every drop of both still has the cause `cpu_wait`.
+- **CPU time of the host per wake**: 398 ms before (two runs, 397 and 398), 228 after (229 and 228).
+- **More machines awake than CPUs** gains a tenth to a sixth at 16 and 32 players and 2% at 64, and the sleep's p95
+  goes from 128 to 391 ms. The rule stays one CPU for each machine that is not asleep.
+- **Network namespaces on the host** after 5 minutes: 860 and 891 before, of which 8 and 0 had a name, against 2 and 16
+  after. The others were kept by the kernel for a relay's connection to a guest that was gone, about 100 s each. The
+  kernel's per-CPU memory was 1504 and 1578 MiB before and 989 and 987 after. The players' memory files are 15.8 GiB
+  in each.
+
 ### The ladder and where a round starts
 
 - **The rungs** are derived from the potato host's hello, not configured: 2K, doubling while
@@ -2345,8 +2414,9 @@ machines those K serve: N / K machines per CPU.
   CPUs the unit may use, and reads back `cpuset.cpus.effective`: the ring is confined only
   if the kernel says exactly those K. Every process the agent starts for the ring joins
   `<unit>/potato/tools` after the fork and before it executes (a process that cannot join
-  is not started), and fcvm makes each VM's scope under `<unit>/potato`
-  (`FCVM_CGROUP_PARENT`). So the players' VMMs, the restores and the `fcvm snapshot create`
+  is not started). The gold's scope is made under `<unit>/potato` (`FCVM_CGROUP_PARENT`), and
+  a player's VM has no scope: its processes stay in `tools`, because moving a process between
+  cgroups waits for the kernel, 10 to 20 ms a move. So the players' VMMs, the restores and the `fcvm snapshot create`
   commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them, and they
   are not reserved: the wall's and the phones' VMs are not pinned and may run there too. The
   agent's own task, which reads reports and starts the commands, is outside the cpuset.
@@ -2505,8 +2575,20 @@ Measured above, and each a later PR of this stack, to be measured on the ring:
   costs the guest's memory size in RAM per sleeping player (24 GiB for 96 players of 256 MiB),
   capped at twice that by default; a sleep over the cap goes to the store. The memory does not
   survive a reboot, and neither do the players: the next agent boots them fresh.
-- **Keep the network across a sleep.** The routed network costs 103 ms of the wake and
-  46 ms of the teardown, and a player's address never changes.
+- **Only the changed pages are saved: done.** The agent adds `--consume-parent`, and a player's
+  own pages are written over the memory file it was woken from, which becomes the new
+  snapshot's (DESIGN.md, `--consume-parent`). A player's first sleep writes a whole file: its
+  parent is the gold, whose file is never written. A save that fails after its first page
+  leaves no snapshot, and the player is booted fresh, as after any failed sleep.
+  The Starts tile's Remember mode saves a card's next generation over its last one in the same way, never over the base.
+  On the box of "a shorter cycle" above, with the 12 steps at once of a GPU host (`--rate 150`), two runs of a minute
+  in each arm: 36.7 and 36.7 steps a second before and 61.9 and 63.1 after, a step from start to gone 284 and 289 ms p50
+  before and 184 and 182 after, of which the save and the stop 215 and 220 before and 112 and 110 after. With all 36
+  cards at once (90 s runs), 66.2 and 64.2 steps a second before and 79.4 and 83.1 after.
+- **A sleeping player keeps nothing but its saved state.** Its snapshot directory and its
+  memory file are all of it: no process, namespace, link, address or cgroup. A network kept
+  for a sleeper would make the wake shorter, but a host has a limited number of them and the
+  ring is there to show many more players than the host could run at once.
 
 ### Stack of PRs
 
@@ -2733,9 +2815,8 @@ unused grant), and a ninth connection from one source refused with 503. One line
   once on any new order. An agent started again right after it was killed reports `withheld`
   (the run directory's lock) until the killed module's reaper has finished its sweep.
 - **The frame socket.** With a certificate (`--tls-secret` or `--tls-file`) the agent has the
-  module serve its frame socket with TLS: on port 443 of `<prefix>::1` with an IPv6 prefix (the
-  address the agent puts on the host, as for a GPU host's aggregator; `--renders` therefore
-  refuses `--aggregate-tls-port` beside a prefix), and with `--tls-publish-base` on the
+  module serve its frame socket with TLS: on port 443 of the IPv6 address it is given
+  (`--frames-ipv6`, below), and with `--tls-publish-base` on the
   `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
   and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
   as it records the route `renders-<host>`; the coordinator names both from them. The front
@@ -2743,7 +2824,10 @@ unused grant), and a ninth connection from one source refused with 503. One line
   address, each with its WebSocket and six image connections), 2048 in all, and sends each
   one's address first, in a PROXY protocol v2 header, to a listener of the socket's that takes
   only such connections (`--frames-proxied-listen`), so the socket's own per-source limits
-  apply to it. On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  apply to it. Pages mode does not run as root: the agent with `--renders`, `renders-bench` and
+  the frame process each refuse to start as uid 0, before they make anything (#2160), and
+  `--renders` takes no `--ipv6-prefix`, which needs root. On a renders host the agent runs as
+  `ubuntu`: a unit run as root puts
   `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
   (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
   agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also

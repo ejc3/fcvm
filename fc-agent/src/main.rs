@@ -30,6 +30,7 @@ mod network;
 mod nftables;
 mod output;
 mod payload_freeze;
+mod prepare_steps;
 mod proxy;
 mod relay_socket;
 mod restore;
@@ -192,6 +193,7 @@ async fn main() {
                     ))
                 }
                 Ok(token) => {
+                    prepare_steps::begin();
                     // Read the files a restored clone execs into the page cache first, and
                     // to the end, so the snapshot holds them and the gated period is not
                     // longer for it (restore_warmup). It cannot fail the prepare.
@@ -200,6 +202,7 @@ async fn main() {
                     {
                         eprintln!("[fc-agent] restore warm-up did not finish: {error}");
                     }
+                    prepare_steps::done("warm_up");
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {

@@ -47,9 +47,9 @@ STAND_IN_REQBENCH = textwrap.dedent('''
         rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "spawn_to_port_ms": 4.5,
                "log": None,
                "render": {"image_sha256": "abc", "image_bytes": 7, "viewport": args.viewport,
-                          "width": 1280, "height": 720,
+                          "width": 1280, "height": 720, "target_prewired": True,
                           "stages": {"resolve_ms": 0.0, "connect_wait_ms": 1.0, "tcp_ms": 0.25,
-                                     "upgrade_ms": 0.75, "enable_ms": 1.5}}}
+                                     "upgrade_ms": 0.75, "enable_ms": 1.5, "total_ms": 7.5}}}
         if getattr(args, "keep_image", False):
             rec["render"]["image"] = b"\\xff\\xd8 fcvm"
         if not rec["ok"]:
@@ -130,14 +130,19 @@ class WorkerProtocol(unittest.TestCase):
 
     def test_the_restore_ends_when_the_browser_answers_not_when_the_port_accepts(self):
         # The host's forwarder can accept for a clone whose browser does not run yet.
+        # The port accepts at 30 ms, the driver starts at 32 and answers at 532.
         prewired = {"resolve_ms": 0.0, "connect_wait_ms": 90.0, "tcp_ms": 0.5, "upgrade_ms": 9.5}
-        for stages, want in ((prewired, 130.0), ({"resolve_ms": 80.0, "tcp_ms": 0.5}, 110.0),
-                             # it never answered: there is no restore time to give
-                             ({"resolve_ms": 0.0}, None), ({}, None)):
-            rec = {"spawn_to_port_ms": 30.0, "render": {"stages": stages}}
-            self.assertEqual(renders_worker.restore_ms(rec), want, stages)
-        self.assertIsNone(renders_worker.restore_ms({"render": {"stages": prewired}}))
-        self.assertIsNone(renders_worker.restore_ms({"spawn_to_port_ms": 30.0}))
+        for pinned, stages, want in ((True, prewired, 132.0),
+                                     (False, {"resolve_ms": 80.0, "tcp_ms": 0.5}, 112.0),
+                                     # the target's answer took no measurable time
+                                     (False, {**prewired, "resolve_ms": 0.0}, 32.0),
+                                     # it never answered: there is no restore time to give
+                                     (True, {"resolve_ms": 0.0}, None), (False, {}, None)):
+            rec = {"spawn_to_port_ms": 30.0, "blocking_ms": 532.0,
+                   "render": {"target_prewired": pinned, "stages": {**stages, "total_ms": 500.0}}}
+            self.assertEqual(renders_worker.restore_ms(rec), want, (pinned, stages))
+        self.assertIsNone(renders_worker.restore_ms({"render": {"target_prewired": True, "stages": prewired}}))
+        self.assertIsNone(renders_worker.restore_ms({"spawn_to_port_ms": 30.0, "blocking_ms": 30.0}))
 
     def test_an_fcvm_job_is_answered_before_its_row(self):
         status, lines = self.fcvm([
@@ -150,7 +155,7 @@ class WorkerProtocol(unittest.TestCase):
                          [(True, 1), (False, 1), (True, 2), (False, 2)])
         answered, row = lines[1], lines[2]
         self.assertEqual((answered["ok"], answered["ms"], answered["restore_ms"]),
-                         (True, 12.5, 6.5))
+                         (True, 12.5, 7.0))
         self.assertEqual((row["ok"], row["ms"], row["page"], row["level"]), (True, 12.5, 0, 4))
         self.assertEqual((row["sha256"], row["bytes"]), ("abc", 7))
         # the clone's processes, those it reaped, and the memory the kernel freed for it
