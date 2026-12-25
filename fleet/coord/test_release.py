@@ -1681,10 +1681,45 @@ class ViewerPathFlowTests(unittest.TestCase):
         # without a verdict (#3016).
         def second(state):
             state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", host="h-9"))
-        _, _, _, lines = self.run_flow(refuses=("mid", "std"), shape=second)
+        # The plain requests go out together: in turn, a wall of stalled ones outlasts the token
+        # they carry and the run. Neither is answered here before both are asked.
+        both = threading.Barrier(2, timeout=60)
+        class Refuses:
+            def __contains__(self, quality):
+                if quality == "std":
+                    both.wait()
+                return True
+        _, _, _, lines = self.run_flow(refuses=Refuses(), shape=second)
         entries = next(l for l in lines if "attribution" in l)["attribution"]
         self.assertEqual([(e["tile"], e["verdict"]) for e in entries if e["mode"] == "wall"],
                          [(t, "image_failure") for t in ("t:1", "t:9", "t:1", "t:9")])
+
+    def test_the_release_gate_rolls_back_a_wall_that_refuses_both_requests(self):
+        # #3016: the smoke's own summary, read by the gate that decides on it.
+        gate = load("release_gate", "../ami/release_gate.py")
+        host = "i-0example0host00a"
+        def on_the_release(state):
+            for tile in [t for m in (state, *(state[m] for m in ("phones", "windows", "minecraft"))) for t in m["tiles"]]:
+                tile["host"] = host
+            for service in ("potato", "starts"):
+                state[service]["host"] = host
+        digest = gate.attribution_digest(host)
+        held = {"generation": 2, "build_id": "b-2", "verified": False, "rollback": False,
+                "placement": {"current": True, "settled": True, "digest": "d" * 64, "changed_kinds": ["host"],
+                              "release_hosts": [digest], "release_tiles": []}}
+        def verdict(refuses):
+            _, _, _, lines = self.run_flow(refuses=refuses, shape=on_the_release, modes=gate.MODES)
+            v6 = next(l for l in lines if "attribution" in l)
+            with patch.object(gate, "placement_problem", lambda status: None), \
+                    patch.object(gate, "redact", lambda status: status), \
+                    patch.object(gate, "receipt", lambda status: status["build_id"]), \
+                    patch.object(gate, "invoke", lambda payload, run: held):
+                return gate.decide(held, json.dumps(dict(v6, family="v4")), json.dumps(v6), None)
+        payload, problem = verdict(("mid", "std"))
+        self.assertIsNone(problem)
+        self.assertEqual((payload["action"], payload["evidence"]["hosts"]), ("rollback", [digest]))
+        payload, problem = verdict(("mid",))
+        self.assertEqual((payload, problem), (None, "no verdict: v4 has an inconclusive probe"))
 
     def test_the_std_probe_takes_the_tile_as_it_is_after_the_sweep(self):
         new = "wss://y.tiles.fcvm.dev/frames"
@@ -1719,7 +1754,7 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
 
     def run_flow(self, refuses=None, during_sweep=None, std_seen=None, shape=None, tick=1, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
-                 refused=None):
+                 refused=None, modes=smoke.MODES):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
         claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
         wall tile's probe is refused, and the snapshots it names are sent next (before the
@@ -1783,16 +1818,14 @@ class ViewerPathFlowTests(unittest.TestCase):
             def close(self): pass
         def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             probed.append(("wall std" if std else mode, t["id"], admit, bool(takeover)))
-            p = smoke.Probe(mode, t["id"], family)
+            p = smoke.Probe(mode, t["id"], family, smoke.tile_attribution(t))
             if std and std_seen is not None:
                 std_seen.append((t["frame_url"], admit))
             if during_sweep is not None and mode == "wall" and not std:
                 during_sweep(state, opened[-1].queue)
             if refuses is not None and mode == "wall":
                 if ("std" if std else "mid") in refuses:
-                    with patch.object(smoke, "endpoint", lambda *a: ("x.tiles.fcvm.dev", 443)), \
-                            patch.object(smoke, "opener", lambda *a: None):
-                        return real(mode, half, t, family, admit, viewer, resolvers, std=std)
+                    return real(mode, half, t, family, admit, viewer, resolvers, std=std)
                 p.ok = True
                 return p
             if refused is not None and mode == "wall":
@@ -1811,8 +1844,10 @@ class ViewerPathFlowTests(unittest.TestCase):
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
                 patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "probe_tile", probe), \
+                patch.object(smoke, "endpoint", lambda *a: ("x.tiles.fcvm.dev", 443)), \
+                patch.object(smoke, "opener", lambda *a: None), \
                 patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
-            failed = smoke.main(family="v6", modes=smoke.MODES, relaunch=False, takeover=True)
+            failed = smoke.main(family="v6", modes=modes, relaunch=False, takeover=True)
         return failed, sent, probed, [json.loads(l) for l in out.getvalue().splitlines()]
 
     def test_a_refused_tile_the_coordinator_replaced_after_the_probe_says_so(self):
