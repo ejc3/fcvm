@@ -10,7 +10,7 @@
 use crate::renders::{
     RendersOrder, RendersPage, RendersReport, SideReport, TileReport, SIDE_FCVM, SIDE_KITESURF,
 };
-use crate::renders_search::{page_mean_ms, Pair, Render, SearchParams};
+use crate::renders_search::{page_mean_ms, Pair, Render, SearchParams, Work};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The sides in the order the wall indexes them.
@@ -190,6 +190,18 @@ impl Meter {
     }
 }
 
+/// What `order`'s overlay puts on a side's pages: a Chromium-only transform is on the
+/// `fcvm` side's alone.
+fn work(order: &RendersOrder, side: usize) -> Work {
+    order.overlay.as_ref().map_or_else(Work::default, |o| Work {
+        text: o.text.clone(),
+        transform: o
+            .transform
+            .clone()
+            .filter(|_| side == 0 || !o.chromium_only),
+    })
+}
+
 /// A completed render, as the host's drivers hand it over.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Completed {
@@ -253,22 +265,27 @@ impl Wall {
         }
     }
 
-    /// The coordinator's order. A new overlay changes the work of every render, so both
-    /// sides' searches start again and the windows are emptied; the counts go on. On a wall
-    /// that was running, each side first renders every page once, all together, so the
-    /// change shows soon. The first order is a cold start and makes no such pass.
+    /// The coordinator's order. A new overlay changes the pages of every render, so the
+    /// windows are emptied and each side's dwell starts again; the counts and what the
+    /// searches found go on. On a wall that was running, each side first renders every
+    /// page once, all together, so the change shows soon. The first order is a cold start
+    /// and makes no such pass. A stop or a start searches from nothing.
     pub fn order(&mut self, order: &RendersOrder, now: u64) {
         let seq = order.overlay.as_ref().map(|o| o.seq);
-        let shown = self.run && order.run && seq != self.ordered_seq;
-        if seq != self.ordered_seq {
+        let changed = seq != self.ordered_seq;
+        let toggled = order.run != self.run;
+        if changed {
             self.ordered_seq = seq;
-            self.changed(now);
+            for (side, search) in self.pair.sides.iter_mut().enumerate() {
+                search.pages_changed(work(order, side));
+            }
+            self.empty_windows(now);
         }
-        if order.run != self.run {
+        if toggled {
             self.run = order.run;
-            self.changed(now);
-        }
-        if shown {
+            self.pair.restart();
+            self.empty_windows(now);
+        } else if changed && self.run {
             for (side, search) in self.pair.sides.iter_mut().enumerate() {
                 let tiles = &self.meters[side].tiles;
                 search.start_refresh(|page| tiles[page].unsupported.is_some());
@@ -276,8 +293,7 @@ impl Wall {
         }
     }
 
-    fn changed(&mut self, now: u64) {
-        self.pair.restart();
+    fn empty_windows(&mut self, now: u64) {
         for m in &mut self.meters {
             m.recent.clear();
             m.cpu.clear();
@@ -617,12 +633,11 @@ mod tests {
         assert_eq!(w.report(3_000, None, None).tiles[2].state, "unsupported");
     }
 
-    #[test]
-    fn a_new_overlay_starts_both_searches_again_and_keeps_the_counts() {
+    /// Both sides climb for a while on plain pages, every level taking 100 ms a render.
+    fn climbed() -> (Wall, u64) {
         let mut w = running(0);
         w.step(0, [Some(0), Some(0)]);
         let mut now = 0;
-        // both sides climb for a while
         for _ in 0..10 {
             for (side, name) in SIDES.iter().enumerate() {
                 let level = w.report(now, None, None).sides[*name].search.in_flight;
@@ -635,40 +650,83 @@ mod tests {
             now += 1_000;
             w.step(now, [Some(0), Some(0)]);
         }
+        (w, now)
+    }
+
+    /// Every side's refresh pass, rendered.
+    fn refreshed(w: &mut Wall, now: u64) {
+        for side in 0..2 {
+            let level = w.levels()[side];
+            while let Some(page) = w.pair.sides[side].take_refresh() {
+                w.render(&ok(w, side, page, now, 100.0, level));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_overlay_and_its_end_keep_both_searches_and_the_counts() {
+        let (mut w, now) = climbed();
         let before = w.report(now, None, None);
         assert!(before.sides[SIDE_FCVM].search.in_flight > 5);
         assert_eq!(before.overlay_seq, None);
-        let order = RendersOrder {
+        let set = overlay(1);
+        let gone = RendersOrder {
             run: true,
-            overlay: Some(OrderOverlay {
-                text: Some("hello".into()),
-                transform: None,
-                chromium_only: false,
-                seq: 1,
-            }),
+            overlay: None,
         };
-        w.order(&order, now);
-        let after = w.report(now, None, None);
-        for side in SIDES {
-            let s = &after.sides[side];
-            // the pass over the two pages first
-            assert_eq!(
-                (s.search.in_flight, s.search.phase),
-                (2, SearchPhase::Starting)
-            );
-            assert!(s.search.curve.is_empty());
-            assert_eq!(s.renders_per_s, 0.0);
-            assert_eq!(s.done, before.sides[side].done);
+        for order in [&set, &gone] {
+            w.order(order, now);
+            let during = w.report(now, None, None);
+            for side in SIDES {
+                let s = &during.sides[side];
+                // the pass over the two pages first, on emptied windows
+                assert_eq!(
+                    (s.search.in_flight, s.search.phase),
+                    (2, SearchPhase::Starting)
+                );
+                assert_eq!(s.renders_per_s, 0.0);
+                assert!(s.done >= before.sides[side].done);
+            }
+            refreshed(&mut w, now);
+            for side in SIDES {
+                assert_eq!(
+                    w.report(now, None, None).sides[side].search,
+                    before.sides[side].search
+                );
+            }
         }
         // the report says which overlay the replays serve, once they do
-        assert_eq!(after.overlay_seq, None);
         w.serving(Some(1));
         assert_eq!(w.report(now, None, None).overlay_seq, Some(1));
         // the same order again changes nothing
         w.step(now + 1_000, [Some(0), Some(0)]);
         let held = w.clone();
-        w.order(&order, now + 1_000);
+        w.order(&gone, now + 1_000);
         assert_eq!(w, held);
+    }
+
+    /// The `kitesurf` side's pages are as captured under a Chromium-only transform, so its
+    /// baseline still holds there.
+    #[test]
+    fn a_chromium_only_transform_is_no_work_of_the_kitesurf_side() {
+        let mut order = overlay(1);
+        let o = order.overlay.as_mut().unwrap();
+        (o.text, o.transform, o.chromium_only) = (None, Some("invert".into()), true);
+        assert_eq!(work(&order, 1), Work::default());
+        assert_eq!(work(&order, 0).transform.as_deref(), Some("invert"));
+    }
+
+    #[test]
+    fn a_stop_and_a_start_search_from_nothing() {
+        let (mut w, now) = climbed();
+        for run in [false, true] {
+            w.order(&RendersOrder { run, overlay: None }, now);
+        }
+        for side in SIDES {
+            let s = &w.report(now, None, None).sides[side].search;
+            assert_eq!((s.in_flight, s.phase), (1, SearchPhase::Starting));
+            assert!(s.curve.is_empty());
+        }
     }
 
     fn overlay(seq: u64) -> RendersOrder {

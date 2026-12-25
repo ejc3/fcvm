@@ -25,9 +25,11 @@
 //!   holds (a level that held alone may not once the other side is at its own limit).
 //! - **Failure.** A failed render at the level backs off at once, to half.
 //!
-//! After the pages change under viewers, a side first renders each page once, as many in
-//! flight as it may run (the refresh pass), so every tile shows the change soon. Those renders
-//! decide nothing here; the search's next dwell begins when the last of them has ended.
+//! An overlay changes the pages and not the CPUs, so it does not start the search again: a
+//! side first renders each page once, as many in flight as it may run (the refresh pass), so
+//! every tile shows the change soon, and then goes on where it was with a dwell of its own.
+//! The baseline's times are of the pages it was taken on; while the pages carry something
+//! else, a level is judged on CPU pressure and failures only.
 //!
 //! The other side's load makes this side's renders slower without sharing a core with it, so
 //! a baseline taken while the other side was idle reads its load as this side's
@@ -87,6 +89,14 @@ pub struct Render {
     pub epoch: u64,
 }
 
+/// What viewers put on a side's pages, as that side renders them; the default is the pages
+/// as captured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Work {
+    pub text: Option<String>,
+    pub transform: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Baseline,
@@ -120,6 +130,9 @@ pub struct LimitSearch {
     epoch: u64,
     phase: Phase,
     baseline: Vec<Option<f64>>,
+    /// The pages' work now, and the one the baseline's times are of.
+    work: Work,
+    baseline_work: Work,
     /// Render times of the renders that started at the current level, by page.
     at_level: Vec<Vec<f64>>,
     failed_at_level: u32,
@@ -177,6 +190,8 @@ impl LimitSearch {
             epoch: 0,
             phase: Phase::Baseline,
             baseline: vec![None; pages],
+            work: Work::default(),
+            baseline_work: Work::default(),
             at_level: vec![Vec::new(); pages],
             failed_at_level: 0,
             completed: 0,
@@ -346,8 +361,9 @@ impl LimitSearch {
                 }
             }
         }
-        // A figure from fewer than half the pages is not the level's.
-        let ratio = (ratios.len() * 2 >= self.pages.max(1))
+        // A figure from fewer than half the pages is not the level's, and one against a
+        // baseline of other pages is no figure.
+        let ratio = (self.work == self.baseline_work && ratios.len() * 2 >= self.pages.max(1))
             .then(|| median(&ratios))
             .flatten();
         let pressure = match (self.pressure_at, pressure_usec) {
@@ -428,6 +444,10 @@ impl LimitSearch {
                 if !self.dwell_done(now_ms) {
                     return self.level;
                 }
+                if self.work != self.baseline_work {
+                    self.baseline.fill(None);
+                    self.baseline_work = self.work.clone();
+                }
                 for page in 0..self.pages {
                     if let Some(m) = median(&self.at_level[page]) {
                         self.baseline[page] = Some(m);
@@ -496,11 +516,24 @@ impl LimitSearch {
         self.begin(now_ms, pressure_usec);
     }
 
-    /// The work changed (an overlay, a transform, a new snapshot or engine build): what was
+    /// The pages carry `work` from now on. The dwell in progress starts again, a baseline
+    /// included; the level, phase, limit, curve and hold stay.
+    pub fn pages_changed(&mut self, work: Work) {
+        self.work = work;
+        self.at_level.iter_mut().for_each(Vec::clear);
+        self.failed_at_level = 0;
+        self.completed = 0;
+        self.since_ms = None;
+        self.epoch += 1;
+    }
+
+    /// What runs changed (a stop and a start, a new snapshot or engine build): what was
     /// measured no longer describes it. From one in flight, with nothing known.
     pub fn restart(&mut self) {
         let (off, epoch) = (self.off, self.epoch);
+        let work = std::mem::take(&mut self.work);
         *self = LimitSearch::new(self.params.clone(), self.pages);
+        self.work = work;
         self.off = off;
         self.epoch = epoch + 1;
     }
@@ -563,10 +596,16 @@ impl Pair {
     }
 
     /// One decision for both sides. Once both have found a limit and hold it, each takes its
-    /// baseline again with the other at its limit, one side at a time.
+    /// baseline again with the other at its limit, one side at a time. A baseline is taken
+    /// again on the pages as captured only, so it waits while an overlay is up, and one
+    /// that an overlay landed in is taken once more after it.
     pub fn step(&mut self, now_ms: u64, pressure_usec: [Option<u64>; 2]) -> [u32; 2] {
         if self.sides.iter().all(|s| s.settled()) {
-            if let Some(i) = (0..2).find(|i| !self.rebased[*i] && !self.sides[*i].off) {
+            let plain = Work::default();
+            if let Some(i) = (0..2).find(|&i| {
+                let s = &self.sides[i];
+                !s.off && s.work == plain && (!self.rebased[i] || s.baseline_work != plain)
+            }) {
                 self.sides[i].rebaseline(now_ms, pressure_usec[i]);
                 self.rebased[i] = true;
             }
@@ -590,6 +629,67 @@ impl Pair {
 mod tests {
     use super::*;
 
+    /// A side whose render time, CPU pressure and failures depend only on its level.
+    #[derive(Clone, Copy)]
+    struct Sim {
+        /// From this level a render takes twice as long.
+        time_from: u32,
+        /// From this level half of each dwell has a task waiting for a CPU.
+        pressure_from: u32,
+        /// From this level every render fails.
+        fails_from: u32,
+        /// How long a render takes below `time_from`: what the pages cost.
+        base_ms: f64,
+    }
+
+    impl Default for Sim {
+        fn default() -> Self {
+            Sim {
+                time_from: u32::MAX,
+                pressure_from: u32::MAX,
+                fails_from: u32::MAX,
+                base_ms: 100.0,
+            }
+        }
+    }
+
+    impl Sim {
+        /// One second of the side: every page's renders at its level, then a decision.
+        fn second(&self, s: &mut LimitSearch, now: &mut u64, waited_usec: &mut u64) {
+            let (level, epoch) = (s.in_flight(), s.epoch());
+            for page in 0..s.pages {
+                for _ in 0..s.params.min_renders {
+                    s.render(Render {
+                        page,
+                        ms: self.base_ms * if level >= self.time_from { 2.0 } else { 1.0 },
+                        ok: level < self.fails_from,
+                        level,
+                        epoch,
+                    });
+                }
+            }
+            *now += 1_000;
+            *waited_usec += if level >= self.pressure_from {
+                500_000
+            } else {
+                0
+            };
+            s.step(*now, Some(*waited_usec));
+        }
+
+        /// Run until the side holds a limit; the dwells it began on the way.
+        fn settle(&self, s: &mut LimitSearch) -> u64 {
+            let (mut now, mut waited) = (0, 0);
+            s.step(now, Some(waited));
+            let first = s.epoch();
+            while !s.settled() {
+                self.second(s, &mut now, &mut waited);
+                assert!(now < 1_000_000, "never settled: {:?}", s.view());
+            }
+            s.epoch() - first
+        }
+    }
+
     /// Each side has its own most renders in flight, and starting again keeps it.
     /// A cap lowered while a baseline is taken again holds: the level the search goes back
     /// to and the limit it shows come down to the new most (#2148).
@@ -608,6 +708,164 @@ mod tests {
         assert_eq!(s.return_to, Some(3));
     }
 
+    fn words(text: &str) -> Work {
+        Work {
+            text: Some(text.into()),
+            transform: None,
+        }
+    }
+
+    /// A side climbing on plain pages, at level 4.
+    fn climbing(sim: &Sim) -> (LimitSearch, u64, u64) {
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        let (mut now, mut waited) = (0, 0);
+        s.step(now, Some(waited));
+        while s.in_flight() < 4 {
+            sim.second(&mut s, &mut now, &mut waited);
+        }
+        (s, now, waited)
+    }
+
+    #[test]
+    fn a_change_of_pages_starts_the_dwell_again_and_nothing_else() {
+        let sim = Sim::default();
+        let (mut s, ..) = climbing(&sim);
+        let (level, curve, epoch) = (s.in_flight(), s.view().curve, s.epoch());
+        s.pages_changed(words("a"));
+        assert_eq!(s.in_flight(), level);
+        assert_eq!(s.view().curve, curve);
+        assert_eq!(s.view().phase, SearchPhase::Adding);
+        assert!(s.epoch() > epoch);
+        // and a side that holds keeps its limit, its hold and its back-off
+        let sim = Sim {
+            time_from: 7,
+            ..Sim::default()
+        };
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        sim.settle(&mut s);
+        let held = s.view();
+        s.pages_changed(words("a"));
+        s.pages_changed(Work::default());
+        assert_eq!(s.view(), held);
+    }
+
+    /// Render times under other pages say nothing against the baseline: only CPU pressure
+    /// and failures judge a level there. Back on the baseline's pages the ratio counts again.
+    #[test]
+    fn the_render_time_ratio_counts_only_on_the_pages_its_baseline_was_taken_on() {
+        let plain = Sim::default();
+        let slow = Sim {
+            base_ms: 500.0,
+            ..Sim::default()
+        };
+        let (mut s, mut now, mut waited) = climbing(&plain);
+        s.pages_changed(words("a"));
+        let level = s.in_flight();
+        for _ in 0..4 {
+            slow.second(&mut s, &mut now, &mut waited);
+        }
+        assert!(s.in_flight() > level, "{:?}", s.view());
+        assert_eq!(s.view().backed_off, None);
+        // CPU pressure still judges
+        let mut pressed = s.clone();
+        let (mut t, mut w) = (now, waited);
+        let busy = Sim {
+            pressure_from: 2,
+            ..slow
+        };
+        busy.second(&mut pressed, &mut t, &mut w);
+        busy.second(&mut pressed, &mut t, &mut w);
+        assert!(
+            pressed.in_flight() < s.in_flight() + 2,
+            "{:?}",
+            pressed.view()
+        );
+        assert_eq!(pressed.view().backed_off.map(|b| b.ratio), Some(None));
+        // cleared: the same content as the baseline's, and the slow renders spike
+        s.pages_changed(Work::default());
+        slow.second(&mut s, &mut now, &mut waited);
+        slow.second(&mut s, &mut now, &mut waited);
+        let spike = s.view().backed_off.expect("the ratio counts again");
+        assert_eq!(spike.cause, SpikeCause::RenderTime);
+    }
+
+    #[test]
+    fn a_change_during_a_baseline_starts_that_baseline_again() {
+        let sim = Sim::default();
+        let mut s = LimitSearch::new(SearchParams::default(), 2);
+        let (mut now, mut waited) = (0, 0);
+        s.step(now, Some(waited));
+        s.pages_changed(words("a"));
+        assert!(s.taking_baseline());
+        sim.second(&mut s, &mut now, &mut waited);
+        // the first step after the change opens the new dwell
+        sim.second(&mut s, &mut now, &mut waited);
+        assert_eq!(s.in_flight(), 2);
+    }
+
+    /// The baselines a pair takes again stay usable through a change: one that lands in the
+    /// middle of it restarts that dwell, the side goes back to its level, and the baseline
+    /// is taken once more on plain pages.
+    #[test]
+    fn a_change_in_the_middle_of_a_rebaseline_does_not_break_it() {
+        let sim = Sim {
+            time_from: 4,
+            ..Sim::default()
+        };
+        let mut pair = Pair::new(SearchParams::default(), 2);
+        let (mut now, mut waited) = (0, [0; 2]);
+        let second = |pair: &mut Pair, now: &mut u64, waited: &mut [u64; 2]| {
+            for (side, search) in pair.sides.iter_mut().enumerate() {
+                // one render a page and second, as the sim's sides are fed
+                let (level, epoch) = (search.in_flight(), search.epoch());
+                for page in 0..2 {
+                    for _ in 0..3 {
+                        search.render(Render {
+                            page,
+                            ms: if level >= sim.time_from { 200.0 } else { 100.0 },
+                            ok: true,
+                            level,
+                            epoch,
+                        });
+                    }
+                }
+                waited[side] += 0;
+            }
+            *now += 1_000;
+            pair.step(*now, [Some(waited[0]), Some(waited[1])]);
+        };
+        while !pair.sides[0].taking_baseline() || pair.sides[0].limit().is_none() {
+            second(&mut pair, &mut now, &mut waited);
+            assert!(now < 100_000);
+        }
+        for s in &mut pair.sides {
+            s.pages_changed(words("a"));
+        }
+        while pair.sides[0].taking_baseline() {
+            second(&mut pair, &mut now, &mut waited);
+            assert!(now < 200_000);
+        }
+        assert_eq!(pair.sides[0].in_flight(), 3, "back to the level it held");
+        // nothing is taken again while the overlay is up
+        for _ in 0..10 {
+            second(&mut pair, &mut now, &mut waited);
+            assert!(!pair.sides.iter().any(LimitSearch::taking_baseline));
+        }
+        for s in &mut pair.sides {
+            s.pages_changed(Work::default());
+        }
+        let mut again = [false; 2];
+        for _ in 0..30 {
+            second(&mut pair, &mut now, &mut waited);
+            for (i, s) in pair.sides.iter().enumerate() {
+                again[i] |= s.taking_baseline();
+            }
+        }
+        assert_eq!(again, [true, true], "on plain pages, both again");
+        assert_eq!(pair.sides[0].in_flight(), 3);
+    }
+
+    /// Each side has its own most renders in flight, and starting again keeps it.
     #[test]
     fn a_sides_own_most_survives_a_restart_and_caps_its_level() {
         let mut pair = Pair::new(SearchParams::default(), 2);

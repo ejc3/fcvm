@@ -1868,7 +1868,7 @@ enum Applied {
 /// Apply the coordinator's order. An overlay that is not the one the replays serve (by its
 /// content and its number) is written to both sides' files by rename, so a render sees the old
 /// bytes or the new ones whole, and the wall is told what the replays serve from then on. The
-/// wall then takes the order: a new overlay starts both searches again. No order, or one that
+/// wall then takes the order: a new overlay has every page rendered again. No order, or one that
 /// says `run: false`, stops the module.
 fn apply_order(
     wall: &mut Wall,
@@ -3476,9 +3476,9 @@ mod tests {
 
     /// An overlay order writes each side's bytes (the text escaped, a Chromium-only
     /// transform on the fcvm side alone), the report then names the order the replays serve,
-    /// and both searches start again: the windows are emptied, the counts go on.
+    /// and every page is rendered again: the windows are emptied, the counts go on.
     #[test]
-    fn an_overlay_order_is_written_for_each_side_and_restarts_the_search() {
+    fn an_overlay_order_is_written_for_each_side_and_renders_every_page_again() {
         let dir = tempfile::tempdir().unwrap();
         let files = [dir.path().join("fcvm.html"), dir.path().join("kite.html")];
         for f in &files {

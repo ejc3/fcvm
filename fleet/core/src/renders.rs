@@ -38,8 +38,8 @@ pub struct RendersConfig {
     pub overlay_ms: u64,
     /// The least time between two overlay changes from one client.
     pub change_interval_ms: u64,
-    /// The least time between two overlay changes from anyone: every change starts both
-    /// sides' searches again.
+    /// The least time between two overlay changes from anyone: every change renders every
+    /// page again on both sides.
     pub global_interval_ms: u64,
 }
 
@@ -89,7 +89,8 @@ pub struct RendersHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchPhase {
-    /// Nothing rendered yet at one in flight: no baseline.
+    /// Nothing rendered yet at one in flight (no baseline), or every page being rendered
+    /// once after an overlay change.
     #[default]
     Starting,
     /// Raising renders in flight a step at a time.
