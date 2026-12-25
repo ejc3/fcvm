@@ -1674,7 +1674,17 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual(self.wall_verdicts(("mid",)), (1, ["inconclusive", "pass"]))
 
     def test_a_wall_tile_that_refuses_the_plain_request_too_counts_against_its_image(self):
-        self.assertEqual(self.wall_verdicts(("mid", "std")), (2, ["inconclusive", "image_failure"]))
+        self.assertEqual(self.wall_verdicts(("mid", "std")), (2, ["image_failure", "image_failure"]))
+
+    def test_every_tile_that_refuses_the_pages_request_is_asked_for_the_plain_one(self):
+        # A wall of a broken image: one tile left inconclusive would leave the release gate
+        # without a verdict (#3016).
+        def second(state):
+            state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", host="h-9"))
+        _, _, _, lines = self.run_flow(refuses=("mid", "std"), shape=second)
+        entries = next(l for l in lines if "attribution" in l)["attribution"]
+        self.assertEqual([(e["tile"], e["verdict"]) for e in entries if e["mode"] == "wall"],
+                         [(t, "image_failure") for t in ("t:1", "t:9", "t:1", "t:9")])
 
     def test_the_std_probe_takes_the_tile_as_it_is_after_the_sweep(self):
         new = "wss://y.tiles.fcvm.dev/frames"

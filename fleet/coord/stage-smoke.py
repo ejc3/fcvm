@@ -3132,11 +3132,11 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         watchers.append(replacements.see)
     swept = probe_all(jobs)
     # A wall tile is also asked for std, which the page takes where the link carries it. The
-    # renderer keeps one stream a viewer, so this one is opened alone, after the rest. It is the
-    # plain request, the one whose 400 counts against an image, so when no wall tile passed it
-    # goes to one refused with 400.
-    chosen = ({p.tile for p in swept if p.mode == "wall" and p.ok}
-              or {p.tile for p in swept if p.mode == "wall" and p.seen == {"status": 400}})
+    # renderer keeps one stream a viewer, so these are opened alone, after the rest. It is the
+    # plain request, the one whose 400 counts against an image, so every tile that refused the
+    # page's request with 400 is asked too, and its answer decides for that tile.
+    refused = [p for p in swept if p.mode == "wall" and p.seen == {"status": 400}]
+    chosen = {p.tile for p in refused} or {p.tile for p in swept if p.mode == "wall" and p.ok}
     if chosen:
         # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
         # it is now.
@@ -3146,10 +3146,16 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         walls = [job for job in again if job[0] == "wall"]
         # Never skipped: with the chosen tiles gone it is another one, and with no wall tile
         # running now, a chosen one as the sweep had it.
-        walls = ([job for job in walls if job[2].get("id") in chosen] or walls
-                 or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen])
-        # Preferably one that a single host or instance serves: a failure names it.
-        swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
+        still = [job for job in walls if job[2].get("id") in chosen]
+        walls = still or walls or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen]
+        if not (refused and still):  # Preferably one that a single host or instance serves: a failure names it.
+            walls = [min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1)]
+        for job in walls:
+            plain = probe_tile(*job, std=True)
+            swept.append(plain)
+            for p in refused:
+                same = (p.tile, p.hosts, p.instances) == (plain.tile, plain.hosts, plain.instances)
+                p.image_failure = p.image_failure or (same and plain.image_failure)
     probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
