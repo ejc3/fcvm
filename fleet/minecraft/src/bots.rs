@@ -1023,6 +1023,27 @@ pub fn read_world(
     *cur = Some(g);
 }
 
+/// Where every player is and which way it looks, once for each. A client keeps an entity of its
+/// own for itself, and one more for it may come from what the server told another bot's client,
+/// which holds a place that is not kept up: the client's own (`own`) is the one that counts.
+fn places(
+    ecs: &mut azalea::ecs::world::World,
+    own: &[azalea::ecs::entity::Entity],
+) -> Vec<(azalea::entity::EntityUuid, azalea::Vec3, f32)> {
+    use azalea::ecs::prelude::{Entity, With};
+    use azalea::entity::{EntityUuid, LookDirection, Position, metadata::Player as PlayerMarker};
+    let mut q = ecs
+        .query_filtered::<(Entity, &EntityUuid, &Position, &LookDirection), With<PlayerMarker>>();
+    let mut all: Vec<_> = q
+        .iter(ecs)
+        .map(|(entity, uuid, at, look)| (!own.contains(&entity), *uuid, **at, look.y_rot()))
+        .collect();
+    all.sort_by_key(|p| p.0);
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|p| seen.insert(*p.1));
+    all.into_iter().map(|p| (p.1, p.2, p.3)).collect()
+}
+
 fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
     let names: Vec<String> = (0..tile.cfg.bots).map(|n| name(tile, n)).collect();
     let mut players = Vec::new();
@@ -1030,17 +1051,11 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
         .iter()
         .find(|b| b.as_ref().is_some_and(|c| c.logged_in()))
     {
-        use azalea::ecs::prelude::With;
-        use azalea::entity::{LookDirection, Position, metadata::Player as PlayerMarker};
         if let Ok(list) = b.tab_list() {
-            let mut ecs = b.ecs.write();
-            let mut q = ecs.query_filtered::<(&azalea::entity::EntityUuid, &Position, &LookDirection), With<PlayerMarker>>();
-            let mut seen = std::collections::HashSet::new();
-            for (uuid, pos, look) in q.iter(&ecs) {
-                if !seen.insert(**uuid) {
-                    continue;
-                }
-                let Some(info) = list.get(&**uuid) else {
+            let own: Vec<_> = bots.iter().flatten().map(|b| b.entity).collect();
+            let at = places(&mut b.ecs.write(), &own);
+            for (uuid, pos, yaw) in at {
+                let Some(info) = list.get(&*uuid) else {
                     continue;
                 };
                 let name = info.profile.name.clone();
@@ -1052,7 +1067,7 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
                     x: pos.x,
                     y: pos.y,
                     z: pos.z,
-                    yaw: look.y_rot(),
+                    yaw,
                 });
             }
         }
@@ -1127,6 +1142,42 @@ mod tests {
             (BlockKind::PurpleWool, Block::Wool(7)),
         ] {
             assert_eq!(name_there(kind.into()), block.name());
+        }
+    }
+
+    /// The page drew a bot 30 blocks over the one that was building: the place of another
+    /// client's entity for it, whichever of the two was made first.
+    #[test]
+    fn a_bot_is_where_its_own_client_has_it() {
+        use azalea::entity::{EntityUuid, LookDirection, Position, metadata};
+        let at = |x: f64, y: f64| Position::new(azalea::Vec3::new(x, y, 0.5));
+        let (bot, visitor) = (1, 2);
+        for own_first in [true, false] {
+            let mut ecs = azalea::ecs::world::World::new();
+            let mut spawn = |uuid: u128, p: Position| {
+                ecs.spawn((
+                    metadata::Player,
+                    EntityUuid::new(format!("{uuid:032x}").parse().unwrap()),
+                    p,
+                    LookDirection::default(),
+                ))
+                .id()
+            };
+            let own = if own_first {
+                let own = spawn(bot, at(4.0, 65.0));
+                spawn(bot, at(0.0, 100.0));
+                own
+            } else {
+                spawn(bot, at(0.0, 100.0));
+                spawn(bot, at(4.0, 65.0))
+            };
+            spawn(visitor, at(9.0, 66.0));
+            let mut got: Vec<_> = places(&mut ecs, &[own])
+                .into_iter()
+                .map(|(uuid, p, _)| (uuid.as_u128(), p.x, p.y))
+                .collect();
+            got.sort_by_key(|p| p.0);
+            assert_eq!(got, [(bot, 4.0, 65.0), (visitor, 9.0, 66.0)], "{own_first}");
         }
     }
 
