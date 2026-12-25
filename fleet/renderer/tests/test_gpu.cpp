@@ -27,7 +27,10 @@
 // detail (0.20% of the hold's pixels stand out there, 1.55% here).
 #define SPECKLE_CLOUDS 0.40
 #define SPECKLE_SNOW 0.60
-// Section 10b's bound on pixels brighter than all of the converged picture around them.
+// Section 10b's bound on pixels brighter than all of the converged picture around them, for the
+// far shore. Measured on a T4 (hold, moving, hold after motion): 117, 65 and 121 with the
+// denoiser filtering the pixels that mix two kinds, 10, 3 and 0 without. The ridge is printed
+// only: 39, 3 and 2 either way.
 #define EDGE_DOTS_MAX 40
 // Section 10c's bounds. Measured on a T4: main (93c33125) 80 pixels flickering and a rim of
 // 8.19; with the four-point cut and the glow toward the letters' color, 35 and 3.33.
