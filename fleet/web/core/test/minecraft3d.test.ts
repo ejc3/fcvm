@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MATERIALS, type McPlayer, type McWorld } from "../minecraft.ts";
+import { BLOCKS, MATERIALS, type McPlayer, type McWorld } from "../minecraft.ts";
 import { groundAt, sceneOf } from "../minecraft-scene.ts";
 import {
   BOX_FLOATS,
@@ -175,6 +175,54 @@ describe("the camera", () => {
         else if (shot.kind === "wide") for (const p of players) expect(inFrame(shot.cam, p), `${seed} ${t} wide`).toBe(true);
       }
     }
+  });
+
+  describe("where someone built", () => {
+    const code = (name: (typeof BLOCKS)[number]) => BLOCKS.indexOf(name) + 1;
+    /** A flat world whose tile sends blocks, with red towers 20 high on the columns `on` says. */
+    const built = (on: (x: number, z: number) => boolean, side = 48) => {
+      const put: Record<string, [number, number]> = {};
+      const runs = Array.from({ length: side * side }, (_, i) => {
+        const [x, z] = [i % side, Math.floor(i / side)];
+        if (!on(x, z)) return Uint8Array.of(code("grass"), 1, code("dirt"), 2);
+        put[`${x},${z}`] = [M("red"), 150];
+        return Uint8Array.of(code("red"), 20, code("grass"), 1, code("dirt"), 1);
+      });
+      return sceneOf({ ...world(put, side), blocks: { runs, codes: Uint8Array.from({ length: BLOCKS.length + 1 }, (_, i) => i) } }, null);
+    };
+    const p = bot(24.5, 24.5, 130, 0);
+
+    it("sees past a tower that hides the bot it follows or fills the tile, and stays where it was", () => {
+      const open = built(() => false);
+      const free = chaseCam(open, p);
+      expect(free.open).toBe(false);
+      // a tower half way from the eye to the bot, and one right beside the eye
+      const between = [Math.floor((free.eye[0] + p.x) / 2), Math.floor((free.eye[2] + p.z) / 2)];
+      const beside = [Math.floor(free.eye[0]) + 2, Math.floor(free.eye[2])];
+      for (const [tx, tz] of [between, beside]) {
+        const s = built((x, z) => x === tx && z === tz);
+        const cam = chaseCam(s, p);
+        expect(cam.eye, `${tx},${tz}`).toEqual(free.eye);
+        expect(cam.open, `${tx},${tz}`).toBe(true);
+        // so the bot shows, and has its name
+        expect(labelsOf(s, [p], cam, 400, 400, 1).map((l) => l.name)).toEqual([p.name]);
+      }
+      // a tower behind the bot is in nobody's way
+      const behind = built((x, z) => x === 24 && z === Math.floor(p.z + (p.z - free.eye[2]) / 2));
+      expect(chaseCam(behind, p).open).toBe(false);
+    });
+
+    it("follows a bot into a house: the camera stays by the land's level and cuts the roof", () => {
+      const house = built((x, z) => Math.abs(x - 24) < 4 && Math.abs(z - 24) < 4);
+      expect(showsAbove(house, p)).toBe(true);
+      const cam = chaseCam(house, p);
+      expect(cam.open).toBe(true);
+      expect(cam.eye[1]).toBeLessThan(150);
+      // the circle goes round the bot, not over the roof it is under
+      const round = orbitCam(house, p, { az: 0.3 });
+      expect(round.open).toBe(true);
+      expect(round.subject[1]).toBe(131);
+    });
   });
 
   it("shows a different shot on every tile at the same instant, and uses every kind", () => {

@@ -8,7 +8,7 @@
 // socket (`y + 64`), so a column whose byte is h has its top face at y = h.
 
 import type { Box } from "./layout.ts";
-import { groundAt, type McScene } from "./minecraft-scene.ts";
+import { groundAt, landAt, type McScene } from "./minecraft-scene.ts";
 import { FIGURE_PARTS } from "./minecraft-textures.ts";
 import { MATERIAL_COLORS, type McPlayer, type McRegion } from "./minecraft.ts";
 
@@ -43,9 +43,9 @@ export function scenePlayer(region: McRegion, p: McPlayer): ScenePlayer {
   return { name: p.name, x: p.x - region.x0, y: p.y + 63, z: p.z - region.z0, yaw: (p.yaw * Math.PI) / 180, bot: p.bot, driven: p.driven, stride: 0 };
 }
 
-/** Whether any of a figure shows above the ground or water it stands in. */
+/** Whether any of a figure shows above the land or water it stands in; a roof over it is no matter, the camera sees past that (McCamera.open). */
 export function showsAbove(s: McScene, p: ScenePlayer): boolean {
-  return p.x >= 0 && p.z >= 0 && p.x < s.w && p.z < s.h && p.y + 1.7 >= groundAt(s, p.x, p.z);
+  return p.x >= 0 && p.z >= 0 && p.x < s.w && p.z < s.h && p.y + 1.7 >= landAt(s, p.x, p.z);
 }
 
 /** Floats of a box instance: its place, its size, its yaw and its swing, its colour, its glow (below 0: a shadow), and its part's index in FIGURE_PARTS. */
@@ -93,6 +93,8 @@ export interface McCamera {
   /** Trees within `cut` blocks or so of the line from the eye to `subject` are not drawn (0: all are). */
   subject: McVec3;
   cut: number;
+  /** A build stands before the subject or round the eye: it is left out the same way. */
+  open: boolean;
   /** The region's outermost blocks fade into the sky over this many (0: its edge shows, cut like a cake). */
   edgeFade: number;
 }
@@ -114,24 +116,45 @@ export const SHOT_MS = 10_000;
 export const RECENT_CUT_MS = 15_000;
 const KINDS: readonly ShotKind[] = ["orbit", "chase", "orbit", "wide"];
 
-function keepAbove(s: McScene, eye: McVec3, clear: number): McVec3 {
+type HeightAt = (s: McScene, x: number, z: number) => number;
+
+function keepAbove(s: McScene, eye: McVec3, clear: number, height: HeightAt = landAt): McVec3 {
   let top = 0;
-  for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) top = Math.max(top, groundAt(s, eye[0] + dx, eye[2] + dz));
+  for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) top = Math.max(top, height(s, eye[0] + dx, eye[2] + dz));
   eye[1] = Math.max(eye[1], top + clear);
   return eye;
 }
 
-/** Raise the eye, up to `lifts` times, until no ground stands between it and `to`; whether it then sees it. */
+/** Whether anything `height` says stands between the eye and `to`. */
+function hides(s: McScene, eye: McVec3, to: McVec3, height: HeightAt): boolean {
+  for (let k = 1; k < 24; k++) {
+    const t = k / 24;
+    const x = eye[0] + (to[0] - eye[0]) * t;
+    const z = eye[2] + (to[2] - eye[2]) * t;
+    if (x >= 0 && z >= 0 && x < s.w && z < s.h && height(s, x, z) > eye[1] + (to[1] - eye[1]) * t - 0.3) return true;
+  }
+  return false;
+}
+
+/** A build this near the eye, blocks each way, is out of its way. */
+const NEAR_EYE = 3;
+
+/** Whether a build hides `to` from the eye, or stands so near the eye that it would fill the picture. */
+function shutIn(s: McScene, eye: McVec3, to: McVec3): boolean {
+  for (let dz = -NEAR_EYE; dz <= NEAR_EYE; dz++) {
+    for (let dx = -NEAR_EYE; dx <= NEAR_EYE; dx++) {
+      const x = eye[0] + dx;
+      const z = eye[2] + dz;
+      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > landAt(s, x, z) + 1 && groundAt(s, x, z) > eye[1] - 1) return true;
+    }
+  }
+  return hides(s, eye, to, groundAt);
+}
+
+/** Raise the eye, up to `lifts` times, until no land stands between it and `to`; whether it then sees it. */
 function clearSight(s: McScene, eye: McVec3, to: McVec3, lifts: number): boolean {
   for (let lift = 0; ; lift++) {
-    let blocked = false;
-    for (let k = 1; k < 24 && !blocked; k++) {
-      const t = k / 24;
-      const x = eye[0] + (to[0] - eye[0]) * t;
-      const z = eye[2] + (to[2] - eye[2]) * t;
-      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > eye[1] + (to[1] - eye[1]) * t - 0.3) blocked = true;
-    }
-    if (!blocked) return true;
+    if (!hides(s, eye, to, landAt)) return true;
     if (lift >= lifts) return false;
     eye[1] += 3;
   }
@@ -147,21 +170,23 @@ export function chaseCam(s: McScene, p: { x: number; y: number; z: number; yaw: 
   const back = o.back ?? 8;
   const side = o.side ?? 2.5;
   const eye = keepAbove(s, [p.x - fx * back - fz * side, p.y + (o.up ?? 4), p.z - fz * back + fx * side], 2.2);
-  clearSight(s, eye, [p.x, p.y + 1, p.z], 6);
-  return { eye, target: [p.x + fx * 3, p.y + 1.6, p.z + fz * 3], fov: 1.0, fog: [45, 120], subject: [p.x, p.y + 1, p.z], cut: 2.6, edgeFade: EDGE_FADE };
+  const subject: McVec3 = [p.x, p.y + 1, p.z];
+  clearSight(s, eye, subject, 6);
+  return { eye, target: [p.x + fx * 3, p.y + 1.6, p.z + fz * 3], fov: 1.0, fog: [45, 120], subject, cut: 2.6, open: shutIn(s, eye, subject), edgeFade: EDGE_FADE };
 }
 
-/** A low circle round a point, from where the point can be seen. */
-export function orbitCam(s: McScene, p: { x: number; z: number }, o: { az: number; r?: number; up?: number; look?: number }): McCamera {
+/** A low circle round a point, from where the point can be seen: round a figure when it has a `y`, else round the top of what stands there. */
+export function orbitCam(s: McScene, p: { x: number; z: number; y?: number }, o: { az: number; r?: number; up?: number; look?: number }): McCamera {
   const r = o.r ?? 15;
-  const gy = groundAt(s, p.x, p.z);
+  const gy = p.y ?? groundAt(s, p.x, p.z);
+  const subject: McVec3 = [p.x, gy + 1, p.z];
   // From the side asked for; if a hill hides the point from there, from the next side that sees it.
   let eye: McVec3 = [0, 0, 0];
   for (const turn of [0, 1.2, -1.2, 2.4, -2.4, Math.PI]) {
     eye = keepAbove(s, [p.x + Math.cos(o.az + turn) * r, gy + (o.up ?? 9), p.z + Math.sin(o.az + turn) * r], 2.5);
-    if (clearSight(s, eye, [p.x, gy + 1, p.z], 2)) break;
+    if (clearSight(s, eye, subject, 2)) break;
   }
-  return { eye, target: [p.x, gy + (o.look ?? 2), p.z], fov: 0.9, fog: [50, 130], subject: [p.x, gy + 1, p.z], cut: 2.8, edgeFade: EDGE_FADE };
+  return { eye, target: [p.x, gy + (o.look ?? 2), p.z], fov: 0.9, fog: [50, 130], subject, cut: 2.8, open: shutIn(s, eye, subject), edgeFade: EDGE_FADE };
 }
 
 /** The wide view's eye is never further than this from the middle of the world, blocks along the ground. */
@@ -176,8 +201,8 @@ export function wideCam(s: McScene, az: number): McCamera {
   const r = Math.min(Math.max(s.w, s.h) * 0.92, WIDE_MAX_R);
   const mid = groundAt(s, s.w / 2, s.h / 2);
   const eye: McVec3 = [s.w / 2 + Math.cos(az) * r, mid + 64, s.h / 2 + Math.sin(az) * r];
-  if (eye[0] >= 0 && eye[0] < s.w && eye[2] >= 0 && eye[2] < s.h) keepAbove(s, eye, 2.5);
-  return { eye, target: [s.w / 2, mid + 2, s.h / 2], fov: 0.72, fog: [150, 330], subject: [0, 0, 0], cut: 0, edgeFade: 0 };
+  if (eye[0] >= 0 && eye[0] < s.w && eye[2] >= 0 && eye[2] < s.h) keepAbove(s, eye, 2.5, groundAt);
+  return { eye, target: [s.w / 2, mid + 2, s.h / 2], fov: 0.72, fog: [150, 330], subject: [0, 0, 0], cut: 0, open: false, edgeFade: 0 };
 }
 
 export interface ShotInput {
@@ -237,7 +262,7 @@ export function shotOf(inp: ShotInput): McShot {
   const turn = hash2(cut, inp.seed) * Math.PI * 2;
   const shown = inp.players.filter((p) => showsAbove(s, p));
   const siteOf = (i: number) => ({ x: (i % s.w) + 0.5, z: Math.floor(i / s.w) + 0.5 });
-  const orbit = (p: { x: number; z: number }, name: string | null, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u * 1.0, r, up: r * (pick % 2 === 0 ? 0.55 : 0.3), look: pick % 2 === 0 ? 2 : 3 }), figScale: r > 16 ? 1.4 : 1.15, follows: name });
+  const orbit = (p: { x: number; z: number; y?: number }, name: string | null, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u * 1.0, r, up: r * (pick % 2 === 0 ? 0.55 : 0.3), look: pick % 2 === 0 ? 2 : 3 }), figScale: r > 16 ? 1.4 : 1.15, follows: name });
   const cue = inp.cue ?? null;
   const recent = cue !== null && cue >= 0 && cue < s.w * s.h ? siteOf(cue) : null;
   if (recent !== null) {
@@ -266,7 +291,7 @@ export function stillShotOf(prev: McShot | null, inp: ShotInput): McShot {
   if (px !== next.cam.eye[0] || pz !== next.cam.eye[2]) return next;
   const s = inp.scene;
   if (px < 0 || px >= s.w || pz < 0 || pz >= s.h) return prev;
-  return keepAbove(s, [px, py, pz], 2.5)[1] > py ? next : prev;
+  return keepAbove(s, [px, py, pz], 2.5, groundAt)[1] > py ? next : prev;
 }
 
 // ---- matrices (column-major, as WebGL takes them) ----------------------------------------------
@@ -350,12 +375,14 @@ export function labelsOf(s: McScene, players: readonly ScenePlayer[], cam: McCam
     const head: McVec3 = [p.x, p.y + 2.25 * figScale, p.z];
     const q = project(vp, head);
     if (q === null || Math.abs(q[0]) > 0.97 || Math.abs(q[1]) > 0.95) continue;
+    // the one the camera follows shows where a build is cut open for it
+    const height = cam.open && Math.hypot(p.x - cam.subject[0], p.z - cam.subject[2]) < 1 ? landAt : groundAt;
     let hidden = false;
     for (let k = 1; k < 32 && !hidden; k++) {
       const t = k / 32;
       const x = cam.eye[0] + (head[0] - cam.eye[0]) * t;
       const z = cam.eye[2] + (head[2] - cam.eye[2]) * t;
-      if (x >= 0 && z >= 0 && x < s.w && z < s.h && groundAt(s, x, z) > cam.eye[1] + (head[1] - cam.eye[1]) * t + 0.2) hidden = true;
+      if (x >= 0 && z >= 0 && x < s.w && z < s.h && height(s, x, z) > cam.eye[1] + (head[1] - cam.eye[1]) * t + 0.2) hidden = true;
     }
     if (!hidden) out.push({ name: p.name, x: (q[0] * 0.5 + 0.5) * boxW, y: (0.5 - q[1] * 0.5) * boxH - 4, driven: p.driven });
   }

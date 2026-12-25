@@ -1,13 +1,15 @@
 // A tile's columns as a world of blocks, meshed into faces (minecraft-mesh.ts). The view socket
 // carries one top block a column, and the ground under what grows or floats; the rest is filled in
 // here from how such worlds are made: soil over stone, a tree's crown a few blocks thick round
-// its trunk, a lake's bed, a built block standing on the ground beside it. Pure.
+// its trunk, a lake's bed, a built block standing on the ground beside it. A tile that sends each
+// column's blocks (minecraft-blocks.ts) leaves nothing to fill in but what is under them. Pure.
 //
 // Scene coordinates: x and z are a column's place in the grid, y is the height byte of the view
 // socket (`y + 64`), so a column whose byte is h has its top face at y = h.
 
-import { changedSections, COLUMN_DIFF, COLUMN_RECENT, isCube, levelsFor, makeVolume, meshSection, SECTION, topsOf, type McSection, type Tops, type Volume, updateTops } from "./minecraft-mesh.ts";
-import { MATERIALS, type McWorld } from "./minecraft.ts";
+import { changedSections, COLUMN_DIFF, COLUMN_RECENT, isCube, isFirm, isLeaves, isLog, isWater, levelsFor, makeVolume, meshSection, SECTION, topsOf, type McSection, type Tops, type Volume, updateTops } from "./minecraft-mesh.ts";
+import type { Runs } from "./minecraft-blocks.ts";
+import { BLOCKS, MATERIALS, type McWorld } from "./minecraft.ts";
 
 const idx = (name: (typeof MATERIALS)[number]) => MATERIALS.indexOf(name);
 const WATER = idx("water");
@@ -59,6 +61,8 @@ export interface McScene {
   h: number;
   /** Per column, where a figure stands: the ground, a build's top, or a lake's surface. */
   ground: Uint8Array;
+  /** Per column, the land or the lake's surface under what was put up on it; `ground` where the tile does not say what is under a build. */
+  land: Uint8Array;
   /** Blocks a drawn column spans each way: 1, or more on a device that draws slowly. */
   step: number;
   /** The world's faces, cut into squares; a rebuild hands back the squares that did not change. */
@@ -243,6 +247,80 @@ function columnsOf(top: Uint8Array, high: Uint8Array, g: { m: Uint8Array; h: Uin
   return { soilM, soilH, wet, builtM, builtH, leafB, leafH, small };
 }
 
+/** Blocks that are put up and not found, by code: what stands on the land and is none of it. */
+const PUT_UP = new Uint8Array(256);
+for (const [i, name] of BLOCKS.entries()) {
+  const made = ["brick", "metal", "glow", "glass", "cobblestone", "bookshelf", "workbench", "furnace", "chest"].includes(name) || name.endsWith("planks") || name.endsWith("bricks");
+  if (made || (i >= FIRST_DYE && i < MATERIALS.length)) PUT_UP[i + 1] = 1;
+}
+/** Soil, by code: stone over it was put there. */
+const SOIL = new Uint8Array(256);
+for (const name of ["grass", "dirt", "path", "farmland", "sand", "gravel", "moss", "mushroom", "mud"] as const) SOIL[idx(name) + 1] = 1;
+
+/** What a column's runs say of it, as height bytes; `land` is -1 where a build goes on below the last run. */
+interface Read {
+  ground: number;
+  land: number;
+  /** The highest full block: a lake's bed, a roof. */
+  firm: number;
+}
+
+/** Read one column's runs, whose top block is at byte `h`. */
+function readRuns(runs: Runs, h: number): Read {
+  let y = h;
+  let ground = -1;
+  let land = -1;
+  let firm = -1;
+  let leaves = false;
+  let built = false;
+  let above = 0;
+  for (let i = 0; i < runs.length; i += 2) {
+    const c = runs[i]!;
+    const log = isLog(c);
+    if (isLeaves(c)) leaves = true;
+    const cube = isFirm(c) || (log && !leaves);
+    if (cube && firm < 0) firm = y;
+    if (cube || isWater(c)) {
+      if (ground < 0) ground = y;
+      // the land is the first run with nothing put up under it
+      if (PUT_UP[c] || log) {
+        built = true;
+        land = -1;
+      } else {
+        if (SOIL[c] && above === STONE + 1) {
+          built = true;
+          land = y;
+        } else if (land < 0) land = y;
+      }
+    }
+    above = c;
+    y -= runs[i + 1]!;
+  }
+  if (ground < 0) ground = Math.max(0, y);
+  return { ground, land: built ? land : ground, firm: firm < 0 ? ground : firm };
+}
+
+/** Give each column marked -1 the value of one beside it that has one, a ring further in each time. */
+function fillIn(v: Int16Array, w: number): void {
+  let left: number[] = [];
+  v.forEach((x, i) => {
+    if (x < 0) left.push(i);
+  });
+  while (left.length > 0) {
+    const found: [number, number][] = [];
+    const rest: number[] = [];
+    for (const i of left) {
+      const x = i % w;
+      const got = Math.max(x > 0 ? v[i - 1]! : -1, x < w - 1 ? v[i + 1]! : -1, v[i - w] ?? -1, v[i + w] ?? -1);
+      if (got < 0) rest.push(i);
+      else found.push([i, got]);
+    }
+    if (found.length === 0) break;
+    for (const [i, y] of found) v[i] = y;
+    left = rest;
+  }
+}
+
 /** Give each column without soil the mean height of its neighbours that have it, and their material: a ring further in each time. */
 function spread(soilM: Uint8Array, soilH: Uint8Array, wet: Uint8Array, known: Uint8Array, capA: (i: number) => number, capB: (i: number) => number, w: number, h: number): void {
   const n = w * h;
@@ -320,26 +398,43 @@ export class McMesher {
       return { m, h: y };
     };
     const { m: top, h: high } = split(cells);
-    const g = opts.ground && opts.ground.length === n * 2 ? split(opts.ground) : null;
-    const cols = columnsOf(top, high, g, w, h);
+    const runs = world.blocks?.runs.length === n ? world.blocks.runs : null;
+    const g = runs === null && opts.ground && opts.ground.length === n * 2 ? split(opts.ground) : null;
+    const cols = runs === null ? columnsOf(top, high, g, w, h) : null;
 
     const src = opts.diffFrom && opts.diffFrom.length === cells.length ? opts.diffFrom : null;
     let diff = 0;
     const builds: number[] = [];
     const flags = new Uint8Array(n);
     const ground = new Uint8Array(n);
+    let land = ground;
+    const lands = new Int16Array(runs === null ? 0 : n);
     let lowest = 255;
     let highest = 0;
     for (let i = 0; i < n; i++) {
-      if (top[i]! >= FIRST_DYE) builds.push(i);
       if (src !== null && (src[i * 2] !== cells[i * 2] || src[i * 2 + 1] !== cells[i * 2 + 1])) {
         flags[i] = COLUMN_DIFF;
         diff++;
       }
-      // a trunk is not ground: nobody stands in it, and the camera leaves it out of its way
-      ground[i] = cols.wet[i]! || (CLASS[top[i]!] === BUILT || (cols.builtH[i] && cols.builtM[i] !== WOOD) ? cols.builtH[i]! : cols.soilH[i]!);
       if (high[i]! > highest) highest = high[i]!;
-      if (cols.soilH[i]! < lowest && !(top[i] === 0 && high[i] === 0)) lowest = cols.soilH[i]!;
+      let bed: number;
+      if (cols === null) {
+        const read = readRuns(runs![i]!, high[i]!);
+        ground[i] = read.ground;
+        lands[i] = read.land;
+        bed = read.firm;
+        if (read.land >= 0 && read.ground > read.land + 1) builds.push(i);
+      } else {
+        // a trunk is not ground: nobody stands in it, and the camera leaves it out of its way
+        ground[i] = cols.wet[i]! || (CLASS[top[i]!] === BUILT || (cols.builtH[i] && cols.builtM[i] !== WOOD) ? cols.builtH[i]! : cols.soilH[i]!);
+        bed = cols.soilH[i]!;
+        if (top[i]! >= FIRST_DYE) builds.push(i);
+      }
+      if (bed < lowest && !(top[i] === 0 && high[i] === 0)) lowest = bed;
+    }
+    if (cols === null) {
+      fillIn(lands, w);
+      land = Uint8Array.from(lands, (y, i) => (y < 0 ? ground[i]! : Math.min(y, ground[i]!)));
     }
     for (const i of opts.recent ?? []) if (i >= 0 && i < n) flags[i]! |= COLUMN_RECENT;
     // the lowest block drawn stands one over the floor, and byte 0 is a block
@@ -354,7 +449,10 @@ export class McMesher {
     const v = makeVolume(dw, dh, floor, levels, this.spare);
     const stand = (vol: Volume, c: number, i: number) => {
       const unknown = top[i] === 0 && high[i] === 0;
-      if (!unknown) fillColumn(vol, c, cols, i, i % w, Math.floor(i / w));
+      vol.land[c] = land[i]!;
+      if (unknown) return;
+      if (cols === null) fillRuns(vol, c, runs![i]!, high[i]!, i % w, Math.floor(i / w));
+      else fillColumn(vol, c, cols, i, i % w, Math.floor(i / w));
     };
     for (let dz = 0; dz < dh; dz++) {
       for (let dx = 0; dx < dw; dx++) {
@@ -428,7 +526,7 @@ export class McMesher {
     this.spare = this.volume;
     this.volume = v;
     this.last = { step, w, h, sections: sections.slice(0, nx * nz) };
-    return { w, h, ground, step, sections, faces: sections.reduce((k, s) => k + s.solid + s.cut + s.water, 0), floor, sites: sitesOf(builds, w), diff };
+    return { w, h, ground, land, step, sections, faces: sections.reduce((k, s) => k + s.solid + s.cut + s.water, 0), floor, sites: sitesOf(builds, w), diff };
   }
 }
 
@@ -454,6 +552,36 @@ function fillColumn(v: Volume, c: number, cols: Columns, i: number, x: number, z
     if (y < v.floor + v.high) b[o + y] = cols.small[i]!;
   }
   if (m === GRASS && soil > v.floor && isCube(b[o + soil + 1]!)) b[o + soil] = DIRT + 1;
+}
+
+/** Put a column's own blocks into column `c` of a volume, and under the last of them what is under such a block. */
+function fillRuns(v: Volume, c: number, runs: Runs, h: number, x: number, z: number): void {
+  const b = v.blocks;
+  const o = c * v.high - v.floor;
+  let y = h;
+  /** The last block, and how many of it in a row. */
+  let last = 0;
+  let len = 0;
+  for (let i = 0; i < runs.length && y > v.floor; i += 2) {
+    last = runs[i]!;
+    len = runs[i + 1]!;
+    const to = Math.max(v.floor, y - len);
+    if (last !== 0) b.fill(last, o + to + 1, o + y + 1);
+    y -= len;
+  }
+  if (last === 0 || y <= v.floor) return;
+  const m = last <= MATERIALS.length ? last - 1 : STONE;
+  const deep = 4 + (hash2(x, z) < 0.5 ? 1 : 0);
+  // a build that goes on below its last run stands on soil somewhere under it
+  const base = CLASS[m] === LAND && m !== 0 ? m : DIRT;
+  for (let k = len; y > v.floor; k++, y--) {
+    const code = under(base, k, deep) + 1;
+    if (code === STONE + 1 || base === STONE) {
+      b.fill(code, o + v.floor + 1, o + y + 1);
+      return;
+    }
+    b[o + y] = code;
+  }
 }
 
 /** A world's scene built from nothing: for one picture, and for the tests. */
@@ -486,9 +614,15 @@ export function countDiff(a: Uint8Array, b: Uint8Array): number {
   return k;
 }
 
-/** The ground (or lake surface) under a point; outside the grid, the nearest column's. */
+/** The column under a point; outside the grid, the nearest one. */
+const columnAt = (s: McScene, x: number, z: number): number => Math.max(0, Math.min(s.h - 1, Math.floor(z))) * s.w + Math.max(0, Math.min(s.w - 1, Math.floor(x)));
+
+/** The ground (or lake surface, or roof) under a point. */
 export function groundAt(s: McScene, x: number, z: number): number {
-  const cx = Math.max(0, Math.min(s.w - 1, Math.floor(x)));
-  const cz = Math.max(0, Math.min(s.h - 1, Math.floor(z)));
-  return s.ground[cz * s.w + cx]!;
+  return s.ground[columnAt(s, x, z)]!;
+}
+
+/** The land (or lake surface) under a point, whatever is built on it. */
+export function landAt(s: McScene, x: number, z: number): number {
+  return s.land[columnAt(s, x, z)]!;
 }
