@@ -203,7 +203,9 @@ class Socket:
         response = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line)}
         if " 101 " not in lines[0] or response.get("sec-websocket-accept") != accepted:
             status = re.match(r"HTTP/\d\.\d (\d{3})(?: |$)", lines[0])
-            raise UpgradeRefused("WebSocket upgrade refused", status=int(status.group(1)) if status else None)
+            code = int(status.group(1)) if status else None
+            # A 101 is here for its Sec-WebSocket-Accept: the status refused nothing.
+            raise UpgradeRefused("WebSocket upgrade refused", status=None if code == 101 else code)
 
     # Bytes read but not yet consumed, and the bytes the current message() call consumed: a
     # deadline that expires mid-frame puts those back, so the next read starts at a frame header.
@@ -1953,9 +1955,10 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         # source can blame a host or tile image for invalid data.
         gpu_host = half == "fcvm" and len(probe.hosts) == 1 and not probe.instances
         ec2_tile = half == "ec2" and mode == "wall" and len(probe.instances) == 1 and not probe.hosts
-        # A 400 is the renderer refusing the stream's options, which are the page's own: on a
-        # wall tile published directly, that is its image. Any other refused upgrade is not.
-        bad_options = isinstance(error, UpgradeRefused) and error.status == 400
+        # A 400 is the renderer refusing the stream's options. To the plain request (std: no q),
+        # from a wall tile published directly, that is its image. A 400 to q=mid is not: the
+        # image may be older than the option, as would the one a rollback restores.
+        bad_options = isinstance(error, UpgradeRefused) and error.status == 400 and std
         if isinstance(error, UpgradeRefused) and error.status:
             probe.seen = {"status": error.status}
         invalid = isinstance(error, InvalidViewerPayload) or (mode == "wall" and bad_options)
@@ -3071,10 +3074,20 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         watchers.append(replacements.see)
     swept = probe_all(jobs)
     # A wall tile is also asked for std, which the page takes where the link carries it. The
-    # renderer keeps one stream a viewer, so this one is opened alone, after the rest.
-    wall = next((job for job, p in zip(jobs, swept) if job[0] == "wall" and p.ok), None)
-    if wall:
-        swept.append(probe_tile(*wall, std=True))
+    # renderer keeps one stream a viewer, so this one is opened alone, after the rest. It is the
+    # plain request, the one whose 400 counts against an image, so when no wall tile passed it
+    # goes to one refused with 400.
+    chosen = ({p.tile for p in swept if p.mode == "wall" and p.ok}
+              or {p.tile for p in swept if p.mode == "wall" and p.seen == {"status": 400}})
+    if chosen:
+        # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
+        # it is now.
+        until(lambda s: False, by=time.monotonic() + 1)
+        later, granted, seat = now()
+        again = sweep_jobs(later, modes, family, (granted.get("direct") or {}).get("value"), seat, resolvers)[0]
+        walls = [job for job in again if job[0] == "wall" and job[2].get("id") in chosen]
+        if walls:  # Preferably one that a single host or instance serves: a failure names it.
+            swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
     probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))

@@ -826,10 +826,21 @@ class ViewerPathTests(unittest.TestCase):
                                               ("windows", "fcvm", {"host": "h-1"}, False),
                                               ("aggregate", "fcvm", {"host": "h-1"}, False)):
                 with self.subTest(status=status, mode=mode, half=half, extra=extra):
-                    p = self.probe(mode, self.tile(mode, server, **extra), server=server, half=half)
+                    p = self.probe(mode, self.tile(mode, server, **extra), server=server, half=half,
+                                   std=mode == "wall")
                     self.assertEqual(p.attributed()["verdict"], "image_failure" if counts else "inconclusive", p.line())
                     self.assertEqual((p.step, p.line()["error"], p.line()["seen"]),
                                      ("connect", f"WebSocket upgrade refused with status {status}", {"status": status}))
+
+    def test_a_400_to_the_pages_own_quality_counts_against_nothing(self):
+        server = FakeViewerServer(self, "v4", None, refuse=400)
+        p = self.probe("wall", self.tile("wall", server, host="h-1"), server=server)
+        self.assertEqual((p.attributed()["verdict"], p.line()["seen"]), ("inconclusive", {"status": 400}), p.line())
+
+    def test_a_wrong_accept_is_not_reported_as_status_101(self):
+        server = FakeViewerServer(self, "v4", None, refuse=101)
+        line = self.probe("windows", self.tile("windows", server), server=server).line()
+        self.assertEqual((line["error"], line.get("seen")), ("WebSocket upgrade refused", None))
 
     def test_a_tile_with_no_url_in_the_family_fails(self):
         # Minecraft before #1833: view sockets on IPv6 names only.
@@ -1652,7 +1663,36 @@ class ViewerPathFlowTests(unittest.TestCase):
         swept = [p[0] for p in probed if not p[3]]  # without the take-over, which comes last
         self.assertEqual((failed, swept.count("wall std"), swept[-1]), (0, 1, "wall std"), lines)
 
-    def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
+    def wall_verdicts(self, refuses):
+        failed, _, _, lines = self.run_flow(refuses=refuses)
+        summary = next(l for l in lines if "attribution" in l)
+        return failed, [e["verdict"] for e in summary["attribution"] if e["mode"] == "wall"]
+
+    def test_an_image_that_does_not_know_q_is_not_blamed(self):
+        # Every wall tile refuses q=mid and serves the plain request: an image cut before q.
+        self.assertEqual(self.wall_verdicts(("mid",)), (1, ["inconclusive", "pass"]))
+
+    def test_a_wall_tile_that_refuses_the_plain_request_too_counts_against_its_image(self):
+        self.assertEqual(self.wall_verdicts(("mid", "std")), (2, ["inconclusive", "image_failure"]))
+
+    def test_the_std_probe_takes_the_tile_as_it_is_after_the_sweep(self):
+        new = "wss://y.tiles.fcvm.dev/frames"
+        def relaunch(state, queue):
+            state["tiles"][0]["frame_url"] = new
+            queue.append({"type": "admission", "capacity": 500, "direct": {"value": "tok-new"}})
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        std = []
+        failed, _, _, lines = self.run_flow(during_sweep=relaunch, std_seen=std, tick=0.1)
+        self.assertEqual((failed, std), (0, [(new, "tok-new")]), lines)
+
+    def test_the_std_probe_prefers_a_tile_one_host_serves(self):
+        std = []
+        def second(state):
+            state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", host="h-9"))
+        failed, _, probed, lines = self.run_flow(shape=second, std_seen=std)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
+
+    def run_flow(self, refuses=None, during_sweep=None, std_seen=None, shape=None, tick=1, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
                  refused=None):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
         claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
@@ -1669,8 +1709,16 @@ class ViewerPathFlowTests(unittest.TestCase):
                  "renders": {"host": "i-0example0renders", "pages": [{"id": "example.com", "url": "https://example.com/"}],
                              "report": {}, "report_at": 1,
                              "frame_url": "wss://renders-h1-abcd1234.tiles.fcvm.dev/frames"}}
+        if refuses is not None:
+            state["tiles"][0]["host"] = "h-1"
+        if shape is not None:
+            shape(state)
+        real = smoke.probe_tile
         class Live:
-            def __init__(self, *a, **k):
+            def __init__(self, url="", *a, **k):
+                if "?h=180" in url:  # a wall tile's frame socket, which `refuses` names
+                    if ("mid" if "q=mid" in url else "std") in refuses:
+                        raise smoke.UpgradeRefused("WebSocket upgrade refused", status=400)
                 opened.append(self)
                 # Each connection is its own viewer with its own direct token.
                 self.viewer = "v-1" if len(opened) == 1 else f"v-{len(opened)}"
@@ -1699,7 +1747,7 @@ class ViewerPathFlowTests(unittest.TestCase):
                     state["minecraft"]["tiles"][0]["borrowed"] = {"viewer": self.viewer}
                     self.queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
             def message(self, deadline):
-                clock[0] += 1
+                clock[0] += tick
                 if not self.queue:
                     if catch:
                         state["potato"]["round"]["seq"] += 1
@@ -1710,6 +1758,17 @@ class ViewerPathFlowTests(unittest.TestCase):
         def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             probed.append(("wall std" if std else mode, t["id"], admit, bool(takeover)))
             p = smoke.Probe(mode, t["id"], family)
+            if std and std_seen is not None:
+                std_seen.append((t["frame_url"], admit))
+            if during_sweep is not None and mode == "wall" and not std:
+                during_sweep(state, opened[-1].queue)
+            if refuses is not None and mode == "wall":
+                if ("std" if std else "mid") in refuses:
+                    with patch.object(smoke, "endpoint", lambda *a: ("x.tiles.fcvm.dev", 443)), \
+                            patch.object(smoke, "opener", lambda *a: None):
+                        return real(mode, half, t, family, admit, viewer, resolvers, std=std)
+                p.ok = True
+                return p
             if refused is not None and mode == "wall":
                 p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
                 for fields in refused:
