@@ -2800,9 +2800,8 @@ unused grant), and a ninth connection from one source refused with 503. One line
   once on any new order. An agent started again right after it was killed reports `withheld`
   (the run directory's lock) until the killed module's reaper has finished its sweep.
 - **The frame socket.** With a certificate (`--tls-secret` or `--tls-file`) the agent has the
-  module serve its frame socket with TLS: on port 443 of `<prefix>::1` with an IPv6 prefix (the
-  address the agent puts on the host, as for a GPU host's aggregator; `--renders` therefore
-  refuses `--aggregate-tls-port` beside a prefix), and with `--tls-publish-base` on the
+  module serve its frame socket with TLS: on port 443 of the IPv6 address it is given
+  (`--frames-ipv6`, below), and with `--tls-publish-base` on the
   `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
   and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
   as it records the route `renders-<host>`; the coordinator names both from them. The front
@@ -2810,7 +2809,10 @@ unused grant), and a ninth connection from one source refused with 503. One line
   address, each with its WebSocket and six image connections), 2048 in all, and sends each
   one's address first, in a PROXY protocol v2 header, to a listener of the socket's that takes
   only such connections (`--frames-proxied-listen`), so the socket's own per-source limits
-  apply to it. On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  apply to it. Pages mode does not run as root: the agent with `--renders`, `renders-bench` and
+  the frame process each refuse to start as uid 0, before they make anything (#2160), and
+  `--renders` takes no `--ipv6-prefix`, which needs root. On a renders host the agent runs as
+  `ubuntu`: a unit run as root puts
   `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
   (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
   agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also

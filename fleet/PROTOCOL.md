@@ -1245,7 +1245,9 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   run, and launch, for up to 130 s of them). A list or terminate that
   fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
   `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
-  forgotten every start resumes the work. The spend meter prices those regions too; one it
+  forgotten every start resumes the work. A region whose lists always fail therefore stays
+  degraded, since a host may still run there: a coordinator keeps its EC2 permissions in a
+  region until it has logged `no host left in the region`. The spend meter prices those regions too; one it
   cannot list marks `spend` degraded and keeps its last charge, but does not charge the launch
   cap. A region is known only once a coordinator that stores regions has run with its
   templates.
@@ -2171,7 +2173,8 @@ stops the module at its start with the file and the user named (`withheld` in th
 The images are under the module's run directory and the process is in the module's harness cgroup,
 so the module's reaper removes both however the module ends.
 
-Running as an unprivileged user (a renders host's agent runs as `ubuntu`): the agent writes the
+Pages mode runs as an unprivileged user (a renders host's agent runs as `ubuntu`), and the agent
+with `--renders`, `renders-bench` and `renders-frames` each refuse to start as root. The agent writes the
 certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (the unit's
 `RuntimeDirectory=`), mode 0600 as its user, which the frame process (the same user) reads. The
 IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the

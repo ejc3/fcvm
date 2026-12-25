@@ -279,7 +279,7 @@ impl<'a> Place<'a> {
         if file.read_to_string(&mut stamp).is_err() {
             return Ok(false);
         }
-        Ok(stamp_is_fresh(&stamp, &boot_id(), boottime_ns(), every))
+        Ok(stamp_is_fresh(&stamp, &boot_id()?, boottime_ns(), every))
     }
 
     /// Write the stamp of a sweep that began at `began`, in the boot `boot`. It is written
@@ -333,28 +333,34 @@ pub fn open_dir(path: &Path) -> Result<File> {
     .with_context(|| format!("opening {}", path.display()))
 }
 
-/// The boot's id, read once: a start asks at each of its sweeps.
-pub(crate) fn boot_id() -> String {
+/// The boot's id, read once: a start asks at each of its sweeps. An error when it cannot be
+/// read (no descriptor left): `reclaim` takes a record whose boot id differs for one of
+/// another boot, and leaves its kernel objects behind, so no caller may go on with a
+/// stand-in.
+pub(crate) fn boot_id() -> Result<String> {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if testing::BOOT_ID_UNREADABLE.get() {
+        anyhow::bail!("reading the boot id: made to fail by a test");
+    }
     boot_id_kept_in(&ID, || {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
     })
 }
 
-/// The boot id in `kept`, from `read` the first time. A read that fails (no descriptor
-/// left) gives an empty id to this call and is not kept: `reclaim` takes a record whose
-/// boot id differs for one of another boot, and leaves its kernel objects behind.
+/// The boot id in `kept`, from `read` the first time. Neither a read that fails nor an
+/// empty id is kept.
 fn boot_id_kept_in(
     kept: &std::sync::OnceLock<String>,
     read: impl FnOnce() -> std::io::Result<String>,
-) -> String {
+) -> Result<String> {
     if let Some(id) = kept.get() {
-        return id.clone();
+        return Ok(id.clone());
     }
-    match read() {
-        Ok(id) => kept.get_or_init(|| id.trim().to_string()).clone(),
-        Err(_) => String::new(),
-    }
+    let id = read().context("reading the boot id (/proc/sys/kernel/random/boot_id)")?;
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "the kernel reports an empty boot id");
+    Ok(kept.get_or_init(|| id.to_string()).clone())
 }
 
 /// Nanoseconds since boot, suspend included (`CLOCK_BOOTTIME`).
@@ -415,20 +421,20 @@ pub fn turn_if_due(place: &Place, every: Duration) -> Result<Option<Turn>> {
     if place.swept_lately(every)? {
         return Ok(None);
     }
-    place.write_stamp(&boot_id(), boottime_ns())?;
+    place.write_stamp(&boot_id()?, boottime_ns())?;
     Ok(Some(Turn { _lock: Some(lock) }))
 }
 
 /// The turn to sweep `place` whatever its stamp says, for a caller that cannot go on
 /// without a sweep: `None` only while another process holds the lock. The lock is the
-/// turn. A stamp that cannot be written (a full disk) is reported and the turn is given
-/// all the same: the starts that come during this sweep find the lock held, and the ones
-/// after it sweep once more than they needed to.
+/// turn. A stamp that cannot be written (a full disk, an unknown boot id) is reported and the
+/// turn is given all the same: the starts that come during this sweep find the lock held, and
+/// the ones after it sweep once more than they needed to.
 pub fn turn_now(place: &Place) -> Result<Option<Turn>> {
     let Some(lock) = place.try_lock()? else {
         return Ok(None);
     };
-    if let Err(error) = place.write_stamp(&boot_id(), boottime_ns()) {
+    if let Err(error) = boot_id().and_then(|boot| place.write_stamp(&boot, boottime_ns())) {
         warn!(error = %format!("{error:#}"), "sweeping without a stamp");
     }
     Ok(Some(Turn { _lock: Some(lock) }))
@@ -445,7 +451,7 @@ pub fn set_stamp(place: &Place, ago: Duration) -> Result<()> {
         .ok()
         .and_then(|ago| now.checked_sub(ago))
     {
-        Some(began) => place.write_stamp(&boot_id(), began),
+        Some(began) => place.write_stamp(&boot_id()?, began),
         None => place.write_stamp("the-boot-before", now),
     }
 }
@@ -554,6 +560,13 @@ pub fn sweep_table<C, R>(
 #[cfg(test)]
 pub(crate) mod testing {
     use std::path::Path;
+
+    thread_local! {
+        /// While set, `boot_id` fails on this thread, as it does in a process with no
+        /// descriptor left.
+        pub(crate) static BOOT_ID_UNREADABLE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
 
     /// Another process holding an exclusive `flock` on a file, as a sweeper holds a
     /// sweep's lock or a start holds its lease.
@@ -908,9 +921,27 @@ mod tests {
     fn a_boot_id_that_could_not_be_read_is_read_again() {
         let kept = std::sync::OnceLock::new();
         let failed = || Err(std::io::Error::from_raw_os_error(libc::EMFILE));
-        assert_eq!(boot_id_kept_in(&kept, failed), "");
-        assert_eq!(boot_id_kept_in(&kept, || Ok("boot-1\n".into())), "boot-1");
-        assert_eq!(boot_id_kept_in(&kept, failed), "boot-1", "read once");
+        assert!(boot_id_kept_in(&kept, failed).is_err());
+        assert!(boot_id_kept_in(&kept, || Ok("\n".into())).is_err(), "empty");
+        let read = || Ok("boot-1\n".into());
+        assert_eq!(boot_id_kept_in(&kept, read).unwrap(), "boot-1");
+        assert_eq!(boot_id_kept_in(&kept, failed).unwrap(), "boot-1", "kept");
+    }
+
+    /// With the boot id unknown no stamp is written, and only a caller that sweeps without
+    /// one has a turn.
+    #[test]
+    fn no_stamp_is_written_without_the_boot_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, path) = place_in(&dir);
+        let place = Place::new(&file, &path);
+        testing::BOOT_ID_UNREADABLE.set(true);
+        assert!(turn_if_due(&place, HOUR).is_err());
+        assert!(set_stamp(&place, Duration::ZERO).is_err());
+        assert!(turn_now(&place).unwrap().is_some());
+        testing::BOOT_ID_UNREADABLE.set(false);
+        assert!(!dir.path().join(STAMP).exists());
+        assert!(turn_if_due(&place, HOUR).unwrap().is_some());
     }
 
     /// A stamp is fresh only when it is this boot's, parses, and names a time at or before
@@ -1144,7 +1175,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&stamp).unwrap().ino(), inode);
         let written = std::fs::read_to_string(&stamp).unwrap();
         let (boot, began) = written.split_once(' ').unwrap();
-        assert_eq!(boot, boot_id());
+        assert_eq!(boot, boot_id().unwrap());
         assert!(began.parse::<u64>().unwrap() <= boottime_ns());
         assert!(turn_if_due(&place, HOUR).unwrap().is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

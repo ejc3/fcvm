@@ -80,17 +80,16 @@ def stage_shot(path, render):
 def restore_ms(rec):
     """The time from the clone's start until its browser first answered, or None when it
     never did. The accept of its port is earlier: the host's forwarder can accept for a
-    clone that is still being restored. The harness's own step between the accept and the
-    driver's start is not in it."""
-    port = rec.get("spawn_to_port_ms")
-    stages = (rec.get("render") or {}).get("stages") or {}
-    if port is None:
-        return None
-    if stages.get("resolve_ms"):
-        return port + stages["resolve_ms"]
+    clone that is still being restored. The driver's start is counted back from the answer,
+    so the harness's own steps between the accept and that start, and between the driver's
+    end and `blocking_ms`, are in the number."""
+    render = rec.get("render") or {}
+    stages = render.get("stages") or {}
     # A prewired target is not asked for: the first answer is the WebSocket's.
-    connect = [stages.get(name) for name in ("connect_wait_ms", "tcp_ms", "upgrade_ms")]
-    return None if None in connect else port + sum(connect)
+    first = ("connect_wait_ms", "tcp_ms", "upgrade_ms") if render.get("target_prewired") else ("resolve_ms",)
+    until = [stages.get(name) for name in first]
+    answer, driver = rec.get("blocking_ms"), stages.get("total_ms")
+    return None if None in (answer, driver, *until) else answer - driver + sum(until)
 
 
 def fcvm_render(reqbench, args, job, rep, emit, shot_file=""):

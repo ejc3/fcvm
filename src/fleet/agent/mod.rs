@@ -491,6 +491,9 @@ pub fn boot_times(
 
 pub async fn run(args: FleetAgentArgs) -> Result<()> {
     let started_at = unix_ms();
+    if args.renders {
+        crate::fleet::renders::refuse_root()?;
+    }
     ports::check_aggregate(args.tls_publish_base, args.aggregate_tls_port)?;
     let host = match args.host {
         Some(h) => h,
@@ -824,28 +827,21 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
-    let mut renders_ipv6 = None;
     let mut renders_harness_cpus: Vec<u32> = Vec::new();
     let mut frames_probe: Vec<std::net::SocketAddr> = Vec::new();
     let renders = if args.renders {
         let mut module = crate::fleet::renders::agent_args(&args.renders_args)?;
         renders_harness_cpus = crate::fleet::renders::harness_cpus(&module)?;
         let mut host = crate::fleet::renders::this_host(&module, instance_type.as_deref())?;
-        // With a certificate the module serves its frame socket to viewers: on the host's side
-        // of its IPv6 prefix, port 443, and on the declared IPv4 port behind the front.
+        // With a certificate the module serves its frame socket to viewers: on port 443 of the
+        // IPv6 address a root unit put on the host (the agent only binds it), and on the
+        // declared IPv4 port behind the front.
         if tls_on {
-            // An address a root unit put on the host (the agent only binds it), or the
-            // prefix's ::1, which the agent adds itself and so needs root for.
-            let given = match (args.frames_ipv6, args.frames_ipv6_from_imds) {
+            let ipv6 = match (args.frames_ipv6, args.frames_ipv6_from_imds) {
                 (Some(a), _) => Some(a),
                 (None, true) => Some(addr::from_imds().await?.aggregator_address()),
                 (None, false) => None,
             };
-            renders_ipv6 = ipv6_prefix.as_ref().map(addr::Prefix::aggregator_address);
-            anyhow::ensure!(
-                renders_ipv6.is_none() || args.aggregate_tls_port.is_none(),
-                "--renders serves its frame socket on port 443 of the prefix's ::1, which --aggregate-tls-port takes too: a renders host runs no aggregator"
-            );
             let v4_port = args
                 .tls_publish_base
                 .map(|b| ports::port(b, ports::Mode::Renders, 0))
@@ -854,7 +850,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 &mut module,
                 &mut host,
                 args.tls_dir.join(tls::FILE),
-                given.or(renders_ipv6),
+                ipv6,
                 &args.publish_ip,
                 v4_port,
                 public_ipv4.clone(),
@@ -1023,10 +1019,6 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         .and_then(|a| a.public.as_ref())
         .and_then(|p| p.ipv6)
     {
-        addr::add_host_address(a).await?;
-    }
-    // So does the renders module's frame socket.
-    if let Some(a) = renders_ipv6 {
         addr::add_host_address(a).await?;
     }
     // Every address and port the frame socket listens on, bound once before anything starts,
