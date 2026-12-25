@@ -6689,16 +6689,16 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(lines[0]["seen"], {"meanPerS": 900})
 
     def test_a_host_let_go_as_the_viewer_came_is_checked_through_its_replacement(self):
-        def run(error, replaced, second_ok=True):
+        def run(error, replaced, second_ok=True, step="starts rate", still_listed=False):
             state = {"starts": {"hosts": [self.entry(), self.gpu()]}}
             def probe(tile):
                 if tile["host"] != self.entry()["host"]:
                     if second_ok:
                         return self.passing()
                 elif replaced:
-                    state["starts"]["hosts"][0] = self.entry(host="i-0example0starts1")
+                    state["starts"]["hosts"][:1] = [self.entry(host="i-0example0starts1")] + [self.entry()] * still_listed
                 lost = smoke.Probe("starts", "starts-host", "v4")
-                lost.step, lost.error = "starts rate", (error, "x")
+                lost.step, lost.error = step, (error, "x")
                 return lost
             failed, lines, probes = self.path(state, probe)
             return failed, len(probes), lines[-1].get("startsOwnHost")
@@ -6706,6 +6706,8 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(run("WebSocketClosed", replaced=True, second_ok=False), (1, 2, None))
         # The same host is still the one, or it failed at what it serves: no second try.
         self.assertEqual(run("WebSocketClosed", replaced=False), (1, 1, None))
+        self.assertEqual(run("WebSocketClosed", replaced=True, still_listed=True), (1, 1, None))
+        self.assertEqual(run("WebSocketClosed", replaced=True, step="starts keyframe"), (1, 1, None))
         self.assertEqual(run("AssertionError", replaced=True), (1, 1, None))
 
     def test_a_coordinator_with_no_starts_class_skips_and_says_so(self):

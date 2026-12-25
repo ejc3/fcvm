@@ -3224,6 +3224,12 @@ def while_seated(until, probe):
     return result[0]
 
 
+def starts_lists(state, host):
+    """Whether the coordinator's list for Starts names `host`."""
+    hosts = (state.get("starts") or {}).get("hosts") or []
+    return any(isinstance(h, dict) and h.get("host") == host for h in hosts)
+
+
 # The errors, by a probe's `errorType`, of a stream whose other end went away.
 LOST_NAMES = ("WebSocketClosed", "ConnectionResetError", "BrokenPipeError", "SSLEOFError")
 
@@ -3286,12 +3292,13 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
         probe.cause = fleet_cause(state, mode="starts-host")
     else:
         probe = starts_host_probe(entry, family, resolvers, until, admission, viewer)
-        if not probe.ok and probe.error[0] in LOST_NAMES:
+        if not probe.ok and probe.error[0] in LOST_NAMES and probe.step == "starts rate":
             # The coordinator lets the host go STARTS_LINGER_MS (fleet/core/src/apply.rs) after its
             # last viewer, and lists it until its agent is gone: this viewer can come just then. It
-            # launches another host for the viewer, and that one must pass. No other host, no pass.
+            # launches another host for the viewer, and that one must pass, once the first is listed no
+            # more. A host that closes before its keyframe (it refuses the viewer, say) has failed.
             step("/live: wait for the host that replaces the one that closed the stream")
-            other = lambda s: (starts_host_entry(s) or entry)["host"] != entry["host"]
+            other = lambda s: starts_host_entry(s) is not None and not starts_lists(s, entry["host"])
             until(other, by=time.monotonic() + settle_seconds)
             state, admission, viewer = now()
             if other(state):
