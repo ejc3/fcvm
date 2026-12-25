@@ -1006,6 +1006,8 @@ test("a coordinator with no poster yet shows the video's first frame, and no bro
       page.evaluate(() => [...document.querySelectorAll("img")].filter((i) => i.complete && i.naturalWidth === 0 && i.getAttribute("src")).map((i) => `${i.className}|${i.getAttribute("src")}`)),
     ).toEqual([]);
     await expect(page.getByTestId("poster")).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    // The canvas draws it too, so a region without a frame is not black once another has one.
+    await expect.poll(() => page.evaluate(() => window.__fleet!.client.painted)).toBe(true);
   } finally {
     await admin("/mock/fault", { renderers_silent: false, no_poster: false });
   }

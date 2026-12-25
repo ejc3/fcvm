@@ -156,7 +156,7 @@ void Pipeline::open_async(std::shared_ptr<std::vector<std::pair<int, Enc>>> list
         e.nv12 = r->alloc_nv12(e.ew, e.eh, &e.pitch);
         e.enc = std::make_unique<H264Encoder>();
         std::string err;
-        if (!e.enc->open(ctx, e.nv12, e.pitch, e.ew, e.eh, fps, key % 4, &err)) {
+        if (!e.enc->open(ctx, e.nv12, e.pitch, e.ew, e.eh, fps, StreamQuality(encoder_key_quality(key)), &err)) {
           fprintf(stderr, "fleet-renderer: encoder %dx%d: %s\n", e.ew, e.eh, err.c_str());
           e.enc.reset();
           e.failed = true;

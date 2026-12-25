@@ -445,9 +445,9 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   viewRef.current = view;
 
   // The still under everything: the coordinator's poster, or the video's first frame while the fleet
-  // sleeps. Where one does not load (a coordinator just restarted answers 404) the other stands in
-  // (here; the canvas draws only the first). One that does not load either is not shown, rather
-  // than the browser's broken-image icon.
+  // sleeps. Where one does not load (a coordinator just restarted answers 404) the other stands in,
+  // here and under the canvas's regions. One that does not load either is not shown, rather than
+  // the browser's broken-image icon.
   const still = view.plan.poster;
   const [failedStills, setFailedStills] = useState<readonly string[]>([]);
   // A failure holds only while that still is the one wanted: back from the video's frame, the
@@ -522,8 +522,10 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
   const ownShown = view.own !== null;
   useEffect(() => {
     const settings: DrawSettings = { background: ownShown ? "#0B0D10" : "#000000", dimAlpha: 0.5, fadeInMs: 280 };
-    client.plan(view.plan, settings);
-  }, [client, view.plan, ownShown]);
+    // The still that loaded, where the plan's did not.
+    const stands = shownStill !== null && shownStill !== still;
+    client.plan(stands ? { ...view.plan, poster: shownStill, posterFixed: shownStill !== poster } : view.plan, settings);
+  }, [client, view.plan, ownShown, still, shownStill, poster]);
 
   // Test hooks, only with ?debug=1.
   useEffect(() => {
