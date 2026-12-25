@@ -25,7 +25,7 @@ import {
   type StreamFrame,
   type VmRecord,
 } from "./starts-proto.ts";
-import { DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
+import { BEAT_SCENES_UNSAID, DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
 export const DEFAULT_PLAYOUT_DELAY_MS = 300;
@@ -107,6 +107,8 @@ export interface StartsEngineState {
   simulated: boolean;
   connected: boolean;
   playoutDelayMs: number;
+  /** The scenes the serving host holds for the beat (`beat_scenes` in its `sync_reply`). */
+  beatScenes: readonly number[];
   /** Last frame sequence number received from the binary stream. */
   lastSeq: number;
   gapCount: number;
@@ -210,6 +212,7 @@ export function createStartsState(): StartsEngineState {
     simulated: false,
     connected: false,
     playoutDelayMs: DEFAULT_PLAYOUT_DELAY_MS,
+    beatScenes: BEAT_SCENES_UNSAID,
     lastSeq: 0,
     gapCount: 0,
     droppedRecords: 0,
@@ -290,6 +293,8 @@ export function markStartsReconnect(state: StartsEngineState): void {
   state.expectRebaseSeq = true;
   state.connectedCoordSec = null;
   state.keepFacesOnHydrate = true;
+  // Another socket, perhaps another host: it has not said yet which scenes it holds.
+  state.beatScenes = BEAT_SCENES_UNSAID;
 }
 
 /**
@@ -621,6 +626,8 @@ export interface StartsHudSnapshot {
   simulated: boolean;
   connected: boolean;
   playoutDelayMs: number;
+  /** The scenes the serving host holds for the beat (`beat_scenes` in its `sync_reply`). */
+  beatScenes: readonly number[];
   verifiedPerSec: number;
   totalVerified: number;
   totalFailed: number;
@@ -743,6 +750,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     simulated: state.simulated,
     connected: state.connected,
     playoutDelayMs: state.playoutDelayMs,
+    beatScenes: state.beatScenes,
     verifiedPerSec: s ? s.verifiedCount : 0,
     totalVerified: state.totalVerified,
     totalFailed: state.totalFailed,

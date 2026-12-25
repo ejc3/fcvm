@@ -101,3 +101,18 @@ describe("StartsClient and the default board", () => {
     expect(chosen(host)).toEqual([]);
   });
 });
+
+describe("StartsClient and the scenes a host holds for the beat", () => {
+  const scenes = (c: StartsClient) => c.getHud().beatScenes;
+
+  it("takes them from the host, and assumes Christmas and Fireworks of a host that does not say", async () => {
+    const newer = await open();
+    newer.client.start();
+    await until(newer.client, "the host's scenes", () => scenes(newer.client)?.length === 3);
+    expect(scenes(newer.client)).toEqual([1, 2, 3]);
+    const older = await open({ beatScenes: null });
+    older.client.start();
+    await later(older.client);
+    expect(scenes(older.client)).toEqual([1, 3]);
+  });
+});

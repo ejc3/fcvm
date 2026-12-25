@@ -92,6 +92,11 @@ const BEAT_PERIOD_US: u64 = 500_000;
 /// keyframe (`DEFAULT_BOARD` in fleet/web/core/starts-scenes.ts).
 const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 1);
 
+/// The Show scenes with a song (Christmas, Firecracker, Fireworks): their VMs are held for the
+/// beat while a viewer has beat sync on. A `sync_reply` names them, and the page's scene table
+/// gives each its song (fleet/web/core/starts-scenes.ts).
+const MUSIC_SCENES: [u16; 3] = [1, 2, 3];
+
 /// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
 /// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
 fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
@@ -1676,7 +1681,7 @@ async fn run_launcher(
             StartsMode::Show => {
                 let is_paint = scene_id == 4;
                 let armed =
-                    engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
+                    engine.audio_sync.load(Ordering::Relaxed) && MUSIC_SCENES.contains(&scene_id);
                 let cur = engine.board_copy();
                 show_state.refresh(board_rev, scene_id, &cur, count as usize);
                 {
@@ -2642,6 +2647,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                     "t_coord_ms": unix_ms_now(),
                     // This host answers `audit`.
                     "audit": true,
+                    "beat_scenes": MUSIC_SCENES,
                 });
                 let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
             }
@@ -4406,6 +4412,8 @@ mod tests {
     #[tokio::test]
     async fn stale_board_rev_completion_updates_audit_without_overwriting_new_scene() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
+        engine.set_scene(0);
         let (rec_tx, rec_rx) = mpsc::channel(16);
         let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
         let mut sub = engine.tx.subscribe();
@@ -4620,6 +4628,8 @@ mod tests {
     #[test]
     fn repeated_mode_and_scene_selections_keep_board_rev_unchanged() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
+        engine.set_scene(0);
         let rev0 = engine.current_board_rev();
         assert!(!engine.set_mode(StartsMode::Ping));
         assert!(!engine.set_scene(0));
@@ -4912,6 +4922,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_with_keyframe_orders_hydration_with_broadcast_publication() {
         let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Ping);
         engine.mark_keyframe_dirty();
         let (_rec_tx, rec_rx) = mpsc::channel(4);
         let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
@@ -5277,6 +5288,63 @@ mod tests {
         leave(second).await;
         let (_third, kf) = joined(addr).await;
         assert_eq!(kf.mode, StartsMode::Remember);
+    }
+
+    /// The page offers music on these scenes, and says their flaps flip on the beat.
+    #[tokio::test]
+    async fn every_scene_with_a_song_holds_its_vms_for_the_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim_sock = dir.path().join("sim-beat.sock");
+        let listener = UnixListener::bind(&sim_sock).unwrap();
+        let guest_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9004)));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while stream.read_exact(&mut buf).await.is_ok() {
+                        let Ok(req) = GuestReq::decode(&buf) else {
+                            break;
+                        };
+                        let reply = st.lock().unwrap().handle(req, 100, None);
+                        if stream.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        for (scene, armed) in [(0u16, false), (1, true), (2, true), (3, true)] {
+            let cfg = test_cfg(dir.path(), Some(sim_sock.clone()), 4, 2_000);
+            let engine = SharedEngine::new_with_simulated(1, true);
+            engine.set_scene(scene);
+            engine.audio_sync.store(true, Ordering::Relaxed);
+            let (rec_tx, mut rec_rx) = mpsc::channel(128);
+            let launcher = tokio::spawn(run_launcher(Arc::clone(&engine), cfg, 40, false, rec_tx));
+            let done = tokio::time::timeout(Duration::from_secs(120), rec_rx.recv())
+                .await
+                .expect("a VM starts")
+                .expect("rec channel closed");
+            launcher.abort();
+            assert_eq!(
+                done.rec.flags & REC_FLAG_BEAT_ARMED != 0,
+                armed,
+                "scene {scene}"
+            );
+        }
+        guest_task.abort();
+    }
+
+    /// A page claims the beat only for the scenes its host says it holds.
+    #[tokio::test]
+    async fn a_sync_reply_names_the_scenes_held_for_the_beat() {
+        let addr = serve_router(build_router(SharedEngine::new(1))).await;
+        let (mut ws, _) = joined(addr).await;
+        let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+        assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3]));
     }
 
     /// The smokes prove a board by its verified starts, which in Show come only from tiles a
@@ -5889,7 +5957,7 @@ exit 1
             .await
             .unwrap();
         bad_ws
-            .send(WsMsg::Text(r#"{"type":"mode","mode":"show"}"#.into()))
+            .send(WsMsg::Text(r#"{"type":"mode","mode":"ping"}"#.into()))
             .await
             .unwrap();
         let close_msg = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
@@ -5902,7 +5970,7 @@ exit 1
             other => panic!("expected Close(1008) for unadmitted client, got {other:?}"),
         }
         assert_eq!(engine.tx.receiver_count(), 0);
-        assert_eq!(engine.current_mode(), StartsMode::Ping);
+        assert_eq!(engine.current_mode(), DEFAULT_BOARD.0);
 
         // 5. An admitted client presenting a valid direct token subscribes and receives Keyframe.
         let exp = SystemTime::now()

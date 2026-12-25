@@ -2167,6 +2167,10 @@ the last list that had a usable key, and posts one the demo refuses again after 
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
 
+While `audio_sync` is on, a host holds each VM of the scenes with a song until the next beat (every
+500 ms) before it sends the VM its ping. Every `sync_reply` names those scenes, `"beat_scenes":
+[1, 2, 3]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
+
 #### Content of an admitted socket
 
 What a page fetches over HTTP from a host it streams from belongs to its socket

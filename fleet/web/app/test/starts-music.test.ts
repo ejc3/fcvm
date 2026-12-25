@@ -1,0 +1,133 @@
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it } from "vitest";
+import { SHOW_SCENES } from "../../core/starts-scenes.ts";
+import { computeMusicOffsetSec, StartsAudioEngine } from "../_wall/starts-audio.ts";
+
+const HOST = () => readFileSync(new URL("../../../../src/fleet/starts.rs", import.meta.url), "utf8");
+const song = (id: number) => (SHOW_SCENES[id] as { music?: { url: string; loopSec: number } | null }).music ?? null;
+
+interface Source {
+  buffer: { url: string } | null;
+  loop: boolean;
+  loopStart: number;
+  loopEnd: number;
+  offset: number;
+  stopped: boolean;
+}
+
+/** An engine on a fake audio context; `served` decides which files can be fetched. */
+function engine(nowMs: number, served: (url: string) => boolean = () => true) {
+  const fetched: string[] = [];
+  const sources: Source[] = [];
+  const node = () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} });
+  const ctx = {
+    state: "running",
+    currentTime: 0,
+    destination: {},
+    resume: async () => {},
+    suspend: async () => {},
+    close: async () => {},
+    createGain: node,
+    // The bytes of a fetched file are its name, so a decoded buffer says which song it is. Every
+    // file here is longer than its loop, as the shipped ones are.
+    decodeAudioData: async (bytes: ArrayBuffer) => ({ url: new TextDecoder().decode(bytes), duration: 33.3 }),
+    createBufferSource: () => {
+      const source = {
+        buffer: null as Source["buffer"],
+        playbackRate: { value: 1 },
+        loop: false,
+        loopStart: 0,
+        loopEnd: 0,
+        offset: -1,
+        stopped: false,
+        connect: () => {},
+        disconnect: () => {},
+        start(_when = 0, offset = 0) {
+          this.offset = offset;
+          sources.push(this);
+        },
+        stop() {
+          this.stopped = true;
+        },
+      };
+      return source;
+    },
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string) => {
+    fetched.push(url);
+    const ok = served(url);
+    return { ok, arrayBuffer: async () => new TextEncoder().encode(url).buffer } as Response;
+  }) as typeof fetch;
+  restore.push(() => {
+    globalThis.fetch = realFetch;
+  });
+  const e = new StartsAudioEngine(() => nowMs);
+  const internal = e as unknown as { ctx: unknown; masterGain: unknown };
+  internal.ctx = ctx;
+  internal.masterGain = node();
+  const playing = () => sources.filter((s) => !s.stopped && s.loop);
+  return { e, fetched, sources, playing };
+}
+
+const restore: Array<() => void> = [];
+afterEach(() => {
+  for (const r of restore.splice(0)) r();
+});
+
+describe("the Show scenes' songs", () => {
+  it("gives Christmas, Firecracker and Fireworks a song each, with its loop length", () => {
+    expect(SHOW_SCENES.map((s) => song(s.id))).toEqual([
+      null,
+      { url: "/audio/starts-holiday.mp3", loopSec: 16 },
+      { url: "/audio/starts-firecracker.mp3", loopSec: 32 },
+      { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
+      null,
+    ]);
+  });
+
+  it("loops whole numbers of the host's beat, on the scenes the host holds for it", () => {
+    const beatUs = Number(/^const BEAT_PERIOD_US: u64 = ([\d_]+);$/m.exec(HOST())![1]!.replaceAll("_", ""));
+    const withSong = SHOW_SCENES.filter((s) => song(s.id) !== null);
+    expect(withSong.length).toBe(3);
+    for (const s of withSong) expect((song(s.id)!.loopSec * 1_000_000) % beatUs, s.label).toBe(0);
+    const armed = /^const MUSIC_SCENES: \[u16; \d+\] = \[([\d, ]+)\];$/m.exec(HOST());
+    expect(armed, "src/fleet/starts.rs declares MUSIC_SCENES").not.toBeNull();
+    expect(armed![1]!.split(",").map(Number)).toEqual(withSong.map((s) => s.id));
+  });
+
+  it("plays each at the clock's place in its loop, not in its file", async () => {
+    // 100 s in: 4 s into a 16 s loop, though 100 mod the 33.3 s file is 0.1.
+    const { e, playing } = engine(100_000);
+    await e.setEnabled(true, song(1));
+    expect(playing().map((s) => [s.buffer!.url, s.loopStart, s.loopEnd, s.offset])).toEqual([["/audio/starts-holiday.mp3", 0, 16, 4]]);
+    expect(computeMusicOffsetSec(100_000, 0, song(1)!.loopSec)).toBe(4);
+  });
+
+  it("loads a song when it is first wanted, keeps it, and changes song with the scene", async () => {
+    const { e, fetched, playing } = engine(0);
+    await e.setEnabled(true, null);
+    expect(fetched).toEqual(["/audio/solari-clack.mp3"]);
+    for (const id of [1, 3, 1, 2]) {
+      await e.setEnabled(true, song(id));
+      expect(playing().map((s) => s.buffer!.url)).toEqual([song(id)!.url]);
+    }
+    await e.setEnabled(true, null);
+    expect(playing()).toEqual([]);
+    expect(fetched).toEqual(["/audio/solari-clack.mp3", "/audio/starts-holiday.mp3", "/audio/starts-fireworks.mp3", "/audio/starts-firecracker.mp3"]);
+  });
+
+  it("keeps the flap sounds when a song cannot be loaded, and says which", async () => {
+    const { e, sources, playing } = engine(0, (url) => !url.includes("fireworks"));
+    await e.setEnabled(true, song(1));
+    await e.setEnabled(true, song(3));
+    expect(playing()).toEqual([]);
+    expect((e as unknown as { failedSong: string | null }).failedSong).toBe("/audio/starts-fireworks.mp3");
+    const before = sources.length;
+    e.triggerFlips(3);
+    expect(sources.slice(before).map((s) => s.buffer!.url)).toEqual(["/audio/solari-clack.mp3"]);
+    await e.setEnabled(true, song(1));
+    expect((e as unknown as { failedSong: string | null }).failedSong).toBeNull();
+    expect(playing().map((s) => s.buffer!.url)).toEqual(["/audio/starts-holiday.mp3"]);
+  });
+});

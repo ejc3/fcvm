@@ -1061,12 +1061,14 @@ describe("starts binary protocol", () => {
     const internal = engine as unknown as {
       ctx: unknown;
       masterGain: unknown;
-      musicBuf: { duration: number };
+      songs: Map<string, unknown>;
+      music: { url: string; loopSec: number };
     };
     engine.enabled = true;
     internal.ctx = fakeCtx;
     internal.masterGain = { connect: () => {}, disconnect: () => {} };
-    internal.musicBuf = { duration: 10 };
+    internal.music = { url: "/audio/test.mp3", loopSec: 10 };
+    internal.songs.set("/audio/test.mp3", { duration: 10 });
 
     engine.btOffsetMs = 0;
     engine.startMusic();
@@ -1115,13 +1117,15 @@ describe("starts binary protocol", () => {
     const internal = engine as unknown as {
       ctx: unknown;
       masterGain: unknown;
-      musicBuf: { duration: number };
+      songs: Map<string, unknown>;
+      music: { url: string; loopSec: number };
     };
     engine.enabled = true;
     engine.btOffsetMs = 150;
     internal.ctx = fakeCtx;
     internal.masterGain = { connect: () => {}, disconnect: () => {} };
-    internal.musicBuf = { duration: 10 };
+    internal.music = { url: "/audio/test.mp3", loopSec: 10 };
+    internal.songs.set("/audio/test.mp3", { duration: 10 });
 
     engine.startMusic();
     expect(starts.length).toBe(1);
@@ -1168,9 +1172,9 @@ describe("starts binary protocol", () => {
       internal.ctx = fakeCtx;
       internal.masterGain = { connect: () => {}, disconnect: () => {} };
 
-      const first = engine.setEnabled(true, true);
+      const first = engine.setEnabled(true, { url: "/audio/test.mp3", loopSec: 10 });
       // User disables Music Sync while the initial asset download is still pending.
-      const second = engine.setEnabled(true, false);
+      const second = engine.setEnabled(true, null);
       while (resolvers.length > 0) resolvers.shift()!();
       await Promise.all([first, second]);
 

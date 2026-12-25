@@ -3,6 +3,7 @@
 // StartsEngineState directly, while HUD snapshots notify React at ~10 Hz (or on user click).
 
 import {
+  BEAT_SCENES_UNSAID,
   advancePlayout,
   afterLiveFailure,
   buildHudSnapshot,
@@ -85,6 +86,8 @@ interface Conn {
   pendingAdopt?: boolean;
   /** Reopened on the page's host: its first keyframe says whether the host went back to its default. */
   pendingReturn?: boolean;
+  /** The scenes its host holds for the beat, from its `sync_reply`. */
+  beatScenes?: readonly number[];
   /** Takes the socket's `audit` answers, by second, while one is asked for. */
   auditAsked: Map<number, (grant: string | null) => void>;
 }
@@ -478,6 +481,12 @@ export class StartsClient {
     conn.syncTimer = setInterval(() => this.sendSync(conn), 2000);
   }
 
+  private takeBeatScenes(scenes: readonly number[]): void {
+    if (scenes.join() === this.state.beatScenes.join()) return;
+    this.state.beatScenes = scenes;
+    this.emitHud();
+  }
+
   private onSyncReply(conn: Conn, clock: Clock, msg: Record<string, unknown>): void {
     const tSend = Number(msg["t_client_ms"]);
     const tCoord = Number(msg["t_coord_ms"]);
@@ -496,6 +505,8 @@ export class StartsClient {
       const msg = JSON.parse(data) as Record<string, unknown>;
       if (msg["type"] === "sync_reply") {
         if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        conn.beatScenes = Array.isArray(msg["beat_scenes"]) ? msg["beat_scenes"].map(Number) : BEAT_SCENES_UNSAID;
+        if (conn === this.serving) this.takeBeatScenes(conn.beatScenes);
         this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
       } else if (msg["type"] === "audit") {
         conn.auditAsked.get(Number(msg["sec"]))?.(typeof msg["grant"] === "string" ? msg["grant"] : null);
@@ -785,6 +796,7 @@ export class StartsClient {
     rebaseStartsClock(this.state);
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
+    this.takeBeatScenes(conn.beatScenes ?? BEAT_SCENES_UNSAID);
     this.carryChoices(prev, first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);

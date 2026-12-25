@@ -1,9 +1,12 @@
 // Offline Web Audio engine for `?mode=starts`:
 // - Rate-modulated mechanical Solari split-flap clack driven by verified PONG flips
 //   (uses shipped ElevenLabs Foley `/audio/solari-clack.mp3` with procedural fallback).
-// - Optional holiday instrumental loop (`/audio/starts-holiday.mp3`) synced to the Show mode
-//   with Bluetooth A/V offset slider (`-300..+300 ms`).
+// - Each Show scene's song (core/starts-scenes.ts), looped on the board's clock, with a delay
+//   slider for Bluetooth speakers (`-300..+300 ms`).
 
+import type { SceneMusic } from "../../core/starts-scenes.ts";
+
+/** Where in a loop of `durationSec` the clock is, so that every viewer hears the same beat. */
 export function computeMusicOffsetSec(nowMs: number, btOffsetMs: number, durationSec: number): number {
   if (!(durationSec > 0)) return 0;
   const raw = ((nowMs + btOffsetMs) / 1000) % durationSec;
@@ -13,29 +16,36 @@ export function computeMusicOffsetSec(nowMs: number, btOffsetMs: number, duratio
 export class StartsAudioEngine {
   private ctx: AudioContext | null = null;
   private clackBuf: AudioBuffer | null = null;
-  private musicBuf: AudioBuffer | null = null;
+  /** The songs loaded so far, by URL. One that failed is not here, and is asked for again. */
+  private songs = new Map<string, AudioBuffer>();
+  private loadingSongs = new Map<string, Promise<void>>();
+  private music: SceneMusic | null = null;
+  private playingUrl: string | null = null;
   private musicSource: AudioBufferSourceNode | null = null;
   private musicGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private loadPromise: Promise<void> | null = null;
   private lastClackAtMs = 0;
   private appliedBtOffsetMs = 0;
-  private wantMusic = false;
   private requestSeq = 0;
   private readonly musicClockMs: () => number;
 
   enabled = false;
   musicPlaying = false;
   btOffsetMs = 0;
+  /** The wanted song's URL when it could not be loaded, so that the page says it is not playing. */
+  failedSong: string | null = null;
 
   constructor(musicClockMs: () => number = () => performance.now()) {
     this.musicClockMs = musicClockMs;
   }
 
-  async setEnabled(on: boolean, wantMusic: boolean): Promise<void> {
+  /** `music` is the song to play while enabled, or null for flap sounds alone. */
+  async setEnabled(on: boolean, music: SceneMusic | null): Promise<void> {
     const seq = ++this.requestSeq;
     this.enabled = on;
-    this.wantMusic = on && wantMusic;
+    this.music = on ? music : null;
+    this.failedSong = null;
     if (!on) {
       this.stopMusic();
       if (this.ctx && this.ctx.state === "running") {
@@ -43,9 +53,7 @@ export class StartsAudioEngine {
       }
       return;
     }
-    if (!this.wantMusic) {
-      this.stopMusic();
-    }
+    if (this.playingUrl !== null && this.playingUrl !== this.music?.url) this.stopMusic();
     if (!this.ctx) {
       const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC) return;
@@ -57,65 +65,67 @@ export class StartsAudioEngine {
     if (this.ctx.state === "suspended") {
       await this.ctx.resume().catch(() => {});
     }
-    await this.ensureAssets();
+    const wanted = this.music?.url ?? null;
+    await Promise.all([this.ensureClack(), wanted === null ? null : this.ensureSong(wanted)]);
     if (seq !== this.requestSeq) return;
-    if (this.enabled && this.wantMusic) {
-      this.startMusic();
-    } else {
-      this.stopMusic();
+    if (wanted !== null && !this.songs.has(wanted)) this.failedSong = wanted;
+    this.startMusic();
+  }
+
+  private async load(url: string): Promise<AudioBuffer | null> {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      return await this.ctx!.decodeAudioData(await res.arrayBuffer());
+    } catch {
+      return null;
     }
   }
 
-  private async ensureAssets(): Promise<void> {
-    if (!this.ctx || (this.clackBuf && this.musicBuf)) return;
-    if (this.loadPromise) {
-      await this.loadPromise;
-      return;
+  private ensureClack(): Promise<void> | null {
+    if (this.clackBuf) return null;
+    this.loadPromise ??= this.load("/audio/solari-clack.mp3").then((buf) => {
+      this.clackBuf = buf;
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
+  }
+
+  private ensureSong(url: string): Promise<void> | null {
+    if (this.songs.has(url)) return null;
+    let loading = this.loadingSongs.get(url);
+    if (!loading) {
+      loading = this.load(url).then((buf) => {
+        if (buf) this.songs.set(url, buf);
+        this.loadingSongs.delete(url);
+      });
+      this.loadingSongs.set(url, loading);
     }
-    const ctx = this.ctx;
-    const loadBuf = async (url: string): Promise<AudioBuffer | null> => {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) return null;
-        const ab = await res.arrayBuffer();
-        return await ctx.decodeAudioData(ab);
-      } catch {
-        return null;
-      }
-    };
-    this.loadPromise = (async () => {
-      try {
-        const [clack, music] = await Promise.all([
-          this.clackBuf ? Promise.resolve(this.clackBuf) : loadBuf("/audio/solari-clack.mp3"),
-          this.musicBuf ? Promise.resolve(this.musicBuf) : loadBuf("/audio/starts-holiday.mp3"),
-        ]);
-        if (clack) this.clackBuf = clack;
-        if (music) this.musicBuf = music;
-      } finally {
-        this.loadPromise = null;
-      }
-    })();
-    await this.loadPromise;
+    return loading;
   }
 
   startMusic(): void {
-    if (!this.enabled || !this.ctx || !this.masterGain || !this.musicBuf) return;
+    const music = this.music;
+    const buffer = music ? this.songs.get(music.url) : undefined;
+    if (!this.enabled || !this.ctx || !this.masterGain || !music || !buffer) return;
     if (this.musicPlaying) {
-      if (this.appliedBtOffsetMs === this.btOffsetMs) return;
+      if (this.playingUrl === music.url && this.appliedBtOffsetMs === this.btOffsetMs) return;
       this.stopMusic();
     }
     const src = this.ctx.createBufferSource();
-    src.buffer = this.musicBuf;
+    src.buffer = buffer;
     src.loop = true;
+    src.loopStart = 0;
+    src.loopEnd = music.loopSec;
     const gain = this.ctx.createGain();
     gain.gain.value = 0.38;
     src.connect(gain);
     gain.connect(this.masterGain);
-    const offsetSec = computeMusicOffsetSec(this.musicClockMs(), this.btOffsetMs, this.musicBuf.duration);
-    src.start(0, offsetSec);
+    src.start(0, computeMusicOffsetSec(this.musicClockMs(), this.btOffsetMs, music.loopSec));
     this.musicSource = src;
     this.musicGain = gain;
     this.musicPlaying = true;
+    this.playingUrl = music.url;
     this.appliedBtOffsetMs = this.btOffsetMs;
   }
 
@@ -134,6 +144,7 @@ export class StartsAudioEngine {
       this.musicGain = null;
     }
     this.musicPlaying = false;
+    this.playingUrl = null;
   }
 
   /** Trigger mechanical Solari flap clack density proportional to verified flips this frame. */
@@ -175,7 +186,7 @@ export class StartsAudioEngine {
   destroy(): void {
     this.requestSeq += 1;
     this.enabled = false;
-    this.wantMusic = false;
+    this.music = null;
     this.stopMusic();
     if (this.ctx) {
       void this.ctx.close().catch(() => {});

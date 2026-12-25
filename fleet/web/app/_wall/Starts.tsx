@@ -64,12 +64,12 @@ function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
 
 function modeSummary(mode: StartsSubMode): string {
   if (mode === "ping") {
-    return "Each card launches a fresh microVM, verifies an HMAC-SHA256 PONG over vsock, flips at its measured timestamp, then tears down.";
+    return "Each flap starts a new microVM. The flap turns once its VM has answered a signed ping, and the VM is then shut down.";
   }
   if (mode === "remember") {
-    return "Each card restores its snapshot, proves its prior color and SHA-256 chain on a new PID, mutates to the next generation, and snapshots back to storage.";
+    return "Each flap has its own saved microVM. A flip restores it, checks that it remembers its last color, changes it and saves it again.";
   }
-  return "Only tiles that change between animation frames launch microVMs. Unchanged flaps stay quiet while verified deltas snap into place.";
+  return "Only the flaps that change start a microVM, one each. A flap turns once its VM has answered.";
 }
 
 function VolumeIcon({ on }: { on: boolean }) {
@@ -227,6 +227,7 @@ export function Starts({
       : null;
 
   const [soundOn, setSoundOn] = useState(false);
+  const [failedSong, setFailedSong] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [selectedColorIdx, setSelectedColorIdx] = useState(1);
   const [eraserOn, setEraserOn] = useState(false);
@@ -386,13 +387,29 @@ export function Starts({
     const audio = audioRef.current;
     if (!audio) return;
     const scene = SHOW_SCENES[hud.sceneId] ?? SHOW_SCENES[0]!;
-    const wantMusic = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive && scene.hasMusic;
+    const music = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive ? scene.music : null;
     audio.btOffsetMs = btOffsetMs;
-    void audio.setEnabled(soundOn && !paused, wantMusic);
+    void audio.setEnabled(soundOn && !paused, music).then(() => setFailedSong(audio.failedSong));
   }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
+  // Music is on for this viewer when the board's beat sync, which everyone shares, is on and
+  // their sound is on.
+  const song = hud.mode === "show" ? (SHOW_SCENES[hud.sceneId]?.music ?? null) : null;
+  const musicOn = soundOn && hud.audioSyncActive;
+  const songFailed = musicOn && song !== null && failedSong === song.url;
+  const sceneOnBeat = hud.beatScenes.includes(hud.sceneId);
+  const beatFigure = musicOn && sceneOnBeat && hud.beatErrP99Us !== null && hud.beatErrP99Us > 0 ? fmtUs(hud.beatErrP99Us) : null;
+  const onMusic = () => {
+    if (musicOn) {
+      client.sendAudioSync(false);
+      return;
+    }
+    // In the click itself: a browser lets a page make sound only from one.
+    setSoundOn(true);
+    if (!hud.audioSyncActive) client.sendAudioSync(true);
+  };
   const brushColor = eraserOn ? ERASER_COLOR : activeColor;
 
   const paintTileAt = useCallback(
@@ -855,33 +872,29 @@ export function Starts({
                       ))}
                     </div>
 
-                    {activeScene.hasMusic ? (
+                    {activeScene.music ? (
                       <div className="starts-control-group">
-                        <button
-                          type="button"
-                          className="starts-btn"
-                          aria-pressed={hud.audioSyncActive}
-                          onClick={() => client.sendAudioSync(!hud.audioSyncActive)}
-                          data-testid="starts-music-sync"
-                        >
-                          {hud.audioSyncActive ? "Beat Arm: On" : "Beat Arm: Off"}
+                        <button type="button" className="starts-btn" aria-pressed={musicOn} onClick={onMusic} data-testid="starts-music-sync">
+                          {songFailed ? "Music: not playing" : musicOn ? "Music: on" : "Music: off"}
                         </button>
-                        {hud.audioSyncActive ? (
+                        {beatFigure !== null ? (
                           <span className="starts-mono-chip" data-testid="starts-beat-err">
-                            Beat err p50 {fmtUs(hud.beatErrP50Us)} · p99 {fmtUs(hud.beatErrP99Us)}
+                            Flips land within {beatFigure} of the beat
                           </span>
                         ) : null}
-                        <label className="starts-slider-wrap">
-                          <span>Audio delay {btOffsetMs >= 0 ? `+${btOffsetMs}` : btOffsetMs} ms</span>
-                          <input
-                            type="range"
-                            min={-300}
-                            max={300}
-                            step={10}
-                            value={btOffsetMs}
-                            onChange={(e) => setBtOffsetMs(Number(e.target.value))}
-                          />
-                        </label>
+                        {musicOn ? (
+                          <label className="starts-slider-wrap" title="For Bluetooth speakers, which play late" data-testid="starts-sound-delay">
+                            <span>Sound delay: {btOffsetMs >= 0 ? `+${btOffsetMs}` : btOffsetMs} ms</span>
+                            <input
+                              type="range"
+                              min={-300}
+                              max={300}
+                              step={10}
+                              value={btOffsetMs}
+                              onChange={(e) => setBtOffsetMs(Number(e.target.value))}
+                            />
+                          </label>
+                        ) : null}
                       </div>
                     ) : null}
                     {isPaintMode ? (
@@ -1051,9 +1064,17 @@ export function Starts({
               </div>
             ) : (
               <div className="starts-rail-overview">
-                <div className="starts-rail-section">
+                <div className="starts-rail-section" data-testid="starts-how">
                   <h2 className="starts-rail-heading">How this mode works</h2>
                   <p className="starts-note">{modeSummary(hud.mode)}</p>
+                  {song !== null ? (
+                    <p className="starts-note">
+                      {sceneOnBeat
+                        ? "Turn on Music and the flaps flip on the beat. Each microVM starts early and waits. On the next beat, two a second, it is asked to answer."
+                        : "Turn on Music to hear this scene's song."}
+                      {beatFigure !== null ? ` Right now 99 of 100 flips land within ${beatFigure} of the beat.` : ""}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="starts-rail-section starts-rail-wf">

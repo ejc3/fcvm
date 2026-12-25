@@ -28,6 +28,7 @@ import {
   type VmRecord,
 } from "../core/starts-proto.ts";
 import {
+  BEAT_SCENES_UNSAID,
   DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
@@ -78,6 +79,9 @@ export class MockStarts {
   /** The board this host starts with, and returns to for a viewer who arrives alone. */
   private readonly home: { mode: StartsSubMode; sceneId: number };
   private readonly resetWhenAlone: boolean;
+  /** `beat_scenes` in the sync reply; null is a host from before the field. */
+  private readonly beatScenes: readonly number[] | null;
+  private readonly beatScenesArmed: readonly number[];
   private ramDiskMode = true;
   private audioSyncActive = false;
 
@@ -126,10 +130,13 @@ export class MockStarts {
       sceneId = DEFAULT_BOARD.sceneId,
       resetWhenAlone = true,
       ignoreChoices = false,
-    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; resetWhenAlone?: boolean; ignoreChoices?: boolean } = {},
+      beatScenes = SHOW_SCENES.filter((s) => s.music !== null).map((s) => s.id),
+    }: { beatScenes?: readonly number[] | null; clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; resetWhenAlone?: boolean; ignoreChoices?: boolean } = {},
   ) {
     this.home = { mode, sceneId };
     this.resetWhenAlone = resetWhenAlone;
+    this.beatScenes = beatScenes;
+    this.beatScenesArmed = beatScenes ?? BEAT_SCENES_UNSAID;
     this.ignoreChoices = ignoreChoices;
     this.epochBaseMs = Date.now() + clockSkewMs;
     this.seq = firstSeq;
@@ -335,6 +342,7 @@ export class MockStarts {
         t_client_ms: msg["t_client_ms"] ?? 0,
         t_coord_ms: this.coordNowMs(),
         audit: true,
+        ...(this.beatScenes === null ? {} : { beat_scenes: this.beatScenes }),
       });
       if (ws?.readyState === ws?.OPEN) ws?.send(reply);
       return;
@@ -542,7 +550,7 @@ export class MockStarts {
         }
       }
       const batch = this.pendingDeltas.splice(0, perTick);
-      const armed = this.audioSyncActive && scene.hasMusic;
+      const armed = this.audioSyncActive && this.beatScenesArmed.includes(scene.id);
       for (let i = 0; i < batch.length; i++) {
         const d = batch[i]!;
         const offsetUs = armed ? 25_000 : Math.round((i / Math.max(1, batch.length)) * 45_000);
