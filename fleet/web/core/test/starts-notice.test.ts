@@ -37,6 +37,12 @@ describe("startsNotice", () => {
     expect(startsNotice(input({ hosts: [own, gpu(150)] }))?.line).toContain("The Starts machine is up; this page is moving to it.");
   });
 
+  it("says the board stays while the listed machine comes after the serving host", () => {
+    expect(startsNotice(input({ hosts: [gpu(150), own] }))?.line).toBe(
+      "On the shared GPU host for now, up to 150 starts a second. The Starts machine is up but not fully reachable yet, so the board stays here.",
+    );
+  });
+
   it("leaves out each number that was not reported", () => {
     expect(startsNotice(input({ hosts: [gpu(null)], machineRate: null, boot: null }))).toEqual({
       line: "On the shared GPU host for now. Its own machine is not up yet.",

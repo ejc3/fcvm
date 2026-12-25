@@ -42,8 +42,11 @@ export function startsNotice(i: StartsNoticeInput): StartsNotice | null {
   const base = `On the shared GPU host for now${cap}.`;
   const short = host.rate === null ? "shared host" : `shared host, up to ${host.rate.toLocaleString("en-US")}/s`;
   let rest: string;
-  if (i.hosts.some((h) => h.kind === "starts")) {
-    rest = " The Starts machine is up; this page is moving to it.";
+  // The list is in the order a page tries: a Starts machine ahead of the serving host is one the
+  // page is going to. One listed after it (a name missing in one address family) is not.
+  const own = i.hosts.findIndex((h) => h.kind === "starts");
+  if (own >= 0) {
+    rest = own < i.hosts.indexOf(host) ? " The Starts machine is up; this page is moving to it." : " The Starts machine is up but not fully reachable yet, so the board stays here.";
   } else if (i.shortage !== null && i.boot === null) {
     rest = " EC2 has no spot machine for Starts right now; still trying.";
   } else {
