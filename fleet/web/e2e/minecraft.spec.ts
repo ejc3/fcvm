@@ -1620,3 +1620,25 @@ test("a hidden tab gives its place back, and the tab that waits for it starts by
     await admin("/mock/seats", { seats: null });
   }
 });
+
+test("asleep: the check before a wake covers no Wake card", async ({ page }, info) => {
+  const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
+  await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+  await admin("/mock/power", { sleep: true, hold: true });
+  try {
+    await page.addInitScript(() => {
+      (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+    });
+    await page.goto("/?mode=minecraft");
+    const check = page.locator(".verify-pop");
+    await expect(check).toContainText("One check, then the GPUs wake.");
+    const card = page.getByTestId("sleep-card");
+    await expect(card).toBeAttached();
+    await page.screenshot({ path: info.outputPath("check-asleep.png") });
+    await expect(card).toBeHidden();
+  } finally {
+    await admin("/mock/turnstile", { sitekey: null });
+    await admin("/mock/power", { wake: true });
+    await expect.poll(power, { timeout: 30_000 }).toBe("awake");
+  }
+});
