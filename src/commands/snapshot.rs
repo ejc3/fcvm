@@ -10988,6 +10988,36 @@ mod tests {
         ensure_sole_reader(pid, &parent).await.unwrap();
     }
 
+    /// The parent's memory file is taken over from the VM that alone reads it, and not while
+    /// another command holds the parent's generation, nor from a clone of a separate serve.
+    #[test]
+    fn a_parent_is_taken_over_only_when_it_is_the_vms_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (parent, file) = (root.path().join("parent"), root.path().join("memory-file"));
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"memory").unwrap();
+        std::os::unix::fs::symlink(&file, parent.join("memory.bin")).unwrap();
+        // This process stands in for the VM's fcvm, which holds the in-use mark.
+        let mark = std::fs::File::open(&file).unwrap();
+        mark.try_lock_shared().unwrap();
+        let mut vm = crate::state::VmState::new("vm".into(), "image".into(), 1, 512);
+        vm.pid = Some(std::process::id());
+
+        parent_to_take_over(&vm, Some(&parent), true).unwrap();
+        let refused = |vm: &crate::state::VmState, parent, exclusive, why: &str| {
+            let error = format!(
+                "{:#}",
+                parent_to_take_over(vm, parent, exclusive).unwrap_err()
+            );
+            assert!(error.contains(why), "{error}");
+        };
+        refused(&vm, None, true, "made from no snapshot");
+        refused(&vm, Some(&parent), false, "another command is using");
+        vm.config.serve_pid = Some(4242);
+        refused(&vm, Some(&parent), true, "a clone of a separate");
+        mark.unlock().unwrap();
+    }
+
     /// A clone of a separate `snapshot serve` is refused with the serve's PID, and before the
     /// create waits for the parent's generation lock, which the serve holds for its whole life
     /// (#2723).

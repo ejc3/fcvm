@@ -215,6 +215,28 @@ mod tests {
         delete_namespace(ns_name).await.unwrap();
     }
 
+    /// Work for a namespace never runs outside it: what cannot be entered ends in an error.
+    #[tokio::test]
+    async fn nothing_runs_when_the_namespace_cannot_be_entered() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // An absolute path replaces the directory of the named namespaces.
+        for (name, why) in [
+            (file.path().to_str().unwrap(), "entering the namespace"),
+            ("fcvm-test-no-such-namespace", "opening namespace"),
+        ] {
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let work = ran.clone();
+            let error = within_namespace(name, move || {
+                work.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{error:#}");
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{name}");
+        }
+    }
+
     // Requires CAP_SYS_ADMIN to remount /sys in new namespace (doesn't work in containers)
     #[tokio::test]
     async fn test_exec_in_namespace() {

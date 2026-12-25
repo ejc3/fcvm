@@ -340,12 +340,23 @@ async fn slept(vm: &str, gold: &str, player: &str, dir: &std::path::Path) -> Res
     Ok(sum)
 }
 
-/// A save killed when a part of the VM's pages is in the parent's file leaves a parent that no
-/// command restores, serves or exports, and no memory file once the next create swept.
+/// A save killed when a part of the VM's pages is in the parent's file.
 #[tokio::test]
 async fn test_a_save_over_the_parent_killed_half_way_leaves_a_parent_that_is_refused() -> Result<()>
 {
-    let (vm, clone, gold, _) = common::unique_names("inplacekill");
+    killed_save_leaves_a_refused_parent("inplacekill", "snapshot.in_place.half_written").await
+}
+
+/// A save killed when the parent is marked and its file is still as it was.
+#[tokio::test]
+async fn test_a_save_killed_after_the_mark_leaves_a_parent_that_is_refused() -> Result<()> {
+    killed_save_leaves_a_refused_parent("inplacemark", "snapshot.in_place.marked").await
+}
+
+/// A save over the parent's memory file killed at `point` leaves a parent that no command
+/// restores, serves or exports, and no memory file once the next create swept.
+async fn killed_save_leaves_a_refused_parent(name: &str, point: &str) -> Result<()> {
+    let (vm, clone, gold, _) = common::unique_names(name);
     let (player, next) = (format!("{gold}-player"), format!("{gold}-next"));
     let _guard = Snapshots(vec![gold.clone(), player.clone(), next.clone()]);
     let dir = memory_dir()?;
@@ -357,7 +368,7 @@ async fn test_a_save_over_the_parent_killed_half_way_leaves_a_parent_that_is_ref
         pid,
         &next,
         &["--stop", "--memory-dir", &to, "--consume-parent"],
-        Some("snapshot.in_place.half_written:sleep:120000"),
+        Some(&format!("{point}:sleep:120000")),
     )
     .spawn()?;
     let log = killed.stderr.take().context("stderr")?;
@@ -365,7 +376,7 @@ async fn test_a_save_over_the_parent_killed_half_way_leaves_a_parent_that_is_ref
     let mut said = String::new();
     let reached = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         while let Some(line) = lines.next_line().await? {
-            if line.contains("FAILPOINT snapshot.in_place.half_written reached") {
+            if line.contains(&format!("FAILPOINT {point} reached")) {
                 return Ok(true);
             }
             said += &line;
@@ -407,6 +418,63 @@ async fn test_a_save_over_the_parent_killed_half_way_leaves_a_parent_that_is_ref
     let _ = child.wait().await;
     assert_eq!(read, sum);
     Ok(())
+}
+
+/// A sleep whose disk copy fails costs the player what it did since it woke, and no more: its
+/// last snapshot has its memory, is not marked, and wakes again.
+#[tokio::test]
+async fn test_a_failed_disk_copy_leaves_the_parent_whole() -> Result<()> {
+    let (vm, clone, gold, _) = common::unique_names("inplacedisk");
+    let player = format!("{gold}-player");
+    let _guard = Snapshots(vec![gold.clone(), player.clone()]);
+    let dir = memory_dir()?;
+    let sum = slept(&vm, &gold, &player, dir.path()).await?;
+    let file = std::fs::read_link(snapshots().join(&player).join("memory.bin"))?;
+    let was = digest(&file)?;
+
+    let (mut child, pid) = wake(&player, &clone).await?;
+    common::exec_in_container(pid, &[CHANGE]).await?;
+    let to = dir.path().display().to_string();
+    let output = create(
+        pid,
+        &player,
+        &["--stop", "--memory-dir", &to, "--consume-parent"],
+        Some("snapshot.disk_copy:fail:no room for the disk"),
+    )
+    .output()
+    .await?;
+    let log = stderr(&output);
+    let _ = child.wait().await;
+    assert!(!output.status.success(), "the disk was not copied: {log}");
+    assert!(log.contains("no room for the disk"), "{log}");
+    assert!(!log.contains(IN_PLACE), "{log}");
+    assert!(!snapshots().join(&player).join("memory.consumed").exists());
+    assert_eq!(files_in(dir.path())?, [file.clone()]);
+    assert_eq!(digest(&file)?, was, "the parent was written");
+
+    let (mut child, pid) = wake(&player, &format!("{clone}-again")).await?;
+    let read = common::exec_in_container(pid, &[SUM]).await?;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    assert_eq!(read.trim(), sum);
+    Ok(())
+}
+
+/// A VM or a server that cannot mark the memory file it is about to read does not start: a save
+/// over that file would take it for one that nothing else reads.
+#[tokio::test]
+async fn test_a_reader_that_cannot_mark_the_memory_file_does_not_start() -> Result<()> {
+    let (vm, _, gold, _) = common::unique_names("inplacenomark");
+    let player = format!("{gold}-player");
+    let _guard = Snapshots(vec![gold.clone(), player.clone()]);
+    let dir = memory_dir()?;
+    slept(&vm, &gold, &player, dir.path()).await?;
+    does_not_start(
+        &player,
+        Some("memory_file.mark_in_use:fail:no locks here"),
+        "no locks here",
+    )
+    .await
 }
 
 /// A parent whose memory something else reads is left alone, and the sleep writes a file of its
@@ -471,24 +539,30 @@ fn memory_blocks(tag: &str) -> Result<u64> {
     Ok(meta.blocks())
 }
 
-/// `snapshot run` and `snapshot serve` refuse `tag` and say why.
+/// `snapshot run` and `snapshot serve` refuse the consumed `tag` and say why.
 async fn refused(tag: &str) -> Result<()> {
+    does_not_start(tag, None, "cannot be restored").await
+}
+
+/// `snapshot run` and `snapshot serve` of `tag`, with a failpoint when there is one, end with an
+/// error that says `why`.
+async fn does_not_start(tag: &str, failpoint: Option<&str>, why: &str) -> Result<()> {
     for args in [
         vec!["snapshot", "run", "--snapshot", tag, "--name", "refused"],
         vec!["snapshot", "serve", tag],
     ] {
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
         command.args(&args).kill_on_drop(true);
+        if let Some(failpoint) = failpoint {
+            command.env("FCVM_FAILPOINT", failpoint);
+        }
         common::set_test_pdeathsig(&mut command);
         let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
             .await
-            .with_context(|| format!("{args:?} of a consumed parent went on"))??;
+            .with_context(|| format!("{args:?} went on, without {why:?}"))??;
         let log = stderr(&output);
-        assert!(
-            !output.status.success(),
-            "{args:?} restored a consumed parent: {log}"
-        );
-        assert!(log.contains("cannot be restored"), "{args:?}: {log}");
+        assert!(!output.status.success(), "{args:?} went on: {log}");
+        assert!(log.contains(why), "{args:?}: {log}");
     }
     Ok(())
 }
