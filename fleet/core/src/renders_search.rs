@@ -1249,14 +1249,17 @@ mod tests {
         assert_eq!(s.limit(), Some(11));
     }
 
+    /// A render out: (page, level, epoch, ms, done at).
+    type Out = (usize, u32, u64, u64, u64);
+
     /// Two sides in time: each runs its level's renders at once, each render taking
     /// `ms(side, levels)`, a decision a second, and the pages change every `every_ms` (0 for
     /// never) as `work` says for the change's number.
     struct Timed {
         pair: Pair,
         now: u64,
-        /// By side: (page, level, epoch, ms, done at).
-        out: [Vec<(usize, u32, u64, u64, u64)>; 2],
+        /// The renders out, by side.
+        out: [Vec<Out>; 2],
         next: [usize; 2],
         changes: u64,
     }
