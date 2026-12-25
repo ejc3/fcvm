@@ -198,6 +198,7 @@ fn agent_cfg(fcvm: &Path) -> AgentCfg {
         backoff_min: Duration::from_secs(1),
         backoff_max: Duration::from_secs(30),
         stable_after: Duration::from_secs(60),
+        gone_for: Duration::from_secs(5),
         scrub: false,
         scrub_timeout: Duration::from_secs(10),
         quarantine_after: 3,

@@ -845,8 +845,9 @@ pub async fn run_from(
     // disconnect before EC2's lists show the instance going, and counted as serving then it
     // would put the region over its capacity and get its replacement terminated.
     let mut drained: BTreeSet<String> = BTreeSet::new();
-    // The hosts to replace because a GPU of theirs left the PCIe link, until the fleet sleeps:
-    // one that a list leaves out once and names again must not count as serving.
+    // The hosts to replace because a GPU of theirs left the PCIe link, until they have gone
+    // while the fleet sleeps: awake, one that a list leaves out once and names again must not
+    // count as serving.
     let mut replacing: BTreeSet<String> = BTreeSet::new();
     let note = |notice, replacing: &mut BTreeSet<String>, drained: &mut BTreeSet<String>| {
         match notice {
@@ -915,9 +916,6 @@ pub async fn run_from(
                 no_nic_replaced: if started_awake { cfg.awake_hosts } else { 0 },
                 lost_replacements: 0,
             };
-            if want == 0 {
-                replacing.clear();
-            }
             last_want = Some(want);
             tracing::info!(power = %state, hosts = want, regions = ?cfg.regions, class = cfg.class.noun(), "hosts set for the power state");
         }
@@ -963,6 +961,14 @@ pub async fn run_from(
             unheard.clear();
         }
         if listed.iter().all(Option::is_some) {
+            // The coordinator tells each notice once, so one stays while its host may still
+            // serve a wake that comes before the host has gone.
+            if want == 0 {
+                replacing.retain(|id| {
+                    let mut hosts = listed.iter().flatten().flatten();
+                    hosts.any(|h| h.id == *id && h.live())
+                });
+            }
             drained.retain(|id| {
                 replacing.contains(id)
                     || listed
@@ -4742,6 +4748,29 @@ mod tests {
             assert_eq!(r.terminates(), [format!("terminate r {old}")]);
             assert_eq!(r.launches().len(), 2, "{:?}", r.fake.calls());
         }
+    }
+
+    /// A wake that comes before EC2 has taken the hosts of the last one still replaces the host
+    /// with the dead GPU: the coordinator does not say so again.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_sleep_keeps_the_replacement_of_a_host_with_a_dead_gpu() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["r"], 2, 8);
+        r.until(10).await;
+        let old = r.first_host();
+        r.draining.send(HostNotice::Replace(old.clone())).unwrap();
+        r.until(100).await;
+        assert_eq!(r.live(), counts(&[("r", 3)]));
+        *r.fake.fail_terminate.lock().unwrap() = u32::MAX;
+        r._power.send("asleep".into()).unwrap();
+        r.until(110).await;
+        r._power.send("awake".into()).unwrap();
+        *r.fake.fail_terminate.lock().unwrap() = 0;
+        r.until(200).await;
+        assert_eq!(r.live(), counts(&[("r", 3)]), "{:?}", r.fake.calls());
+        r.draining.send(HostNotice::Draining(old.clone())).unwrap();
+        r.until(300).await;
+        assert_eq!(r.terminates().last(), Some(&format!("terminate r {old}")));
+        assert_eq!(r.live(), counts(&[("r", 2)]));
     }
 
     /// With no capacity for the replacement the old host is kept, and the shortfall is asked

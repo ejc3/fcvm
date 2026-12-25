@@ -324,8 +324,13 @@ impl Shared {
         gop.turn
     }
 
-    fn is_turn(&self, turn: u64) -> bool {
-        self.gop.lock().unwrap().turn == turn
+    /// Set the stats' tiles, if it is `turn`'s turn. The turn cannot pass on in between: a
+    /// replaced pipeline, which may not have ended, never writes over the next one's.
+    fn set_tiles(&self, turn: u64, tiles: Vec<serde_json::Value>) {
+        let gop = self.gop.lock().unwrap();
+        if gop.turn == turn {
+            self.stats.lock().unwrap().tiles = tiles;
+        }
     }
 
     /// Send `m` to the viewers, if it is `turn`'s turn. Returns whether it is.
@@ -1092,13 +1097,10 @@ async fn composite(
         let tiles: Vec<serde_json::Value> = (0..n)
             .map(|i| serde_json::json!({"id": tile_ids[i], "streaming": live[i], "newest": frames[i].keys().next_back()}))
             .collect();
-        // Not a replaced pipeline's, which may not have ended.
-        let current = publishing && shared.is_turn(turn);
-        let mut st = shared.stats.lock().unwrap();
-        if current {
-            st.tiles = tiles;
+        if publishing {
+            shared.set_tiles(turn, tiles);
         }
-        st.rounds += 1;
+        shared.stats.lock().unwrap().rounds += 1;
     }
 }
 
@@ -2283,6 +2285,39 @@ mod tests {
             assert_eq!(st.tiles, [serde_json::json!("the new pipeline's")]);
         }
         old.token.cancel();
+    }
+
+    /// The turn does not pass on between a pipeline's check of it and its write of the tiles:
+    /// it holds the turn's lock while it waits for the stats'.
+    #[test]
+    fn the_turn_is_held_while_the_stats_tiles_are_written() {
+        let shared = Shared::new();
+        let turn = shared.turn();
+        std::thread::scope(|threads| {
+            let stats = shared.stats.lock().unwrap();
+            threads.spawn(|| shared.set_tiles(turn, vec![serde_json::json!("the old one's")]));
+            // `turn` takes this lock. The writer is held at the stats, so it keeps it.
+            let guard = Instant::now() + Duration::from_secs(10);
+            let mut held_since = None;
+            let held = loop {
+                match shared.gop.try_lock() {
+                    Ok(_) => held_since = None,
+                    Err(_) => {
+                        let since = *held_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > Duration::from_millis(200) {
+                            break true;
+                        }
+                    }
+                }
+                if Instant::now() > guard {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(stats);
+            assert!(held, "the turn can pass on before the tiles are written");
+        });
+        assert_eq!(shared.stats.lock().unwrap().tiles.len(), 1);
     }
 
     /// A pipeline cancelled once ready, before the swap, has published nothing of what it
