@@ -15,6 +15,7 @@ mod pumpkin;
 mod server;
 mod tile;
 mod tps;
+mod village;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
