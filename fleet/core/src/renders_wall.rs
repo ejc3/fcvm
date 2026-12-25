@@ -213,6 +213,8 @@ pub struct Wall {
     params: SearchParams,
     pair: Pair,
     meters: [Meter; 2],
+    /// Where each side's rotation of pages is.
+    cursors: [usize; 2],
     run: bool,
     /// The overlay order the host was last given, and the one its replays serve.
     ordered_seq: Option<u64>,
@@ -228,6 +230,7 @@ impl Wall {
             meters: [Meter::new(n, window_ms, now), Meter::new(n, window_ms, now)],
             pages,
             params,
+            cursors: [0; 2],
             run: false,
             ordered_seq: None,
             serving_seq: None,
@@ -337,8 +340,19 @@ impl Wall {
         self.pair.step(now, pressure_usec)
     }
 
-    /// The pages still rotate while a side waits for its turn; this is which ones a side
-    /// renders (all but the unsupported).
+    /// The page of `side`'s next render: the pages it renders, in rotation.
+    pub fn next_page(&mut self, side: usize) -> Option<usize> {
+        for _ in 0..self.pages.len() {
+            let page = self.cursors[side] % self.pages.len();
+            self.cursors[side] += 1;
+            if self.renders_page(side, page) {
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    /// Which pages a side renders: all but the unsupported.
     pub fn renders_page(&self, side: usize, page: usize) -> bool {
         self.meters[side]
             .tiles

@@ -903,7 +903,6 @@ struct Side {
     level: u32,
     /// The wall's search epoch for the side, read with the level.
     epoch: u64,
-    cursor: usize,
     seq: u64,
     /// Times a clone was not started because the 2 MiB pool had no room for it.
     pool_waits: u64,
@@ -1011,18 +1010,6 @@ fn image_of(row: &Value) -> Option<Image> {
 }
 
 impl Module {
-    fn next_page(&mut self, side: usize) -> Option<usize> {
-        let n = self.pages.len();
-        for _ in 0..n {
-            let page = self.sides[side].cursor % n;
-            self.sides[side].cursor += 1;
-            if self.wall.renders_page(side, page) {
-                return Some(page);
-            }
-        }
-        None
-    }
-
     /// The worker to give the side's next render, if one can take it now.
     fn pick(&mut self, side: usize) -> Option<usize> {
         if side == FCVM {
@@ -1094,7 +1081,7 @@ impl Module {
             let Some(index) = self.pick(side) else {
                 return;
             };
-            let Some(page) = self.next_page(side) else {
+            let Some(page) = self.wall.next_page(side) else {
                 return;
             };
             let inject = self.served.inject[side].clone();
@@ -2599,7 +2586,6 @@ async fn start(
             in_flight: 0,
             level: 0,
             epoch: 0,
-            cursor: 0,
             seq: 0,
             pool_waits: 0,
             respawns: 0,
