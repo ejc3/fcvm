@@ -58,13 +58,21 @@ HD V3 unpack_nrm(float f) {
 // common. The filter works on light divided by albedo. Forest is a few hundredths and water and
 // sky are 1, so the mean colour of the two over their mean albedo is the light on neither. Such a
 // pixel took the light of the land beside it times that mean albedo, ten times too bright. Two
-// clouds are one surface whatever lies behind them.
-HD bool mixes(float ida, bool cloud_a, float idb, bool cloud_b) { return ida != idb && !(cloud_a && cloud_b); }
+// clouds are one surface whatever lies behind them. A kind below 0 is no sample, which mixes with
+// nothing.
+HD bool mixes(float ida, bool cloud_a, float idb, bool cloud_b) {
+  if (ida < 0.0f || idb < 0.0f) return false;
+  return ida != idb && !(cloud_a && cloud_b);
+}
 
 // A resolved pixel's kind beside its albedo, for the hold that starts from it: the hit kind, plus 4
-// for a cloud and 8 for a mixed pixel.
-HD float pixel_kind(float id, float packed) { return id + (cloud_bit(packed) ? 4.0f : 0.0f) + (mixed_bit(packed) ? 8.0f : 0.0f); }
+// for a cloud and 8 for a mixed pixel; -1 for no sample.
+HD float pixel_kind(float id, float packed) {
+  if (id < 0.0f) return -1.0f;
+  return id + (cloud_bit(packed) ? 4.0f : 0.0f) + (mixed_bit(packed) ? 8.0f : 0.0f);
+}
 HD bool mixes_pixel(float id, float packed, float kind) {
+  if (kind < 0.0f) return false;
   int k = (int)kind;
   return (k & 8) || mixes(id, cloud_bit(packed), (float)(k & 3), (k & 4) != 0);
 }

@@ -49,6 +49,14 @@ inline void edge(const Side& up, const Side& down, bool hold) {
       p.c = c; p.a = a; p.e = dn_demod(c, a);
       p.g = dn_guide(D0, first->dist, first->id, n);
     }
+  // the relative spread of the light along a row
+  auto spread = [&](int j) {
+    float s1 = 0, s2 = 0;
+    for (int i = 0; i < W; i++) { float l = lum(im[j * W + i].e); s1 += l / W; s2 += l * l / W; }
+    return sqrtf(fmaxf(s2 - s1 * s1, 0.0f)) / s1;
+  };
+  const int away[2] = {EDGE - 6, EDGE + 6};
+  const float before[2] = {spread(away[0]), spread(away[1])};
   const float pix = 0.001f;
   auto each = [&](int i, int j, int step, auto f) {
     for (int dy = -1; dy <= 1; dy++)
@@ -97,6 +105,13 @@ inline void edge(const Side& up, const Side& down, bool hold) {
     }
   CHECK(top <= hi * 1.02f && bottom >= lo * 0.98f, "%s over %s%s: the edge is %.3f to %.3f, its sides %.3f to %.3f", up.name, down.name,
         hold ? ", from the motion before a hold" : "", bottom, top, lo, hi);
+  for (int k = 0; k < 2; k++) {
+    int alone = 0;
+    for (int i = 0; i < W; i++) alone += (bits_of(im[away[k] * W + i].g.w) & ALONE_BIT) != 0u;
+    float after = spread(away[k]);
+    CHECK(alone == 0 && after < 0.5f * before[k], "%s over %s%s: the row in the %s is filtered: spread %.3f to %.3f, %d pixels left out", up.name,
+          down.name, hold ? ", from the motion before a hold" : "", k ? down.name : up.name, before[k], after, alone);
+  }
 }
 
 inline void check() {
@@ -114,5 +129,10 @@ inline void check() {
   }
   CHECK(!mixes(1, false, 1, true) && !mixes(0, true, 1, true) && mixes(1, false, 2, false) && mixes(0, false, 1, false) && mixes(0, true, 2, false),
         "which samples share an albedo");
+  // -1 is no sample: it mixes with nothing, and a pixel without one says so
+  const float up = of_bits(0x1FFFBFFFu), none = pixel_kind(-1, up);
+  CHECK(!mixes(-1, false, 1, false) && !mixes(2, false, -1, false), "no sample mixes with no kind");
+  CHECK(none < 0.0f && !mixes_pixel(1, up, none) && !mixes_pixel(-1, up, pixel_kind(2, up)), "a pixel without a sample is not mixed (kind %.0f)", none);
+  CHECK(mixes_pixel(-1, up, pixel_kind(1, with_mixed(up, true))), "a mixed pixel's mark outlives a hold frame without a sample");
 }
 }  // namespace denoise
