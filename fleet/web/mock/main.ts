@@ -114,6 +114,7 @@ export async function startMock() {
   });
   await renderers.listen();
   coord = new MockCoordinator({
+    machineMs: Number(process.env["FLEET_MOCK_MACHINE_MS"] ?? 5000) || 5000,
     port: int("FLEET_MOCK_COORD_PORT"),
     fcvmGpus: int("FLEET_MOCK_FCVM_GPUS", 8),
     ec2Gpus: int("FLEET_MOCK_EC2_GPUS", 7),

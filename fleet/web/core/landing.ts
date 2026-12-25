@@ -20,7 +20,7 @@ const LINES: Record<LandingPage, string> = {
 };
 
 /** What the Minecraft page draws from the servers' data, and what it fills in. */
-export const MC_DRAWN_NOTE = "The 3D view is drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.";
+export const MC_DRAWN_NOTE = "The 3D view is drawn from the blocks each server sends, down to a little below the ground; where a server sends only the top one of each column, the rest is filled in.";
 
 /** The panel's sentences after the shared line. Only what the line and the labelled controls on the page do not say. */
 const ADDED: Record<LandingPage, string[]> = {

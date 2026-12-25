@@ -194,6 +194,11 @@ before returns the original receipt, so a retry after a dropped socket applies o
 is the ordering model of the Orbit game server and the Lattice receipts in the
 constellation repository, rebuilt here in Rust with no database.
 
+Beside the snapshot, `/live` sends each visible page the hosts' machine facts and latest
+readings as they change, at most every 5 s unless a host or its modes do (`machines`; `fleet/PROTOCOL.md`, "Machine reports"). Each agent reports its
+own host from `/proc`; the coordinator keeps the latest in memory only, since the next report
+rebuilds it.
+
 Every state change goes through one pure function, `apply(state, event) -> state`, where an
 event is either an accepted intent or an agent report. The function has no clock, no I/O and
 no randomness; time arrives inside the event. That function is the multiplayer engine: two
@@ -286,7 +291,10 @@ a reload or a locked phone does not cost a boot; not wanted while the fleet slee
 stored, and a restarted coordinator gives the pages 120 s from its start to come back. The host
 is launched on spot only, and a refusal is asked again after a minute, because the GPU hosts run
 the same demo at their own rate: the page is sent to the Starts host once both its names are
-published, and back to a GPU host from the moment it drains, stops or is gone (`starts_view`).
+published, and back to a GPU host from the moment it drains, stops or is gone (`starts_view`). While a
+GPU host serves it, the page says so: each host's configured rate, the step the Starts host has got to
+and since when (`fleet.starts_boot`, from the launcher's passes and the agent's hello), or that EC2 has
+no spot machine.
 Like pages mode's host it is no host of the wall: the state keeps it apart
 (`fleet.starts_hosts`), and its agent's hello must say `starts_only` and offer nothing of the
 wall's. The spend meter charges it under the same daily ceiling. Its types have built-in

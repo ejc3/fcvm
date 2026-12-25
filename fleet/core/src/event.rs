@@ -150,6 +150,15 @@ pub enum Event {
         at: u64,
         codes: Vec<String>,
     },
+    /// How far EC2 has got with the Starts host; none: there is none on its way
+    /// (`Fleet::starts_boot`).
+    StartsBoot {
+        at: u64,
+        step: Option<crate::state::StartsStep>,
+        /// The instance that step is about.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+    },
     /// A launch's or an aggregator's DNS names were minted; the coordinator's subzone
     /// answers them from the state this event is applied to.
     Published {
@@ -191,6 +200,7 @@ impl Event {
             | Event::HostLaunched { at, .. }
             | Event::HostsRetired { at, .. }
             | Event::StartsShortage { at, .. }
+            | Event::StartsBoot { at, .. }
             | Event::Published { at, .. } => *at,
         }
     }

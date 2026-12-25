@@ -12,7 +12,7 @@
 //! sockets to the clone's fcvm process (`netns_agent`, `tcp4` and `tcp6`) for health probes
 //! and published ports. One that a process still holds after its lease has ended could be
 //! connected later, to whichever guest then has the address. fcvm closes them when it exits,
-//! and the lease ends only when the clone and its VMM have both exited, so the holder of
+//! and the lease ends only when the clone and its VMM have both closed it, so the holder of
 //! such a socket would be a process fcvm passed it to on purpose; fcvm passes it to none.
 
 use super::rtnl::Rtnl;

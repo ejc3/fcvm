@@ -405,6 +405,7 @@ impl Front {
                 ipv6,
                 ipv4,
                 v4_port,
+                rate,
             } => {
                 let v4_port = match (&ipv4, v4_port, &self.starts_id) {
                     (Some(_), Some(port), Some(id)) => {
@@ -418,6 +419,7 @@ impl Front {
                     ipv6,
                     ipv4,
                     v4_port,
+                    rate,
                 }
             }
             AgentMsg::StartsStopped => {
@@ -912,6 +914,7 @@ mod tests {
             ipv6: Some("2001:db8::2000".into()),
             ipv4: Some("192.0.2.10".into()),
             v4_port: Some(22224),
+            rate: None,
         });
         assert_eq!(
             match starts {

@@ -958,14 +958,14 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 |---|---|
 | Owner | One pool process per data directory and user (`<data_dir>/netpool/<user>/`, `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
 | Claim | `PastaNetwork::setup` of a restored clone with no published port connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
-| Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both exited. |
+| Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both closed it, the VMM by exiting. A process closes its files partway through its exit, so the VMM may not be a zombie yet; it runs no more of its own code and has no descriptor of the TAP. |
 | TAP | The holder makes the VMM's TAP attached and keeps the queue open (`rtnl::add_attached_tap`): the device has a carrier from its build on. The grant carries a copy of the queue, the VMM inherits it beside the lease, and Firecracker uses the device through it (`host_dev_fd` in the snapshot load's network override and in `PUT /network-interfaces`; ejc3/firecracker builds whose version says `tap-fd`). No VMM attaches or detaches, so a clone's start and stop take no `rtnl_mutex` hold for a link event or a grace period (an attach and detach by name hold it 1.5 ms or more per clone life on a host with 2000 namespaces, `bench/start-rate/pieces/RESULTS.md`). The kernel purges a queue only when it is closed, so the holder empties it before each lessee (`rtnl::drain_queue`, at `adopt`), and a TUN namespace's TUN queue with it. A TUN namespace's forwarder runs in the clone, over the TUN it asks the holder for on its own channel, and holds a descriptor of the lease for as long as it runs, so the pool cannot lend the namespace again while a past clone's forwarder can read the TUN. A clone whose VMM does not take a queue is not pooled (`vmm_takes_a_tap_queue`). |
-| Reset | The lease's end is all that says the VMM is gone: the TAP stays attached by its holder, so its carrier says nothing, and the wait for it that a by-name TAP allowed is not made. The VMM alone is given the queue, with the lease, and both are close-on-exec everywhere else. pasta is told over its control socket to forget the guest (`src/network/pesto.rs`: every flow closed, the guest MAC and addresses it learned put back; a patch fcvm carries on passt, as is `--no-neigh-notify`, which these pastas run with), so pasta is not restarted and its TAP never changes carrier; the holder destroys every TCP socket, deletes every resolved neighbour and every address the bridge learned, and removes and re-adds the namespace's addresses, which makes their routes anew and drops a path MTU or redirect a guest's ICMP left on them (`netns_agent::reset`). No `/proc/sys` path is opened. |
+| Reset | The lease's end is all that says the VMM is off the TAP: the TAP stays attached by its holder, so its carrier says nothing, and the wait for it that a by-name TAP allowed is not made. The VMM alone is given the queue, with the lease, and both are close-on-exec everywhere else. pasta is told over its control socket to forget the guest (`src/network/pesto.rs`: every flow closed, the guest MAC and addresses it learned put back; a patch fcvm carries on passt, as is `--no-neigh-notify`, which these pastas run with), so pasta is not restarted and its TAP never changes carrier; the holder destroys every TCP socket, deletes every resolved neighbour and every address the bridge learned, and removes and re-adds the namespace's addresses, which makes their routes anew and drops a path MTU or redirect a guest's ICMP left on them (`netns_agent::reset`). No `/proc/sys` path is opened. |
 | Verify | The holder's fingerprint of the namespace (`src/network/fingerprint.rs`: links with their carrier, addresses, routes, policy rules, neighbours, bridge table, extra qdiscs, per-link settings, cached routes, nftables tables, sockets in use by protocol; its module doc lists what it does not read and why) must equal the one taken at build. It is retried for 2 s, for the state that trails a link change. A dump the kernel interrupted or failed is an error, never a shorter listing, and so is a fingerprint too long for one message. A namespace that still differs is destroyed and built again. |
 | Destroy | While serving, one namespace at a time, 50 ms apart. The kernel destroys the namespaces that died since its cleanup worker last ran as one batch under `rtnl_mutex`, and each bridge in a batch costs an `rcu_barrier()` under it on kernels before Linux 25ae123db10b (14 ms on 192 CPUs, measured). A stopping pool starts no build and destroys its namespaces within its stop budget (`--stop-budget-secs`, 30 s by default): one batch every 50 ms, each an even share of what is left over the batches the budget still holds (14 at a time for 8000 namespaces), and the rest at once when the budget has passed. One at a time, a stop took 80 to 130 ms a namespace on a c9gd.metal-48xl, 11 to 18 minutes for 8000, and a supervisor that killed the pool sooner left the rest to the kernel in one batch. |
 | Not pooled | A clone with a published port, an isolated namespace, a cold boot, a clone whose network key is not the pool's, and any clone when no pool runs or no namespace is free. They build their own namespace through the same builder. |
 
-**Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is gone is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
+**Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is off the TAP is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
 
 The slot table (`src/netpool/slots.rs`) is pure state: Building, Ready, Leased(lease), Resetting, Destroying. A lease's end is refused for any lease but the one the namespace has, so a connection seen closing late cannot take a namespace from its next tenant.
 
@@ -3756,7 +3756,9 @@ for the first context, 64 MiB for each further one), and the tool sets
 context from about 230 to about 185 MiB. A failed scrub, a missing tool, or
 fewer GPUs zeroed than the host attached fails the attach, so the clone is
 never acknowledged. This layer holds even when the previous VM was killed and
-nothing ran on the host in between.
+nothing ran on the host in between. It is skipped when a host scrub vouches for the GPUs
+(the clean token, below) and when each GPU reports that its own clear after a confirmed
+reset has finished (see "The reset at the last VM's release").
 
 **On the host, between VMs.** `sudo fcvm gpu scrub <sbdf>...`
 (`src/gpu/scrub.rs`), for the fleet agent to run after a VM's Firecracker has
@@ -3880,27 +3882,28 @@ tenants), confirms through the GPU's own registers that its memory was
 cleared, and quarantines a GPU that does not, but it runs only when the fleet
 agent runs it and only on Turing to Ada with a bus reset.
 
-**The clean token.** When the host scrub has run, the guest's scrub zeroes memory that
-is already zero, on the restore's path. A successful host scrub therefore leaves a
-token, `/var/lib/fcvm/gpu/<sbdf>.clean`: it removes any token (and its key) before it
-touches the GPU (with the quarantine mark) and writes the new pair, synced, after it
-records the success. The token holds this boot's id and a random nonce, and is valid
-only while it equals `<sbdf>.clean-key`, which holds the same and which only root can
-read (mode 0600). The token is mode 0622, so any user can empty it and none but root
-can read it, which means none but root can write a valid one. A restore that holds the GPU's lease takes the GPU's
-handoff lock (`<sbdf>.handoff`, exclusively, in address order), takes the token by
-unlinking it (`take_clean_token`) and keeps the handoff until its snapshot load has
-opened the GPU, which VFIO then holds for that VM alone. So exactly one VM gets the GPU
-as clean, and no other restore can open and use the GPU between that VM's token and its
-open. The restore document then says `gpus-host-scrubbed` (only when every GPU's token
-was taken). fc-agent skips its scrub on that word and scrubs on every other restore and
-on the source's unpark. A rootless restore cannot unlink the token in the root-owned
-directory, so it empties it, which voids it for every VM after it, and scrubs in its
-own guest. A scrub that fails or dies, a VM killed after taking
-the token, a reboot, or a host image baked with a token (another boot's id) all leave
-the next VM without the word, so the cost of any of them is one in-guest scrub, never a
-skipped one. The token speaks for fcvm's restores only: a process that opens the VFIO
-device some other way is not covered, and on the fleet hosts nothing does.
+**The clean token.** When the host scrub has run, the guest's scrub zeroes memory that is
+already zero, on the restore's path. A successful host scrub therefore leaves a token,
+`/var/lib/fcvm/gpu/<sbdf>.clean`: it removes any token (and its key) before it touches the GPU
+(with the quarantine mark) and writes the new pair, synced, after it records the success. The
+token holds this boot's id and a random nonce, and is valid only while it equals
+`<sbdf>.clean-key`, which holds the same and which only root can read (mode 0600). The token is
+mode 0622, so any user can empty it and none but root can read it, which means none but root
+can write a valid one. A restore that holds the GPU's lease takes the GPU's handoff lock
+(`<sbdf>.handoff`, exclusively, in address order), takes the token by unlinking it
+(`take_clean_token`) and keeps the handoff until its snapshot load has opened the GPU, which
+VFIO then holds for that VM alone. So exactly one VM gets the GPU as clean, and no other
+restore can open and use the GPU between that VM's token and its open. The restore document
+then says `gpus-host-scrubbed` (only when every GPU's token was taken). fc-agent skips its
+scrub on that word. Otherwise it scrubs, unless the restore confirmed the GPUs' reset and each
+GPU says it has cleared its memory since ("The reset at the last VM's release", below); the
+source's unpark always scrubs. A rootless restore cannot unlink the token in the root-owned
+directory, so it empties it, which voids it for every VM after it, and scrubs in its own guest.
+A scrub that fails or dies, a VM killed after taking the token, a reboot, or a host image baked
+with a token (another boot's id) all leave the next VM without the word, so the cost of any of
+them is one in-guest scrub, never a skipped one. The token speaks for fcvm's restores only: a
+process that opens the VFIO device some other way is not covered, and on the fleet hosts
+nothing does.
 
 Measured on 2026-11-13 on one g4dn.metal, prefilled hugepage restores (above), five per
 arm onto one T4, with and without `fcvm gpu scrub` of that GPU before each restore. The
@@ -4073,15 +4076,15 @@ beside the prefill, and writes an empty `reset_method` so that neither the open 
 ioctl resets it again; the guard puts `bus` back once the load has opened the GPU
 (`src/gpu/reset.rs`). When the GPU's clean token says a host scrub reset and cleared it
 since its last VM, it is not reset at all. A rootless restore cannot write sysfs and keeps
-the reset at the open.
+the reset at the open. Since 2026-12-25 a root restore also keeps the reset vfio-pci did when
+the last VM let the GPU go, when it can prove it (next section).
 
-Every VM still gets a GPU reset since its last tenant, and the place that holds it is the
-GPU's handoff: the restore takes it (with its lease) before the token and the reset, and
-keeps it until its load has opened the GPU, which VFIO then keeps to that VM; the reset is
-this restore's own or the host scrub's that the token stands for. A restore killed while
-the method is empty leaves it empty: the next root restore and the next host scrub put
-`bus` back before they rely on it, and the guest's scrub, which runs unless the token says
-otherwise, does not depend on any reset. vfio-pci still resets the GPU at release (its
+Every VM still gets a GPU reset since its last tenant, and the place that holds it is the GPU's
+handoff: the restore takes it (with its lease) before the token and the reset, and keeps it
+until its load has opened the GPU, which VFIO then keeps to that VM; the reset is this
+restore's own, the host scrub's that the token stands for, or the last VM's release's. A
+restore killed while the method is empty leaves it empty: the next root restore and the next
+host scrub put `bus` back before they rely on it. vfio-pci still resets the GPU at release (its
 device-set bus reset), since the open recorded that the function reset was off.
 
 Measured on 2026-11-13 on one g4dn.metal, one boot, five restores per arm onto one T4,
@@ -4119,6 +4122,103 @@ pending, which is the guest driver bringing the adapter up and cannot start befo
 runs. A warm snapshot of a clone restored this way (`snapshot create --gpu-warm`, whose
 re-attach finds the device's reset off) took 11.4 s, the source answered after it, and a clone
 of that snapshot answered on another GPU.
+
+#### The reset at the last VM's release
+
+vfio-pci also resets the GPU when the last descriptor of its VMM closes, however the VMM ended,
+and the T4 starts clearing its memory then. A tile that restarts on its own GPU used to reset
+it again about 0.3 s later, which started the 0.9 s clear over, and its guest then zeroed the
+same memory once more. The kernel does not report whether the release's reset happened
+(`vfio_pci_dev_set_try_reset` drops a failed trylock), so a root restore proves it from the
+GPU's registers (BAR0, `src/gpu/reset.rs`, `IdleGpu` in `src/gpu/scrub.rs`):
+
+- The mark: VBIOS scratch 22 (0x1458), which a bus reset sets to 0. Each root restore sets it
+  to 1 before its VM opens the GPU, reads it back, and then writes `marked:` in the GPU's
+  token (`/var/lib/fcvm/gpu/<sbdf>.clean`), which follows every rule of the clean token: one
+  restore takes it under the handoff, a rootless one voids it, a scrub removes it, and it is
+  valid in this boot only. An fcvm that knows only clean tokens does not take it as one.
+- The next root restore keeps the release's reset when the token says marked, the GPU has
+  booted (0x118234), the mark reads 0 and the clear is still running (0x100b20 bit 0 reads 0).
+  A finished clear is not enough: a guest can write the mark, and the bit reads 1 on a GPU
+  nobody reset. Without all four the restore resets the GPU as before, and the mark then says
+  whether that reset happened; one that did not fails the restore.
+- Either way the restore document says `gpus-reset-confirmed`, and the guest, once
+  nvidia-persistenced has started (the driver waits for the clear), reads bit 0 of 0x100b20
+  from each GPU. 1 on every GPU: it does not scrub. Anything else: it scrubs.
+
+Checked on a T4: writes to 0x100b20 change nothing, from the host or from a guest; the bit
+means nothing until the GPU has booted (it read 1 twice in the first 80 ms after a reset); the
+clear goes on, and the mark stays, while the idle GPU is in D3hot; and it finished 1.17 s after
+the SIGTERM (1.20 s after a SIGKILL of fcvm), 0.9 s after fcvm had exited.
+
+Whether a guest can make a booted T4 read "clearing" without the release's reset was tried on
+2026-12-25, as root in a guest:
+
+| tried | result |
+|---|---|
+| chip reset through config space (0x718 bit 0) | the GPU left the PCIe link and every register read all ones; a restore takes that as unreadable and does not keep the reset. The host could not bring the GPU back on that boot |
+| each PMC_ENABLE bit off and on, and all off | the bit stayed 1, the GPU stayed booted |
+| function-level reset | not supported (device capability bit 28 is 0); writing the request bit did nothing |
+| secondary bus reset, sysfs `reset` | no bridge above the GPU in the guest; sysfs refused it |
+| `VFIO_DEVICE_RESET` from the host with the VM attached | the memory was cleared: 0 of 512 sampled offsets kept a marker |
+
+Not tried: the same chip reset through BAR0's mirror of config space (0x88718), and resets the
+GPU's own microcontrollers or its driver might start. A guest can write the mark, so what the
+takeover rests on is the clear's bit, and on the kernel: vfio-pci resets the GPU at the release
+whatever the guest did before. For memory to pass from one VM to the next, that reset has to be
+dropped and the GPU has to read "clearing" at that moment for another reason. What passes then
+is only what the previous VM itself left on the GPU, never an earlier VM's memory, because its
+own restore had the GPU reset and cleared.
+
+All of this was measured on Turing only. `IdleGpu::wake` refuses any other architecture, so a
+restore resets an Ampere or Ada GPU as before, does not report the reset as confirmed, and the
+guest scrubs.
+
+| step | who resets | who proves it | who may open the GPU | if it dies here |
+|---|---|---|---|---|
+| the VMM exits or is killed | the kernel, at the last close | nobody yet; a reset dropped here leaves the bit at 1, caught by the next restore | nobody until the close returns | no fcvm code runs in this step |
+| a restore is killed before its load | nobody since the mark | the mark reads 1 | the next handoff holder | the next restore resets |
+| a restore keeps the release's reset | nobody again | token, booted, mark 0, clear running, read with the VFIO group held | that restore's VMM (handoff) | the next restore resets |
+| a restore resets | that restore | the mark, 1 before and 0 after | that restore's VMM (handoff) | the next restore resets, and repairs `reset_method` |
+| `snapshot create --gpu-warm` closes the source's GPU | the kernel, at that close, which also removes the mark while the token stays | nobody; the source scrubs when it takes the GPU back | the source's VMM | the release resets; the next restore keeps that only if the clear runs |
+| a restore is refused because a VM has the GPU open | nobody | nobody; it has already taken that VM's token | that VM | that GPU's next restore resets |
+| the guest, before its workload | nobody | each GPU's bit, only on a confirmed reset | this VM | the release resets |
+| rootless restore | the VFIO open | nobody | its VMM | the guest scrubs; the token is void, so the next root restore resets |
+| reboot | the platform | nobody: the token names another boot | the first restore | the first restore resets |
+
+What this trusts: the GPU's report of its own clear, as the host scrub does. A GPU on another
+reset method, or of any architecture but Turing, is reset and scrubbed as before.
+
+Measured on 2026-12-25 on one g4dn.metal, one boot, through the fleet agent (root, routed, the
+wall's renderer), the fcvm before and after this change alternating, ten measured restarts of
+one tile and ten of all eight per arm, median (range), ms:
+
+| | one tile, before | after | all eight, before | after |
+|---|---|---|---|---|
+| teardown | 275 (265-316) | 278 (263-284) | 296 (269-327) | 299 (267-319) |
+| restore | 1,821 (1,788-1,840) | 1,178 (1,160-1,189) | 1,982 (1,775-2,181) | 1,158 (1,124-1,233) |
+| `gpu_ms` | 1,452 (1,420-1,467) | 995 (970-1,014) | 1,453 (1,415-1,495) | 816 (679-1,027) |
+| nvidia-persistenced | 1,060 (1,053-1,066) | 874 (862-888) | 1,060 (1,047-1,072) | 684 (565-898) |
+| guest scrub | 222 (213-225) | 0 | 224 (213-243) | 0 |
+| click to first frame | 2,797 (2,730-2,872) | 2,138 (2,081-2,221) | 2,989 (2,743-3,288) | 2,189 (2,115-2,307) |
+
+In every measured restart of the new arm the release's reset stood, and the host's part took 31
+ms at the median, where the old restore's own reset held up the snapshot load. The restarts
+after each switch from the old arm, whose restores left no mark, reset the GPU themselves and
+skipped only the guest's scrub: over 45 of them, 40 from races of all eight, restore was 1,763
+ms against 1,959 for the old arm and 1,162 for a kept reset. So the scrub is worth about 0.2 s
+and the second reset about 0.6 s.
+
+The residue test (`scripts/gpu-residue`) on this path, as root: 0 marker words and 0 non-zero
+words in all nine cases, with no guest scrub in any of them; the three `kill` cases kept the
+release's reset. Then thirteen rounds in which A filled the GPU and was SIGKILLed, a restore of
+the GPU was SIGKILLed 0.05 to 1.3 s after it started (none in the first round), and B scanned:
+0 marker words in all. The killed restore had marked the GPU and not yet opened it in one round
+(0.1 s), and B reset the GPU there. A rootless `kill` case scrubbed in its guest (223 ms),
+found nothing and voided the token; the root restore after it reset the GPU. As above, this
+test found nothing on this driver without either layer too, so it shows no leak on this path
+but cannot by itself show that a check is needed; the unit tests in `src/gpu/reset.rs` and
+fc-agent hold each check.
 
 Measured on 2026-10-23 on a g4dn.metal (eight T4) with Qwen2.5-0.5B-Instruct and two
 servers: vLLM 0.32.0 (`vllm/vllm-openai:v0.32.0-cu129`, fp16, TRITON_ATTN,

@@ -158,6 +158,7 @@ export class StartsClient {
   private clock: Clock = { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY };
   /** The host the last serving socket was on, to tell a reconnect from a move. */
   private lastHost: string | null = null;
+  private boardHost: string | null = null;
 
   rttMs: number | null = null;
   connected = false;
@@ -342,6 +343,9 @@ export class StartsClient {
     this.state.connected = false;
   }
 
+  /** The name of the host the board comes from: on a move, the old one until the new one's board is drawn. */
+  servingHost = (): string | null => this.boardHost;
+
   subscribeHud = (cb: () => void): (() => void) => {
     this.hudListeners.add(cb);
     return () => this.hudListeners.delete(cb);
@@ -350,6 +354,8 @@ export class StartsClient {
   getHud = (): StartsHudSnapshot => this.hudCache;
 
   emitHud(): void {
+    // A socket yet to send a keyframe, or whose board is held for its answer, has drawn nothing.
+    if (this.serving && !this.serving.pendingAdopt && this.state.holdIdentity === null) this.boardHost = this.serving.entry.host;
     this.hudCache = buildHudSnapshot(this.state);
     for (const cb of this.hudListeners) cb();
   }
@@ -828,6 +834,7 @@ export class StartsClient {
       this.adoptTimer = setTimeout(() => {
         this.adoptTimer = null;
         this.state.holdIdentity = null;
+        this.emitHud();
       }, this.timings.adoptDeadlineMs);
     }
   }

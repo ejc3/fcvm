@@ -27,7 +27,7 @@ describe("the mock's world", () => {
         expect(top - under).toBeGreaterThanOrEqual(ground[i * 2] === M("wood") ? 1 : 2);
         if (ground[i * 2] === M("wood")) trunks++;
         if (i % MC_SIDE > 0 && cells[(i - 1) * 2] === m) wide++;
-      } else if (m === M("plant") || m === M("flower")) expect(top - under).toBe(1);
+      } else if (m === M("plant") || m === M("flower") || m === M("crop")) expect(top - under).toBe(1);
       else if (m === M("water")) expect(under).toBeLessThan(top);
       else expect([ground[i * 2], under]).toEqual([m, top]);
     }

@@ -635,6 +635,13 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   alone or beside one, and neither is a refusal after a host whose agent never said hello. It goes when a
   host is launched or none is wanted, and with a restart. The GPU hosts serve the mode meanwhile. The
   prod smoke then checks their board and says that the Starts host was not checked.
+- `fleet.starts_boot` is there only while the Starts host is on its way or up: `since` (Unix ms) when
+  the launcher or the agent first said so, and `step`, the furthest one reached: `instance_pending`
+  (asked of EC2), `booted` (EC2 says it runs) or `agent_connected` (its agent said hello). It goes when
+  the host reports its stream, when no host is wanted, when EC2 lists none pending or running, and
+  when its agent is gone.
+- `fleet.starts_machine_rate` is the starts a second the last Starts host said it is set to, kept after
+  it goes. Absent until one has said.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
   hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
   (`--starts-template`), or with
@@ -772,6 +779,60 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
 - `actions` holds the latest 50 intents, committed and refused, oldest first: the
   `viewer` that sent it, the intent `id`, its `args` (a refused word's are `{}`, so its
   text appears nowhere), and the outcome.
+
+### Machine reports
+
+The page names the hardware each mode runs on and shows how busy it is.
+
+**From an agent.** Every 5 s an agent sends a `health` message with `"id": "machine"` and a
+`machine` object. The other `health` fields are a renderer's and say nothing here. Every field of
+`machine` is optional; one the agent could not read is left out.
+
+```json
+{"type": "health", "id": "machine", "ok": true, "fps": 0,
+ "machine": {"instance_type": "c7g.metal", "cpu_model": "AWS Graviton3", "cpus": 64,
+             "mem_total_mib": 130000, "arch": "aarch64", "kernel": "6.18.0",
+             "cpu_pct": 41.2, "mem_used_mib": 20480, "load1": 12.4,
+             "net_rx_bps": 310000, "net_tx_bps": 5200000}}
+```
+
+(`gpus` and `gpu_name` too, on a host with GPUs.) `instance_type` is from the instance's metadata
+and absent off EC2. `cpu_model` is `/proc/cpuinfo`'s name, or on Arm the Graviton generation of
+the instance type, and absent when neither says. `cpu_pct` is the whole host's CPUs busy over the
+interval, `mem_used_mib` is `MemTotal` less `MemAvailable` and the free huge pages, and the network figures are bytes a
+second on the default route's interface. A coordinator from before these reports ignores the field.
+
+**To a page.** `/live` sends every visible page its own message: the latest set when a
+connection opens (none before any host has reported) and when a hidden page is shown again, then
+only when the set changes, at once when a host appears, goes or changes which modes it runs, and
+otherwise at most every 5 s. It is no heartbeat: a page stops showing a reading 20 s after its
+`at`, whether or not another message came.
+
+```json
+{"type": "machines", "at": 1761134400000,
+ "hosts": [{"key": "3f9a0c2b7d1e", "modes": [{"mode": "starts"}, {"mode": "wall", "vms": 8}],
+            "instance_type": "g4dn.metal", "cpus": 96, "mem_total_mib": 385024, "arch": "x86_64",
+            "gpus": 8, "gpu_name": "Tesla T4", "kernel": "6.12.0",
+            "reading": {"at": 1761134399000, "cpu_pct": 41.2, "mem_used_mib": 98304,
+                        "load1": 31.0, "net_rx_bps": 2400000, "net_tx_bps": 48000000,
+                        "gpu_pct": 62}}]}
+```
+
+It is no part of the state: it moves no version, nothing stores it, and it sends no snapshot. A
+page from before it refuses a message type it does not know and only counts it, which nothing
+shows, so either side may deploy first. A page that reads `machines` but not the `key` in
+`starts.hosts` names every Starts machine listed, not only the one serving its board. `key` is the hash of the host's name that Minecraft's rows use, never the
+name. `modes` is what the state says runs on the host, with `vms` where the state counts them. Every
+host listed in `starts.hosts` has `starts`, and each entry there carries the host's `key`: the
+page names the one that serves its board.
+`reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the use of
+the host's GPUs as its wall and phone renderers read it within 20 s, one value for each GPU,
+summed and divided by `gpus`, the count in the same entry, because the host itself cannot read
+a GPU its VMs hold. A host whose new connection replaces its old one stays listed; one whose
+connection closed is listed again from its next hello, with its last report if that came within
+20 s. The coordinator takes a report only from the host's current connection,
+drops a number out of range, and drops a string that is long, has other than plain characters, or
+names the host, an address or an instance. A host that has sent no report is not listed.
 
 ### `GET /poster.jpg`
 
@@ -2168,7 +2229,11 @@ snapshot only names the hosts that serve it. `starts` is absent while none does.
 `hosts` is in the order a page tries them, and `host`, `url` and `v4_url` name the first. `kind`
 is `starts` for a host that runs only this demo and `gpu` for one of the wall's. `url` is the
 IPv6 name and `v4_url` the IPv4 one; an entry has at least one of them. A host that drains or
-whose demo stopped is not listed. The `starts` hosts with both names come first, then the `gpu`
+whose demo stopped is not listed. An entry's `rate`, the verified starts a second its demo is set to
+(`--starts-rate`), comes from the agent's `starts` message (`"rate": 1050`) and is absent from an
+agent that does not send it. While the host a page streams from is `gpu` and `fleet.starts_class` is
+true, the page says so, with that host's rate, what `fleet.starts_boot` or `fleet.starts_shortage`
+say, and `fleet.starts_machine_rate`. The `starts` hosts with both names come first, then the `gpu`
 hosts, then a `starts` host with one name, so a fault in one family leaves every viewer on a GPU
 host.
 
@@ -2580,6 +2645,8 @@ connection on it.
 Every addition to these messages is an optional field. The coordinator closes an agent's
 connection on a message it cannot parse, so a new `kind` or a new message type from an agent
 would disconnect it from a coordinator built before it; an unknown field is ignored.
+
+A machine report (`health` with `"id": "machine"`) is described under "Machine reports".
 
 ### Coordinator to agent
 
@@ -4604,12 +4671,18 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
 - `GET /view` (WebSocket): `503` before the first scene in a fleet run. The first message is
   `{"admit": "<direct token>"}`, checked against the scene's `admit_keys` as a renderer checks
   `/frames` (expired, unknown key or anything else: close 1008); with no `admit_keys` (a local
-  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Then the
-  tile sends text messages:
+  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Beside
+  either, `"blocks": true` asks for each column's blocks (below); the page's 3D view asks, a map
+  read for its top blocks does not. A tile from before blocks reads past it and sends what it
+  always sent, and a socket that does not ask gets the messages of a tile from before them. Then
+  the tile sends text messages:
   - `{"type": "hello", "tile": "mc-2", "generation": 7, "viewer": "v-12", "materials": [...48
     names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null, "actions": true}`.
     `actions`: this tile sends an `action` message for each place and dig. Without it the page
-    takes the first change near the driven bot for the action's.
+    takes the first change near the driven bot for the action's. To a socket that asked for
+    blocks: `"blocks": [...63 names]`, what the codes 1 to 63 in the runs below stand for: the 48
+    materials, then 15 more (`birch_log` to `torch`; `fleet/minecraft/src/blocks.rs`). 0 is air.
+    The page draws a name it does not know as unknown.
   - `{"type": "map", "seq": 41, "region": {"x0", "z0", "w", "h"}, "cells": "<base64>"}`: every
     column, row by row (z then x), two bytes each: its top block's material (an index into
     `materials`) and its height (`y + 64`, held to 0..255). Sent on connect, when the region
@@ -4617,9 +4690,25 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     layout and of the same length (the page refuses another length): for each column the highest
     block that is not leaves, a plant or water. The page reads it only under those three; without
     it the page guesses the forest floor and the lake's bed from the columns beside them.
+    To a socket that asked for blocks, `"blocks": "<base64>"` in place of `ground`. Decoded, it is
+    a table and an index into it. The table: a varint count of the different columns, then each
+    column as its number of runs (one byte) and, for each run, the block's code and how many of
+    it (one byte each). The index: one varint for each column of the region, row by row, its
+    place in the table. (A varint is 7 bits a byte, lowest first, the high bit set on all but the
+    last.) A column's runs start at its top block and go down to where nothing more of it can be
+    seen: its first three full blocks in a row, or further, to where the lowest of the eight
+    columns round it stops. What is under the last run is not said; the page draws soil and stone.
+    At most 24 runs over 96 blocks a column, and at most 8 bytes a column over the map: a map over
+    that goes out without `blocks`. The page refuses blocks past 24 runs or 256 levels a column or
+    16 bytes a column over the map, an index outside the table or bytes left over, says so in its
+    console, and draws the top blocks.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
-    ground that changed, read only by a page that holds a `map.ground`.
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional
+    `"ground": [[index, material, height], ...]`, the ground that changed, read only by a page
+    that holds a `map.ground`. A socket whose last `map` had `blocks` is sent, in place of
+    `ground`, `"blocks": [[index, code, count, code, count, ...], ...]`: the whole runs of each
+    column whose runs changed, whether or not its top block did. One that asked for blocks and
+    whose last `map` came without them is sent `ground` as if it had not asked.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
     second. `drive` is the last drive message whose effect the tile saw (the driven bot moved
@@ -4628,8 +4717,8 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     page lights every world at mid-morning.
 
   `ground` and `day_time` are optional: without them the page guesses the forest floor and the
-  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map`, and
-  in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
+  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map` that
+  has no `blocks`, and to a socket with such a map in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
   packets carried no day clock that moved (none in 150 s on five servers, 2026-11-24), so every
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,

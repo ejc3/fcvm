@@ -32,7 +32,10 @@ fn joined(at: u64, viewer: &str) -> Event {
 fn wall_view(s: &State) -> Value {
     let mut v = serde_json::to_value(view(s)).unwrap();
     v.as_object_mut().unwrap().remove("starts");
-    v["fleet"].as_object_mut().unwrap().remove("agents");
+    let fleet = v["fleet"].as_object_mut().unwrap();
+    for k in ["agents", "starts_boot", "starts_machine_rate"] {
+        fleet.remove(k);
+    }
     v
 }
 
@@ -301,4 +304,149 @@ fn the_view_says_whether_the_coordinator_has_a_starts_class() {
         let v = serde_json::to_value(view(&s)).unwrap();
         assert_eq!(v["fleet"]["starts_class"], json!(configured));
     }
+}
+
+/// What a page reads to say that Starts is still on the shared host: each host's rate, how far
+/// the Starts host has got and since when, and the rate the last one was set to. A host that
+/// states no rate has none, and a step already passed is not taken back.
+#[test]
+fn the_view_says_how_far_the_starts_host_has_got_and_at_what_rate() {
+    use fleet_core::state::StartsStep;
+    let boot = |at, step| Event::StartsBoot {
+        at,
+        step,
+        instance: None,
+    };
+    let shown = |s: &State| serde_json::to_value(view(s)).unwrap();
+    let serve = |at, host: &str, rate: Option<u32>| {
+        let mut msg = json!({"type": "starts", "stream_url": format!("ws://{host}/starts/v1")});
+        if let Some(r) = rate {
+            msg["rate"] = json!(r);
+        }
+        agent(at, host, msg)
+    };
+
+    let gpu = json!({"type": "hello", "host": "g1", "arch": "x86_64", "capacity": 1,
+                     "gpus": [{"name": "T4", "sbdf": "0000:01:00.0"}]});
+    let s = apply(watched_wall(), &agent(T + 75_000, "g1", gpu));
+    let s = apply(s, &serve(T + 80_000, "g1", Some(150)));
+    assert_eq!(shown(&s)["starts"]["hosts"][0]["rate"], json!(150));
+    let older = apply(s.clone(), &serve(T + 81_000, "g1", None));
+    assert!(shown(&older)["starts"]["hosts"][0].get("rate").is_none());
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
+    assert!(shown(&s)["fleet"].get("starts_machine_rate").is_none());
+
+    let s = apply(s, &boot(T + 90_000, Some(StartsStep::InstancePending)));
+    let s = apply(s, &boot(T + 100_000, Some(StartsStep::Booted)));
+    assert_eq!(
+        shown(&s)["fleet"]["starts_boot"],
+        json!({"since": T + 90_000, "step": "booted"})
+    );
+    let hello = json!({"type": "hello", "host": "s1", "arch": "aarch64", "gpus": [],
+                       "capacity": 0, "starts_only": true});
+    let s = apply(s, &agent(T + 110_000, "s1", hello));
+    // The launcher's next pass still says only that EC2 runs it.
+    let s = apply(s, &boot(T + 111_000, Some(StartsStep::Booted)));
+    assert_eq!(shown(&s)["fleet"]["starts_boot"]["step"], "agent_connected");
+    let s = apply(s, &serve(T + 120_000, "s1", Some(1050)));
+    assert_eq!(shown(&s)["fleet"]["starts_machine_rate"], json!(1050));
+    // It serves: the boot is over, and the launcher saying it still runs starts no other.
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
+    let s = apply(s, &boot(T + 121_000, Some(StartsStep::Booted)));
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
+
+    let gone = apply(
+        s,
+        &Event::AgentGone {
+            at: T + 130_000,
+            host: "s1".into(),
+        },
+    );
+    assert!(shown(&gone)["fleet"].get("starts_boot").is_none());
+    // Kept, for what the next one will do.
+    assert_eq!(shown(&gone)["fleet"]["starts_machine_rate"], json!(1050));
+}
+
+/// A replacement is timed from itself, not from the host before it; one host's steps never go
+/// back.
+#[test]
+fn a_replaced_starts_host_starts_over() {
+    use fleet_core::state::StartsStep;
+    let boot = |at, id: &str, step| -> Event {
+        serde_json::from_value(
+            json!({"type": "starts_boot", "at": at, "step": step, "instance": id}),
+        )
+        .unwrap()
+    };
+    let shown = |s: &State| serde_json::to_value(view(s)).unwrap()["fleet"]["starts_boot"].clone();
+    let s = apply(watched_wall(), &boot(T + 90_000, "i-a", StartsStep::Booted));
+    let s = apply(s, &boot(T + 95_000, "i-a", StartsStep::InstancePending));
+    assert_eq!(shown(&s), json!({"since": T + 90_000, "step": "booted"}));
+    let s = apply(s, &boot(T + 200_000, "i-b", StartsStep::InstancePending));
+    assert_eq!(
+        shown(&s),
+        json!({"since": T + 200_000, "step": "instance_pending"})
+    );
+}
+
+fn starts_hello(at: u64, host: &str) -> Event {
+    let msg = json!({"type": "hello", "host": host, "arch": "aarch64", "gpus": [],
+                     "capacity": 0, "starts_only": true});
+    agent(at, host, msg)
+}
+
+fn launcher(at: u64, id: &str, step: fleet_core::state::StartsStep) -> Event {
+    serde_json::from_value(json!({"type": "starts_boot", "at": at, "step": step, "instance": id}))
+        .unwrap()
+}
+
+fn boot_shown(s: &State) -> Value {
+    serde_json::to_value(view(s)).unwrap()["fleet"]["starts_boot"].clone()
+}
+
+/// The launcher's list is read before what it says is applied: a host that has served and gone
+/// is not booting again because EC2 still listed it.
+#[test]
+fn a_late_launcher_report_of_a_host_that_served_starts_nothing() {
+    use fleet_core::state::StartsStep;
+    let s = apply(watched_wall(), &starts_hello(T + 80_000, "i-a"));
+    let msg = json!({"type": "starts", "stream_url": "ws://192.0.2.20/starts/v1"});
+    let s = apply(s, &agent(T + 90_000, "i-a", msg));
+    let gone = Event::AgentGone {
+        at: T + 100_000,
+        host: "i-a".into(),
+    };
+    let s = apply(s, &gone);
+    let s = apply(s, &launcher(T + 101_000, "i-a", StartsStep::Booted));
+    assert_eq!(boot_shown(&s), Value::Null);
+    // Its replacement is timed as ever.
+    let s = apply(
+        s,
+        &launcher(T + 102_000, "i-b", StartsStep::InstancePending),
+    );
+    assert_eq!(
+        boot_shown(&s),
+        json!({"since": T + 102_000, "step": "instance_pending"})
+    );
+}
+
+/// The progress is one instance's: what the one before it says late, or its going, leaves it.
+#[test]
+fn an_old_starts_host_takes_nothing_from_its_replacement() {
+    let s = apply(watched_wall(), &starts_hello(T + 80_000, "i-a"));
+    let s = apply(s, &starts_hello(T + 90_000, "i-b"));
+    let connected = json!({"since": T + 90_000, "step": "agent_connected"});
+    assert_eq!(boot_shown(&s), connected);
+    let msg = json!({"type": "starts", "stream_url": "ws://192.0.2.20/starts/v1"});
+    let late = apply(s.clone(), &agent(T + 91_000, "i-a", msg));
+    assert_eq!(boot_shown(&late), connected, "the old host's late report");
+    let gone = Event::AgentGone {
+        at: T + 92_000,
+        host: "i-a".into(),
+    };
+    assert_eq!(
+        boot_shown(&apply(s, &gone)),
+        connected,
+        "the old host's going"
+    );
 }

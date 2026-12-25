@@ -149,7 +149,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     listTitle: "Its three modes",
     list: [
       "Ping: every flip is one such start. Tap a flap to see its VM's receipt.",
-      "Remember: 36 flaps each follow a chain of VMs. Each VM restores the previous one's snapshot, checks the colour and hash in its memory, and writes the next.",
+      "Remember: some flaps each follow a chain of VMs. Each VM restores the previous one's snapshot, checks the colour and hash in its memory, and writes the next.",
       "Show: animations in which every changed flap runs a VM. In Paint, each flap you click gets its own VM.",
     ],
   },

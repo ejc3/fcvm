@@ -7,31 +7,35 @@
 // between two solid blocks are left out, equal faces in a row become one, and the world is cut
 // into sections: one block changed is one section meshed and sent to the GPU again.
 
-import { layer, MATERIAL_FACES } from "./minecraft-textures.ts";
-import { MATERIALS } from "./minecraft.ts";
+import { BLOCK_FACES, layer } from "./minecraft-textures.ts";
+import { BLOCKS } from "./minecraft.ts";
 
 /** A section's side, blocks. */
 export const SECTION = 32;
 /** Words a face takes. */
 export const FACE_WORDS = 2;
-/** Directions of a face; the last two are a plant's crossed cut-outs. */
+/** Directions of a face; the last two are cut-outs through the middle of a block: a plant's crossed pair, or a panel along x (crossA) or z (crossB). */
 export const DIR = { up: 0, down: 1, east: 2, west: 3, south: 4, north: 5, crossA: 6, crossB: 7 } as const;
 /** The longest run of equal faces drawn as one. */
-export const MAX_RUN = 64;
+export const MAX_RUN = 32;
 /** A column's flags in `Volume.flags`. */
 export const COLUMN_RECENT = 1;
 export const COLUMN_DIFF = 2;
 
-/** What a block does to its neighbours' faces and light, by material. */
+/** What a cut-out is, in place of the light in its corners: a plant's diagonal, or a panel, whole or the half of it towards 0 or away from it. */
+export const CUTOUT = { diagonal: 255, whole: 1, low: 2, high: 3, post: 4 } as const;
+
+/** What a block does to its neighbours' faces and light. */
 const CUBE = 1;
 const LOG = 2;
 const LEAVES = 3;
 const GLASS = 4;
 const CROSS = 5;
 const WATER = 6;
-const KIND_OF = { cube: CUBE, log: LOG, leaves: LEAVES, glass: GLASS, cross: CROSS, water: WATER } as const;
+const PANEL = 7;
+const KIND_OF = { cube: CUBE, log: LOG, leaves: LEAVES, glass: GLASS, cross: CROSS, panel: PANEL, water: WATER } as const;
 
-// Tables by block code: 0 is air, a material's index plus one otherwise.
+// Tables by block code: 0 is air, a block's place in BLOCKS plus one otherwise.
 const KIND = new Uint8Array(256);
 const TOP = new Uint8Array(256);
 const SIDE = new Uint8Array(256);
@@ -39,8 +43,8 @@ const BOTTOM = new Uint8Array(256);
 /** Closes in the corners beside it, and keeps the sky from what is under it. */
 const SHADES = new Uint8Array(256);
 const PICKS: number[][] = [];
-MATERIALS.forEach((name, m) => {
-  const f = MATERIAL_FACES[name];
+BLOCKS.forEach((name, m) => {
+  const f = BLOCK_FACES[name];
   KIND[m + 1] = KIND_OF[f.shape];
   TOP[m + 1] = layer(f.top);
   SIDE[m + 1] = layer(f.side);
@@ -59,10 +63,12 @@ export interface Volume {
   /** Levels a column has: a multiple of 16, air at the top. */
   high: number;
   floor: number;
-  /** Block codes, a column after another: 0 air, else the material's index plus one. */
+  /** Block codes, a column after another: 0 air, else the block's place in BLOCKS plus one. */
   blocks: Uint8Array;
   /** Per column (ring included): COLUMN_RECENT, COLUMN_DIFF. */
   flags: Uint8Array;
+  /** Per column: the height byte of the land in it (255: not said). What stands higher was put up there, and is left out where it hides what the camera follows. */
+  land: Uint8Array;
 }
 
 /** Levels for a world whose highest block's byte is `top`, with room so that a tower's next blocks fit. */
@@ -72,11 +78,12 @@ export function makeVolume(w: number, h: number, floor: number, high: number, re
   if (reuse !== null && reuse.w === w && reuse.h === h && reuse.high === high) {
     reuse.blocks.fill(0);
     reuse.flags.fill(0);
+    reuse.land.fill(255);
     reuse.floor = floor;
     return reuse;
   }
   const n = (w + 2) * (h + 2);
-  return { w, h, high, floor, blocks: new Uint8Array(n * high), flags: new Uint8Array(n) };
+  return { w, h, high, floor, blocks: new Uint8Array(n * high), flags: new Uint8Array(n), land: new Uint8Array(n).fill(255) };
 }
 
 export interface McSection {
@@ -111,7 +118,7 @@ class Faces {
     if (up) this.buf[at]! += 1 << 20;
   }
   length(at: number): number {
-    return ((this.buf[at + 1]! >>> 23) & 63) + 1;
+    return ((this.buf[at + 1]! >>> 23) & 31) + 1;
   }
 }
 const SOLID = new Faces();
@@ -127,15 +134,21 @@ export interface McFace {
   /** One block wide whatever the scene's step. */
   fine: boolean;
   layer: number;
+  /** Which part of its sheet a cut-out or a panel draws; null for a block's side. */
+  part: keyof typeof CUTOUT | null;
   /** Per corner, 0 (closed in) to 3; corners are (u, v) = 00, 10, 01, 11. */
   ao: readonly number[];
   sky: readonly number[];
   run: number;
   recent: boolean;
   diff: boolean;
+  /** A block over its column's land that is no tree's: left out where it hides what the camera looks at. */
+  built: boolean;
   /** A tree's leaves or trunk: left out between the camera and what it looks at. */
   canopy: boolean;
 }
+
+const PARTS = Object.keys(CUTOUT) as (keyof typeof CUTOUT)[];
 
 /** Face `k` of a packed list: the layout the vertex shader reads (FACE_VS in minecraft-gl.ts). */
 export function unpackFace(faces: Uint32Array, k: number): McFace {
@@ -149,15 +162,19 @@ export function unpackFace(faces: Uint32Array, k: number): McFace {
     dir: (a >>> 28) & 7,
     fine: a >>> 31 === 1,
     layer: b & 127,
+    part: ((a >>> 28) & 7) < DIR.crossA ? null : PARTS.find((p) => CUTOUT[p] === ((b >>> 7) & 255))!,
     ao: four((b >>> 7) & 255),
     sky: four((b >>> 15) & 255),
-    run: ((b >>> 23) & 63) + 1,
+    run: ((b >>> 23) & 31) + 1,
+    built: ((b >>> 28) & 1) === 1,
     recent: ((b >>> 29) & 1) === 1,
     diff: ((b >>> 30) & 1) === 1,
     canopy: b >>> 31 === 1,
   };
 }
 
+const BUILT = 1 << 28;
+const DOOR = 1 + BLOCKS.indexOf("door");
 const OPEN = 255;
 const corner = (a: number, b: number, c: number) => (a & b ? 0 : 3 - a - b - c);
 /** Sky a corner sees when 0 to 4 of the columns round it have something overhead. */
@@ -222,6 +239,7 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
   let low = 255;
   let top = 0;
   /** 1 when the block at level k of column c closes in the corners beside it. */
+  const joins = (code: number) => KIND[code] === CUBE || KIND[code] === LOG || KIND[code] === GLASS || KIND[code] === PANEL;
   const occ = (c: number, k: number) => SHADES[blocks[c * high + k]!]!;
   /** 1 when something over level k of column c keeps the sky out, and it is not a wall right there (that is `occ`). */
   const covered = (c: number, k: number) => (shade[c]! > k && SHADES[blocks[c * high + k]!] === 0 ? 1 : 0);
@@ -243,10 +261,15 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
       const hi = Math.min(any[c]!, 255 - floor);
       if (hi === 0) continue;
       const fl = (flags[c]! & COLUMN_RECENT ? 1 << 29 : 0) | (flags[c]! & COLUMN_DIFF ? 1 << 30 : 0);
+      const land = v.land[c]!;
+      let leaf = -1;
       const place = ((at[0] + cx * scale) | ((at[1] + cz * scale) << 10) | fineBit) >>> 0;
       // below the lowest block a neighbour leaves open, everything is hidden
       let from = filled[c]!;
       for (let s = 0; s < 4; s++) from = Math.min(from, filled[c + sideN[s]!]! + 1);
+      // but for what a build stands on or against, which shows where the build is cut open
+      from = Math.min(from, land - floor);
+      for (let s = 0; s < 4; s++) from = Math.min(from, v.land[c + sideN[s]!]! - floor + 1);
       if (from < 1) from = 1;
       if (floor + from - 1 < low) low = floor + from - 1;
       if (floor + hi > top) top = floor + hi;
@@ -267,17 +290,39 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
             const pz = at[1] + cz;
             const pick = picks[((Math.imul(px >> 2, 73856093) ^ Math.imul(pz >> 2, 19349663)) >>> 4) % picks.length]!;
             const sky = covered(c, k) ? 0 : OPEN;
-            const w1 = (pick | (OPEN << 7) | (sky << 15) | fl) >>> 0;
+            const w1 = (pick | (CUTOUT.diagonal << 7) | (sky << 15) | fl) >>> 0;
             CUT.put((place | (y << 20) | (DIR.crossA << 28)) >>> 0, w1);
             CUT.put((place | (y << 20) | (DIR.crossB << 28)) >>> 0, w1);
           }
           continue;
         }
+        if (kind === PANEL) {
+          if (detail === 2) {
+            const [east, west, south, north] = sideN.map((d) => joins(blocks[(c + d) * high + k]!));
+            const upper = blocks[o + k - 1] === b && blocks[o + k + 1] !== b;
+            const sky = covered(c, k) ? 0 : OPEN;
+            const put = (dir: number, low: boolean, high: boolean) => {
+              const part = low && high ? CUTOUT.whole : !low && !high ? CUTOUT.post : low ? CUTOUT.low : CUTOUT.high;
+              CUT.put((place | (y << 20) | (dir << 28)) >>> 0, ((upper ? TOP[b]! : SIDE[b]!) | (part << 7) | (sky << 15) | fl | (y > land ? BUILT : 0)) >>> 0);
+            };
+            const alongX = east! || west!;
+            const alongZ = south! || north!;
+            // a door is one leaf; the rest turn a corner, and one that joins nothing is a post
+            if (b === DOOR) put(alongX || !alongZ ? DIR.crossA : DIR.crossB, true, true);
+            else {
+              if (alongX || !alongZ) put(DIR.crossA, west!, east!);
+              if (alongZ || !alongX) put(DIR.crossB, north!, south!);
+            }
+          }
+          continue;
+        }
         const out = kind === CUBE ? SOLID : kind === WATER ? WET : CUT;
-        const canopy = kind === LEAVES || kind === LOG ? 0x80000000 : 0;
+        // a log with leaves over it is a tree's trunk
+        if (kind === LOG && leaf < 0) for (leaf = hi; leaf > 0 && KIND[blocks[o + leaf]!] !== LEAVES; ) leaf--;
+        const canopy = kind === LEAVES || (kind === LOG && k < leaf) ? 0x80000000 : y > land && kind !== WATER ? BUILT : 0;
         // upward
         const over = blocks[o + k + 1]!;
-        if (over === 0 || (KIND[over] !== CUBE && over !== b)) {
+        if (over === 0 || (KIND[over] !== CUBE && over !== b) || y === land || (y > land && detail > 0 && kind === CUBE)) {
           let ao = OPEN;
           let sky = OPEN;
           const N = c - row;
@@ -333,7 +378,7 @@ export function meshSection(v: Volume, t: Tops, x0: number, z0: number, x1: numb
         for (let s = 0; s < 4; s++) {
           const nc = c + sideN[s]!;
           const nb = blocks[nc * high + k]!;
-          if (nb !== 0 && (KIND[nb] === CUBE || nb === b || (kind === WATER && KIND[nb] !== CROSS))) {
+          if (nb !== 0 && !(y <= land && y > v.land[nc]! && kind !== WATER) && (KIND[nb] === CUBE || nb === b || (kind === WATER && KIND[nb] !== CROSS))) {
             run[s] = -1;
             continue;
           }
@@ -389,7 +434,7 @@ export function changedSections(a: Volume, b: Volume, side: number): Uint8Array 
   for (let z = 0; z < a.h; z++) {
     for (let x = 0; x < a.w; x++) {
       const c = (z + 1) * row + x + 1;
-      let same = a.flags[c] === b.flags[c];
+      let same = a.flags[c] === b.flags[c] && a.land[c] === b.land[c];
       for (let i = c * words, e = i + words; same && i < e; i++) same = A[i] === B[i];
       if (same) continue;
       for (const zz of [z - 1, z + 1]) {
@@ -404,5 +449,10 @@ export function changedSections(a: Volume, b: Volume, side: number): Uint8Array 
   return out;
 }
 
+/** Whether a block code is water, and whether it is something to stand on (or in the way): for whoever fills a volume. */
+export const isWater = (code: number): boolean => KIND[code] === WATER;
+export const isFirm = (code: number): boolean => KIND[code] === CUBE || KIND[code] === GLASS;
+export const isLog = (code: number): boolean => KIND[code] === LOG;
+export const isLeaves = (code: number): boolean => KIND[code] === LEAVES;
 /** How a block code's faces are drawn: for the tests and for whoever fills a volume. */
 export const isCube = (code: number): boolean => KIND[code] === CUBE;

@@ -1226,7 +1226,7 @@ pub struct FleetAgentArgs {
 
     /// Starts mode: target verified starts/s on this host when a viewer is connected. The host
     /// image says what its host can do.
-    #[arg(long, requires = "starts_image")]
+    #[arg(long, requires = "starts_image", value_parser = clap::value_parser!(u32).range(1..))]
     pub starts_rate: Option<u32>,
 
     /// Starts mode: this host runs only the Starts demo and offers nothing of the wall's (no
@@ -3470,6 +3470,29 @@ mod tests {
             .to_string();
             assert!(refused.contains("plain HTTP"), "{command}: {refused}");
         }
+    }
+
+    /// A Starts rate of none is no rate: the launcher would run at 1 and the pages be told 0.
+    #[test]
+    fn a_starts_rate_of_zero_is_refused_at_parse_time() {
+        let parse = |rate: &str| {
+            let argv = [
+                "fcvm",
+                "fleet",
+                "agent",
+                "--stdio",
+                "--image",
+                "wall",
+                "--base-port",
+                "9000",
+                "--starts-image",
+                "starts",
+            ];
+            Cli::try_parse_from(argv.into_iter().chain(["--starts-rate", rate]))
+        };
+        assert!(parse("1").is_ok(), "{:?}", parse("1").err());
+        let refused = parse("0").expect_err("a rate of 0 was taken").to_string();
+        assert!(refused.contains("--starts-rate"), "{refused}");
     }
 
     /// A stop budget the pool's clock cannot add to an instant is refused at parse time.
