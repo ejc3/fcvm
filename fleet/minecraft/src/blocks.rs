@@ -265,7 +265,8 @@ struct Watch {
     region: Region,
     /// Each column's `surface`; `i32::MAX` for one that is not loaded.
     floors: Vec<i32>,
-    sent: Vec<u64>,
+    /// The runs each column was last sent with; `None` when the sockets hold different ones.
+    sent: Vec<Option<u64>>,
     /// Columns the server gave a block of, and how many more map reads look at them: the packet
     /// is heard before the client's world has the block.
     touched: HashMap<u32, u8>,
@@ -335,6 +336,16 @@ impl Blocks {
         }
     }
 
+    /// Whether a socket that asked for blocks is open.
+    pub fn wanted(&self) -> bool {
+        self.viewers > 0
+    }
+
+    /// Whether a socket holds blocks, so that their changes are to be sent.
+    pub fn watched(&self) -> bool {
+        self.watch.is_some()
+    }
+
     /// The server gave the state of the block at `pos`: its column is read again.
     pub fn touch(&mut self, pos: BlockPos) {
         if let Some(w) = &mut self.watch
@@ -357,16 +368,29 @@ impl Blocks {
         let mut w = Watch {
             region,
             floors: vec![i32::MAX; region.len()],
-            sent: vec![0; region.len()],
+            sent: vec![None; region.len()],
             touched: HashMap::new(),
             fresh: 2,
         };
         w.floors = (0..region.len()).map(|i| w.floor(&r, i, top(i))).collect();
         let all: Vec<Vec<u8>> = (0..region.len()).map(|i| w.runs(&r, i, top(i))).collect();
-        // The sockets already open count from what they were sent, not from this one's map.
-        if self.viewers > 0 && self.watch.as_ref().is_none_or(|w| w.region != region) {
-            w.sent = all.iter().map(|c| hash(c)).collect();
-            self.watch = Some(w);
+        match &mut self.watch {
+            // The sockets already open count from what they were sent, not from this one's map.
+            // Where the two differ the column goes to them all at the next read, though it be
+            // as it was sent before.
+            Some(kept) if kept.region == region => {
+                for (i, c) in all.iter().enumerate() {
+                    if kept.sent[i] != Some(hash(c)) {
+                        kept.sent[i] = None;
+                        kept.touched.insert(i as u32, 2);
+                    }
+                }
+            }
+            _ if self.viewers > 0 => {
+                w.sent = all.iter().map(|c| Some(hash(c))).collect();
+                self.watch = Some(w);
+            }
+            _ => {}
         }
         encode(&all)
     }
@@ -415,7 +439,7 @@ impl Blocks {
         let mut out = vec![];
         for i in again {
             let runs = w.runs(&r, i, top(i));
-            let h = hash(&runs);
+            let h = Some(hash(&runs));
             if h != w.sent[i] {
                 w.sent[i] = h;
                 out.push((i as u32, runs));
@@ -667,6 +691,40 @@ pub mod tests {
             .collect();
         assert_eq!(encode(&odd), None);
         assert!(encode(&vec![vec![1, 1]; 256]).unwrap().len() < 400);
+    }
+
+    /// A block dug where the ground is the same all the way down: the column reads as it did
+    /// before once the map has its new top, but a socket that joined between the two was sent it
+    /// with the hole at its top.
+    #[test]
+    fn a_socket_that_joins_between_a_dig_and_the_next_read_is_sent_the_column_again() {
+        let (world, _hold) = stone();
+        let mut b = Blocks::default();
+        b.join();
+        let old = b.whole(&world, REGION, top(&world)).unwrap();
+        for _ in 0..2 {
+            assert!(b.changes(&world, [], Some(63), top(&world)).is_empty());
+        }
+        let before = |_| Some(64);
+        put_block(&world, 8, 64, 8, BlockKind::Air);
+        b.join();
+        let new = b.whole(&world, REGION, before).unwrap();
+        assert_eq!(read(&old, 8, 8), list(&[("stone", 3)]));
+        assert_eq!(read(&new, 8, 8), list(&[("air", 1), ("stone", 3)]));
+        // the next read: the map has the column's new top
+        let mut pages = [old, new].map(|m| decode(&m, REGION.len()));
+        for (i, runs) in b.changes(&world, [8 * 16 + 8], Some(63), top(&world)) {
+            for page in &mut pages {
+                page[i as usize] = runs.clone();
+            }
+        }
+        let after = Blocks::default().whole(&world, REGION, top(&world));
+        let after = decode(&after.unwrap(), REGION.len());
+        for (page, who) in pages.iter().zip(["watched before", "joined between"]) {
+            assert_eq!(page[8 * 16 + 8], after[8 * 16 + 8], "{who}");
+            assert!(*page == after, "{who}");
+        }
+        assert!(b.changes(&world, [], Some(63), top(&world)).is_empty());
     }
 
     #[test]

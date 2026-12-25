@@ -244,7 +244,7 @@ async fn admit_first(app: &App, socket: &mut WebSocket) -> Option<(String, bool)
 
 /// The `map` message for a socket. With blocks it reads every column of the world, on a thread
 /// that may block.
-async fn map_message(tile: &Arc<Tile>, blocks: bool) -> Option<serde_json::Value> {
+async fn map_message(tile: &Arc<Tile>, blocks: bool) -> Option<(serde_json::Value, bool)> {
     if !blocks {
         return tile.map_message(false);
     }
@@ -285,19 +285,25 @@ async fn view_socket(app: App, mut socket: WebSocket) {
         hello["blocks"] = serde_json::json!(crate::blocks::names());
     }
     let mut ok = socket.send(text(hello)).await.is_ok();
-    if let Some(m) = map_message(tile, blocks).await {
+    // Whether this socket's last map had blocks: what changes it is sent follows from it.
+    let mut holds = false;
+    if let Some((m, runs)) = map_message(tile, blocks).await {
+        holds = runs;
         ok = ok && socket.send(text(m)).await.is_ok();
     }
     let mut window = (unix_ms(), 0u32);
     while ok {
         tokio::select! {
             m = rx.recv() => match m {
-                Ok(m) => if let Some(m) = m.to(blocks) {
+                Ok(m) => if let Some(m) = m.to(blocks, &mut holds) {
                     ok = socket.send(Message::Text(m.to_string().into())).await.is_ok();
                 },
                 // A socket that fell behind gets the whole map again.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(m) = map_message(tile, blocks).await { ok = socket.send(text(m)).await.is_ok(); }
+                    if let Some((m, runs)) = map_message(tile, blocks).await {
+                        holds = runs;
+                        ok = socket.send(text(m)).await.is_ok();
+                    }
                 }
                 Err(_) => break,
             },
@@ -530,20 +536,65 @@ mod tests {
         assert_eq!(hello["actions"], true);
     }
 
+    async fn next(
+        ws: &mut (impl StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    ) -> serde_json::Value {
+        // no wait for a duration: a guard, so that a message never sent fails and does not hang
+        let guard = std::time::Duration::from_secs(120);
+        match tokio::time::timeout(guard, ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(t)))) => serde_json::from_str(&t).unwrap(),
+            other => panic!("no message: {other:?}"),
+        }
+    }
+
+    /// A page that opens a tile still starting: its first map comes when the world is first read.
+    #[tokio::test]
+    async fn a_socket_that_asked_for_blocks_before_the_first_map_gets_them_with_it() {
+        use azalea::registry::builtin::BlockKind;
+        let (addr, tile) = serve(false).await;
+        let mut open = vec![];
+        for first in [r#"{"viewer":"a"}"#, r#"{"viewer":"b","blocks":true}"#] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/view"))
+                .await
+                .unwrap();
+            ws.send(WsMsg::text(first)).await.unwrap();
+            assert_eq!(next(&mut ws).await["type"], "hello");
+            // answered once the socket has looked for a map and found none
+            ws.send(WsMsg::text(r#"{"type":"drive","seq":1}"#))
+                .await
+                .unwrap();
+            assert_eq!(next(&mut ws).await["type"], "drive_ack");
+            open.push(ws);
+        }
+        let (world, _hold) = crate::blocks::tests::stone();
+        let world = Arc::new(parking_lot::RwLock::new(world));
+        let region = crate::blocks::tests::REGION;
+        crate::bots::read_world(&tile, &world, region, 1);
+        for (ws, asked) in open.iter_mut().zip([false, true]) {
+            let map = next(ws).await;
+            assert_eq!(map["type"], "map");
+            assert_eq!(map["blocks"].is_string(), asked, "{asked}");
+            assert_eq!(map["ground"].is_string(), !asked);
+        }
+        // and what changes after it, each with its own layer
+        let at = azalea::BlockPos::new(5, 65, 5);
+        world.read().set_block_state(at, BlockKind::RedWool.into());
+        crate::bots::read_world(&tile, &world, region, 2);
+        for (ws, asked) in open.iter_mut().zip([false, true]) {
+            let d = next(ws).await;
+            assert_eq!(
+                (&d["type"], &d["cells"][0][0]),
+                (&"delta".into(), &85.into())
+            );
+            assert_eq!(d["blocks"].is_array(), asked);
+            assert_eq!(d["ground"].is_array(), !asked);
+        }
+    }
+
     /// A page's 3D view asks for blocks in its first message; the field's reads and a page that
     /// knows nothing of them get the map and the changes they always got.
     #[tokio::test]
     async fn blocks_go_only_to_the_sockets_that_ask_for_them() {
-        async fn next(
-            ws: &mut (
-                     impl StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin
-                 ),
-        ) -> serde_json::Value {
-            match ws.next().await {
-                Some(Ok(WsMsg::Text(t))) => serde_json::from_str(&t).unwrap(),
-                other => panic!("no message: {other:?}"),
-            }
-        }
         let (addr, tile) = serve(false).await;
         let (world, _hold) = crate::blocks::tests::stone();
         let mut g = crate::map::Grid::new(crate::blocks::tests::REGION);
@@ -570,14 +621,56 @@ mod tests {
             assert!(map["cells"].is_string());
             open.push(ws);
         }
-        let v = |n: u32| serde_json::json!({"n": n});
-        tile.tell(None, Some(&v(1)));
-        tile.tell(Some(&v(2)), Some(&v(3)));
-        tile.send(&v(4));
-        for (ws, want) in open.iter_mut().zip([&[2, 4][..], &[1, 3, 4], &[2, 4]]) {
-            for n in want {
-                assert_eq!(next(ws).await["n"], *n);
+        // a change of the ground alone, of the runs alone, of a top block, and a message to all
+        let (cell, runs) = ([7u32, 6, 129], vec![(7u32, vec![7u8, 4])]);
+        tile.send_change(&[], &[cell], Some(&vec![]), 1);
+        tile.send_change(&[], &[], Some(&runs), 2);
+        tile.send_change(&[cell], &[cell], Some(&runs), 3);
+        tile.send(&serde_json::json!({"seq": 4}));
+        for (ws, asked) in open.iter_mut().zip([false, true, false]) {
+            for seq in if asked {
+                [2, 3, 4].iter()
+            } else {
+                [1, 3, 4].iter()
+            } {
+                let m = next(ws).await;
+                assert_eq!(m["seq"], *seq);
+                assert_eq!(m["blocks"].is_array(), asked && *seq < 4);
+                assert_eq!(m["ground"].is_array(), !asked && *seq < 4);
             }
+        }
+        // a world too large for runs: the socket that asked holds a map with the ground, and the
+        // ground's changes keep it right
+        let world = tile.world.read().clone().unwrap();
+        let grid = tile.grid.read().clone().unwrap();
+        for i in 0..256 {
+            for y in 65..=140 {
+                // every column another pile of the two
+                let kind = match (i as u32 + 1).wrapping_mul(0x9e37_79b1) >> (y % 24) & 1 {
+                    0 => azalea::registry::builtin::BlockKind::Glass,
+                    _ => azalea::registry::builtin::BlockKind::Torch,
+                };
+                let at = azalea::BlockPos::new(i % 16, y, i / 16);
+                world.read().set_block_state(at, kind.into());
+            }
+        }
+        let mut high = grid.clone();
+        high.cells.fill(crate::map::Cell::new(6, 140));
+        let tops = serde_json::json!({"seq": 5});
+        tile.send_map(
+            Some(&tops),
+            &high,
+            &world.read(),
+            &mut tile.blocks.lock(),
+            5,
+        );
+        tile.send_change(&[], &[cell], Some(&vec![]), 6);
+        for (ws, asked) in open.iter_mut().zip([false, true, false]) {
+            let m = next(ws).await;
+            assert_eq!((&m["seq"], m["ground"].is_string()), (&5.into(), asked));
+            assert!(m["blocks"].is_null());
+            let m = next(ws).await;
+            assert_eq!((&m["seq"], m["ground"].is_array()), (&6.into(), true));
         }
     }
 

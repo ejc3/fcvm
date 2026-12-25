@@ -4543,10 +4543,12 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     16 bytes a column over the map, an index outside the table or bytes left over, says so in its
     console, and draws the top blocks.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
-    ground that changed, read only by a page that holds a `map.ground`. To a socket that has a
-    `map.blocks`, `"blocks": [[index, code, count, code, count, ...], ...]` in its place: the whole
-    runs of each column whose runs changed, whether or not its top block did.
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional
+    `"ground": [[index, material, height], ...]`, the ground that changed, read only by a page
+    that holds a `map.ground`. A socket whose last `map` had `blocks` is sent, in place of
+    `ground`, `"blocks": [[index, code, count, code, count, ...], ...]`: the whole runs of each
+    column whose runs changed, whether or not its top block did. One that asked for blocks and
+    whose last `map` came without them is sent `ground` as if it had not asked.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
     second. `drive` is the last drive message whose effect the tile saw (the driven bot moved
@@ -4555,8 +4557,8 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     page lights every world at mid-morning.
 
   `ground` and `day_time` are optional: without them the page guesses the forest floor and the
-  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map`, and
-  in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
+  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map` that
+  has no `blocks`, and to a socket with such a map in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
   packets carried no day clock that moved (none in 150 s on five servers, 2026-11-24), so every
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,

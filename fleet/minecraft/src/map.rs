@@ -125,12 +125,6 @@ impl Grid {
         changed(&self.ground, &next.ground)
     }
 
-    /// The columns whose top block differs in `next`, a grid of the same region.
-    pub fn moved<'a>(&'a self, next: &'a Grid) -> impl Iterator<Item = usize> + 'a {
-        let same = self.cells.iter().zip(&next.cells).map(|(a, b)| a == b);
-        same.enumerate().filter(|s| !s.1).map(|s| s.0)
-    }
-
     /// What the grid holds of the column at block (x, z), its top and its ground; `None` outside it.
     pub fn at(&self, x: i32, z: i32) -> Option<(Cell, Cell)> {
         let i = self.index(x, z)?;
@@ -142,28 +136,49 @@ impl Grid {
         let (w, h) = (self.region.w as i32, self.region.h as i32);
         (i >= 0 && j >= 0 && i < w && j < h).then(|| (j * w + i) as usize)
     }
-
-    /// The `delta` message from `self` to `next`: `None` when neither layer changed, and
-    /// `ground` only when the ground did.
-    pub fn delta_message(&self, next: &Grid, seq: u64) -> Option<serde_json::Value> {
-        let (cells, ground) = (self.delta(next), self.ground_delta(next));
-        (!cells.is_empty() || !ground.is_empty()).then(|| delta_message(&cells, &ground, seq))
-    }
 }
 
-/// A `delta` message of these columns, `[index, material, height]` each.
-pub fn delta_message(cells: &[[u32; 3]], ground: &[[u32; 3]], seq: u64) -> serde_json::Value {
-    let mut m = serde_json::json!({"type": "delta", "seq": seq, "cells": cells});
-    if !ground.is_empty() {
-        m["ground"] = serde_json::json!(ground);
-    }
-    m
+/// The `delta` message of these columns, `[index, material, height]` each: `None` when neither
+/// layer changed, and `ground` only when the ground did.
+pub fn delta_message(
+    cells: &[[u32; 3]],
+    ground: &[[u32; 3]],
+    seq: u64,
+) -> Option<serde_json::Value> {
+    delta(
+        cells,
+        "ground",
+        !ground.is_empty(),
+        || serde_json::json!(ground),
+        seq,
+    )
 }
 
-/// `delta` for the sockets that asked for blocks: with the runs of the columns that changed.
-pub fn with_blocks(mut delta: serde_json::Value, changed: &blocks::Changed) -> serde_json::Value {
-    delta["blocks"] = blocks::delta(changed);
-    delta
+/// `delta_message` for a socket whose map has blocks: the runs of the columns that changed in
+/// place of the ground, which they show.
+pub fn blocks_delta(
+    cells: &[[u32; 3]],
+    changed: &blocks::Changed,
+    seq: u64,
+) -> Option<serde_json::Value> {
+    let runs = || blocks::delta(changed);
+    delta(cells, "blocks", !changed.is_empty(), runs, seq)
+}
+
+fn delta(
+    cells: &[[u32; 3]],
+    layer: &str,
+    has: bool,
+    value: impl FnOnce() -> serde_json::Value,
+    seq: u64,
+) -> Option<serde_json::Value> {
+    (has || !cells.is_empty()).then(|| {
+        let mut m = serde_json::json!({"type": "delta", "seq": seq, "cells": cells});
+        if has {
+            m[layer] = value();
+        }
+        m
+    })
 }
 
 fn encode(cells: &[Cell]) -> String {
@@ -262,23 +277,31 @@ mod tests {
             (&raw("cells")[10..12], &raw("ground")[10..12]),
             (&[1u8, 126][..], &[4u8, 123][..])
         );
+        let delta = |b: &Grid, seq| delta_message(&a.delta(b), &a.ground_delta(b), seq);
         // nothing changed: no message
-        assert!(a.delta_message(&a.clone(), 8).is_none());
+        assert!(delta(&a, 8).is_none());
         // a block placed on dry ground changes the top block and the ground with it
         let mut b = a.clone();
         b.cells[2] = Cell::new(46, 70);
         b.ground[2] = Cell::new(46, 70);
-        let d = a.delta_message(&b, 8).unwrap();
+        let d = delta(&b, 8).unwrap();
         assert_eq!(d["cells"], serde_json::json!([[2, 46, 134]]));
         assert_eq!(d["ground"], serde_json::json!([[2, 46, 134]]));
         // the lake's surface changes (ice) and its bed does not: no `ground` in the message
         let mut c = a.clone();
         c.cells[5] = Cell::new(8, 62);
-        let d = a.delta_message(&c, 9).unwrap();
+        let d = delta(&c, 9).unwrap();
         assert_eq!(d["cells"], serde_json::json!([[5, 8, 126]]));
         assert!(d.get("ground").is_none());
+        // a socket that holds the blocks is sent runs, and never the ground
+        assert!(blocks_delta(&[], &vec![], 9).is_none());
+        let d = blocks_delta(&[[5, 8, 126]], &vec![(5, vec![9, 3])], 9).unwrap();
+        assert_eq!(
+            d,
+            serde_json::json!({"type": "delta", "seq": 9, "cells": [[5, 8, 126]], "blocks": [[5, 9, 3]]})
+        );
         // another region: no delta at all
         let other = Grid::new(Region { x0: 16, ..r });
-        assert!(a.delta_message(&other, 10).is_none());
+        assert!(delta(&other, 10).is_none());
     }
 }
