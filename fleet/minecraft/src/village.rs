@@ -98,6 +98,11 @@ pub enum Work {
         face: Face,
     },
     /// Break the block there; `was` is what it is.
+    /// Take the ground off where a block of the build takes its place.
+    Strip {
+        was: Block,
+    },
+    /// Take down a block a build put there; anything else there is left.
     Dig {
         was: Block,
     },
@@ -182,15 +187,16 @@ impl Op {
     pub fn blocked_by(&self, there: Option<&str>) -> bool {
         match self.work {
             Work::Place { block, .. } => there.is_some_and(|name| name != block.name()),
-            Work::Dig { .. } => false,
+            Work::Strip { .. } | Work::Dig { .. } => false,
         }
     }
 }
 
 impl Job {
     /// Whether op `i` needs nothing done, `there` being the block at its place (`None` for air):
-    /// what it or a later op would put there is there, or it digs and the place is empty, or a
-    /// later op places another block there.
+    /// what it or a later op would put there is there; or it digs and the block is not the one
+    /// put there; or it would break a block that is not the build's to break (a visitor's); or
+    /// a later op places another block there.
     pub fn done(&self, i: usize, there: Option<&str>) -> bool {
         let op = &self.ops[i];
         let placed_later = || {
@@ -201,13 +207,35 @@ impl Job {
         if matches!(op.work, Work::Place { .. }) && placed_later() {
             return true;
         }
-        match there {
-            None => matches!(op.work, Work::Dig { .. }),
-            Some(name) => self.ops[i..].iter().any(|later| {
-                later.at == op.at
-                    && matches!(later.work, Work::Place { block, .. } if block.name() == name)
-            }),
+        let Some(name) = there else {
+            return !matches!(op.work, Work::Place { .. });
+        };
+        let put = self.ops[i..].iter().any(|later| {
+            later.at == op.at
+                && matches!(later.work, Work::Place { block, .. } if block.name() == name)
+        });
+        put || match op.work {
+            Work::Dig { was } => was.name() != name,
+            Work::Strip { .. } | Work::Place { .. } => !self.may_clear(op.at, name),
         }
+    }
+
+    /// Whether the block `name` at `at` may be broken to make way: terrain and plants, as a
+    /// site may hold, or a block this job's lot has there.
+    fn may_clear(&self, at: (i32, i32, i32), name: &str) -> bool {
+        let material = palette::material(name);
+        natural(material).is_some()
+            || ["plant", "flower", "leaves", "water"]
+                .iter()
+                .any(|m| palette::index(m) == material)
+            || self.ops.iter().any(|o| {
+                o.at == at
+                    && match o.work {
+                        Work::Place { block, .. }
+                        | Work::Dig { was: block }
+                        | Work::Strip { was: block } => block.name() == name,
+                    }
+            })
     }
 }
 
@@ -751,7 +779,7 @@ fn lay_out(design: &Design, turn: u64, lot: &mut Lot, ops: &mut Vec<Op>) -> Opti
         if let Some(was) = was {
             ops.push(Op {
                 at,
-                work: Work::Dig { was },
+                work: Work::Strip { was },
                 stand: s,
             });
         }
@@ -1245,7 +1273,7 @@ mod tests {
                 return c.clone();
             }
             let g = self.ground(p.0, p.2)?;
-            (p.1 <= g).then(|| "natural".to_string())
+            (p.1 <= g).then(|| "stone".to_string())
         }
 
         fn solid(&self, p: (i32, i32, i32)) -> bool {
@@ -1298,7 +1326,7 @@ mod tests {
                 job.kind
             );
             match op.work {
-                Work::Dig { .. } => {
+                Work::Strip { .. } | Work::Dig { .. } => {
                     assert!(self.at(op.at).is_some(), "digs air: {op:?}");
                     self.changed.insert(op.at, None);
                 }
@@ -1556,7 +1584,7 @@ mod tests {
                 for op in &job.ops {
                     match op.work {
                         Work::Place { block, .. } => want.insert(op.at, block.name()),
-                        Work::Dig { .. } => want.remove(&op.at),
+                        Work::Strip { .. } | Work::Dig { .. } => want.remove(&op.at),
                     };
                 }
                 for (p, name) in want {
@@ -1805,7 +1833,7 @@ mod tests {
                     was: Block::Farmland,
                 }),
                 op(place(Block::Grass)),
-                op(Work::Dig { was: Block::Grass }),
+                op(Work::Strip { was: Block::Grass }),
                 op(place(Block::Gravel)),
             ],
         };

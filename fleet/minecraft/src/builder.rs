@@ -661,6 +661,78 @@ mod tests {
         assert!(plans.own[0], "it has started nothing of its own");
     }
 
+    /// A bot standing where it needs to, in a world holding these blocks.
+    struct Holds(std::collections::HashMap<(i32, i32, i32), &'static str>);
+
+    impl Eyes for Holds {
+        fn there(&self, at: (i32, i32, i32)) -> Option<Option<&str>> {
+            Some(self.0.get(&at).copied())
+        }
+        fn stands_at(&self, _: (i32, i32)) -> bool {
+            true
+        }
+        fn columns_off(&self, _: (i32, i32)) -> i32 {
+            0
+        }
+        fn path_done(&self) -> bool {
+            true
+        }
+    }
+
+    /// The places broken and placed at before the job is over.
+    fn touched(doing: Doing, world: &Holds) -> Vec<(i32, i32, i32)> {
+        let mut b = Builder::new(doing, 0);
+        let mut touched = Vec::new();
+        for now in (1_000..600_000).step_by(100) {
+            match b.step(now, world) {
+                Step::Place(op) => touched.push(op.at),
+                Step::Break(at) => touched.push(at),
+                Step::Finish(_) => return touched,
+                _ => {}
+            }
+        }
+        panic!("never finished");
+    }
+
+    #[test]
+    fn a_take_down_leaves_a_block_that_is_not_the_one_the_build_put_there() {
+        let mut down = job(7, 3);
+        for op in &mut down.ops {
+            op.work = Work::Dig {
+                was: Block::OakFence,
+            };
+        }
+        let world = Holds([((0, 71, 0), "oak_fence"), ((1, 71, 0), "bricks")].into());
+        let broken = touched(Doing::new(down), &world);
+        assert!(broken.iter().all(|&at| at == (0, 71, 0)), "{broken:?}");
+        assert!(!broken.is_empty());
+    }
+
+    #[test]
+    fn a_visitors_block_where_the_build_goes_is_left_and_a_flower_is_not() {
+        let world = Holds([((0, 71, 0), "red_wool"), ((1, 71, 0), "poppy")].into());
+        let touched = touched(Doing::new(job(7, 2)), &world);
+        assert!(
+            !touched.is_empty() && touched.iter().all(|&at| at == (1, 71, 0)),
+            "{touched:?}"
+        );
+    }
+
+    #[test]
+    fn a_block_put_in_a_paused_jobs_way_is_left() {
+        let mut plans = Plans::new(1);
+        let mut doing = Doing::new(job(7, 3));
+        doing.at = 1;
+        plans.put_down(0, Some(doing));
+        let resumed = plans.put_down[0].take().unwrap();
+        let world = Holds([((0, 71, 0), "oak_fence"), ((2, 71, 0), "glass")].into());
+        let touched = touched(resumed, &world);
+        assert!(
+            !touched.is_empty() && touched.iter().all(|&at| at == (1, 71, 0)),
+            "{touched:?}"
+        );
+    }
+
     #[test]
     fn a_search_that_found_nothing_is_not_made_again_until_something_changed() {
         let mut sea = flat(64, "water");
