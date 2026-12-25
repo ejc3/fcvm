@@ -1189,7 +1189,8 @@ ip netns exec curl → br0 (10.0.2.1) → L2 forward → TAP → Guest (10.0.2.1
 **Setup** makes the links, addresses, neighbours and routes with netlink requests from fcvm's own process, and
 the switches with writes under `/proc/sys`. What is inside the namespace is made in one visit by a thread that
 enters it. Three processes are left: `ip netns add`, `ip link add` for the veth pair, and the look for a host route
-to the address.
+to the address. Without `--ipv6-prefix` there are two more: the look for a default IPv6 route, and the `ip6tables`
+MASQUERADE rule.
 
 **Cleanup** (on VM exit):
 1. Stop TCP proxy relays and wait for them, which closes their listeners and ends their connections (in-process, no external PIDs)
@@ -1201,11 +1202,11 @@ to the address.
 6. Delete the namespace's name
 
 Deleting a veth waits 25 to 40 ms for the kernel (two `rcu_barrier` calls). `fcvm snapshot run` exits after its last
-VM, so there step 5 removes only the route: the peer is in the namespace, and the kernel destroys the pair with the
-namespace once its last process is gone. In both cases nothing on the host names the address when its lease is given
-back. Steps 2 to 6 run beside the wait for the VMM's exit. When step 4 fails, or the VMM is still there after that
-wait, the pair is deleted. An fcvm killed during that wait leaves a pair that nothing records, which goes when the
-VMM, already sent SIGKILL, does.
+VM, so with `--ipv6-prefix` step 5 removes only the route there: the peer is in the namespace, and the kernel destroys
+the pair with the namespace once its last process is gone. Without a prefix the pair is deleted. In both cases nothing
+on the host names the address when its lease is given back. Steps 2 to 6 run beside the wait for the VMM's exit. When
+step 4 fails, or the VMM is still there after that wait, the pair is deleted. An fcvm killed during that wait leaves a
+pair that nothing records, which goes when the VMM, already sent SIGKILL, does.
 
 **Characteristics**:
 - Requires root and global IPv6 on host
