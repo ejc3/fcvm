@@ -2748,7 +2748,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         path = 900 + QUOTA_HOLD_SECONDS
         deadline = time.monotonic() + 720 + (path if modes else 0) + (hold_seconds + path if hold_seconds else 0) \
             + (settle_seconds + 900 if soak is not None else 0) \
-            + (settle_seconds + STARTS_RATE_HANG_SECONDS + 300 if starts_host else 0)
+            + (2 * (settle_seconds + STARTS_RATE_HANG_SECONDS) + 300 if starts_host else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
@@ -3224,6 +3224,19 @@ def while_seated(until, probe):
     return result[0]
 
 
+# The errors, by a probe's `errorType`, of a stream whose other end went away.
+LOST_NAMES = ("WebSocketClosed", "ConnectionResetError", "BrokenPipeError", "SSLEOFError")
+
+
+def starts_host_probe(entry, family, resolvers, until, admission, viewer):
+    """The probe of one Starts host's stream and rate, with the viewer's seat held meanwhile."""
+    tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
+            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
+    step("viewer path")
+    token = (admission.get("direct") or {}).get("value")
+    return while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
+
+
 def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECONDS, required=False,
                      gpu_board_on_shortage=False):
     """The Starts host as a viewer that shows Starts mode gets it: wait up to `settle_seconds` for a
@@ -3272,11 +3285,18 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
         probe.step, probe.error = "coordinator state", ("AssertionError", "the coordinator lists no Starts host with both names")
         probe.cause = fleet_cause(state, mode="starts-host")
     else:
-        tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
-                "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
-        step("viewer path")
-        token = (admission.get("direct") or {}).get("value")
-        probe = while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
+        probe = starts_host_probe(entry, family, resolvers, until, admission, viewer)
+        if not probe.ok and probe.error[0] in LOST_NAMES:
+            # The coordinator lets the host go STARTS_LINGER_MS (fleet/core/src/apply.rs) after its
+            # last viewer, and lists it until its agent is gone: this viewer can come just then. It
+            # launches another host for the viewer, and that one must pass. No other host, no pass.
+            step("/live: wait for the host that replaces the one that closed the stream")
+            other = lambda s: (starts_host_entry(s) or entry)["host"] != entry["host"]
+            until(other, by=time.monotonic() + settle_seconds)
+            state, admission, viewer = now()
+            if other(state):
+                print(json.dumps({**probe.line(), "ok": None, "replaced": True}), flush=True)
+                probe = starts_host_probe(starts_host_entry(state), family, resolvers, until, admission, viewer)
     print(json.dumps(probe.line()), flush=True)
     failed = int(not probe.ok)
     print(json.dumps({"family": family, "modes": ["starts-host"], "probes": 1, "failed": failed,

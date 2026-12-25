@@ -6619,6 +6619,7 @@ class StartsHostTests(unittest.TestCase):
         self.assertIsNone(smoke.starts_host_entry({"starts": {"url": "wss://x", "v4_url": "wss://y"}}))
 
     def path(self, state, probe=None, family="v4", settle=100, **options):
+        """`probe` is what every probe returns, or the function that makes it of the tile."""
         clock, sent = [0.0], []
         def until(predicate, by=None):
             clock[0] += 10
@@ -6630,7 +6631,7 @@ class StartsHostTests(unittest.TestCase):
         probes = []
         def probe_tile(*args, **kw):
             probes.append((args, kw))
-            return probe
+            return probe(args[2]) if callable(probe) else probe
         out = io.StringIO()
         with patch.object(smoke.time, "monotonic", lambda: clock[0]), patch.object(smoke, "probe_tile", probe_tile), \
                 contextlib.redirect_stdout(out):
@@ -6686,6 +6687,26 @@ class StartsHostTests(unittest.TestCase):
         failed, lines, _ = self.path({"starts": {"hosts": [self.entry()]}}, probe)
         self.assertEqual(failed, 1)
         self.assertEqual(lines[0]["seen"], {"meanPerS": 900})
+
+    def test_a_host_let_go_as_the_viewer_came_is_checked_through_its_replacement(self):
+        def run(error, replaced, second_ok=True):
+            state = {"starts": {"hosts": [self.entry(), self.gpu()]}}
+            def probe(tile):
+                if tile["host"] != self.entry()["host"]:
+                    if second_ok:
+                        return self.passing()
+                elif replaced:
+                    state["starts"]["hosts"][0] = self.entry(host="i-0example0starts1")
+                lost = smoke.Probe("starts", "starts-host", "v4")
+                lost.step, lost.error = "starts rate", (error, "x")
+                return lost
+            failed, lines, probes = self.path(state, probe)
+            return failed, len(probes), lines[-1].get("startsOwnHost")
+        self.assertEqual(run("WebSocketClosed", replaced=True), (0, 2, "passed"))
+        self.assertEqual(run("WebSocketClosed", replaced=True, second_ok=False), (1, 2, None))
+        # The same host is still the one, or it failed at what it serves: no second try.
+        self.assertEqual(run("WebSocketClosed", replaced=False), (1, 1, None))
+        self.assertEqual(run("AssertionError", replaced=True), (1, 1, None))
 
     def test_a_coordinator_with_no_starts_class_skips_and_says_so(self):
         failed, lines, probes = self.path({"fleet": {"starts_class": False}, "starts": {"hosts": [self.gpu()]}})
