@@ -8,7 +8,7 @@ latest frame time t that every stream delivered, decodes each stream up to that
 frame and pastes every tile at its whole-image pixel offset (x0, y0 from the
 stream header), drawing only each stream's inner rectangle (its `crop`). Writes OUT_PREFIX.png and OUT_PREFIX.json (per tile: t, frame,
 GPU, size).
-Q=hi|std|lo in the environment selects the stream quality (default std).
+Q=hi|std|mid|lo in the environment selects the stream quality (default std).
 GRID=C,R in the environment makes the whole image a C x R grid of which the
 renderers take a COLS x ROWS block of its cells (a block of a larger wall),
 from cell GRID_AT=C0,R0 (default 0,0), and crops the output to that block. KEEP_SCENE=1 posts no scene (keeps the one the

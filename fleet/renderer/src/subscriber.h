@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "h264.h"
+
 // A reader this far behind is dropped to the next keyframe.
 #define SUB_MAX_QUEUED_MSGS 90
 #define SUB_MAX_QUEUED_BYTES (16u << 20)
@@ -35,7 +37,7 @@ struct Subscriber {
 
   int id = 0;
   std::atomic<int> want_h{0};
-  std::atomic<int> want_q{1};  // 0 lo, 1 std, 2 hi
+  std::atomic<int> want_q{kQualityStd};  // a StreamQuality (h264.h)
   // Milliseconds on a monotonic clock; tests set their own.
   std::function<double()> now = [] {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -48,6 +48,7 @@ struct Scene {
   std::vector<SceneLight> lights;  // sorted by t
   std::vector<WeatherKey> weather; // sorted by t; empty: WeatherKey's defaults
   double loop_s = 0;  // > 0 only for the built-in demo scene: t wraps
+  bool clock = true;  // false only in a video rendered ahead of time (`reel`), where the time would be wrong
   double budget = 0;  // pixel-samples per frame for every tile; 0: the renderer's BUDGET
   // Layout generations: draw previous_rect for frames before rect_from_frame
   // (when has_previous_rect), rect from it; -1: absent.

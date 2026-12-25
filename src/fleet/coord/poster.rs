@@ -8,8 +8,16 @@
 //! the first frame at or after that scene time, places each part at its spot in the whole
 //! image and encodes one JPEG. Every stream draws the same frame times, so the parts are one
 //! frame; the camera moves slowly at a stop, so a part that skipped that frame and gave the
-//! next one is off by one frame of a slow move. A stop whose capture does not finish before
-//! the flight starts keeps the previous poster.
+//! next one is off by one frame of a slow move; a later frame is refused ([`LATE_SECS`]). A
+//! source that fails, or has no header within half the time left to the capture time, is read
+//! once more.
+//!
+//! The poster is the page's first paint, so only a whole one is published. A stop keeps the
+//! previous poster when a place of the wall has no picture to give (its tile is lent, not
+//! running or dark: [`Plan::missing`]), when a source fails twice, when an aggregator drew a
+//! tile of its region black ([`FLAG_HOLED`]), when the parts leave part of the image
+//! uncovered, when the wall changed under the capture ([`same_wall`]), or when the capture
+//! does not finish before the flight starts.
 //!
 //! A stop that gets no capture says why (`poster skipped`), once each time the reason
 //! changes ([`Skips`]): every skip was silent while the poster had no source on any deployed
@@ -18,11 +26,12 @@
 use super::Handle;
 use crate::fleet::aggregate::codec::{Codec, DecoderIo};
 use crate::fleet::aggregate::compose::{blit, tile_height, Geometry, Picture, BLACK};
-use crate::fleet::aggregate::frame::{Frame, Header};
+use crate::fleet::aggregate::frame::{Frame, Header, FLAG_HOLED};
 use crate::fleet::now_ms;
 use anyhow::{bail, Context, Result};
 use fleet_core::tiling::Rect;
 use futures_util::StreamExt;
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +44,12 @@ pub const CONVERGE_SECS: f64 = 5.5;
 /// Subscribe this long before the capture time, so the join's keyframe and the frames
 /// after it are decoded by then.
 const LEAD_SECS: f64 = 1.5;
+/// A part's frame may be this far past the capture time (5 frames): a stream that skipped
+/// the frame of that time gives one of the next. A later one is another picture.
+const LATE_SECS: f64 = 5.0 / 30.0;
+/// A capture that starts late in a stop asks for frames this far ahead, to have subscribed
+/// by then.
+const JOIN_SECS: f64 = 1.0;
 
 /// The height of the whole image a poster read from the tiles is taken at.
 pub const TILE_IMAGE_HEIGHT: u32 = 1080;
@@ -94,6 +109,11 @@ pub struct Plan {
     /// Frame WebSockets reachable from the coordinator: each region's aggregator, or the
     /// tile renderers of a region with none ([`tile_source`]).
     pub sources: Vec<String>,
+    /// Places of the wall with no picture: tiles lent or not running, and dark places. An
+    /// aggregator draws these black inside its own region, so they are counted here.
+    pub missing: usize,
+    /// The wall's layout generation: a re-tile moves tiles under unchanged sources.
+    pub layout_generation: u64,
     /// A direct token each source is sent as its first message, when the coordinator holds
     /// admission keys (never in the URL).
     pub admit: Option<String>,
@@ -218,13 +238,11 @@ impl StillEncoder {
     }
 }
 
-/// The first decoded picture of one aggregator stream at or after scene time `at`.
-async fn grab(
-    url: &str,
-    admit: Option<&str>,
-    codec: &dyn Codec,
-    at: f64,
-) -> Result<(Header, Picture)> {
+type Stream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A stream of `url`, joined as far as its header.
+async fn join(url: &str, admit: Option<&str>) -> Result<(Stream, Header)> {
     let (mut ws, _) = crate::tls_provider::ws_connect(url)
         .await
         .with_context(|| format!("connecting to {url}"))?;
@@ -236,52 +254,100 @@ async fn grab(
         .await
         .with_context(|| format!("admitting to {url}"))?;
     }
-    let mut header: Option<Header> = None;
-    let mut dec: Option<DecoderIo> = None;
+    while let Some(msg) = ws.next().await {
+        match msg? {
+            Message::Text(t) => return Ok((ws, serde_json::from_str(&t)?)),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    bail!("{url} closed before its header")
+}
+
+/// The first decoded picture of one stream at or after scene time `at`, refused when it is
+/// more than [`LATE_SECS`] past it or an aggregator drew a tile of it black
+/// ([`FLAG_HOLED`]). With `header_within`, a stream whose header takes longer is refused.
+async fn grab(
+    url: &str,
+    admit: Option<&str>,
+    codec: &dyn Codec,
+    at: f64,
+    header_within: Option<Duration>,
+) -> Result<(Header, Picture)> {
+    let joined = join(url, admit);
+    let (mut ws, mut header) = match header_within {
+        Some(limit) => tokio::time::timeout(limit, joined)
+            .await
+            .with_context(|| format!("no header from {url} in time"))??,
+        None => joined.await?,
+    };
+    let mut dec: DecoderIo = codec.decoder(header.width, header.height)?;
     let mut want_key = true;
+    // The times of the frames fed to the decoder that have a black tile.
+    let mut holed = HashSet::new();
     loop {
         tokio::select! {
             msg = ws.next() => {
                 let Some(msg) = msg else { bail!("{url} closed before a frame at t={at:.2}") };
                 match msg? {
                     Message::Text(t) => {
-                        let h: Header = serde_json::from_str(&t)?;
-                        dec = Some(codec.decoder(h.width, h.height)?);
-                        header = Some(h);
+                        header = serde_json::from_str(&t)?;
+                        dec = codec.decoder(header.width, header.height)?;
                         want_key = true;
                     }
                     Message::Binary(b) => {
-                        let Some((tx, _)) = dec.as_ref() else { continue };
                         let f = Frame::parse(&b)?;
                         if want_key && !f.key {
                             continue;
                         }
                         want_key = false;
-                        tx.send((f.t, f.au)).await.context("the decoder stopped")?;
+                        if b[5] & FLAG_HOLED != 0 {
+                            holed.insert(f.t.to_bits());
+                        }
+                        dec.0.send((f.t, f.au)).await.context("the decoder stopped")?;
                     }
                     Message::Close(_) => bail!("{url} closed before a frame at t={at:.2}"),
                     _ => {}
                 }
             }
-            out = async { dec.as_mut().unwrap().1.recv().await }, if dec.is_some() => {
+            out = dec.1.recv() => {
                 let Some((t, pic)) = out else { bail!("the decoder stopped") };
                 if t >= at {
-                    return Ok((header.expect("a decoder implies a header"), pic));
+                    // A little over, for times that are sums of floats.
+                    if t > at + LATE_SECS + 1e-6 {
+                        bail!("{url} gave its first frame at t={t:.2}, well past t={at:.2}");
+                    }
+                    if holed.contains(&t.to_bits()) {
+                        bail!("{url} has a tile with no picture at t={t:.2}");
+                    }
+                    return Ok((header, pic));
                 }
             }
         }
     }
 }
 
-/// Grab every source at `at` and place them in one picture of the whole image.
+/// Grab every source at `at` and place them in one picture of the whole image. A source
+/// whose first read fails, or has no header within `header_within`, is read once more: that
+/// bound is short enough for the second read to join before `at`, which a stream that
+/// replays nothing needs. A read that has its header runs as long as the caller lets it.
 pub async fn compose(
     sources: &[String],
     admit: Option<&str>,
     codec: &dyn Codec,
     at: f64,
+    header_within: Duration,
 ) -> Result<Picture> {
-    let grabs =
-        futures_util::future::join_all(sources.iter().map(|u| grab(u, admit, codec, at))).await;
+    let grabs = futures_util::future::join_all(sources.iter().map(|u| async move {
+        match grab(u, admit, codec, at, Some(header_within)).await {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                tracing::info!(url = %u, error = %format!("{e:#}"), "poster: reading a region again");
+                grab(u, admit, codec, at, None).await
+            }
+        }
+    }))
+    .await;
     let mut parts = Vec::new();
     for (u, g) in sources.iter().zip(grabs) {
         match g {
@@ -290,6 +356,10 @@ pub async fn compose(
                 tracing::info!(url = %u, error = %format!("{e:#}"), "poster: a region is missing")
             }
         }
+    }
+    let failed = sources.len() - parts.len();
+    if failed > 0 {
+        bail!("{failed} of {} regions are missing", sources.len());
     }
     assemble(&parts)
 }
@@ -319,10 +389,64 @@ fn assemble(parts: &[(Header, Picture)]) -> Result<Picture> {
         height: fh,
     };
     let mut canvas = Picture::filled(fw, fh, BLACK);
+    // What the parts draw: the same blits, of white pictures on a zero canvas.
+    let mut drawn = Picture::filled(fw, fh, [0; 3]);
     for (h, pic) in parts {
         blit(&mut canvas, &g, h, pic);
+        let white = Picture::filled(pic.width, pic.height, [255; 3]);
+        blit(&mut drawn, &g, h, &white);
+    }
+    let luma = &drawn.data[..fw as usize * fh as usize];
+    if has_hole(luma, fw as usize) {
+        bail!("the parts do not cover the whole image");
     }
     Ok(canvas)
+}
+
+/// The widest gap between neighbouring parts that is rounding: each renderer rounds its
+/// edges in its own grid, so two of them can miss each other by a few lines. A missing tile
+/// is far larger.
+const SEAM: u16 = 4;
+
+/// Whether some square wider than [`SEAM`] has no pixel drawn (zero in `luma`).
+fn has_hole(luma: &[u8], width: usize) -> bool {
+    // `side[x]`: the largest undrawn square ending at this row's pixel `x`.
+    let mut side = vec![0u16; width + 1];
+    for row in luma.chunks_exact(width) {
+        let mut diagonal = 0;
+        for (x, &v) in row.iter().enumerate() {
+            let above = side[x + 1];
+            side[x + 1] = if v == 0 {
+                above.min(side[x]).min(diagonal) + 1
+            } else {
+                0
+            };
+            if side[x + 1] > SEAM {
+                return true;
+            }
+            diagonal = above;
+        }
+    }
+    false
+}
+
+/// The scene time of a capture that can start at `now_t`, in the stop that arrived at
+/// `arrive_t`: [`CONVERGE_SECS`] into it, or [`JOIN_SECS`] after `now_t` when that is later
+/// (less than that is left to it, or it has passed: a place that filled late). `None` when
+/// the hold ends before the last frame a part may be taken from.
+fn capture_at(arrive_t: f64, hold_until_t: f64, now_t: f64) -> Option<f64> {
+    let at = (arrive_t + CONVERGE_SECS).max(now_t + JOIN_SECS);
+    // Every frame a part may be taken from is inside the hold.
+    (at + LATE_SECS < hold_until_t).then_some(at)
+}
+
+/// Whether a capture made under `before` still shows the wall of `after`: no tile lent
+/// since, every place filled, and the same streams in the same layout.
+fn same_wall(before: &Plan, after: &Plan) -> bool {
+    after.lent == before.lent
+        && after.missing == 0
+        && after.sources == before.sources
+        && after.layout_generation == before.layout_generation
 }
 
 /// Take one poster per stop, for as long as the coordinator runs.
@@ -350,37 +474,48 @@ pub async fn run(
         if done == Some(key) {
             continue;
         }
+        // Not marked done: a place that fills while the stop holds is captured.
+        if plan.missing > 0 {
+            skips.say(format!(
+                "{} places of the wall have no picture: lent, not running or dark",
+                plan.missing
+            ));
+            continue;
+        }
         if plan.sources.is_empty() {
             skips.say(
                 "nothing to read: no region has an aggregator or a tile with a frame URL".into(),
             );
             continue;
         }
-        let at = plan.arrive_t + CONVERGE_SECS;
         let now_t = (now_ms() as f64 - plan.epoch_unix_ms as f64) / 1000.0;
-        if now_t < at - LEAD_SECS {
+        if now_t < plan.arrive_t + CONVERGE_SECS - LEAD_SECS {
             continue;
         }
         done = Some(key);
-        if now_t >= plan.hold_until_t {
+        let Some(at) = capture_at(plan.arrive_t, plan.hold_until_t, now_t) else {
             skips.say(format!(
-                "stop {} at {} ended (t={:.1}) before its capture time t={at:.1}",
+                "stop {} at {}: its hold ends at t={:.1}, too soon for a capture from t={now_t:.1}",
                 plan.step, plan.viewpoint, plan.hold_until_t
             ));
             continue;
-        }
+        };
         skips.clear();
         let budget = Duration::from_secs_f64((plan.hold_until_t - now_t).max(0.0) + 0.5);
         let started = now_ms();
         let r = tokio::time::timeout(budget, async {
-            let pic = compose(&plan.sources, plan.admit.as_deref(), codec.as_ref(), at).await?;
+            let admit = plan.admit.as_deref();
+            // Half the time to `at`: the second read of a source joins before it too.
+            let header_within = Duration::from_secs_f64((at - now_t).max(0.0) / 2.0);
+            let pic = compose(&plan.sources, admit, codec.as_ref(), at, header_within).await?;
             let (content_type, bytes) = encoder.encode(&pic).await?;
             anyhow::Ok((pic, content_type, bytes))
         })
         .await;
-        // A tile lent during the capture drew its visitor's private camera into what was read.
+        // A tile lent during the capture drew its visitor's private camera into what was read,
+        // and parts read across a re-tile can overlap.
         let unchanged = match handle.poster_plan().await {
-            Some(p) => p.lent == plan.lent,
+            Some(p) => same_wall(&plan, &p),
             None => false,
         };
         match r {
@@ -481,6 +616,86 @@ mod tests {
             .filter(|&&y| y == BLACK[0])
             .count();
         assert_eq!(black, 0, "pixels of the poster no tile covers");
+    }
+
+    #[test]
+    fn parts_that_leave_a_region_uncovered_are_no_poster() {
+        let top = part(1920, 1080, 0, 1920, 540, 100);
+        assert!(
+            assemble(std::slice::from_ref(&top)).is_err(),
+            "half the poster is uncovered"
+        );
+        // One tile of eight columns missing from the bottom half.
+        let bottom = part(1920, 1080, 540, 1680, 540, 200);
+        assert!(assemble(&[top, bottom]).is_err(), "a corner is uncovered");
+    }
+
+    #[test]
+    fn a_rounding_seam_is_not_a_hole() {
+        let parts = vec![
+            part(1920, 1080, 0, 1920, 539, 100),
+            part(1920, 1080, 540, 1918, 540, 200),
+        ];
+        assemble(&parts).expect("a line and two columns are rounding");
+    }
+
+    /// The exact rule: no uncovered square wider than [`SEAM`] pixels.
+    #[test]
+    fn a_gap_of_the_seam_passes_and_one_pixel_more_does_not() {
+        let gap = |lines: u32| {
+            assemble(&[
+                part(1920, 1080, 0, 1920, 540, 100),
+                part(1920, 1080, 540 + lines, 1920, 540 - lines, 200),
+            ])
+        };
+        gap(4).expect("4 uncovered lines are a seam");
+        assert!(gap(5).is_err(), "5 uncovered lines are a hole");
+    }
+
+    #[test]
+    fn a_capture_is_asked_for_ahead_of_when_it_can_start() {
+        let due = 100.0 + CONVERGE_SECS;
+        assert_eq!(capture_at(100.0, 110.0, due - LEAD_SECS), Some(due));
+        // A place filled after the capture time: streams that replay nothing have no frame
+        // of that time left to give.
+        assert_eq!(capture_at(100.0, 110.0, 108.0), Some(108.0 + JOIN_SECS));
+        assert_eq!(
+            capture_at(100.0, 110.0, 109.0),
+            None,
+            "no frame before the flight"
+        );
+    }
+
+    #[test]
+    fn a_capture_across_another_wall_is_thrown_away() {
+        let before = Plan {
+            step: 1,
+            arrive_t: 0.0,
+            hold_until_t: 9.0,
+            viewpoint: "a".into(),
+            epoch_unix_ms: 0,
+            sources: vec!["ws://left".into()],
+            missing: 0,
+            layout_generation: 3,
+            admit: Some("t1".into()),
+            lent: (0, Vec::new()),
+        };
+        // The token is new in every plan.
+        let after = Plan {
+            admit: Some("t2".into()),
+            ..before.clone()
+        };
+        assert!(same_wall(&before, &after));
+        let retiled = Plan {
+            layout_generation: 4,
+            ..after.clone()
+        };
+        assert!(!same_wall(&before, &retiled), "the wall re-tiled");
+        let moved = Plan {
+            sources: vec!["ws://right".into()],
+            ..after
+        };
+        assert!(!same_wall(&before, &moved), "another stream");
     }
 
     #[test]

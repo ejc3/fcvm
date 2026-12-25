@@ -70,7 +70,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     body: [
       "This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. Left: each GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.",
       "Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running.",
-      "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them; a recording plays meanwhile.",
+      "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them; a video plays meanwhile.",
     ],
     listTitle: TRY,
     list: [

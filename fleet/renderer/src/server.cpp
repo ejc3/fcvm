@@ -365,7 +365,7 @@ void Server::handle(Conn& c, PendingPlace* pending, int request_ms) {
       return respond(c, 400, "Bad Request", fleet() ? "{\"error\":\"h must be 16..1080\"}" : "{\"error\":\"h must be 16..2160\"}");
     std::string qs = query_str(query, "q", "std");
     int q = quality_from_name(qs);
-    if (q < 0) return respond(c, 400, "Bad Request", "{\"error\":\"q must be hi, std or lo\"}");
+    if (q < 0) return respond(c, 400, "Bad Request", "{\"error\":\"q must be hi, std, mid or lo\"}");
     return websocket(c, h, q, hdr["sec-websocket-key"], pending);
   }
   respond(c, 404, "Not Found", "{\"error\":\"not found\"}");
@@ -396,7 +396,7 @@ void Server::websocket(Conn& c, int h, int q, const std::string& key, PendingPla
   // A fleet server's limits (fleet/PROTOCOL.md, "Stream limits"): q=hi for an aggregator only,
   // one stream per viewer (a newer one replaces it), MAX_FLEET_STREAMS in all.
   const int max_h = fleet() ? FLEET_MAX_STREAM_H : 2160;
-  const int max_q = fleet() ? fleet_max_quality(viewer) : 2;
+  const int max_q = fleet() ? fleet_max_quality(viewer) : kQualityHi;
   if (q > max_q) {
     static const char kReason[] = "\x03\xf0" "q=hi is for aggregators";  // 1008
     return refuse(kReason, sizeof kReason - 1);

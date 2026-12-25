@@ -17,9 +17,12 @@ class H264Encoder {
 
   // Encodes w x h NV12 frames read from `nv12` (device memory, `pitch` bytes per
   // row, luma rows then interleaved chroma rows) in the CUDA context `cu_ctx`.
-  // q: 0 lo, 1 std, 2 hi (see PROTOCOL.md, "Stream quality").
-  bool open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int fps, int q, std::string* err);
+  // q: a StreamQuality (h264.h).
+  bool open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int fps, StreamQuality q, std::string* err);
   uint32_t bitrate() const { return rate_; }
+  // The rate and the NVENC preset (its number, 4 or 6) open() gives a StreamQuality.
+  static uint32_t rate_bps(int q, int w, int h, int fps);
+  static int preset(int q);
   // Smallest frame NVENC accepts for H.264 on this GPU (queried once).
   static bool min_size(void* cu_ctx, int* w, int* h, std::string* err);
   // Encode the frame currently in the input buffer: one Annex-B access unit.
