@@ -78,7 +78,10 @@ def describe(error):
     name; None for anything else (its text could name an endpoint). An SSLError's errno is the
     ssl module's own code, not the system's: `fixed` names its reason."""
     message = str(error)
-    if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
+    if isinstance(error, UpgradeRefused):
+        return message
+    if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message) \
+            or ACCESS_STATUS.fullmatch(message):
         return message
     if isinstance(error, OSError) and not isinstance(error, ssl.SSLError) and error.errno in errno.errorcode:
         return errno.errorcode[error.errno]
@@ -149,6 +152,16 @@ class WebSocketClosed(RuntimeError):
 LOST = (WebSocketClosed, ConnectionError, ssl.SSLEOFError)
 
 
+class UpgradeRefused(RuntimeError):
+    """The server answered the WebSocket upgrade with something else. `status` is its HTTP
+    status, None when the status line names none. The text holds nothing else of the request or
+    the answer."""
+
+    def __init__(self, text, status, retry_after=None):
+        super().__init__(text + (f" with status {status}" if status else ""))
+        self.status, self.retry_after = status, retry_after
+
+
 class InvalidViewerPayload(AssertionError):
     """Invalid data sent after the expected application identified its stream or tile.
 
@@ -190,7 +203,11 @@ class Socket:
         accepted = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         response = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line)}
         if " 101 " not in lines[0] or response.get("sec-websocket-accept") != accepted:
-            raise RuntimeError("WebSocket upgrade refused")
+            status = re.match(r"HTTP/\d\.\d (\d{3})(?: |$)", lines[0])
+            code = int(status.group(1)) if status else None
+            # A 101 is here for its Sec-WebSocket-Accept: the status refused nothing.
+            raise UpgradeRefused("WebSocket upgrade refused", status=None if code == 101 else code,
+                                 retry_after=response.get("retry-after"))
 
     # Bytes read but not yet consumed, and the bytes the current message() call consumed: a
     # deadline that expires mid-frame puts those back, so the next read starts at a frame header.
@@ -854,6 +871,8 @@ class Probe:
         self.hosts, self.instances = list(attribution[0]), list(attribution[1])
         # Why the fleet runs no such tile, when its snapshot says (`fleet_cause`), fixed text.
         self.cause = None
+        # "std" for the one wall stream asked for without the page's large-screen quality.
+        self.quality = None
 
     def attributed(self):
         verdict = "pass" if self.ok else "image_failure" if self.image_failure else "inconclusive"
@@ -863,6 +882,8 @@ class Probe:
 
     def line(self):
         out = {"mode": self.mode, "tile": self.tile, "family": self.family, "ok": self.ok}
+        if self.quality is not None:
+            out["q"] = self.quality
         if self.ok:
             out.update(self.detail)
         else:
@@ -1888,10 +1909,12 @@ class RendersNames:
         return int(probe is not None and not probe.ok)
 
 
-def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False):
+def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False, std=False):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
-    viewer has borrowed; `rate` makes a Starts probe measure the host's rate."""
+    viewer has borrowed; `rate` makes a Starts probe measure the host's rate; `std` asks a
+    wall tile for std instead of mid."""
     probe = Probe(mode, tile.get("id"), family, tile_attribution(tile))
+    probe.quality = "std" if std else None
     try:
         probe.step = "published URL"
         url = tile.get(FAMILIES[family][2])
@@ -1900,7 +1923,7 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         host, port = endpoint(url, mode, family, half)
         probe.step = "connect"
         socket_url = url if mode in ("minecraft", "starts", "pages") else url + "?h=180"
-        if mode == "wall":
+        if mode == "wall" and not std:
             socket_url += "&q=mid"  # What the page asks for on a large screen. The other modes' stay std.
         open_tls = opener(family, resolvers)
         connection = Socket(socket_url, opener=open_tls)
@@ -1934,7 +1957,14 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         # source can blame a host or tile image for invalid data.
         gpu_host = half == "fcvm" and len(probe.hosts) == 1 and not probe.instances
         ec2_tile = half == "ec2" and mode == "wall" and len(probe.instances) == 1 and not probe.hosts
-        probe.image_failure = isinstance(error, InvalidViewerPayload) and mode != "aggregate" and (gpu_host or ec2_tile)
+        # A 400 is the renderer refusing the stream's options. To the plain request (std: no q),
+        # from a wall tile published directly, that is its image. A 400 to q=mid is not: the
+        # image may be older than the option, as would the one a rollback restores.
+        bad_options = isinstance(error, UpgradeRefused) and error.status == 400 and std
+        if isinstance(error, UpgradeRefused) and error.status:
+            probe.seen = {"status": error.status}
+        invalid = isinstance(error, InvalidViewerPayload) or (mode == "wall" and bad_options)
+        probe.image_failure = invalid and mode != "aggregate" and (gpu_host or ec2_tile)
         probe.error = fixed(error)
     return probe
 
@@ -2472,7 +2502,50 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# A 429 is a hop's request to ask later: the further tries, the wait when it names none, and
+# the longest wait it may name.
+THROTTLED_TRIES, THROTTLED_WAIT, THROTTLED_WAIT_CAP = 3, 2, 10
+
+
+def past_429(ask, by=None):
+    """`ask()`, a (status, headers, body), asked again while it is a 429, at most
+    THROTTLED_TRIES further times, and never after `by` (a monotonic time); one line says
+    each. Every other answer is returned at once."""
+    for _ in range(THROTTLED_TRIES):
+        answer = ask()
+        if answer[0] != 429:
+            return answer
+        after = str(answer[1].get("Retry-After") or "").strip()
+        wait = min(int(after), THROTTLED_WAIT_CAP) if re.fullmatch(r"[0-9]{1,9}", after) else THROTTLED_WAIT
+        if by is not None and time.monotonic() + wait >= by:
+            return answer
+        print(json.dumps({"step": STEP, "status": 429, "retryInSeconds": wait}), flush=True)
+        time.sleep(wait)
+    return ask()
+
+
+def upgraded(connect, by=None):
+    """`connect()`, a /live Socket, past a 429 to its upgrade: a refused upgrade opened
+    nothing, so asking again repeats nothing."""
+    def ask():
+        try:
+            return 101, {}, connect()
+        except UpgradeRefused as refused:
+            if refused.status != 429:
+                raise
+            return 429, {"Retry-After": refused.retry_after}, refused
+    status, _, answer = past_429(ask, by)
+    if status == 429:
+        raise answer
+    return answer
+
+
 def get(url, headers=None):
+    """A GET that follows no redirect: (status, headers, body), a 429 waited out."""
+    return past_429(lambda: get_once(url, headers))
+
+
+def get_once(url, headers):
     opener = urllib.request.build_opener(NoRedirect)
     request_headers = {"User-Agent": "fcvm-stage-smoke/1", **(headers or {})}
     try:
@@ -2483,7 +2556,12 @@ def get(url, headers=None):
 
 
 def post(url, body, headers=None):
-    """A POST that follows no redirect: (status, headers, body) like `get`."""
+    """A POST that follows no redirect: (status, headers, body) like `get`. Its one use,
+    /explained, sets a cookie and keeps nothing, so a 429 is waited out as `get`'s is."""
+    return past_429(lambda: post_once(url, body, headers))
+
+
+def post_once(url, body, headers):
     opener = urllib.request.build_opener(NoRedirect)
     request_headers = {"User-Agent": "fcvm-stage-smoke/1", "Content-Type": "text/plain", **(headers or {})}
     request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
@@ -2496,6 +2574,13 @@ def post(url, body, headers=None):
 
 # prove_explained_cookie's one interpolated message: a status code and nothing else, so `describe` may print it.
 EXPLAINED_STATUS = re.compile(r"POST /explained answered [1-5][0-9]{2}, not 204")
+
+
+# The Access check's two messages: a role, its path, a status code and fixed words.
+ACCESS_STATUS = re.compile(
+    r"(?:staging did not require Access: (?:api /healthz|origin /) answered [1-5][0-9]{2}"
+    r" \((?:no Location|Location is not an Access host)\)"
+    r"|authenticated staging request failed: (?:api /healthz|origin /) answered [1-5][0-9]{2})")
 
 
 def prove_explained_cookie(origin, headers):
@@ -2627,7 +2712,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         agents_url = (os.environ["PROD_PUBLIC_URL"].rstrip("/") if target == "prod" else api) + "/agent"
         code, _, _ = get(agents_url, headers)
         if code not in (401, 403, 302):
-            raise AssertionError("the CI token reached the agents-only endpoint")
+            raise AssertionError("the agents-only endpoint did not refuse the CI token")
         # --agents prints the agents record and nothing else (the release gate reads it).
         if not agents:
             step("coordinator commit")
@@ -2643,7 +2728,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             return Socket(live_url, headers, opener=lambda h, p: public(h, p, family))
         return Socket(live_url, headers)
     step("/live connect")
-    connection = live()
+    connection = upgraded(live)
     failures = 0
     names = verdict = None
     showing_starts = False
@@ -2700,7 +2785,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             connection.close()
             state, admission = {}, {}
             reconnects += 1
-            connection = live()
+            connection = upgraded(live, limit)
             join(seat)
             print(json.dumps({"reconnect": reconnects}), flush=True)
             return True
@@ -2946,8 +3031,9 @@ def unverified_probe(family, watch_seconds=20):
     if not public_url.startswith("https://"):
         raise ValueError("PROD_PUBLIC_URL must be an https URL")
     step("unverified: public /live")
-    connection = Socket(public_url.replace("https://", "wss://", 1) + "/live",
-                        {"Origin": os.environ["PROD_ORIGIN"].rstrip("/")}, opener=lambda h, p: public(h, p, family))
+    connection = upgraded(lambda: Socket(public_url.replace("https://", "wss://", 1) + "/live",
+                                         {"Origin": os.environ["PROD_ORIGIN"].rstrip("/")},
+                                         opener=lambda h, p: public(h, p, family)))
     try:
         connection.send({"type": "seat", "ticket": None})
         deadline = time.monotonic() + 30
@@ -3044,7 +3130,27 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     replacements = Replacements([(job[0], job[2]) for job in jobs])
     if watchers is not None:
         watchers.append(replacements.see)
-    probes = probe_all(jobs) + probes
+    swept = probe_all(jobs)
+    # A wall tile is also asked for std, which the page takes where the link carries it. The
+    # renderer keeps one stream a viewer, so this one is opened alone, after the rest. It is the
+    # plain request, the one whose 400 counts against an image, so when no wall tile passed it
+    # goes to one refused with 400.
+    chosen = ({p.tile for p in swept if p.mode == "wall" and p.ok}
+              or {p.tile for p in swept if p.mode == "wall" and p.seen == {"status": 400}})
+    if chosen:
+        # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
+        # it is now.
+        until(lambda s: False, by=time.monotonic() + 1)
+        later, granted, viewer_now = now()
+        again = sweep_jobs(later, modes, family, (granted.get("direct") or {}).get("value"), viewer_now, resolvers)[0]
+        walls = [job for job in again if job[0] == "wall"]
+        # Never skipped: with the chosen tiles gone it is another one, and with no wall tile
+        # running now, a chosen one as the sweep had it.
+        walls = ([job for job in walls if job[2].get("id") in chosen] or walls
+                 or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen])
+        # Preferably one that a single host or instance serves: a failure names it.
+        swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
+    probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
     if "potato" in modes:

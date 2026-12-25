@@ -48,6 +48,7 @@ def _secure_explained(url, body, headers=None):
 
 
 # The tests that run `main` patch `get` and reach no network; its /explained check gets a good answer too.
+ORIGINAL_POST = smoke.post
 smoke.post = _secure_explained
 
 
@@ -613,10 +614,10 @@ class FakeViewerServer:
     """A tile on loopback as a viewer meets it: TCP, then TLS with a throwaway CA, the
     WebSocket upgrade, the client's first message, then what `behave` sends."""
 
-    def __init__(self, test, family, behave, tls=True):
+    def __init__(self, test, family, behave, tls=True, refuse=None):
         import ssl as _ssl
         import threading
-        self.behave, self.first = behave, []
+        self.behave, self.first, self.refuse = behave, [], refuse
         af, host = (socket.AF_INET, "127.0.0.1") if family == "v4" else (socket.AF_INET6, "::1")
         self.listener = socket.socket(af, socket.SOCK_STREAM)
         self.listener.bind((host, 0))
@@ -648,6 +649,10 @@ class FakeViewerServer:
             head = b""
             while b"\r\n\r\n" not in head:
                 head += s.recv(1)
+            if self.refuse is not None:
+                s.sendall(f"HTTP/1.1 {self.refuse} Refused\r\nContent-Length: 0\r\n\r\n".encode())
+                s.close()
+                return
             key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
             accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
             s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -808,6 +813,35 @@ class ViewerPathTests(unittest.TestCase):
             for mode in ("wall", "phones", "windows"):
                 self.probe(mode, self.tile(mode), ports={20208})
         self.assertEqual(asked, ["h=180&q=mid", "h=180", "h=180"])
+        asked.clear()
+        with patch.object(smoke, "Socket", Refused):
+            self.probe("wall", self.tile("wall"), ports={20208}, std=True)
+        self.assertEqual(asked, ["h=180"], "std is the renderer's default: no q")
+
+    def test_a_400_from_one_wall_tile_counts_against_its_image(self):
+        for status in (400, 401, 403, 503):
+            server = FakeViewerServer(self, "v4", None, refuse=status)
+            for mode, half, extra, counts in (("wall", "fcvm", {"host": "h-1"}, status == 400),
+                                              ("wall", "ec2", {"half": "ec2", "vm": "us-east-1/i-" + "0" * 17}, status == 400),
+                                              ("wall", "fcvm", {}, False),
+                                              ("windows", "fcvm", {"host": "h-1"}, False),
+                                              ("aggregate", "fcvm", {"host": "h-1"}, False)):
+                with self.subTest(status=status, mode=mode, half=half, extra=extra):
+                    p = self.probe(mode, self.tile(mode, server, **extra), server=server, half=half,
+                                   std=mode == "wall")
+                    self.assertEqual(p.attributed()["verdict"], "image_failure" if counts else "inconclusive", p.line())
+                    self.assertEqual((p.step, p.line()["error"], p.line()["seen"]),
+                                     ("connect", f"WebSocket upgrade refused with status {status}", {"status": status}))
+
+    def test_a_400_to_the_pages_own_quality_counts_against_nothing(self):
+        server = FakeViewerServer(self, "v4", None, refuse=400)
+        p = self.probe("wall", self.tile("wall", server, host="h-1"), server=server)
+        self.assertEqual((p.attributed()["verdict"], p.line()["seen"]), ("inconclusive", {"status": 400}), p.line())
+
+    def test_a_wrong_accept_is_not_reported_as_status_101(self):
+        server = FakeViewerServer(self, "v4", None, refuse=101)
+        line = self.probe("windows", self.tile("windows", server), server=server).line()
+        self.assertEqual((line["error"], line.get("seen")), ("WebSocket upgrade refused", None))
 
     def test_a_tile_with_no_url_in_the_family_fails(self):
         # Minecraft before #1833: view sockets on IPv6 names only.
@@ -1625,7 +1659,56 @@ class ViewerPathFlowTests(unittest.TestCase):
     """main() with modes: it waits for every mode to settle, probes every tile, borrows a
     Minecraft server and gives it back, and needs a potato catch it saw."""
 
-    def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
+    def test_one_wall_tile_is_also_asked_for_std_alone_after_the_others(self):
+        failed, _, probed, lines = self.run_flow()
+        swept = [p[0] for p in probed if not p[3]]  # without the take-over, which comes last
+        self.assertEqual((failed, swept.count("wall std"), swept[-1]), (0, 1, "wall std"), lines)
+
+    def wall_verdicts(self, refuses):
+        failed, _, _, lines = self.run_flow(refuses=refuses)
+        summary = next(l for l in lines if "attribution" in l)
+        return failed, [e["verdict"] for e in summary["attribution"] if e["mode"] == "wall"]
+
+    def test_an_image_that_does_not_know_q_is_not_blamed(self):
+        # Every wall tile refuses q=mid and serves the plain request: an image cut before q.
+        self.assertEqual(self.wall_verdicts(("mid",)), (1, ["inconclusive", "pass"]))
+
+    def test_a_wall_tile_that_refuses_the_plain_request_too_counts_against_its_image(self):
+        self.assertEqual(self.wall_verdicts(("mid", "std")), (2, ["inconclusive", "image_failure"]))
+
+    def test_the_std_probe_takes_the_tile_as_it_is_after_the_sweep(self):
+        new = "wss://y.tiles.fcvm.dev/frames"
+        def relaunch(state, queue):
+            state["tiles"][0]["frame_url"] = new
+            queue.append({"type": "admission", "capacity": 500, "direct": {"value": "tok-new"}})
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        std = []
+        failed, _, _, lines = self.run_flow(during_sweep=relaunch, std_seen=std, tick=0.1)
+        self.assertEqual((failed, std), (0, [(new, "tok-new")]), lines)
+
+    def test_the_std_probe_is_made_when_the_sweeps_tile_has_stopped(self):
+        def stop(state, queue):
+            state["tiles"][0]["phase"] = "restoring"
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        _, _, probed, lines = self.run_flow(during_sweep=stop, tick=0.1)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:1"], lines)
+
+    def test_the_std_probe_takes_a_running_tile_over_a_stopped_one(self):
+        def stop(state, queue):
+            state["tiles"][0]["phase"] = "restoring"
+            state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", phase="running"))
+            queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        _, _, probed, lines = self.run_flow(during_sweep=stop, tick=0.1)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
+
+    def test_the_std_probe_prefers_a_tile_one_host_serves(self):
+        std = []
+        def second(state):
+            state["tiles"].append(dict(state["tiles"][0], id="t:9", slot="s-9", host="h-9"))
+        failed, _, probed, lines = self.run_flow(shape=second, std_seen=std)
+        self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
+
+    def run_flow(self, refuses=None, during_sweep=None, std_seen=None, shape=None, tick=1, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
                  refused=None):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
         claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
@@ -1642,8 +1725,16 @@ class ViewerPathFlowTests(unittest.TestCase):
                  "renders": {"host": "i-0example0renders", "pages": [{"id": "example.com", "url": "https://example.com/"}],
                              "report": {}, "report_at": 1,
                              "frame_url": "wss://renders-h1-abcd1234.tiles.fcvm.dev/frames"}}
+        if refuses is not None:
+            state["tiles"][0]["host"] = "h-1"
+        if shape is not None:
+            shape(state)
+        real = smoke.probe_tile
         class Live:
-            def __init__(self, *a, **k):
+            def __init__(self, url="", *a, **k):
+                if "?h=180" in url:  # a wall tile's frame socket, which `refuses` names
+                    if ("mid" if "q=mid" in url else "std") in refuses:
+                        raise smoke.UpgradeRefused("WebSocket upgrade refused", status=400)
                 opened.append(self)
                 # Each connection is its own viewer with its own direct token.
                 self.viewer = "v-1" if len(opened) == 1 else f"v-{len(opened)}"
@@ -1672,7 +1763,7 @@ class ViewerPathFlowTests(unittest.TestCase):
                     state["minecraft"]["tiles"][0]["borrowed"] = {"viewer": self.viewer}
                     self.queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
             def message(self, deadline):
-                clock[0] += 1
+                clock[0] += tick
                 if not self.queue:
                     if catch:
                         state["potato"]["round"]["seq"] += 1
@@ -1680,9 +1771,20 @@ class ViewerPathFlowTests(unittest.TestCase):
                     return 1, json.dumps({"type": "snapshot", "state": copy.deepcopy(state)}).encode()
                 return 1, json.dumps(self.queue.pop(0)).encode()
             def close(self): pass
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
-            probed.append((mode, t["id"], admit, bool(takeover)))
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
+            probed.append(("wall std" if std else mode, t["id"], admit, bool(takeover)))
             p = smoke.Probe(mode, t["id"], family)
+            if std and std_seen is not None:
+                std_seen.append((t["frame_url"], admit))
+            if during_sweep is not None and mode == "wall" and not std:
+                during_sweep(state, opened[-1].queue)
+            if refuses is not None and mode == "wall":
+                if ("std" if std else "mid") in refuses:
+                    with patch.object(smoke, "endpoint", lambda *a: ("x.tiles.fcvm.dev", 443)), \
+                            patch.object(smoke, "opener", lambda *a: None):
+                        return real(mode, half, t, family, admit, viewer, resolvers, std=std)
+                p.ok = True
+                return p
             if refused is not None and mode == "wall":
                 p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
                 for fields in refused:
@@ -1733,7 +1835,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["renders", "starts", "t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["renders", "starts", "t:1", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1945,7 +2047,7 @@ class QuotaHoldTests(unittest.TestCase):
                     return 1, json.dumps(self.queue.pop(0)).encode()
                 return 1, json.dumps({"type": "snapshot", "state": state()}).encode()
             def close(self): pass
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             p = smoke.Probe(mode, t["id"], family)
             p.ok = True
             return p
@@ -2219,6 +2321,116 @@ class AccessCheckMessageTests(unittest.TestCase):
         self.assertIn("503", message)
         self.assertNotIn("example.test", message)
 
+    def test_the_log_names_the_role_and_code_and_nothing_with_a_host_in_it(self):
+        for said in ("staging did not require Access: api /healthz answered 429 (no Location)",
+                     "staging did not require Access: origin / answered 302 (Location is not an Access host)",
+                     "authenticated staging request failed: origin / answered 503"):
+            self.assertEqual(smoke.fixed(AssertionError(said)), ("AssertionError", said))
+        for leaked in ("authenticated staging request failed: api.example.test /healthz answered 429",
+                       "authenticated staging request failed: api /healthz answered 429 at api.example.test",
+                       "staging did not require Access: api /healthz answered 302 (https://api.example.test/x)"):
+            self.assertIsNone(smoke.describe(AssertionError(leaked)), leaked)
+
+
+class ThrottledTests(unittest.TestCase):
+    """A 429 from a hop in front of the coordinator is asked again, a bounded number of times
+    (run 51815790106: one on GET /healthz rolled a promotion back). No test waits."""
+    ENV = AccessCheckMessageTests.ENV
+
+    def answers(self, *answers, then=None):
+        """urllib's opener, giving `answers` as (status, headers) in turn and then `then`."""
+        import urllib.error
+        import urllib.request
+        asked, queue = [], list(answers)
+        class Response:
+            def __init__(self, status, headers): self.status, self.headers = status, headers
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, limit): return b""
+        class Opener:
+            def open(self, request, timeout):
+                asked.append(request.get_method())
+                status, headers = queue.pop(0) if queue else then
+                if status >= 300:
+                    raise urllib.error.HTTPError(request.full_url, status, "x", headers, None)
+                return Response(status, headers)
+        return asked, patch.object(urllib.request, "build_opener", lambda *a: Opener())
+
+    @contextlib.contextmanager
+    def quiet(self):
+        waits, out = [], io.StringIO()
+        with patch.object(smoke.time, "sleep", waits.append), contextlib.redirect_stdout(out):
+            yield waits, out
+
+    def test_one_429_is_waited_out_and_said(self):
+        for method, call in (("GET", lambda: smoke.get("https://api.example.test/healthz")),
+                             ("POST", lambda: smoke.post("https://stage.example.test/explained", b"wall"))):
+            asked, opener = self.answers((429, {}), then=(200, {}))
+            # The module's own post: the file's tests replace smoke.post with a fake.
+            with self.subTest(method), opener, self.quiet() as (waits, out), patch.object(smoke, "STEP", "Access check"):
+                status = (call if method == "GET" else
+                          lambda: ORIGINAL_POST("https://stage.example.test/explained", b"wall"))()[0]
+                self.assertEqual((status, asked, waits), (200, [method] * 2, [2]))
+                self.assertEqual([json.loads(l) for l in out.getvalue().splitlines()],
+                                 [{"step": "Access check", "status": 429, "retryInSeconds": 2}])
+
+    def test_retry_after_is_followed_up_to_its_cap(self):
+        for header, wait in (("7", 7), ("10", 10), ("3600", 10), ("0", 0), ("1.5", 2), ("Fri, 25 Dec 2026 17:00:00 GMT", 2)):
+            _, opener = self.answers((429, {"Retry-After": header}), then=(200, {}))
+            with self.subTest(header), opener, self.quiet() as (waits, _):
+                smoke.get("https://api.example.test/healthz")
+                self.assertEqual(waits, [wait])
+
+    def test_a_lasting_429_fails_the_check_with_its_code(self):
+        asked, opener = self.answers(then=(429, {}))
+        def unauthenticated_passes(url, headers=None, real=smoke.get):
+            if not headers:
+                return 302, {"Location": "https://team.cloudflareaccess.com/login"}, b""
+            return real(url, headers)
+        with patch.dict(os.environ, self.ENV), opener, self.quiet() as (waits, out), \
+                patch.object(smoke, "get", unauthenticated_passes):
+            with self.assertRaises(SystemExit):
+                smoke.run(["--relaunch"])
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual((len(asked), waits, len(lines)), (4, [2, 2, 2], 4), lines)
+        self.assertEqual(lines[-1], {"status": "failed", "step": "Access check", "errorType": "AssertionError",
+                                     "error": "authenticated staging request failed: api /healthz answered 429"})
+
+    def test_no_other_status_is_asked_again(self):
+        for status in (403, 500, 502, 503):
+            asked, opener = self.answers(then=(status, {}))
+            with self.subTest(status), opener, self.quiet() as (waits, out):
+                self.assertEqual(smoke.get("https://api.example.test/healthz")[0], status)
+                self.assertEqual((len(asked), waits, out.getvalue()), (1, [], ""))
+
+    def test_a_wait_that_would_pass_its_bound_is_not_taken(self):
+        asked = []
+        def ask():
+            asked.append(1)
+            return 429, {"Retry-After": "5"}, b""
+        with patch.object(smoke.time, "monotonic", lambda: 100.0), self.quiet() as (waits, _):
+            self.assertEqual(smoke.past_429(ask, 104.0)[0], 429)
+            self.assertEqual((len(asked), waits), (1, []))
+            smoke.past_429(ask, 106.0)
+            self.assertEqual((len(asked), waits), (5, [5, 5, 5]))
+
+    def test_a_429_to_the_live_upgrade_is_asked_again(self):
+        opened = []
+        def connect(host, port, family):
+            near, far = socket.socketpair()
+            self.addCleanup(near.close)
+            self.addCleanup(far.close)
+            opened.append(far)
+            status, extra = (429, "Retry-After: 5\r\n") if len(opened) == 1 else (403, "")
+            far.sendall(f"HTTP/1.1 {status} x\r\n{extra}\r\n".encode())
+            return near
+        env = {"PROD_PUBLIC_URL": "https://public.example.test", "PROD_ORIGIN": "https://page.example.test"}
+        with patch.dict(os.environ, env), patch.object(smoke, "public", connect), self.quiet() as (waits, _):
+            with self.assertRaises(RuntimeError) as caught:
+                smoke.unverified_probe("v4")
+        self.assertEqual((len(opened), waits, str(caught.exception)),
+                         (2, [5], "WebSocket upgrade refused with status 403"))
+
 
 class ExplainedCookieTests(unittest.TestCase):
     ORIGIN = "https://stage.example.test"
@@ -2299,7 +2511,7 @@ class SilentReleaseTests(unittest.TestCase):
         def get(url, headers=None):
             return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
                 302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
-        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             p = smoke.Probe(mode, t["id"], family)
             p.ok = True
             return p
@@ -3837,7 +4049,7 @@ class SmokeCommitTests(unittest.TestCase):
     def test_the_agents_mode_prints_the_agents_record_and_nothing_else(self):
         source = (HERE / "stage-smoke.py").read_text()
         body = source.split("\ndef main(", 1)[1]
-        check = body.index('raise AssertionError("the CI token reached the agents-only endpoint")')
+        check = body.index('raise AssertionError("the agents-only endpoint did not refuse the CI token")')
         attribution = body.index("commit_attribution(api, headers")
         guard = body.rindex("if not agents:", check, attribution)
         self.assertLess(check, guard)

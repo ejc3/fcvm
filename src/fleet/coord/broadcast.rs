@@ -15,6 +15,13 @@ use serde::Deserialize;
 /// The environment variable the broadcast aggregator reads its ingest URL from.
 pub const PUSH_URL_ENV: &str = "FCVM_FLEET_BROADCAST_INGEST";
 
+/// How long past a slot's time the broadcast waits for a late tile, ms, where a band aggregate
+/// waits 150. Decoding takes one to three frames of the wait (codec.rs), so at 150 ms a tile
+/// whose frames arrive 100 ms after their slot is often drawn at an older moment than its
+/// neighbours. A frame goes out as soon as every tile has it, so the wait costs latency only
+/// while a tile is late, and a viewer is about 2 s behind the fleet as it is.
+const LATE_MS: &str = "500";
+
 /// The broadcast aggregator's settings before `--broadcast-arg`, on a machine with fewer than
 /// [`FULL_HD_CPUS`] CPUs: a 720-line image (H.264 High, a keyframe every 2 s, at most 4.5
 /// Mbit/s), which IVS's standard channel transcodes into 720p (2.4 Mbit/s), 480p, 360p and
@@ -31,6 +38,8 @@ pub const DEFAULT_ARGS_HD: &[&str] = &[
     "21",
     "--preset",
     "veryfast",
+    "--late-ms",
+    LATE_MS,
 ];
 
 /// With [`FULL_HD_CPUS`] CPUs or more: a 1080-line image at CRF 18 and at most 7.5 Mbit/s,
@@ -51,6 +60,8 @@ pub const DEFAULT_ARGS_FULL_HD: &[&str] = &[
     "18",
     "--preset",
     "veryfast",
+    "--late-ms",
+    LATE_MS,
 ];
 
 /// The CPUs from which the broadcast is 1080 lines tall.

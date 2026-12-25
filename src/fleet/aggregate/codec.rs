@@ -179,7 +179,9 @@ pub struct Ffmpeg {
 /// the unit without waiting for the next one's first bytes. The ffmpeg CLI (6.1) still
 /// hands out each decoded picture only once the next unit arrives: decoding lags one frame
 /// (33 ms at 30 fps), with every low-delay flag tried; `-fflags nobuffer` makes it output
-/// nothing at all.
+/// nothing at all. Units that arrive while it starts up can add one or two frames more, and it
+/// keeps that lag for as long as it runs: of 200 decoders fed from their start by streams
+/// already running, 41 lagged two frames and one three.
 const AUD: [u8; 6] = [0, 0, 0, 1, 0x09, 0xf0];
 
 fn spawn(bin: &str, args: &[String]) -> Result<tokio::process::Child> {
