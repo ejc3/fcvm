@@ -26,6 +26,7 @@ import {
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine, MachinePanel } from "./Machine.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { VerifyCard } from "./Turnstile.tsx";
 import { WallClient } from "./wall-client.ts";
@@ -619,6 +620,7 @@ export function Starts({
           </div>
         )}
       </header>
+      <MachineLine client={fleetClient} mode="starts" />
 
       <main className="starts-main">
         {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
@@ -1101,6 +1103,7 @@ export function Starts({
                 </div>
               </div>
             )}
+            <MachinePanel client={fleetClient} mode="starts" />
           </aside>
         </div>
       </main>

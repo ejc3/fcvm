@@ -19,6 +19,7 @@ import {
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { boxOf, sameBox, useMedia, useTabVisibility } from "./hooks.ts";
@@ -215,6 +216,7 @@ export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: 
             </button>
           </div>
         </header>
+        <MachineLine client={client} mode="windows" />
         {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
         {view.banner ? (
           <p className="win-banner" role="status" data-testid="win-banner">

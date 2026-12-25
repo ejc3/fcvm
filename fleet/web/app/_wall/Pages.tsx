@@ -14,6 +14,7 @@ import { NoVideoCard } from "./NoVideoCard.tsx";
 import { PagesClient } from "./pages-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { useMedia } from "./hooks.ts";
 import "./pages.css";
@@ -488,6 +489,7 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
           </button>
         </div>
       </header>
+      <MachineLine client={client} mode="pages" />
       <h1 className="pages-title" data-pt="">
         {view.title}
       </h1>

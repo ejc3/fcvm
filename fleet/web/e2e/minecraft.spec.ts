@@ -137,7 +137,8 @@ test("each tile draws its world from its own view socket, and says its slot, tic
   await expect(page.getByTestId("mc-join-panel")).toContainText("Join with Java Edition 26.3:");
   await expect(page.getByTestId("mc-server")).toHaveText(SERVER);
   await expect(page.getByTestId("mc-join-panel")).toBeInViewport({ ratio: 1 });
-  // and it is over the tiles, all of it, where they reach under it: a press on it is not one on a server
+  // and all of it is on top: a press on it is not one on a server. The desktop window is narrowed so the tiles
+  // reach under it; on a phone the machine line keeps them below it.
   const size = page.viewportSize()!;
   if (!isPhone(info)) await page.setViewportSize({ width: 720, height: 900 });
   await page.waitForTimeout(200);
@@ -147,7 +148,8 @@ test("each tile draws its world from its own view socket, and says its slot, tic
     const at = [0.05, 0.35, 0.65, 0.95].flatMap((x) => [0.1, 0.5, 0.9].map((y) => [r.x + x * r.width, r.y + y * r.height] as const));
     return { tile: at.some(([x, y]) => tiles.some((t) => x > t.left && x < t.right && y > t.top && y < t.bottom)), covered: at.filter(([x, y]) => !el.contains(document.elementFromPoint(x, y))).length };
   });
-  expect(over).toEqual({ tile: true, covered: 0 });
+  expect(over.covered).toBe(0);
+  if (!isPhone(info)) expect(over.tile).toBe(true);
   await page.setViewportSize(size);
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);

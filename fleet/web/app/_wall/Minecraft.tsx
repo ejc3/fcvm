@@ -44,6 +44,7 @@ import { McField } from "./minecraft-field.ts";
 import { McSweep } from "./minecraft-sweep.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { ExplainerContext } from "./ExplainerButton.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
@@ -810,6 +811,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
             {h?.join ? <Join join={h.join} /> : null}
           </div>
         </header>
+        <MachineLine client={client} mode="minecraft" />
         {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
         {view.banner ? (
           <p className="win-banner" role="status" data-testid="mc-banner">
