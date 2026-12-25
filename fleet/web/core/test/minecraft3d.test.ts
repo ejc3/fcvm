@@ -34,6 +34,7 @@ import {
   scenePlayer,
   shadowBox,
   shotOf,
+  STILL_MIN_MS,
   stillShotOf,
   shotCue,
   cutOf,
@@ -249,7 +250,10 @@ describe("the camera", () => {
     const eyes = Array.from({ length: 8 }, (_, seed) => shotOf({ scene: s, players, seed, timeMs: 123_456, still: false }).cam.eye.map((v) => v.toFixed(1)).join());
     expect(new Set(eyes).size).toBe(8);
     const kinds = new Set(Array.from({ length: 40 }, (_, k) => shotOf({ scene: s, players, seed: 3, timeMs: k * SHOT_MS, still: false }).kind));
-    expect([...kinds].sort()).toEqual(["chase", "orbit", "wide"]);
+    expect([...kinds].sort()).toEqual(["chase", "orbit"]);
+    // and every bot, both ways
+    const seen = new Set(Array.from({ length: 12 }, (_, k) => shotOf({ scene: s, players, seed: 3, timeMs: k * SHOT_MS, still: false })).map((x) => `${x.kind} ${x.follows}`));
+    expect(seen.size).toBe(6);
   });
 
   it("cuts at a different moment on each tile", () => {
@@ -263,30 +267,103 @@ describe("the camera", () => {
     expect(jump(1, SHOT_MS - 3700)).toBeGreaterThan(1);
   });
 
-  it("moves within a shot, and stands still when asked: one wide view per tile, each from its own side", () => {
+  describe("in a world of woods from shore to shore", () => {
+    const code = (name: (typeof BLOCKS)[number]) => BLOCKS.indexOf(name) + 1;
+    /** Leaves 6 to 8 blocks over all the ground, on trunks, but for a clearing. */
+    const woods = (() => {
+      const side = 64;
+      const put: Record<string, [number, number]> = {};
+      const runs = Array.from({ length: side * side }, (_, i) => {
+        const [x, z] = [i % side, Math.floor(i / side)];
+        if (Math.hypot(x - 50, z - 50) < 9) return Uint8Array.of(code("grass"), 1, code("dirt"), 2);
+        put[`${x},${z}`] = [M("leaves"), 138];
+        return x % 6 === 0 && z % 6 === 0 ? Uint8Array.of(code("leaves"), 1, code("wood"), 7, code("dirt"), 3) : Uint8Array.of(code("leaves"), 3, 0, 5, code("grass"), 1, code("dirt"), 2);
+      });
+      return sceneOf({ ...world(put, side), blocks: { runs, codes: Uint8Array.from({ length: BLOCKS.length + 1 }, (_, i) => i) } }, null);
+    })();
+    const under = [bot(20.5, 20.5, 130, 0.4), bot(34.5, 20.5, 130, 2, { name: "fcvm_bot2" }), bot(50.5, 50.5, 130, 1, { name: "fcvm_bot3" })];
+
+    it.each([["moving", false], ["standing still", true]] as const)("a tile %s shows a bot from near and from about its own height, never the canopy from above", (_, still) => {
+      for (let seed = 0; seed < 6; seed++) {
+        for (let t = 0; t < 8 * SHOT_MS; t += 2300) {
+          const shot = shotOf({ scene: woods, players: under, seed, timeMs: t, still });
+          const p = under.find((q) => q.name === shot.follows)!;
+          expect(p, `${seed} ${t}`).toBeDefined();
+          const [x, y, z] = shot.cam.eye;
+          expect(Math.hypot(x - p.x, z - p.z), `${seed} ${t}`).toBeLessThan(p.name === "fcvm_bot3" ? 16 : 10);
+          expect(y - p.y, `${seed} ${t}`).toBeLessThan(p.name === "fcvm_bot3" ? 6 : 4);
+          expect(inFrame(shot.cam, p)).toBe(true);
+          expect(shot.figScale).toBe(1);
+        }
+      }
+    });
+  });
+
+  it("on a device too slow for a flight every picture is from behind a bot, wherever it has walked to", () => {
+    for (let t = 0; t < 8 * SHOT_MS; t += 1000) {
+      const shot = shotOf({ scene: s, players, seed: 1, timeMs: t, still: false, slow: true });
+      const p = players.find((q) => q.name === shot.follows)!;
+      expect([shot.kind, inFrame(shot.cam, p)]).toEqual(["chase", true]);
+    }
+  });
+
+  it("does not fade a player at the edge of the region with that edge", () => {
+    const at = (x: number, z: number) => chaseCam(s, bot(x, z, 130)).edgeFade;
+    expect(at(32, 32)).toBe(14);
+    for (const [x, z] of [[8, 32], [32, 58], [59.5, 5]] as const) expect(at(x, z)).toBeLessThan(Math.min(x, z, 64 - x, 64 - z));
+    expect(at(1, 32)).toBe(2);
+  });
+
+  it("comes closer behind a player with a slope at its back, and does not climb over it", () => {
+    const slope: Record<string, [number, number]> = {};
+    for (let x = 0; x < 48; x++) for (let z = 0; z < 20; z++) slope[`${x},${z}`] = [M("stone"), 130 + (20 - z) * 2];
+    const cam = chaseCam(sceneOf(world(slope, 48), null), bot(24.5, 24.5, 130, 0), { side: 0 });
+    expect(24.5 - cam.eye[2]).toBeLessThan(6);
+    expect(cam.eye[1]).toBeLessThan(136);
+  });
+
+  it("moves within a shot, and stands still when asked: behind a bot, not the same one on every tile", () => {
     const at = (t: number, still: boolean, seed = 2) => shotOf({ scene: s, players, seed, timeMs: t, still }).cam.eye.join();
     expect(at(1000, false)).not.toBe(at(1500, false));
     expect(at(1000, true)).toBe(at(987_654, true));
-    expect(shotOf({ scene: s, players, seed: 2, timeMs: 0, still: true }).kind).toBe("wide");
-    expect(at(0, true, 2)).not.toBe(at(0, true, 3));
+    expect(new Set([0, 1, 2].map((seed) => shotOf({ scene: s, players, seed, timeMs: 0, still: true }).follows)).size).toBe(3);
   });
 
-  it("keeps a still tile's view while its world changes, and lifts it only for ground that reaches the eye", () => {
-    const inp = (scene: typeof s) => ({ scene, players, seed: 2, timeMs: 0, still: true });
-    const first = stillShotOf(null, inp(s));
-    expect(first).toEqual(shotOf(inp(s)));
+  it("keeps a still view while its bot is in the picture, and takes it again from behind it once the bot has left", () => {
+    const inp = (x: number, timeMs: number, over: Partial<Parameters<typeof stillShotOf>[1]> = {}) => ({ scene: s, players: [bot(x, 50.5, 130, -Math.PI / 2), players[1]!], seed: 0, timeMs, still: true, ...over });
+    const first = stillShotOf(null, inp(12.5, 0));
+    expect([first.kind, first.follows, first.at]).toEqual(["chase", "fcvm_bot1", 0]);
+    // it walks on, away from the camera, and the world changes under it
+    expect(stillShotOf(first, inp(15.5, 60_000))).toBe(first);
+    expect(stillShotOf(first, inp(15.5, 60_000, { seed: 3 }))).toBe(first);
+    // out of the picture, but only just taken: no cut a second
+    expect(stillShotOf(first, inp(40.5, STILL_MIN_MS - 1))).toBe(first);
+    const again = stillShotOf(first, inp(40.5, STILL_MIN_MS));
+    expect([again.follows, again.at]).toEqual(["fcvm_bot1", STILL_MIN_MS]);
+    expect(Math.hypot(again.cam.eye[0] - 40.5, again.cam.eye[2] - 50.5)).toBeLessThan(10);
+    // a bot that has gone gives its place to one that shows, at once
+    expect(stillShotOf(first, { ...inp(12.5, 100), players: [players[1]!] }).follows).toBe("fcvm_bot2");
+    // a tile that moves again takes its own view
+    expect(stillShotOf(first, inp(12.5, 100, { still: false }))).toEqual(shotOf(inp(12.5, 100, { still: false })));
+  });
+
+  it("keeps a still view of a world with nobody in it while that world changes, and lifts it only for ground that reaches the eye", () => {
+    const inp = (scene: typeof s) => ({ scene, players: [], seed: 2, timeMs: 0, still: true });
+    const flat = sceneOf(world({}, 64), null);
+    const first = stillShotOf(null, inp(flat));
+    expect([first.kind, first.follows]).toEqual(["wide", null]);
     const raise = (cols: number[], to: number) => {
-      const ground = s.ground.slice();
+      const ground = flat.ground.slice();
       for (const i of cols) ground[i] = to;
-      return { ...s, ground };
+      return { ...flat, ground };
     };
     // the bots build at the middle of the region: the view drawn from the new world would move
-    const mid = Math.floor(s.h / 2) * s.w + Math.floor(s.w / 2);
-    const built = raise([mid], s.ground[mid]! + 5);
+    const mid = Math.floor(flat.h / 2) * flat.w + Math.floor(flat.w / 2);
+    const built = raise([mid], flat.ground[mid]! + 5);
     expect(shotOf(inp(built)).cam.eye).not.toEqual(first.cam.eye);
     // and the tile keeps the view it had, through any number of such changes
     expect(stillShotOf(first, inp(built))).toBe(first);
-    expect(stillShotOf(stillShotOf(first, inp(built)), inp(s))).toBe(first);
+    expect(stillShotOf(stillShotOf(first, inp(built)), inp(flat))).toBe(first);
     // ground that reaches the eye lifts it above that ground, from the same side (a large region,
     // where the eye stands inside it)
     const big = sceneOf(world({}, 512), null);
@@ -298,17 +375,17 @@ describe("the camera", () => {
     const lifted = stillShotOf(high, inp({ ...big, ground }));
     expect(lifted.cam.eye[1]).toBeGreaterThan(ey);
     expect([lifted.cam.eye[0], lifted.cam.eye[2]]).toEqual([ex, ez]);
-    // a moving tile, or a tile at another place in the wall, takes its own view
-    expect(stillShotOf(first, { ...inp(built), still: false })).toEqual(shotOf({ ...inp(built), still: false }));
-    expect(stillShotOf(first, { ...inp(s), seed: 3 }).cam.eye).not.toEqual(first.cam.eye);
+    // a tile at another place in the wall takes its own view, and so does one with a bot to follow
+    expect(stillShotOf(first, { ...inp(flat), seed: 3 }).cam.eye).not.toEqual(first.cam.eye);
+    expect(stillShotOf(first, { ...inp(flat), players }).kind).toBe("chase");
   });
 
   it("follows a driven bot from behind, whatever the time, and standing still only for the viewer who drives it", () => {
     const driven = [players[0]!, { ...players[1]!, driven: true }];
-    // with reduced motion another viewer's driving must not move this page's tile: the still wide view
+    // with reduced motion another viewer's driving must not move this page's tile: it stays with a bot nobody drives
     const watching = shotOf({ scene: s, players: driven, seed: 1, timeMs: 5 * SHOT_MS + 10, still: true });
-    expect([watching.kind, watching.follows]).toEqual(["wide", null]);
-    expect(watching).toEqual(shotOf({ scene: s, players, seed: 1, timeMs: 99, still: true }));
+    expect([watching.kind, watching.follows]).toEqual(["chase", "fcvm_bot1"]);
+    expect(watching).toEqual(shotOf({ scene: s, players: driven, seed: 1, timeMs: 99, still: true }));
     for (const [still, mine] of [[false, false], [false, true], [true, true]] as const) {
       const shot = shotOf({ scene: s, players: driven, seed: 1, timeMs: 5 * SHOT_MS + 10, still, mine });
       expect(shot.follows).toBe("fcvm_bot2");
@@ -385,12 +462,14 @@ describe("the camera", () => {
     const i = 21 * 64 + 45;
     const shot = shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false, cue: i });
     expect(shot.follows).toBe("fcvm_bot2");
-    const far = shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false, cue: 60 * 64 + 60 });
-    expect(far.follows).toBeNull();
-    expect(far.cam.subject[0]).toBe(60.5);
+    // nobody beside it: a bot that shows keeps the camera, and with none it is the column's
+    const cue = 60 * 64 + 60;
+    const alone = shotOf({ scene: s, players: [], seed: 0, timeMs: 30_000, still: false, cue });
+    expect([alone.follows, alone.cam.subject[0]]).toEqual([null, 60.5]);
     // no cue, or one outside the grid: the tile's own shot
     const own = shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false });
     expect(shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false, cue: null })).toEqual(own);
+    expect(shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false, cue })).toEqual(own);
     expect(shotOf({ scene: s, players, seed: 0, timeMs: 30_000, still: false, cue: 64 * 64 + 7 })).toEqual(own);
   });
 

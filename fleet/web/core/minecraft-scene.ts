@@ -59,6 +59,8 @@ function hash2(x: number, z: number): number {
 export interface McScene {
   w: number;
   h: number;
+  /** Per column, its highest block, leaves and all. */
+  top: Uint8Array;
   /** Per column, where a figure stands: the ground, a build's top, or a lake's surface. */
   ground: Uint8Array;
   /** Per column, the land or the lake's surface under what was put up on it; `ground` where the tile does not say what is under a build. */
@@ -570,7 +572,7 @@ export class McMesher {
     this.volume = v;
     this.from = from;
     this.last = { step, w, h, sections: sections.slice(0, nx * nz) };
-    return { w, h, ground, land, step, sections, faces: sections.reduce((k, s) => k + s.solid + s.cut + s.water, 0), floor, sites: sitesOf(builds, w), diff };
+    return { w, h, top: high, ground, land, step, sections, faces: sections.reduce((k, s) => k + s.solid + s.cut + s.water, 0), floor, sites: sitesOf(builds, w), diff };
   }
 }
 
@@ -664,6 +666,11 @@ const columnAt = (s: McScene, x: number, z: number): number => Math.max(0, Math.
 /** The ground (or lake surface, or roof) under a point. */
 export function groundAt(s: McScene, x: number, z: number): number {
   return s.ground[columnAt(s, x, z)]!;
+}
+
+/** The highest block at a point, leaves and all. */
+export function topAt(s: McScene, x: number, z: number): number {
+  return s.top[columnAt(s, x, z)]!;
 }
 
 /** The land (or lake surface) under a point, whatever is built on it. */

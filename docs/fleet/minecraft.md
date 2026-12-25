@@ -423,7 +423,11 @@ library).
   cut-outs on the block under it; a build is solid from its top to the ground, so a house has no
   door. The optional `map.ground` (fleet/PROTOCOL.md, "Minecraft tile") replaces the guesses of
   the ground, the trunks and the lake beds; the rest stay.
-- **The camera** keeps above the ground, leaves out the leaves and logs between it and what it
+- **The camera** stands by a bot: 7 blocks behind it and 3.5 over its feet, or circling it 9 to
+  15 blocks off. In woods (leaves over 30 percent of the columns round it) it is under the crowns,
+  6 blocks behind or 7 to 9 round, and 3 up. With a slope at the bot's back it comes closer rather than climb. Each tile
+  of a world takes another bot, and the bots take turns. It looks over the region from above only
+  when nobody is in it and nothing is built. The camera keeps above the ground, leaves out the leaves and logs between it and what it
   looks at, and circles from a side its subject can be seen from when a hill is in the way. With
   real blocks it knows the land from what was put up on it: a tower or a house that hides the
   player it follows, or stands within 3 blocks of the eye, is drawn cut open there, and the
@@ -446,12 +450,12 @@ library).
   had drawn it is sampled, and when the median of 20 is over 40 ms, or three in a row are over
   160 ms, the page
   gives up a level: first detail (one column for every 2 x 2 blocks), then frames (10 a second),
-  then the flight (one still view a second, a column for every 4 x 4 blocks). With less than full
+  then the flight (one picture a second, each from behind a bot, and a column for every 4 x 4 blocks). With less than full
   detail there are no plants, leaves have no holes, and light is worked out at a face's corners,
   not at each pixel. A reduced view says
   "Reduced detail" on its tile, and a coarse column is outlined when any column it stands for
   differs from the fork's source, so the outline agrees with the count. Whatever the level,
-  the squares round the viewer's own bot (two each way) are drawn block for block, and while the
+  the squares round the bot the camera follows (two each way) are drawn block for block, and while the
   viewer holds a key, and for 1.5 s after it is let go, the page draws up to 10 times a second,
   so what they place or break shows when the tile sends it; with reduced motion it is up to 4
   times a second. After 20 s of frames
@@ -470,8 +474,9 @@ library).
 - **What is drawn from data and what is filled in** is said once in "What is this?": "The 3D view
   is drawn from the blocks each server sends, down to a little below the ground; where a server
   sends only the top one of each column, the rest is filled in." The sky does not move until a server sends its clock.
-- **Reduced motion:** one still wide view per tile, each from its own side, drawn again (at most
-  four times a second) only when its world or its players change; no flight for a fork. A bot
+- **Reduced motion:** one still view per tile, from behind a bot, drawn again (at most
+  four times a second) only when its world or its players change. The camera stays where it is
+  until its bot has left the picture, 4 s at least, and is then set behind a bot again; no flight for a fork. A bot
   another viewer drives does not move the tile; the viewer who drives it keeps the view from
   behind it.
 - **A column that just changed** takes a tile's next cut, chosen when the cut begins and kept

@@ -888,7 +888,7 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   await context.close();
 });
 
-test("with reduced motion every tile is one still 3D view, drawn again only when its world changes", async ({ browser }, info) => {
+test("with reduced motion every tile is a still 3D view from behind a bot, drawn again only when its world changes", async ({ browser }, info) => {
   const context = await browser.newContext({ ...info.project.use, reducedMotion: "reduce" });
   const page = await context.newPage();
   await openMinecraft(page);
@@ -897,8 +897,21 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // the stage's count of frames drawn, with the page's own clock at that moment
   const drawn = () => page.evaluate(() => ({ st: window.__minecraft!.stage()!, at: performance.now() }));
   const { st: a, at: aAt } = await drawn();
-  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "wide"));
-  // the bots move and the page draws them again, from the same place
+  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "chase"));
+  // every place each tile's camera stands in, at each of the page's ticks
+  await page.evaluate(() => {
+    const seen: Record<string, string[]> = {};
+    (window as unknown as { __eyes: typeof seen }).__eyes = seen;
+    const look = () => {
+      for (const [id, s] of Object.entries(window.__minecraft!.stage()!.shots)) {
+        const at = (seen[id] ??= []);
+        if (at.at(-1) !== s.eye.join()) at.push(s.eye.join());
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  // the bots move and the page draws them again
   const where = async () => JSON.stringify((await tilesNow(page))["mc:1"]!.players.map((p) => [p.x, p.z]));
   const before = await where();
   await expect.poll(where, { timeout: 30_000 }).not.toBe(before);
@@ -906,7 +919,10 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // long enough to count frames against time
   await expect.poll(async () => (await drawn()).at - aAt, { timeout: 10_000 }).toBeGreaterThan(3000);
   const { st: b, at: bAt } = await drawn();
-  for (const id of Object.keys(a.shots)) expect(b.shots[id]!.eye, id).toEqual(a.shots[id]!.eye);
+  // the camera does not move with its bot: it stands still, for 4 s at least, until the bot has left the picture
+  const eyes = await page.evaluate(() => (window as unknown as { __eyes: Record<string, string[]> }).__eyes);
+  const most = 2 + Math.floor((bAt - aAt) / 4000);
+  for (const id of Object.keys(a.shots)) expect(eyes[id]!.length, id).toBeLessThanOrEqual(most);
   // never more than four frames a second: the frames drawn over the page's own elapsed time
   // (the pacer lets a frame go 4 ms early, so 246 ms apart; one more for a frame at either end)
   expect(b.frames - a.frames).toBeLessThanOrEqual(Math.ceil((bAt - aAt) / 246) + 1);
