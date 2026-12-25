@@ -1499,8 +1499,9 @@ The snapshot's `state.potato` is absent until a host has run players, else:
 - A round starts near where the pace last outran its size: `round.start_hold_ms` is 1.5
   times the median hold of the size's last five drops with a `cause` of `waking`, `cpu_wait`
   or `saving` for the size's first round since the host connected, 1.25 times for its later
-  ones, and the configured start for a size with no such drop. It is never above the
-  configured start.
+  ones, and the configured start for a size with no such drop. It is at least what the
+  latest such drop of any size asks for: 1.25 times the hold it happened at, or 1.5 times
+  when it was in its round's first lap. It is never above the configured start.
 - `round`: the round being played, or null between rounds (`next_round_at` says when the
   next starts). `hold_ms` is the hold the ball carries now; `turnaround_ms` is (size - 1)
   holds, the time a player has between its throw and its next catch to sleep and wake.

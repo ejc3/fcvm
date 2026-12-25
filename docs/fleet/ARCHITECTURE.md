@@ -2258,6 +2258,14 @@ and every sleep of a player ends a namespace.
   configured start below. The ladder still moves up one rung on every drop. A round that
   starts at 400 ms where the edge is 150 ms spends nine laps, about 4 minutes at 96
   players, above the edge.
+- **One drop moves the next start of every size.** The sizes share the host's CPUs, so when
+  something else takes some of them (Starts beside the ring on the GPU host), every size
+  drops at a longer hold than it did, and a rung's median says so only after three more of
+  its own drops, which is three trips round the ladder. So the next round also starts no
+  closer than 1.25 times the hold of the latest drop the pace caused, whatever its size, and
+  1.5 times when that drop was in its round's first lap, where the start itself was past the
+  edge by an amount nobody measured (`Potato::next_start_ms`, #2969). Each such drop replaces
+  the last one's, so one early drop costs the next round a few more laps and no more.
 - **The start never passes the configured one.** A ring with one player that cannot keep up
   drops every ball in its first lap at whatever hold the round started with, and each such
   drop would raise the next start by a quarter without end (two laps shrink the hold to

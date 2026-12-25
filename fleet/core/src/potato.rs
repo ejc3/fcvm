@@ -672,6 +672,11 @@ pub struct Potato {
     pub round_count: u64,
     #[serde(default)]
     pub last_drop: Option<Drop>,
+    /// The least hold the next round starts at, whatever its size: from the latest drop the
+    /// pace caused. The rungs share the host's CPUs, so a host that got slower is slower for
+    /// all of them, and each rung's own median only says so after three more of its drops.
+    #[serde(default)]
+    pub next_start_ms: Option<u64>,
     #[serde(default)]
     pub round: Option<Round>,
     #[serde(default)]
@@ -745,7 +750,8 @@ impl Potato {
     /// The hold a round of `size` starts at: near where the size's recent rounds dropped the
     /// ball. 1.5 times the median hold of those drops for its first round since the host
     /// connected, 1.25 times for its later ones, and the configured start while the size has
-    /// dropped no ball.
+    /// dropped no ball. Never below what the latest drop of any size asks for
+    /// (`next_start_ms`).
     fn start_hold_ms(&self, size: u32, cfg: &PotatoConfig) -> u64 {
         let edge = self
             .ladder
@@ -766,16 +772,23 @@ impl Potato {
         // state file holds.
         edge.saturating_mul(num)
             .div_ceil(den)
+            .max(self.next_start_ms.unwrap_or(0))
             .max(cfg.min_hold_ms)
             .min(cfg.start_hold_ms(size))
     }
 
     /// The latest drop was the pace outrunning a catcher: the next round of its size starts
-    /// near the hold it dropped at.
+    /// near the hold it dropped at, and the next round of any size no closer to it than 1.25
+    /// times. A drop in a round's first lap says the start itself was past the edge, by an
+    /// amount not measured, so then it is 1.5 times: a host that got slower is found again in
+    /// a round or two, not after three first-lap drops of every size.
     fn edge_found(&mut self, cfg: &PotatoConfig) {
-        let Some((size, hold)) = self.last_drop.as_ref().map(|d| (d.size, d.hold_ms)) else {
+        let Some((size, hold, lap)) = self.last_drop.as_ref().map(|d| (d.size, d.hold_ms, d.lap))
+        else {
             return;
         };
+        let (num, den) = if lap == 0 { (3, 2) } else { (5, 4) };
+        self.next_start_ms = Some(hold.saturating_mul(num).div_ceil(den));
         if let Some(rung) = self.ladder.iter_mut().find(|g| g.size == size) {
             rung.drop_holds.push(hold.min(cfg.start_hold_ms(size)));
             while rung.drop_holds.len() > DROPS_KEPT {
@@ -861,6 +874,7 @@ impl Potato {
                 self.shelved.insert(self.cpus.unwrap_or(0), ladder);
             }
             self.ladder = self.shelved.remove(&cpus.unwrap_or(0)).unwrap_or_default();
+            self.next_start_ms = None; // it was that allotment's
         }
         self.cpus = cpus;
         self.confined = self.cpus.map(|_| confined);
@@ -2950,6 +2964,8 @@ mod tests {
     /// A round starts near where the pace last outran its size: 1.5 times the median hold of
     /// the size's recent such drops for its first round since the host connected, 1.25 times
     /// after, the configured start while it has none, and never above the configured start.
+    /// The size's own drops alone: what the latest drop of any size adds (`next_start_ms`) is
+    /// cleared here, and `a_first_lap_drop_slows_the_next_round_of_every_size` has it.
     #[test]
     fn a_round_starts_near_where_its_size_dropped_the_ball() {
         let (mut g, cfg, _proofs) = ladder_game(4, 8);
@@ -2959,6 +2975,7 @@ mod tests {
         let mut at = 1500;
         let mut next_round = |g: &mut Potato| {
             dropped(g, &cfg, at, "waking", None);
+            g.next_start_ms = None;
             at += cfg.restart_after_ms;
             g.tick(at, true, &cfg);
             at += 500;
@@ -2989,12 +3006,77 @@ mod tests {
         at += 2000;
         g.ladder[0].drop_holds = vec![900, 100, 120, 110, 130, 140];
         dropped(&mut g, &cfg, at, "waking", None);
+        g.next_start_ms = None;
         assert_eq!(g.ladder[0].drop_holds, vec![120, 110, 130, 140, 180]);
         g.tick(at + cfg.restart_after_ms, true, &cfg);
         assert_eq!(start(&g), 163, "1.25 times the median, 130");
         // a round that ends another way says nothing of the edge
         g.agent_gone("h", at + 20_000, &cfg);
         assert_eq!(g.ladder[0].drop_holds, vec![120, 110, 130, 140, 180]);
+    }
+
+    /// The rungs share the host's CPUs. When something else takes some of them, a round of
+    /// every size starts past its edge: on a host that began to run Starts beside the ring,
+    /// each size had learnt about 80 ms, rounds started at about 100 and every ball dropped in
+    /// its first lap for two minutes, because a size's median moves only at its third such
+    /// drop. One first-lap drop moves the next round's start, whatever its size, and a drop at
+    /// a faster pace moves it back.
+    #[test]
+    fn a_first_lap_drop_slows_the_next_round_of_every_size() {
+        let (mut g, cfg, _proofs) = ladder_game(96, 8);
+        assert_eq!(g.sizes, vec![16, 32, 64, 96]);
+        for rung in &mut g.ladder {
+            rung.drop_holds = vec![80; DROPS_KEPT];
+        }
+        g.played = g.sizes.iter().copied().collect();
+        let mut at = 1500;
+        // the ball drops at `hold`, `laps` laps in; the next round's size and start
+        let mut next = |g: &mut Potato, hold: u64, laps: u64| {
+            let r = g.round.as_mut().unwrap();
+            r.kept_us = Some(hold * 1000);
+            r.seq = Some(laps * u64::from(r.size) + 3);
+            dropped(g, &cfg, at, "waking", None);
+            assert_eq!(g.last_drop.as_ref().unwrap().lap, laps);
+            at += cfg.restart_after_ms;
+            g.tick(at, true, &cfg);
+            at += 500;
+            let r = g.round.as_ref().unwrap();
+            (r.size, r.start_hold_ms)
+        };
+        // the edge the sizes know: 1.25 times 80
+        assert_eq!(next(&mut g, 80, 3), (32, 100));
+        // the host got slower: 1.5 times the hold that failed at once, for another size
+        assert_eq!(next(&mut g, 100, 0), (64, 150));
+        // still past the edge: further back again
+        assert_eq!(next(&mut g, 150, 0), (96, 225));
+        // it held for laps and dropped at 125: the next size starts near that, not near 80
+        assert_eq!(next(&mut g, 125, 5), (16, 157));
+        // the host is fast again: one round, and the sizes start where they did
+        assert_eq!(next(&mut g, 80, 6), (32, 100));
+        // never above the configured start
+        assert_eq!(next(&mut g, 390, 0), (64, 400));
+    }
+
+    /// What a drop on one allotment asks of the next start says nothing of a host with another.
+    #[test]
+    fn a_drop_on_another_allotment_does_not_move_a_ladders_start() {
+        let (mut g, cfg, _proofs) = ladder_game(96, 8);
+        for rung in &mut g.ladder {
+            rung.drop_holds = vec![80; DROPS_KEPT];
+        }
+        let mut at = 1500;
+        let mut host = |g: &mut Potato, cpus: u32| {
+            g.agent_gone("h", at, &cfg);
+            g.agent_hello("h", 96, cpus, true, at + 100, &cfg);
+            g.tick(at + 1200, true, &cfg);
+            at += 2000;
+            let start = g.round.as_ref().unwrap().start_hold_ms;
+            dropped(g, &cfg, at, "waking", None);
+            at += 100;
+            start
+        };
+        assert_eq!(host(&mut g, 4), 400, "a new ladder: the configured start");
+        assert_eq!(host(&mut g, 8), 120, "1.5 times the 80 this ladder knows");
     }
 
     /// One player whose wake never finishes in time drops every ball at whatever hold the
