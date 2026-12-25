@@ -65,11 +65,14 @@ test("the overlay: set a text, see the receipt in the band and in the images, th
   await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: "hello pages" · \d+ s left$/);
   expect((await mockRenders())!.overlay?.text).toBe("hello pages");
   // the controls wait out this viewer's interval, and say so
-  await expect(page.getByTestId("pg-note")).toHaveText("One change every 2 s.");
+  await expect(page.getByTestId("pg-note")).toHaveText(/^One change per visitor every 2 s\. You can change the pages again in [12] s\.$/);
   await expect(page.getByTestId("pg-transform-mirror")).toBeDisabled();
   // the pages are rendered with the text: the image changes
   await expect.poll(async () => img.getAttribute("src"), { timeout: 20_000 }).not.toBe(before);
-  await expect(page.getByTestId("pg-note")).toHaveCount(0, { timeout: 5000 });
+  // another change locks the controls again; Clear works while the countdown shows
+  await expect(page.getByTestId("pg-transform-mirror")).toBeEnabled({ timeout: 5000 });
+  await page.getByTestId("pg-transform-mirror").click();
+  await expect(page.getByTestId("pg-note")).toBeVisible();
   await page.getByTestId("pg-clear").click();
   await expect(page.getByTestId("pg-band")).toHaveCount(0);
   expect((await mockRenders())!.overlay).toBeUndefined();
@@ -102,7 +105,9 @@ test("a refused change says why", async ({ page }) => {
     window.__pages!.client.act("renders_transform", { name: "flip" });
     window.__pages!.client.act("renders_transform", { name: "skew" });
   });
-  await expect(page.getByTestId("pg-refused")).toHaveText("One change every 2 s.");
+  // the countdown says it, and no second line beside it
+  await expect(page.getByTestId("pg-note")).toHaveText(/^One change per visitor every 2 s\. You can change the pages again in [12] s\.$/);
+  await expect(page.getByTestId("pg-refused")).toHaveCount(0);
 });
 
 test("a host that cannot be reached: every tile and the centre say so, with the last numbers", async ({ page }) => {

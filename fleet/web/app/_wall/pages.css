@@ -40,8 +40,9 @@
 .pg-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pg-group-head { font-size: 14px; color: var(--muted); margin-right: 2px; }
 .pg-transform { padding: 0 12px; }
-.pg-note, .pg-refused { flex-basis: 100%; font-size: 14px; color: var(--muted); }
-.pg-refused { color: var(--refused); }
+.pg-note, .pg-refused { flex-basis: 100%; }
+.pg-note { font-size: 15px; color: var(--text); }
+.pg-refused { font-size: 14px; color: var(--refused); }
 .pg-band { margin: 0 0 12px; padding: 8px 14px; border-radius: 8px; border: 1px solid #5a4d16; background: #1d1a0c; color: #ffe9a6; font: 500 15px var(--sans); overflow-wrap: anywhere; }
 
 /* ---- the wall ------------------------------------------------------------------------------- */

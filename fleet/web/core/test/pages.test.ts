@@ -434,26 +434,66 @@ describe("the overlay and the transforms", () => {
     expect(c.disabled).toBe(false);
   });
 
-  it("after this viewer's change the controls wait out the interval and say it", () => {
-    const st = fleetWith(renders({ overlay: { text: "hi", transform: null, chromium_only: false, until: T0 + 100_000, seq: 1 } }), {
-      actions: [{ at: T0 - 10_000, viewer: "v-1", id: "x1", name: "renders_overlay", args: { text: "hi" }, summary: "text", outcome: "committed" }],
-    });
-    let s = stateWith(st);
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "hello", viewer: "v-1", turnstile: null }), at: T0 });
-    const c = pagesView(input({ state: s })).controls!;
-    expect(c.disabled).toBe(true);
-    expect(c.note).toBe("One change every 30 s.");
-    const later = pagesView(input({ state: s, now: T0 + 20_001 })).controls!;
-    expect(later.disabled).toBe(false);
-    expect(later.note).toBeNull();
+  const acted = (name: string, at: number) => ({ at, viewer: "v-1", id: "x1", name, args: {}, summary: "text", outcome: "committed" as const });
+  const overlayOn = { text: "hi", transform: null, chromium_only: false, until: T0 + 100_000, seq: 1 };
+  const asViewer = (s: ClientState) => reduce(s, { type: "message", text: JSON.stringify({ type: "hello", viewer: "v-1", turnstile: null }), at: T0 });
+  const refusedWith = (s: ClientState, reason: string) => {
+    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
+    return reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason, version: 1 }), at: T0 });
+  };
+
+  it("after this viewer's change the controls wait out the interval and count it down", () => {
+    const s = asViewer(stateWith(fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 10_000)] })));
+    const at = (now: number) => pagesView(input({ state: s, now })).controls!;
+    expect(at(T0).disabled).toBe(true);
+    expect(at(T0).note).toBe("One change per visitor every 30 s. You can change the pages again in 20 s.");
+    expect(at(T0 + 2_400).note).toBe("One change per visitor every 30 s. You can change the pages again in 18 s.");
+    // rounded up, so never 0 while locked
+    expect(at(T0 + 19_999).note).toBe("One change per visitor every 30 s. You can change the pages again in 1 s.");
+    expect(at(T0 + 20_001).disabled).toBe(false);
+    expect(at(T0 + 20_001).note).toBeNull();
+    expect(T.isPageText(at(T0).note!)).toBe(true);
   });
 
-  it("a refusal's reason is shown", () => {
-    let s = stateWith(fleetWith(renders()));
-    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
-    expect(pagesView(input({ state: s })).controls!.disabled).toBe(true); // pending
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason: "the pages changed less than 10 s ago; try again", version: 1 }), at: T0 });
-    expect(pagesView(input({ state: s })).controls!.refused).toBe("Not shown: the pages changed less than 10 s ago; try again.");
+  it("Clear works while the controls wait, and waits only for an overlay, the connection and a change on its way", () => {
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    const locked = asViewer(stateWith(st));
+    expect(pagesView(input({ state: locked })).controls!.clear.disabled).toBe(false);
+    expect(pagesView(input({ state: asViewer(stateWith(st, "closed")) })).controls!.clear.disabled).toBe(true);
+    const sent = reduce(locked, { type: "intent-sent", intent: { type: "intent", id: "c1", name: "renders_clear", args: {} }, at: T0 });
+    expect(pagesView(input({ state: sent })).controls!.clear.disabled).toBe(true);
+    expect(pagesView(input({ state: asViewer(stateWith(fleetWith(renders()))) })).controls!.clear.disabled).toBe(true);
+  });
+
+  it("a clear does not lock the controls", () => {
+    const s = asViewer(stateWith(fleetWith(renders(), { actions: [acted("renders_clear", T0 - 1000)] })));
+    const c = pagesView(input({ state: s })).controls!;
+    expect(c.disabled).toBe(false);
+    expect(c.note).toBeNull();
+  });
+
+  it("another visitor's change that was too recent is said in plain words", () => {
+    const s = stateWith(fleetWith(renders()));
+    expect(pagesView(input({ state: reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 }) })).controls!.disabled).toBe(true); // pending
+    const c = pagesView(input({ state: refusedWith(s, "the pages changed less than 10 s ago; try again") })).controls!;
+    expect(c.refused).toBe("Another visitor just changed the pages. Try again in a few seconds.");
+    expect(T.isPageText(c.refused!)).toBe(true);
+  });
+
+  it("any other refusal's reason is shown", () => {
+    const s = refusedWith(stateWith(fleetWith(renders())), "nothing is set");
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("Not shown: nothing is set.");
+  });
+
+  it("while the countdown shows, a rate limit's refusal adds no second line", () => {
+    const st = fleetWith(renders({ overlay: overlayOn }), { actions: [acted("renders_overlay", T0 - 1000)] });
+    for (const reason of ["one change every 30 s", "the pages changed less than 10 s ago; try again"]) {
+      const c = pagesView(input({ state: refusedWith(asViewer(stateWith(st)), reason) })).controls!;
+      expect(c.note).not.toBeNull();
+      expect(c.refused).toBeNull();
+    }
+    // with no countdown of its own to show, the limit is said
+    expect(pagesView(input({ state: refusedWith(stateWith(fleetWith(renders())), "one change every 30 s") })).controls!.refused).toBe("One change per visitor every 30 s.");
   });
 });
 
@@ -638,7 +678,7 @@ describe("review fixes: the view", () => {
     let s = stateWith(fleetWith(renders()));
     s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
     s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason: "one change every 2 s", version: 1 }), at: T0 });
-    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change every 2 s.");
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change per visitor every 2 s.");
   });
 
   it("the table's row labels TEXT.md does not give are listed apart, and the tab title is the mode's title", () => {

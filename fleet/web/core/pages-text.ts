@@ -95,7 +95,9 @@ export function band(text: string | null, transform: string | null, s: string): 
   return `On every page: ${parts.join(" · ")}`;
 }
 export const notShown = (reason: string) => `Not shown: ${reason}.`;
-export const oneChangeEvery = (n: string) => `One change every ${n} s.`;
+export const oneChangeEvery = (n: string) => `One change per visitor every ${n} s.`;
+export const lockedNote = (n: string, s: string) => `${oneChangeEvery(n)} You can change the pages again in ${s} s.`;
+export const JUST_CHANGED = "Another visitor just changed the pages. Try again in a few seconds.";
 
 // ---- Setup lists ----------------------------------------------------------------------------------
 
@@ -213,6 +215,7 @@ const LITERALS: string[] = [
   KEY_FCVM,
   KEY_KITESURF,
   WAITING,
+  JUST_CHANGED,
   UNREACHABLE,
   NO_VIDEO_TILE,
   SOONER_ON,
@@ -276,6 +279,7 @@ const TEMPLATES: RegExp[] = [
   pattern(legendFilled, ["n"]),
   pattern(notShown, ["t"]),
   pattern(oneChangeEvery, ["n"]),
+  pattern(lockedNote, ["n", "n"]),
   pattern(setupVcpu, ["n"]),
   pattern(setupMem, ["n"]),
   pattern(setupPageSize, ["t"]),
