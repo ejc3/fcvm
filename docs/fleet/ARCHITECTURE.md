@@ -2090,26 +2090,26 @@ at 2 players loses the ball to one such stall.
 ### Measured: a shorter cycle (2026-12-25)
 
 c8gd.metal-24xl (96 vCPU), `uname -r` 7.0.0-1018-aws, the store btrfs on a RAID0 of the box's three instance NVMe
-disks, sleeping players' memory in a tmpfs. One player at a time, 180 cycles in each arm, the arms taking turns in one
-session that began with the 1 minute load at 0.86 (`potatobench.py cycles`). "Before" is the build this work started from,
-"saves" has the changes to the sleep, and "all" also those to the network and to the sweep. Each cell is p50 / p99, in
-ms.
+disks, sleeping players' memory in a tmpfs. One player at a time, two players and 178 cycles in each arm, the arms
+taking turns in one session that began with the 1 minute load at 0.84 (`potatobench.py cycles`). A player's first
+sleep, which writes a whole memory file, is left out. "Before" is the build this work started from. Each cell is p50 /
+p99, in ms.
 
-| stage | before | saves | all |
-|---|---|---|---|
-| sleep: `fcvm snapshot create --stop`, less its wait for the VM to end | 155.9 / 165.7 | 31.6 / 40.2 | 30.9 / 37.9 |
-| of which: the guest closes its network gate | 32.3 / 34.9 | 11.7 / 12.5 | 11.5 / 12.4 |
-| of which: save of the VMM's state and the memory | 102.2 / 104.9 | 6.7 / 10.4 | 6.5 / 8.0 |
-| of which: the disk | 5.4 / 9.6 | 5.0 / 8.9 | 4.9 / 8.7 |
-| of which: publish | 3.0 / 6.3 | 2.7 / 5.7 | 2.7 / 5.5 |
-| teardown, until the VM's fcvm has exited | 86.0 / 100.8 | 52.2 / 69.2 | 11.9 / 13.6 |
-| of which: the VM's processes | 47.2 / 50.3 | 10.4 / 11.8 | 10.2 / 12.2 |
-| of which: its network | 37.0 / 51.8 | 39.7 / 56.4 | 0.4 / 0.4 |
-| wake: `fcvm snapshot run` to the ball port accepting | 71.8 / 118.5 | 63.3 / 115.4 | 53.9 / 56.4 |
-| of which: routed network setup | 22.9 / 72.1 | 22.1 / 72.2 | 9.2 / 12.6 |
-| of which: guest restore until fc-agent acknowledges | 31.9 / 36.6 | 30.6 / 34.4 | 26.3 / 32.9 |
-| whole cycle, ball in to awake again | 324.3 / 372.1 | 152.7 / 217.2 | 98.3 / 106.5 |
-| CPU time of the host for the cycle, less its idle use | 356.0 / 569.8 | 228.1 / 410.5 | 184.9 / 301.6 |
+| stage | before | after |
+|---|---|---|
+| sleep: `fcvm snapshot create --stop`, less its wait for the VM to end | 153.1 / 164.9 | 33.3 / 40.7 |
+| of which: the guest closes its network gate | 32.6 / 34.9 | 11.7 / 12.4 |
+| of which: save of the VMM's state and the memory | 99.9 / 104.2 | 6.6 / 7.8 |
+| of which: the disk | 5.5 / 11.1 | 5.9 / 9.8 |
+| of which: publish | 3.0 / 6.6 | 3.2 / 5.9 |
+| teardown, until the VM's fcvm has exited | 82.1 / 101.7 | 12.0 / 13.1 |
+| of which: the VM's processes | 45.5 / 49.4 | 10.0 / 10.9 |
+| of which: its network | 34.5 / 56.7 | 7.6 / 8.3 |
+| wake: `fcvm snapshot run` to the ball port accepting | 106.2 / 113.2 | 54.0 / 56.0 |
+| of which: routed network setup | 57.6 / 70.7 | 8.7 / 9.4 |
+| of which: guest restore until fc-agent acknowledges | 31.4 / 36.2 | 27.8 / 31.2 |
+| whole cycle, ball in to awake again | 343.0 / 373.0 | 100.6 / 109.1 |
+| CPU time of the host for the cycle, less its idle use | 353.6 / 698.2 | 204.7 / 513.5 |
 
 - **The memory save** wrote 256 MiB; it writes the pages the player changed, over the file it was woken from ("Only the
   changed pages are saved", below).
@@ -2119,15 +2119,19 @@ ms.
   held once the sleep had replaced it. The file is now kept and written over. (In the build before, a first sleep, whose
   parent is the snapshot all players share, ended in 21 ms where later ones took 47.)
 - **The network's removal** waited for the kernel to unregister a veth (two `rcu_barrier` calls, no CPU). The kernel now
-  does that after fcvm has exited, when it destroys the namespace. The CPU row counts it: the whole host's time per cycle
+  does that after fcvm has exited, when it destroys the namespace. What is left is mostly the listing of the namespace's
+  TCP sockets, beside the wait for the processes. The CPU row counts it: the whole host's time per cycle
   went down with the wall time, so the work is less and not only later.
-- **The network's setup** ran 13 processes one after another, and runs three.
+- **The network's setup** ran 13 processes one after another, and runs three. Its median before moves with the next
+  point: 20 ms in two sessions in which fewer of the wakes met the sweep.
 - **The wake's tail** was one start a second that sweeps the records of killed fcvm processes. It held 256 directories
   open at once, the kernel enlarged its descriptor table three times, and each time waited for a grace period: 45 ms. It
   now holds one or two.
 - **`favordynmods`**, the cgroup mount option that makes a move between cgroups cheap, is not needed. Two
-  sessions of the build before the sweep's change, one with the option and one without, had a whole cycle of 98.4 and
+  sessions of an earlier build of this work, one with the option and one without, had a whole cycle of 98.4 and
   98.0 ms p50 (350.7 and 351.3 for the build this started from).
+- **The disk** costs the same as before. It grows with the extents of a player's disk image: 3.6 to 8.8 ms for images of
+  300 to 1,000 extents, in both arms.
 
 ### Measured: 96 players on one host
 
@@ -2269,6 +2273,29 @@ played 61 rounds and the counted arm 63. Each cell is confined / counted.
 An earlier run on the box's stock kernel (7.0.0-1013-aws) is not shown: that kernel's
 network namespace cleanup stalls every network operation when namespaces die together,
 and every sleep of a player ends a namespace.
+
+### Measured: the ladder with the shorter cycle (2026-12-25)
+
+64 players with `--potato-cpus 8`, the ladder limited to 16, 32 and 64, on the box of "a shorter cycle" above. Six
+runs of 5 minutes in the order before, after, more awake, more awake, after, before, each started with the 1 minute
+load under 1.0 and at the same starting hold. "More awake" is "after" with up to 24 machines not asleep on the same 8
+CPUs, which is not shipped. Each cell is before / after / more awake; the pace is in catches a second.
+
+| ring | rounds | median pace at the drop | best lap pace | median hold at the drop, ms |
+|---|---|---|---|---|
+| 16 | 14 / 14 / 14 | 16.9 / 34.5 / 40.3 | 17.8 / 42.3 / 47.1 | 50 / 22 / 18 |
+| 32 | 14 / 13 / 14 | 17.1 / 34.1 / 37.8 | 17.9 / 37.9 / 42.1 | 51 / 24 / 20 |
+| 64 | 12 / 12 / 12 | 16.5 / 34.4 / 35.2 | 17.0 / 40.1 / 43.4 | 53 / 24 / 22 |
+
+- **In the ring**, a wake took 84 ms p50 and 126 p95 before, and 56 and 78 after. A sleep took 284 and 327, and
+  86 and 128. Every drop of both still has the cause `cpu_wait`.
+- **CPU time of the host per wake**: 398 ms before (two runs, 397 and 398), 228 after (229 and 228).
+- **More machines awake than CPUs** gains a tenth to a sixth at 16 and 32 players and 2% at 64, and the sleep's p95
+  goes from 128 to 391 ms. The rule stays one CPU for each machine that is not asleep.
+- **Network namespaces on the host** after 5 minutes: 860 and 891 before, of which 8 and 0 had a name, against 2 and 16
+  after. The others were kept by the kernel for a relay's connection to a guest that was gone, about 100 s each. The
+  kernel's per-CPU memory was 1504 and 1578 MiB before and 989 and 987 after. The players' memory files are 15.8 GiB
+  in each.
 
 ### The ladder and where a round starts
 
@@ -2530,6 +2557,11 @@ Measured above, and each a later PR of this stack, to be measured on the ring:
   snapshot's (DESIGN.md, `--consume-parent`). A player's first sleep writes a whole file: its
   parent is the gold, whose file is never written. A save that fails after its first page
   leaves no snapshot, and the player is booted fresh, as after any failed sleep.
+  The Starts tile's Remember mode saves a card's next generation over its last one in the same way, never over the base.
+  On the box of "a shorter cycle" above, with the 12 steps at once of a GPU host (`--rate 150`), two runs of a minute
+  in each arm: 36.7 and 36.7 steps a second before and 61.9 and 63.1 after, a step from start to gone 284 and 289 ms p50
+  before and 184 and 182 after, of which the save and the stop 215 and 220 before and 112 and 110 after. With all 36
+  cards at once (90 s runs), 66.2 and 64.2 steps a second before and 79.4 and 83.1 after.
 - **A sleeping player keeps nothing but its saved state.** Its snapshot directory and its
   memory file are all of it: no process, namespace, link, address or cgroup. A network kept
   for a sleeper would make the wake shorter, but a host has a limited number of them and the
