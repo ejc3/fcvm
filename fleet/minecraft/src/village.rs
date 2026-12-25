@@ -189,9 +189,18 @@ impl Op {
 
 impl Job {
     /// Whether op `i` needs nothing done, `there` being the block at its place (`None` for air):
-    /// what it or a later op would put there is there, or it digs and the place is empty.
+    /// what it or a later op would put there is there, or it digs and the place is empty, or a
+    /// later op places another block there.
     pub fn done(&self, i: usize, there: Option<&str>) -> bool {
         let op = &self.ops[i];
+        let placed_later = || {
+            self.ops[i + 1..]
+                .iter()
+                .any(|l| l.at == op.at && matches!(l.work, Work::Place { .. }))
+        };
+        if matches!(op.work, Work::Place { .. }) && placed_later() {
+            return true;
+        }
         match there {
             None => matches!(op.work, Work::Dig { .. }),
             Some(name) => self.ops[i..].iter().any(|later| {
@@ -628,6 +637,8 @@ struct Lot {
     /// What stands there, in the order it was placed, with the ground it took the place of.
     built: Vec<Built>,
     done: bool,
+    /// The bots could not get there: it is never taken down.
+    given_up: bool,
 }
 
 /// What stands where, as this tile's bots have built it.
@@ -825,7 +836,7 @@ impl Village {
         if near {
             return None;
         }
-        let oldest = self.lots.iter().position(|l| l.done)?;
+        let oldest = self.lots.iter().position(|l| l.done && !l.given_up)?;
         self.rebuild(oldest, bot, &mut rng)
     }
 
@@ -840,7 +851,7 @@ impl Village {
             return Some(job);
         }
         let mut done: Vec<usize> = (0..self.lots.len())
-            .filter(|&i| self.lots[i].done)
+            .filter(|&i| self.lots[i].done && !self.lots[i].given_up)
             .collect();
         if done.len() > 1 {
             done.remove(0);
@@ -863,6 +874,14 @@ impl Village {
     pub fn finished(&mut self, plot: u32) {
         if let Some(l) = self.lots.iter_mut().find(|l| l.id == plot) {
             l.done = true;
+        }
+    }
+
+    /// The bots cannot get to this build's site.
+    pub fn given_up(&mut self, plot: u32) {
+        self.finished(plot);
+        if let Some(l) = self.lots.iter_mut().find(|l| l.id == plot) {
+            l.given_up = true;
         }
     }
 
@@ -1015,6 +1034,7 @@ impl Village {
             ground,
             built: Vec::new(),
             done: false,
+            given_up: false,
         };
         let mut ops = Vec::new();
         lay_out(design, turn, &mut lot, &mut ops)?;
@@ -1073,11 +1093,17 @@ impl Village {
                     ground: old.ground.clone(),
                     built: Vec::new(),
                     done: false,
+                    given_up: false,
                 };
                 let mut ops = down.clone();
                 if lay_out(&design, turn, &mut lot, &mut ops).is_none() {
                     continue;
                 }
+                // What the old build has where this one places nothing stays listed: this
+                // job may end before it has taken it down.
+                let placed: std::collections::HashSet<_> = lot.built.iter().map(|b| b.0).collect();
+                let left = old.built.iter().filter(|b| !placed.contains(&b.0));
+                lot.built = left.copied().chain(lot.built).collect();
                 let job = Job {
                     plot: lot.id,
                     kind,
@@ -1289,9 +1315,12 @@ mod tests {
             self.reread(op.at.0, op.at.2);
         }
 
+        /// As a bot does it: what needs nothing done is passed over.
         fn run(&mut self, job: &Job) {
-            for op in &job.ops {
-                self.apply(op, job);
+            for (i, op) in job.ops.iter().enumerate() {
+                if !job.done(i, self.at(op.at).as_deref()) {
+                    self.apply(op, job);
+                }
             }
         }
 
@@ -1643,6 +1672,106 @@ mod tests {
         }
     }
 
+    /// Plans until there is none left, finishing each: the plots handed out.
+    fn all_plans(v: &mut Village, g: &Grid, own: bool) -> Vec<u32> {
+        let mut plots = Vec::new();
+        for seed in 0..60 {
+            let next = if own {
+                v.own(g, (-9, 39), 0, seed)
+            } else {
+                v.plan(g, (-9, 39), 0, seed, 16)
+            };
+            let Some(job) = next else { break };
+            plots.push(job.plot);
+            v.finished(job.plot);
+        }
+        plots
+    }
+
+    #[test]
+    fn a_site_given_up_is_not_built_on_again() {
+        let g = terrain(1, 14, 0, 0);
+        for own in [false, true] {
+            let mut v = Village::default();
+            let job = v.plan(&g, (-9, 39), 0, 3, 16).unwrap();
+            v.given_up(job.plot);
+            // the only finished lot: nothing is taken down there, whatever the seed
+            for seed in 0..20 {
+                let next = if own {
+                    v.own(&g, (-9, 39), 0, seed)
+                } else {
+                    v.plan(&g, (-9, 39), 0, seed, 16)
+                };
+                assert_ne!(
+                    next.map(|j| j.plot),
+                    Some(job.plot),
+                    "seed {seed} own {own}"
+                );
+            }
+            assert!(!all_plans(&mut v, &g, own).contains(&job.plot));
+        }
+    }
+
+    #[test]
+    fn what_a_rebuild_left_standing_is_taken_down_by_the_next() {
+        let g = terrain(1, 14, 0, 0);
+        let placed = |j: &Job| -> HashSet<(i32, i32, i32)> {
+            j.ops
+                .iter()
+                .filter(|o| matches!(o.work, Work::Place { .. }))
+                .map(|o| o.at)
+                .collect()
+        };
+        for seed in 0..10 {
+            let mut v = Village::default();
+            let first = v.plan(&g, (-9, 39), 0, seed, 16).unwrap();
+            v.finished(first.plot);
+            let rebuild = |v: &mut Village| loop {
+                let job = v.plan(&g, (-9, 39), 0, seed + 1, 16).unwrap();
+                v.finished(job.plot);
+                if job.plot == first.plot {
+                    break job;
+                }
+            };
+            // the second is given no block before the third takes its place
+            rebuild(&mut v);
+            let third = rebuild(&mut v);
+            let dug: HashSet<_> = third
+                .ops
+                .iter()
+                .filter(|o| matches!(o.work, Work::Dig { .. }))
+                .map(|o| o.at)
+                .collect();
+            let left: Vec<_> = placed(&first).difference(&dug).copied().collect();
+            assert!(left.is_empty(), "seed {seed}: left in no list {left:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_another_takes_the_place_of_is_not_placed_first() {
+        let place = |block| Op {
+            at: (0, 71, 0),
+            work: Work::Place {
+                block,
+                face: Face::Up,
+            },
+            stand: (0, 1),
+        };
+        let job = Job {
+            plot: 0,
+            kind: Kind::Flag,
+            rect: Rect {
+                x0: 0,
+                z0: 0,
+                x1: 0,
+                z1: 0,
+            },
+            ops: vec![place(Block::SnowLayer), place(Block::Cobblestone)],
+        };
+        assert!(job.done(0, None));
+        assert!(!job.done(1, None));
+    }
+
     #[test]
     fn an_op_is_done_when_its_block_or_a_later_one_is_there() {
         let at = (0, 71, 0);
@@ -1676,7 +1805,9 @@ mod tests {
         // the old farmland is dug, though something is there; air is what a dig leaves
         assert!(!job.done(0, Some("farmland")));
         assert!(job.done(0, None) && job.done(2, None));
-        assert!(!job.done(1, None) && !job.done(3, None));
+        assert!(!job.done(3, None));
+        // the ground is not put back where the new build goes
+        assert!(job.done(1, None));
         assert!(job.done(1, Some("grass_block")));
         assert!(!job.done(2, Some("grass_block")));
         // a second pass over a finished job does nothing: the gravel is not dug up again

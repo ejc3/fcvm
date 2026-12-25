@@ -77,6 +77,8 @@ pub enum Step {
     Break((i32, i32, i32)),
     /// The job is over: its lot may be taken down later.
     Finish(u32),
+    /// The bot cannot get to the site: the job is over.
+    GiveUp(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +161,7 @@ impl Builder {
                 self.unreached += 1;
                 if self.unreached >= GIVE_UP {
                     self.doing.at = self.doing.job.ops.len();
-                    return Step::Finish(self.doing.job.plot);
+                    return Step::GiveUp(self.doing.job.plot);
                 }
                 return Step::Halt;
             }
@@ -291,10 +293,19 @@ impl Plans {
         now: u64,
     ) -> Option<Doing> {
         let seen = (stamp(grid), self.village.counts());
+        // A build started or finished is searched for at once. A map that stays the same is
+        // tried again after the longest wait: another seed may find room.
         if let Some(m) = self.miss
-            && (m.seen == seen || now < m.at + m.wait)
+            && m.seen.1 == seen.1
         {
-            return None;
+            let wait = if m.seen.0 == seen.0 {
+                MISS_MAX_MS
+            } else {
+                m.wait
+            };
+            if now < m.at + wait {
+                return None;
+            }
         }
         let job = self.village.plan(grid, from, n, seed, reach);
         self.miss = job.is_none().then(|| Miss {
@@ -370,7 +381,7 @@ mod tests {
             if step != Step::Wait {
                 seen.push(step);
             }
-            if matches!(step, Step::Finish(_)) {
+            if matches!(step, Step::Finish(_) | Step::GiveUp(_)) {
                 return (Some(now), seen);
             }
         }
@@ -398,7 +409,7 @@ mod tests {
             seen.first()
         );
         assert!(over.is_some_and(|t| t < 60_000), "{over:?}");
-        assert_eq!(seen.last(), Some(&Step::Finish(7)));
+        assert_eq!(seen.last(), Some(&Step::GiveUp(7)));
     }
 
     #[test]
@@ -543,10 +554,29 @@ mod tests {
     }
 
     #[test]
+    fn a_build_finished_is_searched_for_at_once() {
+        let g = flat(16, "grass");
+        let mut plans = Plans::new(3);
+        let mut held = Vec::new();
+        // fill the map, leaving every build unfinished
+        let mut now = 0;
+        while let Some(d) = plans.next_job(&g, (8, 8), 0, now, false, 16, now) {
+            held.push(d.job.plot);
+            now += 100_000;
+        }
+        plans.village.finished(held[0]);
+        assert!(
+            plans
+                .next_job(&g, (8, 8), 1, 7, false, 16, now + 1)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn a_search_that_found_nothing_is_not_made_again_until_something_changed() {
         let mut sea = flat(64, "water");
         let mut plans = Plans::new(3);
-        for t in 0..100 {
+        for t in 0..50 {
             assert!(
                 plans
                     .next_job(&sea, (32, 32), 0, t, false, 64, t * 1_000)
@@ -554,6 +584,13 @@ mod tests {
             );
         }
         assert_eq!(plans.village.searches, 1);
+        // and once the longest wait is over, since another seed may find room
+        assert!(
+            plans
+                .next_job(&sea, (32, 32), 0, 1, false, 64, 61_000)
+                .is_none()
+        );
+        assert_eq!(plans.village.searches, 2);
         // a map that keeps changing: further and further apart
         for t in 100..220 {
             sea.cells[t as usize] = Cell::new(palette::index("sand"), 70);
@@ -563,7 +600,7 @@ mod tests {
                     .is_none()
             );
         }
-        let again = plans.village.searches - 1;
+        let again = plans.village.searches - 2;
         assert!(
             (2..=8).contains(&again),
             "{again} searches in two minutes of change"

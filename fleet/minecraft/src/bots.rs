@@ -751,9 +751,13 @@ fn fly(
                     bot.look_at(at.center());
                     bot.start_mining(at);
                 }
-                Step::Finish(plot) => {
+                step @ (Step::Finish(plot) | Step::GiveUp(plot)) => {
                     halt(bot);
-                    plans.village.finished(plot);
+                    if matches!(step, Step::GiveUp(_)) {
+                        plans.village.given_up(plot);
+                    } else {
+                        plans.village.finished(plot);
+                    }
                     *p = Pilot::Idle {
                         until: now + rng.random_range(500..2_500),
                         near: false,
