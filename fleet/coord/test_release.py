@@ -6193,6 +6193,34 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(detail["meanPerS"], 1100)
         self.assertIn({"type": "mode", "mode": "ping"}, host.sent)
 
+    def test_the_rate_probe_puts_the_board_back_as_it_found_it(self):
+        # The board is shared: a probe that left it in Ping would leave every viewer there.
+        show = b"FSTR" + bytes([1, 1, 2, 0]) + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 1) + bytes(40 * 25 * 4)
+        back = [{"type": "mode", "mode": "show"}, {"type": "scene", "scene_id": 1}]
+        for per_second, passes in ((1100, True), (20, False)):
+            frames = self.stream(per_second)
+            frames[0] = (2, show)
+
+            class Host:
+                def __init__(self):
+                    self.frames, self.sent = list(frames), []
+                def send(self, message):
+                    self.sent.append(message)
+                def message(self, deadline):
+                    if not self.frames:
+                        raise TimeoutError()
+                    return self.frames.pop(0)
+
+            host = Host()
+            prove = lambda: smoke.prove_starts_rate(host, time.monotonic() + 60,
+                                                    smoke.Probe("starts", "starts-host", "v4"),
+                                                    warm=self.WARM, seconds=self.WINDOW)
+            if passes:
+                prove()
+            else:
+                self.assertRaises(AssertionError, prove)
+            self.assertEqual(host.sent[-2:], back, "passes: %s" % passes)
+
     def test_ready_times_come_from_the_window_only(self):
         # A slow second in the warm-up does not show; two slow seconds of five in the window set p90.
         detail, _, error = self.prove(self.stream(1100, ready={1: 90_000}))

@@ -1349,14 +1349,34 @@ STARTS_LEAST_PER_SECOND = 1000
 STARTS_RATE_HANG_SECONDS = STARTS_WARM_SECONDS + STARTS_WINDOW_SECONDS + 120
 
 
+# The modes by their byte in a frame's header (StartsMode in fleet/starts/src/stream.rs).
+STARTS_MODES = ("ping", "remember", "show")
+
+
 def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, seconds=STARTS_WINDOW_SECONDS,
                       least=STARTS_LEAST_PER_SECOND):
     """A Starts socket's rate. The board starts in Show, where only changed tiles start VMs, so the
-    probe selects Ping, the mode the rate is for. Then: its keyframe and a sync round trip, then `seconds` consecutive second
+    probe selects Ping, the mode the rate is for, and puts back the mode and scene it found: the
+    board is everybody's. Then: its keyframe and a sync round trip, then `seconds` consecutive second
     summaries after `warm` of them. The receipts are counted from the tick records themselves, each in
     the second its pong came back (as the server buckets them), and the summaries must say what was
     counted. The mean must reach `least` a second and every start in the window must be verified.
-    Time is the stream's seconds, so a slow runner reads the same stream the same way."""
+    Time is the stream's seconds, so a slow runner reads the same stream the same way. The mode and scene found are put back after:
+    the board is everybody's."""
+    found = []
+    try:
+        return _measure_starts_rate(connection, deadline, probe, warm, seconds, least, found)
+    finally:
+        if found:
+            mode, scene = found[0]
+            # A socket that has gone cannot be told, and its own failure is the one to report.
+            with contextlib.suppress(OSError):
+                connection.send({"type": "mode", "mode": mode})
+                connection.send({"type": "scene", "scene_id": scene})
+
+
+def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, found):
+    """`prove_starts_rate`'s reading of the socket; `found` takes the board it found."""
     probe.step = "starts keyframe"
     saw_keyframe = saw_sync = False
     counted, unverified, ready = {}, {}, {}
@@ -1379,10 +1399,13 @@ def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, sec
         if frame_type == 1:  # FRAME_KEYFRAME
             if len(payload) < 32:
                 raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
-            cols, rows, lcount, _scene = struct.unpack_from("<HHHH", payload, 24)
+            cols, rows, lcount, scene = struct.unpack_from("<HHHH", payload, 24)
             if cols == 0 or rows == 0 or len(payload) != 32 + cols * rows * 4 + lcount * 32:
                 raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
+            if payload[6] >= len(STARTS_MODES):
+                raise InvalidViewerPayload("the starts stream keyframe names no mode")
             if not saw_keyframe:
+                found.append((STARTS_MODES[payload[6]], scene))
                 saw_keyframe = True
                 connection.send({"type": "mode", "mode": "ping"})
                 connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
