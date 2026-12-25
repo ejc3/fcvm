@@ -319,39 +319,80 @@ pub fn rps_mask(cpus: usize) -> String {
 /// A kernel without RPS has no `rps_cpus`; the VM still works, with its egress on the
 /// event-loop thread, so a failure is logged and not returned.
 pub async fn spread_tap_receive(ns_name: &str, tap_name: &str) {
+    let tap = tap_name.to_string();
+    let spread = super::namespace::within_namespace(ns_name, move || {
+        spread_tap_receive_here(&tap);
+        Ok(())
+    });
+    if let Err(e) = spread.await {
+        warn!(namespace = %ns_name, tap = %tap_name, error = %format!("{e:#}"), "could not set RPS on the TAP");
+    }
+}
+
+/// [`spread_tap_receive`] for a TAP of the calling thread's network namespace.
+pub(super) fn spread_tap_receive_here(tap_name: &str) {
     // SAFETY: sysconf has no preconditions.
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
     let mask = rps_mask(usize::try_from(cpus).unwrap_or(1));
-    let path = format!("/sys/class/net/{tap_name}/queues/rx-0/rps_cpus");
-    match exec_in_namespace(
-        ns_name,
-        &[
-            "sh",
-            "-c",
-            "printf '%s\\n' \"$1\" > \"$2\"",
-            "sh",
-            &mask,
-            &path,
-        ],
-    )
-    .await
-    {
-        Ok(o) if o.status.success() => {
-            debug!(namespace = %ns_name, tap = %tap_name, %mask, "RPS on the TAP's receive queue");
-        }
-        Ok(o) => warn!(
-            namespace = %ns_name,
-            tap = %tap_name,
-            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
-            "could not set RPS on the TAP; its egress stays on the VMM's event-loop thread"
-        ),
+    match write_net_sysfs(&format!("{tap_name}/queues/rx-0/rps_cpus"), &mask) {
+        Ok(()) => debug!(tap = %tap_name, %mask, "RPS on the TAP's receive queue"),
         Err(e) => warn!(
-            namespace = %ns_name,
             tap = %tap_name,
             error = %e,
             "could not set RPS on the TAP; its egress stays on the VMM's event-loop thread"
         ),
     }
+}
+
+/// Write `value` to `path` below `/sys/class/net` of the calling thread's network namespace.
+///
+/// The `/sys` that is mounted shows the namespace it was mounted in, so this makes a sysfs of
+/// the thread's own namespace and writes through its descriptor. It is attached nowhere and
+/// goes with the descriptor, so no mount namespace is needed (`ip netns exec` makes one).
+fn write_net_sysfs(path: &str, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    const FSOPEN_CLOEXEC: libc::c_uint = 1;
+    const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+    const FSMOUNT_CLOEXEC: libc::c_uint = 1;
+    let owned = |fd: libc::c_long| {
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the call returned a new descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    };
+    // SAFETY: the name is a NUL-terminated literal.
+    let context =
+        owned(unsafe { libc::syscall(libc::SYS_fsopen, c"sysfs".as_ptr(), FSOPEN_CLOEXEC) })?;
+    // SAFETY: this command takes no key and no value.
+    let created = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            context.as_raw_fd(),
+            FSCONFIG_CMD_CREATE,
+            std::ptr::null::<libc::c_char>(),
+            std::ptr::null::<libc::c_void>(),
+            0,
+        )
+    };
+    if created != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: every argument is a value.
+    let sysfs = owned(unsafe {
+        libc::syscall(libc::SYS_fsmount, context.as_raw_fd(), FSMOUNT_CLOEXEC, 0)
+    })?;
+    let path = std::ffi::CString::new(format!("class/net/{path}"))?;
+    // SAFETY: the path is NUL-terminated and outlives the call.
+    let file = owned(libc::c_long::from(unsafe {
+        libc::openat(
+            sysfs.as_raw_fd(),
+            path.as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        )
+    }))?;
+    std::fs::File::from(file).write_all(value.as_bytes())
 }
 
 /// Connects TAP device to veth interface via bridge inside namespace
@@ -823,23 +864,17 @@ pub async fn delete_host_route_to_guest(guest_ip: &str, veth_inner_ip: &str) -> 
 pub async fn delete_veth_pair(host_veth: &str) -> Result<()> {
     debug!(veth = %host_veth, "deleting veth pair");
 
-    let output = crate::utils::helper_command("ip")
-        .args(["link", "del", host_veth])
-        .output()
+    let name = host_veth.to_string();
+    let deleted = tokio::task::spawn_blocking(move || super::rtnl::Rtnl::open()?.del_link(&name))
         .await
-        .context("deleting veth pair")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Ignore "Cannot find device" - already deleted
-        if stderr.contains("Cannot find device") {
+        .context("joining the veth deletion")?;
+    match deleted {
+        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
             warn!(veth = %host_veth, "veth already deleted");
-            return Ok(());
+            Ok(())
         }
-        anyhow::bail!("failed to delete veth {}: {}", host_veth, stderr);
+        deleted => deleted.with_context(|| format!("deleting veth {host_veth}")),
     }
-
-    Ok(())
 }
 
 /// The FORWARD rule `prepare_host_veth` adds for `veth_name`, as the record that lets a
@@ -1116,6 +1151,60 @@ mod tests {
 
         // Cleanup
         delete_veth_pair(host_veth).await.unwrap();
+        delete_namespace(ns_name).await.unwrap();
+    }
+
+    /// What a routed VM leaves on the host is gone when its removal returns: the veth with the
+    /// route to the VM through it, the proxy entry, and the namespace's name. Each removal
+    /// says so when there is nothing to remove.
+    #[tokio::test]
+    async fn a_removed_veth_takes_its_route_and_a_proxy_entry_goes_by_its_address() {
+        use crate::network::rtnl::{link_index, Rtnl};
+        let (ns_name, host_veth) = ("fcvm-test-rm", "veth-rm-host");
+        let address: std::net::Ipv6Addr = "2001:db8:51ee::7".parse().unwrap();
+        let _ = delete_veth_pair(host_veth).await;
+        let _ = delete_namespace(ns_name).await;
+        assert_eq!(
+            create_namespace(ns_name).await.unwrap(),
+            NamespaceCreation::Created
+        );
+        create_veth_pair(host_veth, "veth-rm-ns", ns_name)
+            .await
+            .unwrap();
+        let ip = |args: &str| {
+            let out = std::process::Command::new("ip")
+                .args(args.split(' '))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "ip {args}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        ip(&format!("link set {host_veth} up"));
+        ip(&format!("-6 route add {address}/128 dev {host_veth}"));
+        let lo = link_index("lo").unwrap();
+        let mut rtnl = Rtnl::open().unwrap();
+        rtnl.add_proxy_neighbour6(lo, address).unwrap();
+        let entries = || ip("-6 neigh show proxy").contains(&address.to_string());
+        assert!(entries());
+
+        rtnl.del_proxy_neighbour6(lo, address).unwrap();
+        assert!(!entries());
+        let again = rtnl.del_proxy_neighbour6(lo, address).unwrap_err();
+        assert_eq!(again.raw_os_error(), Some(libc::ENOENT));
+
+        delete_veth_pair(host_veth).await.unwrap();
+        assert_eq!(ip(&format!("-6 route show {address}/128")), "");
+        assert_eq!(
+            link_index(host_veth).unwrap_err().raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        let again = rtnl.del_link(host_veth).unwrap_err();
+        assert_eq!(again.raw_os_error(), Some(libc::ENODEV));
+
+        let path = crate::network::namespace::namespace_path(ns_name);
+        assert!(path.exists());
+        delete_namespace(ns_name).await.unwrap();
+        assert!(!path.exists());
         delete_namespace(ns_name).await.unwrap();
     }
 

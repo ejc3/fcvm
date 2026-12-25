@@ -520,6 +520,10 @@ pub struct SnapshotCreate {
     /// through the userfaultfd. Only a build whose version says `save-base` takes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_mem_file_path: Option<String>,
+    /// `false`: do not flush the snapshot's files, for one that does not outlive a reboot. The
+    /// VMM flushes them when it is not told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_snapshot_files: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

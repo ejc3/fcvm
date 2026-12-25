@@ -1908,6 +1908,17 @@ async fn stop_ordered(orders: &mut watch::Receiver<Option<RendersOrder>>) -> &'s
     }
 }
 
+/// Refuse to run pages mode, or a part of it, as root (the effective uid). Its frame
+/// process answers the internet, and nothing of the mode needs root: the renders image runs
+/// it as its build user.
+pub fn refuse_root() -> Result<()> {
+    anyhow::ensure!(
+        !nix::unistd::geteuid().is_root(),
+        "pages mode does not run as root: run it as an unprivileged user, as fleet/ami/renders/fcvm-fleet-renders-agent.service does"
+    );
+    Ok(())
+}
+
 /// `fcvm fleet renders-bench`: one session, ordered to run with the overlay its arguments
 /// give, until a signal or `--seconds`.
 pub async fn bench(args: FleetRendersBenchArgs) -> Result<()> {
@@ -1962,6 +1973,7 @@ pub async fn session(
     signals: Signals,
     bounds: Option<Bounds>,
 ) -> Result<(Result<()>, reap::Reaped)> {
+    refuse_root()?;
     let status = Status {
         path: args.status_file.clone(),
         hold_at: args.hold_at.clone(),

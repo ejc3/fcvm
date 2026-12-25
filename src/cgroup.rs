@@ -479,12 +479,24 @@ impl VmScope {
     }
 
     /// Move back to the cgroup this process came from and remove the scope. A scope that
-    /// still holds a process, or whose origin is gone, stays for the next sweep.
+    /// still holds a process, or whose origin is gone, stays for the next sweep. A move
+    /// [`start_leaving`] began is waited for and not repeated.
     pub fn leave(self) {
+        let started = LEAVING.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.leave_after(started);
+    }
+
+    fn leave_after(self, started: Option<Leaving>) {
         let Some(origin) = &self.origin else {
             return;
         };
-        if let Err(e) = write_interface(&origin.join("cgroup.procs"), &self.pid.to_string()) {
+        let moved = match started {
+            Some(moving) => moving
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("the move panicked"))),
+            None => write_interface(&origin.join("cgroup.procs"), &self.pid.to_string()),
+        };
+        if let Err(e) = moved {
             debug!(
                 origin = %origin.display(), scope = %self.path.display(), error = %e,
                 "could not move back to the cgroup fcvm started in; the next sweep removes the scope"
@@ -858,6 +870,36 @@ static ORIGIN_PROCS: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLoc
 /// process leaves it moves itself there (`crate::storage::cleaner`'s helper).
 pub fn origin_procs() -> Option<&'static std::ffi::CStr> {
     ORIGIN_PROCS.get().map(|path| path.as_c_str())
+}
+
+/// A move of this process back to the cgroup it came from, on a thread of its own.
+type Leaving = std::thread::JoinHandle<io::Result<()>>;
+
+/// The move [`start_leaving`] began, for [`VmScope::leave`] to wait for.
+static LEAVING: std::sync::Mutex<Option<Leaving>> = std::sync::Mutex::new(None);
+
+/// Begin the move out of this process's VM scope, for a command that will not start another VM:
+/// it is called as the VM's teardown starts, so the two run side by side. The kernel takes about
+/// 10 ms to move a process (it waits for an RCU grace period), and whoever stopped the VM waits
+/// for this process to exit. Without a scope, or when the thread cannot start, nothing happens
+/// here and [`VmScope::leave`] does the whole of it.
+pub fn start_leaving() {
+    let Some(procs) = origin_procs() else {
+        return;
+    };
+    let procs: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(procs.to_bytes());
+    let mut leaving = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if leaving.is_none() {
+        *leaving = move_back(PathBuf::from(procs), std::process::id())
+            .inspect_err(|error| debug!(%error, "no thread to leave the VM's cgroup on"))
+            .ok();
+    }
+}
+
+fn move_back(procs: PathBuf, pid: u32) -> io::Result<Leaving> {
+    std::thread::Builder::new()
+        .name("fcvm-cg-leave".to_string())
+        .spawn(move || write_interface(&procs, &pid.to_string()))
 }
 
 /// The cgroup2 path of this process, from `/proc/self/cgroup` (`0::<path>`).
@@ -1922,6 +1964,40 @@ mod tests {
             std::fs::read_to_string(h.root.join("user.slice/cgroup.procs")).unwrap(),
             "4242"
         );
+    }
+
+    /// A move begun with the teardown is the one `leave` waits for: the scope goes, and
+    /// nothing is written a second time.
+    #[test]
+    fn leaving_waits_for_the_move_the_teardown_began() {
+        let (_dir, h) = fake_root(true);
+        for origin in ["user.slice", "begun.slice"] {
+            std::fs::create_dir(h.root.join(origin)).unwrap();
+            std::fs::write(h.root.join(origin).join("cgroup.procs"), "").unwrap();
+        }
+        let procs = |origin: &str| h.root.join(origin).join("cgroup.procs");
+        let scope = enter(
+            &h,
+            &default_placement(),
+            4242,
+            77,
+            Some(Path::new("/user.slice")),
+            false,
+            &nobody,
+        )
+        .unwrap();
+        let path = scope.path().to_path_buf();
+        for file in std::fs::read_dir(&path).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        // Another file than the scope's origin, so a second write would show.
+        scope.leave_after(Some(move_back(procs("begun.slice"), 4242).unwrap()));
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(procs("begun.slice")).unwrap(),
+            "4242"
+        );
+        assert_eq!(std::fs::read_to_string(procs("user.slice")).unwrap(), "");
     }
 
     #[test]

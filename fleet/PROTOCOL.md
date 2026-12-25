@@ -1245,7 +1245,9 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   run, and launch, for up to 130 s of them). A list or terminate that
   fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
   `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
-  forgotten every start resumes the work. The spend meter prices those regions too; one it
+  forgotten every start resumes the work. A region whose lists always fail therefore stays
+  degraded, since a host may still run there: a coordinator keeps its EC2 permissions in a
+  region until it has logged `no host left in the region`. The spend meter prices those regions too; one it
   cannot list marks `spend` degraded and keeps its last charge, but does not charge the launch
   cap. A region is known only once a coordinator that stores regions has run with its
   templates.
@@ -2171,7 +2173,8 @@ stops the module at its start with the file and the user named (`withheld` in th
 The images are under the module's run directory and the process is in the module's harness cgroup,
 so the module's reaper removes both however the module ends.
 
-Running as an unprivileged user (a renders host's agent runs as `ubuntu`): the agent writes the
+Pages mode runs as an unprivileged user (a renders host's agent runs as `ubuntu`), and the agent
+with `--renders`, `renders-bench` and `renders-frames` each refuse to start as root. The agent writes the
 certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (the unit's
 `RuntimeDirectory=`), mode 0600 as its user, which the frame process (the same user) reads. The
 IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the
@@ -2623,7 +2626,7 @@ cpuset of that many host CPUs; absent means false). `kind` is one of:
 | `caught` | `round`, `seq`, `colour`, `counter`, `chain`, `hold_us`, `ring`, `ready_margin_ms`, `mono_us` | it caught the ball. `ring` is the agent's count when it read the catch, `{"cpus_in_use", "cpus_peak" (the most since the catch before), "asleep", "lead", "slowest_wake_ms", "slots": [{"player", "phase"}], "cpu_usec" (the cpuset's `usage_usec`, absent when not confined)}`; `ready_margin_ms` is how long before the throw to it began the catcher was ready, absent for a round's first catch and when the catch was read before the end of the catcher's wake. Both are absent from an agent without an allotment. `mono_us` is when the agent read the report on its monotonic clock, in microseconds since the agent started (`at` is its wall clock, which can step); laps are timed by it, and an agent built before it sends none. `hold_us` is the hold it will keep, in microseconds, after any pace cap; absent from a player built before it, and the coordinator then computes the hold as those players do (a tenth off per lap in whole milliseconds) |
 | `threw` | `round`, `seq` (the ball's new seq), `to`, `attempts`, `wait_ms`, `send_ms` | the next player accepted the ball |
 | `dropped` | `round`, `seq`, `to`, `attempts`, `reason`, `catcher_phase`, `catcher_phase_ms`, `catcher_cpu_wait_ms`, `catcher_late_ms` | nothing accepted the ball within its flight window; `catcher_phase` is what the agent was doing with `to`. `catcher_cpu_wait_ms`, when present, is how long `to`'s wake has waited for a free CPU (it is still `asleep`) or waited before it started (`waking`, `awake`). `catcher_late_ms`, present when `to` is `awake` by the time the drop is read, is how long after the end of the thrower's flight window it was ready (0: between the thrower's last try and that end) |
-| `slept` | `sleep_ms`, `stages`, `written_mib` | its snapshot is written and its fcvm has exited. `stages` splits `sleep_ms` into the agent's steps, `ask_ms` (telling the player its round is over), `create_ms` (`fcvm snapshot create --stop`) and `reap_ms` (waiting for the player's fcvm to exit), and splits `create_ms` with fcvm's own: `stage_ms` (the new generation's directory and memory file), `prepare_ms`, `pause_ms`, `save_ms`, `disk_ms`, `publish_ms` (installing it and removing the old one) and `stop_ms` |
+| `slept` | `sleep_ms`, `stages`, `written_mib` | its snapshot is written and its fcvm has exited. `stages` splits `sleep_ms` into the agent's steps, `ask_ms` (telling the player its round is over), `create_ms` (`fcvm snapshot create --stop`) and `reap_ms` (waiting for the player's fcvm to exit), and splits `create_ms` with fcvm's own: `stage_ms` (the new generation's directory and memory file), `prepare_ms`, `pause_ms`, `save_ms`, `disk_ms`, `memory_ms` (the VM's own pages, written over the last memory file; 0 when `save_ms` wrote a whole one), `publish_ms` (installing it and removing the old one) and `stop_ms` |
 | `waking` | `cpu_wait_ms` | its restore started; `cpu_wait_ms`, when present, is how long it waited for a free CPU first |
 | `woke` | `wake_ms`, `stages` (`restore_ms`, `ack_ms`, `listen_ms`), `ready_margin_ms` | its ball port accepts again; `ready_margin_ms` as a catch's, when the player's catch was read before this |
 | `listening` | `round`, `seq`, `after_ms` | the catcher of a dropped ball accepted, `after_ms` after the drop |
