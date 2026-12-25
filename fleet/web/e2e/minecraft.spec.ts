@@ -1359,6 +1359,27 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     await expect.poll(async () => (await sweep()).opened).toBeGreaterThan(hidden.opened);
   });
 
+  test("eight servers are read at once while none of them answers, and the rest as they do", async ({ page }) => {
+    let go = () => {};
+    const gate = new Promise<void>((done) => (go = done));
+    await page.routeWebSocket(/\/view$/, async (ws) => {
+      const early: (string | Buffer)[] = [];
+      let up: ReturnType<typeof ws.connectToServer> | null = null;
+      ws.onMessage((m) => (up ? up.send(m) : void early.push(m)));
+      await gate;
+      up = ws.connectToServer();
+      up.onMessage((m) => ws.send(m));
+      for (const m of early) up.send(m);
+    });
+    await openField(page, 512);
+    const sweep = () => page.evaluate(() => window.__minecraft!.sweep()!);
+    await expect.poll(async () => (await sweep()).mostOpen, { timeout: 20_000 }).toBe(8);
+    expect((await sweep()).read).toBe(0);
+    go();
+    await expect.poll(async () => (await sweep()).read, { timeout: 30_000 }).toBeGreaterThan(40);
+    expect((await sweep()).mostOpen).toBe(8);
+  });
+
   test("a tile whose world is on its way shows its server's square until the 3D view is there", async ({ page }) => {
     // hold every view socket of the server picked below back until the test lets it go
     let go = () => {};
