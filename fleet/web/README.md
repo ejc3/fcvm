@@ -12,11 +12,11 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 |---|---|---|
 | Wall | `/` | one image tiled across every GPU, fcvm on the left and AWS (EC2, and Lambda tiles when the fleet has them) on the right, and the race when every GPU restarts |
 | Phones | `/?mode=phones` | Android phones in GPU VMs, as one picture or apart in bezels, one of them borrowable |
+| Starts | `/?mode=starts` | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
 | Potato | `/?mode=potato` | the hot potato game: a ring of CPU-only VMs that sleep and wake as the ball passes |
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |
 | Pages | `/?mode=pages` | "One VM per page": the same pages rendered by fcvm and by Kitesurf, side by side |
-| Starts | `/?mode=starts` | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
 
 `/boot-race` is separate: a static page of one recorded campaign from `bench/boot-race`
 (`app/boot-race/summary.json`), checked when the page is built (`core/boot-race.ts`).
@@ -195,8 +195,9 @@ last drop; and the Faster and Restart buttons. Mock: `FLEET_MOCK_POTATO_PLAYERS=
 
 **Pages** (PROTOCOL.md, "Pages mode"; ARCHITECTURE.md, "Pages mode" and "The page"). One tile
 per page per side, fcvm on the left and Kitesurf on the right, each with the page's latest
-screenshot, the meter, the count and a strip of one mark per render; the centre's figures
-from the host's report; a text and a transform viewers put on every page; each half's Setup
+screenshot, how long its last render took, the count and a strip of one mark per render; a
+press on a tile zooms in on it (a dialog with the picture at full size, that VM's times and
+the other side's time for the page); the centre's figures from the host's report; a text and a transform viewers put on every page; each half's Setup
 list; and under the wall the recorded campaign's table (`core/renders-reference.gen.ts`). The
 roster, the frame socket's names (`state.renders.frame_url` and `frame_url_v4`), `draining`
 and the last report come from `/live`. The page connects to the renders host's frame socket by
