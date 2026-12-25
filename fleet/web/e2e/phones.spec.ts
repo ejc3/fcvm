@@ -356,7 +356,11 @@ test("a phone taken over is given back from the top of its panel, in view howeve
   await expect(back).toBeInViewport({ ratio: 1 });
   await page.getByTestId("phone-restore-total").scrollIntoViewIfNeeded();
   await expect(back).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("phone-countdown")).toBeInViewport({ ratio: 1 });
   await expect(page.getByTestId("phone-back")).toBeInViewport({ ratio: 1 });
+  // the two buttons share a row
+  const [give, leave] = [(await back.boundingBox())!, (await page.getByTestId("phone-back").boundingBox())!];
+  expect(Math.abs(give.y - leave.y)).toBeLessThan(4);
   if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/phone-back-${page.viewportSize()!.width}.png` });
   await back.click();
   await expect.poll(async () => (await mockPhones()).tiles[2]!.borrowed).toBeNull();

@@ -47,7 +47,9 @@
 
 /* It ends above the page's caption, which keeps its whole line. */
 .phone-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 72px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
-.phone-sheet-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 10px 4px; }
+.phone-sheet-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 4px; }
+/* The time left has a line of its own under the button that gives the phone back: the three do not fit in one. */
+.phone-sheet-head .total { flex: 1 0 100%; font: 600 14px var(--mono); color: var(--fcvm); text-align: right; }
 .phone-sheet-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 10px; }
 .phone-sheet .card { background: rgba(255, 255, 255, 0.035); border-color: rgba(255, 255, 255, 0.08); padding: 10px 12px; gap: 8px; }
 .phone-sheet .card h1 { font: 600 22px var(--mono); color: var(--fcvm); }
