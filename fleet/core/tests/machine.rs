@@ -79,7 +79,8 @@ fn a_report_reaches_a_page_with_its_modes_and_the_gpus_use() {
     let r = h.reading.as_ref().unwrap();
     assert_eq!(
         (r.at, r.cpu_pct, r.gpu_pct),
-        (T + 3, Some(12.5), Some(61.0))
+        // 61% on one of the host's two GPUs.
+        (T + 3, Some(12.5), Some(31.0))
     );
     assert_eq!(h.key, fleet_core::minecraft::host_key(HOST));
 }
@@ -213,10 +214,63 @@ fn modes_are_listed_per_host_for_starts_and_pages() {
             .map(|(host, _)| host)
             .collect::<Vec<_>>()
     };
-    // The GPU host stands in until the Starts host serves, and no longer.
+    // The GPU host stands in until the Starts host serves. It is still listed after that, and
+    // a page that cannot reach the Starts host is served by it.
     assert_eq!(starts(&s), ["g1"]);
     s = serving(&s, T, "s1");
-    assert_eq!(starts(&s), ["s1"]);
+    assert_eq!(starts(&s), ["g1", "s1"]);
+    let listed = serde_json::to_value(view(&s)).unwrap()["starts"]["hosts"].clone();
+    for h in listed.as_array().unwrap() {
+        let name = h["host"].as_str().unwrap();
+        assert_eq!(h["key"], fleet_core::minecraft::host_key(name), "{listed}");
+    }
     let p = placement(&s, T);
     assert_eq!(p["s1"].modes[0].vms, None);
+}
+
+/// Two slots on one GPU are one GPU in the host's mean.
+#[test]
+fn a_gpu_with_two_slots_counts_once() {
+    let mut s = wall_state();
+    let keys: Vec<_> = s.fleet.slots.keys().cloned().collect();
+    let ids: Vec<String> = keys.iter().map(|k| s.fleet.slots[k].id.clone()).collect();
+    let shared = s.fleet.slots[&keys[0]].gpu.clone();
+    s.fleet.slots.get_mut(&keys[1]).unwrap().gpu = shared;
+    let generation = s.fleet.slots[&keys[1]].generation;
+    s = apply(
+        s,
+        &agent(
+            T + 4,
+            HOST,
+            json!({"type": "slot", "id": ids[1], "phase": "running", "generation": generation}),
+        ),
+    );
+    s = apply(
+        s,
+        &agent(
+            T + 5,
+            HOST,
+            json!({"type": "health", "id": ids[1], "fps": 30.0, "gpu": {"util_pct": 61.0}}),
+        ),
+    );
+    assert_eq!(placement(&s, T + 6)[HOST].gpu_pct, Some(31.0));
+}
+
+/// A reconnect does not take the host's line off the page until the next report: the last one
+/// is kept, whether the old connection is replaced or has closed first, and its reading ages
+/// out as before.
+#[test]
+fn a_host_that_reconnects_keeps_its_last_report() {
+    let none = Default::default();
+    let mut replaced = board(T);
+    replaced.claim(HOST, 2);
+    assert!(replaced.hosts(&none, T + 1)[0].reading.is_some());
+    let later = replaced.hosts(&none, T + EXPIRE_MS + 1);
+    assert_eq!((later[0].cpus, &later[0].reading), (Some(96), &None));
+
+    let mut closed = board(T);
+    closed.forget(HOST, 1);
+    assert!(closed.hosts(&none, T + 1).is_empty());
+    closed.claim(HOST, 2);
+    assert_eq!(closed.hosts(&none, T + 1)[0].cpus, Some(96));
 }

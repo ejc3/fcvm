@@ -1110,6 +1110,7 @@
       "hosts": [
         {
           "host": "g1",
+          "key": "0707b53f1215",
           "kind": "gpu",
           "url": "wss://starts-g1-aaaa1111.tiles.example.test/starts/v1",
           "v4_url": "wss://starts-g1-aaaa1111-v4.tiles.example.test/starts/v1"

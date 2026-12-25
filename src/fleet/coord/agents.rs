@@ -334,7 +334,6 @@ where
     handle
         .minecraft_status
         .claim(&host_name, conn, minecraft_servers);
-    handle.machines.claim(&host_name, conn);
     let result = loop {
         match reader.next::<AgentMsg>().await {
             // A host's Minecraft status rows go straight to the pages that asked: they are no

@@ -153,11 +153,13 @@ function otherHardware(tiles: readonly Tile[]): string[] {
 }
 
 /** What the page shows of the machines that run `mode`; null when the fleet has told it of none. */
-export function machineView(input: { machines: MachinesState; mode: MachineMode; tiles?: readonly Tile[]; now: number }): MachineView | null {
+export function machineView(input: { machines: MachinesState; mode: MachineMode; serving?: string; tiles?: readonly Tile[]; now: number }): MachineView | null {
   const { machines, mode, now } = input;
   const rows: MachineRow[] = [];
   for (const h of machines.hosts) {
     if (!h.modes.some((m) => m.mode === mode)) continue;
+    // The key of the host that serves this page's board: that machine and no other.
+    if (input.serving !== undefined && h.key !== input.serving) continue;
     const name = machineName(h);
     if (name === null) continue;
     rows.push(row(h, name, mode, machines.history[h.key], now));

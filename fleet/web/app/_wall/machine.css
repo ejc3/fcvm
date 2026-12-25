@@ -33,4 +33,6 @@
 .machine-host dt { flex: none; color: var(--muted); }
 .machine-host dd { margin: 0; min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .machine-also { font-size: 14px; color: var(--muted); }
+/* The dialog is inside .machine-line, which takes no pointer: the dialog takes it again. */
+.machine-dialog { pointer-events: auto; }
 .machine-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }

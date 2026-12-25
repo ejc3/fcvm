@@ -191,21 +191,26 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
             add(name, "potato", Some(f.potato.players.len() as u32));
         }
     }
-    // Starts runs on the hosts a page tries first: the Starts machine once it serves, and until
-    // then the GPU hosts that stand in for it.
+    // Every host that serves the Starts board: a page may be served by any of them, and names
+    // the one it is served by (the `key` of its entry in `starts.hosts`).
     if let Some(v) = crate::view::starts_view(state) {
-        let first = v.hosts.first().map(|h| h.kind);
-        for h in v.hosts.iter().filter(|h| Some(h.kind) == first) {
+        for h in &v.hosts {
             add(&h.host, "starts", None);
         }
     }
     for name in f.renders.hosts.keys() {
         add(name, "pages", None);
     }
-    // The GPUs' use, from the renderers' and phones' health reports of the last EXPIRE_MS.
-    let mut used: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
+    // Each host's GPUs' use, from the renderers' and phones' health reports of the last
+    // EXPIRE_MS: one value for a GPU, however many slots it has, summed over all the host's
+    // GPUs, so one with no report counts as idle.
+    let mut used: BTreeMap<&str, BTreeMap<&str, (f64, u32)>> = BTreeMap::new();
     for s in f.slots.values().chain(f.phones.values()) {
-        let (Some(host), Some(stats)) = (s.host.as_deref(), s.observed.gpu_stats.as_ref()) else {
+        let (Some(host), Some(gpu), Some(stats)) = (
+            s.host.as_deref(),
+            s.gpu.as_ref(),
+            s.observed.gpu_stats.as_ref(),
+        ) else {
             continue;
         };
         let fresh = stats
@@ -215,14 +220,17 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
         if let Some(pct) = number(stats.get("util_pct").and_then(|v| v.as_f64()), 100.0) {
             if fresh {
                 let e = used.entry(host).or_default();
+                let e = e.entry(gpu.sbdf.as_str()).or_default();
                 e.0 += pct;
                 e.1 += 1;
             }
         }
     }
-    for (host, (sum, n)) in used {
-        if let Some(p) = out.get_mut(host) {
-            p.gpu_pct = Some((sum / f64::from(n)).round());
+    for (host, gpus) in used {
+        let all = f.hosts.get(host).map_or(0, |h| h.gpus.len());
+        if let Some(p) = out.get_mut(host).filter(|_| all > 0) {
+            let sum: f64 = gpus.values().map(|(sum, n)| sum / f64::from(*n)).sum();
+            p.gpu_pct = Some((sum / all as f64).round().min(100.0));
         }
     }
     out
@@ -285,13 +293,18 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct Board {
     hosts: BTreeMap<String, Entry>,
+    /// The last report of each host whose connection closed lately, for when it comes back.
+    gone: BTreeMap<String, (MachineReport, u64)>,
 }
 
 impl Board {
     /// The coordinator accepted connection `conn`'s hello for `host`.
     pub fn claim(&mut self, host: &str, conn: u64) {
-        self.hosts
-            .insert(host.to_string(), Entry { conn, last: None });
+        // The last report stays until the next, so the host's line does not leave the page
+        // while it reconnects. Its reading ages out all the same.
+        let gone = self.gone.remove(host);
+        let last = self.hosts.remove(host).and_then(|e| e.last).or(gone);
+        self.hosts.insert(host.to_string(), Entry { conn, last });
     }
 
     /// A report over connection `conn`, received at `now`. Dropped unless `conn` is the
@@ -309,7 +322,11 @@ impl Board {
     /// Connection `conn` closed.
     pub fn forget(&mut self, host: &str, conn: u64) {
         if self.hosts.get(host).is_some_and(|e| e.conn == conn) {
-            self.hosts.remove(host);
+            if let Some(last) = self.hosts.remove(host).and_then(|e| e.last) {
+                let now = last.1;
+                self.gone.retain(|_, (_, at)| *at + EXPIRE_MS >= now);
+                self.gone.insert(host.to_string(), last);
+            }
         }
     }
 

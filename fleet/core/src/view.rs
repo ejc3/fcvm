@@ -542,6 +542,8 @@ pub struct StartsView {
 #[derive(Debug, Clone, Serialize)]
 pub struct StartsHostView {
     pub host: String,
+    /// `minecraft::host_key` of `host`: the host's `key` in a `machines` message.
+    pub key: String,
     pub kind: StartsHostKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -985,6 +987,7 @@ pub(crate) fn starts_view(state: &State) -> Option<StartsView> {
         let serves = !h.draining && (url.is_some() || v4_url.is_some());
         serves.then(|| StartsHostView {
             host: h.name.clone(),
+            key: crate::minecraft::host_key(&h.name),
             kind,
             url,
             v4_url,

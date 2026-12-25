@@ -914,6 +914,9 @@ impl Actor {
                 }
                 let host = host.clone();
                 tracing::info!(%host, conn, "agent hello");
+                // In this turn, not the connection's task: the reports go to the connection
+                // kept here, whichever of two hellos' tasks runs on first.
+                self.out.machines.claim(&host, conn);
                 self.out.hellos.send(&host);
                 self.agents.insert(
                     conn,
@@ -2941,6 +2944,66 @@ mod store_tests {
         );
         let c = s.claim.expect("the claim with its receipt");
         assert_eq!(c.id, "claim-1");
+    }
+
+    /// The machine reports' connection is claimed in the turn that accepts its hello, so of two
+    /// connections of one host the reports go to the one the actor kept. Claimed by each
+    /// connection's task, the older one could claim after the newer.
+    #[tokio::test]
+    async fn an_accepted_hello_claims_the_hosts_machine_reports() {
+        let machines = machines::Machines::default();
+        let rx = machines.subscribe();
+        let out = Outputs {
+            machines: machines.clone(),
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
+            draining: Default::default(),
+            hellos: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: None,
+            store: None,
+            owned: watch::channel(true).0,
+        };
+        let mut actor = Actor::new(
+            State::new(Config::default(), 0),
+            Keys::default(),
+            out,
+            Box::new(|| 1_000),
+        );
+        for conn in [1, 2] {
+            let msg: AgentMsg = serde_json::from_value(serde_json::json!({
+                "type": "hello", "host": "h1", "arch": "x86_64", "capacity": 0, "gpus": []}))
+            .unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (reply, accepted) = oneshot::channel();
+            actor.handle(Cmd::AgentHello {
+                conn,
+                msg,
+                tx,
+                reply,
+            });
+            assert!(accepted.await.unwrap());
+        }
+        let report = fleet_core::machine::MachineReport {
+            cpus: Some(4),
+            ..Default::default()
+        };
+        machines.publish("h1", 1, report.clone());
+        assert!(
+            !rx.has_changed().unwrap(),
+            "the replaced connection reported"
+        );
+        machines.publish("h1", 2, report);
+        assert!(
+            rx.has_changed().unwrap(),
+            "the live connection was not heard"
+        );
     }
 
     /// Pages mode's host whose frame socket is not serving has no published frame names: a

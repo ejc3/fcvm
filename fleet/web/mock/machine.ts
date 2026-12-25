@@ -13,6 +13,8 @@ export interface MockMachinesInput {
   /** The modes the Arm host runs, with the VMs of each. */
   cpuModes: { mode: string; vms: number | null }[];
   phones: number;
+  /** The keys of the hosts listed as serving Starts (`/mock/starts-hosts`). */
+  startsKeys: string[];
 }
 
 /** A value near `mid` that moves with `step`. */
@@ -50,6 +52,9 @@ export function mockMachines(m: MockMachinesInput): MachinesMsg {
       kernel: "6.18.0-example",
       reading: { at: m.now, cpu_pct: wave(57, 18, m.step), mem_used_mib: 40960 + 256 * (m.step % 16), load1: wave(38, 9, m.step), net_rx_bps: 310_000 + 500 * m.step, net_tx_bps: 5_200_000 + 10_000 * (m.step % 10), gpu_pct: null },
     });
+  }
+  for (const h of hosts) {
+    if (m.startsKeys.includes(h.key) && !h.modes.some((x) => x.mode === "starts")) h.modes.push({ mode: "starts", vms: null });
   }
   return { type: "machines", at: m.now, hosts };
 }

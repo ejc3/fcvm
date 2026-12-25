@@ -638,7 +638,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
 - `fleet.starts_boot` is there only while the Starts host is on its way or up: `since` (Unix ms) when
   the launcher or the agent first said so, and `step`, the furthest one reached: `instance_pending`
   (asked of EC2), `booted` (EC2 says it runs) or `agent_connected` (its agent said hello). It goes when
-  no host is wanted or listed, and when its agent is gone.
+  the host reports its stream, when no host is wanted, when EC2 lists none pending or running, and
+  when its agent is gone.
 - `fleet.starts_machine_rate` is the starts a second the last Starts host said it is set to, kept after
   it goes. Absent until one has said.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
@@ -798,11 +799,12 @@ The page names the hardware each mode runs on and shows how busy it is.
 (`gpus` and `gpu_name` too, on a host with GPUs.) `instance_type` is from the instance's metadata
 and absent off EC2. `cpu_model` is `/proc/cpuinfo`'s name, or on Arm the Graviton generation of
 the instance type, and absent when neither says. `cpu_pct` is the whole host's CPUs busy over the
-interval, `mem_used_mib` is `MemTotal` less `MemAvailable`, and the network figures are bytes a
+interval, `mem_used_mib` is `MemTotal` less `MemAvailable` and the free huge pages, and the network figures are bytes a
 second on the default route's interface. A coordinator from before these reports ignores the field.
 
 **To a page.** `/live` sends every visible page its own message, when a connection opens, every
-5 s, and when a host appears, goes or changes which modes it runs:
+5 s, when a host appears, goes or changes which modes it runs, and when a hidden page is shown
+again:
 
 ```json
 {"type": "machines", "at": 1761134400000,
@@ -815,12 +817,15 @@ second on the default route's interface. A coordinator from before these reports
 ```
 
 It is no part of the state: it moves no version, nothing stores it, and it sends no snapshot. A
-page from before it refuses a message type it does not know and counts a protocol error, so the
-page deploys first. `key` is the hash of the host's name that Minecraft's rows use, never the
-name. `modes` is what the state says runs on the host, with `vms` where the state counts them.
-`reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the mean of
-the host's wall and phone renderers' GPU use read within 20 s, because the host itself cannot
-read a GPU its VMs hold. The coordinator takes a report only from the host's current connection,
+page from before it refuses a message type it does not know and only counts it, which nothing
+shows, so either side may deploy first. `key` is the hash of the host's name that Minecraft's rows use, never the
+name. `modes` is what the state says runs on the host, with `vms` where the state counts them. Every
+host listed in `starts.hosts` has `starts`, and each entry there carries the host's `key`: the
+page names the one that serves its board.
+`reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the use of
+the host's GPUs as its wall and phone renderers read it within 20 s, one value for each GPU,
+summed and divided by `gpus`, because the host itself cannot read a GPU its VMs hold. A host
+that reconnects is listed with its last report until its next. The coordinator takes a report only from the host's current connection,
 drops a number out of range, and drops a string that is long, has other than plain characters, or
 names the host, an address or an instance. A host that has sent no report is not listed.
 

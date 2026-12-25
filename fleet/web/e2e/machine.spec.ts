@@ -65,6 +65,43 @@ test("the wall's line opens the panel with a row per machine, and Escape gives f
   await expect(line).toBeFocused();
 });
 
+test("a dialog whose machines go is closed when they come back", async ({ page }) => {
+  await open(page, "/");
+  const line = page.getByTestId("machine-line");
+  await line.click();
+  await expect(page.getByTestId("machine-dialog")).toBeVisible();
+  const gone = async (value: boolean) => {
+    const r = await fetch(`http://localhost:${process.env.FLEET_E2E_COORD_PORT}/mock/machines`, { method: "POST", body: JSON.stringify({ gone: value }) });
+    expect(r.ok).toBe(true);
+  };
+  await gone(true);
+  await expect(line).toHaveCount(0);
+  await gone(false);
+  await expect(line).toBeVisible();
+  await expect(line).toHaveAttribute("aria-expanded", "false");
+});
+
+// With a mouse and a finger, not the keyboard: the dialog sits in a line that takes no pointer.
+for (const [size, viewport, touch] of [["wide", { width: 1440, height: 900 }, false], ["narrow", { width: 390, height: 844 }, true]] as const) {
+  test.describe(`Close, ${size}`, () => {
+    test.use({ viewport, hasTouch: touch });
+    for (const [mode, path] of [["wall", "/"], ["potato", "/?mode=potato"], ["starts", "/?mode=starts"]] as const) {
+      test(`${mode}: the dialog's Close is pressed`, async ({ page }) => {
+        await open(page, path);
+        const line = page.getByTestId("machine-line");
+        const dialog = page.getByTestId("machine-dialog");
+        const close = dialog.getByRole("button", { name: "Close" });
+        if (touch) await line.tap();
+        else await line.click();
+        await expect(dialog).toBeVisible();
+        if (touch) await close.tap({ timeout: 15_000 });
+        else await close.click({ timeout: 15_000 });
+        await expect(dialog).toBeHidden();
+      });
+    }
+  });
+}
+
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
   for (const [name, path] of [["wall", "/"], ["starts", "/?mode=starts"]] as const) {

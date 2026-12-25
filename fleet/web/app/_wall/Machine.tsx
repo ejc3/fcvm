@@ -17,7 +17,7 @@ const noState = () => null;
 const SPARK_AFTER = 6;
 
 /** The view for `mode`, its ages counted by the second; null without a fleet or a report. */
-function useMachine(client: WallClient | null, mode: MachineMode): MachineView | null {
+function useMachine(client: WallClient | null, mode: MachineMode, serving?: string): MachineView | null {
   const state = useSyncExternalStore(client ? client.subscribe : noSubscribe, client ? client.getState : noState, client ? client.getState : noState);
   const [, setSecond] = useState(0);
   const any = (state?.machines.hosts.length ?? 0) > 0;
@@ -27,7 +27,7 @@ function useMachine(client: WallClient | null, mode: MachineMode): MachineView |
     return () => clearInterval(id);
   }, [any]);
   if (state === null) return null;
-  return machineView({ machines: state.machines, mode, tiles: mode === "wall" ? state.accepted?.tiles : undefined, now: serverNow(state.clock, localNow()) });
+  return machineView({ machines: state.machines, mode, serving, tiles: mode === "wall" ? state.accepted?.tiles : undefined, now: serverNow(state.clock, localNow()) });
 }
 
 /** The line and its controls keep their keys from a taken-over server, which listens on the window. */
@@ -93,10 +93,12 @@ function Body({ view }: { view: MachineView }) {
 }
 
 /** The line, always on the page, and the dialog it opens. */
-export function MachineLine({ client, mode }: { client: WallClient | null; mode: MachineMode }) {
-  const view = useMachine(client, mode);
+export function MachineLine({ client, mode, serving }: { client: WallClient | null; mode: MachineMode; serving?: string }) {
+  const view = useMachine(client, mode, serving);
   const dialog = useRef<HTMLDialogElement | null>(null);
   const [open, setOpen] = useState(false);
+  // The line goes while no host reports, and its dialog with it: it comes back closed.
+  if (view === null && open) setOpen(false);
   if (view === null) return null;
   return (
     <div className="machine-line" data-hud-box="" data-shared="">
@@ -133,8 +135,8 @@ export function MachineLine({ client, mode }: { client: WallClient | null; mode:
 }
 
 /** The panel laid open in a column that has room for it (Starts, on a wide screen). */
-export function MachinePanel({ client, mode }: { client: WallClient | null; mode: MachineMode }) {
-  const view = useMachine(client, mode);
+export function MachinePanel({ client, mode, serving }: { client: WallClient | null; mode: MachineMode; serving?: string }) {
+  const view = useMachine(client, mode, serving);
   if (view === null) return null;
   return (
     <section className="machine-panel" aria-label={titleOf(view)} data-testid="machine-panel">

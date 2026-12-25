@@ -786,6 +786,8 @@ export interface StartsEndpoint {
 /** One host that serves the Starts board: a host of its own (`starts`) or one of the wall's GPU hosts. */
 export interface StartsHost {
   host: string;
+  /** The host's `key` in a `machines` message; absent from an older coordinator. */
+  key?: string;
   kind: "starts" | "gpu";
   url: string | null;
   v4_url: string | null;
@@ -2115,7 +2117,7 @@ function parseStartsHost(v: unknown, i: number): StartsHost {
   if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
   const kind = str(v, "kind", where);
   if (kind !== "starts" && kind !== "gpu") throw new ProtocolError(`${where}.kind is ${kind}`);
-  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where), rate: typeof v["rate"] === "number" ? v["rate"] : null };
+  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where), ...(typeof v["key"] === "string" ? { key: v["key"] } : {}), rate: typeof v["rate"] === "number" ? v["rate"] : null };
 }
 
 function parseMachineHost(v: unknown, i: number): MachineHost {

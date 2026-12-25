@@ -86,6 +86,19 @@ describe("the machine line and panel", () => {
     expect(view([host({ reading: null })])!.rows[0]!.stale).toBeNull();
   });
 
+  it("names the machine that serves the Starts board, of those that run it", () => {
+    const starts = [{ mode: "starts", vms: null }];
+    const hosts = [
+      host({ key: "gpu", modes: starts }),
+      host({ key: "own", modes: starts, instance_type: "c7g.metal", cpus: 64, mem_total_mib: 131072, gpus: null, gpu_name: null }),
+    ];
+    const line = (serving: string) => machineView({ machines: machinesReceived(NO_MACHINES, hosts), mode: "starts", serving, now: T })?.line ?? null;
+    expect(line("gpu")).toBe("g4dn.metal: 96 CPUs, 384 GiB, 8 Tesla T4 GPUs");
+    expect(line("own")).toBe("c7g.metal: 64 CPUs, 128 GiB");
+    // The serving host has sent no report: nothing, rather than the other machine.
+    expect(line("unreported")).toBeNull();
+  });
+
   it("gives a row to each of several machines", () => {
     const v = view([
       host(),

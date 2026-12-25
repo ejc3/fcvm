@@ -309,7 +309,7 @@ export class MockCoordinator {
   private server: http.Server;
   private wss: WebSocketServer;
   /** The hosts of the Starts board the state lists (`/mock/starts-hosts`); none: the state has no `starts`. */
-  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null; rate?: number }[] = [];
+  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null; rate?: number; key?: string }[] = [];
   /** The Starts machine as `/mock/starts-hosts` last said: the class, its boot, its rate, a shortage. */
   private startsMachine: Record<string, unknown> = { starts_class: false };
   private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
@@ -384,6 +384,8 @@ export class MockCoordinator {
   private phones: MockPhones | null = null;
   private potato: MockPotato | null = null;
   private machineStep = 0;
+  /** `/mock/machines`: no host reports, as while an agent reconnects. */
+  private machinesGone = false;
   private machineTimer: NodeJS.Timeout | null = null;
   private windows: MockWindows | null = null;
   private minecraft: MockMinecraft | null = null;
@@ -781,12 +783,14 @@ export class MockCoordinator {
 
   /** The coordinator's `take_seat`: a free seat, or the one the same browser has held longest. */
   private machinesMsg() {
+    if (this.machinesGone) return { type: "machines" as const, at: this.now(), hosts: [] };
     return mockMachines({
       now: this.now(),
       step: this.machineStep,
       gpuHosts: Math.ceil(this.opts.fcvmGpus / this.opts.gpusPerHost),
       gpusPerHost: this.opts.gpusPerHost,
       phones: this.opts.phones?.count ?? 0,
+      startsKeys: this.startsHosts.flatMap((h) => (h.key === undefined ? [] : [h.key])),
       cpuModes: [
         ...(this.opts.potato ? [{ mode: "potato", vms: this.opts.potato.players }] : []),
         ...(this.opts.windows ? [{ mode: "windows", vms: this.opts.windows.count }] : []),
@@ -2046,9 +2050,18 @@ export class MockCoordinator {
             url: typeof h["url"] === "string" ? h["url"] : null,
             v4_url: typeof h["v4_url"] === "string" ? h["v4_url"] : null,
             ...(typeof h["rate"] === "number" ? { rate: h["rate"] } : {}),
+            ...(typeof h["key"] === "string" ? { key: h["key"] } : {}),
           }));
           this.startsMachine = { starts_class: false, ...(typeof b["fleet"] === "object" && b["fleet"] !== null ? (b["fleet"] as Record<string, unknown>) : {}) };
           this.markDirty();
+          return { ok: true };
+        });
+        return;
+      case "/mock/machines":
+        body((b) => {
+          this.machinesGone = b["gone"] === true;
+          const msg = this.machinesMsg();
+          for (const c of this.clients) if (c.visible) this.sendTo(c, msg);
           return { ok: true };
         });
         return;

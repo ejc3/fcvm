@@ -217,6 +217,9 @@ export function Starts({
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   // How many lineages the host keeps, as its keyframes list them.
   const remembered = useSyncExternalStore(client.subscribeHud, () => client.state.lineages.size, () => 0);
+  // The machine named is the one the board comes from; before one serves it, the first tried.
+  const streamHost = useSyncExternalStore(client.subscribeHud, client.servingHost, () => null);
+  const boardKey = fleetStarts?.hosts.find((h) => h.host === (streamHost ?? fleetStarts.host))?.key;
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
 
   const fleetVerify = fleetState ? verifyView(fleetState) : null;
@@ -623,7 +626,7 @@ export function Starts({
           </div>
         )}
       </header>
-      <MachineLine client={fleetClient} mode="starts" />
+      <MachineLine client={fleetClient} mode="starts" serving={boardKey} />
       <StartsNotice fleet={fleetClient} stream={client} variant="line" />
 
       <main className="starts-main">
@@ -1108,7 +1111,7 @@ export function Starts({
                 </div>
               </div>
             )}
-            <MachinePanel client={fleetClient} mode="starts" />
+            <MachinePanel client={fleetClient} mode="starts" serving={boardKey} />
           </aside>
         </div>
       </main>
