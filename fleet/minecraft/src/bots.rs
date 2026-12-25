@@ -3,6 +3,7 @@
 //! first of them is the one a viewer drives when they take the tile over. Their shared view of
 //! the world is what the map is read from.
 
+use crate::blocks;
 use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
 use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
@@ -120,6 +121,7 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
             p => {
                 for (pos, state) in server_blocks(p) {
                     tile.drive.lock().server_said(pos, state);
+                    tile.blocks.lock().touch(pos);
                 }
             }
         },
@@ -424,9 +426,17 @@ fn reach_tick(tile: &Tile, bot: &Client, now: u64) {
     let Some(g) = cur.as_mut() else { return };
     if tile.drive.lock().driving(now) {
         let (cells, ground) = reread(&world, g, x, z);
-        if !cells.is_empty() || !ground.is_empty() {
+        let moved = cells.iter().map(|c| c[0] as usize);
+        let blocks = tile
+            .blocks
+            .lock()
+            .changes(&world, moved, None, |i| g.top(i));
+        let shown = !cells.is_empty() || !ground.is_empty();
+        if shown || !blocks.is_empty() {
             let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            tile.send(&map::delta_message(&cells, &ground, seq));
+            let d = map::delta_message(&cells, &ground, seq);
+            let b = (!blocks.is_empty()).then(|| map::with_blocks(d.clone(), &blocks));
+            tile.tell(shown.then_some(&d), b.as_ref());
         }
     }
     let told = tile
@@ -783,8 +793,8 @@ fn fly(tile: &Tile, bot: &Client, p: &mut Pilot, region: Region, rng: &mut impl 
 const GROUND_REFRESH: u64 = 16;
 
 fn map_tick(tile: &Tile, bot: &Client, region: Region, tick: u64) {
-    let Ok(world) = bot.world() else { return };
-    let world = world.read();
+    let Ok(shared) = bot.world() else { return };
+    let world = shared.read();
     let mut g = Grid::new(region);
     let mut names: std::collections::BTreeMap<&'static str, u32> = Default::default();
     // What the map held: a column whose top block has not changed keeps its ground.
@@ -806,7 +816,14 @@ fn map_tick(tile: &Tile, bot: &Client, region: Region, tick: u64) {
             }
         }
     }
-    drop(world);
+    if !tile
+        .world
+        .read()
+        .as_ref()
+        .is_some_and(|w| Arc::ptr_eq(w, &shared))
+    {
+        *tile.world.write() = Some(shared.clone());
+    }
     let mut top_blocks: Vec<(&'static str, u32)> = names.into_iter().collect();
     top_blocks.sort_by_key(|b| std::cmp::Reverse(b.1));
     top_blocks.truncate(16);
@@ -815,12 +832,30 @@ fn map_tick(tile: &Tile, bot: &Client, region: Region, tick: u64) {
     let seq = tile.map_seq.fetch_add(1, Ordering::Relaxed) + 1;
     match cur.as_ref() {
         Some(old) if old.region == g.region => {
-            if let Some(d) = old.delta_message(&g, seq) {
-                tile.send(&d);
+            let delta = old.delta_message(&g, seq);
+            let moved = delta.iter().flat_map(|_| old.moved(&g));
+            // Under the grid's lock: a socket that joins now reads this map or the one before,
+            // and the changes from it.
+            let mut runs = tile.blocks.lock();
+            let changed = runs.changes(&world, moved, Some(tick), |i| g.top(i));
+            let blocks = if blocks::is_most(&changed, region) {
+                // a world too large to send as runs goes out as an older page has it
+                let whole = runs.whole(&world, region, |i| g.top(i));
+                Some(whole.map_or_else(|| g.map_message(seq), |b| g.blocks_message(seq, &b)))
+            } else {
+                (!changed.is_empty()).then(|| {
+                    let d = delta.clone();
+                    let d = d.unwrap_or_else(|| map::delta_message(&[], &[], seq));
+                    map::with_blocks(d, &changed)
+                })
+            };
+            if delta.is_some() || blocks.is_some() {
+                tile.tell(delta.as_ref(), blocks.as_ref());
             }
         }
         _ => tile.send(&g.map_message(seq)),
     }
+    drop(world);
     if g.known == g.cells.len() && tile.times.lock().map_ready.is_none() {
         tile.times.lock().map_ready = Some(unix_ms());
     }

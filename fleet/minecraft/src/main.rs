@@ -6,6 +6,7 @@
 //!   server it does not start).
 
 mod admit;
+mod blocks;
 mod bots;
 mod drive;
 mod map;

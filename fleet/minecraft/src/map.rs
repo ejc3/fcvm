@@ -4,6 +4,7 @@
 //! the grid holds its ground: the highest block that is not leaves, a plant or water, which is
 //! what the page draws under a canopy and a lake.
 
+use crate::blocks;
 use base64::Engine;
 
 /// A column: the material of its top block and that block's height, `y + 64` held to 0..=255
@@ -93,6 +94,21 @@ impl Grid {
         })
     }
 
+    /// The `map` message for a socket that asked for blocks: each column's runs (`blocks::Blocks`)
+    /// in place of the ground, which they show.
+    pub fn blocks_message(&self, seq: u64, blocks: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "map", "seq": seq, "region": self.region,
+            "cells": encode(&self.cells), "blocks": blocks,
+        })
+    }
+
+    /// The y of column `i`'s top block; `None` for a column not read yet.
+    pub fn top(&self, i: usize) -> Option<i32> {
+        let c = self.cells[i];
+        (c != Cell::default()).then_some(c.height as i32 - 64)
+    }
+
     /// The columns of `next` that differ from `self`: `[index, material, height]`.
     pub fn delta(&self, next: &Grid) -> Vec<[u32; 3]> {
         if self.region != next.region {
@@ -107,6 +123,12 @@ impl Grid {
             return Vec::new();
         }
         changed(&self.ground, &next.ground)
+    }
+
+    /// The columns whose top block differs in `next`, a grid of the same region.
+    pub fn moved<'a>(&'a self, next: &'a Grid) -> impl Iterator<Item = usize> + 'a {
+        let same = self.cells.iter().zip(&next.cells).map(|(a, b)| a == b);
+        same.enumerate().filter(|s| !s.1).map(|s| s.0)
     }
 
     /// What the grid holds of the column at block (x, z), its top and its ground; `None` outside it.
@@ -136,6 +158,12 @@ pub fn delta_message(cells: &[[u32; 3]], ground: &[[u32; 3]], seq: u64) -> serde
         m["ground"] = serde_json::json!(ground);
     }
     m
+}
+
+/// `delta` for the sockets that asked for blocks: with the runs of the columns that changed.
+pub fn with_blocks(mut delta: serde_json::Value, changed: &blocks::Changed) -> serde_json::Value {
+    delta["blocks"] = blocks::delta(changed);
+    delta
 }
 
 fn encode(cells: &[Cell]) -> String {

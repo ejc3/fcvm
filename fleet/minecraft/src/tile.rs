@@ -1,6 +1,7 @@
 //! What a tile's parts share: the scene the agent set, the take-over, the bots' handles, the map
 //! and the status the page is sent, and the times the agent reads from `/health`.
 
+use crate::blocks::Blocks;
 use crate::drive::Drive;
 use crate::map::{Grid, Region};
 use crate::tps::Tps;
@@ -65,6 +66,23 @@ pub struct Times {
     pub map_ready: Option<u64>,
 }
 
+/// A message to every view socket: what each is sent, and what those that asked for blocks are
+/// sent in its place.
+#[derive(Debug, Clone)]
+pub struct Told {
+    all: Option<Arc<str>>,
+    blocks: Option<Arc<str>>,
+}
+
+impl Told {
+    pub fn to(&self, blocks: bool) -> Option<&Arc<str>> {
+        self.blocks
+            .as_ref()
+            .filter(|_| blocks)
+            .or(self.all.as_ref())
+    }
+}
+
 pub struct Tile {
     pub cfg: Cfg,
     pub started: Instant,
@@ -74,6 +92,11 @@ pub struct Tile {
     pub bots: Mutex<Vec<Option<azalea::Client>>>,
     pub region: RwLock<Option<Region>>,
     pub grid: RwLock<Option<Grid>>,
+    /// The world the map was last read from.
+    pub world: RwLock<Option<Arc<RwLock<azalea::world::World>>>>,
+    /// The columns' blocks, while a socket that asked for them is open. Taken last, after `world`
+    /// and `grid`.
+    pub blocks: Mutex<Blocks>,
     pub players: RwLock<Vec<Player>>,
     pub tps: Mutex<Tps>,
     pub times: Mutex<Times>,
@@ -83,7 +106,7 @@ pub struct Tile {
     pub chunks: AtomicU64,
     pub viewers: AtomicU64,
     /// The view messages every socket is sent (deltas and status), as JSON text.
-    pub tx: broadcast::Sender<Arc<str>>,
+    pub tx: broadcast::Sender<Told>,
     pub map_seq: AtomicU64,
     /// The last drive whose effect a status message showed: (seq, unix ms).
     pub drive_seen: Mutex<Option<(u64, u64)>>,
@@ -106,6 +129,8 @@ impl Tile {
             drive: Mutex::new(Drive::default()),
             region: RwLock::new(None),
             grid: RwLock::new(None),
+            world: RwLock::new(None),
+            blocks: Mutex::new(Blocks::default()),
             players: RwLock::new(Vec::new()),
             tps: Mutex::new(Tps::default()),
             times: Mutex::new(Times {
@@ -128,7 +153,31 @@ impl Tile {
     }
 
     pub fn send(&self, v: &serde_json::Value) {
-        let _ = self.tx.send(Arc::from(v.to_string()));
+        self.tell(Some(v), None);
+    }
+
+    /// `all` to every view socket, but `blocks`, when there is one, to those that asked for blocks.
+    pub fn tell(&self, all: Option<&serde_json::Value>, blocks: Option<&serde_json::Value>) {
+        let text = |v: &serde_json::Value| Arc::from(v.to_string());
+        let _ = self.tx.send(Told {
+            all: all.map(text),
+            blocks: blocks.map(text),
+        });
+    }
+
+    /// The `map` message of the world as it is, with every column's blocks when `blocks`; `None`
+    /// before the first map.
+    pub fn map_message(&self, blocks: bool) -> Option<serde_json::Value> {
+        let world = self.world.read().clone().filter(|_| blocks);
+        let world = world.as_ref().map(|w| w.read());
+        let grid = self.grid.read();
+        let g = grid.as_ref()?;
+        let seq = self.map_seq.load(Ordering::Relaxed);
+        let runs = world.and_then(|w| self.blocks.lock().whole(&w, g.region, |i| g.top(i)));
+        Some(match runs {
+            Some(runs) => g.blocks_message(seq, &runs),
+            None => g.map_message(seq),
+        })
     }
 
     /// Ready once the server listens, every bot has spawned and the map holds every column.

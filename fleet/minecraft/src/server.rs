@@ -219,32 +219,43 @@ fn text(v: serde_json::Value) -> Message {
 }
 
 /// Who the socket acts as, from its first message: the viewer its direct token names, or with
-/// no admission keys (a local run) the `viewer` it says.
-async fn admit_first(app: &App, socket: &mut WebSocket) -> Option<String> {
+/// no admission keys (a local run) the `viewer` it says; and whether it asks for blocks.
+async fn admit_first(app: &App, socket: &mut WebSocket) -> Option<(String, bool)> {
     let first = tokio::time::timeout(Duration::from_secs(5), socket.recv())
         .await
         .ok()??
         .ok()?;
     let Message::Text(t) = first else { return None };
     let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+    // The page's 3D view asks for the columns' blocks; the field's reads and an older page do not.
+    let blocks = v.get("blocks").and_then(|b| b.as_bool()) == Some(true);
     let keys = app.tile.scene.read().admit_keys.clone();
     // A fleet tile admits only a direct token: a scene with no keys opens it to nobody.
     if keys.is_empty() && app.fleet {
         return None;
     }
     if keys.is_empty() {
-        return Some(
-            v.get("viewer")
-                .and_then(|x| x.as_str())
-                .unwrap_or("local")
-                .to_string(),
-        );
+        let viewer = v.get("viewer").and_then(|x| x.as_str());
+        return Some((viewer.unwrap_or("local").to_string(), blocks));
     }
-    admit::viewer_of(&keys, v.get("admit")?.as_str()?, unix_ms() / 1000)
+    let viewer = admit::viewer_of(&keys, v.get("admit")?.as_str()?, unix_ms() / 1000)?;
+    Some((viewer, blocks))
+}
+
+/// The `map` message for a socket. With blocks it reads every column of the world, on a thread
+/// that may block.
+async fn map_message(tile: &Arc<Tile>, blocks: bool) -> Option<serde_json::Value> {
+    if !blocks {
+        return tile.map_message(false);
+    }
+    let tile = tile.clone();
+    tokio::task::spawn_blocking(move || tile.map_message(true))
+        .await
+        .ok()?
 }
 
 async fn view_socket(app: App, mut socket: WebSocket) {
-    let Some(viewer) = admit_first(&app, &mut socket).await else {
+    let Some((viewer, blocks)) = admit_first(&app, &mut socket).await else {
         let _ = socket
             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                 code: 1008,
@@ -255,8 +266,11 @@ async fn view_socket(app: App, mut socket: WebSocket) {
     };
     let tile = &app.tile;
     tile.viewers.fetch_add(1, Ordering::Relaxed);
+    if blocks {
+        tile.blocks.lock().join();
+    }
     let mut rx = tile.tx.subscribe();
-    let hello = {
+    let mut hello = {
         let s = tile.scene.read();
         serde_json::json!({
             "type": "hello", "tile": s.tile, "generation": s.generation, "viewer": viewer,
@@ -267,24 +281,23 @@ async fn view_socket(app: App, mut socket: WebSocket) {
             "actions": true,
         })
     };
-    let map = tile
-        .grid
-        .read()
-        .as_ref()
-        .map(|g| g.map_message(tile.map_seq.load(Ordering::Relaxed)));
+    if blocks {
+        hello["blocks"] = serde_json::json!(crate::blocks::names());
+    }
     let mut ok = socket.send(text(hello)).await.is_ok();
-    if let Some(m) = map {
+    if let Some(m) = map_message(tile, blocks).await {
         ok = ok && socket.send(text(m)).await.is_ok();
     }
     let mut window = (unix_ms(), 0u32);
     while ok {
         tokio::select! {
             m = rx.recv() => match m {
-                Ok(m) => ok = socket.send(Message::Text(m.to_string().into())).await.is_ok(),
+                Ok(m) => if let Some(m) = m.to(blocks) {
+                    ok = socket.send(Message::Text(m.to_string().into())).await.is_ok();
+                },
                 // A socket that fell behind gets the whole map again.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let map = tile.grid.read().as_ref().map(|g| g.map_message(tile.map_seq.load(Ordering::Relaxed)));
-                    if let Some(m) = map { ok = socket.send(text(m)).await.is_ok(); }
+                    if let Some(m) = map_message(tile, blocks).await { ok = socket.send(text(m)).await.is_ok(); }
                 }
                 Err(_) => break,
             },
@@ -318,6 +331,9 @@ async fn view_socket(app: App, mut socket: WebSocket) {
                 Some(Ok(_)) => {}
             }
         }
+    }
+    if blocks {
+        tile.blocks.lock().leave();
     }
     tile.viewers.fetch_sub(1, Ordering::Relaxed);
 }
@@ -512,6 +528,57 @@ mod tests {
         assert_eq!(hello["tile"], "mc-1");
         // the page times its first action by the tile's word, not by a nearby change
         assert_eq!(hello["actions"], true);
+    }
+
+    /// A page's 3D view asks for blocks in its first message; the field's reads and a page that
+    /// knows nothing of them get the map and the changes they always got.
+    #[tokio::test]
+    async fn blocks_go_only_to_the_sockets_that_ask_for_them() {
+        async fn next(
+            ws: &mut (
+                     impl StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin
+                 ),
+        ) -> serde_json::Value {
+            match ws.next().await {
+                Some(Ok(WsMsg::Text(t))) => serde_json::from_str(&t).unwrap(),
+                other => panic!("no message: {other:?}"),
+            }
+        }
+        let (addr, tile) = serve(false).await;
+        let (world, _hold) = crate::blocks::tests::stone();
+        let mut g = crate::map::Grid::new(crate::blocks::tests::REGION);
+        g.cells.fill(crate::map::Cell::new(6, 64));
+        g.ground = g.cells.clone();
+        *tile.grid.write() = Some(g);
+        *tile.world.write() = Some(Arc::new(parking_lot::RwLock::new(world)));
+        let mut open = vec![];
+        for first in [
+            r#"{"viewer":"a"}"#,
+            r#"{"viewer":"b","blocks":true}"#,
+            r#"{"viewer":"c","blocks":1}"#,
+        ] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/view"))
+                .await
+                .unwrap();
+            ws.send(WsMsg::text(first)).await.unwrap();
+            let (hello, map) = (next(&mut ws).await, next(&mut ws).await);
+            let asked = first.contains("true");
+            assert_eq!(hello["blocks"].is_array(), asked);
+            assert_eq!(map["blocks"].is_string(), asked);
+            // the runs show the ground
+            assert_eq!(map["ground"].is_string(), !asked);
+            assert!(map["cells"].is_string());
+            open.push(ws);
+        }
+        let v = |n: u32| serde_json::json!({"n": n});
+        tile.tell(None, Some(&v(1)));
+        tile.tell(Some(&v(2)), Some(&v(3)));
+        tile.send(&v(4));
+        for (ws, want) in open.iter_mut().zip([&[2, 4][..], &[1, 3, 4], &[2, 4]]) {
+            for n in want {
+                assert_eq!(next(ws).await["n"], *n);
+            }
+        }
     }
 
     /// Anyone may read `/health`: it names no viewer.
