@@ -102,20 +102,7 @@ async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()
                 tile.tps.lock().clear();
             }
         }
-        Event::Spawn => {
-            give_wool(&bot, state.n);
-            let mut t = tile.times.lock();
-            let spawned = tile
-                .bots
-                .lock()
-                .iter()
-                .flatten()
-                .filter(|c| c.logged_in())
-                .count();
-            if spawned >= tile.cfg.bots && t.bots_spawned.is_none() {
-                t.bots_spawned = Some(unix_ms());
-            }
-        }
+        Event::Spawn => give_wool(&bot, state.n),
         Event::Packet(p) if state.n == 0 => match &*p {
             ClientboundGamePacket::SetTime(t) => {
                 tile.tps.lock().sample(tile.mono_ms(), t.game_time)
@@ -295,6 +282,13 @@ pub async fn control(tile: Arc<Tile>) {
         let Some(first) = bots.iter().flatten().find(|c| c.logged_in()).cloned() else {
             continue;
         };
+        if tile.times.lock().bots_spawned.is_none() {
+            let own: Vec<_> = bots.iter().map(|b| b.as_ref().map(|b| b.entity)).collect();
+            let spawned = all_spawned(&first.ecs.read(), &own);
+            if spawned {
+                tile.times.lock().bots_spawned = Some(unix_ms());
+            }
+        }
         let region = {
             let mut r = tile.region.write();
             if r.is_none()
@@ -332,6 +326,16 @@ pub async fn control(tile: Arc<Tile>) {
         }
         status_tick(&tile, &bots, now);
     }
+}
+
+/// Whether every bot stands in a loaded chunk. Read from the clients and not from their `Spawn`
+/// events: each comes once, and with one of them lost or early the tile was never ready.
+fn all_spawned(
+    ecs: &azalea::ecs::world::World,
+    own: &[Option<azalea::ecs::entity::Entity>],
+) -> bool {
+    own.iter()
+        .all(|b| b.is_some_and(|b| ecs.get::<azalea::entity::InLoadedChunk>(b).is_some()))
 }
 
 fn drive_bot(tile: &Tile, bot: &Client, now: u64) {
@@ -1143,6 +1147,27 @@ mod tests {
         ] {
             assert_eq!(name_there(kind.into()), block.name());
         }
+    }
+
+    /// One real tile stayed not ready for good with its three bots at work: what counted them was
+    /// an event each client sends once.
+    #[test]
+    fn the_bots_have_spawned_when_each_stands_in_a_loaded_chunk() {
+        let mut ecs = azalea::ecs::world::World::new();
+        let bots: Vec<_> = (0..3).map(|_| Some(ecs.spawn_empty().id())).collect();
+        for b in &bots {
+            assert!(!all_spawned(&ecs, &bots));
+            ecs.entity_mut(b.unwrap())
+                .insert(azalea::entity::InLoadedChunk);
+        }
+        assert!(all_spawned(&ecs, &bots));
+        assert!(!all_spawned(&ecs, &[bots[0], None, bots[2]]), "not joined");
+        // the control loop asks each tick until it is so, and nothing else decides it
+        let src = include_str!("bots.rs");
+        let code = src.split("mod tests {").next().unwrap();
+        let set = "bots_spawned = Some(";
+        assert_eq!(code.matches(set).count(), 1);
+        assert!(code.find(set) > code.find("pub async fn control("));
     }
 
     /// The page drew a bot 30 blocks over the one that was building: the place of another
