@@ -94,6 +94,23 @@ test("a press on a tile zooms in on its VM: the picture at full size, following 
   }
 });
 
+test("on a phone held sideways the zoomed picture is beside its figures, larger than the tile, and all of it is on the screen", async ({ page }) => {
+  await page.setViewportSize({ width: 844, height: 390 });
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const t = tile(page, "fcvm", r.pages[0]!.id);
+  await expect(t.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  const small = (await t.getByTestId("pg-img").boundingBox())!;
+  await t.getByTestId("pg-open").click();
+  const zoom = page.getByTestId("pg-zoom");
+  await expect(zoom.getByTestId("pg-zoom-img")).toBeVisible();
+  const [img, rows] = [(await zoom.getByTestId("pg-zoom-img").boundingBox())!, (await zoom.getByTestId("pg-zoom-rows").boundingBox())!];
+  expect(img.width).toBeGreaterThan(small.width * 1.2);
+  expect(rows.x).toBeGreaterThan(img.x + img.width);
+  expect(await zoom.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/zoom-sideways.png` });
+});
+
 test("the overlay: set a text, see the receipt in the band and in the images, then clear it", async ({ page }) => {
   const r = (await mockRenders())!;
   await openPages(page);

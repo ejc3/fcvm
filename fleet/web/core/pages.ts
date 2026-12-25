@@ -104,7 +104,7 @@ export interface PageTileView {
   zoom: ZoomView;
 }
 
-/** A tile zoomed in on: the VM (or render) its picture came from, in figures. */
+/** A tile zoomed in on: how many VMs (or renders) drew the page so far, and the times of the render whose picture is shown. */
 export interface ZoomView {
   /** What the control that opens it is called. */
   aria: string;
@@ -352,8 +352,9 @@ function soonerBy(report: RendersReport | null, pages: readonly string[]): Map<s
 }
 
 /**
- * The zoomed tile's figures. The times are of the render whose picture is shown; one the page no
- * longer holds the times of gives the tile's last render's total alone.
+ * The zoomed tile's figures. The times are of the render whose picture is shown (`drawn`), and are
+ * left out when the page no longer holds them: another render's are not put under it. With no
+ * picture yet, the last render's total (`lastMs`) stands alone.
  */
 function zoomRows(side: Side, count: string, drawn: Mark | null, lastMs: number | null, otherMs: number | null): ZoomView["rows"] {
   const rows = [{ label: side === "fcvm" ? T.ZOOM_VM : T.ZOOM_RENDER, value: count }];
@@ -514,17 +515,22 @@ export function pagesView(inp: PagesInput): PagesView {
           ? T.NOT_IN_TEXT.noPages
           : null;
 
+  /** How long a tile's last render took: the socket's figure while it is open, else the report's. */
+  const lastMsOf = (side: Side, page: string): number | null =>
+    (fromSocket || reach === "open" ? inp.frames.tiles[tileKey(side, page)]?.ms : undefined) ?? report?.tiles.find((t) => t.page === page && t.side === side)?.last_ms ?? null;
+
   const tileOf = (side: Side, page: { id: string; url: string }): PageTileView => {
     const key = tileKey(side, page.id);
     const rt: RendersTile | undefined = report?.tiles.find((t) => t.page === page.id && t.side === side);
     const fr = fromSocket || reach === "open" ? inp.frames.tiles[key] : undefined;
     const img = inp.images[key];
     const src = img?.loadedSrc ?? null;
-    const lastMs = fr?.ms ?? rt?.last_ms ?? null;
+    const lastMs = lastMsOf(side, page.id);
     // The render the picture on the tile came from: the page fetches fewer pictures than there are renders.
     const drawn = img?.loaded ? ([...(fr?.marks ?? [])].reverse().find((m) => m.sha === img.loaded) ?? null) : null;
     const across: Side = side === "fcvm" ? "kitesurf" : "fcvm";
-    const otherMs = chromiumOnly ? null : (report?.tiles.find((t) => t.page === page.id && t.side === across)?.last_ms ?? null);
+    // the time on that side's own tile
+    const otherMs = chromiumOnly ? null : lastMsOf(across, page.id);
     // The host says so of a render that has been out for 2 s.
     const since = reach === "open" ? inp.frames.rendering[key] : undefined;
     const outFor = since !== undefined && hostNow !== null ? Math.floor((hostNow - since) / 1000) : 0;
@@ -566,7 +572,7 @@ export function pagesView(inp: PagesInput): PagesView {
       img: src,
       dim: (status === T.UNREACHABLE || status === NO_VIDEO_TILE) && src !== null,
       marks: fr ? pageMarksOf(fr.marks, hostNowOf(inp.frames, inp.now)) : [],
-      zoom: { aria: T.zoomIn(page.id, T.SIDE_NAMES[side]), rows: zoomRows(side, n0(done), drawn, lastMs, otherMs), note: side === "fcvm" ? T.ZOOM_FCVM : T.ZOOM_KITESURF },
+      zoom: { aria: T.zoomIn(page.id, T.SIDE_NAMES[side]), rows: zoomRows(side, n0(done), drawn, src === null ? lastMs : null, otherMs), note: side === "fcvm" ? T.ZOOM_FCVM : T.ZOOM_KITESURF },
     };
   };
 

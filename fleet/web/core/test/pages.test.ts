@@ -222,18 +222,34 @@ describe("a tile zoomed in on", () => {
 
   it("gives the times of the VM whose picture is shown, not of a later one still being fetched", () => {
     const f = framesWith(hello, stats, renderMsg({ seq: 7, ms: 288.8, restore_ms: 41.2 }), renderMsg({ seq: 8, at: T0 + HOST_AHEAD + 1, ms: 999, restore_ms: 500, sha256: SHA2 }));
-    expect(rows(pagesView(input({ frames: f, images })), "fcvm")).toEqual([["VM", "40"], ["Restored in", "41 ms"], ["Page drawn in", "248 ms"], ["Total", "289 ms"], ["Same page on Kitesurf", "200 ms"]]);
+    expect(rows(pagesView(input({ frames: f, images })), "fcvm")).toEqual([["VMs so far", "40"], ["Restored in", "41 ms"], ["Page drawn in", "248 ms"], ["Total", "289 ms"], ["Same page on Kitesurf", "200 ms"]]);
   });
 
   it("a render with no restore has a total alone, beside the fcvm side's", () => {
     const v = pagesView(input());
-    expect(rows(v, "kitesurf")).toEqual([["Render", "30"], ["Total", "200 ms"], ["Same page on fcvm", "100 ms"]]);
+    expect(rows(v, "kitesurf")).toEqual([["Renders so far", "30"], ["Total", "200 ms"], ["Same page on fcvm", "100 ms"]]);
     expect(tile(v, "kitesurf", "example.com").zoom.note).toBe(T.ZOOM_KITESURF);
   });
 
   it("a Chromium-only transform compares nothing", () => {
     const overlay = { text: null, transform: "invert", chromium_only: true, until: T0 + 60_000, seq: 1 };
-    expect(rows(pagesView(input({ state: stateWith(fleetWith(renders({ overlay }))) })), "fcvm")).toEqual([["VM", "40"], ["Total", "100 ms"]]);
+    expect(rows(pagesView(input({ state: stateWith(fleetWith(renders({ overlay }))) })), "fcvm")).toEqual([["VMs so far", "40"], ["Total", "100 ms"]]);
+  });
+
+  it("a picture whose times the page no longer holds is given none: not another render's", () => {
+    // its mark is gone (only a later render's is held), then the socket is closed with the picture kept
+    const later = framesWith(hello, stats, renderMsg({ seq: 9, ms: 999, restore_ms: 500, sha256: SHA2 }));
+    const labels = (v: PagesView) => rows(v, "fcvm").map(([label]) => label);
+    expect(labels(pagesView(input({ frames: later, images })))).toEqual(["VMs so far", "Same page on Kitesurf"]);
+    const urls = { v6: "wss://a/frames", v4: "wss://b/frames" };
+    expect(labels(pagesView(input({ link: linkStart(linkInit(), urls, T0 - 4000), frames: framesInit(), images })))).toEqual(["VMs so far", "Same page on Kitesurf"]);
+  });
+
+  it("the other side's time is the one on that side's tile", () => {
+    const f = framesWith(hello, stats, renderMsg({ seq: 7, ms: 288.8, restore_ms: 41.2 }), renderMsg({ side: "kitesurf", seq: 3, ms: 431, restore_ms: null }));
+    const v = pagesView(input({ frames: f, images }));
+    expect(rows(v, "fcvm").at(-1)).toEqual(["Same page on Kitesurf", tile(v, "kitesurf", "example.com").time]);
+    expect(tile(v, "kitesurf", "example.com").time).toBe("431 ms");
   });
 });
 

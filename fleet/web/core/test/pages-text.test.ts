@@ -36,7 +36,7 @@ describe("Pages mode's words are TEXT.md's", () => {
 
   it("a tile zoomed in on", () => {
     expect([T.zoomIn("example.com", "fcvm"), T.zoomOther("Kitesurf")]).toEqual(["example.com on fcvm: zoom in", "Same page on Kitesurf"]);
-    expect([T.ZOOM_VM, T.ZOOM_RENDER, T.ZOOM_RESTORED, T.ZOOM_DRAWN, T.ZOOM_TOTAL, T.ZOOM_CLOSE]).toEqual(["VM", "Render", "Restored in", "Page drawn in", "Total", "Close"]);
+    expect([T.ZOOM_VM, T.ZOOM_RENDER, T.ZOOM_RESTORED, T.ZOOM_DRAWN, T.ZOOM_TOTAL, T.ZOOM_CLOSE]).toEqual(["VMs so far", "Renders so far", "Restored in", "Page drawn in", "Total", "Close"]);
     expect(T.ZOOM_FCVM).toBe("Each picture comes from a new VM, which is discarded once the page is drawn.");
     expect(T.ZOOM_KITESURF).toBe("Each picture is a new render in an engine that is kept running.");
     for (const s of [T.zoomIn("example.com", "fcvm"), T.zoomOther("Kitesurf"), T.ZOOM_FCVM, T.ZOOM_KITESURF]) expect(T.isPageText(s), s).toBe(true);

@@ -560,6 +560,11 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
 
   const rows = view.halves[0]?.tiles.length ?? 0;
   const zoom = view.halves.flatMap((h) => h.tiles).find((t) => t.key === zoomed);
+  const gone = zoomed !== null && zoom === undefined;
+  // A tile that left the page closes its zoom for good: it does not open by itself if the tile returns.
+  useEffect(() => {
+    if (gone) setZoomed(null);
+  }, [gone]);
   return (
     <main className="pages-page" data-testid="pages">
       <header className="top-bar pages-top">

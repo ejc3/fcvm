@@ -43,8 +43,8 @@ export const KEY_KITESURF = "One mark, one render. No restore.";
 
 // A tile zoomed in on.
 export const zoomIn = (page: string, side: string) => `${page} on ${side}: zoom in`;
-export const ZOOM_VM = "VM";
-export const ZOOM_RENDER = "Render";
+export const ZOOM_VM = "VMs so far";
+export const ZOOM_RENDER = "Renders so far";
 export const ZOOM_RESTORED = "Restored in";
 export const ZOOM_DRAWN = "Page drawn in";
 export const ZOOM_TOTAL = "Total";

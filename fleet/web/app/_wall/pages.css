@@ -104,6 +104,15 @@
 .pg-zoom dt { font-size: 14px; color: var(--muted); }
 .pg-zoom dd { margin: 0; font: 600 18px var(--mono); }
 .pg-zoom-note { margin-top: 10px; font-size: 15px; color: var(--muted); }
+/* A screen wider than tall and short (a phone on its side): the picture beside its figures. */
+@media (orientation: landscape) and (max-height: 560px) {
+  .pg-zoom-panel { width: fit-content; max-width: calc(100vw - 16px); display: grid; grid-template: "shot head" auto "shot rows" auto "shot note" 1fr "strip note" auto / min(62vw, calc((100dvh - 70px) * 16 / 9)) minmax(180px, 300px); column-gap: 16px; padding: 10px 14px; }
+  .pg-zoom header { grid-area: head; }
+  .pg-zoom .pg-shot { grid-area: shot; align-self: start; }
+  .pg-zoom .pg-strip { grid-area: strip; }
+  .pg-zoom dl { grid-area: rows; margin: 0; gap: 4px 18px; align-content: start; }
+  .pg-zoom-note { grid-area: note; font-size: 14px; }
+}
 
 /* ---- the centre ------------------------------------------------------------------------------ */
 
