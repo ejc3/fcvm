@@ -69,7 +69,7 @@ declare global {
       /** The field's painter: how often it painted, and how many cells its last paint drew. */
       field: () => { paints: number; cells: number };
       /** What the field's pictures have cost so far, the sockets open for them, and the servers whose own picture is there. */
-      sweep: () => (McSweep["stats"] & { open: number; own: number[] }) | null;
+      sweep: () => (McSweep["stats"] & { open: number; own: number[]; last: Record<number, number> }) | null;
     };
   }
 }
@@ -235,16 +235,19 @@ function Sheet({
 }) {
   return (
     <aside className={`win-sheet mc-sheet${narrow ? " narrow" : ""}`} role="dialog" aria-labelledby="mc-sheet-title" data-testid="mc-panel" style={top > 0 ? { top } : undefined}>
+      <div className="win-sheet-head">
+        <span className="total" data-testid="mc-countdown">
+          {panel.countdown}
+        </span>
+        <button type="button" className="btn" onClick={onGiveBack} data-testid="mc-give-back">
+          {panel.giveBack}
+        </button>
+      </div>
       <div className="win-sheet-body">
         <section className="card">
-          <div className="head">
-            <h2 id="mc-sheet-title" data-testid="mc-panel-title">
-              {panel.slot}
-            </h2>
-            <span className="total" data-testid="mc-countdown">
-              {panel.countdown}
-            </span>
-          </div>
+          <h2 id="mc-sheet-title" data-testid="mc-panel-title">
+            {panel.slot}
+          </h2>
           <p className="note" data-testid="mc-keys">
             {panel.keys}
           </p>
@@ -293,9 +296,6 @@ function Sheet({
               ))}
             </div>
           ) : null}
-          <button type="button" className="btn" style={{ justifyContent: "center" }} onClick={onGiveBack} data-testid="mc-give-back">
-            {panel.giveBack}
-          </button>
         </section>
       </div>
     </aside>
@@ -696,10 +696,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
             {
               cells: f.cells,
               aspect: f.layout.cellW / f.layout.cellH,
-              socketOf: (c) => {
-                const url = read === null ? null : streamUrl({ frame_url: c.frame, frame_url_v4: c.frameV4 }, read.family);
-                return url === null ? null : { url, first: read!.first };
-              },
+              socketOf: read && ((c) => {
+                const url = streamUrl({ frame_url: c.frame, frame_url_v4: c.frameV4 }, read.family);
+                return url === null ? null : { url, first: read.first };
+              }),
               held: new Map(f.shown.map((n) => {
                 const t = tiles.peek(fieldKey(n));
                 return [n, t?.world ? { world: t.world, remap: t.remap } : null];
@@ -756,7 +756,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           if (stage3d.current) stage3d.current.budgetOn = on;
         },
         field: () => ({ paints: fieldPainter.paints, cells: fieldPainter.lastCells }),
-        sweep: () => (sweep.current === null ? null : { ...sweep.current.stats, open: sweep.current.open, own: (viewRef.current?.field?.cells ?? []).filter((c) => sweep.current!.about(c, localNow()) !== null).map((c) => c.n) }),
+        sweep: () => (sweep.current === null ? null : { ...sweep.current.stats, open: sweep.current.open, own: (viewRef.current?.field?.cells ?? []).filter((c) => sweep.current!.about(c, localNow()) !== null).map((c) => c.n), last: sweep.current.readAt() }),
       };
     }
   }, [client, tiles, fieldPainter]);

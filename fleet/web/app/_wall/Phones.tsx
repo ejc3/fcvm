@@ -131,6 +131,14 @@ function PanelView({
   onTakeBlur: () => void;
 }) {
   const b = panel.borrow;
+  // The buttons of a phone that was held go with the claim, given back or timed out: the focus one
+  // of them had stays in the panel.
+  const held = b.kind === "yours";
+  const wasHeld = useRef(held);
+  useEffect(() => {
+    if (wasHeld.current && !held && (document.activeElement === null || document.activeElement === document.body)) backRef.current?.focus();
+    wasHeld.current = held;
+  }, [held, backRef]);
   return (
     <aside className={`phone-sheet${narrow ? " narrow" : ""}`} role="dialog" aria-labelledby="phone-title" data-testid="phone-panel" style={narrow ? { top } : undefined}>
       <div className="phone-sheet-head">
@@ -140,6 +148,18 @@ function PanelView({
           </svg>
           {panel.back}
         </button>
+        {b.kind === "yours" ? (
+          // Outside the part that scrolls: the time left and the way to give the phone back are in
+          // view whatever the panel shows.
+          <>
+            <button type="button" className="btn" onClick={() => client.act("release_phone", { claim: b.session })} data-testid="phone-give-back">
+              {b.giveBack}
+            </button>
+            <span className="total" data-testid="phone-countdown">
+              {b.countdown}
+            </span>
+          </>
+        ) : null}
       </div>
       <div className="phone-sheet-body">
         <section className="card">
@@ -184,12 +204,7 @@ function PanelView({
             </>
           ) : b.kind === "yours" ? (
             <>
-              <div className="head">
-                <h2 id="borrow-h">Your phone</h2>
-                <span className="total" data-testid="phone-countdown">
-                  {b.countdown}
-                </span>
-              </div>
+              <h2 id="borrow-h">Your phone</h2>
               <div className="view-switch" role="group" aria-label="View" data-testid="phone-views">
                 {b.views.map((v) => (
                   <button key={v.name} type="button" className="btn" aria-pressed={v.pressed} disabled={v.disabled} onClick={() => onView(v.name)} data-testid={`phone-view-${v.name}`}>
@@ -214,9 +229,6 @@ function PanelView({
                   </button>
                 ))}
               </div>
-              <button type="button" className="btn" style={{ justifyContent: "center" }} onClick={() => client.act("release_phone", { claim: b.session })} data-testid="phone-give-back">
-                {b.giveBack}
-              </button>
             </>
           ) : (
             <>

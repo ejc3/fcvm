@@ -3,6 +3,7 @@
 // StartsEngineState directly, while HUD snapshots notify React at ~10 Hz (or on user click).
 
 import {
+  BEAT_SCENES_UNSAID,
   advancePlayout,
   afterLiveFailure,
   buildHudSnapshot,
@@ -15,11 +16,10 @@ import {
   pinSpecificReceipt,
   pinTileSelection,
   rebaseStartsClock,
-  setFollowSelectedTile,
   type InspectedVmReceipt,
   type LiveTry,
-  STREAM_FLAG_AUDIO_SYNC,
   STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_RESET,
   type StartsEngineState,
   type StreamFrame,
   type StartsHudSnapshot,
@@ -82,6 +82,10 @@ interface Conn {
   syncId: number;
   /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
   pendingAdopt?: boolean;
+  /** Opened on the page's host: its first keyframe says whether the host reset the board for this socket. */
+  pendingReturn?: boolean;
+  /** The scenes its host holds for the beat, from its `sync_reply`. */
+  beatScenes?: readonly number[];
   /** Takes the socket's `audit` answers, by second, while one is asked for. */
   auditAsked: Map<number, (grant: string | null) => void>;
 }
@@ -140,6 +144,7 @@ export class StartsClient {
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
   private locked = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private beatWish = false;
   /** The serving socket's clock estimate. */
   private clock: Clock = { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY };
   /** The host the last serving socket was on, to tell a reconnect from a move. */
@@ -366,11 +371,6 @@ export class StartsClient {
     this.emitHud();
   }
 
-  setFollowSelectedTile(follow: boolean): void {
-    setFollowSelectedTile(this.state, follow);
-    this.emitHud();
-  }
-
   sendMode(mode: StartsSubMode): void {
     this.sendJson({ type: "mode", mode });
   }
@@ -383,7 +383,10 @@ export class StartsClient {
     this.sendJson({ type: "ram_disk", enabled });
   }
 
+  /** This viewer's own wish for the beat. The host holds it for as long as any socket wants it,
+   *  and forgets a socket's wish with the socket. */
   sendAudioSync(enabled: boolean): void {
+    this.beatWish = enabled;
     this.sendJson({ type: "audio_sync", enabled });
   }
 
@@ -478,6 +481,12 @@ export class StartsClient {
     conn.syncTimer = setInterval(() => this.sendSync(conn), 2000);
   }
 
+  private takeBeatScenes(scenes: readonly number[]): void {
+    if (scenes.join() === this.state.beatScenes.join()) return;
+    this.state.beatScenes = scenes;
+    this.emitHud();
+  }
+
   private onSyncReply(conn: Conn, clock: Clock, msg: Record<string, unknown>): void {
     const tSend = Number(msg["t_client_ms"]);
     const tCoord = Number(msg["t_coord_ms"]);
@@ -496,6 +505,8 @@ export class StartsClient {
       const msg = JSON.parse(data) as Record<string, unknown>;
       if (msg["type"] === "sync_reply") {
         if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        conn.beatScenes = Array.isArray(msg["beat_scenes"]) ? msg["beat_scenes"].map(Number) : BEAT_SCENES_UNSAID;
+        if (conn === this.serving) this.takeBeatScenes(conn.beatScenes);
         this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
       } else if (msg["type"] === "audit") {
         conn.auditAsked.get(Number(msg["sec"]))?.(typeof msg["grant"] === "string" ? msg["grant"] : null);
@@ -545,6 +556,7 @@ export class StartsClient {
       } else {
         this.lastHost = entry.host;
         this.state.auditOrigin = entry.coordUrl;
+        conn.pendingReturn = true;
       }
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.clock = moved ? conn.clock : { offsetMs: this.clock.offsetMs, bestRttMs: Number.POSITIVE_INFINITY };
@@ -569,6 +581,13 @@ export class StartsClient {
             this.moveTo(conn, frame);
           }
           return;
+        }
+        if (conn.pendingReturn && frame.kind === "keyframe") {
+          conn.pendingReturn = false;
+          this.askForBeat();
+          // Only the host knows that nobody else was watching and it put the board back. Any
+          // other board is one somebody chose, the default included, and the page takes it.
+          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(this.choices(), frame);
         }
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
@@ -719,16 +738,46 @@ export class StartsClient {
     this.tryNext();
   }
 
-  /** The new socket's first keyframe is in: it serves from here, and the old one is let go. */
-  private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
-    const old = this.serving;
-    const prev = {
+  /** What the page shows of the viewer's choices; `shown` once a board has been drawn. */
+  /** A new socket knows nothing of this viewer's wish for the beat. */
+  private askForBeat(): void {
+    if (this.beatWish) this.sendJson({ type: "audio_sync", enabled: true });
+  }
+
+  private choices() {
+    return {
       mode: this.state.mode,
       sceneId: this.state.sceneId,
       ram: this.state.ramDiskMode,
-      audio: this.state.audioSyncActive,
       shown: this.state.appliedBoardMode !== null,
     };
+  }
+
+  /**
+   * What the viewer chose is the page's, not the host's: tell the serving socket's host where its
+   * first keyframe differs, and hold the board until it answers in that mode and scene.
+   */
+  private carryChoices(prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    if (!prev.shown) return;
+    // The switches go first: the hold below ends at the keyframe in the chosen mode and scene, and
+    // by then the host has taken them.
+    if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
+    if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
+    if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
+    if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
+      this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
+      if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+      this.adoptTimer = setTimeout(() => {
+        this.adoptTimer = null;
+        this.state.holdIdentity = null;
+      }, this.timings.adoptDeadlineMs);
+    }
+  }
+
+  /** The new socket's first keyframe is in: it serves from here, and the old one is let go. */
+  private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const old = this.serving;
+    const prev = this.choices();
     this.attempt = null;
     this.switchRounds = 0;
     if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);
@@ -749,21 +798,9 @@ export class StartsClient {
     rebaseStartsClock(this.state);
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
-    // What the viewer chose is the page's, not the host's: tell the new host where they differ.
-    if (prev.shown) {
-      if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
-      if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
-      if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
-      if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
-      if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
-        this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
-        if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
-        this.adoptTimer = setTimeout(() => {
-          this.adoptTimer = null;
-          this.state.holdIdentity = null;
-        }, this.timings.adoptDeadlineMs);
-      }
-    }
+    this.takeBeatScenes(conn.beatScenes ?? BEAT_SCENES_UNSAID);
+    this.askForBeat();
+    this.carryChoices(prev, first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);
     this.emitHud();

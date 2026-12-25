@@ -2,8 +2,8 @@
 // tile's view socket (PROTOCOL.md, "Minecraft tile"), and the take-over panel of the one server
 // this viewer holds. Pure: the page measures the stage, passes the time in, feeds the view
 // sockets' messages through the parsers below and draws what comes back: in 3D where the browser
-// has WebGL2 (minecraft3d.ts), else as a flat map. The colours are ours: one flat colour per
-// material. No texture, sound or other asset of the game.
+// has WebGL2 (minecraft3d.ts), else as a flat map. The colours and the textures
+// (minecraft-textures.ts) are ours: no texture, sound or other asset of the game.
 
 import { landingView, type LandingView } from "./landing.ts";
 import type { Box } from "./layout.ts";
@@ -67,7 +67,7 @@ export const MATERIALS = [
   "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
 ] as const;
 
-/** One flat colour per material, in the order of `MATERIALS`: our own choice, read from no game file. */
+/** One colour per material for the flat maps, in the order of `MATERIALS`: our own choice, read from no game file. */
 export const MATERIAL_COLORS: readonly string[] = [
   "#1b2027", // unknown
   "#3a6fd0", // water
