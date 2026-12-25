@@ -81,7 +81,8 @@ def restore_ms(rec):
     """The time from the clone's start until its browser first answered, or None when it
     never did. The accept of its port is earlier: the host's forwarder can accept for a
     clone that is still being restored. The driver's start is counted back from the answer,
-    so the harness's own step between the accept and that start is in the number."""
+    so the harness's own steps between the accept and that start, and between the driver's
+    end and `blocking_ms`, are in the number."""
     render = rec.get("render") or {}
     stages = render.get("stages") or {}
     # A prewired target is not asked for: the first answer is the WebSocket's.

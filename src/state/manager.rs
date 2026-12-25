@@ -983,8 +983,9 @@ fn layout_2_state_named_by(bucket: &Path, name: &std::ffi::OsStr) -> Option<Path
 
 /// The states in the bucket `bucket` (`vms/<b>`) of the state directory `state_dir`, as paths
 /// from there: the store is marked through that descriptor, so its running VMs are looked for
-/// through it too, whatever is at its path by then. A bucket that cannot be listed is
-/// returned as itself, which `refuse_other_layouts` then cannot read.
+/// through it too, not at its path. A link at `vms` is followed and one at the bucket is not.
+/// A bucket that cannot be listed is returned as itself, which `refuse_other_layouts` then
+/// cannot read.
 fn older_states_in(state_dir: &HeldDir, bucket: &str) -> Vec<PathBuf> {
     let path = Path::new(bucket);
     match state_dir.list(bucket) {
@@ -1248,10 +1249,11 @@ pub struct StateManager {
     /// that goes through many VMs holds no more.
     ///
     /// The store's owner can move a bucket away and put another directory at its path. A
-    /// manager goes on in the one it holds, name claims included, and the sweeps, which judge
-    /// other VMs' entries, open what is at the path. Checking the path before each use would
-    /// not keep a name to one VM: its token went away with the bucket, so any later claim of
-    /// it succeeds. Buckets are moved only while no VM of the store runs.
+    /// manager goes on in the one it holds, name claims included, until it uses another bucket
+    /// of that kind, and the sweeps, which judge every VM's entries, open what is at the path.
+    /// Checking the path before each use would not keep a name to one VM: its token went away
+    /// with the bucket, so any later claim of it succeeds. Buckets are moved only while no VM
+    /// of the store runs.
     buckets: std::sync::Mutex<Vec<KeptBucket>>,
     /// Set once the state directory's filesystem has refused to give a directory to its owner
     /// (`StateManager::shared_dir`): the next one is not tried.
@@ -2670,7 +2672,9 @@ impl StateManager {
                 let Ok(pid) = pid.parse::<u32>() else {
                     continue;
                 };
-                // What is at the path now, not the bucket kept for this manager's own VM.
+                // What is at the path now, not the bucket kept for this manager's own VM. If
+                // that one was moved away, its own entry is removed too: its state is not at
+                // the path, where every other process looks for it.
                 let vms = self.held().map_err(anyhow::Error::from).and_then(|held| {
                     self.look_below(&held, &format!("{VMS_DIR}/{}", bucket_of(vm_id)))
                 });
@@ -6099,6 +6103,8 @@ mod tests {
 
         manager.sweep_pid_index();
         assert!(manager.pid_entry(me, &other).exists());
+        // Its own state is not at the path either, so its own entry is stale there.
+        assert!(!manager.pid_entry(me, "vm-own").exists());
     }
 
     /// The state directory's owner can remove it and put a link to another directory at its

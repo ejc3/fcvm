@@ -3373,10 +3373,10 @@ both.
   following a link, reads its owner from that descriptor, and names every file it makes,
   renames or removes relative to it, the conversion of older layouts included. A held
   directory that is removed is not looked for again: that manager's writes fail with ENOENT.
-  A bucket that is moved away while a manager holds it stays that manager's; the sweeps open
-  what is at the path. Neither keeps a name to one VM after such a move, because the name's
-  token went with the bucket: move one only while no VM of the store runs. What only reads by
-  path: the listings of every VM (`list_vms`).
+  A manager goes on in a bucket that was moved away until it uses another of that kind; the
+  sweeps open what is at the path. Neither keeps a name to one VM after such a move, because
+  the name's token went with the bucket: move one only while no VM of the store runs. What
+  only reads by path: the listings of every VM (`list_vms`).
 - Root and the state directory's owner share one state directory (privileged tests run as
   root beside unprivileged ones), so a directory root makes (`shared_dir`, a claim
   directory) is handed to the state directory's owner before it appears, and `sweep.stamp`
