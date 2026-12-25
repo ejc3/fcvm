@@ -2308,6 +2308,55 @@ async fn a_minecraft_hosts_servers_reach_the_snapshot_and_its_assignment() {
     assert_eq!(mc["mc-1"].0, 2, "a server given back is reset");
 }
 
+// A host's machine report (PROTOCOL.md, "Machine reports") reaches a visible page at once,
+// under a key that does not name the host, and the host leaves the page when its agent goes.
+/// The next `machines` message `f` accepts. A page goes on receiving other messages, so the
+/// wait has its own guard.
+async fn machines(page: &mut Viewer, f: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(120), page.message_where("machines", f))
+        .await
+        .expect("a machines message within 120 s")
+}
+
+#[tokio::test]
+async fn a_machine_report_reaches_a_page_and_leaves_with_its_agent() {
+    let (url, handle) = coordinator(allow_all()).await;
+    let agent = FakeAgent::connect_hello(&handle, bare_hello("secret-host"));
+    let report = AgentMsg::Health(fleet_core::protocol::HealthReport {
+        id: fleet_core::machine::REPORT_ID.into(),
+        fps: 0.0,
+        gpu: Value::Null,
+        budget_fit: None,
+        t: None,
+        render_ms_max: None,
+        budget_every_pixel: None,
+        boot_id: None,
+        minecraft: None,
+        machine: Some(fleet_core::machine::MachineReport {
+            cpus: Some(64),
+            kernel: Some("secret-host".into()),
+            cpu_pct: Some(12.5),
+            ..Default::default()
+        }),
+        vm_stats: None,
+    });
+    let mut page = Viewer::connect(&url).await;
+    agent.to_coord.send(report).unwrap();
+    let got = machines(&mut page, |_| true).await;
+    assert_eq!(
+        got["hosts"][0]["key"],
+        fleet_core::minecraft::host_key("secret-host")
+    );
+    assert_eq!(got["hosts"][0]["cpus"], 64);
+    assert_eq!(got["hosts"][0]["reading"]["cpu_pct"], 12.5);
+    assert!(!got.to_string().contains("secret-host"), "{got}");
+    // A page that opens later is sent what there is, without waiting for the next report.
+    let mut late = Viewer::connect(&url).await;
+    assert_eq!(machines(&mut late, |_| true).await["hosts"][0]["cpus"], 64);
+    drop(agent);
+    machines(&mut page, |m| m["hosts"] == json!([])).await;
+}
+
 /// With published names, a server's frame URL is its launch's view socket under the subzone,
 /// and players join that name.
 /// A host's status rows reach only the pages that asked for them (`visibility` with
@@ -3971,6 +4020,7 @@ fn recorder() -> (
             ec2_layout,
             broadcast_layout: tokio::sync::watch::channel(None).1,
             minecraft_status: Default::default(),
+            machines: Default::default(),
         },
         reports,
         events,
@@ -4823,6 +4873,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         1_000,
     );
     let outputs = fcvm::fleet::coord::Outputs {
+        machines: Default::default(),
         snapshot,
         ec2: tokio::sync::watch::channel(Vec::new()).0,
         lambda: tokio::sync::watch::channel(Vec::new()).0,
@@ -4850,6 +4901,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         ec2_layout: ec2_layout_rx,
         broadcast_layout: tokio::sync::watch::channel(None).1,
         minecraft_status: Default::default(),
+        machines: Default::default(),
     };
     let before = handle.snapshot.borrow().version;
     handle

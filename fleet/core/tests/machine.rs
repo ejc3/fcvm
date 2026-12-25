@@ -72,9 +72,15 @@ fn a_report_reaches_a_page_with_its_modes_and_the_gpus_use() {
     assert_eq!(h.instance_type.as_deref(), Some("g4dn.metal"));
     assert_eq!(h.cpus, Some(96));
     assert_eq!(h.modes.len(), 1);
-    assert_eq!((h.modes[0].mode.as_str(), h.modes[0].vms), ("wall", Some(1)));
+    assert_eq!(
+        (h.modes[0].mode.as_str(), h.modes[0].vms),
+        ("wall", Some(1))
+    );
     let r = h.reading.as_ref().unwrap();
-    assert_eq!((r.at, r.cpu_pct, r.gpu_pct), (T + 3, Some(12.5), Some(61.0)));
+    assert_eq!(
+        (r.at, r.cpu_pct, r.gpu_pct),
+        (T + 3, Some(12.5), Some(61.0))
+    );
     assert_eq!(h.key, fleet_core::minecraft::host_key(HOST));
 }
 
@@ -186,7 +192,31 @@ fn modes_are_listed_per_host_for_starts_and_pages() {
                    "capacity": 0, "starts_only": true}),
         ),
     );
+    let serving = |s: &State, at: u64, host: &str| {
+        apply(
+            s.clone(),
+            &agent(
+                at,
+                host,
+                json!({"type": "starts", "stream_url": format!("ws://{host}/starts/v1")}),
+            ),
+        )
+    };
+    let gpu = json!({"type": "hello", "host": "g1", "arch": "x86_64", "capacity": 1,
+                     "gpus": [{"name": "T4", "sbdf": "0000:01:00.0"}]});
+    s = apply(s, &agent(T, "g1", gpu));
+    s = serving(&s, T, "g1");
+    let starts = |s: &State| {
+        placement(s, T)
+            .into_iter()
+            .filter(|(_, p)| p.modes.iter().any(|m| m.mode == "starts"))
+            .map(|(host, _)| host)
+            .collect::<Vec<_>>()
+    };
+    // The GPU host stands in until the Starts host serves, and no longer.
+    assert_eq!(starts(&s), ["g1"]);
+    s = serving(&s, T, "s1");
+    assert_eq!(starts(&s), ["s1"]);
     let p = placement(&s, T);
-    assert_eq!(p["s1"].modes[0].mode, "starts");
     assert_eq!(p["s1"].modes[0].vms, None);
 }

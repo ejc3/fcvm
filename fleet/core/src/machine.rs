@@ -80,13 +80,8 @@ fn has_ipv4(s: &str) -> bool {
 
 /// Whether `s` has something shaped like an EC2 id (`i-` and at least eight hex digits).
 fn has_instance_id(s: &str) -> bool {
-    s.match_indices("i-").any(|(i, _)| {
-        s[i + 2..]
-            .bytes()
-            .take_while(u8::is_ascii_hexdigit)
-            .count()
-            >= 8
-    })
+    s.match_indices("i-")
+        .any(|(i, _)| s[i + 2..].bytes().take_while(u8::is_ascii_hexdigit).count() >= 8)
 }
 
 /// A string as a viewer may see it, or none: short, plain ASCII, and naming no host, no
@@ -161,10 +156,13 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
     let f = &state.fleet;
     let mut out: BTreeMap<String, Placed> = BTreeMap::new();
     let mut add = |host: &str, mode: &str, vms: Option<u32>| {
-        out.entry(host.to_string()).or_default().modes.push(ModeVms {
-            mode: mode.to_string(),
-            vms,
-        });
+        out.entry(host.to_string())
+            .or_default()
+            .modes
+            .push(ModeVms {
+                mode: mode.to_string(),
+                vms,
+            });
     };
     let running = |slots: &BTreeMap<u32, crate::state::Slot>, host: &str| {
         let on = slots.values().filter(|s| s.host.as_deref() == Some(host));
@@ -192,12 +190,14 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
         if f.potato.host.as_deref() == Some(name.as_str()) {
             add(name, "potato", Some(f.potato.players.len() as u32));
         }
-        if h.starts_url.is_some() {
-            add(name, "starts", None);
-        }
     }
-    for name in f.starts_hosts.keys() {
-        add(name, "starts", None);
+    // Starts runs on the hosts a page tries first: the Starts machine once it serves, and until
+    // then the GPU hosts that stand in for it.
+    if let Some(v) = crate::view::starts_view(state) {
+        let first = v.hosts.first().map(|h| h.kind);
+        for h in v.hosts.iter().filter(|h| Some(h.kind) == first) {
+            add(&h.host, "starts", None);
+        }
     }
     for name in f.renders.hosts.keys() {
         add(name, "pages", None);
@@ -322,7 +322,7 @@ impl Board {
             .filter_map(|(name, e)| {
                 let (r, at) = e.last.as_ref()?;
                 let p = placed.get(name).cloned().unwrap_or_default();
-                let reading = (now.saturating_sub(*at) <= EXPIRE_MS).then(|| MachineReading {
+                let reading = (now.saturating_sub(*at) <= EXPIRE_MS).then_some(MachineReading {
                     at: *at,
                     cpu_pct: r.cpu_pct,
                     mem_used_mib: r.mem_used_mib,

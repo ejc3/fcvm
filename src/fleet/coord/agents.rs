@@ -334,6 +334,7 @@ where
     handle
         .minecraft_status
         .claim(&host_name, conn, minecraft_servers);
+    handle.machines.claim(&host_name, conn);
     let result = loop {
         match reader.next::<AgentMsg>().await {
             // A host's Minecraft status rows go straight to the pages that asked: they are no
@@ -342,6 +343,11 @@ where
                 minecraft: Some(status),
                 ..
             }))) => handle.minecraft_status.publish(&host_name, conn, status),
+            // A machine report too.
+            Ok(Some(AgentMsg::Health(fleet_core::protocol::HealthReport {
+                machine: Some(report),
+                ..
+            }))) => handle.machines.publish(&host_name, conn, report),
             Ok(Some(msg)) => {
                 if handle.cmds.send(Cmd::AgentMsg { conn, msg }).await.is_err() {
                     break Ok(());
@@ -353,6 +359,7 @@ where
     };
     let _ = handle.cmds.send(Cmd::AgentClosed { conn }).await;
     handle.minecraft_status.forget(&host_name, conn);
+    handle.machines.forget(&host_name, conn);
     result
 }
 

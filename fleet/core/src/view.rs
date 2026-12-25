@@ -967,7 +967,7 @@ pub fn view(state: &State) -> View {
 /// The hosts that serve the Starts board, in the order a page tries them: the hosts that run
 /// only the demo, then the wall's GPU hosts. A Starts-only host with one of its two names
 /// missing goes last, so a fault in one family leaves every viewer on a GPU host.
-fn starts_view(state: &State) -> Option<StartsView> {
+pub(crate) fn starts_view(state: &State) -> Option<StartsView> {
     let f = &state.fleet;
     let listed = |h: &Host, kind| {
         let (url, v4_url) = host_starts_urls(state, h);

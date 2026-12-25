@@ -22,6 +22,7 @@ pub mod hosts;
 pub mod lambda;
 pub mod lambda_front;
 pub mod live;
+pub mod machines;
 pub mod metrics;
 pub mod minecraft_log;
 pub mod minecraft_status;
@@ -162,6 +163,8 @@ pub struct Outputs {
     pub draining: DrainNotices,
     /// Agent hellos for the host launchers, by host name, each sent as the hello is accepted.
     pub hellos: AgentHellos,
+    /// The hosts' machine reports, which the actor tells where each mode is.
+    pub machines: machines::Machines,
     /// The shared scene, for the EC2 tiles' renderers.
     pub scene: watch::Sender<Option<SharedScene>>,
     /// The grid budget, for the EC2 tiles' renderers.
@@ -540,6 +543,9 @@ impl Actor {
             self.published = self.state.version;
             let next = snapshot_of(Some(&self.out.snapshot.borrow()), &self.state);
             self.out.snapshot.send_replace(next);
+            self.out
+                .machines
+                .place(fleet_core::machine::placement(&self.state, now_ms()));
         }
     }
 
@@ -1137,6 +1143,8 @@ pub struct Handle {
     /// The hosts' Minecraft status rows, from the agents' connections to the pages' (never
     /// through the actor: they are no part of the state).
     pub minecraft_status: minecraft_status::MinecraftStatuses,
+    /// The hosts' machine reports for the pages.
+    pub machines: machines::Machines,
 }
 
 impl Handle {
@@ -1380,6 +1388,8 @@ pub fn start_with_clock(
     let (lambda_tx, lambda_rx) = watch::channel(Vec::new());
     let (ec2_layout_tx, ec2_layout_rx) = watch::channel(None);
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
+    let machines = machines::Machines::default();
+    machines.spawn_ticker();
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
     let hosts::HostGroups {
@@ -1426,6 +1436,7 @@ pub fn start_with_clock(
             scene: scene_tx,
             budget: budget_tx,
             zone: names,
+            machines: machines.clone(),
             store,
             owned: owned_tx,
         },
@@ -1443,6 +1454,7 @@ pub fn start_with_clock(
         ec2_layout: ec2_layout_rx,
         broadcast_layout: broadcast_layout_rx,
         minecraft_status: Default::default(),
+        machines,
     };
     let tick = handle.clone();
     tokio::spawn(async move {
@@ -2877,6 +2889,7 @@ mod store_tests {
     #[tokio::test]
     async fn a_submitted_claim_comes_back_with_its_receipt() {
         let out = Outputs {
+            machines: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
@@ -2945,6 +2958,7 @@ mod store_tests {
         );
         let (zone_tx, zone) = watch::channel(Arc::new(authority::Zone::default()));
         let out = Outputs {
+            machines: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
@@ -3057,6 +3071,7 @@ mod store_tests {
     async fn answers_nobody_awaits_are_not_kept() {
         let (tx, _rx) = mpsc::unbounded_channel::<store::StoreCmd>();
         let out = Outputs {
+            machines: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
