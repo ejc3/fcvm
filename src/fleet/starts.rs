@@ -664,6 +664,12 @@ struct WorkerConfig {
     reaping: Arc<Semaphore>,
     remember_store: PathBuf,
     remember_sem: Arc<Semaphore>,
+    /// How long a simulated Remember guest takes over a step.
+    #[cfg(test)]
+    sim_remember_hold: Duration,
+    /// A simulated lineage whose every step fails.
+    #[cfg(test)]
+    sim_remember_fail: Option<usize>,
     remember_memory_dir: Option<PathBuf>,
     /// Long-lived reclaim owner for run-owned Remember checkpoints. Its exclusive flock is held
     /// for the process lifetime and released by the kernel on SIGKILL/exit so the next sweep
@@ -750,6 +756,90 @@ async fn acquire_store_permit_until(
             permit.ok().map(|p| (slot, p))
         }
         _ = tokio::time::sleep_until(deadline) => None,
+    }
+}
+
+/// Remember steps in flight at once: one for each 12.5 starts a second of `--rate`, no more than
+/// the lineages or the stores' admission slots together. That is 12 at the 150 of a host that shares Starts
+/// with the GPU demos, and every lineage from 450 up.
+fn remember_slots(rate: u32, admission_slots: usize) -> usize {
+    let by_rate = usize::try_from(u64::from(rate) * 2 / 25).unwrap_or(usize::MAX);
+    by_rate.min(admission_slots).clamp(1, REMEMBER_COUNT)
+}
+
+/// How long a lineage whose step failed waits before its next one.
+const REMEMBER_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// A lineage's turn in a step. Dropping it puts the lineage back in the launcher's queue, at the
+/// back, also when the step's task panics.
+struct RememberTurn {
+    idx: usize,
+    failed: bool,
+    back: mpsc::UnboundedSender<(usize, bool)>,
+}
+
+impl Drop for RememberTurn {
+    fn drop(&mut self) {
+        let _ = self.back.send((self.idx, self.failed));
+    }
+}
+
+/// The idle lineages, the one that has waited longest first.
+struct RememberQueue {
+    idle: VecDeque<(usize, tokio::time::Instant)>,
+    back: mpsc::UnboundedSender<(usize, bool)>,
+    returns: mpsc::UnboundedReceiver<(usize, bool)>,
+}
+
+impl RememberQueue {
+    fn new() -> Self {
+        let (back, returns) = mpsc::unbounded_channel();
+        let now = tokio::time::Instant::now();
+        RememberQueue {
+            idle: (0..REMEMBER_COUNT).map(|idx| (idx, now)).collect(),
+            back,
+            returns,
+        }
+    }
+
+    fn put_back(&mut self, (idx, failed): (usize, bool)) {
+        let wait = if failed {
+            REMEMBER_RETRY_AFTER
+        } else {
+            Duration::ZERO
+        };
+        self.idle
+            .push_back((idx, tokio::time::Instant::now() + wait));
+    }
+
+    /// The longest-waiting lineage that may run, waiting for one until `deadline`.
+    async fn next(&mut self, deadline: tokio::time::Instant) -> Option<RememberTurn> {
+        loop {
+            while let Ok(back) = self.returns.try_recv() {
+                self.put_back(back);
+            }
+            let now = tokio::time::Instant::now();
+            if let Some(at) = self.idle.iter().position(|&(_, from)| from <= now) {
+                let (idx, _) = self.idle.remove(at)?;
+                return Some(RememberTurn {
+                    idx,
+                    failed: false,
+                    back: self.back.clone(),
+                });
+            }
+            if now >= deadline {
+                return None;
+            }
+            let until = self
+                .idle
+                .iter()
+                .map(|&(_, from)| from)
+                .fold(deadline, std::cmp::min);
+            tokio::select! {
+                Some(back) = self.returns.recv() => self.put_back(back),
+                _ = tokio::time::sleep_until(until) => {}
+            }
+        }
     }
 }
 
@@ -1624,6 +1714,7 @@ async fn run_launcher(
         .collect();
 
     let mut tile_counts = vec![0u16; BOARD_TILES];
+    let mut remember_queue = RememberQueue::new();
 
     loop {
         tick.tick().await;
@@ -1774,21 +1865,24 @@ async fn run_launcher(
                         engine.queue_remember_color(inj.tile, store_rr, (inj.r, inj.g, inj.b));
                     }
                 }
-                let mut launched = 0usize;
-                for _ in 0..REMEMBER_COUNT {
-                    if launched >= 2 {
-                        break;
-                    }
-                    let Ok(permit) = cfg.remember_sem.clone().try_acquire_owned() else {
+                // Every idle lineage starts while there is a slot, and the next one as soon as a
+                // slot or a lineage is free before the tick ends.
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
+                for _ in 0..count {
+                    let permit = tokio::select! {
+                        biased;
+                        permit = cfg.remember_sem.clone().acquire_owned() => permit,
+                        _ = tokio::time::sleep_until(tick_end) => break,
+                    };
+                    let Ok(permit) = permit else {
                         break;
                     };
-                    let idx = store_rr % REMEMBER_COUNT;
-                    store_rr = store_rr.wrapping_add(1);
-                    let Ok(lin_guard) = remember_lineages[idx].clone().try_lock_owned() else {
-                        drop(permit);
+                    let Some(mut turn) = remember_queue.next(tick_end).await else {
+                        break;
+                    };
+                    let Ok(lin_guard) = remember_lineages[turn.idx].clone().try_lock_owned() else {
                         continue;
                     };
-                    launched += 1;
                     let vm_seq = engine.vm_seq.fetch_add(1, Ordering::Relaxed);
                     let nonce_get = engine.next_nonce();
                     let nonce_set = engine.next_nonce();
@@ -1808,6 +1902,8 @@ async fn run_launcher(
                             persist_disk,
                         )
                         .await;
+                        turn.failed = done.rec.flags & REC_FLAG_FAILED != 0;
+                        drop(turn);
                         let _ = tx_c.send(done).await;
                     });
                 }
@@ -2013,6 +2109,8 @@ async fn execute_remember_step(
         let drop_set_reply = std::mem::take(&mut lin.sim_drop_next_set_reply);
         #[cfg(not(test))]
         let drop_set_reply = false;
+        #[cfg(test)]
+        let drop_set_reply = drop_set_reply || cfg.sim_remember_fail == Some(lin_idx);
         let committed = lin
             .sim_checkpoint
             .get_or_insert_with(|| SimRememberCheckpoint {
@@ -2066,6 +2164,10 @@ async fn execute_remember_step(
                 board_rev,
                 failed_record(target, vm_seq, 0, nonce_set),
             );
+        }
+        #[cfg(test)]
+        if !drop_set_reply {
+            tokio::time::sleep(cfg.sim_remember_hold).await;
         }
         let set_req = GuestReq::set(
             nonce_set,
@@ -3221,7 +3323,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
     // previously stopped or SIGKILLed starts-demo process before starting a new run.
     let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
-    let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
+    let admission_slots = store_slots(args.max_inflight_per_store).saturating_mul(stores.len());
+    let remember_sem = Arc::new(Semaphore::new(remember_slots(args.rate, admission_slots)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine =
         SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
@@ -3287,6 +3390,10 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         stores,
         remember_store,
         remember_sem,
+        #[cfg(test)]
+        sim_remember_hold: Duration::ZERO,
+        #[cfg(test)]
+        sim_remember_fail: None,
         remember_memory_dir: args.remember_memory_dir,
         remember_owner_id,
         remember_owner: Some(remember_owner),
@@ -3367,6 +3474,10 @@ mod tests {
             reaping: Arc::new(Semaphore::new(max_inflight)),
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
+            #[cfg(test)]
+            sim_remember_hold: Duration::ZERO,
+            #[cfg(test)]
+            sim_remember_fail: None,
             remember_memory_dir: None,
             remember_owner_id: owner_id,
             remember_owner: Some(owner),
@@ -4972,6 +5083,10 @@ mod tests {
             reaping: Arc::new(Semaphore::new(4)),
             remember_store: dir.path().to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
+            #[cfg(test)]
+            sim_remember_hold: Duration::ZERO,
+            #[cfg(test)]
+            sim_remember_fail: None,
             remember_memory_dir: None,
             remember_owner_id: "starts-demo-testrun0".to_string(),
             remember_owner: None,
@@ -6018,5 +6133,136 @@ exit 1
         }
         answer(&mut ws, serde_json::json!({"type": "sync", "id": 2})).await;
         assert_eq!(engine.mode_scene_rev().1, 3, "only scene 3 was taken");
+    }
+
+    /// The records of `run` of the Remember launcher at `rate` with `slots` steps in flight and a
+    /// simulated guest that takes `CYCLE` over each, with the test's clock at each record.
+    async fn remember_records(
+        rate: u32,
+        slots: usize,
+        fail: Option<usize>,
+        run: Duration,
+    ) -> Vec<(Duration, CompletedVm)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        {
+            let cfg = Arc::get_mut(&mut cfg).expect("the test holds the only handle");
+            cfg.remember_sem = Arc::new(Semaphore::new(slots));
+            cfg.sim_remember_hold = CYCLE;
+            cfg.sim_remember_fail = fail;
+        }
+        let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Remember);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let start = tokio::time::Instant::now();
+        let launcher = tokio::spawn(run_launcher(engine, cfg, rate, false, tx));
+        let end = start + run;
+        let mut got = Vec::new();
+        loop {
+            tokio::select! {
+                done = rx.recv() => got.push((start.elapsed(), done.expect("the launcher stays up"))),
+                _ = tokio::time::sleep_until(end) => break,
+            }
+        }
+        launcher.abort();
+        got
+    }
+
+    /// The median Remember cycle measured on staging.
+    const CYCLE: Duration = Duration::from_millis(236);
+
+    /// Each lineage's verified steps in order: its generations follow each other one by one, a
+    /// cycle apart at least, so none ran twice at once.
+    fn steps_by_lineage(got: &[(Duration, CompletedVm)]) -> Vec<usize> {
+        (0..REMEMBER_COUNT)
+            .map(|i| {
+                let own: Vec<_> = got
+                    .iter()
+                    .filter(|(_, d)| d.rec.tile == remember_tile_index(i))
+                    .filter(|(_, d)| d.rec.flags & REC_FLAG_FAILED == 0)
+                    .collect();
+                for (n, (at, d)) in own.iter().enumerate() {
+                    assert_eq!(d.rec.gen as usize, n + 1, "lineage {i}");
+                    if n > 0 {
+                        assert!(*at - own[n - 1].0 >= CYCLE, "lineage {i} at {at:?}");
+                    }
+                }
+                own.len()
+            })
+            .collect()
+    }
+
+    async fn remember_runs_at(rate: u32, slots: usize, per_sec: f64) {
+        let secs = 10u64;
+        let got = remember_records(rate, slots, None, Duration::from_secs(secs)).await;
+        let steps = steps_by_lineage(&got);
+        let n: usize = steps.iter().sum();
+        eprintln!(
+            "Remember with {slots} slots at {rate}/s: {n} steps in {secs} s of the test's clock"
+        );
+        assert_eq!(n, got.len(), "every step verified");
+        let want = per_sec * secs as f64;
+        assert!(
+            (n as f64) >= want * 0.95 && (n as f64) <= want * 1.02,
+            "{n} of {want}"
+        );
+        let (least, most) = (steps.iter().min().unwrap(), steps.iter().max().unwrap());
+        assert!(
+            most - least <= 1,
+            "no lineage waits while another runs again: {steps:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remember_runs_every_lineage_at_once_on_a_starts_host() {
+        remember_runs_at(1_050, 36, 36.0 / 0.236).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remember_keeps_twelve_slots_busy_beside_the_gpu_demos() {
+        remember_runs_at(150, 12, 12.0 / 0.236).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_remember_lineage_waits_before_it_is_tried_again() {
+        let got = remember_records(1_050, 36, Some(0), Duration::from_secs(10)).await;
+        let tried: Vec<Duration> = got
+            .iter()
+            .filter(|(_, d)| d.rec.tile == remember_tile_index(0))
+            .map(|(at, d)| {
+                assert_ne!(d.rec.flags & REC_FLAG_FAILED, 0);
+                *at
+            })
+            .collect();
+        assert!(
+            tried.len() >= 8 && tried.len() <= 11,
+            "{} tries in 10 s",
+            tried.len()
+        );
+        for pair in tried.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_secs(1), "{pair:?}");
+        }
+        // The others keep their pace.
+        assert!(
+            got.len() - tried.len() >= 1_400,
+            "{}",
+            got.len() - tried.len()
+        );
+    }
+
+    #[test]
+    fn remember_takes_its_slots_from_the_rate_and_the_admission_slots() {
+        // The agent gives four stores of 32.
+        assert_eq!(remember_slots(150, 128), 12, "the GPU host");
+        assert_eq!(remember_slots(1_050, 128), REMEMBER_COUNT, "a Starts host");
+        assert_eq!(remember_slots(449, 128), 35);
+        assert_eq!(remember_slots(450, 128), REMEMBER_COUNT);
+        assert_eq!(remember_slots(1_050, 4), 4);
+        assert_eq!(remember_slots(1, 128), 1);
     }
 }
