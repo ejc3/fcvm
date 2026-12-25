@@ -858,6 +858,7 @@ impl Actor {
                     .count();
                 let plan = poster::Plan {
                     missing: unfilled + f.fcvm_dark.len(),
+                    layout_generation: f.layout.generation,
                     step: d.step,
                     arrive_t: d.arrive_t,
                     hold_until_t: d.hold_until(),

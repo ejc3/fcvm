@@ -617,7 +617,7 @@ impl Emitter {
         if !self.header_sent {
             return;
         }
-        let bytes = Frame {
+        let mut bytes = Frame {
             key: e.key,
             width: g.width as u16,
             height: g.height as u16,
@@ -628,8 +628,12 @@ impl Emitter {
         .encode();
         self.frame_no = self.frame_no.wrapping_add(1);
         let size = bytes.len();
+        let pending = self.pending.remove(&k);
+        if pending.as_ref().is_some_and(|p| p.black > 0) {
+            bytes[5] |= frame::FLAG_HOLED;
+        }
         self.shared.publish(Out::Frame { key: e.key, bytes });
-        if let Some(p) = self.pending.remove(&k) {
+        if let Some(p) = pending {
             let now = Instant::now();
             let ms = |a: Instant| now.duration_since(a).as_secs_f64() * 1000.0;
             self.shared.record(FrameTiming {

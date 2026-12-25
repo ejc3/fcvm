@@ -782,15 +782,22 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A source that fails is read once more.
+(through the `ffmpeg` CLI). A source whose first read fails, or has no header within half the
+time left to the capture time, is read once more; the second read has until the stop's capture
+ends. A frame more than 5 frames past the capture time is refused. A capture that can start
+only with less than 1 s left to that time, or after it (a place filled late), takes the frame
+1 s after its start instead, if the hold lasts 5 frames longer than that.
 
 The poster is the page's first paint, so only a whole one is published. A stop keeps the
 previous poster when a place of the wall has no picture to give (its tile is lent to a
 visitor or not running, or the place is dark; an aggregator draws these black inside its own
-region), when a source fails twice, or when the parts leave part of the image uncovered (a
-gap of up to 4 pixels between parts is rounding). Standby GPUs have no place on the wall and
-do not count. A stop that gets no capture says why in the coordinator's log
-(`poster skipped` with its `reason`), once each time the reason changes.
+region), when a source fails twice, when an aggregator's frame has a tile drawn black (flags
+bit 1), or when the parts leave part of the image uncovered (no uncovered square wider than 4
+pixels: that is rounding). A capture is also thrown away when, by the time it is encoded, a
+tile has been lent, a place has emptied, a race or a placed tile is starting, or the sources
+or the layout generation have changed. Standby GPUs have no place on the wall and do not
+count. A stop that gets no capture says why in the coordinator's log (`poster skipped` with
+its `reason`), once each time the reason changes.
 Served with `Cache-Control: public, max-age=10` and `Access-Control-Allow-Origin: *` (the
 page reads it from its own origin); `404` with `no-store` until the first poster exists. A stop whose capture does not finish before the flight keeps the previous
 poster, and so does a stop while a race runs or any placed tile is starting or
@@ -3166,8 +3173,9 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   `{"codec","width","height","full_width","full_height","x0","y0","fps":30,
   "crop":{"left":0,"top":0,"right":0,"bottom":0},"aggregate":true,"tiles":[...]}`,
   `x0, y0` the region's top-left pixel in the whole image; then FCVF frames, each at the
-  slot's `t`. A viewer that joins gets the header and every frame since the last
-  keyframe, then live frames; one that falls behind resumes at the next keyframe. A
+  slot's `t`, with flags bit 1 set when any of its tiles is drawn black. A viewer that
+  joins gets the header and every frame since the last keyframe, then live frames; one that
+  falls behind resumes at the next keyframe. A
   layout change sends a new header and a keyframe. A tile stream's own header can change
   mid-stream (a re-tile changes its height at `rect_from_frame`); the aggregator takes the
   new header and decodes the frames that follow at its size. Each generation subscribes
@@ -3604,7 +3612,7 @@ Then binary messages, each one access unit:
 |-------|---------|
 | 0-3 | ASCII `FCVF` |
 | 4 | version, 1 |
-| 5 | flags: bit 0 keyframe |
+| 5 | flags: bit 0 keyframe; bit 1, set only by an aggregator: a tile of the region is black ("Aggregator") |
 | 6-7 | width, u16 LE (the delivered picture, overlap included) |
 | 8-9 | height, u16 LE |
 | 10-17 | `t`, f64 LE |

@@ -2618,6 +2618,9 @@ async fn fake_aggregate(epoch: u64, x0: u32, yuv: [u8; 3]) -> String {
     url
 }
 
+/// A header bound for tests of what is read, not of how long it may take.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 /// The poster reads an aggregator that holds admission keys as a holder of a direct token,
 /// sent as each stream's first message: the URL carries none, and without the token the
 /// region is missing.
@@ -2670,13 +2673,19 @@ async fn the_poster_sends_its_token_as_the_first_message() {
     });
     let token = key.direct_token("poster", now_ms() / 1000 + 600);
     assert!(
-        poster::compose(std::slice::from_ref(&url), Some(&token), &Raw, 1.0)
-            .await
-            .is_ok(),
+        poster::compose(
+            std::slice::from_ref(&url),
+            Some(&token),
+            &Raw,
+            1.0,
+            PATIENCE
+        )
+        .await
+        .is_ok(),
         "the poster with its token"
     );
     assert!(
-        poster::compose(std::slice::from_ref(&url), None, &Raw, 1.0)
+        poster::compose(std::slice::from_ref(&url), None, &Raw, 1.0, PATIENCE)
             .await
             .is_err(),
         "a poster without a token got a frame"
@@ -3202,14 +3211,83 @@ async fn refusing(url: &str, refuse: usize) -> String {
     url
 }
 
-/// Two renderers, the two halves of an 8 x 2 image.
+/// A renderer's stream of one frame at scene time `t`, then silence: what `compose` reads
+/// from it does not depend on the machine's speed.
+async fn still_renderer(x0: u32, yuv: [u8; 3], t: f64) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/frames", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let h = json!({"codec": "raw", "width": 4, "height": 2, "full_width": 8,
+                    "full_height": 2, "x0": x0, "y0": 0, "fps": 30});
+                if ws.send(Message::Text(h.to_string().into())).await.is_err() {
+                    return;
+                }
+                let mut au = Vec::new();
+                for v in yuv {
+                    au.extend(std::iter::repeat_n(v, 8));
+                }
+                let f = Frame {
+                    key: true,
+                    width: 4,
+                    height: 2,
+                    t,
+                    number: 0,
+                    au,
+                };
+                if ws.send(Message::Binary(f.encode().into())).await.is_err() {
+                    return;
+                }
+                while ws.next().await.is_some() {}
+            });
+        }
+    });
+    url
+}
+
+/// Two renderers, the two halves of an 8 x 2 image, each with its frame at scene time 1.
 async fn two_halves() -> (String, String) {
-    let epoch = now_ms();
-    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let left = fake_renderer(epoch, 0, [63, 102, 240], asked.clone(), on.clone()).await;
-    let right = fake_renderer(epoch, 4, [32, 240, 118], asked, on).await;
+    let left = still_renderer(0, [63, 102, 240], 1.0).await;
+    let right = still_renderer(4, [32, 240, 118], 1.0).await;
     (left, right)
+}
+
+/// Accepts the first connection and says nothing on it, and forwards the later ones to the
+/// stream at `url`.
+async fn hanging_once(url: &str) -> String {
+    let upstream = url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/frames")
+        .to_string();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/frames", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((mut tcp, _)) = l.accept().await else {
+                return;
+            };
+            if held.is_empty() {
+                held.push(tcp);
+                continue;
+            }
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(mut to) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut to).await;
+            });
+        }
+    });
+    url
 }
 
 /// A source that fails twice is a region missing, so the capture is no poster.
@@ -3219,7 +3297,7 @@ async fn a_capture_with_a_failed_source_is_no_poster() {
     let dead = refusing(&right, usize::MAX).await;
     let got = tokio::time::timeout(
         Duration::from_secs(120),
-        poster::compose(&[left, dead], None, &Raw, 0.0),
+        poster::compose(&[left, dead], None, &Raw, 1.0, PATIENCE),
     )
     .await
     .expect("compose");
@@ -3234,13 +3312,141 @@ async fn a_source_that_fails_once_is_read_again() {
     let flaky = refusing(&right, 1).await;
     let pic = tokio::time::timeout(
         Duration::from_secs(120),
-        poster::compose(&[left, flaky], None, &Raw, 0.0),
+        poster::compose(&[left, flaky], None, &Raw, 1.0, PATIENCE),
     )
     .await
     .expect("compose")
     .expect("a whole picture");
     assert_eq!((pic.width, pic.height), (8, 2));
     assert_eq!((pic.data[0], pic.data[7]), (63, 32), "both halves");
+}
+
+/// A first read that connects and then says nothing leaves time for the second to join
+/// before the capture time: a direct renderer replays nothing, so a later join has no
+/// frame of that time.
+#[tokio::test]
+async fn a_source_that_hangs_once_is_read_again() {
+    let epoch = now_ms();
+    // The stop ends a few seconds after this, as a real one does.
+    let at = 5.5;
+    let left = still_renderer(0, [63, 102, 240], at).await;
+    // Live frames from the join on.
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let right = fake_renderer(epoch, 4, [32, 240, 118], asked, on).await;
+    let stuck = hanging_once(&right).await;
+    // As `poster::run` gives it: half the time to the capture time.
+    let header_within = Duration::from_secs_f64(at / 2.0);
+    let pic = tokio::time::timeout(
+        Duration::from_secs(120),
+        poster::compose(&[left, stuck], None, &Raw, at, header_within),
+    )
+    .await
+    .expect("compose")
+    .expect("a whole picture");
+    assert_eq!((pic.data[0], pic.data[7]), (63, 32), "both halves");
+}
+
+/// A frame well after the capture time is another picture than the other parts'.
+#[tokio::test]
+async fn a_part_from_well_after_the_capture_time_is_no_poster() {
+    let left = still_renderer(0, [63, 102, 240], 1.0).await;
+    let late = still_renderer(4, [32, 240, 118], 4.0).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(120),
+        poster::compose(&[left, late], None, &Raw, 1.0, PATIENCE),
+    )
+    .await
+    .expect("compose");
+    assert!(got.is_err(), "parts of two different frames made a poster");
+}
+
+/// The parts are read from the sources of the plan made before the capture. A wall that
+/// reads other streams once the capture is done may have re-tiled under it, so the capture
+/// is thrown away.
+#[tokio::test]
+async fn a_source_that_changes_during_the_capture_is_no_poster() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let epoch = now_ms();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sending = Arc::new(AtomicBool::new(false));
+    let left = fake_renderer(epoch, 0, [63, 102, 240], asked.clone(), sending.clone()).await;
+    // Another colour, so a published poster says which of the two it read.
+    let moved = fake_renderer(epoch, 0, [200, 102, 240], asked.clone(), sending.clone()).await;
+    let right = fake_renderer(epoch, 4, [32, 240, 118], asked.clone(), sending.clone()).await;
+    let config = Config {
+        fcvm_tiles: 2,
+        ec2_max: 1,
+        ..Config::default()
+    };
+    let ec2: Arc<dyn ec2::Ec2Driver> = Arc::new(ec2::FakeEc2::new(
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+    ));
+    let (handle, _actor) = start(
+        State::new(config, epoch),
+        None,
+        Some(ec2),
+        Some(right),
+        None,
+        None,
+    );
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+    ));
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
+    agent.assign().await;
+    let aggregate = |frame_url: String| AgentMsg::Aggregate {
+        frame_url,
+        ipv6: None,
+        ipv4: None,
+        v4_port: None,
+    };
+    agent.to_coord.send(aggregate(left)).unwrap();
+    agent.report("slot-1", "running", 1);
+    agent.report("slot-2", "running", 1);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while asked.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the poster never subscribed");
+    agent.to_coord.send(aggregate(moved.clone())).unwrap();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !handle
+            .poster_plan()
+            .await
+            .is_some_and(|p| p.sources.contains(&moved))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the new source");
+    sending.store(true, Ordering::SeqCst);
+    let still = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Some(s) = poster.latest() {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no poster at a later stop");
+    // The first pixel of the 8 x 2 PPM, after its header.
+    let body = &still.bytes[still.bytes.len() - 8 * 2 * 3..];
+    assert_eq!(
+        body[..3],
+        poster::rgb_of(200, 102, 240),
+        "the capture that read the old source was published"
+    );
+    drop(agent);
 }
 
 /// A host's aggregator draws a lent tile black inside its own region, so what the parts
@@ -3284,13 +3490,13 @@ async fn a_lent_tile_behind_an_aggregator_keeps_the_previous_poster() {
     let first = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             match handle.poster_plan().await {
-                Some(p) if p.sources.len() == 2 => return p,
+                Some(p) if p.sources.len() == 2 && p.missing == 0 => return p,
                 _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
     })
     .await
-    .expect("a plan with both aggregators");
+    .expect("a plan with both aggregators and every place filled");
     handle
         .apply(Event::ViewerJoined {
             at: now_ms(),
@@ -3325,6 +3531,36 @@ async fn a_lent_tile_behind_an_aggregator_keeps_the_previous_poster() {
         poster.latest().is_none(),
         "a poster was published with a tile lent: it has a hole"
     );
+    // With the tile back the same wall gives a poster, so the claim is what kept it away.
+    let released = handle
+        .apply(Event::Intent {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            id: "r1".into(),
+            name: "release_gpu".into(),
+            args: json!({}),
+            check: None,
+            secret: None,
+        })
+        .await
+        .expect("a receipt");
+    assert_eq!(
+        released.outcome,
+        fleet_core::state::Outcome::Committed,
+        "{released:?}"
+    );
+    // The claim and the return each relaunched the lent tile; the other's report changes
+    // nothing.
+    agent.report("slot-1", "running", 3);
+    agent.report("slot-2", "running", 3);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while poster.latest().is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no poster once the tile was back");
 }
 
 /// A cross-origin browser is refused unless its origin is configured; same-origin pages

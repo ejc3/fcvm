@@ -16,6 +16,7 @@ use fcvm::fleet::aggregate::codec::{EncodeParams, Raw};
 use fcvm::fleet::aggregate::compose::Picture;
 use fcvm::fleet::aggregate::frame::{Crop, Frame, Header};
 use fcvm::fleet::aggregate::{router, run, Layout, Options, Shared, TileSpec};
+use fcvm::fleet::coord::poster;
 use fleet_core::tiling::Rect;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -419,6 +420,121 @@ async fn a_region_with_no_tiles_streams_black() {
             .all(|(p, plane)| plane.iter().all(|v| *v == [16, 128, 128][p])));
     }
     cancel.cancel();
+}
+
+/// A tile whose renderer is up and has sent no frame is drawn black inside the region,
+/// which the region's header cannot show: the coordinator's poster must refuse that frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_poster_refuses_a_region_with_a_black_tile() {
+    let epoch = now_ms() - 10_000;
+    // The whole 128 x 72 image as two halves; `from_k` of the right one's renderer says
+    // when it starts to draw.
+    let aggregate = |right_from_k: i64| async move {
+        let mut tiles = Vec::new();
+        for (i, from_k) in [(0u32, i64::MIN), (1, right_from_k)] {
+            let url = start_tile(FakeTile {
+                header: Header {
+                    codec: "raw".into(),
+                    width: 64,
+                    height: 72,
+                    full_width: 128,
+                    full_height: 72,
+                    x0: 64 * i,
+                    y0: 0,
+                    fps: FPS,
+                    crop: Crop::default(),
+                },
+                id_u: 60 + 30 * i as u8,
+                epoch,
+                queries: Arc::default(),
+                from_k,
+                switch: None,
+                lag_ms: 0.0,
+            })
+            .await;
+            tiles.push(TileSpec {
+                id: format!("slot-{}", i + 1),
+                rect: Rect {
+                    x: 0.5 * i as f64,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                },
+                url: Some(url),
+            });
+        }
+        let shared = Shared::new();
+        shared.set_layout(Layout {
+            epoch_unix_ms: epoch,
+            image_aspect: 16.0 / 9.0,
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            tiles,
+            generation: 1,
+            from_frame: 0,
+            admit_keys: Vec::new(),
+        });
+        let cancel = CancellationToken::new();
+        let opts = Options {
+            image_height: 72,
+            // Longer than the test, so a viewer's replay always holds the frame at `at`.
+            encode: EncodeParams {
+                keyint: FPS * 600,
+                ..Default::default()
+            },
+            ..Options::default()
+        };
+        tokio::spawn(run(shared.clone(), Arc::new(Raw), opts, cancel.clone()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(shared)).await.unwrap() });
+        (format!("ws://{addr}/frames"), cancel.drop_guard())
+    };
+    let (whole, _a) = aggregate(i64::MIN).await;
+    let (holed, _b) = aggregate(i64::MAX).await;
+    // Each is read once its picture shows the tiles whose renderers draw, at a time half a
+    // second past that frame.
+    let read = |url: String, right_u: u8| async move {
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(&url).await.unwrap();
+        let drawn_t = loop {
+            let Message::Binary(b) = next_msg(&mut ws).await else {
+                continue;
+            };
+            let f = Frame::parse(&b).unwrap();
+            let pic = Picture {
+                width: 128,
+                height: 72,
+                data: f.au,
+            };
+            if pic.get(0, 0)[1] == 60 && pic.get(64, 0)[1] == right_u {
+                break f.t;
+            }
+        };
+        let at = drawn_t + 0.5;
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            poster::compose(
+                std::slice::from_ref(&url),
+                None,
+                &Raw,
+                at,
+                Duration::from_secs(120),
+            ),
+        )
+        .await
+        .expect("compose")
+    };
+    read(whole, 90)
+        .await
+        .expect("a region with every tile drawn");
+    assert!(
+        read(holed, 128).await.is_err(),
+        "a region with a black tile made a poster"
+    );
 }
 
 /// A new layout generation (the region re-tiled) keeps the old composite until every tile
