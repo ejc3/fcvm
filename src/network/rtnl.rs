@@ -21,6 +21,7 @@ const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 
 pub const RTM_NEWLINK: u16 = 16;
+pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
@@ -372,6 +373,7 @@ impl Rtnl {
 }
 
 pub const RTM_NEWROUTE: u16 = 24;
+pub const RTM_DELROUTE: u16 = 25;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
@@ -698,6 +700,18 @@ impl Rtnl {
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
+    /// `ip -6 route del ADDRESS/128 dev INDEX` in the main table. ESRCH when there is none.
+    pub fn del_device_route6(&mut self, address: std::net::Ipv6Addr, index: u32) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RT_SCOPE_NOWHERE: u8 = 255;
+        // protocol and type 0: whichever the route has
+        let mut payload = rtmsg(128, RT_TABLE_MAIN, 0, RT_SCOPE_NOWHERE, 0, 0);
+        payload[0] = libc::AF_INET6 as u8;
+        attr(&mut payload, RTA_DST, &address.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_DELROUTE, 0, &payload)
+    }
+
     /// `ip -6 addr add ADDRESS/PREFIX dev INDEX nodad`: usable at once, with no duplicate
     /// detection run out of the link first.
     pub fn add_address6(
@@ -731,6 +745,35 @@ impl Rtnl {
         payload.push(0);
         attr(&mut payload, NDA_DST, &address.octets());
         self.change(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 neigh del proxy ADDRESS dev INDEX`. ENOENT when there is no such entry.
+    pub fn del_proxy_neighbour6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+    ) -> io::Result<()> {
+        const NTF_PROXY: u8 = 0x08;
+        // struct ndmsg: family, two pad bytes, a pad short, index, state, flags, type.
+        let mut payload = vec![libc::AF_INET6 as u8, 0, 0, 0];
+        payload.extend_from_slice(&(index as i32).to_ne_bytes());
+        payload.extend_from_slice(&[0, 0, NTF_PROXY, 0]);
+        attr(&mut payload, NDA_DST, &address.octets());
+        self.change(RTM_DELNEIGH, 0, &payload)
+    }
+
+    /// `ip link del NAME`, and of a veth its peer. ENODEV when there is no such link.
+    ///
+    /// Its addresses and routes go with it. The kernel answers only after two
+    /// `rcu_barrier`s in `netdev_run_todo`, 25 to 40 ms on Linux 7.0 in which the caller
+    /// sleeps: do not call it on a runtime worker.
+    pub fn del_link(&mut self, name: &str) -> io::Result<()> {
+        // struct ifinfomsg: family, pad, type, index, flags, change; the name says which.
+        let mut payload = vec![0u8; 16];
+        let mut ifname = name.as_bytes().to_vec();
+        ifname.push(0);
+        attr(&mut payload, IFLA_IFNAME, &ifname);
+        self.change(RTM_DELLINK, 0, &payload)
     }
 
     /// `ip addr del ADDRESS/PREFIX dev INDEX`.

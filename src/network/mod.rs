@@ -146,6 +146,17 @@ pub trait NetworkManager: Send + Sync {
     /// Default: no-op (bridged and routed have no helper process).
     fn start_kill_processes(&mut self) {}
 
+    /// Whether [`Self::cleanup`] may run while the VM's processes, all sent SIGKILL, are still
+    /// exiting. A routed network's is mostly a wait in the kernel, so teardown overlaps the two.
+    fn cleanup_beside_processes(&self) -> bool {
+        false
+    }
+
+    /// This process has its last VM and exits after [`Self::cleanup`]. A link that the kernel
+    /// destroys with the VM's namespace, once the VM's processes and this one hold it no
+    /// more, may then be left to it instead of waited for.
+    fn leave_link_to_kernel(&mut self) {}
+
     /// Take the host listeners of the published ports, so `cleanup` leaves them open for
     /// a restore in this process to listen on (`RoutedNetwork::with_port_listeners`).
     /// Until that restore binds, a client is queued in their backlogs instead of being

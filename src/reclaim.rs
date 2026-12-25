@@ -4067,21 +4067,26 @@ mod tests {
             remove.contains("delete_subvolume(") && !remove.contains("Command"),
             "remove_snapshot_dir spawns a helper of its own: check it and list it here"
         );
-        let checked: [(&str, &str, &[&str]); 6] = [
+        // These run no helper: the process that calls makes the system calls itself.
+        for (source, function) in [
+            (
+                include_str!("network/namespace.rs"),
+                "pub async fn delete_namespace(",
+            ),
+            (
+                include_str!("network/veth.rs"),
+                "pub async fn delete_veth_pair(",
+            ),
+        ] {
+            assert!(!body_of(source, function).contains("ommand"), "{function}");
+        }
+        let checked: [(&str, &str, &[&str]); 5] = [
             ("reclaim", reclaim, &["async fn undo_rule("]),
             ("storage::disk", disk, &["async fn delete_subvolume("]),
             (
-                "network::namespace",
-                include_str!("network/namespace.rs"),
-                &["pub async fn delete_namespace("],
-            ),
-            (
                 "network::veth",
                 include_str!("network/veth.rs"),
-                &[
-                    "pub async fn delete_veth_pair(",
-                    "pub async fn delete_host_route_to_guest(",
-                ],
+                &["pub async fn delete_host_route_to_guest("],
             ),
             (
                 "network::portmap",

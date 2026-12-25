@@ -2804,7 +2804,9 @@ fn verify_process_reaped(label: &str, identity: Option<(u32, u64)>) -> Result<()
 ///    exit before the next was even signalled, which serialized ~40ms of VMM address-space
 ///    reclaim, the holder's exit and ~28ms of pasta teardown that could have overlapped.
 /// 2. **Join the waits together**, so the total is the slowest exit rather than their sum.
-/// 3. **Network cleanup**, once the processes that were using the namespace are gone.
+/// 3. **Network cleanup**, once the processes that were using the namespace are gone. A
+///    network whose cleanup they do not hinder (`cleanup_beside_processes`) is cleaned up
+///    during step 2, so `processes_us` and `network_us` overlap there.
 /// 4. **On-disk reaping — synchronous, always.** State file, NFS exports, Firecracker log,
 ///    VM data directory.
 ///
@@ -3146,8 +3148,23 @@ async fn cleanup_vm_inner(
             bail!(errors.join("; "))
         }
     };
-    let ((), holder_reaped, health_stopped, listeners_stopped) =
-        tokio::join!(vmm_reaped, holder_reaped, health_stopped, listeners_stopped);
+    let beside = network.cleanup_beside_processes();
+    let processes_gone = async {
+        let gone = tokio::join!(vmm_reaped, holder_reaped, listeners_stopped);
+        (gone, kill_start.elapsed().as_micros())
+    };
+    // The health monitor enters the namespace, so it has stopped before anything is removed.
+    let health_then_network = async {
+        let health_stopped = health_stopped.await;
+        let network_start = std::time::Instant::now();
+        let cleaned = match beside {
+            true => Some((network.cleanup().await, network_start.elapsed().as_micros())),
+            false => None,
+        };
+        (health_stopped, cleaned)
+    };
+    let ((((), holder_reaped, listeners_stopped), processes_us), (health_stopped, cleaned_beside)) =
+        tokio::join!(processes_gone, health_then_network);
     failures.record("reaping namespace holder process", holder_reaped);
     failures.record("stopping health monitor", health_stopped);
     failures.record("stopping VM listeners", listeners_stopped);
@@ -3159,7 +3176,6 @@ async fn cleanup_vm_inner(
         "verifying namespace holder process reap",
         verify_process_reaped("namespace holder", holder_process_identity),
     );
-    let processes_us = kill_start.elapsed().as_micros();
 
     // Sampled HERE, before network cleanup reaps pasta, so the delta covers exactly the two
     // processes whose pre-kill CPU we subtracted. Anything reaped later (pasta) would add
@@ -3168,10 +3184,17 @@ async fn cleanup_vm_inner(
         .saturating_sub(cpu_before)
         .saturating_sub(cpu_spent_before_kill);
 
-    // --- Phase 3: network teardown, now that nothing is using the namespace. -----------
-    let network_start = std::time::Instant::now();
-    failures.record("cleaning network", network.cleanup().await);
-    let network_us = network_start.elapsed().as_micros();
+    // --- Phase 3: network teardown, now that nothing is using the namespace. A network that
+    // does not mind the exiting processes is gone already. --------------------------------
+    let (cleaned, network_us) = match cleaned_beside {
+        Some(cleaned) => cleaned,
+        None => {
+            let network_start = std::time::Instant::now();
+            let cleaned = network.cleanup().await;
+            (cleaned, network_start.elapsed().as_micros())
+        }
+    };
+    failures.record("cleaning network", cleaned);
 
     // --- Phase 4: on-disk reaping. Synchronous — cleanup_vm does not return until every
     // one of these is done. They are independent of each other, so they run concurrently;
@@ -12063,6 +12086,28 @@ mod tests {
             log < substrate,
             "the VMM log is resolved after prepare_clone_substrate starts the holder"
         );
+    }
+
+    /// Teardown removes a network beside the exiting processes only when the network says it
+    /// may, only after every signal is out, and never while the health monitor, which enters
+    /// the namespace, still runs.
+    #[test]
+    fn a_network_goes_beside_the_exiting_processes_only_after_signals_and_the_monitor() {
+        let source = include_str!("common.rs");
+        let cleanup = &source[source.find("async fn cleanup_vm_inner(").unwrap()..];
+        let cleanup = &cleanup[..cleanup.find("\n}\n").unwrap()];
+        let at = |text: &str| cleanup.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let order = [
+            at("vm_manager.start_kill()"),
+            at("network.start_kill_processes()"),
+            at("network.cleanup_beside_processes()"),
+            at("let health_stopped = health_stopped.await;"),
+            at("true => Some((network.cleanup().await"),
+            at("tokio::join!(processes_gone, health_then_network)"),
+            at("let cleaned = network.cleanup().await;"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        assert_eq!(cleanup.matches("network.cleanup()").count(), 2);
     }
 
     /// The extra disks a clone reflinks into its disk directory are made while holding one of

@@ -368,21 +368,13 @@ async fn remove_address_objects(
             Err(error) => return Undo::Kept(error.to_string()),
         }
     }
-    let address = address.to_string();
-    match crate::utils::helper_command("ip")
-        .args(["-6", "neigh", "del", "proxy", &address, "dev", iface])
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => {}
-        // RTNETLINK's ENOENT: the entry is gone already.
-        Ok(output) if String::from_utf8_lossy(&output.stderr).contains("No such file") => {}
-        Ok(output) => {
-            return Undo::Kept(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
-        Err(error) => return Undo::Kept(error.to_string()),
+    let removed = super::rtnl::link_index(iface)
+        .and_then(|index| super::rtnl::Rtnl::open()?.del_proxy_neighbour6(index, address));
+    match removed {
+        // the entry is gone already
+        Err(error) if error.raw_os_error() != Some(libc::ENOENT) => Undo::Kept(error.to_string()),
+        _ => Undo::Done,
     }
-    Undo::Done
 }
 
 /// Refuse `--ipv6-address` for a VM that does not use routed networking: only routed
@@ -528,6 +520,8 @@ pub struct RoutedNetwork {
     // Network state (populated during setup)
     namespace_id: Option<String>,
     host_veth: Option<String>,
+    /// Cleanup leaves the veth to the kernel ([`NetworkManager::leave_link_to_kernel`]).
+    link_goes_with_namespace: bool,
     vm_ipv6: Option<String>,
     /// Held from the moment `vm_ipv6` is chosen until `cleanup` has removed everything
     /// that names it.
@@ -552,6 +546,31 @@ fn routed_proxy_relays(http: Option<&str>, https: Option<&str>) -> tcp_proxy::Sc
 }
 
 impl RoutedNetwork {
+    async fn delete_veth(&self) {
+        if let Some(ref host_veth) = self.host_veth {
+            if let Err(e) = veth::delete_veth_pair(host_veth).await {
+                warn!(error = %e, host_veth = %host_veth, "veth pair cleanup failed");
+            }
+        }
+    }
+
+    /// Remove the host's route to the VM through its veth. Either one gone already is not a
+    /// failure.
+    fn remove_host_route(&self) -> Result<()> {
+        let (Some(address), Some(host_veth)) = (&self.vm_ipv6, &self.host_veth) else {
+            return Ok(());
+        };
+        let address = address.parse().context("parsing the VM's address")?;
+        let removed = super::rtnl::link_index(host_veth)
+            .and_then(|index| super::rtnl::Rtnl::open()?.del_device_route6(address, index));
+        match removed {
+            Err(e) if !matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENODEV)) => {
+                Err(e).context("deleting the route")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `tap_device` is the caller's derivation of the TAP name. `setup()`
     /// replaces it with the name from the reservation it makes, for the same
     /// reason as `BridgedNetwork::new`.
@@ -569,6 +588,7 @@ impl RoutedNetwork {
             restore_mode: false,
             namespace_id: None,
             host_veth: None,
+            link_goes_with_namespace: false,
             vm_ipv6: None,
             address_lease: None,
             default_iface: None,
@@ -1498,6 +1518,19 @@ impl NetworkManager for RoutedNetwork {
         })
     }
 
+    /// The VMM uses the namespace, which lives until it has exited, and the TAP in it, not
+    /// what cleanup removes. With MASQUERADE a helper process removes the rule, whose CPU
+    /// time teardown would count as the VMM's.
+    fn cleanup_beside_processes(&self) -> bool {
+        self.ipv6_prefix.is_some()
+    }
+
+    /// Only what a namespace takes with it can be left, and with MASQUERADE the interface's
+    /// rule names the address.
+    fn leave_link_to_kernel(&mut self) {
+        self.link_goes_with_namespace = self.ipv6_prefix.is_some();
+    }
+
     async fn cleanup(&mut self) -> Result<()> {
         info!(vm_id = %self.vm_id, "cleaning up routed network resources");
 
@@ -1528,30 +1561,8 @@ impl NetworkManager for RoutedNetwork {
                 }
                 Err(e) => warn!(vm_ipv6 = %vm_ipv6, error = %e, "unparseable VM IPv6 address"),
             }
-
-            // Remove host route (use dev qualifier for parallel safety)
-            if let Some(ref host_veth) = self.host_veth {
-                match crate::utils::helper_command("ip")
-                    .args([
-                        "-6",
-                        "route",
-                        "del",
-                        &format!("{}/128", vm_ipv6),
-                        "dev",
-                        host_veth,
-                    ])
-                    .output()
-                    .await
-                {
-                    Ok(o) if !o.status.success() => {
-                        warn!(stderr = %String::from_utf8_lossy(&o.stderr).trim(), "host route cleanup failed");
-                    }
-                    Err(e) => warn!(error = %e, "host route cleanup command failed"),
-                    _ => {}
-                }
-            }
         }
-        // Delete veth pair (auto-deletes peer, and with it any route through it). Its
+        // Delete veth pair (auto-deletes peer, and with it the VM's host route). Its
         // name, and the address once the lease goes, can be another VM's from here on,
         // so the records go first (crate::reclaim). If they cannot be dropped, the veth
         // and the namespace stay, still recorded, and the next sweep removes them.
@@ -1566,10 +1577,18 @@ impl NetworkManager for RoutedNetwork {
                  for the next sweep: {e:#}"
             );
         }
-        if let Some(ref host_veth) = self.host_veth {
-            if let Err(e) = veth::delete_veth_pair(host_veth).await {
-                warn!(error = %e, host_veth = %host_veth, "veth pair cleanup failed");
+        // Deleting the veth waits 25 to 40 ms for the kernel. A process that exits next only
+        // takes the VM's route from it: its peer is in the namespace, and the kernel destroys
+        // both with that.
+        let mut link_left = self.link_goes_with_namespace && self.namespace_id.is_some();
+        if link_left {
+            if let Err(e) = self.remove_host_route() {
+                warn!(error = %e, "host route cleanup failed, so the veth is deleted");
+                link_left = false;
             }
+        }
+        if !link_left {
+            self.delete_veth().await;
         }
         // Only now that nothing on the host names the address may another VM take it.
         self.address_lease.take();
@@ -1586,6 +1605,9 @@ impl NetworkManager for RoutedNetwork {
         if let Some(ref ns_name) = self.namespace_id {
             if let Err(e) = namespace::delete_namespace(ns_name).await {
                 warn!(error = %e, namespace = %ns_name, "namespace cleanup failed");
+                if link_left {
+                    self.delete_veth().await;
+                }
             }
         }
 
@@ -2710,6 +2732,74 @@ mod tests {
             hairpin_rule("up0", "2001:db8:2109::/64").join(" "),
             "-i up0 -o up0 -d 2001:db8:2109::/64 -j REJECT --reject-with icmp6-addr-unreachable"
         );
+    }
+
+    /// Cleanup leaves the veth to the kernel only in a process that said it exits next. Its
+    /// route and the namespace's name are gone when cleanup returns, and the veth goes when
+    /// the last holder of the namespace does. In any other process the veth is gone too, even
+    /// while something still holds the namespace.
+    #[cfg(feature = "privileged-tests")]
+    #[tokio::test]
+    async fn a_veth_left_to_the_kernel_has_no_route_and_goes_with_its_namespace() {
+        use crate::network::rtnl::link_index;
+        let route = |address: &str| {
+            let out = std::process::Command::new("ip")
+                .args(["-6", "route", "show", &format!("{address}/128")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for (leaves, name, address) in [
+            (true, "fcvm-test-left", "2001:db8:51ef::7"),
+            (false, "fcvm-test-gone", "2001:db8:51ef::8"),
+        ] {
+            let host_veth = format!("{}-h", &name[5..]);
+            assert_eq!(
+                namespace::create_namespace(name).await.unwrap(),
+                namespace::NamespaceCreation::Created
+            );
+            veth::create_veth_pair(&host_veth, "peer0", name)
+                .await
+                .unwrap();
+            let index = link_index(&host_veth).unwrap();
+            let up = std::process::Command::new("ip")
+                .args(["link", "set", &host_veth, "up"])
+                .status()
+                .unwrap();
+            assert!(up.success());
+            super::super::rtnl::Rtnl::open()
+                .unwrap()
+                .add_device_route(address.parse().unwrap(), 128, index)
+                .unwrap();
+            assert!(route(address).contains(&host_veth));
+            // holds the namespace as the VM's last process does
+            let holder = std::fs::File::open(namespace::namespace_path(name)).unwrap();
+
+            let mut network = RoutedNetwork::new(name.into(), "tap0".into(), Vec::new());
+            network.ipv6_prefix = Some("2001:db8:51ef::/64".into());
+            network.default_iface = Some("lo".into());
+            network.vm_ipv6 = Some(address.into());
+            network.host_veth = Some(host_veth.clone());
+            network.namespace_id = Some(name.into());
+            if leaves {
+                network.leave_link_to_kernel();
+            }
+            network.cleanup().await.unwrap();
+
+            assert_eq!(route(address), "");
+            assert!(!namespace::namespace_path(name).exists());
+            assert_eq!(link_index(&host_veth).is_ok(), leaves);
+            drop(holder);
+            let started = std::time::Instant::now();
+            while link_index(&host_veth).is_ok() {
+                assert!(
+                    started.elapsed().as_secs() < 120,
+                    "{host_veth} outlived its namespace"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
     }
 
     /// A stand-in for `ip6tables`: a shell script with `body`. Its third argument is the

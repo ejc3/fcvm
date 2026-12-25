@@ -7186,6 +7186,7 @@ async fn cmd_snapshot_run_inner(
         && lifecycle_ready_result.is_ok()
     {
         crate::cgroup::start_leaving();
+        network.leave_link_to_kernel();
     }
     let cleanup_result = if args.prepare.is_some() {
         super::common::cleanup_vm_verified(

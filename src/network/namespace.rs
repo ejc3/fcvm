@@ -58,28 +58,28 @@ pub async fn create_namespace(ns_name: &str) -> Result<NamespaceCreation> {
 
 /// Deletes a named network namespace
 ///
-/// Removes the namespace via `ip netns del`. This will fail if processes
-/// are still running in the namespace.
+/// What `ip netns del` does: the name is unmounted and removed. The kernel destroys the
+/// namespace once no process and no descriptor holds it either.
 pub async fn delete_namespace(ns_name: &str) -> Result<()> {
     debug!(namespace = %ns_name, "deleting network namespace");
 
-    let output = crate::utils::helper_command("ip")
-        .args(["netns", "del", ns_name])
-        .output()
-        .await
-        .context("executing ip netns del")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Ignore "No such file" error - namespace already gone
-        if stderr.contains("Cannot remove") || stderr.contains("No such file") {
-            warn!(namespace = %ns_name, "namespace doesn't exist or already deleted");
-            return Ok(());
+    let path = namespace_path(ns_name);
+    tokio::task::spawn_blocking(move || {
+        // A name left without its mount (a namespace that was being made) is only removed.
+        match nix::mount::umount2(&path, nix::mount::MntFlags::MNT_DETACH) {
+            Ok(()) | Err(nix::errno::Errno::EINVAL) | Err(nix::errno::Errno::ENOENT) => {}
+            Err(e) => return Err(e).with_context(|| format!("unmounting {}", path.display())),
         }
-        anyhow::bail!("failed to delete namespace {}: {}", ns_name, stderr);
-    }
-
-    Ok(())
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!(namespace = %path.display(), "namespace doesn't exist or already deleted");
+                Ok(())
+            }
+            removed => removed.with_context(|| format!("removing {}", path.display())),
+        }
+    })
+    .await
+    .context("joining the namespace deletion")?
 }
 
 /// Checks if a namespace exists
