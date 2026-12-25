@@ -730,7 +730,9 @@ from then on it runs 500 ms behind, under the 2.2 s viewers are behind, until th
 delivers again or a new layout leaves it out. Meanwhile each other tile keeps the wait's 15
 slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 MB for 20
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
-wait).
+wait). At a re-tile the new layout's tiles are kept beside them, at most 17 frames each until
+every tile has one and 55 while the old composite sends its last slots (1.25 s at most): up to
+440 MB more for 20 tiles.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,

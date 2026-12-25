@@ -39,6 +39,10 @@ import aggstream  # noqa: E402
 FPS = 30
 MARGIN = 16
 FULL = (1920, 1080)
+# The broadcast's arguments, DEFAULT_ARGS_FULL_HD in src/fleet/coord/broadcast.rs (test_tools.py
+# compares them).
+BROADCAST_ARGS = ["--image-height", "1080", "--tile-query", "q=std", "--maxrate-kbps", "7500", "--crf", "18",
+                  "--preset", "veryfast", "--late-ms", "500"]
 
 
 def access_units(b):
@@ -155,8 +159,7 @@ async def run_case(a, text, tiles, extra_args, tmp):
     layout.write_text(json.dumps({"epoch_unix_ms": clock["epoch"] * 1000, "image_aspect": 16 / 9,
                                   "region": {"x": 0, "y": 0, "w": 1, "h": 1}, "tiles": specs}))
     argv = ["taskset", "-c", a.cpus, a.fcvm, "fleet", "aggregate", "--listen", "127.0.0.1:0", "--layout", str(layout),
-            "--image-height", "1080", "--tile-query", "q=std", "--maxrate-kbps", "7500", "--crf", "18", "--preset",
-            "veryfast", "--late-ms", "500", "--push-url-env", "BROADCAST_LATE_SINK", *extra_args]
+            *BROADCAST_ARGS, "--push-url-env", "BROADCAST_LATE_SINK", *extra_args]
     env = {**os.environ, "BROADCAST_LATE_SINK": f"tcp://127.0.0.1:{sink.sockets[0].getsockname()[1]}"}
     p = await asyncio.create_subprocess_exec(*argv, env=env, stderr=asyncio.subprocess.PIPE,
                                              stdout=asyncio.subprocess.DEVNULL, preexec_fn=os.setsid)

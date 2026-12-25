@@ -3359,13 +3359,15 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   passed since `from_frame`'s time, or since the layout arrived if that is later; a tile
   that has delivered nothing is then drawn black), the new layout takes over at once, from
   the first frame every tile still holds, with a new header and a keyframe. The old
-  composite first sends the slots it has left before `from_frame`, without waiting for late
-  tiles. Until the new layout takes over viewers hold the old composite's last frame. No
-  frame mixes the two generations. A layout of the same generation (a tile's URL changed)
-  replaces the old one at once. If the new layout's pipeline stops before it takes over (its encoder failed), the old layout keeps
-  composing past `from_frame`; a publishing pipeline that stops is started again after 1 s,
-  doubling to 30 s. A viewer that falls behind the stream starts again from the newest
-  keyframe.
+  composite first sends the slots before `from_frame` whose time has come, without waiting for
+  late tiles, and has ended (1 s for the slots, then 250 ms once cancelled) before the new one
+  publishes. A layout in which nothing streams takes over before `from_frame`, in black
+  from the first slot whose time has not come. Until the new layout takes over viewers hold
+  the old composite's last frame. No frame mixes the two generations. A layout of the same
+  generation (a tile's URL changed) replaces the old one at once. If the new layout's
+  pipeline stops before it takes over (its encoder failed), the old layout keeps composing
+  past `from_frame`; a publishing pipeline that stops is started again after 1 s, doubling
+  to 30 s. A viewer that falls behind the stream starts again from the newest keyframe.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
   the fcvm half of a 1920 x 1080 image is 960 x 1080. `?h=` is accepted and ignored. A
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than
