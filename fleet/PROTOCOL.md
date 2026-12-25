@@ -1245,7 +1245,9 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   run, and launch, for up to 130 s of them). A list or terminate that
   fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
   `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
-  forgotten every start resumes the work. The spend meter prices those regions too; one it
+  forgotten every start resumes the work. A region whose lists always fail therefore stays
+  degraded, since a host may still run there: a coordinator keeps its EC2 permissions in a
+  region until it has logged `no host left in the region`. The spend meter prices those regions too; one it
   cannot list marks `spend` degraded and keeps its last charge, but does not charge the launch
   cap. A region is known only once a coordinator that stores regions has run with its
   templates.
