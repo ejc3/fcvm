@@ -24,12 +24,18 @@ interface Walker {
 
 export class McGait {
   private at = Number.NaN;
+  private world = "";
   private walkers = new Map<string, Walker>();
 
-  /** The players as they are drawn at `now`; with `still`, exactly where they were said to be, standing. */
-  step(players: readonly ScenePlayer[], now: number, still: boolean): ScenePlayer[] {
+  /**
+   * The players of `world` (the key of the launch they are in) as they are drawn at `now`; with
+   * `still`, exactly where they were said to be, standing.
+   */
+  step(world: string, players: readonly ScenePlayer[], now: number, still: boolean): ScenePlayer[] {
     const dt = Number.isNaN(this.at) ? 0 : Math.max(0, now - this.at);
     this.at = now;
+    if (world !== this.world) this.walkers.clear();
+    this.world = world;
     const next = new Map<string, Walker>();
     const out = players.map((p): ScenePlayer => {
       const w = this.walkers.get(p.name);
