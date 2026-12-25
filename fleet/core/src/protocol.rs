@@ -678,6 +678,10 @@ pub enum CoordMsg {
     /// Potato mode: the round the host's players play, or none.
     Potato {
         round: Option<crate::potato::PotatoRound>,
+        /// Report the steps of the players' snapshot with no round too. An agent built before
+        /// it ignores it and reports them during a round only (`PotatoRound::snapshot_steps`).
+        #[serde(default)]
+        snapshot_steps: bool,
     },
     /// Pages mode: whether to render, and the overlay to put into every page. Sent only to
     /// a host whose hello carried `renders`: an agent built before the mode ends its

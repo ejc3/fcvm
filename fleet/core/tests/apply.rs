@@ -2615,6 +2615,17 @@ fn told_draining(s: &State) -> Vec<String> {
         .collect()
 }
 
+/// The hosts the failure list calls `host_replacing`, each with its step.
+fn replacing_steps(s: &State) -> Vec<(String, String)> {
+    let failures = serde_json::to_value(view(s).failures).unwrap();
+    let text = |f: &serde_json::Value, k: &str| f[k].as_str().unwrap().to_string();
+    let failures = failures.as_array().unwrap().iter();
+    failures
+        .filter(|f| f["kind"] == "host_replacing")
+        .map(|f| (text(f, "host"), text(f, "step")))
+        .collect()
+}
+
 fn failure_kinds(s: &State) -> Vec<String> {
     let kind = |f| {
         serde_json::to_value(f).unwrap()["kind"]
@@ -2626,7 +2637,7 @@ fn failure_kinds(s: &State) -> Vec<String> {
 }
 
 /// A host whose GPU left the PCIe link is replaced: its other tile stays on the wall until
-/// every host kept without it serves, and only then does the host drain. The failure list
+/// the replacement has a running GPU for it, and only then does the host drain. The failure list
 /// says so, and the host's end is not listed as a reclaim.
 #[test]
 fn a_host_with_a_gone_gpu_drains_once_its_replacement_serves() {
@@ -2639,13 +2650,13 @@ fn a_host_with_a_gone_gpu_drains_once_its_replacement_serves() {
     s = apply(s, &expected(3000, &["b", "c"]));
     assert!(on_wall(&s, 4), "c is not there yet");
     s = apply(s, &hello(4000, "c", 2));
-    s = apply(s, &running(4100, "c", "slot-5"));
-    assert!(on_wall(&s, 4), "c does not serve every GPU yet");
+    assert!(on_wall(&s, 4), "c runs nothing yet");
     assert!(told_draining(&s).is_empty());
-    s = apply(s, &running(4200, "c", "slot-6"));
+    s = apply(s, &running(4100, "c", "slot-5"));
     assert!(s.fleet.hosts["a"].draining);
     assert_eq!(told_draining(&s), ["a"]);
-    assert!(!on_wall(&s, 4) && on_wall(&s, 5) && on_wall(&s, 6));
+    assert!(!on_wall(&s, 4) && on_wall(&s, 5));
+    assert_eq!(replacing_steps(&s), [("a".into(), "draining".into())]);
     s = apply(
         s,
         &Event::AgentGone {
@@ -2682,7 +2693,7 @@ fn a_quarantine_without_the_gone_field_is_an_ordinary_one() {
 }
 
 /// Hosts are replaced one after the other, at most two in a wake (a replacement whose own GPU
-/// is gone included), and the next wake starts the count again.
+/// is gone included), and a wake that finds none of the hosts left starts the count again.
 #[test]
 fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
     let mut s = two_hosts(serde_json::json!({}));
@@ -2702,25 +2713,44 @@ fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
     s = apply(s, &Event::Tick { at: 7000 });
     assert_eq!(replaced_hosts(&s), ["a", "b"]);
     assert!(!s.fleet.hosts["c"].draining && on_wall(&s, 6));
-    // Asleep, nothing is replaced; the next wake counts from none, and c, if it is still
-    // there, is replaced in it.
-    for e in events(serde_json::json!([
-        {"type": "viewer_left", "at": 8000, "viewer": "v1"},
-        {"type": "tick", "at": 80_000},
-    ])) {
-        s = apply(s, &e);
+    // Asleep, nothing is replaced. A wake that comes before the hosts have gone is held to the
+    // same two: the launcher may not have seen the fleet sleep at all.
+    let sleep = |s: State, at: u64| {
+        let s = events(serde_json::json!([
+            {"type": "viewer_left", "at": at, "viewer": "v1"},
+            {"type": "tick", "at": at + 70_000},
+        ]))
+        .iter()
+        .fold(s, apply);
+        assert_eq!(s.fleet.power.state, "asleep");
+        s
+    };
+    let wake = |s: State, at: u64| {
+        let s = events(serde_json::json!([
+            {"type": "viewer_joined", "at": at, "viewer": "v1", "client": "192.0.2.70"},
+            {"type": "tick", "at": at + 1000},
+        ]))
+        .iter()
+        .fold(s, apply);
+        assert_ne!(s.fleet.power.state, "asleep");
+        s
+    };
+    s = sleep(s, 8000);
+    s = wake(s, 90_000);
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    assert!(s.fleet.hosts["a"].draining && !s.fleet.hosts["c"].draining);
+    // Once they have all gone the next wake counts from none.
+    s = sleep(s, 100_000);
+    for host in ["a", "b", "c", "d"] {
+        assert_eq!(replaced_hosts(&s), ["a", "b"], "{host} is still there");
+        let host = host.to_string();
+        s = apply(s, &Event::AgentGone { at: 180_000, host });
     }
-    assert_eq!(s.fleet.power.state, "asleep");
-    s = apply(s, &Event::Tick { at: 81_000 });
-    assert!(!replaced_hosts(&s).contains(&"c"));
-    for e in events(serde_json::json!([
-        {"type": "viewer_joined", "at": 90_000, "viewer": "v2", "client": "192.0.2.71"},
-        {"type": "tick", "at": 91_000},
-    ])) {
-        s = apply(s, &e);
-    }
-    assert_ne!(s.fleet.power.state, "asleep");
-    assert_eq!(replaced_hosts(&s), ["c"]);
+    assert!(replaced_hosts(&s).is_empty());
+    s = wake(s, 190_000);
+    s = join(s, 200_000, "e", [1, 2]);
+    s = apply(s, &first_gpu_out(201_000, "e", true));
+    assert_eq!(replaced_hosts(&s), ["e"]);
 }
 
 /// A coordinator restart keeps both steps: a host whose replacement is coming is still being
@@ -2814,4 +2844,265 @@ fn a_reclaimed_host_is_not_replaced_twice_and_a_release_does_not_withdraw_a_repl
     }
     assert!(s.fleet.quarantined.is_empty());
     assert_eq!(replaced_hosts(&s), ["a"]);
+}
+
+/// Each slot of `host` the assignment tells to warm.
+fn warmed(s: &State, host: &str) -> Vec<String> {
+    let slots = &host_assignments(s)[host];
+    let warm = slots.iter().filter(|a| a.warm).map(|a| a.id.clone());
+    warm.collect()
+}
+
+fn wall(s: &State) -> Vec<u32> {
+    let placed = s.fleet.slots.iter().filter(|(_, x)| x.position.is_some());
+    placed.map(|(n, _)| *n).collect()
+}
+
+fn slot_phase(at: u64, host: &str, slot: &str, phase: &str) -> Event {
+    let Event::Agent {
+        msg: AgentMsg::Slot(mut report),
+        ..
+    } = running(at, host, slot)
+    else {
+        unreachable!()
+    };
+    report.phase = phase.into();
+    Event::Agent {
+        at,
+        host: host.into(),
+        msg: AgentMsg::Slot(report),
+    }
+}
+
+/// `host` with `gpus` GPUs joins, its slots from `first` on running.
+fn join_many(mut s: State, at: u64, host: &str, gpus: usize, first: u32) -> State {
+    s = apply(s, &hello(at, host, gpus));
+    for n in first..first + gpus as u32 {
+        assert_eq!(s.fleet.slots[&n].host.as_deref(), Some(host));
+        s = apply(s, &running(at, host, &format!("slot-{n}")));
+    }
+    s
+}
+
+/// With the wall full, a replacement's GPUs would stand by with no VM. They are started off
+/// the wall instead, and the old host's tiles leave only once one of them runs for each.
+#[test]
+fn with_the_wall_full_the_replacements_gpus_run_before_the_old_hosts_tiles_leave() {
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 4}));
+    s = apply(
+        s,
+        &Event::AgentGone {
+            at: 1400,
+            host: "b".into(),
+        },
+    );
+    // b2's slots are 1, 2 and 5; a has 3 and 4.
+    s = apply(s, &hello(1500, "b2", 3));
+    for n in ["slot-1", "slot-2", "slot-5"] {
+        s = apply(s, &running(1500, "b2", n));
+    }
+    s = apply(s, &expected(1600, &["a", "b2"]));
+    assert_eq!(wall(&s), [1, 2, 3, 4]);
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [1, 2, 4, 5]);
+    s = apply(s, &expected(3000, &["b2", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    for n in ["slot-6", "slot-7"] {
+        s = apply(s, &slot_phase(4100, "c", n, "standby"));
+    }
+    assert_eq!(wall(&s), [1, 2, 4, 5], "nothing of c runs");
+    assert_eq!(warmed(&s, "c"), ["slot-6", "slot-7"]);
+    s = apply(s, &slot_phase(4200, "c", "slot-6", "restoring"));
+    assert_eq!(wall(&s), [1, 2, 4, 5]);
+    s = apply(s, &running(4300, "c", "slot-6"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [1, 2, 5, 6]);
+    assert!(warmed(&s, "c").is_empty(), "the other stands by");
+}
+
+/// Another host's standby GPU has a lower slot, and so the first claim to the place that comes
+/// free, but no VM: the replacement's running GPU fills it until that one runs. And whatever
+/// its slots' numbers, the replacement takes no other host's place while it waits.
+#[test]
+fn a_replacements_running_gpu_fills_the_place_until_a_stopped_one_runs() {
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 3}));
+    // Now a has 1 and 2 and b, with a standby GPU, 3, 4 and 5.
+    for host in ["a", "b"] {
+        let host = host.to_string();
+        s = apply(s, &Event::AgentGone { at: 1400, host });
+    }
+    s = join_many(s, 1500, "a", 2, 1);
+    s = join_many(s, 1600, "b", 3, 3);
+    s = apply(s, &slot_phase(1700, "b", "slot-5", "standby"));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [2, 3, 4]);
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join_many(s, 4000, "c", 2, 6);
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [3, 4, 6]);
+    assert_eq!(warmed(&s, "b"), ["slot-5"]);
+    s = apply(s, &running(5000, "b", "slot-5"));
+    assert_eq!(wall(&s), [3, 4, 5]);
+
+    // c takes the numbers of a host that left, below those of the others.
+    let mut s = two_hosts(serde_json::json!({"max_tiles": 3}));
+    s = join_many(s, 1400, "e", 2, 5);
+    let host = "b".to_string();
+    s = apply(s, &Event::AgentGone { at: 1500, host });
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(wall(&s), [4, 5, 6]);
+    s = apply(s, &expected(3000, &["e", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    s = apply(s, &running(4100, "c", "slot-1"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(wall(&s), [1, 5, 6]);
+}
+
+/// Only the replacement is judged: a kept host with a GPU that never runs, or with every GPU
+/// quarantined, holds up nothing.
+#[test]
+fn another_hosts_faults_do_not_hold_up_a_replacement() {
+    let quarantine = |at: u64, sbdf: &str| Event::Agent {
+        at,
+        host: "b".into(),
+        msg: AgentMsg::Quarantine {
+            slot: "slot-1".into(),
+            sbdf: sbdf.into(),
+            error: "scrub failed".into(),
+            report: None,
+            gone: false,
+        },
+    };
+    let failed = [slot_phase(1500, "b", "slot-1", "failed")];
+    let all_out = ["0000:01:00.0", "0000:02:00.0"].map(|sbdf| quarantine(1500, sbdf));
+    for faults in [&failed[..], &all_out[..]] {
+        let mut s = faults.iter().fold(two_hosts(serde_json::json!({})), apply);
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        s = apply(s, &expected(3000, &["b", "c"]));
+        s = apply(s, &Event::Tick { at: 3500 });
+        assert!(on_wall(&s, 4) && !s.fleet.hosts["a"].draining);
+        s = join(s, 4000, "c", [5, 6]);
+        assert!(s.fleet.hosts["a"].draining, "{faults:?}");
+        assert!(!s.fleet.hosts["b"].draining);
+    }
+}
+
+/// `host` says hello with `kind` (`windows`, `minecraft`, `potato_players`) set to `count`.
+fn hello_with(at: u64, host: &str, kind: &str, count: u32) -> Event {
+    let mut event = serde_json::to_value(hello(at, host, 2)).unwrap();
+    event["msg"][kind] = count.into();
+    serde_json::from_value(event).unwrap()
+}
+
+/// What the old host lends, the replacement can lend before the old one drains.
+#[test]
+fn a_replacement_has_its_sandboxes_and_servers_ready_before_the_old_host_drains() {
+    for (kind, name) in [("windows", "win"), ("minecraft", "mc")] {
+        let mut s = two_hosts(serde_json::json!({}));
+        s = apply(s, &hello_with(1400, "a", kind, 2));
+        s = apply(s, &running(1500, "a", &format!("{name}-1")));
+        // One that does not work on the old host is not asked of the replacement.
+        s = apply(s, &slot_phase(1500, "a", &format!("{name}-2"), "failed"));
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        s = apply(s, &expected(3000, &["b", "c"]));
+        s = apply(s, &hello_with(4000, "c", kind, 2));
+        for n in [5, 6] {
+            s = apply(s, &running(4100, "c", &format!("slot-{n}")));
+        }
+        s = apply(s, &slot_phase(4200, "c", &format!("{name}-3"), "restoring"));
+        assert!(!s.fleet.hosts["a"].draining, "{kind}: c has none to lend");
+        s = apply(s, &running(4300, "c", &format!("{name}-3")));
+        assert!(s.fleet.hosts["a"].draining, "{kind}");
+    }
+}
+
+/// The potato ring runs on one host. The host is replaced once the ring can start on another,
+/// its round plays on until its agent goes and is then counted as cut, and the next one starts
+/// on the other host.
+#[test]
+fn the_potato_ring_goes_on_where_its_host_is_replaced() {
+    use fleet_core::potato::{SnapshotReport, SnapshotStep};
+    let snapshot = |at: u64, step| Event::Agent {
+        at,
+        host: "c".into(),
+        msg: AgentMsg::PotatoSnapshot(SnapshotReport { step, for_ms: 0 }),
+    };
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &hello_with(1400, "a", "potato_players", 4));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &Event::Tick { at: 3100 });
+    let round = s.fleet.potato.round.clone().expect("a round plays");
+    s = apply(s, &hello_with(4000, "c", "potato_players", 4));
+    for n in [5, 6] {
+        s = apply(s, &running(4100, "c", &format!("slot-{n}")));
+    }
+    s = apply(s, &snapshot(4200, SnapshotStep::Save));
+    assert!(!s.fleet.hosts["a"].draining, "c's players cannot start");
+    s = apply(s, &snapshot(4300, SnapshotStep::Ready));
+    assert!(s.fleet.hosts["a"].draining);
+    let ring = &s.fleet.potato;
+    assert_eq!(ring.host.as_deref(), Some("a"));
+    assert_eq!(ring.round.as_ref().map(|r| r.id), Some(round.id));
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 5000, host });
+    let ring = &s.fleet.potato;
+    let cut = ring.last_drop.as_ref().expect("the round is counted");
+    assert_eq!((cut.round, cut.reason.as_str()), (round.id, "host_gone"));
+    assert_eq!(ring.host.as_deref(), Some("c"));
+    s = apply(s, &Event::Tick { at: 6000 });
+    let next = s.fleet.potato.round.as_ref().expect("the next round");
+    assert_eq!(next.id, round.id + 1);
+}
+
+/// A replacement that never serves all that the old host does is waited for no longer than
+/// `REPLACEMENT_WAIT_MS` from its hello. Then the host with fewer working GPUs goes, and the
+/// failure list says which. The old one, when it stays, is not replaced again in the wake.
+#[test]
+fn the_wait_for_a_replacement_ends_with_the_host_that_has_more_working_gpus() {
+    let end = 4000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    let steps = |s: &State| replacing_steps(s);
+    let step = |host: &str, step: &str| (host.to_string(), step.to_string());
+
+    // None of c's GPUs runs.
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    // A listing that failed for a moment does not start the wait again.
+    s = apply(
+        s,
+        &Event::HostsExpected {
+            at: 5000,
+            hosts: None,
+        },
+    );
+    s = apply(s, &expected(6000, &["b", "c"]));
+    s = apply(s, &Event::Tick { at: end - 1 });
+    assert_eq!(steps(&s), [step("a", "waiting")]);
+    s = apply(s, &Event::Tick { at: end });
+    assert_eq!(steps(&s), [step("a", "kept"), step("c", "surplus")]);
+    assert_eq!(told_draining(&s), ["c"]);
+    assert!(on_wall(&s, 4) && !s.fleet.hosts["a"].draining);
+    let host = "c".to_string();
+    s = apply(s, &Event::AgentGone { at: end + 1, host });
+    s = apply(s, &expected(end + 2, &["a", "b"]));
+    s = apply(s, &Event::Tick { at: end + 3 });
+    assert_eq!(steps(&s), [step("a", "kept")]);
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    assert!(!failure_kinds(&s).contains(&"host_reclaimed".to_string()));
+
+    // c's GPUs run and its sandbox never does.
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &hello_with(1400, "a", "windows", 1));
+    s = apply(s, &running(1500, "a", "win-1"));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    s = apply(s, &Event::Tick { at: end - 1 });
+    assert_eq!(steps(&s), [step("a", "waiting")]);
+    s = apply(s, &Event::Tick { at: end });
+    assert_eq!(steps(&s), [step("a", "late")]);
+    assert_eq!(told_draining(&s), ["a"]);
+    assert!(on_wall(&s, 5) && on_wall(&s, 6));
 }

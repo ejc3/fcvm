@@ -565,11 +565,14 @@ pub struct Recent {
 }
 
 /// What a launcher is told of a host. The variants are in the order they are sent in: a host
-/// that drains because it was replaced is known to be replaced first.
+/// that drains because of a replacement is known to be the one that goes first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HostNotice {
     /// A GPU of it left the PCIe link: launch a host beside it, and keep it until it drains.
     Replace(String),
+    /// `host` was to be replaced and stays: it counts again, and `surplus`, the host launched
+    /// beside it, does not, and is kept until it drains.
+    Keep { host: String, surplus: String },
     /// It drains: its agent reported a spot interruption notice, or its replacement serves.
     Draining(String),
 }
@@ -848,6 +851,10 @@ pub async fn run_from(
     let note = |notice, replacing: &mut BTreeSet<String>, drained: &mut BTreeSet<String>| {
         match notice {
             HostNotice::Replace(id) => replacing.insert(id),
+            HostNotice::Keep { host, surplus } => {
+                replacing.remove(&host);
+                replacing.insert(surplus)
+            }
             HostNotice::Draining(id) => drained.insert(id),
         };
     };
@@ -4786,6 +4793,39 @@ mod tests {
             "{}",
             r.logs.text()
         );
+    }
+
+    /// When the replacement turns out no better, it is the host that goes: the one that was to
+    /// be replaced counts again, no other is terminated for being one too many, and nothing is
+    /// launched.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_does_not_serve_goes_and_the_host_stays() {
+        for awake in [1, 2] {
+            let r = ordered(Arc::new(FakeHosts::default()), &["r"], awake, 8);
+            r.until(10).await;
+            let first: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            let host = r.first_host();
+            r.draining.send(HostNotice::Replace(host.clone())).unwrap();
+            r.until(100).await;
+            let live: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            let surplus = live.difference(&first).next().expect("one more").clone();
+            r.draining
+                .send(HostNotice::Keep {
+                    host,
+                    surplus: surplus.clone(),
+                })
+                .unwrap();
+            r.until(200).await;
+            assert!(r.terminates().is_empty(), "something on it is lent");
+            r.draining
+                .send(HostNotice::Draining(surplus.clone()))
+                .unwrap();
+            r.until(300).await;
+            assert_eq!(r.terminates(), [format!("terminate r {surplus}")]);
+            let live: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            assert_eq!(live, first);
+            assert_eq!(r.launches().len(), 2, "{:?}", r.fake.calls());
+        }
     }
 
     /// A second host's replacement holds up nothing of the first's: the first goes when it

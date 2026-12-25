@@ -309,11 +309,14 @@ pub enum FailureView {
         since: u64,
     },
     /// The host is being replaced because its GPU `sbdf` left the PCIe link; its other tiles
-    /// play until its replacement serves.
+    /// play until its replacement serves. Or it is that replacement (`surplus`).
     HostReplacing {
         host: String,
         sbdf: String,
         since: u64,
+        /// `waiting`, `draining`, `late` or `kept` (`crate::state::ReplaceStep`), or `surplus`
+        /// for the replacement of a host that was kept.
+        step: &'static str,
     },
 }
 
@@ -1550,14 +1553,23 @@ fn failures(state: &State) -> Vec<FailureView> {
                 since: q.since,
             }),
     );
+    let replacing = f.replacing.iter().flat_map(|(host, r)| {
+        let (step, surplus) = match &r.step {
+            ReplaceStep::Waiting => ("waiting", None),
+            ReplaceStep::Draining => ("draining", None),
+            ReplaceStep::Late => ("late", None),
+            ReplaceStep::Kept { surplus } => ("kept", Some((r, surplus, "surplus"))),
+        };
+        std::iter::once((r, host, step)).chain(surplus)
+    });
     out.extend(
-        f.replacing
-            .iter()
-            .filter(|(host, _)| f.hosts.contains_key(*host))
-            .map(|(host, r)| FailureView::HostReplacing {
+        replacing
+            .filter(|(_, host, _)| f.hosts.contains_key(*host))
+            .map(|(r, host, step)| FailureView::HostReplacing {
                 host: host.clone(),
                 sbdf: r.sbdf.clone(),
                 since: r.since,
+                step,
             }),
     );
     out

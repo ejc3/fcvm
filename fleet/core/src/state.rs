@@ -780,9 +780,41 @@ pub struct Replacing {
     /// The first such GPU.
     pub sbdf: String,
     pub since: u64,
-    /// The hosts kept without it serve, so it drains as a reclaimed host does.
+    /// The hosts that were there when it was admitted: none of them is its replacement.
+    pub beside: std::collections::BTreeSet<String>,
+    /// The hosts the launcher keeps that came after them, and since when all of these are
+    /// connected.
     #[serde(default)]
-    pub drained: bool,
+    pub next: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub next_since: Option<u64>,
+    pub step: ReplaceStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceStep {
+    /// Its replacement does not serve yet.
+    Waiting,
+    /// The replacement serves, so the host drains as a reclaimed one does.
+    Draining,
+    /// The wait ran out (`crate::apply::REPLACEMENT_WAIT_MS`). The replacement has more working
+    /// GPUs, so the host drains.
+    Late,
+    /// The wait ran out and the replacement has no more working GPUs than the host, which
+    /// stays. `surplus`, the replacement, drains.
+    Kept { surplus: String },
+}
+
+impl Replacing {
+    /// The host that drains, of the replaced one (`host`) and its replacement.
+    pub fn drains<'a>(&'a self, host: &'a str) -> Option<&'a str> {
+        match &self.step {
+            ReplaceStep::Waiting => None,
+            ReplaceStep::Draining | ReplaceStep::Late => Some(host),
+            ReplaceStep::Kept { surplus } => Some(surplus),
+        }
+    }
 }
 
 /// The key of a GPU across hosts.

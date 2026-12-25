@@ -79,6 +79,10 @@ pub fn apply(mut state: State, event: &Event) -> State {
     budget_step(&mut state, event.at());
     let receipt = apply_inner(&mut state, event);
     budget_step(&mut state, event.at());
+    let hosts = &state.fleet.hosts;
+    let stays = |h: &str| hosts.get(h).is_some_and(|h| !h.draining);
+    let potato = &mut state.fleet.potato;
+    potato.take_over(stays, event.at(), &state.config.potato);
     replace_step(&mut state, event.at());
     // Retile, step the power state on what is placed, and retile again when that changed
     // the power (asleep, the EC2 side has no tiles).
@@ -860,7 +864,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             forget_minecraft(f, |s| s.host.as_deref() == Some(host.as_str()), at);
             // A host the coordinator scaled away, or drained for its replacement, is not a
             // reclaimed one.
-            let replaced = f.replacing.get(host).is_some_and(|r| r.drained);
+            let mut replacing = f.replacing.iter();
+            let replaced = replacing.any(|(h, r)| r.drains(h) == Some(host.as_str()));
             if (f.power.state != "asleep" && !replaced) || f.reclaimed.contains_key(host) {
                 f.reclaimed.entry(host.clone()).or_insert((at, None)).1 = Some(at);
             }
@@ -1218,94 +1223,194 @@ fn quarantine(f: &mut Fleet, q: Quarantined) {
 /// fault that new hosts do not cure, and each costs a boot of one more host.
 pub const MAX_REPLACED_PER_WAKE: usize = 2;
 
+/// How long a replacement has, from its hello, to serve what the host it replaces serves. The
+/// slowest part is a gold snapshot of the sandboxes or the servers: its flow gives up after
+/// 300 s and runs again 60 s later, so this leaves room for one that fails once.
+pub const REPLACEMENT_WAIT_MS: u64 = 900_000;
+
 /// Replace the hosts whose GPU left the PCIe link, one at a time so at most one host runs
 /// beyond the awake ones. A host is admitted to `Fleet::replacing`, and the launcher runs one
-/// more beside it; once every host the launcher keeps without it (`expected_hosts`) serves, it
-/// drains as a reclaimed host does. Asleep, all are forgotten: their hosts go with the others.
+/// more beside it; once that one serves what the host still does ([`takes_over`]) the host
+/// drains as a reclaimed one does. After [`REPLACEMENT_WAIT_MS`] the one of the two with fewer
+/// working GPUs drains.
+///
+/// The hosts admitted are forgotten, and with them the bound per wake, once the fleet sleeps
+/// and every host has gone: a wake that finds the hosts of the last one has not begun again.
 fn replace_step(state: &mut State, at: u64) {
     let f = &mut state.fleet;
     if f.power.state == "asleep" {
-        f.replacing.clear();
-        return;
-    }
-    let waiting = f.replacing.iter().find(|(_, r)| !r.drained);
-    if let Some(host) = waiting.map(|(host, _)| host.clone()) {
-        let ready = f.expected_hosts.as_ref().is_some_and(|kept| {
-            !kept.is_empty() && !kept.contains(&host) && kept.iter().all(|h| host_serves(f, h))
-        });
-        if ready {
-            if let Some(r) = f.replacing.get_mut(&host) {
-                r.drained = true;
-            }
-            drop_from_races(f, |s| s.host.as_ref() == Some(&host), at);
+        if f.hosts.is_empty() {
+            f.replacing.clear();
         }
-    }
-    let one_waits = f.replacing.values().any(|r| !r.drained);
-    if state.config.replace_dead_gpu_hosts
-        && !one_waits
-        && f.replacing.len() < MAX_REPLACED_PER_WAKE
-    {
-        let stays = |q: &Quarantined| {
-            f.hosts.get(&q.host).is_some_and(|h| !h.draining) && !f.replacing.contains_key(&q.host)
-        };
-        let next = f
-            .quarantined
-            .values()
-            .filter(|q| q.gone && stays(q))
-            .min_by_key(|q| q.since)
-            .map(|q| (q.host.clone(), q.sbdf.clone()));
-        if let Some((host, sbdf)) = next {
-            let entry = Replacing {
-                sbdf,
-                since: at,
-                drained: false,
-            };
-            f.replacing.insert(host, entry);
+        for r in f.replacing.values_mut() {
+            r.next.clear();
+            r.next_since = None;
         }
+    } else {
+        replacement_step(f, &state.config, at);
+        admit_replaced(f, &state.config, at);
     }
     // Each time, not once: a hello starts its host's record again.
-    for host in f
-        .replacing
-        .iter()
-        .filter(|(_, r)| r.drained)
-        .map(|(h, _)| h)
-    {
-        if let Some(h) = f.hosts.get_mut(host) {
+    for (host, r) in &f.replacing {
+        if let Some(h) = r.drains(host).and_then(|h| f.hosts.get_mut(h)) {
             h.draining = true;
         }
     }
 }
 
-/// Whether every GPU in rotation of `host` runs, or stands by with the wall full.
-fn host_serves(f: &Fleet, host: &str) -> bool {
-    let mut gpus = f
-        .slots
-        .values()
-        .chain(f.phones.values())
-        .filter(|s| s.host.as_deref() == Some(host) && !is_quarantined(f, s))
-        .peekable();
-    f.hosts.get(host).is_some_and(|h| !h.draining)
-        && gpus.peek().is_some()
-        && gpus.all(|s| {
-            matches!(s.observed.phase.as_str(), "running" | "standby")
-                && s.observed.generation >= s.generation
-        })
+/// Take the next host with a gone GPU, unless one waits or the wake's replacements are spent.
+fn admit_replaced(f: &mut Fleet, c: &Config, at: u64) {
+    let waits = |r: &Replacing| r.step == ReplaceStep::Waiting;
+    if !c.replace_dead_gpu_hosts
+        || f.replacing.values().any(waits)
+        || f.replacing.len() >= MAX_REPLACED_PER_WAKE
+    {
+        return;
+    }
+    let stays = |q: &Quarantined| {
+        f.hosts.get(&q.host).is_some_and(|h| !h.draining) && !f.replacing.contains_key(&q.host)
+    };
+    let gone = f.quarantined.values().filter(|q| q.gone && stays(q));
+    let Some(q) = gone.min_by_key(|q| q.since).cloned() else {
+        return;
+    };
+    let kept = f.expected_hosts.iter().flatten();
+    let entry = Replacing {
+        sbdf: q.sbdf,
+        since: at,
+        beside: f.hosts.keys().chain(kept).cloned().collect(),
+        next: Default::default(),
+        next_since: None,
+        step: ReplaceStep::Waiting,
+    };
+    f.replacing.insert(q.host, entry);
 }
 
-/// The wall's hosts the launcher is told are draining. One that drains because it was
-/// replaced is held back while anything on it is lent; a spot notice waits for nobody.
+/// Follow the host that waits for its replacement.
+fn replacement_step(f: &mut Fleet, c: &Config, at: u64) {
+    let mut waiting = f.replacing.iter_mut();
+    let Some((host, r)) = waiting.find(|(_, r)| r.step == ReplaceStep::Waiting) else {
+        return;
+    };
+    // The launcher names the hosts it keeps only when there are as many as it wants awake.
+    // It counts the host itself again when it launches no more for it.
+    let Some(kept) = f.expected_hosts.as_ref().filter(|k| !k.contains(host)) else {
+        return;
+    };
+    let mut next: std::collections::BTreeSet<String> = kept - &r.beside;
+    if next.is_empty() {
+        next = kept.clone();
+    }
+    if next != r.next {
+        r.next = next;
+        r.next_since = None;
+    }
+    let here = |h: &String| f.hosts.get(h).is_some_and(|h| !h.draining);
+    if !r.next.iter().all(here) {
+        return;
+    }
+    let since = *r.next_since.get_or_insert(at);
+    let (host, next) = (host.clone(), r.next.clone());
+    let step = if takes_over(f, c, &host, &next) {
+        ReplaceStep::Draining
+    } else if at < since + REPLACEMENT_WAIT_MS {
+        return;
+    } else {
+        let worst = next.iter().min_by_key(|h| working_gpus(f, h));
+        match worst.filter(|_| f.hosts.contains_key(&host)) {
+            Some(w) if working_gpus(f, w) <= working_gpus(f, &host) => {
+                ReplaceStep::Kept { surplus: w.clone() }
+            }
+            _ => ReplaceStep::Late,
+        }
+    };
+    if let Some(r) = f.replacing.get_mut(&host) {
+        r.step = step;
+        let goes = r.drains(&host).map(str::to_string);
+        drop_from_races(f, |s| s.host == goes, at);
+    }
+}
+
+/// `host`'s slots of one kind that are in rotation.
+fn in_rotation<'a>(
+    f: &'a Fleet,
+    slots: &'a BTreeMap<u32, Slot>,
+    host: &'a str,
+) -> impl Iterator<Item = &'a Slot> {
+    slots
+        .values()
+        .filter(move |s| s.host.as_deref() == Some(host) && !is_quarantined(f, s))
+}
+
+/// The GPUs of `host` that run their current launch, or stand by with the wall full.
+fn working_gpus(f: &Fleet, host: &str) -> usize {
+    in_rotation(f, &f.slots, host)
+        .chain(in_rotation(f, &f.phones, host))
+        .filter(|s| running_current(s) || s.observed.phase == "standby")
+        .count()
+}
+
+/// Whether each host of `next` serves what `host` still does, so that nothing is missed when
+/// `host` drains: a running GPU for each of its tiles on the wall, and a running phone, sandbox
+/// and server for each it has that did not fail. With the wall full they take the places of its
+/// tiles, so they are counted off the wall. When `host` runs the potato ring, another host's
+/// players must be able to start. A host whose agent is away is not judged.
+fn takes_over(
+    f: &Fleet,
+    c: &Config,
+    host: &str,
+    next: &std::collections::BTreeSet<String>,
+) -> bool {
+    if !f.hosts.contains_key(host) {
+        return false;
+    }
+    let works = |s: &&Slot| s.observed.phase != "failed";
+    let placed = |s: &&Slot| s.position.is_some();
+    let tiles = in_rotation(f, &f.slots, host)
+        .filter(works)
+        .filter(placed)
+        .count();
+    let ready = |h: &str| {
+        in_rotation(f, &f.slots, h)
+            .filter(|s| running_current(s) && s.claim.as_ref().is_none_or(|c| c.borrowed.is_some()))
+            .fold((0, 0), |(on, off), s| match s.position {
+                Some(_) => (on + 1, off),
+                None => (on, off + 1),
+            })
+    };
+    let off_wall: usize = next.iter().map(|h| ready(h).1).sum();
+    let wall_full = f.slots.values().filter(|s| placed(s)).count() >= c.max_tiles;
+    let serves = |h: &String| {
+        let (on, off) = ready(h);
+        on + off >= tiles
+            && [&f.phones, &f.windows, &f.minecraft].iter().all(|kind| {
+                let run = in_rotation(f, kind, h).filter(|s| running_current(s));
+                run.count() >= in_rotation(f, kind, host).filter(works).count()
+            })
+    };
+    let stays = |h: &str| h != host && f.hosts.get(h).is_some_and(|h| !h.draining);
+    next.iter().all(serves)
+        && (!wall_full || off_wall >= tiles)
+        && (f.potato.host.as_deref() != Some(host) || f.potato.another_can_play(stays))
+}
+
+/// The wall's hosts the launcher is told are draining. One that drains for a replacement
+/// (`Fleet::replacing`) is held back while anything on it is lent; a spot notice waits for nobody.
 pub fn leaving_hosts(f: &Fleet) -> std::collections::BTreeSet<String> {
-    let replaced = f.replacing.iter().filter(|(_, r)| r.drained);
-    let replaced: Vec<&String> = replaced.map(|(host, _)| host).collect();
+    let replaced: Vec<&str> = f
+        .replacing
+        .iter()
+        .filter_map(|(host, r)| r.drains(host))
+        .collect();
     f.hosts
         .iter()
         .filter(|(_, h)| h.draining)
-        .map(|(host, _)| host)
+        .map(|(host, _)| host.as_str())
         .chain(replaced.iter().copied())
         .filter(|host| {
             !replaced.contains(host) || f.reclaimed.contains_key(*host) || !lends(f, host)
         })
-        .cloned()
+        .map(str::to_string)
         .collect()
 }
 
@@ -2683,7 +2788,8 @@ fn drop_missing_from_races(f: &mut Fleet, at: u64) {
 ///
 /// - fcvm GPUs: slots whose host is present and not draining, in slot-number order, at
 ///   most `max_tiles`; a GPU claimed from standby is left out, a borrowed wall tile keeps
-///   its place. fcvm slots beyond `max_tiles` are standby.
+///   its place. fcvm slots beyond `max_tiles` are standby, or warm on the replacement of a
+///   host with a gone GPU.
 /// - Each AWS tile has a place, with an instance (an environment) or not.
 /// - The AWS half's tiles: `min(ec2_max, max_tiles)`, of which `min(lambda_max, that)` are
 ///   Lambda tiles (`lam-1..lam-L`) and the rest EC2 tiles (`ec2-1..ec2-E`); one is dropped
@@ -2718,6 +2824,15 @@ fn retile(f: &mut Fleet, c: &Config, at: u64) {
         })
         .map(|(n, _)| *n)
         .collect();
+    // The replacement of a host with a gone GPU takes places only that host leaves: until it
+    // can, its GPUs come after the others whatever their numbers.
+    let waiting = |r: &&Replacing| r.step == ReplaceStep::Waiting;
+    let replacement = f.replacing.values().find(waiting);
+    let next = |n: &u32| {
+        let host = f.slots[n].host.as_ref();
+        replacement.is_some_and(|r| host.is_some_and(|h| r.next.contains(h)))
+    };
+    wall.sort_by_key(|n| (next(n), *n));
     // A GPU joins the wall only once its VM renders (it warms first, drawing the whole image
     // off the wall), so a re-tile never waits on a VM that is still starting. While none of
     // the side is on the wall (a cold start, a wake) every GPU joins at once.
@@ -2727,7 +2842,7 @@ fn retile(f: &mut Fleet, c: &Config, at: u64) {
     // other GPU is coming, so a place beyond these would stay dark (#1517).
     let eligible = wall.len().min(c.max_tiles);
     let beyond = wall.split_off(wall.len().min(c.max_tiles));
-    let (mut active, warming): (Vec<u32>, Vec<u32>) = wall.into_iter().partition(|n| {
+    let (mut active, mut warming): (Vec<u32>, Vec<u32>) = wall.into_iter().partition(|n| {
         let s = &f.slots[n];
         !any_placed
             || s.position.is_some()
@@ -2735,15 +2850,20 @@ fn retile(f: &mut Fleet, c: &Config, at: u64) {
     });
     // A tile already on the wall keeps its place while a GPU that would displace it (a lower
     // slot back from quarantine) warms; it goes to standby once that one joins.
-    for n in beyond {
+    // So does a replacement's GPU that warmed for this (below), until the lower one runs.
+    let warmed = |n: &u32| f.warming.contains(n) && running_current(&f.slots[n]);
+    for n in &beyond {
         if active.len() >= c.max_tiles {
             break;
         }
-        if placed(&n) {
-            active.push(n);
+        if placed(n) || warmed(n) {
+            active.push(*n);
         }
     }
     active.sort_unstable();
+    // A host with a gone GPU keeps its tiles until its replacement can take their places, and
+    // a GPU in standby has no VM: with the wall full the replacement's GPUs start off it.
+    warming.extend(beyond.iter().filter(|n| next(n) && !active.contains(n)));
     let was_warming = std::mem::replace(&mut f.warming, warming.into_iter().collect());
     // The EC2 side wants its configured tiles whatever the fcvm side has (each side shows
     // the GPUs it has live); asleep it has none.

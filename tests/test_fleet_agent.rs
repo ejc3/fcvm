@@ -98,6 +98,7 @@ fn cfg(fcvm: &Path) -> AgentCfg {
         scrub: false,
         scrub_timeout: Duration::from_secs(10),
         quarantine_after: 3,
+        gone_for: Duration::from_millis(50),
         phone: None,
         scene_token: Default::default(),
     }

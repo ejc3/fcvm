@@ -45,7 +45,7 @@ use crate::fleet::now_ms;
 use crate::fleet::tunnel;
 use anyhow::{bail, Context, Result};
 use fleet_core::protocol::{AgentMsg, AssignSlot, BudgetPlan, ClaimMsg, CoordMsg, SharedScene};
-use fleet_core::state::Fleet;
+use fleet_core::state::{Fleet, ReplaceStep};
 use fleet_core::tiling::Rect;
 use fleet_core::view::{
     ec2_assignment, host_assignments, host_regions, lambda_assignment, shared_scene,
@@ -368,8 +368,17 @@ impl Actor {
             match replacing.get(host) {
                 None => tracing::warn!(%host, sbdf = %r.sbdf,
                     "a GPU left the PCIe link and will not come back: replacing its host, which serves until the replacement does"),
-                Some(old) if r.drained && !old.drained => tracing::info!(%host, sbdf = %r.sbdf,
-                    "the replacement serves: draining the host with the dead GPU"),
+                Some(old) if r.step != old.step => match &r.step {
+                    ReplaceStep::Waiting => {}
+                    ReplaceStep::Draining => tracing::info!(%host, sbdf = %r.sbdf,
+                        "the replacement serves: draining the host with the dead GPU"),
+                    ReplaceStep::Late => tracing::warn!(%host, sbdf = %r.sbdf,
+                        "the replacement does not serve all that the host with the dead GPU does, in the time it has; it has more working GPUs, so the old host drains"),
+                    ReplaceStep::Kept { surplus } => {
+                        tracing::warn!(%host, sbdf = %r.sbdf, %surplus,
+                        "the replacement has no more working GPUs than the host with the dead GPU, in the time it has: keeping the old host, and draining the replacement")
+                    }
+                },
                 Some(_) => {}
             }
         }
@@ -447,16 +456,18 @@ impl Actor {
                 conn.last_budget = Some(b);
             }
             // Potato mode: the potato host's round, and none for a host that runs players
-            // but is not the potato host.
+            // but is not the potato host. Every one is asked how far its snapshot is.
             let potato = (self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str()))
                 .then(|| self.state.fleet.potato.order())
                 .flatten();
             let runs_players = conn.last_potato.is_some()
-                || self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str());
+                || self.state.fleet.potato.host.as_deref() == Some(conn.host.as_str())
+                || self.state.fleet.potato.others.contains_key(&conn.host);
             if runs_players && conn.last_potato.as_ref() != Some(&potato) {
                 tracing::info!(host = %conn.host, round = ?potato.as_ref().map(|r| r.round), "potato round sent");
                 let _ = conn.tx.send(CoordMsg::Potato {
                     round: potato.clone(),
+                    snapshot_steps: true,
                 });
                 conn.last_potato = Some(potato);
             }
@@ -1298,7 +1309,13 @@ fn host_notices(f: &Fleet) -> BTreeSet<hosts::HostNotice> {
         .chain(starts.map(|(name, _)| name.clone()))
         .chain(renders.map(|(name, _)| name.clone()))
         .map(hosts::HostNotice::Draining)
-        .chain(f.replacing.keys().cloned().map(hosts::HostNotice::Replace))
+        .chain(f.replacing.iter().map(|(host, r)| match &r.step {
+            ReplaceStep::Kept { surplus } => hosts::HostNotice::Keep {
+                host: host.clone(),
+                surplus: surplus.clone(),
+            },
+            _ => hosts::HostNotice::Replace(host.clone()),
+        }))
         .collect()
 }
 
@@ -2913,6 +2930,109 @@ mod store_tests {
         tx.send(true).unwrap();
         assert!(store_lost(&lost));
         assert!(!owns_the_state(true, &lost), "another writer took it");
+    }
+
+    fn outputs(draining: DrainNotices) -> Outputs {
+        Outputs {
+            machines: Default::default(),
+            minecraft_status: Default::default(),
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
+            draining,
+            hellos: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: None,
+            store: None,
+            owned: watch::channel(true).0,
+        }
+    }
+
+    /// A restarted coordinator has told the launchers which hosts are being replaced before
+    /// any of them runs: `start_with_groups` builds the actor first. A launcher that did not
+    /// know would find the replacement one host too many and terminate one of the hosts.
+    #[tokio::test]
+    async fn the_hosts_being_replaced_are_told_before_a_launcher_starts() {
+        use fleet_core::state::Replacing;
+        use hosts::HostNotice;
+        let entry = |step| Replacing {
+            sbdf: "0000:01:00.0".into(),
+            since: 1,
+            beside: Default::default(),
+            next: Default::default(),
+            next_since: None,
+            step,
+        };
+        let mut state = State::new(Config::default(), 0);
+        let surplus = "c".to_string();
+        let kept = ReplaceStep::Kept {
+            surplus: surplus.clone(),
+        };
+        for (host, step) in [
+            ("a", kept),
+            ("b", ReplaceStep::Draining),
+            ("d", ReplaceStep::Waiting),
+        ] {
+            state.fleet.replacing.insert(host.into(), entry(step));
+        }
+        let mut draining = DrainNotices::default();
+        let mut rx = draining.subscribe();
+        let _actor = Actor::new(state, Keys::default(), outputs(draining), Box::new(|| 1));
+        let told: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let host = "a".to_string();
+        assert_eq!(
+            told,
+            [
+                HostNotice::Replace("b".into()),
+                HostNotice::Replace("d".into()),
+                HostNotice::Keep { host, surplus },
+                HostNotice::Draining("b".into()),
+                HostNotice::Draining("c".into()),
+            ]
+        );
+        let src = include_str!("mod.rs");
+        let start = src.split("fn start_with_groups").nth(1).expect("it");
+        let at = |what: &str| start.find(what).unwrap_or_else(|| panic!("no {what}"));
+        assert!(at("Actor::new(") < at("hosts::run_from("));
+    }
+
+    /// Every host with players is asked how far its snapshot is, the one that does not run the
+    /// ring too: the ring's host is replaced only once another can start.
+    #[tokio::test]
+    async fn a_host_that_waits_for_the_ring_is_asked_for_its_snapshot() {
+        let state = State::new(Config::default(), 0);
+        let out = outputs(DrainNotices::default());
+        let mut actor = Actor::new(state, Keys::default(), out, Box::new(|| 1_000));
+        for (conn, host) in [(1, "a"), (2, "b")] {
+            let msg = serde_json::from_value(serde_json::json!({"type": "hello", "host": host,
+                "arch": "x86_64", "capacity": 0, "gpus": [], "potato_players": 4}))
+            .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (reply, accepted) = oneshot::channel();
+            actor.handle(Cmd::AgentHello {
+                conn,
+                msg,
+                tx,
+                reply,
+            });
+            assert!(accepted.await.unwrap());
+            let asked = std::iter::from_fn(|| rx.try_recv().ok()).any(|m| {
+                matches!(
+                    m,
+                    CoordMsg::Potato {
+                        round: None,
+                        snapshot_steps: true
+                    }
+                )
+            });
+            assert!(asked, "{host}");
+        }
+        assert_eq!(actor.state.fleet.potato.host.as_deref(), Some("a"));
     }
 
     /// A committed claim comes back with its receipt, read in the turn that applied it: a

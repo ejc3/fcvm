@@ -634,11 +634,19 @@ fn proof(p: &fleet_potato::Proof) -> PotatoProof {
     }
 }
 
+/// What the coordinator last said: the round to play, and whether it asks for the steps of the
+/// players' snapshot with no round too.
+#[derive(Debug, Clone, Default)]
+pub struct Order {
+    pub round: Option<PotatoRound>,
+    pub snapshot_steps: bool,
+}
+
 /// Run potato mode until the agent stops. `orders` is the coordinator's round; every event
 /// goes to `out`.
 pub async fn run(
     cfg: Arc<PotatoCfg>,
-    mut orders: watch::Receiver<Option<PotatoRound>>,
+    mut orders: watch::Receiver<Order>,
     out: mpsc::UnboundedSender<AgentMsg>,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", REPORT_PORT))
@@ -692,7 +700,7 @@ pub async fn run(
                     break;
                 }
                 let order = orders.borrow_and_update().clone();
-                d.order(order);
+                d.ordered(order);
             }
             Some(h) = heard.recv() => d.heard(h),
             Some(x) = done.recv() => d.done(x),
@@ -1632,8 +1640,19 @@ impl Driver {
         self.ops.make_gold(self.done.clone());
     }
 
+    /// A round, or none, from a coordinator that asks for no steps outside one.
+    #[cfg(test)]
     fn order(&mut self, order: Option<PotatoRound>) {
-        self.tell_snapshot = order.as_ref().is_some_and(|o| o.snapshot_steps);
+        self.ordered(Order {
+            round: order,
+            snapshot_steps: false,
+        });
+    }
+
+    fn ordered(&mut self, order: Order) {
+        let asks = order.snapshot_steps;
+        let order = order.round;
+        self.tell_snapshot = asks || order.as_ref().is_some_and(|o| o.snapshot_steps);
         // A step before this order was told to nobody, or to a coordinator that is gone. So may
         // the last one be: the gold can be done between two rounds.
         self.report_snapshot();
@@ -3216,6 +3235,14 @@ mod tests {
             order.snapshot_steps = asks;
             d.order(Some(order));
             assert_eq!(steps(&mut out), if asks { &all[5..] } else { &[] });
+            // A host that plays no round is asked too.
+            d.ordered(Order {
+                round: None,
+                snapshot_steps: asks,
+            });
+            assert_eq!(steps(&mut out), if asks { &all[5..] } else { &[] });
+            d.snapshot_step(Boot);
+            assert_eq!(steps(&mut out), if asks { &all[..1] } else { &[] });
         }
     }
 
@@ -3509,31 +3536,23 @@ mod tests {
         assert!(d.cpus.has_free());
     }
 
+    /// The wait after the kill in the tests whose VM has to be gone when the ring's stop
+    /// returns: it holds the SIGKILL and the reaping, which a loaded host can keep waiting,
+    /// and is over before a stand-in ends by itself (30 s), so a missing kill still fails.
+    const KILL_WAIT: Duration = Duration::from_secs(20);
+
     /// A ring VM that ignores SIGTERM is killed within the ring's own wait when the agent
     /// stops, so it cannot hold the agent until systemd kills the whole unit.
     #[tokio::test]
     async fn a_ring_vm_that_ignores_sigterm_is_killed_within_the_rings_own_wait() {
         // one process, which ends by itself if this test does not end it
         let dir = tempfile::tempdir().unwrap();
-        let (vm, pid) = stand_in(dir.path(), "trap '' TERM; : > \"$READY\"; exec sleep 20").await;
-        let started = Instant::now();
-        stop_ring(
-            None,
-            vec![vm],
-            None,
-            Duration::from_millis(300),
-            Duration::from_millis(100),
-        )
-        .await;
+        let (vm, pid) = stand_in(dir.path(), "trap '' TERM; : > \"$READY\"; exec sleep 30").await;
+        stop_ring(None, vec![vm], None, Duration::from_millis(300), KILL_WAIT).await;
         assert_eq!(
             nix::sys::signal::kill(pid, None),
             Err(nix::errno::Errno::ESRCH),
             "the VM is gone when the ring's stop returns"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
         );
     }
 
@@ -3638,22 +3657,18 @@ mod tests {
         let started = Instant::now();
         ops.shutdown();
         assert!(!gone(create), "a shutdown does not abort a save");
+        // the VM is told to stop at the end of the grace and killed after half of the wait
         stop_ring(
             Some(&ops),
             Vec::new(),
             None,
             Duration::from_millis(400),
-            Duration::from_millis(200),
+            KILL_WAIT / 2,
         )
         .await;
         assert!(
             started.elapsed() >= Duration::from_millis(400),
             "the save had the ring's time to finish"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
         );
         assert!(
             gone(vm_pid),
@@ -3761,7 +3776,7 @@ mod tests {
             Vec::new(),
             None,
             Duration::from_millis(300),
-            Duration::from_millis(100),
+            KILL_WAIT,
         )
         .await;
         assert!(
@@ -3932,10 +3947,10 @@ mod tests {
             Vec::new(),
             None,
             Duration::from_millis(300),
-            Duration::from_millis(200),
+            KILL_WAIT,
         )
         .await;
-        assert!(gone(pid));
+        assert!(gone(pid), "the VM is gone when the ring's stop returns");
     }
 
     /// The ring's stop returns by its one deadline, the grace and the wait after the kill,

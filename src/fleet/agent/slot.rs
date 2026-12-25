@@ -57,6 +57,8 @@ pub struct AgentCfg {
     pub scrub_timeout: Duration,
     /// Consecutive failed relaunches after which a GPU is quarantined.
     pub quarantine_after: u32,
+    /// How long its config space must read all ones for a quarantined GPU to count as gone.
+    pub gone_for: Duration,
     /// Phones mode: what a phone slot runs (`None`: this host runs no phones).
     pub phone: Option<super::vm::PhoneCfg>,
     /// The bearer token of its scene and budget posts (fleet/PROTOCOL.md, "Access"), from the
@@ -209,7 +211,7 @@ impl SlotCtx {
             sbdf: self.sbdf.clone(),
             error: error.to_string(),
             report: Some(uuid::Uuid::new_v4().simple().to_string()),
-            gone: left_the_link(&self.cfg.sysfs_root, &self.sbdf).await,
+            gone: left_the_link(&self.cfg.sysfs_root, &self.sbdf, self.cfg.gone_for).await,
         });
     }
 
@@ -379,16 +381,16 @@ fn renderer_body(
     }
 }
 
-/// How long a GPU's config space must read all ones to count as gone. A GPU that is being
-/// reset reads so too, for up to the second PCI Express gives it to come back.
-const GONE_FOR: Duration = Duration::from_secs(5);
+/// The agent's `AgentCfg::gone_for`. A GPU that is being reset reads all ones too, for up to
+/// the second PCI Express gives it to come back.
+pub const GONE_FOR: Duration = Duration::from_secs(5);
 
-/// Whether the GPU has left the PCIe link: its config space reads all ones for `GONE_FOR`. No
+/// Whether the GPU has left the PCIe link: its config space reads all ones for `gone_for`. No
 /// answer from sysfs is no evidence. BOOT_0 would not do: a GPU in low power reads all ones
 /// there and still answers in its config space.
-async fn left_the_link(sysfs: &std::path::Path, sbdf: &str) -> bool {
+async fn left_the_link(sysfs: &std::path::Path, sbdf: &str, gone_for: Duration) -> bool {
     let config = sysfs.join("bus/pci/devices").join(sbdf).join("config");
-    let until = tokio::time::Instant::now() + GONE_FOR;
+    let until = tokio::time::Instant::now() + gone_for;
     loop {
         let config = config.clone();
         let ids = tokio::task::spawn_blocking(move || {
@@ -996,7 +998,7 @@ mod tests {
         let dev = root.path().join("bus/pci/devices").join(sbdf);
         std::fs::create_dir_all(&dev).unwrap();
         let config = dev.join("config");
-        let gone = || left_the_link(root.path(), sbdf);
+        let gone = || left_the_link(root.path(), sbdf, GONE_FOR);
 
         assert!(!gone().await, "there is no config to read");
         std::fs::write(&config, []).unwrap();
