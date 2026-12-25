@@ -2466,7 +2466,8 @@ machines those K serve: N / K machines per CPU.
   (`/sys/devices/system/cpu/cpu<n>/topology/thread_siblings_list`) out of its own CPU
   affinity before it starts anything (`keep_off_the_ring`, `src/fleet/agent/mod.rs`). What
   it starts afterwards inherits that: the wall's, phones', Minecraft and Starts commands and
-  their VMs, wherever their cgroups are. A ring command joins the ring's cpuset, which
+  their VMs, wherever their cgroups are. (A GPU restore's copy threads, which choose the CPUs
+  of their memory's node, choose among the inherited ones.) A ring command joins the ring's cpuset, which
   allows none of the inherited CPUs, so Linux gives it the K. A g4dn.metal keeps 80 CPUs
   for everything else. A host with no ring is unchanged, a host that runs only Starts among
   them. Where the ring is not confined, a core cannot be read, or fewer CPUs than K would be

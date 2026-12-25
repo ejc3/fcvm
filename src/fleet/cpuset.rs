@@ -554,6 +554,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pinning_this_process_covers_its_threads_and_what_it_starts_afterwards() {
+        assert!(own_cpus().len() > 1, "on one CPU this shows nothing");
         let one = vec![*own_cpus().last().unwrap()];
         let (ask, asked) = std::sync::mpsc::channel::<()>();
         let (tell, told) = std::sync::mpsc::channel();
