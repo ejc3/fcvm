@@ -20,6 +20,7 @@
 #include "checker.h"
 #include "render.h"
 #include "relief.h"
+#include "denoise.h"
 
 #define CK(x)                                                                                   \
   do {                                                                                          \
@@ -1265,22 +1266,9 @@ __device__ __forceinline__ float pack_nrm(V3 n) {
   return __uint_as_float(a | (b << 15));
 }
 // A hit's packed normal for the guide buffers, with CLOUD_BIT set where a
-// cloud covers the pixel (bit 30: the normal takes bits 0 to 29, k_resolve's
-// guide puts water in bit 31).
-#define CLOUD_BIT 0x40000000u
+// cloud covers the pixel (denoise.h has the bits).
 __device__ __forceinline__ float pack_hit_nrm(const Hit& h) {
   return __uint_as_float(__float_as_uint(pack_nrm(h.nrm)) | (h.cloud ? CLOUD_BIT : 0u));
-}
-__device__ __forceinline__ bool cloud_bit(float packed) { return (__float_as_uint(packed) & CLOUD_BIT) != 0u; }
-__device__ __forceinline__ V3 unpack_nrm(float f) {
-  uint32_t u = __float_as_uint(f);
-  float x = (u & 32767u) * (2.0f / 32767.0f) - 1.0f, z = ((u >> 15) & 32767u) * (2.0f / 32767.0f) - 1.0f;
-  float y = 1.0f - fabsf(x) - fabsf(z);
-  if (y < 0.0f) {
-    float ox = (1.0f - fabsf(z)) * (x >= 0.0f ? 1.0f : -1.0f), oz = (1.0f - fabsf(x)) * (z >= 0.0f ? 1.0f : -1.0f);
-    x = ox; z = oz;
-  }
-  return normalize(v3(x, y, z));
 }
 
 // The drawn region's pixels a checkerboard frame does not draw: the ring
@@ -1339,6 +1327,7 @@ __global__ void __launch_bounds__(64, 8) k_moving(float4* ring, float2* ring_aux
     sum += hh.L;
     asum += hh.alb;
     if (s == 0) { depth = hh.dist; id = hh.id; nrm = pack_hit_nrm(hh); }
+    else nrm = with_mixed(nrm, mixes(id, cloud_bit(nrm), hh.id, hh.cloud));
   }
   sum = sum / (float)cP.spp;
   asum = asum / (float)cP.spp;
@@ -1376,6 +1365,8 @@ __global__ void k_hold(float4* hold_sum, float2* hold_aux, float4* hold_g, float
     if (k == 0) {
       aux = make_float2(hh.dist, hh.id);
       ga.w = pack_hit_nrm(hh);
+    } else {
+      ga.w = with_mixed(ga.w, mixes(aux.y, cloud_bit(ga.w), hh.id, hh.cloud));
     }
   }
   hold_sum[idx] = acc;
@@ -1444,7 +1435,7 @@ __global__ void k_fill(const float4* c, const float2* a, const float4* g, float4
     if (id < 0.0f) id = na[k].y;
     if (na[k].y != id) continue;
     float4 gk = g[(j + dy[k]) * cP.ew + (i + dx[k])];
-    if (n == 0.0f) nrm = gk.w;
+    nrm = n == 0.0f ? gk.w : with_mixed(nrm, mixed_bit(gk.w));
     col += v3(nc[k].x, nc[k].y, nc[k].z);
     alb += v3(gk.x, gk.y, gk.z);
     wsum += nc[k].w;
@@ -1479,8 +1470,9 @@ struct Ring {
 // lies in the drawn region, so the result is the same on every renderer that
 // drew the same frames. Hold: the hold's average, with the motion output it
 // started from blended in until HOLD_BLEND_OUT samples.
-__global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, const float4* hold_blend, const float4* hold_sum,
-                          const float2* /*hold_aux*/, const float4* cur, const float2* cur_aux, const float4* cur_g, Ring hist) {
+__global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, const float4* hold_blend,
+                          const float4* hold_blend_g, const float4* hold_sum, const float4* cur, const float2* cur_aux,
+                          const float4* cur_g, Ring hist) {
   int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
   if (i >= cP.rw || j >= cP.rh) return;
   int X = cP.rx0 + i, Y = cP.ry0 + j;
@@ -1492,6 +1484,7 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
   float depth, wtot;
   float4 g0 = cur_g[eidx];
   V3 alb = v3(g0.x, g0.y, g0.z);
+  bool mixed = mixed_bit(g0.w);  // a sample in this pixel hit another kind (denoise.h)
   if (cP.hold && hold_sum[eidx].w == 0.0f) {
     float4 c0 = cur[eidx];  // no samples here yet (checkerboard): the filled value
     color = v3(c0.x, c0.y, c0.z);
@@ -1503,6 +1496,12 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
     float inv = 1.0f / fmaxf(acc.w + m, 1e-6f);
     color = v3((acc.x + hb.x * m) * inv, (acc.y + hb.y * m) * inv, (acc.z + hb.z * m) * inv);
     wtot = acc.w + m;
+    // the motion's albedo is averaged as its colour is, and its kind may be the other one of an edge
+    if (m > 0.0f) {
+      float4 hg = hold_blend_g[idx];
+      alb = (alb * acc.w + v3(hg.x, hg.y, hg.z) * m) * inv;
+      mixed = mixed || mixes_pixel(cur_aux[eidx].y, g0.w, hg.w);
+    }
   } else {
     float4 c0 = cur[eidx];
     float2 a0 = cur_aux[eidx];
@@ -1552,7 +1551,7 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
       float fx = qx - ix, fy = qy - iy;
       V3 hc = v3(0.0f), ha = v3(0.0f);
       float ws = 0.0f, wn = 1e9f;
-      bool hc_cloud = false;
+      bool hc_cloud = false, hc_mixed = false;
       for (int b = 0; b < 4; b++) {
         int xx = min(ix + (b & 1), cP.full_w - 1), yy = min(iy + (b >> 1), cP.full_h - 1);
         float w = ((b & 1) ? fx : 1.0f - fx) * ((b >> 1) ? fy : 1.0f - fy);
@@ -1567,6 +1566,7 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
         bool hcloud = cloud_bit(hg.w);
         if (id != 0.0f && depth < 1e8f && !cloudy && !hcloud && fabsf(a.x - expect) > 0.04f * expect + 0.002f) continue;
         hc_cloud = hc_cloud || hcloud;
+        hc_mixed = hc_mixed || mixed_bit(hg.w);
         float4 hv = hist.c[h][e];
         hc += v3(hv.x, hv.y, hv.z) * w;
         ha += v3(hg.x, hg.y, hg.z) * w;
@@ -1582,19 +1582,17 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
       sum += hc * (wf / ws);
       asum += ha * (wf / ws);
       wtot += wf;
+      mixed = mixed || hc_mixed;
     }
     color = sum / wtot;
     alb = asum / wtot;
   }
   resolved[idx] = make_float4(color.x, color.y, color.z, fminf(wtot, (float)HOLD_MAX_SAMPLES));
-  resolved_g[idx] = make_float4(alb.x, alb.y, alb.z, 0.0f);
-  // the denoiser's guide: the first hit relative to the eye (0 for the sky
-  // and for any cloud covering the pixel), its packed normal, bit 31 set on
-  // water
   float2 a0 = cur_aux[eidx];
-  V3 P = (a0.y != 0.0f && a0.x < 1e8f && !cloud_bit(g0.w)) ? d0 * a0.x : v3(0.0f);
-  float n = __uint_as_float(__float_as_uint(g0.w) | (a0.y == 2.0f ? 0x80000000u : 0u));
-  guide[idx] = make_float4(P.x, P.y, P.z, n);
+  float nrm = with_mixed(g0.w, mixed);
+  resolved_g[idx] = make_float4(alb.x, alb.y, alb.z, pixel_kind(a0.y, nrm));
+  V4 g = dn_guide(d0, a0.x, a0.y, nrm);
+  guide[idx] = make_float4(g.x, g.y, g.z, g.w);
 }
 
 // ---------------------------------------------------------------- denoiser
@@ -1608,44 +1606,10 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
 // only pixels whose own inputs lie in the resolved region (which reaches the
 // filter's whole radius past the out region), so it matches across tiles.
 
-// The geometric part of a neighbour's weight from two pixels' guides (k_resolve):
-// hit kind, distance off this pixel's tangent plane (against the pixel
-// footprint at that distance), normal. The sky and the clouds (P = 0) are one
-// surface, which only the luminance stops: a cloud's depth from one sample
-// varies by hundreds of metres between neighbours, against a footprint of
-// metres, so a cloud over land held to its tangent plane was never filtered.
-struct DnG {
-  V3 P, N;
-  float t;
-  uint32_t water;
-};
-__device__ __forceinline__ DnG dn_g(float4 g) {
-  DnG q;
-  q.P = v3(g.x, g.y, g.z);
-  q.t = length(q.P);
-  q.water = __float_as_uint(g.w) >> 31;
-  q.N = unpack_nrm(__uint_as_float(__float_as_uint(g.w) & 0x7FFFFFFFu));
-  return q;
-}
-__device__ __forceinline__ float dn_geo(const DnG& p, float4 g, float dpx) {
-  float t = sqrtf(g.x * g.x + g.y * g.y + g.z * g.z);
-  if ((p.t == 0.0f) != (t == 0.0f)) return 0.0f;
-  if (p.t == 0.0f) return 1.0f;
-  if ((__float_as_uint(g.w) >> 31) != p.water) return 0.0f;
-  float foot = p.t * (2.0f * cP.cam.tan_half / cP.full_h) * (1.0f + dpx);
-  float pd = fabsf((g.x - p.P.x) * p.N.x + (g.y - p.P.y) * p.N.y + (g.z - p.P.z) * p.N.z);
-  V3 qn = unpack_nrm(__uint_as_float(__float_as_uint(g.w) & 0x7FFFFFFFu));
-  float nn = fmaxf(dot(qn, p.N), 0.0f);
-  // ^8: the shading normal carries the terrain's detail normals, which turn by
-  // tens of degrees from pixel to pixel on rock and snow; ^64 stopped the
-  // filter at every such turn and left the samples there unfiltered, a
-  // speckle along every shading edge
-  nn *= nn; nn *= nn; nn *= nn;
-  return __expf(-pd / (DENOISE_SIGMA_P * foot + 1e-6f)) * nn;
-}
-__device__ __forceinline__ V3 dn_demod(V3 c, float4 g) {
-  return c / v3(fmaxf(g.x, 0.02f), fmaxf(g.y, 0.02f), fmaxf(g.z, 0.02f));
-}
+// A pixel whose samples hit two kinds is left as it is. The arithmetic is in denoise.h.
+
+__device__ __forceinline__ V4 dn_v4(float4 g) { return v4(g.x, g.y, g.z, g.w); }
+__device__ __forceinline__ V3 dn_demod(float4 c, float4 g) { return dn_demod(v3(c.x, c.y, c.z), v3(g.x, g.y, g.z)); }
 
 // Pass 0: E (radiance divided by the albedo guide) and the variance of its
 // luminance over the 3 x 3 neighbourhood on the same surface.
@@ -1654,18 +1618,18 @@ __global__ void k_dn_pre(float4* out, const float4* resolved, const float4* rg, 
   if (i >= cP.rw || j >= cP.rh) return;
   int idx = j * cP.rw + i;
   float4 c = resolved[idx];
-  V3 E = dn_demod(v3(c.x, c.y, c.z), rg[idx]);
-  DnG p = dn_g(guide[idx]);
-  float s1 = 0.0f, s2 = 0.0f, ws = 0.0f;
+  V3 E = dn_demod(c, rg[idx]);
+  DnG p = dn_g(dn_v4(guide[idx]));
+  float s1 = 0.0f, s2 = 0.0f, ws = 0.0f, pix = 2.0f * cP.cam.tan_half / cP.full_h;
   for (int dy = -1; dy <= 1; dy++)
     for (int dx = -1; dx <= 1; dx++) {
       int ii = i + dx, jj = j + dy;
       if (ii < 0 || jj < 0 || ii >= cP.rw || jj >= cP.rh) continue;
       int n = jj * cP.rw + ii;
-      float w = dn_geo(p, guide[n], sqrtf((float)(dx * dx + dy * dy)));
+      float w = dn_geo(p, dn_v4(guide[n]), sqrtf((float)(dx * dx + dy * dy)), pix);
       if (w <= 1e-3f) continue;
       float4 cn = resolved[n];
-      float l = lum(dn_demod(v3(cn.x, cn.y, cn.z), rg[n]));
+      float l = lum(dn_demod(cn, rg[n]));
       s1 += w * l;
       s2 += w * l * l;
       ws += w;
@@ -1682,9 +1646,9 @@ __global__ void k_dn_atrous(float4* out, const float4* in, const float4* guide, 
   if (i >= cP.rw || j >= cP.rh) return;
   int idx = j * cP.rw + i;
   float4 c = in[idx];
-  DnG p = dn_g(guide[idx]);
+  DnG p = dn_g(dn_v4(guide[idx]));
   float lp = lum(v3(c.x, c.y, c.z));
-  float sig = DENOISE_SIGMA_L * sqrtf(c.w) + 1e-4f * lp + 1e-7f;
+  float sig = dn_sigma(lp, c.w), pix = 2.0f * cP.cam.tan_half / cP.full_h;
   const float h[2] = {0.5f, 0.25f};
   V3 sum = v3(0.0f);
   float ws = 0.0f, vs = 0.0f;
@@ -1696,8 +1660,8 @@ __global__ void k_dn_atrous(float4* out, const float4* in, const float4* guide, 
       float4 cn = in[n];
       float w = h[abs(dx)] * h[abs(dy)];
       if (dx != 0 || dy != 0) {
-        w *= dn_geo(p, guide[n], step * sqrtf((float)(dx * dx + dy * dy)));
-        w *= __expf(-fabsf(lum(v3(cn.x, cn.y, cn.z)) - lp) / sig);
+        w *= dn_geo(p, dn_v4(guide[n]), step * sqrtf((float)(dx * dx + dy * dy)), pix);
+        w *= dn_lum(lum(v3(cn.x, cn.y, cn.z)), lp, sig);
       }
       if (w <= 0.0f) continue;
       sum += v3(cn.x, cn.y, cn.z) * w;
@@ -1727,7 +1691,7 @@ __global__ void k_finish(uint8_t* rgba, float4* hdr, const float4* resolved, con
   if (strength > 0.0f) {
     float4 e = dn[(Y - cP.ry0) * cP.rw + (X - cP.rx0)];
     float4 g = rg[(Y - cP.ry0) * cP.rw + (X - cP.rx0)];
-    color = mix(color, v3(e.x, e.y, e.z) * v3(fmaxf(g.x, 0.02f), fmaxf(g.y, 0.02f), fmaxf(g.z, 0.02f)), strength);
+    color = mix(color, dn_remod(v3(e.x, e.y, e.z), v3(g.x, g.y, g.z)), strength);
   }
   Occ occ;  // clouds in the sky do not hide words; the image's edge repeats
   occ.X = X; occ.Y = Y; occ.pix = pix;
@@ -2167,7 +2131,7 @@ void Renderer::ensure_buffers(const Tile& t) {
   size_t no = (size_t)(ox1 - ox0) * (oy1 - oy0);
   size_t nr = (size_t)(rx1 - rx0) * (ry1 - ry0);
   size_t ne = (size_t)(ex1 - ex0) * (ey1 - ey0);
-  cudaFree(rgba_); cudaFree(hdr_); cudaFree(display_); cudaFree(hold_blend_);
+  cudaFree(rgba_); cudaFree(hdr_); cudaFree(display_); cudaFree(hold_blend_); cudaFree(hold_blend_g_);
   cudaFree(hold_sum_); cudaFree(hold_aux_);
   for (int i = 0; i < TEMPORAL_WINDOW; i++) { cudaFree(ring_[i]); cudaFree(ring_aux_[i]); cudaFree(ring_g_[i]); }
   cudaFree(fill_c_); cudaFree(fill_a_); cudaFree(fill_g_); cudaFree(hold_g_); cudaFree(display_g_); cudaFree(th_);
@@ -2185,6 +2149,7 @@ void Renderer::ensure_buffers(const Tile& t) {
   CK(cudaMalloc(&hdr_, no * sizeof(float4)));
   CK(cudaMalloc(&display_, nr * sizeof(float4)));
   CK(cudaMalloc(&hold_blend_, nr * sizeof(float4)));
+  CK(cudaMalloc(&hold_blend_g_, nr * sizeof(float4)));
   CK(cudaMalloc(&hold_sum_, ne * sizeof(float4)));
   CK(cudaMalloc(&hold_aux_, ne * sizeof(float2)));
   for (int i = 0; i < TEMPORAL_WINDOW; i++) {
@@ -2264,6 +2229,7 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
       CK(cudaMemsetAsync(hold_aux_, 0, ne * sizeof(float2), st));
       CK(cudaMemsetAsync(hold_g_, 0, ne * sizeof(float4), st));
       CK(cudaMemcpyAsync(hold_blend_, display_, nr * sizeof(float4), cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(hold_blend_g_, display_g_, nr * sizeof(float4), cudaMemcpyDeviceToDevice, st));
       hold_key_ = key;
       hold_frames_ = 0;
     }
@@ -2323,8 +2289,8 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     std::swap(ring_g_[ri], fill_g_);
   }
   k_resolve<<<dim3((rw_ + 7) / 8, (rh_ + 7) / 8), bs, 0, st>>>(
-      (float4*)display_, (float4*)display_g_, (float4*)dn_gp_, (const float4*)hold_blend_, (const float4*)hold_sum_,
-      (const float2*)hold_aux_, (const float4*)ring_[ri], (const float2*)ring_aux_[ri], (const float4*)ring_g_[ri], ring);
+      (float4*)display_, (float4*)display_g_, (float4*)dn_gp_, (const float4*)hold_blend_, (const float4*)hold_blend_g_,
+      (const float4*)hold_sum_, (const float4*)ring_[ri], (const float2*)ring_aux_[ri], (const float4*)ring_g_[ri], ring);
   CK(cudaGetLastError());
   {
     dim3 gr((rw_ + 7) / 8, (rh_ + 7) / 8);

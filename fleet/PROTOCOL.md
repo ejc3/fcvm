@@ -1514,8 +1514,9 @@ The snapshot's `state.potato` is absent until a host has run players, else:
 - A round starts near where the pace last outran its size: `round.start_hold_ms` is 1.5
   times the median hold of the size's last five drops with a `cause` of `waking`, `cpu_wait`
   or `saving` for the size's first round since the host connected, 1.25 times for its later
-  ones, and the configured start for a size with no such drop. It is never above the
-  configured start.
+  ones, and the configured start for a size with no such drop. It is at least what the
+  latest such drop of any size asks for: 1.25 times the hold it happened at, or 1.5 times
+  when it was in its round's first lap. It is never above the configured start.
 - `round`: the round being played, or null between rounds (`next_round_at` says when the
   next starts). `hold_ms` is the hold the ball carries now; `turnaround_ms` is (size - 1)
   holds, the time a player has between its throw and its next catch to sleep and wake.
@@ -2643,7 +2644,7 @@ cpuset of that many host CPUs; absent means false). `kind` is one of:
 | `caught` | `round`, `seq`, `colour`, `counter`, `chain`, `hold_us`, `ring`, `ready_margin_ms`, `mono_us` | it caught the ball. `ring` is the agent's count when it read the catch, `{"cpus_in_use", "cpus_peak" (the most since the catch before), "asleep", "lead", "slowest_wake_ms", "slots": [{"player", "phase"}], "cpu_usec" (the cpuset's `usage_usec`, absent when not confined)}`; `ready_margin_ms` is how long before the throw to it began the catcher was ready, absent for a round's first catch and when the catch was read before the end of the catcher's wake. Both are absent from an agent without an allotment. `mono_us` is when the agent read the report on its monotonic clock, in microseconds since the agent started (`at` is its wall clock, which can step); laps are timed by it, and an agent built before it sends none. `hold_us` is the hold it will keep, in microseconds, after any pace cap; absent from a player built before it, and the coordinator then computes the hold as those players do (a tenth off per lap in whole milliseconds) |
 | `threw` | `round`, `seq` (the ball's new seq), `to`, `attempts`, `wait_ms`, `send_ms` | the next player accepted the ball |
 | `dropped` | `round`, `seq`, `to`, `attempts`, `reason`, `catcher_phase`, `catcher_phase_ms`, `catcher_cpu_wait_ms`, `catcher_late_ms` | nothing accepted the ball within its flight window; `catcher_phase` is what the agent was doing with `to`. `catcher_cpu_wait_ms`, when present, is how long `to`'s wake has waited for a free CPU (it is still `asleep`) or waited before it started (`waking`, `awake`). `catcher_late_ms`, present when `to` is `awake` by the time the drop is read, is how long after the end of the thrower's flight window it was ready (0: between the thrower's last try and that end) |
-| `slept` | `sleep_ms`, `stages`, `written_mib` | its snapshot is written and its fcvm has exited. `stages` splits `sleep_ms` into the agent's steps, `ask_ms` (telling the player its round is over), `create_ms` (`fcvm snapshot create --stop`) and `reap_ms` (waiting for the player's fcvm to exit), and splits `create_ms` with fcvm's own: `stage_ms` (the new generation's directory and memory file), `prepare_ms`, `pause_ms`, `save_ms`, `disk_ms`, `publish_ms` (installing it and removing the old one) and `stop_ms` |
+| `slept` | `sleep_ms`, `stages`, `written_mib` | its snapshot is written and its fcvm has exited. `stages` splits `sleep_ms` into the agent's steps, `ask_ms` (telling the player its round is over), `create_ms` (`fcvm snapshot create --stop`) and `reap_ms` (waiting for the player's fcvm to exit), and splits `create_ms` with fcvm's own: `stage_ms` (the new generation's directory and memory file), `prepare_ms`, `pause_ms`, `save_ms`, `disk_ms`, `memory_ms` (the VM's own pages, written over the last memory file; 0 when `save_ms` wrote a whole one), `publish_ms` (installing it and removing the old one) and `stop_ms` |
 | `waking` | `cpu_wait_ms` | its restore started; `cpu_wait_ms`, when present, is how long it waited for a free CPU first |
 | `woke` | `wake_ms`, `stages` (`restore_ms`, `ack_ms`, `listen_ms`), `ready_margin_ms` | its ball port accepts again; `ready_margin_ms` as a catch's, when the player's catch was read before this |
 | `listening` | `round`, `seq`, `after_ms` | the catcher of a dropped ball accepted, `after_ms` after the drop |
@@ -3493,7 +3494,7 @@ them (`fleet/renderer/src/access.h`):
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only; `mid` is open to every viewer too.
+  page asks for `std`, `mid` and `lo` only.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same
@@ -4131,12 +4132,23 @@ zero across hit kinds, and the sky and every pixel whose first hit is a cloud
 (over the sky, land or water; round 16) are one surface that only the
 luminance stops.
 
+A pixel whose samples hit different kinds (land, water, sky; two clouds count as
+one kind) is not filtered, and its neighbours do not read it. The kinds have no
+albedo in common (forest 0.05, water and sky 1), so the light of the land beside
+it, multiplied by the pixel's mean albedo, is up to ten times too bright: every
+shore was a dotted line of bright pixels in a hold's first frames (#3000). The
+mark follows the samples through a checkerboard's fill, the reprojected frames
+and the motion a hold starts from. Moving frames at one sample a pixel match
+their history by kind and mix none, except the first 7 after a hold: they read
+the hold's entries, marks included.
+
 Every input of that rule is a whole-image pixel, a frame time or the scene, and
 every pixel it can read lies inside the drawing renderer's guard band (the
 denoiser reads 16 pixels past the overlap, whose reprojection reads `g + 1`
 past those), so:
 **two renderers that drew the same frames `k-7 .. k` give identical pixels for
-frame `k`**, whatever their rects. A renderer that started (or missed a slot)
+frame `k`**, whatever their rects, if they are the same build: two builds side by
+side in a rollout may differ (at shore pixels, across #3000). A renderer that started (or missed a slot)
 less than 8 frames ago differs only until 8 frames have passed. History older
 than 8 frames contributes nothing. Motion faster than `g` pixels over the
 window simply uses fewer frames, the same way on every renderer.

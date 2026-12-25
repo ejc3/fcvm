@@ -2632,9 +2632,7 @@ async fn execute_remember_step(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(mem_dir) = &cfg.remember_memory_dir {
-                snap_cmd.arg("--memory-dir").arg(mem_dir);
-            }
+            snap_cmd.args(lin.memory_args(cfg));
             arm_pdeathsig(&mut snap_cmd, libc::SIGTERM);
 
             match snap_cmd.spawn() {
@@ -2684,10 +2682,31 @@ async fn execute_remember_step(
 
     if !snap_ok {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
-        // Best-effort cleanup of any partially published `next_tag` owned by this run, keeping
-        // `lin.snapshot_tag` intact for retry.
+        // Best-effort cleanup of any partially published `next_tag` owned by this run. The next
+        // step retries from `lin.snapshot_tag`, unless the create had begun to write over it.
         if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &next_tag) {
             cfg.retire_remember_checkpoint(&next_tag).await;
+        }
+        if let Some(lost) = lin.restart_if_consumed(cfg) {
+            warn!(
+                lin_idx, %lost,
+                "remember: a save failed after it had begun to write over the previous \
+                 generation; the lineage starts again from the base"
+            );
+            cfg.retire_remember_checkpoint(&lost).await;
+            engine.upsert_lineage_and_broadcast(LineageSummary {
+                tile,
+                r: 0,
+                g: 0,
+                b: 0,
+                phase: 0,
+                flags: 0,
+                gen: 0,
+                last_pid: lin.last_pid,
+                prev_pid: lin.prev_pid,
+                snapshot_us: 0,
+                chain_prefix: [0; 8],
+            });
         }
         return CompletedVm::failed(
             t_start_us,
@@ -2750,6 +2769,47 @@ async fn execute_remember_step(
         beat_err_us: None,
         rec,
         _teardown_guard: Some(guard),
+    }
+}
+
+impl RememberLineage {
+    /// The `snapshot create` flags that say where the next generation's memory goes. With a
+    /// memory directory the pages the VM changed are written over the previous generation's
+    /// file, which only this lineage reads. The first generation's parent is the base every
+    /// lineage and start restores from: it is never offered.
+    fn memory_args(&self, cfg: &WorkerConfig) -> Vec<std::ffi::OsString> {
+        let Some(dir) = &cfg.remember_memory_dir else {
+            return Vec::new();
+        };
+        let mut args = vec!["--memory-dir".into(), dir.into()];
+        if is_owned_remember_tag(&self.base_tag, &cfg.run_id, &self.snapshot_tag) {
+            args.push("--consume-parent".into());
+        }
+        args
+    }
+
+    /// After a failed `snapshot create`, begin again from the base when the create had started
+    /// to write over the previous generation's memory: neither generation can be restored then.
+    /// Returns the tag that is lost. The lineage says generation 0 from here on, so what the
+    /// page shows counts from the start again.
+    fn restart_if_consumed(&mut self, cfg: &WorkerConfig) -> Option<String> {
+        if !is_owned_remember_tag(&self.base_tag, &cfg.run_id, &self.snapshot_tag) {
+            return None;
+        }
+        let dir = cfg
+            .remember_store
+            .join("snapshots")
+            .join(&self.snapshot_tag);
+        crate::storage::consume::ensure_not_consumed(&self.snapshot_tag, &dir).err()?;
+        self.gen = 0;
+        (self.r, self.g, self.b) = (0, 0, 0);
+        self.chosen = false;
+        self.disk_persisted = false;
+        self.chain = CHAIN_ZERO;
+        Some(std::mem::replace(
+            &mut self.snapshot_tag,
+            self.base_tag.clone(),
+        ))
     }
 }
 
@@ -5280,6 +5340,77 @@ mod tests {
             base_dir.exists(),
             "shared base snapshot must never be touched by owner-death reclaim"
         );
+    }
+
+    /// A generation is saved over the previous one's memory only when that one is the run's own,
+    /// never over the base, and a save that failed after it had begun costs the lineage its
+    /// state: it starts again from the base and says generation 0. One that failed before that
+    /// is tried again from the same generation.
+    #[test]
+    fn a_remember_save_takes_over_only_its_own_parent_and_restarts_when_it_is_lost() {
+        let store = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(store.path(), None, 4, 2000);
+        let own = remember_gen_tag("starts-base", &cfg.run_id, 0, 6);
+        let mut lin = RememberLineage {
+            idx: 0,
+            tile: remember_tile_index(0),
+            snapshot_tag: "starts-base".into(),
+            base_tag: "starts-base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chosen: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        };
+        assert!(lin.memory_args(&cfg).is_empty(), "no memory directory");
+        Arc::get_mut(&mut cfg).unwrap().remember_memory_dir = Some("/dev/shm/m".into());
+        assert_eq!(lin.memory_args(&cfg), ["--memory-dir", "/dev/shm/m"]);
+
+        for tag in ["starts-base", own.as_str()] {
+            std::fs::create_dir_all(store.path().join("snapshots").join(tag)).unwrap();
+        }
+        let consumed = |tag: &str| {
+            store
+                .path()
+                .join("snapshots")
+                .join(tag)
+                .join(crate::storage::consume::CONSUMED_FILE)
+        };
+        std::fs::write(consumed("starts-base"), "").unwrap();
+        assert_eq!(
+            lin.restart_if_consumed(&cfg),
+            None,
+            "the base is not the lineage's"
+        );
+
+        lin.snapshot_tag = own.clone();
+        (lin.gen, lin.r, lin.disk_persisted, lin.chain) = (6, 9, true, [7; 32]);
+        lin.chosen = true;
+        assert_eq!(
+            lin.memory_args(&cfg),
+            ["--memory-dir", "/dev/shm/m", "--consume-parent"]
+        );
+        assert_eq!(
+            lin.restart_if_consumed(&cfg),
+            None,
+            "nothing was written over it"
+        );
+        assert_eq!((lin.gen, lin.snapshot_tag.as_str()), (6, own.as_str()));
+
+        std::fs::write(consumed(&own), "").unwrap();
+        assert_eq!(lin.restart_if_consumed(&cfg), Some(own));
+        assert_eq!(
+            (lin.gen, lin.r, lin.disk_persisted, lin.chain),
+            (0, 0, false, CHAIN_ZERO)
+        );
+        assert!(!lin.chosen, "the colour of the lost generation is gone");
+        assert_eq!(lin.snapshot_tag, "starts-base");
     }
 
     #[test]

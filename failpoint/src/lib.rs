@@ -50,6 +50,9 @@
 //!   Hit it with [`hit_scoped`] so the hitting thread's next operation runs during the
 //!   burn; [`hit`] waits the burn out. Capped at 15 s. Guest-only and root-only
 //!   (failpoint/src/burn.rs).
+//! * `<name>:fail:<message>`: the operation at the point fails with `<message>`. Only a point
+//!   hit with [`fails`] can fail ([`FALLIBLE_POINTS`]); arming it anywhere else is a malformed
+//!   spec. Host-only.
 //! * `<name>:block_until_file:<path>` — poll every 10ms until `<path>` exists,
 //!   hard-capped at 300 s. Host-only (see below). `<path>` may contain `:`.
 //! * `<name>:park:<dir>`: the race gym's controller protocol (`docs/race-gym.md`). The hit
@@ -90,7 +93,7 @@ mod burn;
 mod park;
 mod points;
 
-pub use points::{GUEST_POINTS, HOST_POINTS};
+pub use points::{FALLIBLE_POINTS, GUEST_POINTS, HOST_POINTS};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -126,6 +129,8 @@ enum Action {
     Burn(Duration),
     /// Announce the hit in the directory and wait for the controller's go file. Host-only.
     Park(PathBuf),
+    /// Fail the operation at the point with this message. Host-only.
+    Fail(String),
 }
 
 impl fmt::Display for Action {
@@ -135,6 +140,7 @@ impl fmt::Display for Action {
             Action::BlockUntilFile(p) => write!(f, "block_until_file:{}", p.display()),
             Action::Burn(d) => write!(f, "burn:{}ms", d.as_millis()),
             Action::Park(dir) => write!(f, "park:{}", dir.display()),
+            Action::Fail(message) => write!(f, "fail:{message}"),
         }
     }
 }
@@ -214,9 +220,17 @@ fn parse_spec(spec: &str) -> Result<HashMap<String, Action>, String> {
             (Some("park"), _) => {
                 return Err(format!("entry {entry:?}: park needs a directory"));
             }
+            (Some("fail"), Some(message)) if FALLIBLE_POINTS.contains(&name) => {
+                Action::Fail(message.to_string())
+            }
+            (Some("fail"), _) => {
+                return Err(format!(
+                    "entry {entry:?}: fail needs a message, and a point of FALLIBLE_POINTS"
+                ));
+            }
             (Some(other), _) => {
                 return Err(format!(
-                    "entry {entry:?}: unknown action {other:?} (expected sleep, burn, block_until_file, or park)"
+                    "entry {entry:?}: unknown action {other:?} (expected sleep, burn, fail, block_until_file, or park)"
                 ));
             }
             (None, _) => {
@@ -310,10 +324,13 @@ pub fn validate_guest_spec(spec: &str) -> Result<(), String> {
         );
     }
     for (name, action) in parse_spec(spec)? {
-        if matches!(action, Action::BlockUntilFile(_) | Action::Park(_)) {
+        if matches!(
+            action,
+            Action::BlockUntilFile(_) | Action::Park(_) | Action::Fail(_)
+        ) {
             return Err(format!(
-                "failpoint {name:?}: block_until_file and park are host-only; guest failpoints \
-                 support sleep and burn only"
+                "failpoint {name:?}: block_until_file, park and fail are host-only; guest \
+                 failpoints support sleep and burn only"
             ));
         }
     }
@@ -327,6 +344,17 @@ pub fn validate_guest_spec(spec: &str) -> Result<(), String> {
 pub fn hit(name: &str) {
     if let Some(action) = armed_action(name) {
         perform_sync(name, action, BLOCK_CAP);
+    }
+}
+
+/// Hit a failpoint whose operation can fail, right before that operation: the error of an
+/// armed `fail`, which the caller returns as the operation's own. Any other action is performed
+/// as by [`hit`].
+pub fn fails(name: &str) -> std::io::Result<()> {
+    hit(name);
+    match armed_action(name) {
+        Some(Action::Fail(message)) => Err(std::io::Error::other(message.clone())),
+        _ => Ok(()),
     }
 }
 
@@ -393,6 +421,8 @@ fn begin_sync(name: &str, action: &Action, cap: Duration) -> Hold {
     let mut burn = None;
     match action {
         Action::Sleep(d) => std::thread::sleep(*d),
+        // `fails` returns the error.
+        Action::Fail(_) => {}
         Action::BlockUntilFile(path) => {
             let deadline = Instant::now() + cap;
             loop {
@@ -437,6 +467,7 @@ async fn perform_async(name: &str, action: &Action, cap: Duration) {
     eprintln!("FAILPOINT {name} reached action={action}");
     match action {
         Action::Sleep(d) => tokio::time::sleep(*d).await,
+        Action::Fail(_) => {}
         Action::BlockUntilFile(path) => {
             let deadline = Instant::now() + cap;
             loop {
@@ -512,6 +543,21 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["a.b"], Action::Sleep(Duration::from_millis(1500)));
         assert_eq!(map["c.d"], Action::BlockUntilFile(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn only_a_fallible_point_can_be_armed_to_fail() {
+        let point = FALLIBLE_POINTS[0];
+        let map = parse_spec(&format!("{point}:fail:no space")).unwrap();
+        assert_eq!(map[point], Action::Fail("no space".to_string()));
+        for spec in [
+            "a.b:fail:no space",
+            "*:fail:no space",
+            &format!("{point}:fail"),
+        ] {
+            assert!(parse_spec(spec).is_err(), "{spec}");
+        }
+        assert!(validate_guest_spec(&format!("{point}:fail:x")).is_err());
     }
 
     #[test]

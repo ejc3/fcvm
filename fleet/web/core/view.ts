@@ -1846,8 +1846,8 @@ export function wallView(input: WallInput): WallView {
   // the others (still streaming, not drawn) ask for the smallest. While a VM opens it asks for its
   // detail height and is kept out of the budget; the tiles still on screen around it keep their
   // wall height and start at q=lo (they are dimmed), and the ones the zoom pushed off screen ask
-  // for the smallest. Then everything but the kept one drops to q=lo and steps down until the
-  // streams fit the bandwidth budget.
+  // for the smallest. Then everything but the kept one drops to q=mid, then q=lo, and steps down
+  // until the streams fit the bandwidth budget.
   const asks: StreamAsk[] = st.tiles.filter(isLive).map((t) => {
     const wall = placedPlan.get(t.id)?.streamHeight ?? 144;
     if (own) return { id: t.id, rect: t.rect, height: STREAM_HEIGHTS[0], keep: false };

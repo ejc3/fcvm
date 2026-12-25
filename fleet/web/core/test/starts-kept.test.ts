@@ -62,3 +62,14 @@ describe("how long a Remember card has kept a viewer's colour", () => {
     expect(buildHudSnapshot(state).selectedKept).toBe(0);
   });
 });
+
+describe("a Remember card whose lineage began again after a lost save", () => {
+  it("drops the outline that waited for a generation after the lost one", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe(1, { gen: 40 }));
+    ingestStreamFrame(state, keyframe(2, { gen: 40, phase: 1, flags: 4 }));
+    expect(state.tiles[TILE]).toMatchObject({ outlineOnly: true, outlineGen: 40 });
+    ingestStreamFrame(state, keyframe(3, { gen: 0, phase: 0, flags: 0, r: 0, g: 0, b: 0 }));
+    expect(state.tiles[TILE]).toMatchObject({ outlineOnly: false, outlineGen: null });
+  });
+});

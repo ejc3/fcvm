@@ -1918,4 +1918,42 @@ describe("the mock's machine reports", () => {
       page.ws.close();
     }
   });
+
+  type Report = { key: string; modes: { mode: string; vms: number | null }[] };
+  const wall = (m: unknown) =>
+    (m as { hosts: Report[] }).hosts.flatMap((h) => {
+      const mode = h.modes.find((x) => x.mode === "wall");
+      return mode === undefined ? [] : [[h.key, mode.vms]];
+    });
+  const report = (c: MockCoordinator) => (c as unknown as { machinesMsg(): unknown }).machinesMsg();
+
+  it("keeps the second host's key when the first is reclaimed", async () => {
+    expect(wall(report(coord))).toEqual([["a00000000000", 1], ["a00000000001", 1]]);
+    await admin("/mock/fault", { reclaim: "mock-host-1" });
+    try {
+      expect(wall(report(coord))).toEqual([["a00000000001", 1]]);
+    } finally {
+      await admin("/mock/fault", { replace_host: "mock-host-1" });
+    }
+    expect(wall(report(coord))).toEqual([["a00000000000", 1], ["a00000000001", 1]]);
+  });
+
+  it("counts a host's wall VMs by the slots it has, not by the GPUs a host can hold", async () => {
+    const r = new MockRenderers({ port: 0, publicHost: "localhost", fps: FPS, threads: 1, maxHeight: 360, epochUnixMs: coord.patternScene().epoch_unix_ms, scene: () => one.patternScene() });
+    await r.listen();
+    const one: MockCoordinator = new MockCoordinator({
+      port: 0, fcvmGpus: 1, ec2Gpus: 0, gpusPerHost: 8, fcvmRelaunchMs: 400, ec2RelaunchMs: 900,
+      raceEverySecs: 0, firstRaceSecs: 0, cooldownSecs: 1, capacityWaitProb: 0, capacityWaitMs: [0, 0],
+      borrowCap: 1, claimSecs: 1, holdSecs: 600, travelSecs: 0.5, turnstileSitekey: null,
+      sleepAfterSecs: 0, wakeMs: 800, mediaDir: MEDIA,
+      refusedWords: ["forbidden"], checkMs: 20, epochUnixMs: coord.patternScene().epoch_unix_ms, renderers: r,
+    });
+    await one.listen();
+    try {
+      expect(wall(report(one))).toEqual([["a00000000000", 1]]);
+    } finally {
+      await one.close();
+      await r.close();
+    }
+  });
 });
