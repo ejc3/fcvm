@@ -38,8 +38,8 @@ pub struct RendersConfig {
     pub overlay_ms: u64,
     /// The least time between two overlay changes from one client.
     pub change_interval_ms: u64,
-    /// The least time between two overlay changes from anyone: every change starts both
-    /// sides' searches again.
+    /// The least time between two overlay changes from anyone: every change renders every
+    /// page again on both sides.
     pub global_interval_ms: u64,
 }
 
@@ -89,7 +89,8 @@ pub struct RendersHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchPhase {
-    /// Nothing rendered yet at one in flight: no baseline.
+    /// Nothing rendered yet at one in flight (no baseline), or every page being rendered
+    /// once after an overlay change.
     #[default]
     Starting,
     /// Raising renders in flight a step at a time.
@@ -147,7 +148,7 @@ pub struct Search {
     /// While `holding` below the most the side may run: when the hold ends and the side probes
     /// the level above (Unix ms). A hold starts at a back-off and again after a probe that
     /// held, so it is not always timed from `backed_off.at`. A side held at its most renews its
-    /// hold there and has none.
+    /// hold there and has none, and so does one whose pages an overlay has changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_until: Option<u64>,
     /// The highest level that held without a spike; none before a side has found one.
@@ -466,7 +467,8 @@ impl Renders {
         }
     }
 
-    /// Why `client` may not change the overlay now, if it may not.
+    /// Why `client` may not set the text or the transform now, if it may not. A clear waits
+    /// out no interval.
     pub fn refusal(&self, client: &str, at: u64, cfg: &RendersConfig) -> Option<String> {
         if self.hosts.is_empty() {
             return Some("no host runs the pages now".into());
@@ -499,8 +501,10 @@ impl Renders {
         at: u64,
         cfg: &RendersConfig,
     ) -> Result<String, String> {
-        if let Some(reason) = self.refusal(client, at, cfg) {
-            return Err(reason);
+        if *change != Change::Clear {
+            if let Some(reason) = self.refusal(client, at, cfg) {
+                return Err(reason);
+            }
         }
         // An overlay past its end is gone, whether or not a tick has removed it yet.
         let ended = self.overlay.as_ref().is_some_and(|o| at >= o.until);
@@ -520,19 +524,12 @@ impl Renders {
                 transform = Some(name.clone());
                 "transform"
             }
-            Change::Clear => {
-                if current.is_none() {
-                    return Err("nothing is set".into());
-                }
-                text = None;
-                transform = None;
-                "clear"
-            }
+            Change::Clear => return self.clear(at),
         };
         // The end of the one before and this change are two changes, as they are when a
         // tick comes between them.
         self.overlay_seq += 1 + u64::from(ended);
-        self.overlay = (text.is_some() || transform.is_some()).then(|| Overlay {
+        self.overlay = Some(Overlay {
             text,
             transform,
             by: viewer.to_string(),
@@ -546,6 +543,20 @@ impl Renders {
         let keep = cfg.change_interval_ms;
         self.last_change_by.retain(|_, t| at < *t + keep);
         Ok(done.into())
+    }
+
+    /// Take the overlay off. It needs one to be set, which is limited, so it has no limit of
+    /// its own, and it is not a change that the next one waits for.
+    fn clear(&mut self, at: u64) -> Result<String, String> {
+        if self.hosts.is_empty() {
+            return Err("no host runs the pages now".into());
+        }
+        if !self.overlay.as_ref().is_some_and(|o| at < o.until) {
+            return Err("nothing is set".into());
+        }
+        self.overlay = None;
+        self.overlay_seq += 1;
+        Ok("clear".into())
     }
 
     /// What a host of the mode is ordered to do.
@@ -862,6 +873,67 @@ mod tests {
         assert!(r
             .change("v2", "c2", &Change::Text("b".into()), 12_000, &cfg)
             .is_ok());
+    }
+
+    /// A clear takes off what is there, so it waits out no interval: it is bounded by setting,
+    /// which is limited.
+    #[test]
+    fn a_clear_is_accepted_inside_both_intervals() {
+        let cfg = RendersConfig::default();
+        let mut r = with_host();
+        r.change("v1", "c1", &Change::Text("a".into()), 1_000, &cfg)
+            .unwrap();
+        assert_eq!(
+            r.change("v1", "c1", &Change::Clear, 2_000, &cfg),
+            Ok("clear".into())
+        );
+        assert_eq!((r.overlay.clone(), r.overlay_seq), (None, 2));
+        let mut r = with_host();
+        r.change("v1", "c1", &Change::Text("a".into()), 1_000, &cfg)
+            .unwrap();
+        assert!(r.change("v2", "c2", &Change::Clear, 2_000, &cfg).is_ok());
+    }
+
+    #[test]
+    fn a_clear_neither_locks_nor_unlocks_the_next_change() {
+        let cfg = RendersConfig::default();
+        let mut r = with_host();
+        r.change("v1", "c1", &Change::Text("a".into()), 1_000, &cfg)
+            .unwrap();
+        // well past both intervals: the clear starts none
+        r.change("v2", "c2", &Change::Clear, 40_000, &cfg).unwrap();
+        assert!(r
+            .change("v2", "c2", &Change::Text("b".into()), 40_001, &cfg)
+            .is_ok());
+        // inside them: the clear lifts none
+        r.change("v2", "c2", &Change::Clear, 40_002, &cfg).unwrap();
+        assert_eq!(
+            r.change("v2", "c2", &Change::Text("c".into()), 55_000, &cfg),
+            Err("one change every 30 s".into())
+        );
+        assert!(r
+            .change("v3", "c3", &Change::Text("c".into()), 45_000, &cfg)
+            .unwrap_err()
+            .contains("try again"));
+    }
+
+    #[test]
+    fn a_clear_of_nothing_or_with_no_host_is_refused() {
+        let cfg = RendersConfig::default();
+        let mut r = with_host();
+        let before = r.clone();
+        assert_eq!(
+            r.change("v1", "c1", &Change::Clear, 1_000, &cfg),
+            Err("nothing is set".into())
+        );
+        assert_eq!(r, before);
+        r.change("v1", "c1", &Change::Text("a".into()), 1_000, &cfg)
+            .unwrap();
+        r.agent_gone("h1");
+        assert_eq!(
+            r.change("v1", "c1", &Change::Clear, 2_000, &cfg),
+            Err("no host runs the pages now".into())
+        );
     }
 
     #[test]
