@@ -773,6 +773,51 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   `viewer` that sent it, the intent `id`, its `args` (a refused word's are `{}`, so its
   text appears nowhere), and the outcome.
 
+### Machine reports
+
+The page names the hardware each mode runs on and shows how busy it is.
+
+**From an agent.** Every 5 s an agent sends a `health` message with `"id": "machine"` and a
+`machine` object. The other `health` fields are a renderer's and say nothing here. Every field of
+`machine` is optional; one the agent could not read is left out.
+
+```json
+{"type": "health", "id": "machine", "ok": true,
+ "machine": {"instance_type": "c7g.metal", "cpu_model": "AWS Graviton3", "cpus": 64,
+             "mem_total_mib": 130000, "arch": "aarch64", "kernel": "6.18.0",
+             "cpu_pct": 41.2, "mem_used_mib": 20480, "load1": 12.4,
+             "net_rx_bps": 310000, "net_tx_bps": 5200000}}
+```
+
+(`gpus` and `gpu_name` too, on a host with GPUs.) `instance_type` is from the instance's metadata
+and absent off EC2. `cpu_model` is `/proc/cpuinfo`'s name, or on Arm the Graviton generation of
+the instance type, and absent when neither says. `cpu_pct` is the whole host's CPUs busy over the
+interval, `mem_used_mib` is `MemTotal` less `MemAvailable`, and the network figures are bytes a
+second on the default route's interface. A coordinator from before these reports ignores the field.
+
+**To a page.** `/live` sends every visible page its own message, when a connection opens, every
+5 s, and when a host appears, goes or changes which modes it runs:
+
+```json
+{"type": "machines", "at": 1761134400000,
+ "hosts": [{"key": "3f9a0c2b7d1e", "modes": [{"mode": "starts"}, {"mode": "wall", "vms": 8}],
+            "instance_type": "g4dn.metal", "cpus": 96, "mem_total_mib": 385024, "arch": "x86_64",
+            "gpus": 8, "gpu_name": "Tesla T4", "kernel": "6.12.0",
+            "reading": {"at": 1761134399000, "cpu_pct": 41.2, "mem_used_mib": 98304,
+                        "load1": 31.0, "net_rx_bps": 2400000, "net_tx_bps": 48000000,
+                        "gpu_pct": 62}}]}
+```
+
+It is no part of the state: it moves no version, nothing stores it, and it sends no snapshot. A
+page from before it refuses a message type it does not know and counts a protocol error, so the
+page deploys first. `key` is the hash of the host's name that Minecraft's rows use, never the
+name. `modes` is what the state says runs on the host, with `vms` where the state counts them.
+`reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the mean of
+the host's wall and phone renderers' GPU use read within 20 s, because the host itself cannot
+read a GPU its VMs hold. The coordinator takes a report only from the host's current connection,
+drops a number out of range, and drops a string that is long, has other than plain characters, or
+names the host, an address or an instance. A host that has sent no report is not listed.
+
 ### `GET /poster.jpg`
 
 The latest converged still of the whole image, for link previews and the page's first
@@ -2487,6 +2532,8 @@ connection on it.
 Every addition to these messages is an optional field. The coordinator closes an agent's
 connection on a message it cannot parse, so a new `kind` or a new message type from an agent
 would disconnect it from a coordinator built before it; an unknown field is ignored.
+
+A machine report (`health` with `"id": "machine"`) is described under "Machine reports".
 
 ### Coordinator to agent
 

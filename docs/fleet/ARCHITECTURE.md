@@ -194,6 +194,11 @@ before returns the original receipt, so a retry after a dropped socket applies o
 is the ordering model of the Orbit game server and the Lattice receipts in the
 constellation repository, rebuilt here in Rust with no database.
 
+Beside the snapshot, `/live` sends each visible page the hosts' machine facts and latest
+readings every 5 s (`machines`; `fleet/PROTOCOL.md`, "Machine reports"). Each agent reports its
+own host from `/proc`; the coordinator keeps the latest in memory only, since the next report
+rebuilds it.
+
 Every state change goes through one pure function, `apply(state, event) -> state`, where an
 event is either an accepted intent or an agent report. The function has no clock, no I/O and
 no randomness; time arrives inside the event. That function is the multiplayer engine: two

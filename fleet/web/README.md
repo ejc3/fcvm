@@ -137,6 +137,14 @@ unless named elsewhere.
 
 **Wall** (the default). Described in detail under "How the wall works" below.
 
+**The machine line.** Every view says what it runs on and how busy that is: "g4dn.metal: 96 CPUs,
+384 GiB, 8 Tesla T4 GPUs" and the CPU use now, under the top row (on the wall, under its caption).
+It opens a panel with memory, network, load, GPU use and the kernel, one block per machine;
+Starts has the panel open in its right column on a wide screen (`core/machine.ts`,
+`app/_wall/Machine.tsx`). Nothing is drawn until the fleet says what the machine is. The mock makes
+up its machines (`mock/machine.ts`, one report every `FLEET_MOCK_MACHINE_MS`); Starts shows the
+line only on the fleet path (`FLEET_MOCK_HOST=127.0.0.2`), as `playwright.machine.config.ts` runs it.
+
 **Explainer cards.** The first time a visitor opens a mode, a card over the demo says what is
 running there, what to try and what is notable (`core/explainer.ts`, `app/_wall/Explainer.tsx`).
 Close or Escape dismisses it, and "About this demo" opens it again. That control is an icon after
