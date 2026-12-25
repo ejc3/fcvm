@@ -48,6 +48,7 @@ def _secure_explained(url, body, headers=None):
 
 
 # The tests that run `main` patch `get` and reach no network; its /explained check gets a good answer too.
+ORIGINAL_POST = smoke.post
 smoke.post = _secure_explained
 
 
@@ -2304,6 +2305,105 @@ class AccessCheckMessageTests(unittest.TestCase):
         self.assertIn("origin /", message)
         self.assertIn("503", message)
         self.assertNotIn("example.test", message)
+
+    def test_the_log_names_the_role_and_code_and_nothing_with_a_host_in_it(self):
+        for said in ("staging did not require Access: api /healthz answered 429 (no Location)",
+                     "staging did not require Access: origin / answered 302 (Location is not an Access host)",
+                     "authenticated staging request failed: origin / answered 503"):
+            self.assertEqual(smoke.fixed(AssertionError(said)), ("AssertionError", said))
+        for leaked in ("authenticated staging request failed: api.example.test /healthz answered 429",
+                       "authenticated staging request failed: api /healthz answered 429 at api.example.test",
+                       "staging did not require Access: api /healthz answered 302 (https://api.example.test/x)"):
+            self.assertIsNone(smoke.describe(AssertionError(leaked)), leaked)
+
+
+class ThrottledTests(unittest.TestCase):
+    """A 429 from a hop in front of the coordinator is asked again, a bounded number of times
+    (run 51815790106: one on GET /healthz rolled a promotion back). No test waits."""
+    ENV = AccessCheckMessageTests.ENV
+
+    def answers(self, *answers, then=None):
+        """urllib's opener, giving `answers` as (status, headers) in turn and then `then`."""
+        import urllib.error
+        import urllib.request
+        asked, queue = [], list(answers)
+        class Response:
+            def __init__(self, status, headers): self.status, self.headers = status, headers
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, limit): return b""
+        class Opener:
+            def open(self, request, timeout):
+                asked.append(request.get_method())
+                status, headers = queue.pop(0) if queue else then
+                if status >= 300:
+                    raise urllib.error.HTTPError(request.full_url, status, "x", headers, None)
+                return Response(status, headers)
+        return asked, patch.object(urllib.request, "build_opener", lambda *a: Opener())
+
+    @contextlib.contextmanager
+    def quiet(self):
+        waits, out = [], io.StringIO()
+        with patch.object(smoke.time, "sleep", waits.append), contextlib.redirect_stdout(out):
+            yield waits, out
+
+    def test_one_429_is_waited_out_and_said(self):
+        for method, call in (("GET", lambda: smoke.get("https://api.example.test/healthz")),
+                             ("POST", lambda: smoke.post("https://stage.example.test/explained", b"wall"))):
+            asked, opener = self.answers((429, {}), then=(200, {}))
+            # The module's own post: the file's tests replace smoke.post with a fake.
+            with self.subTest(method), opener, self.quiet() as (waits, out), patch.object(smoke, "STEP", "Access check"):
+                status = (call if method == "GET" else
+                          lambda: ORIGINAL_POST("https://stage.example.test/explained", b"wall"))()[0]
+                self.assertEqual((status, asked, waits), (200, [method] * 2, [2]))
+                self.assertEqual([json.loads(l) for l in out.getvalue().splitlines()],
+                                 [{"step": "Access check", "status": 429, "retryInSeconds": 2}])
+
+    def test_retry_after_is_followed_up_to_its_cap(self):
+        for header, wait in (("7", 7), ("10", 10), ("3600", 10), ("0", 0), ("1.5", 2), ("Fri, 25 Dec 2026 17:00:00 GMT", 2)):
+            _, opener = self.answers((429, {"Retry-After": header}), then=(200, {}))
+            with self.subTest(header), opener, self.quiet() as (waits, _):
+                smoke.get("https://api.example.test/healthz")
+                self.assertEqual(waits, [wait])
+
+    def test_a_lasting_429_fails_the_check_with_its_code(self):
+        asked, opener = self.answers(then=(429, {}))
+        def unauthenticated_passes(url, headers=None, real=smoke.get):
+            if not headers:
+                return 302, {"Location": "https://team.cloudflareaccess.com/login"}, b""
+            return real(url, headers)
+        with patch.dict(os.environ, self.ENV), opener, self.quiet() as (waits, out), \
+                patch.object(smoke, "get", unauthenticated_passes):
+            with self.assertRaises(SystemExit):
+                smoke.run(["--relaunch"])
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual((len(asked), waits, len(lines)), (4, [2, 2, 2], 4), lines)
+        self.assertEqual(lines[-1], {"status": "failed", "step": "Access check", "errorType": "AssertionError",
+                                     "error": "authenticated staging request failed: api /healthz answered 429"})
+
+    def test_no_other_status_is_asked_again(self):
+        for status in (403, 500, 502, 503):
+            asked, opener = self.answers(then=(status, {}))
+            with self.subTest(status), opener, self.quiet() as (waits, out):
+                self.assertEqual(smoke.get("https://api.example.test/healthz")[0], status)
+                self.assertEqual((len(asked), waits, out.getvalue()), (1, [], ""))
+
+    def test_a_429_to_the_live_upgrade_is_asked_again(self):
+        opened = []
+        def connect(host, port, family):
+            near, far = socket.socketpair()
+            self.addCleanup(near.close)
+            self.addCleanup(far.close)
+            opened.append(far)
+            status, extra = (429, "Retry-After: 5\r\n") if len(opened) == 1 else (403, "")
+            far.sendall(f"HTTP/1.1 {status} x\r\n{extra}\r\n".encode())
+            return near
+        env = {"PROD_PUBLIC_URL": "https://public.example.test", "PROD_ORIGIN": "https://page.example.test"}
+        with patch.dict(os.environ, env), patch.object(smoke, "public", connect), self.quiet() as (waits, _):
+            with self.assertRaises(RuntimeError) as caught:
+                smoke.unverified_probe("v4")
+        self.assertEqual((len(opened), waits, str(caught.exception)),
+                         (2, [5], "WebSocket upgrade refused with status 403"))
 
 
 class ExplainedCookieTests(unittest.TestCase):

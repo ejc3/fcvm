@@ -80,7 +80,8 @@ def describe(error):
     message = str(error)
     if isinstance(error, UpgradeRefused):
         return message
-    if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
+    if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message) \
+            or ACCESS_STATUS.fullmatch(message):
         return message
     if isinstance(error, OSError) and not isinstance(error, ssl.SSLError) and error.errno in errno.errorcode:
         return errno.errorcode[error.errno]
@@ -156,9 +157,9 @@ class UpgradeRefused(RuntimeError):
     status, None when the status line names none. The text holds nothing else of the request or
     the answer."""
 
-    def __init__(self, text, status):
+    def __init__(self, text, status, retry_after=None):
         super().__init__(text + (f" with status {status}" if status else ""))
-        self.status = status
+        self.status, self.retry_after = status, retry_after
 
 
 class InvalidViewerPayload(AssertionError):
@@ -205,7 +206,8 @@ class Socket:
             status = re.match(r"HTTP/\d\.\d (\d{3})(?: |$)", lines[0])
             code = int(status.group(1)) if status else None
             # A 101 is here for its Sec-WebSocket-Accept: the status refused nothing.
-            raise UpgradeRefused("WebSocket upgrade refused", status=None if code == 101 else code)
+            raise UpgradeRefused("WebSocket upgrade refused", status=None if code == 101 else code,
+                                 retry_after=response.get("retry-after"))
 
     # Bytes read but not yet consumed, and the bytes the current message() call consumed: a
     # deadline that expires mid-frame puts those back, so the next read starts at a frame header.
@@ -2500,7 +2502,47 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# A 429 is a hop's request to ask later: the further tries, the wait when it names none, and
+# the longest wait it may name.
+THROTTLED_TRIES, THROTTLED_WAIT, THROTTLED_WAIT_CAP = 3, 2, 10
+
+
+def past_429(ask):
+    """`ask()`, a (status, headers, body), asked again while it is a 429, at most
+    THROTTLED_TRIES further times; one line says each. Every other answer is returned at once."""
+    for _ in range(THROTTLED_TRIES):
+        answer = ask()
+        if answer[0] != 429:
+            return answer
+        after = str(answer[1].get("Retry-After") or "").strip()
+        wait = min(int(after), THROTTLED_WAIT_CAP) if re.fullmatch(r"[0-9]{1,9}", after) else THROTTLED_WAIT
+        print(json.dumps({"step": STEP, "status": 429, "retryInSeconds": wait}), flush=True)
+        time.sleep(wait)
+    return ask()
+
+
+def upgraded(connect):
+    """`connect()`, a /live Socket, past a 429 to its upgrade: a refused upgrade opened
+    nothing, so asking again repeats nothing."""
+    def ask():
+        try:
+            return 101, {}, connect()
+        except UpgradeRefused as refused:
+            if refused.status != 429:
+                raise
+            return 429, {"Retry-After": refused.retry_after}, refused
+    status, _, answer = past_429(ask)
+    if status == 429:
+        raise answer
+    return answer
+
+
 def get(url, headers=None):
+    """A GET that follows no redirect: (status, headers, body), a 429 waited out."""
+    return past_429(lambda: get_once(url, headers))
+
+
+def get_once(url, headers):
     opener = urllib.request.build_opener(NoRedirect)
     request_headers = {"User-Agent": "fcvm-stage-smoke/1", **(headers or {})}
     try:
@@ -2511,7 +2553,12 @@ def get(url, headers=None):
 
 
 def post(url, body, headers=None):
-    """A POST that follows no redirect: (status, headers, body) like `get`."""
+    """A POST that follows no redirect: (status, headers, body) like `get`. Its one use,
+    /explained, sets a cookie and keeps nothing, so a 429 is waited out as `get`'s is."""
+    return past_429(lambda: post_once(url, body, headers))
+
+
+def post_once(url, body, headers):
     opener = urllib.request.build_opener(NoRedirect)
     request_headers = {"User-Agent": "fcvm-stage-smoke/1", "Content-Type": "text/plain", **(headers or {})}
     request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
@@ -2524,6 +2571,13 @@ def post(url, body, headers=None):
 
 # prove_explained_cookie's one interpolated message: a status code and nothing else, so `describe` may print it.
 EXPLAINED_STATUS = re.compile(r"POST /explained answered [1-5][0-9]{2}, not 204")
+
+
+# The Access check's two messages: a role, its path, a status code and fixed words.
+ACCESS_STATUS = re.compile(
+    r"(?:staging did not require Access: (?:api /healthz|origin /) answered [1-5][0-9]{2}"
+    r" \((?:no Location|Location is not an Access host)\)"
+    r"|authenticated staging request failed: (?:api /healthz|origin /) answered [1-5][0-9]{2})")
 
 
 def prove_explained_cookie(origin, headers):
@@ -2671,7 +2725,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             return Socket(live_url, headers, opener=lambda h, p: public(h, p, family))
         return Socket(live_url, headers)
     step("/live connect")
-    connection = live()
+    connection = upgraded(live)
     failures = 0
     names = verdict = None
     showing_starts = False
@@ -2728,7 +2782,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             connection.close()
             state, admission = {}, {}
             reconnects += 1
-            connection = live()
+            connection = upgraded(live)
             join(seat)
             print(json.dumps({"reconnect": reconnects}), flush=True)
             return True
@@ -2974,8 +3028,9 @@ def unverified_probe(family, watch_seconds=20):
     if not public_url.startswith("https://"):
         raise ValueError("PROD_PUBLIC_URL must be an https URL")
     step("unverified: public /live")
-    connection = Socket(public_url.replace("https://", "wss://", 1) + "/live",
-                        {"Origin": os.environ["PROD_ORIGIN"].rstrip("/")}, opener=lambda h, p: public(h, p, family))
+    connection = upgraded(lambda: Socket(public_url.replace("https://", "wss://", 1) + "/live",
+                                         {"Origin": os.environ["PROD_ORIGIN"].rstrip("/")},
+                                         opener=lambda h, p: public(h, p, family)))
     try:
         connection.send({"type": "seat", "ticket": None})
         deadline = time.monotonic() + 30
