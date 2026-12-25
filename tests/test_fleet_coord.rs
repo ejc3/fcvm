@@ -4924,6 +4924,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
     );
     let outputs = fcvm::fleet::coord::Outputs {
         machines: Default::default(),
+        minecraft_status: Default::default(),
         snapshot,
         ec2: tokio::sync::watch::channel(Vec::new()).0,
         lambda: tokio::sync::watch::channel(Vec::new()).0,

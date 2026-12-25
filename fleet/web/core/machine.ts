@@ -152,8 +152,17 @@ function otherHardware(tiles: readonly Tile[]): string[] {
   return out;
 }
 
+/** The `key` of the machine that serves a page's Starts board, `host`: what `machineView` takes
+ * as `serving`. Null when the hosts listed have keys and none is `host` (it drains, or lost its
+ * agent, with the stream still open): no machine is named then. Undefined when none has a key,
+ * from a coordinator older than `key`: every Starts machine is. */
+export function boardKey(hosts: readonly { host: string; key?: string }[], host: string | null): string | null | undefined {
+  if (!hosts.some((h) => h.key !== undefined)) return undefined;
+  return hosts.find((h) => h.host === host)?.key ?? null;
+}
+
 /** What the page shows of the machines that run `mode`; null when the fleet has told it of none. */
-export function machineView(input: { machines: MachinesState; mode: MachineMode; serving?: string; tiles?: readonly Tile[]; now: number }): MachineView | null {
+export function machineView(input: { machines: MachinesState; mode: MachineMode; serving?: string | null; tiles?: readonly Tile[]; now: number }): MachineView | null {
   const { machines, mode, now } = input;
   const rows: MachineRow[] = [];
   for (const h of machines.hosts) {

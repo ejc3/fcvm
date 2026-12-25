@@ -148,7 +148,8 @@ pub struct ModeVms {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Placed {
     pub modes: Vec<ModeVms>,
-    pub gpu_pct: Option<f64>,
+    /// The use of the host's GPUs that reported, summed: a GPU's share is 0 to 100.
+    pub gpu_sum: Option<f64>,
 }
 
 /// Every host's [`Placed`], by host name, at coordinator time `now`.
@@ -202,8 +203,8 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
         add(name, "pages", None);
     }
     // Each host's GPUs' use, from the renderers' and phones' health reports of the last
-    // EXPIRE_MS: one value for a GPU, however many slots it has, summed over all the host's
-    // GPUs, so one with no report counts as idle.
+    // EXPIRE_MS: one value for a GPU, however many slots it has, summed. `Board::hosts`
+    // divides by the GPUs a page is shown, so one with no report counts as idle.
     let mut used: BTreeMap<&str, BTreeMap<&str, (f64, u32)>> = BTreeMap::new();
     for s in f.slots.values().chain(f.phones.values()) {
         let (Some(host), Some(gpu), Some(stats)) = (
@@ -227,10 +228,8 @@ pub fn placement(state: &State, now: u64) -> BTreeMap<String, Placed> {
         }
     }
     for (host, gpus) in used {
-        let all = f.hosts.get(host).map_or(0, |h| h.gpus.len());
-        if let Some(p) = out.get_mut(host).filter(|_| all > 0) {
-            let sum: f64 = gpus.values().map(|(sum, n)| sum / f64::from(*n)).sum();
-            p.gpu_pct = Some((sum / all as f64).round().min(100.0));
+        if let Some(p) = out.get_mut(host) {
+            p.gpu_sum = Some(gpus.values().map(|(sum, n)| sum / f64::from(*n)).sum());
         }
     }
     out
@@ -299,10 +298,14 @@ pub struct Board {
 
 impl Board {
     /// The coordinator accepted connection `conn`'s hello for `host`.
-    pub fn claim(&mut self, host: &str, conn: u64) {
-        // The last report stays until the next, so the host's line does not leave the page
-        // while it reconnects. Its reading ages out all the same.
-        let gone = self.gone.remove(host);
+    pub fn claim(&mut self, host: &str, conn: u64, now: u64) {
+        // A connection that replaces another takes over its report. A host whose connection
+        // closed first is off the page until this hello: its last report comes back with it,
+        // unless it is older than a reading lasts.
+        let gone = self
+            .gone
+            .remove(host)
+            .filter(|(_, at)| now.saturating_sub(*at) <= EXPIRE_MS);
         let last = self.hosts.remove(host).and_then(|e| e.last).or(gone);
         self.hosts.insert(host.to_string(), Entry { conn, last });
     }
@@ -346,7 +349,10 @@ impl Board {
                     load1: r.load1,
                     net_rx_bps: r.net_rx_bps,
                     net_tx_bps: r.net_tx_bps,
-                    gpu_pct: p.gpu_pct,
+                    gpu_pct: p
+                        .gpu_sum
+                        .zip(r.gpus.filter(|n| *n > 0))
+                        .map(|(sum, n)| (sum / f64::from(n)).round().min(100.0)),
                 });
                 Some(MachineHost {
                     key: crate::minecraft::host_key(name),

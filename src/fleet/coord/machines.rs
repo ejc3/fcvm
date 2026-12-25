@@ -85,7 +85,8 @@ impl Machines {
 
     /// The coordinator accepted connection `conn`'s hello for `host`.
     pub fn claim(&self, host: &str, conn: u64) {
-        self.change(unix_ms(), false, |s| s.board.claim(host, conn));
+        let now = unix_ms();
+        self.change(now, false, |s| s.board.claim(host, conn, now));
     }
 
     pub fn publish(&self, host: &str, conn: u64, report: MachineReport) {
@@ -186,7 +187,7 @@ mod tests {
                     mode: "wall".into(),
                     vms: Some(2),
                 }],
-                gpu_pct: None,
+                gpu_sum: None,
             },
         );
         m.place(placed);

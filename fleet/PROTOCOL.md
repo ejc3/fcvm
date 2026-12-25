@@ -818,14 +818,17 @@ again:
 
 It is no part of the state: it moves no version, nothing stores it, and it sends no snapshot. A
 page from before it refuses a message type it does not know and only counts it, which nothing
-shows, so either side may deploy first. `key` is the hash of the host's name that Minecraft's rows use, never the
+shows, so either side may deploy first. A page that reads `machines` but not the `key` in
+`starts.hosts` names every Starts machine listed, not only the one serving its board. `key` is the hash of the host's name that Minecraft's rows use, never the
 name. `modes` is what the state says runs on the host, with `vms` where the state counts them. Every
 host listed in `starts.hosts` has `starts`, and each entry there carries the host's `key`: the
 page names the one that serves its board.
 `reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the use of
 the host's GPUs as its wall and phone renderers read it within 20 s, one value for each GPU,
-summed and divided by `gpus`, because the host itself cannot read a GPU its VMs hold. A host
-that reconnects is listed with its last report until its next. The coordinator takes a report only from the host's current connection,
+summed and divided by `gpus`, the count in the same entry, because the host itself cannot read
+a GPU its VMs hold. A host whose new connection replaces its old one stays listed; one whose
+connection closed is listed again from its next hello, with its last report if that came within
+20 s. The coordinator takes a report only from the host's current connection,
 drops a number out of range, and drops a string that is long, has other than plain characters, or
 names the host, an address or an instance. A host that has sent no report is not listed.
 

@@ -4,7 +4,7 @@ import {
   initialState,
   machineName,
   machinesReceived,
-  machineView,
+  boardKey, machineView,
   NO_MACHINES,
   parseServerMsg,
   reduce,
@@ -97,6 +97,18 @@ describe("the machine line and panel", () => {
     expect(line("own")).toBe("c7g.metal: 64 CPUs, 128 GiB");
     // The serving host has sent no report: nothing, rather than the other machine.
     expect(line("unreported")).toBeNull();
+  });
+
+  it("names no Starts machine when the board's host is none of those listed", () => {
+    const starts = [{ mode: "starts", vms: null }];
+    const machines = machinesReceived(NO_MACHINES, [host({ key: "gpu", modes: starts }), host({ key: "own", modes: starts })]);
+    const line = (serving: string | null | undefined) => machineView({ machines, mode: "starts", serving, now: T })?.line ?? null;
+    const listed = [{ host: "a", key: "gpu" }, { host: "b", key: "own" }];
+    expect(boardKey(listed, "b")).toBe("own");
+    // Its host drains or lost its agent while the stream is still open: it is listed no more.
+    expect(line(boardKey(listed, "gone"))).toBeNull();
+    // A coordinator from before `key` says nothing of which: every Starts machine is named.
+    expect(line(boardKey([{ host: "a" }, { host: "b" }], "a"))).toMatch(/^2 machines/);
   });
 
   it("gives a row to each of several machines", () => {

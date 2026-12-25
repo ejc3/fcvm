@@ -57,7 +57,7 @@ fn wall_state() -> State {
 
 fn board(at: u64) -> Board {
     let mut b = Board::default();
-    b.claim(HOST, 1);
+    b.claim(HOST, 1, T);
     assert!(b.publish(HOST, 1, &report(), at));
     b
 }
@@ -79,8 +79,8 @@ fn a_report_reaches_a_page_with_its_modes_and_the_gpus_use() {
     let r = h.reading.as_ref().unwrap();
     assert_eq!(
         (r.at, r.cpu_pct, r.gpu_pct),
-        // 61% on one of the host's two GPUs.
-        (T + 3, Some(12.5), Some(31.0))
+        // 61% on one of the eight GPUs the page is shown, whatever the hello offered (two).
+        (T + 3, Some(12.5), Some(8.0))
     );
     assert_eq!(h.key, fleet_core::minecraft::host_key(HOST));
 }
@@ -122,7 +122,7 @@ fn no_host_name_or_address_reaches_a_page() {
     r.cpu_model = Some("cpu at 10.1.2.3".into());
     r.gpu_name = Some("i-0abcdef012345678".into());
     let mut b = Board::default();
-    b.claim(HOST, 1);
+    b.claim(HOST, 1, T);
     b.publish(HOST, 1, &r, T);
     let text = serde_json::to_string(&ServerMsg::Machines {
         at: T,
@@ -148,7 +148,7 @@ fn a_reading_expires_and_the_facts_stay() {
 #[test]
 fn only_the_hosts_current_connection_reports_or_forgets_it() {
     let mut b = board(T);
-    b.claim(HOST, 2);
+    b.claim(HOST, 2, T + 1);
     assert!(!b.publish(HOST, 1, &report(), T + 1));
     b.forget(HOST, 1);
     assert!(b.publish(HOST, 2, &report(), T + 2));
@@ -160,7 +160,7 @@ fn only_the_hosts_current_connection_reports_or_forgets_it() {
 #[test]
 fn an_old_agents_host_is_left_out() {
     let mut b = Board::default();
-    b.claim(HOST, 1);
+    b.claim(HOST, 1, T);
     assert!(b.hosts(&placement(&wall_state(), T), T).is_empty());
 }
 
@@ -253,7 +253,8 @@ fn a_gpu_with_two_slots_counts_once() {
             json!({"type": "health", "id": ids[1], "fps": 30.0, "gpu": {"util_pct": 61.0}}),
         ),
     );
-    assert_eq!(placement(&s, T + 6)[HOST].gpu_pct, Some(31.0));
+    let hosts = board(T + 6).hosts(&placement(&s, T + 6), T + 6);
+    assert_eq!(hosts[0].reading.as_ref().unwrap().gpu_pct, Some(8.0));
 }
 
 /// A reconnect does not take the host's line off the page until the next report: the last one
@@ -263,7 +264,7 @@ fn a_gpu_with_two_slots_counts_once() {
 fn a_host_that_reconnects_keeps_its_last_report() {
     let none = Default::default();
     let mut replaced = board(T);
-    replaced.claim(HOST, 2);
+    replaced.claim(HOST, 2, T + 1);
     assert!(replaced.hosts(&none, T + 1)[0].reading.is_some());
     let later = replaced.hosts(&none, T + EXPIRE_MS + 1);
     assert_eq!((later[0].cpus, &later[0].reading), (Some(96), &None));
@@ -271,6 +272,12 @@ fn a_host_that_reconnects_keeps_its_last_report() {
     let mut closed = board(T);
     closed.forget(HOST, 1);
     assert!(closed.hosts(&none, T + 1).is_empty());
-    closed.claim(HOST, 2);
+    closed.claim(HOST, 2, T + 1);
     assert_eq!(closed.hosts(&none, T + 1)[0].cpus, Some(96));
+
+    // Away for longer than a reading lasts, its last report is not told as the host's again.
+    let mut away = board(T);
+    away.forget(HOST, 1);
+    away.claim(HOST, 2, T + EXPIRE_MS + 1);
+    assert!(away.hosts(&none, T + EXPIRE_MS + 1).is_empty());
 }

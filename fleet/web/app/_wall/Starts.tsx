@@ -26,6 +26,7 @@ import {
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { boardKey } from "../../core/machine";
 import { MachineLine, MachinePanel } from "./Machine.tsx";
 import { StartsNotice } from "./StartsNotice.tsx";
 import { WakeCard } from "./Overlays.tsx";
@@ -219,7 +220,7 @@ export function Starts({
   const remembered = useSyncExternalStore(client.subscribeHud, () => client.state.lineages.size, () => 0);
   // The machine named is the one the board comes from; before one serves it, the first tried.
   const streamHost = useSyncExternalStore(client.subscribeHud, client.servingHost, () => null);
-  const boardKey = fleetStarts?.hosts.find((h) => h.host === (streamHost ?? fleetStarts.host))?.key;
+  const serving = boardKey(fleetStarts?.hosts ?? [], streamHost ?? fleetStarts?.host ?? null);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
 
   const fleetVerify = fleetState ? verifyView(fleetState) : null;
@@ -626,7 +627,7 @@ export function Starts({
           </div>
         )}
       </header>
-      <MachineLine client={fleetClient} mode="starts" serving={boardKey} />
+      <MachineLine client={fleetClient} mode="starts" serving={serving} />
       <StartsNotice fleet={fleetClient} stream={client} variant="line" />
 
       <main className="starts-main">
@@ -1111,7 +1112,7 @@ export function Starts({
                 </div>
               </div>
             )}
-            <MachinePanel client={fleetClient} mode="starts" serving={boardKey} />
+            <MachinePanel client={fleetClient} mode="starts" serving={serving} />
           </aside>
         </div>
       </main>

@@ -305,10 +305,8 @@ where
             "the hello says pages mode or Starts only and also offers {ignored}: the wall's are ignored, and no host class is checked here"
         );
     }
-    let (host_name, minecraft_servers) = match &hello {
-        AgentMsg::Hello {
-            host, minecraft, ..
-        } => (host.clone(), *minecraft),
+    let host_name = match &hello {
+        AgentMsg::Hello { host, .. } => host.clone(),
         _ => unreachable!("the first message is a hello"),
     };
     let (tx, writer) = spawn_writer::<CoordMsg, _>(output, "agent");
@@ -329,11 +327,6 @@ where
     if !accepted.await.unwrap_or(false) {
         bail!("the coordinator refused the agent's hello (it names another host than this connection)");
     }
-    // This connection is the host's from now on: a connection it replaced, still open, no
-    // longer publishes the host's Minecraft status rows or takes them away when it closes.
-    handle
-        .minecraft_status
-        .claim(&host_name, conn, minecraft_servers);
     let result = loop {
         match reader.next::<AgentMsg>().await {
             // A host's Minecraft status rows go straight to the pages that asked: they are no
