@@ -197,9 +197,36 @@ impl Builder {
 #[derive(Debug, Clone, Copy)]
 struct Miss {
     /// The map and the lots as they were.
-    seen: (u64, (usize, usize)),
+    seen: Seen,
     at: u64,
     wait: u64,
+}
+
+/// What a search's answer turns on: the map, and the lots and those finished.
+type Seen = (u64, (usize, usize));
+
+impl Miss {
+    /// Whether to search again: a build started or finished is searched for at once, a map that
+    /// changed once the wait is over, and one that stays the same after the longest wait
+    /// (another seed may find room).
+    fn over(&self, seen: Seen, now: u64) -> bool {
+        let wait = if self.seen.0 == seen.0 {
+            MISS_MAX_MS
+        } else {
+            self.wait
+        };
+        self.seen.1 != seen.1 || now >= self.at + wait
+    }
+
+    /// The miss after `last`, each wait twice the one before.
+    fn after(last: Option<Miss>, seen: Seen, now: u64) -> Miss {
+        let wait = last.map_or(MISS_MIN_MS, |m| (m.wait * 2).min(MISS_MAX_MS));
+        Miss {
+            seen,
+            at: now,
+            wait,
+        }
+    }
 }
 
 /// What the map's columns hold, in one number (FNV-1a).
@@ -217,6 +244,8 @@ pub struct Plans {
     /// Reseeded, and not yet started on something of its own.
     own: Vec<bool>,
     miss: Option<Miss>,
+    /// Each bot's last search close by that found nothing.
+    close: Vec<Option<Miss>>,
 }
 
 impl Plans {
@@ -224,6 +253,7 @@ impl Plans {
         Plans {
             put_down: vec![None; bots],
             own: vec![false; bots],
+            close: vec![None; bots],
             ..Plans::default()
         }
     }
@@ -241,6 +271,8 @@ impl Plans {
     /// A new session or scene: what each bot does next is its own choice.
     pub fn reseeded(&mut self) {
         self.own.fill(true);
+        // A new seed looks at once.
+        self.close.fill(None);
     }
 
     /// The next job for bot `n` at column `from`. `near`: it is to start close by (just
@@ -257,28 +289,37 @@ impl Plans {
         reach: i32,
         now: u64,
     ) -> Option<Doing> {
-        if self.own[n]
-            && let Some(job) = self.village.own(grid, from, n, seed)
-        {
-            self.own[n] = false;
-            return Some(Doing::new(job));
-        }
-        let held = if near {
-            self.village.plan(grid, from, n, seed, NEAR).map(Doing::new)
-        } else {
-            None
-        };
-        let next = held.or_else(|| self.put_down[n].take()).or_else(|| {
-            if near {
-                None
-            } else {
-                self.search(grid, from, n, seed, reach, now)
+        let mut held = None;
+        if self.own[n] || near {
+            let seen = (stamp(grid), self.village.counts());
+            if self.close[n].is_none_or(|m| m.over(seen, now)) {
+                if self.own[n]
+                    && let Some(job) = self.village.own(grid, from, n, seed)
+                {
+                    (self.own[n], self.close[n]) = (false, None);
+                    return Some(Doing::new(job));
+                }
+                if near {
+                    held = self.village.plan(grid, from, n, seed, NEAR).map(Doing::new);
+                }
+                self.close[n] = held
+                    .is_none()
+                    .then(|| Miss::after(self.close[n], seen, now));
             }
-        });
-        if next.is_some() {
+        }
+        if held.is_none() {
+            // A job taken up again is nothing of the bot's own.
+            if let Some(doing) = self.put_down[n].take() {
+                return Some(doing);
+            }
+            if !near {
+                held = self.search(grid, from, n, seed, reach, now);
+            }
+        }
+        if held.is_some() {
             self.own[n] = false;
         }
-        next
+        held
     }
 
     /// A build anywhere on the map. A search that found no room is not made again while the
@@ -293,17 +334,10 @@ impl Plans {
         now: u64,
     ) -> Option<Doing> {
         let seen = (stamp(grid), self.village.counts());
-        // A build started or finished is searched for at once. A map that stays the same is
-        // tried again after the longest wait: another seed may find room.
         if let Some(m) = self.miss
             && m.seen.1 == seen.1
         {
-            let wait = if m.seen.0 == seen.0 {
-                MISS_MAX_MS
-            } else {
-                m.wait
-            };
-            if now < m.at + wait {
+            if !m.over(seen, now) {
                 return None;
             }
             // Nothing else to build for that long: what kept the bots from a site may be gone.
@@ -312,13 +346,7 @@ impl Plans {
             }
         }
         let job = self.village.plan(grid, from, n, seed, reach);
-        self.miss = job.is_none().then(|| Miss {
-            seen,
-            at: now,
-            wait: self
-                .miss
-                .map_or(MISS_MIN_MS, |m| (m.wait * 2).min(MISS_MAX_MS)),
-        });
+        self.miss = job.is_none().then(|| Miss::after(self.miss, seen, now));
         job.map(Doing::new)
     }
 }
@@ -593,6 +621,44 @@ mod tests {
                 .next_job(&g, (8, 8), 1, 7, false, 16, now + 1)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_reseeded_bot_with_no_room_looks_again_only_when_something_may_have_changed() {
+        let sea = flat(64, "water");
+        let mut plans = Plans::new(3);
+        plans.reseeded();
+        let ask = |plans: &mut Plans, t: u64| {
+            assert!(plans.next_job(&sea, (32, 32), 0, t, true, 64, t).is_none());
+        };
+        ask(&mut plans, 0);
+        let first = plans.village.searches;
+        for t in 1..50 {
+            ask(&mut plans, t * 1_000);
+        }
+        assert_eq!(plans.village.searches, first);
+        ask(&mut plans, MISS_MAX_MS);
+        assert_eq!(plans.village.searches, 2 * first);
+        // a new seed looks at once
+        plans.reseeded();
+        ask(&mut plans, MISS_MAX_MS + 1_000);
+        assert_eq!(plans.village.searches, 3 * first);
+    }
+
+    #[test]
+    fn a_job_taken_up_again_is_not_the_bots_own() {
+        let g = flat(16, "grass");
+        let mut plans = Plans::new(3);
+        let mut held = Vec::new();
+        let mut now = 0;
+        while let Some(d) = plans.next_job(&g, (8, 8), 0, now, false, 16, now) {
+            held.push(d);
+            now += 100_000;
+        }
+        plans.put_down(0, held.pop());
+        plans.reseeded();
+        assert!(plans.next_job(&g, (8, 8), 0, 7, true, 16, now).is_some());
+        assert!(plans.own[0], "it has started nothing of its own");
     }
 
     #[test]
