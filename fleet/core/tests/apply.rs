@@ -2946,7 +2946,10 @@ fn a_replacements_running_gpu_fills_the_place_until_a_stopped_one_runs() {
 
     // c takes the numbers of a host that left, below those of the others.
     let mut s = two_hosts(serde_json::json!({"max_tiles": 3}));
-    s = join_many(s, 1400, "e", 2, 5);
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 1300, host });
+    s = join_many(s, 1350, "a", 3, 3);
+    s = join_many(s, 1400, "e", 2, 6);
     let host = "b".to_string();
     s = apply(s, &Event::AgentGone { at: 1500, host });
     s = apply(s, &first_gpu_out(2000, "a", true));
@@ -2954,8 +2957,11 @@ fn a_replacements_running_gpu_fills_the_place_until_a_stopped_one_runs() {
     s = apply(s, &expected(3000, &["e", "c"]));
     s = apply(s, &hello(4000, "c", 2));
     s = apply(s, &running(4100, "c", "slot-1"));
+    assert!(!s.fleet.hosts["a"].draining, "a shows two tiles");
+    assert_eq!(wall(&s), [4, 5, 6]);
+    s = apply(s, &running(4200, "c", "slot-2"));
     assert!(s.fleet.hosts["a"].draining);
-    assert_eq!(wall(&s), [1, 5, 6]);
+    assert_eq!(wall(&s), [1, 2, 6]);
 }
 
 /// Only the replacement is judged: a kept host with a GPU that never runs, or with every GPU
