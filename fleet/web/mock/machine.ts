@@ -8,8 +8,8 @@ export interface MockMachinesInput {
   now: number;
   /** Which report this is: the readings move with it. */
   step: number;
-  gpuHosts: number;
-  gpusPerHost: number;
+  /** The GPU hosts that have slots now: which host of the fleet each is (from 1), and how many. */
+  gpuHosts: { host: number; slots: number }[];
   /** The modes the Arm host runs, with the VMs of each. */
   cpuModes: { mode: string; vms: number | null }[];
   phones: number;
@@ -22,11 +22,12 @@ const wave = (mid: number, swing: number, step: number) => Math.round((mid + swi
 
 export function mockMachines(m: MockMachinesInput): MachinesMsg {
   const hosts: MachineHost[] = [];
-  for (let i = 0; i < m.gpuHosts; i++) {
-    const step = m.step + 3 * i;
+  for (const [i, gpu] of m.gpuHosts.entries()) {
+    // A host's key and readings stay its own when another host leaves the list.
+    const step = m.step + 3 * (gpu.host - 1);
     hosts.push({
-      key: `a0000000000${i}`,
-      modes: [{ mode: "wall", vms: m.gpusPerHost }, ...(m.phones > 0 && i === 0 ? [{ mode: "phones", vms: m.phones }] : [])],
+      key: `a${String(gpu.host - 1).padStart(11, "0")}`,
+      modes: [{ mode: "wall", vms: gpu.slots }, ...(m.phones > 0 && i === 0 ? [{ mode: "phones", vms: m.phones }] : [])],
       instance_type: "g4dn.metal",
       cpu_model: "Intel Xeon Platinum 8259CL",
       cpus: 96,
