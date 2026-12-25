@@ -139,6 +139,21 @@ function PanelView({
           </svg>
           {panel.back}
         </button>
+        {b.kind === "yours" ? (
+          // Outside the part that scrolls: the phone can be given back whatever the panel shows.
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              client.act("release_phone", { claim: b.session });
+              // this button goes with the claim; the focus stays in the panel
+              backRef.current?.focus();
+            }}
+            data-testid="phone-give-back"
+          >
+            {b.giveBack}
+          </button>
+        ) : null}
       </div>
       <div className="phone-sheet-body">
         <section className="card">
@@ -213,9 +228,6 @@ function PanelView({
                   </button>
                 ))}
               </div>
-              <button type="button" className="btn" style={{ justifyContent: "center" }} onClick={() => client.act("release_phone", { claim: b.session })} data-testid="phone-give-back">
-                {b.giveBack}
-              </button>
             </>
           ) : (
             <>

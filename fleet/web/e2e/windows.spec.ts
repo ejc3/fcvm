@@ -212,6 +212,10 @@ test("taking a sandbox over gives exactly the fixed actions and Reset; an action
   await expect(page.getByTestId("win-action-notepad")).toBeEnabled({ timeout: 15_000 });
   expect((await mockWindows()).tiles[2]!.borrowed!.session).toBe(session);
   // give back ends it: the panel goes, the sandbox is restored for the next viewer
+  // (its button is above the part of the panel that scrolls)
+  await expect(panel.locator(".win-sheet-body").getByTestId("win-give-back")).toHaveCount(0);
+  await expect(page.getByTestId("win-give-back")).toBeInViewport({ ratio: 1 });
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/win-back-${page.viewportSize()!.width}.png` });
   await page.getByTestId("win-give-back").click();
   await expect(panel).toHaveCount(0);
   await expect.poll(async () => (await mockWindows()).tiles[2]!.borrowed).toBeNull();

@@ -347,6 +347,23 @@ test("taking a phone over gives the ten fixed actions; Rotate reaches the phone,
   await expect.poll(async () => (await mockPhones()).tiles[2]!.borrowed).toBeNull();
 });
 
+test("a phone taken over is given back from the top of its panel, in view however far the panel is scrolled", async ({ page }) => {
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: 640 });
+  await openPhones(page);
+  await page.getByTestId("phone-hit-phone:3").click();
+  await page.getByTestId("phone-take").click();
+  const back = page.getByTestId("phone-give-back");
+  await expect(back).toBeInViewport({ ratio: 1 });
+  await page.getByTestId("phone-restore-total").scrollIntoViewIfNeeded();
+  await expect(back).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("phone-back")).toBeInViewport({ ratio: 1 });
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/phone-back-${page.viewportSize()!.width}.png` });
+  await back.click();
+  await expect.poll(async () => (await mockPhones()).tiles[2]!.borrowed).toBeNull();
+  await expect(back).toHaveCount(0);
+  await expect(page.getByTestId("phone-back")).toBeFocused();
+});
+
 test("Open nvidia.com and Robot Park reach the phone taken over, in order, as their own actions", async ({ page }) => {
   await openPhones(page);
   await page.getByTestId("phone-hit-phone:3").click();
