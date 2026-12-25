@@ -9,6 +9,10 @@
 import {
   BOX_FLOATS,
   cameraRays,
+  CLOUD_NOISE,
+  CLOUD_REPEAT,
+  CLOUD_SPEED,
+  CLOUD_SQUARE,
   FACE_WORDS,
   FIGURE_LAYER,
   inView,
@@ -18,6 +22,9 @@ import {
   TEX_LEVELS,
   textureLevels,
   viewProj,
+  WATER_PIXELS,
+  WATER_SWAYS,
+  WATER_SWAY_STEPS,
   type Box,
   type McCamera,
   type McScene,
@@ -151,8 +158,8 @@ void main() {
   vec3 block = floor(vWorld - vN * 0.5);
 #endif
 #ifdef HOLES
-  // whole blocks of a tree between the camera and what it looks at are left out
-  if (uCut > 0.0) {
+  // whole blocks of a tree between the camera and what it looks at are left out, and only a tree's
+  if (uCut > 0.0 && (vFlags & 4u) != 0u) {
     vec3 c = block + 0.5 - uEye, l = uSubject - uEye;
     float t = clamp(dot(c, l) / dot(l, l), 0.0, 1.0);
     if (distance(c, l * t) < uCut * (0.75 + 0.6 * t) || dot(c, c) < 16.0) discard;
@@ -215,8 +222,8 @@ out vec4 o;
 ${LIGHT}
 void main() {
   // the surface moves a texture's pixel at a time, two copies over each other
-  float t = floor(uTime * 6.0) / ${TEX}.0;
-  vec3 a = texture(uTex, vec3(vUV + vec2(t * 0.5, sin(floor(uTime * 3.0) * 0.4) * 0.12), float(vLayer))).rgb;
+  float t = floor(uTime * ${WATER_PIXELS}.0) / ${TEX}.0;
+  vec3 a = texture(uTex, vec3(vUV + vec2(t * 0.5, sin(floor(uTime * ${WATER_SWAYS}.0) * ${(2 * Math.PI) / WATER_SWAY_STEPS}) * 0.12), float(vLayer))).rgb;
   vec3 b = texture(uTex, vec3(vUV.yx * 0.5 + vec2(-t * 0.25, t * 0.25), float(vLayer))).rgb;
   vec3 alb = (a + b) * 0.5;
   alb += smoothstep(0.02, 0.12, a.g * b.g - 0.2) * 0.16;
@@ -283,8 +290,10 @@ ${AIR}
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 /** Whether cloud fills a square of the cloud layer: slow noise, cut hard. */
 float cloud(vec2 c) {
-  vec2 i = floor(c / 5.0), f = fract(c / 5.0); f = f * f * (3.0 - 2.0 * f);
-  float n = mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + 1.0), f.x), f.y);
+  c.x = mod(c.x, ${CLOUD_REPEAT * CLOUD_NOISE}.0);
+  vec2 i = floor(c / ${CLOUD_NOISE}.0), f = fract(c / ${CLOUD_NOISE}.0); f = f * f * (3.0 - 2.0 * f);
+  float r = mod(i.x + 1.0, ${CLOUD_REPEAT}.0);
+  float n = mix(mix(hash(i), hash(vec2(r, i.y)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(vec2(r, i.y + 1.0)), f.x), f.y);
   return step(0.62, n * 0.8 + hash(c) * 0.24);
 }
 void main() {
@@ -304,8 +313,8 @@ void main() {
     if (hash(cell) > 0.992) c += vec3(0.8) * uNight * (0.4 + 0.6 * hash(cell + 9.0)) * smoothstep(0.0, 0.25, d.y);
   }
   if (d.y > 0.015) {
-    float t = uCloud / d.y; vec2 p = uEye.xz + d.xz * t + vec2(uTime * 1.1, 0.0);
-    float k = cloud(floor(p / 9.0)) * (1.0 - smoothstep(350.0, 1100.0, t));
+    float t = uCloud / d.y; vec2 p = uEye.xz + d.xz * t + vec2(uTime * ${CLOUD_SPEED}, 0.0);
+    float k = cloud(floor(p / ${CLOUD_SQUARE}.0)) * (1.0 - smoothstep(350.0, 1100.0, t));
     c = mix(c, mix(vec3(1.0), uHor, 0.25) * (0.25 + 0.75 * clamp(dot(uSunCol, vec3(0.4)) + 0.05, 0.0, 1.0)) , k * 0.78);
   }
   o = vec4(c, 1.0);
@@ -412,7 +421,9 @@ export class McGl {
     if (!gl) return null;
     try {
       return new McGl(canvas, gl, lost);
-    } catch {
+    } catch (e) {
+      // the page goes on with the flat map: this says what the browser had against the shaders
+      console.error("Minecraft 3D view:", e instanceof Error ? e.message : e);
       return null;
     }
   }

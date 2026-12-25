@@ -17,6 +17,7 @@ import {
   MATERIALS,
   McGait,
   McMesher,
+  motionTime,
   BOT_DYES,
   onScreen,
   REBUILD_MIN_MS,
@@ -28,6 +29,7 @@ import {
   shotCue,
   type ShotCue,
   skyOf,
+  stepTurn,
   type Box,
   type McScene,
   type McShot,
@@ -105,6 +107,8 @@ export interface StageDebug {
   /** Blocks a drawn column spans each way at this level. */
   step: number;
   still: boolean;
+  /** Per tile id: the step its world was meshed at. */
+  steps: Record<string, number>;
   /** Worlds holding buffers on the GPU. */
   held: number;
   calls: number;
@@ -150,6 +154,8 @@ export class McStage {
   private shots = new Map<string, McShot>();
   /** Each tile's cue: the changed column its present cut features. */
   private cues = new Map<string, ShotCue>();
+  /** The one tile that takes a new step in this frame (stepTurn); null when every world has it. */
+  private turn: string | null = null;
   /** A scene put its rebuild off (REBUILD_MIN_MS): a still view is not yet the picture of its world. */
   private owed = false;
   private lastDrawAt = Number.NEGATIVE_INFINITY;
@@ -198,8 +204,8 @@ export class McStage {
 
   /**
    * The tile's world as faces: rebuilt when the world, its fork's source, its glowing columns
-   * or the detail changed, and at most every REBUILD_MIN_MS (a new launch or a new detail is
-   * built at once).
+   * or the detail changed, and at most every REBUILD_MIN_MS (a new launch is built at once, a new
+   * detail when the tile's turn comes).
    */
   private scene(t: StageTile, s: TileState, now: number, glow: boolean, step: number): McScene {
     const w = s.world!;
@@ -212,6 +218,7 @@ export class McStage {
     const near = bot === null ? null : { x: Math.floor((bot.x - w.region.x0) / step), z: Math.floor((bot.z - w.region.z0) / step) };
     const nearSig = near === null ? "" : `${near.x},${near.z}`;
     const cur = this.scenes.get(t.id);
+    if (cur && cur.key === s.key && cur.scene.step !== step && this.turn !== t.id) return cur.scene;
     if (cur && cur.key === s.key && cur.scene.step === step && cur.scene.w === w.region.w && cur.scene.h === w.region.h) {
       const same = cur.seq === w.seq && cur.recentSig === recentSig && cur.from === (from?.cells ?? null) && cur.fromSeq === fromSeq && cur.near === nearSig;
       if (same) return cur.scene;
@@ -256,16 +263,19 @@ export class McStage {
       const cost = now - this.lastDrawAt;
       this.costs.push(cost);
       if (this.costs.length > 20) this.costs.shift();
-      if (this.budgetOn) this.budget.sample(cost, now, displayTick(this.ticks));
+      // a frame with worlds of the last level in it says nothing about this one
+      if (this.budgetOn && this.turn === null) this.budget.sample(cost, now, displayTick(this.ticks));
       this.lastDrew = false;
     }
     const still = f.reducedMotion || (this.budgetOn && this.budget.still);
     // A fork in flight, and a wall whose viewer drives, are drawn up to ten times a second, whatever the pace.
     const lively = this.flights.size > 0 || f.tiles.some((t) => t.answering);
     const paced = Math.min(this.budgetOn ? this.budget.everyMs : 33, lively ? DRIVING_MS : Number.POSITIVE_INFINITY);
-    const every = f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
-    this.everyMs = every;
     const step = this.budgetOn ? this.budget.step : 1;
+    this.turn = stepTurn(f.tiles.map((t) => ({ id: t.id, step: this.scenes.get(t.id)?.scene.step ?? null, answering: t.answering === true })), step);
+    // A new level is taken a tile a frame, and those frames do not wait for its pace.
+    const every = this.turn !== null ? Math.min(DRIVING_MS, paced) : f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
+    this.everyMs = every;
     // A tile that moved is drawn in its new place at once, whatever the pace.
     const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w},${t.box.h}` : "")).join()}`;
     if (layout === this.lastLayout && now - this.lastDrawAt < every - 4) return false;
@@ -273,7 +283,7 @@ export class McStage {
     if (still) {
       // A still view is drawn again only when something in it changed.
       const sig = `${layout}|${f.tiles.map((t) => `${this.tiles.peek(t.id)?.rev ?? -1}:${this.tiles.source(t.id)?.seq ?? -1}`).join()}|${this.flights.size}`;
-      if (sig === this.lastSig && this.flights.size === 0 && !this.owed) return false;
+      if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;
       this.lastSig = sig;
     }
     this.owed = false;
@@ -340,8 +350,8 @@ export class McStage {
       shadows: new Float32Array(shadows),
       lamps: players.slice(0, 3).map((p) => [p.x, p.y + 2.4, p.z]),
       // the clouds and the water stand still with the view
-      time: still ? 0 : (now % 3_600_000) / 1000,
-      plain: step > 1,
+      time: still ? 0 : motionTime(now),
+      plain: scene.step > 1,
     });
     this.shots.set(t.id, shot);
     return { shot, players };
@@ -457,6 +467,7 @@ export class McStage {
       level: this.budget.level,
       step: this.budgetOn ? this.budget.step : 1,
       still: this.budget.still,
+      steps: Object.fromEntries([...this.scenes].map(([id, h]) => [id, h.scene.step])),
       held: this.gl.held,
       calls: this.gl.calls,
       shots: Object.fromEntries([...this.shots].map(([id, s]) => [id, { kind: s.kind, eye: [...s.cam.eye], follows: s.follows }])),

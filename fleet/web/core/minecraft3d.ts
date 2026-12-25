@@ -385,6 +385,23 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+// The clouds and the water move by the seconds the page gives the shaders, which start over after
+// MOTION_S so that they stay exact. Every motion below is back where it began by then.
+/** Blocks the clouds drift a second. */
+export const CLOUD_SPEED = 1.1;
+/** A cloud is squares of so many blocks, and its shape noise on every fifth of them. */
+export const CLOUD_SQUARE = 9;
+export const CLOUD_NOISE = 5;
+/** The clouds repeat after so many points of that noise: 7,920 blocks, far past where they fade. */
+export const CLOUD_REPEAT = 176;
+/** Pixels of its texture the water moves a second, and how often it sways; the sway has 16 steps. */
+export const WATER_PIXELS = 6;
+export const WATER_SWAYS = 3;
+export const WATER_SWAY_STEPS = 16;
+/** Two hours: the clouds have drifted once round, and the water has gone through all its places. */
+export const MOTION_S = 7200;
+export const motionTime = (nowMs: number): number => (nowMs % (MOTION_S * 1000)) / 1000;
+
 /** The light of a world at `dayTime`, the game's ticks of the day (0 sunrise, 6000 noon, 12000 sunset, 18000 midnight). */
 export function skyOf(dayTime: number | null): McSky {
   const d = (((dayTime ?? DEFAULT_DAY_TIME) % 24000) + 24000) % 24000;
@@ -451,6 +468,16 @@ export const FRAME_BUDGET_MS = 40;
 const BUDGET_WINDOW = 20;
 const BUDGET_RECOVER_MS = 20_000;
 const BUDGET_RECOVER_MAX_MS = 320_000;
+
+/**
+ * Whose turn it is to take a new step this frame: a world meshed again whole is the dearest thing
+ * the page does, and it is due just when frames are late, so one tile takes it a frame. The tile
+ * whose viewer plays goes first, then the rest in their order. Null: every world has the step.
+ */
+export function stepTurn(tiles: readonly { id: string; step: number | null; answering: boolean }[], step: number): string | null {
+  const due = tiles.filter((t) => t.step !== null && t.step !== step);
+  return (due.find((t) => t.answering) ?? due[0])?.id ?? null;
+}
 
 /** How long a changed column glows, and so how long the page remembers that it changed. */
 export const RECENT_GLOW_MS = 1200;

@@ -126,6 +126,19 @@ describe("a tile's columns as blocks", () => {
     expect(tops(s, 0, 0)).toEqual([]);
   });
 
+  it("draws a column at the bottom of the world, byte 0, land or water, and a plant at the top of it not at all", () => {
+    const w = world({ "3,3": [M("stone"), 0], "9,9": [M("water"), 0], "12,3": [M("plant"), 255] });
+    const ground = w.cells.slice();
+    ground.set([M("stone"), 255], (3 * SIDE + 12) * 2);
+    for (const s of [sceneOf(w, null), sceneOf(w, null, { ground })]) {
+      expect(tops(s, 3, 3)).toEqual([[0, T("stone")]]);
+      expect(tops(s, 9, 9).map((t) => t[1])).toContain(T("water"));
+      // the plant's ground is at 254 without the tile's word, and at 255 with it: then nothing is over it
+      for (const f of faces(s).filter((q) => q.x === 12 && q.z === 3 && q.dir >= DIR.crossA)) expect(f.y).toBe(255);
+    }
+    expect(faces(sceneOf(w, null, { ground })).filter((q) => q.x === 12 && q.z === 3 && q.dir >= DIR.crossA)).toEqual([]);
+  });
+
   it("flags the columns that differ from the fork's source and the ones that just changed", () => {
     const src = world();
     const copy = world({ "4,4": [M("red"), 133], "5,4": [M("blue"), 131] });
