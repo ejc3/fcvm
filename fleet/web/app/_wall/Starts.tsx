@@ -56,6 +56,10 @@ function fmtUs(v: number | null): string {
   return Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(2)} ms` : `${Math.round(v)} µs`;
 }
 
+const REMEMBER_TILES: ReadonlySet<number> = new Set(
+  Array.from({ length: REMEMBER_COUNT }, (_, i) => rememberTileIndex(i)),
+);
+
 function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
   if (mode === "ping") return "Every flip starts a Firecracker microVM.";
   if (mode === "remember") return "36 microVMs remember state across restarts.";
@@ -67,7 +71,7 @@ function modeSummary(mode: StartsSubMode, everyFlap: boolean): string {
     return "Each card launches a fresh microVM, verifies an HMAC-SHA256 PONG over vsock, flips at its measured timestamp, then tears down.";
   }
   if (mode === "remember") {
-    return "Each card restores its snapshot, proves its prior color and SHA-256 chain on a new PID, mutates to the next generation, and snapshots back to storage.";
+    return "Each card is a microVM that is stopped and started again from its own snapshot, over and over. Give one a color and it is still there after every restart, because it is in the VM's memory.";
   }
   if (everyFlap) {
     return "Every flap changes from one picture to the next, and every change is a microVM that started and answered, so the board runs at the machine's full start rate.";
@@ -487,9 +491,16 @@ export function Starts({
     }, 1800);
   };
 
-  const onInjectRememberColor = (color: (typeof FLAP_PALETTE)[number], tile?: number) => {
-    client.sendInjectColor(color.r, color.g, color.b, tile, 32);
-    flashQueued(tile !== undefined ? `Queued ${color.name} for card` : `Queued ${color.name}`);
+  // The Remember card a colour would go to.
+  const card =
+    hud.mode === "remember" && hud.selectedTile !== null && REMEMBER_TILES.has(hud.selectedTile)
+      ? hud.selectedTile
+      : null;
+
+  const onInjectRememberColor = (color: (typeof FLAP_PALETTE)[number]) => {
+    if (card === null) return;
+    client.sendInjectColor(color.r, color.g, color.b, card, 32);
+    flashQueued(`Queued ${color.name}`);
   };
 
   const onClearPaintBoard = () => {
@@ -806,7 +817,11 @@ export function Starts({
               {hud.mode === "remember" && !noStream ? (
                 <div className="starts-control-row spread">
                   <div className="starts-control-group">
-                    <span className="starts-control-label">Next color</span>
+                    <span className="starts-control-label">
+                      {card === null
+                        ? "Pick a card, then a color for it to remember"
+                        : `Color for card (${card % BOARD_COLS}, ${Math.floor(card / BOARD_COLS)})`}
+                    </span>
                     <div className="starts-palette" role="group" aria-label="Color palette">
                       {FLAP_PALETTE.map((c, idx) => (
                         <button
@@ -816,7 +831,7 @@ export function Starts({
                           style={{ background: c.hex }}
                           title={c.name}
                           aria-label={c.name}
-                          aria-pressed={selectedColorIdx === idx}
+                          disabled={card === null}
                           onClick={() => {
                             setSelectedColorIdx(idx);
                             onInjectRememberColor(c);
@@ -836,7 +851,7 @@ export function Starts({
                     onClick={() => client.sendRamDisk(!hud.ramDiskMode)}
                     data-testid="starts-ram-disk"
                   >
-                    {hud.ramDiskMode ? "Durability: RAM + Disk fsync" : "Durability: RAM only"}
+                    {hud.ramDiskMode ? "Also saved to disk: on" : "Also saved to disk: off"}
                   </button>
                 </div>
               ) : null}
@@ -971,6 +986,12 @@ export function Starts({
                   <span className="starts-swatch-mini" style={{ background: `rgb(${rec.r}, ${rec.g}, ${rec.b})` }} />
                 </div>
 
+                {hud.mode === "remember" && hud.selectedKept !== null ? (
+                  <p className="starts-note" data-testid="starts-kept">
+                    Kept through {hud.selectedKept} {hud.selectedKept === 1 ? "restart" : "restarts"}
+                  </p>
+                ) : null}
+
                 <div className="starts-phase-block">
                   <div className="starts-phase-head">
                     <span>Lifecycle</span>
@@ -1028,17 +1049,6 @@ export function Starts({
                     coordinator&apos;s fresh nonce before teardown.
                   </p>
                 </details>
-
-                {hud.mode === "remember" && hud.selectedLineage ? (
-                  <button
-                    type="button"
-                    className="starts-btn starts-btn-primary"
-                    onClick={() => onInjectRememberColor(activeColor, rec.tile)}
-                    data-testid="starts-inspector-inject"
-                  >
-                    Send {activeColor.name} to this card
-                  </button>
-                ) : null}
 
                 <div className="starts-control-row">
                   <button type="button" className="starts-btn" onClick={() => void onCopyReceipt()}>

@@ -124,6 +124,9 @@ impl VmRecord {
     }
 }
 
+/// `LineageSummary::flags`: a viewer chose the card's colour, and its lineage is keeping it.
+pub const LINEAGE_FLAG_VIEWER_COLOR: u8 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineageSummary {
     pub tile: u16,

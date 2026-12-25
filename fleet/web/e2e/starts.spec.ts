@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mkdirSync, readFileSync } from "node:fs";
 
 test("starts mode renders 1,000/s verified split-flap stream across Ping, Remember, and Show", async ({ page }) => {
@@ -115,13 +115,12 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   // Mode 2: Remember (6x6 stateful SHA-256 restore -> GET -> SET -> snapshot loop).
   await page.getByTestId("starts-mode-remember").click();
   await expect(page.getByTestId("starts-ram-disk")).toBeVisible();
-  await page.getByTestId("starts-color-0").click();
-  await page.waitForTimeout(700);
-  // Tapping a Remember card opens read-only inspector with explicit inject action.
+  // Tapping a Remember card opens its receipt; a colour can be given to it from then on.
+  await expect(page.getByTestId("starts-color-0")).toBeDisabled();
   const remBox = await page.getByTestId("starts-board").boundingBox();
   await page.mouse.click(remBox!.x + remBox!.width * 0.25, remBox!.y + remBox!.height * 0.25);
   await expect(page.getByTestId("starts-inspector")).toBeVisible();
-  await expect(page.getByTestId("starts-inspector-inject")).toBeVisible();
+  await expect(page.getByTestId("starts-color-0")).toBeEnabled();
   await page.getByTestId("starts-inspector-close").click();
   if (shots) await page.screenshot({ path: `${shots}/starts-remember.png` });
 
@@ -212,6 +211,61 @@ test("on Full board every one of the 1,000 flaps keeps flipping, and the card sa
     await expect.poll(async () => (await last()).filter((seq) => seq > since).length, { timeout: 30_000 }).toBe(1000);
   }
 });
+
+/** The page's card at grid place `i` of the 6 by 6, and what the host says its lineage holds. */
+const card = (page: Page) =>
+  page.evaluate(() => {
+    const st = window.__starts!.client.state;
+    const l = st.selectedTile === null ? undefined : st.lineages.get(st.selectedTile);
+    return l ? { rgb: [l.r, l.g, l.b].join(), gen: l.gen, chosen: (l.flags & 4) !== 0 } : null;
+  });
+
+for (const [name, width, touch] of [
+  ["a mouse", 1440, false],
+  ["a phone", 412, true],
+  ["the keyboard", 1440, false],
+] as const) {
+  test(`with ${name}, a Remember card keeps the colour it is given across restarts`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: touch, isMobile: touch });
+    const page = await context.newPage();
+    const sent: string[] = [];
+    page.on("websocket", (ws) => ws.on("framesent", (f) => sent.push(String(f.payload))));
+    await page.goto("/?mode=starts&debug=1");
+    await page.getByTestId("starts-mode-remember").click();
+    const swatch = page.getByTestId("starts-color-3");
+    await expect(swatch).toBeDisabled();
+    await expect(page.getByTestId("starts-page")).toContainText("Pick a card, then a color for it to remember");
+    await swatch.click({ force: true });
+
+    const board = page.getByTestId("starts-board");
+    const box = (await board.boundingBox())!;
+    const at = { x: box.width * 0.25, y: box.height * 0.25 };
+    if (name === "the keyboard") {
+      await board.focus();
+      await page.keyboard.press("ArrowRight");
+      await expect(swatch).toBeEnabled();
+      await swatch.focus();
+      await page.keyboard.press("Enter");
+    } else {
+      expect(sent.filter((f) => f.includes("inject_color"))).toEqual([]);
+      if (touch) await board.tap({ position: at });
+      else await board.click({ position: at });
+      await expect(page.getByTestId("starts-page")).toContainText(/Color for card \(\d+, \d+\)/);
+      if (touch) await swatch.tap();
+      else await swatch.click();
+    }
+
+    const tile = await page.evaluate(() => window.__starts!.client.state.selectedTile);
+    const injects = sent.filter((f) => f.includes("inject_color")).map((f) => JSON.parse(f) as { tile?: number });
+    expect(injects.map((m) => m.tile)).toEqual([tile]);
+    await expect.poll(() => card(page)).toMatchObject({ rgb: "46,196,134", chosen: true });
+    const first = (await card(page))!.gen;
+    await expect.poll(async () => (await card(page))!.gen, { timeout: 30_000 }).toBeGreaterThanOrEqual(first + 3);
+    expect(await card(page)).toMatchObject({ rgb: "46,196,134", chosen: true });
+    await expect(page.getByTestId("starts-kept")).toHaveText(/^Kept through ([3-9]|\d\d+) restarts$/);
+    await context.close();
+  });
+}
 
 const WHOLE = { cut: false, clear: true, inside: true };
 

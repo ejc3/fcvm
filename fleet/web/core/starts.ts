@@ -24,6 +24,7 @@ import {
   type StartsSubMode,
   type StreamFrame,
   type VmRecord,
+  LINEAGE_FLAG_VIEWER_COLOR,
 } from "./starts-proto.ts";
 import { FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
 
@@ -144,6 +145,8 @@ export interface StartsEngineState {
   tiles: TileFlapState[];
   /** Active Mode 2 stateful lineages keyed by tile index. */
   lineages: Map<number, LineageSummary>;
+  /** Per card with a viewer's colour, the generation at which this page first saw that colour. */
+  keptSince: Map<number, { gen: number; rgb: number }>;
   /** Events waiting for their exact playout timestamp `t_pong + D`. */
   pending: PendingEvent[];
   /** Rolling recent verified VMs for the 4-phase waterfall strip. */
@@ -233,6 +236,7 @@ export function createStartsState(): StartsEngineState {
     appliedBoardSceneId: null,
     tiles,
     lineages: new Map(),
+    keptSince: new Map(),
     pending: [],
     waterfall: [],
     selectedTile: null,
@@ -311,6 +315,7 @@ export function rebaseStartsClock(state: StartsEngineState): void {
   }
   state.latestCoordMs = 0;
   state.lastSeq = 0;
+  state.keptSince.clear();
   state.accumBySec.clear();
   for (let i = 0; i < state.tiles.length; i++) {
     const tile = state.tiles[i]!;
@@ -423,6 +428,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        noteKept(state, l);
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile) {
@@ -443,6 +449,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        noteKept(state, l);
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile && l.phase === 1 && (l.flags & 1) === 0) {
@@ -642,11 +649,30 @@ export interface StartsHudSnapshot {
   selectedTile: number | null;
   selectedReceipt: InspectedVmReceipt | null;
   selectedLineage: LineageSummary | null;
+  /** Restarts the selected card has kept a viewer's colour, as the card is now; null without one. */
+  selectedKept: number | null;
   followSelectedTile: boolean;
   lastSummarySec: number | null;
   lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
+}
+
+function noteKept(state: StartsEngineState, l: LineageSummary): void {
+  if ((l.flags & LINEAGE_FLAG_VIEWER_COLOR) === 0) {
+    state.keptSince.delete(l.tile);
+    return;
+  }
+  const rgb = (l.r << 16) | (l.g << 8) | l.b;
+  const since = state.keptSince.get(l.tile);
+  if (!since || since.rgb !== rgb || l.gen < since.gen) state.keptSince.set(l.tile, { gen: l.gen, rgb });
+}
+
+/** How many restarts `tile`'s card has kept a viewer's colour, or null when it has none. */
+function keptRestarts(state: StartsEngineState, tile: number): number | null {
+  const l = state.lineages.get(tile);
+  const since = state.keptSince.get(tile);
+  return l && since ? l.gen - since.gen : null;
 }
 
 /** Pin the currently displayed receipt & lineage for `tile` so live flips do not mutate under the reader. */
@@ -764,6 +790,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedTile: tile,
     selectedReceipt,
     selectedLineage,
+    selectedKept: tile === null ? null : keptRestarts(state, tile),
     followSelectedTile: state.followSelectedTile,
     lastSummarySec: s ? s.secUnix : null,
     lastSummaryOrigin: state.lastSummaryOrigin,

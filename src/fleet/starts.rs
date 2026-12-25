@@ -33,9 +33,9 @@ use fleet_starts::scenes::{
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
-    BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
-    REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
-    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
+    BOARD_COLS, BOARD_ROWS, BOARD_TILES, LINEAGE_FLAG_VIEWER_COLOR, REC_FLAG_BEAT_ARMED,
+    REC_FLAG_DISK_VERIFIED, REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD,
+    REC_FLAG_VERIFIED_MAC, STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
 };
 use fleet_starts::{
     chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
@@ -400,7 +400,9 @@ struct SharedEngine {
     paint_outcomes: Mutex<VecDeque<PaintOutcome>>,
     /// Per-lineage pending viewer colors stored outside each lineage's async mutex so clicks
     /// arriving while a lineage is mid-restore or mid-snapshot are retained instead of dropped.
-    remember_injected: Mutex<Vec<Option<(u8, u8, u8)>>>,
+    /// Per lineage, the colour a viewer gave its card and when. Kept apart from the lineage, whose
+    /// own lock a running step holds.
+    remember_held: Mutex<Vec<Option<HeldColor>>>,
     active_teardowns: Mutex<BTreeMap<u64, usize>>,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
     active_hosts: u16,
@@ -447,7 +449,7 @@ impl SharedEngine {
             audit_by_sec: Mutex::new(BTreeMap::new()),
             injected_tiles: Mutex::new(VecDeque::new()),
             paint_outcomes: Mutex::new(VecDeque::new()),
-            remember_injected: Mutex::new(vec![None; REMEMBER_COUNT]),
+            remember_held: Mutex::new(vec![None; REMEMBER_COUNT]),
             active_teardowns: Mutex::new(BTreeMap::new()),
             tx,
             active_hosts,
@@ -533,27 +535,22 @@ impl SharedEngine {
         self.board_state.lock().unwrap().board.clone()
     }
 
-    fn queue_remember_color(&self, tile: u16, fallback_idx: usize, rgb: (u8, u8, u8)) {
-        let idx = (0..REMEMBER_COUNT)
-            .find(|&i| remember_tile_index(i) == tile)
-            .unwrap_or(fallback_idx % REMEMBER_COUNT);
-        let mut slots = self.remember_injected.lock().unwrap();
-        slots[idx] = Some(rgb);
-    }
-
-    fn take_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
-        let mut slots = self.remember_injected.lock().unwrap();
-        slots.get_mut(idx).and_then(Option::take)
-    }
-
-    /// Requeue a viewer color after a failed Remember attempt only if no newer click replaced it.
-    fn restore_remember_color_if_empty(&self, idx: usize, rgb: (u8, u8, u8)) {
-        let mut slots = self.remember_injected.lock().unwrap();
-        if let Some(slot) = slots.get_mut(idx) {
-            if slot.is_none() {
-                *slot = Some(rgb);
-            }
+    /// Give the card at `tile` a viewer's colour, in place of any it has. A tile that is no
+    /// lineage's card takes none.
+    fn hold_remember_color(&self, tile: u16, rgb: (u8, u8, u8)) {
+        if let Some(idx) = (0..REMEMBER_COUNT).find(|&i| remember_tile_index(i) == tile) {
+            self.remember_held.lock().unwrap()[idx] = Some(HeldColor {
+                rgb,
+                at: tokio::time::Instant::now(),
+            });
         }
+    }
+
+    /// The viewer's colour lineage `idx` sets at its next step, while it has one.
+    fn held_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
+        let held = self.remember_held.lock().unwrap()[idx];
+        held.filter(|h| h.at.elapsed() < REMEMBER_COLOR_HOLD)
+            .map(|h| h.rgb)
     }
 
     fn begin_teardown(self: &Arc<Self>, pong_sec: u64) -> TeardownGuard {
@@ -1703,6 +1700,7 @@ async fn run_launcher(
                 g,
                 b,
                 disk_persisted: false,
+                chosen: false,
                 chain: CHAIN_ZERO,
                 last_pid: 0,
                 prev_pid: 0,
@@ -1856,15 +1854,8 @@ async fn run_launcher(
             }
             StartsMode::Remember => {
                 let persist_disk = engine.ram_disk.load(Ordering::Relaxed);
-                // Any viewer color injected via `injected_tiles` before switching into Remember
-                // is routed into `engine.remember_injected` (which is never blocked by an active
-                // lineage's VM cycle mutex).
-                {
-                    let mut q = engine.injected_tiles.lock().unwrap();
-                    while let Some(inj) = q.pop_front() {
-                        engine.queue_remember_color(inj.tile, store_rr, (inj.r, inj.g, inj.b));
-                    }
-                }
+                // Colours still queued were dabbed on Show's flaps, not given to a card.
+                engine.injected_tiles.lock().unwrap().clear();
                 // Every idle lineage starts while there is a slot, and the next one as soon as a
                 // slot or a lineage is free before the tick ends.
                 let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
@@ -2001,27 +1992,13 @@ impl Drop for SimRememberGuest {
     }
 }
 
-/// RAII reservation of a viewer-injected Remember color: consumes the color only when `commit()`
-/// is called; otherwise restores it if no newer click replaced the slot.
-struct RememberColorLease {
-    engine: Arc<SharedEngine>,
-    lin_idx: usize,
-    color: Option<(u8, u8, u8)>,
-}
+/// How long a Remember card keeps the colour a viewer gave it, unless given a newer one.
+const REMEMBER_COLOR_HOLD: Duration = Duration::from_secs(60);
 
-impl RememberColorLease {
-    fn commit(&mut self) {
-        self.color = None;
-    }
-}
-
-impl Drop for RememberColorLease {
-    fn drop(&mut self) {
-        if let Some(rgb) = self.color.take() {
-            self.engine
-                .restore_remember_color_if_empty(self.lin_idx, rgb);
-        }
-    }
+#[derive(Clone, Copy)]
+struct HeldColor {
+    rgb: (u8, u8, u8),
+    at: tokio::time::Instant,
 }
 
 struct RememberLineage {
@@ -2034,12 +2011,22 @@ struct RememberLineage {
     g: u8,
     b: u8,
     disk_persisted: bool,
+    /// Whether the card's committed colour is a viewer's.
+    chosen: bool,
     chain: [u8; 32],
     last_pid: u32,
     prev_pid: u32,
     sim_checkpoint: Option<SimRememberCheckpoint>,
     #[cfg(test)]
     sim_drop_next_set_reply: bool,
+}
+
+fn chosen_flag(chosen: bool) -> u8 {
+    if chosen {
+        LINEAGE_FLAG_VIEWER_COLOR
+    } else {
+        0
+    }
 }
 
 /// Execute one serialized stateful `RESTORE -> GET(verify old state) -> SET(new color) ->
@@ -2062,14 +2049,9 @@ async fn execute_remember_step(
     let tile = lin.tile;
     let lin_idx = lin.idx;
     let next_gen = lin.gen + 1;
-    let taken_color = engine.take_remember_color(lin_idx);
-    let mut color_lease = RememberColorLease {
-        engine: Arc::clone(engine),
-        lin_idx,
-        color: taken_color,
-    };
+    let held = engine.held_remember_color(lin_idx);
     let (next_r, next_g, next_b) =
-        taken_color.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
+        held.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
     let next_glyph = b'0' + (next_gen % 10) as u8;
     let next_color_rgb =
         ((u32::from(next_r)) << 16) | ((u32::from(next_g)) << 8) | u32::from(next_b);
@@ -2090,7 +2072,7 @@ async fn execute_remember_step(
         g: lin.g,
         b: lin.b,
         phase: 1,
-        flags: 0,
+        flags: chosen_flag(lin.chosen),
         gen: lin.gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -2210,7 +2192,6 @@ async fn execute_remember_step(
             );
         };
         lin.sim_checkpoint = Some(captured);
-        color_lease.commit();
 
         let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
             || (!check_disk && persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) != 0);
@@ -2222,6 +2203,7 @@ async fn execute_remember_step(
         lin.b = next_b;
         lin.chain = expected_next_chain;
         lin.disk_persisted = persist_disk;
+        lin.chosen = held.is_some();
 
         engine.upsert_lineage_and_broadcast(LineageSummary {
             tile,
@@ -2229,7 +2211,7 @@ async fn execute_remember_step(
             g: next_g,
             b: next_b,
             phase: 2,
-            flags: 1 | if disk_ok { 2 } else { 0 },
+            flags: 1 | if disk_ok { 2 } else { 0 } | chosen_flag(lin.chosen),
             gen: next_gen,
             last_pid: lin.last_pid,
             prev_pid: lin.prev_pid,
@@ -2582,7 +2564,6 @@ async fn execute_remember_step(
     // Commit the new checkpoint tag, consume the queued color, and retire the previous
     // generation's checkpoint owned by this run (never the shared base snapshot). The newly
     // committed `next_tag` remains registered on `cfg.remember_owner` for owner-death reclaim.
-    color_lease.commit();
     let prev_tag = std::mem::replace(&mut lin.snapshot_tag, next_tag);
     if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &prev_tag) {
         cfg.retire_remember_checkpoint(&prev_tag).await;
@@ -2596,6 +2577,7 @@ async fn execute_remember_step(
     lin.b = next_b;
     lin.chain = expected_next_chain;
     lin.disk_persisted = persist_disk;
+    lin.chosen = held.is_some();
 
     engine.upsert_lineage_and_broadcast(LineageSummary {
         tile,
@@ -2603,7 +2585,7 @@ async fn execute_remember_step(
         g: next_g,
         b: next_b,
         phase: 2,
-        flags: 1 | if disk_ok { 2 } else { 0 },
+        flags: 1 | if disk_ok { 2 } else { 0 } | chosen_flag(lin.chosen),
         gen: next_gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -2815,15 +2797,21 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                 }
             }
             Some("inject_color") => {
-                let tile = val.get("tile").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                // No tile, no colour: there is no flap or card to assume.
+                let Some(tile) = val
+                    .get("tile")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|t| u16::try_from(t).ok())
+                else {
+                    continue;
+                };
                 let r = val.get("r").and_then(|v| v.as_u64()).unwrap_or(245) as u8;
                 let g = val.get("g").and_then(|v| v.as_u64()).unwrap_or(166) as u8;
                 let b = val.get("b").and_then(|v| v.as_u64()).unwrap_or(35) as u8;
                 let glyph = val.get("glyph").and_then(|v| v.as_u64()).unwrap_or(32) as u8;
                 if (tile as usize) < BOARD_TILES {
                     if engine.current_mode() == StartsMode::Remember {
-                        let fallback = engine.vm_seq.load(Ordering::Relaxed) as usize;
-                        engine.queue_remember_color(tile, fallback, (r, g, b));
+                        engine.hold_remember_color(tile, (r, g, b));
                     } else {
                         let mut q = engine.injected_tiles.lock().unwrap();
                         if q.len() < 1024 {
@@ -4268,21 +4256,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_remember_color_is_retained_while_lineage_mutex_is_held() {
-        let engine = SharedEngine::new(1);
-        let tile = remember_tile_index(3);
-        let lin_mutex = Arc::new(tokio::sync::Mutex::new(()));
-        let _held = lin_mutex.lock().await;
-
-        // Viewer injects color while lineage 3's mutex is held by an in-flight restore/snapshot.
-        engine.queue_remember_color(tile, 0, (12, 34, 56));
-        drop(_held);
-
-        assert_eq!(engine.take_remember_color(3), Some((12, 34, 56)));
-        assert_eq!(engine.take_remember_color(3), None);
-    }
-
-    #[tokio::test]
     async fn teardown_guard_in_completed_vm_blocks_close_until_aggregator_accounts_record() {
         let engine = SharedEngine::new(1);
         let (tx, mut rx) = mpsc::channel(4);
@@ -4484,6 +4457,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4500,6 +4474,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4815,6 +4790,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4840,7 +4816,7 @@ mod tests {
         assert_eq!(lin.lock().await.gen, 1);
 
         // Gen 2 attempt: queue a custom viewer color, let guest process SET, then drop SET reply.
-        engine.queue_remember_color(tile, 0, (99, 88, 77));
+        engine.hold_remember_color(tile, (99, 88, 77));
         lin.lock().await.sim_drop_next_set_reply = true;
         let p2 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
         let d2 = execute_remember_step(
@@ -5068,76 +5044,6 @@ mod tests {
             assert_eq!(next.mode, StartsMode::Show);
         }
         agg.abort();
-    }
-
-    #[tokio::test]
-    async fn remember_injected_color_is_preserved_when_step_fails_before_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = SharedEngine::new(1);
-        let cfg = Arc::new(WorkerConfig {
-            fcvm_bin: PathBuf::from("/nonexistent/fcvm-starts-red-test"),
-            run_id: "testrun0".to_string(),
-            snapshot: None,
-            stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
-            clone_cgroups: Vec::new(),
-            reaping: Arc::new(Semaphore::new(4)),
-            remember_store: dir.path().to_path_buf(),
-            remember_sem: Arc::new(Semaphore::new(4)),
-            #[cfg(test)]
-            sim_remember_hold: Duration::ZERO,
-            #[cfg(test)]
-            sim_remember_fail: None,
-            remember_memory_dir: None,
-            remember_owner_id: "starts-demo-testrun0".to_string(),
-            remember_owner: None,
-            sim_unix_sock: None,
-            lease_ms: 500,
-            guest_key: DEFAULT_GUEST_KEY,
-        });
-
-        let tile = remember_tile_index(0);
-        engine.queue_remember_color(tile, 0, (11, 22, 33));
-        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
-            idx: 0,
-            tile,
-            snapshot_tag: "base".into(),
-            base_tag: "base".into(),
-            gen: 0,
-            r: 0,
-            g: 0,
-            b: 0,
-            disk_persisted: false,
-            chain: CHAIN_ZERO,
-            last_pid: 0,
-            prev_pid: 0,
-            sim_checkpoint: None,
-            sim_drop_next_set_reply: false,
-        }));
-        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
-        let done = execute_remember_step(
-            &engine,
-            &cfg,
-            permit,
-            lin.clone().lock_owned().await,
-            1,
-            1,
-            engine.next_nonce(),
-            engine.next_nonce(),
-            true,
-        )
-        .await;
-        assert_ne!(done.rec.flags & REC_FLAG_FAILED, 0);
-        assert_eq!(
-            engine.take_remember_color(0),
-            Some((11, 22, 33)),
-            "queued Remember color must survive a failed restore attempt"
-        );
-
-        // If a newer click replaced the queued color before the failed attempt rolled back,
-        // restoring must NOT overwrite the newer click.
-        engine.queue_remember_color(tile, 0, (77, 88, 99));
-        engine.restore_remember_color_if_empty(0, (11, 22, 33));
-        assert_eq!(engine.take_remember_color(0), Some((77, 88, 99)));
     }
 
     #[tokio::test]
@@ -6264,5 +6170,160 @@ exit 1
         assert_eq!(remember_slots(450, 128), REMEMBER_COUNT);
         assert_eq!(remember_slots(1_050, 4), 4);
         assert_eq!(remember_slots(1, 128), 1);
+    }
+
+    fn lineage_at(idx: usize) -> Arc<tokio::sync::Mutex<RememberLineage>> {
+        Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx,
+            tile: remember_tile_index(idx),
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chosen: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }))
+    }
+
+    async fn step_of(
+        engine: &Arc<SharedEngine>,
+        cfg: &Arc<WorkerConfig>,
+        lin: &Arc<tokio::sync::Mutex<RememberLineage>>,
+    ) -> VmRecord {
+        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        execute_remember_step(
+            engine,
+            cfg,
+            permit,
+            lin.clone().lock_owned().await,
+            1,
+            engine.vm_seq.fetch_add(1, Ordering::Relaxed),
+            engine.next_nonce(),
+            engine.next_nonce(),
+            false,
+        )
+        .await
+        .rec
+    }
+
+    /// Send `messages` over a viewer's socket and wait until the host has read them.
+    async fn viewer_sends(engine: &Arc<SharedEngine>, messages: &[serde_json::Value]) {
+        let addr = serve_router(build_router(Arc::clone(engine))).await;
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        for m in messages {
+            ws.send(WsMsg::Text(m.to_string().into())).await.unwrap();
+        }
+        answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+    }
+
+    fn colour(tile: Option<u16>, r: u8) -> serde_json::Value {
+        let mut m = serde_json::json!({"type": "inject_color", "r": r, "g": 22, "b": 33});
+        if let Some(tile) = tile {
+            m["tile"] = tile.into();
+        }
+        m
+    }
+
+    /// The colour flag of `tile`'s lineage as the next keyframe would carry it.
+    fn says_chosen(engine: &SharedEngine, tile: u16) -> bool {
+        let st = engine.board_state.lock().unwrap();
+        let l = st.lineages.iter().find(|l| l.tile == tile).unwrap();
+        l.flags & 4 != 0
+    }
+
+    #[tokio::test]
+    async fn a_viewers_colour_stays_on_its_card_for_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let tile = remember_tile_index(2);
+        let lin = lineage_at(2);
+        viewer_sends(&engine, &[colour(Some(tile), 11)]).await;
+        tokio::time::pause();
+
+        for gen in 1..=4 {
+            let rec = step_of(&engine, &cfg, &lin).await;
+            assert_eq!((rec.gen, rec.r, rec.g, rec.b), (gen, 11, 22, 33));
+            assert!(says_chosen(&engine, tile));
+        }
+        // A step that fails leaves the card its colour.
+        lin.lock().await.sim_drop_next_set_reply = true;
+        assert_ne!(
+            step_of(&engine, &cfg, &lin).await.flags & REC_FLAG_FAILED,
+            0
+        );
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let rec = step_of(&engine, &cfg, &lin).await;
+        assert_eq!((rec.gen, rec.r), (5, 11), "59 s after the viewer chose it");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let rec = step_of(&engine, &cfg, &lin).await;
+        let auto = PALETTE[(6 + 2) % PALETTE.len()];
+        assert_eq!(
+            (rec.gen, (rec.r, rec.g, rec.b)),
+            (6, auto),
+            "back to automatic"
+        );
+        assert!(!says_chosen(&engine, tile));
+    }
+
+    #[tokio::test]
+    async fn a_newer_colour_replaces_the_one_a_card_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let tile = remember_tile_index(3);
+        let lin = lineage_at(3);
+        // Taken also while the lineage's own step holds it.
+        let held = lin.clone().lock_owned().await;
+        viewer_sends(&engine, &[colour(Some(tile), 11)]).await;
+        drop(held);
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 11);
+        viewer_sends(&engine, &[colour(Some(tile), 77)]).await;
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 77);
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 77);
+    }
+
+    #[tokio::test]
+    async fn a_colour_for_no_card_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let not_a_card = (0..BOARD_TILES as u16)
+            .find(|t| (0..REMEMBER_COUNT).all(|i| remember_tile_index(i) != *t))
+            .unwrap();
+        viewer_sends(&engine, &[colour(None, 11), colour(Some(not_a_card), 11)]).await;
+        for idx in 0..REMEMBER_COUNT {
+            let rec = step_of(&engine, &cfg, &lineage_at(idx)).await;
+            assert_ne!(rec.r, 11, "card {idx} took a colour sent to no card");
+            assert!(!says_chosen(&engine, remember_tile_index(idx)));
+        }
     }
 }

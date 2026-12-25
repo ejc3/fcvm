@@ -26,6 +26,7 @@ import {
   type SecondSummary,
   type StartsSubMode,
   type VmRecord,
+  LINEAGE_FLAG_VIEWER_COLOR,
 } from "../core/starts-proto.ts";
 import {
   diffBoardFrames,
@@ -39,6 +40,9 @@ import {
   waveOrder,
 } from "../core/starts-scenes.ts";
 
+/** How long a Remember card keeps the colour a viewer gave it. */
+const REMEMBER_HOLD_MS = 60_000;
+
 interface LineageState {
   idx: number;
   tile: number;
@@ -46,7 +50,10 @@ interface LineageState {
   r: number;
   g: number;
   b: number;
-  queuedColor: [number, number, number] | null;
+  /** The colour a viewer gave the card, kept across restarts until `untilMs`. */
+  held: { color: [number, number, number]; untilMs: number } | null;
+  /** Whether the card's present colour is a viewer's. */
+  chosen: boolean;
   lastPid: number;
   prevPid: number;
   snapshotUs: number;
@@ -157,7 +164,8 @@ export class MockStarts {
         r: c.r,
         g: c.g,
         b: c.b,
-        queuedColor: null,
+        held: null,
+        chosen: false,
         lastPid: this.nextPid++,
         prevPid: this.nextPid - 100,
         snapshotUs: 165_000 + (i % 7) * 14_000,
@@ -256,7 +264,7 @@ export class MockStarts {
       g: l.g,
       b: l.b,
       phase: l.phase,
-      flags: (l.phase === 2 ? 1 : 0) | (this.ramDiskMode ? 2 : 0),
+      flags: (l.phase === 2 ? 1 : 0) | (this.ramDiskMode ? 2 : 0) | (l.chosen ? LINEAGE_FLAG_VIEWER_COLOR : 0),
       gen: l.gen,
       lastPid: l.lastPid,
       prevPid: l.prevPid,
@@ -376,11 +384,10 @@ export class MockStarts {
       const glyph = Number(msg["glyph"]) || 32;
       const tileArg = msg["tile"];
       if (this.mode === "remember") {
-        const target =
-          typeof tileArg === "number"
-            ? this.lineages.find((l) => l.tile === tileArg) ?? this.lineages[0]!
-            : this.lineages[this.vmSeq % this.lineages.length]!;
-        target.queuedColor = [r, g, b];
+        // Only a card takes a colour: no tile, or another one, is refused.
+        const target = this.lineages.find((l) => l.tile === tileArg);
+        if (!target) return;
+        target.held = { color: [r, g, b], untilMs: this.coordNowMs() + REMEMBER_HOLD_MS };
         target.nextStepAtMs = this.coordNowMs();
       } else if (typeof tileArg === "number" && tileArg >= 0 && tileArg < BOARD_TILES) {
         const dab = { tile: tileArg, r, g, b, glyph };
@@ -491,13 +498,10 @@ export class MockStarts {
           );
         } else {
           // GET verified! Now mutate -> SET -> SNAPSHOT --stop -> fresh PID next gen.
-          const nextColor =
-            l.queuedColor ??
-            (() => {
-              const p = FLAP_PALETTE[(l.gen + l.idx) % FLAP_PALETTE.length]!;
-              return [p.r, p.g, p.b] as [number, number, number];
-            })();
-          l.queuedColor = null;
+          if (l.held && nowMs >= l.held.untilMs) l.held = null;
+          const auto = FLAP_PALETTE[(l.gen + l.idx) % FLAP_PALETTE.length]!;
+          const nextColor: [number, number, number] = l.held?.color ?? [auto.r, auto.g, auto.b];
+          l.chosen = l.held !== null;
           l.gen += 1;
           l.r = nextColor[0];
           l.g = nextColor[1];
