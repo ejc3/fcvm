@@ -536,3 +536,31 @@ test("Starts says it is on the shared host while its machine starts, when EC2 ha
   await expect(page.getByTestId("starts-shared-short")).toHaveCount(0);
   await expect(machine).toContainText(/^c7g\.metal: /, { timeout: 15_000 });
 });
+
+const scenesOffered = (page: Page) => page.evaluate(() => window.__starts!.hud().scenes.length);
+
+test("Full board is offered only by a host that says it draws it", async ({ page }) => {
+  // A host from before the scene: it says nothing about how many it draws.
+  const old = await newHost(200, "gpu-a", "gpu", { sceneCount: 5 });
+  await setHosts([old.entry]);
+  await openStarts(page);
+  await waitServing(page, old.entry.url!);
+  await waitForBoard(page);
+  await page.getByTestId("starts-mode-show").click();
+  await expect(page.getByTestId("starts-scene-paint")).toBeVisible();
+  await expect(page.getByTestId("starts-scene-full")).toHaveCount(0);
+
+  const starts = await newHost(1050, "starts-a", "starts");
+  await setHosts([starts.entry, old.entry]);
+  await waitServing(page, starts.entry.url!);
+  await page.getByTestId("starts-scene-full").click();
+  await expect(page.locator(".starts-bezel-title")).toHaveText("SHOW · FULL BOARD · DELTA VM FLIPS");
+
+  // Back to the old host with Full board on screen: the page does not ask it for the scene.
+  await setHosts([old.entry]);
+  old.host.received.length = 0;
+  await waitServing(page, old.entry.url!);
+  await expect.poll(() => scenesOffered(page)).toBe(5);
+  await expect.poll(() => old.host.received.filter((m) => m["type"] === "sync").length).toBeGreaterThanOrEqual(2);
+  expect(old.host.received.filter((m) => m["type"] === "scene")).toEqual([]);
+});

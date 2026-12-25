@@ -26,6 +26,7 @@ import {
   type SecondSummary,
   type StartsSubMode,
   type VmRecord,
+  LINEAGE_FLAG_VIEWER_COLOR,
 } from "../core/starts-proto.ts";
 import {
   BEAT_SCENES_UNSAID,
@@ -37,7 +38,12 @@ import {
   renderSceneFrame,
   SHOW_SCENES,
   type TileDelta,
+  UNSTATED_SCENE_COUNT,
+  waveOrder,
 } from "../core/starts-scenes.ts";
+
+/** How long a Remember card keeps the colour a viewer gave it. */
+const REMEMBER_HOLD_MS = 60_000;
 
 interface LineageState {
   idx: number;
@@ -46,7 +52,10 @@ interface LineageState {
   r: number;
   g: number;
   b: number;
-  queuedColor: [number, number, number] | null;
+  /** The colour a viewer gave the card, kept across restarts until `untilMs`. */
+  held: { color: [number, number, number]; untilMs: number } | null;
+  /** Whether the card's present colour is a viewer's. */
+  chosen: boolean;
   lastPid: number;
   prevPid: number;
   snapshotUs: number;
@@ -93,6 +102,9 @@ export class MockStarts {
   private sceneStep = 0;
   private lastSceneAdvanceMs = 0;
   private pendingDeltas: TileDelta[] = [];
+  /** Full board: viewers' colours waiting, one for each flap, and whether the last start took one. */
+  private readonly dabs = new Map<number, TileDelta>();
+  private dabbedLast = false;
   private board = new Uint8Array(BOARD_TILES * 4);
   private readonly tileCounts = new Uint16Array(BOARD_TILES);
 
@@ -116,6 +128,7 @@ export class MockStarts {
 
   /** `clockSkewMs` and `firstSeq` give a host a clock and sequence numbers of its own, as two hosts have. */
   private readonly ignoreChoices: boolean;
+  private readonly sceneCount: number;
 
   /**
    * `mode` and `sceneId` are the host's default board (`DEFAULT_BOARD` without them);
@@ -132,14 +145,26 @@ export class MockStarts {
       sceneId = DEFAULT_BOARD.sceneId,
       resetWhenAlone = true,
       ignoreChoices = false,
+      sceneCount = SHOW_SCENES.length,
       beatScenes = SHOW_SCENES.filter((s) => s.music !== null).map((s) => s.id),
-    }: { beatScenes?: readonly number[] | null; clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; resetWhenAlone?: boolean; ignoreChoices?: boolean } = {},
+    }: {
+      beatScenes?: readonly number[] | null;
+      clockSkewMs?: number;
+      firstSeq?: number;
+      mode?: StartsSubMode;
+      sceneId?: number;
+      resetWhenAlone?: boolean;
+      ignoreChoices?: boolean;
+      /** How many scenes this host draws. At `UNSTATED_SCENE_COUNT` it is a host from before it said. */
+      sceneCount?: number;
+    } = {},
   ) {
     this.home = { mode, sceneId };
     this.resetWhenAlone = resetWhenAlone;
     this.beatScenes = beatScenes;
     this.beatScenesArmed = beatScenes ?? BEAT_SCENES_UNSAID;
     this.ignoreChoices = ignoreChoices;
+    this.sceneCount = sceneCount;
     this.epochBaseMs = Date.now() + clockSkewMs;
     this.seq = firstSeq;
     this.targetRate = Math.max(20, Math.min(2000, targetRate));
@@ -162,7 +187,8 @@ export class MockStarts {
         r: c.r,
         g: c.g,
         b: c.b,
-        queuedColor: null,
+        held: null,
+        chosen: false,
         lastPid: this.nextPid++,
         prevPid: this.nextPid - 100,
         snapshotUs: 165_000 + (i % 7) * 14_000,
@@ -178,6 +204,7 @@ export class MockStarts {
   private enterMode(mode: StartsSubMode): void {
     this.mode = mode;
     this.pendingDeltas = [];
+    this.dabs.clear();
     if (mode === "remember") {
       this.clearBoardToCharcoal();
       for (const l of this.lineages) {
@@ -194,7 +221,8 @@ export class MockStarts {
 
   private showScene(): void {
     this.sceneStep = 0;
-    this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(this.sceneId, 0));
+    this.dabs.clear();
+    this.pendingDeltas = this.sceneDeltas(0);
     this.lastSceneAdvanceMs = this.coordNowMs();
   }
 
@@ -202,6 +230,10 @@ export class MockStarts {
     this.ramDiskMode = true;
     this.audioSyncActive = false;
     this.beatWishes.clear();
+    for (const l of this.lineages) {
+      l.held = null;
+      l.chosen = false;
+    }
     if (this.mode === this.home.mode && this.sceneId === this.home.sceneId) return;
     this.sceneId = this.home.sceneId;
     this.enterMode(this.home.mode);
@@ -303,7 +335,7 @@ export class MockStarts {
       g: l.g,
       b: l.b,
       phase: l.phase,
-      flags: (l.phase === 2 ? 1 : 0) | (this.ramDiskMode ? 2 : 0),
+      flags: (l.phase === 2 ? 1 : 0) | (this.ramDiskMode ? 2 : 0) | (l.chosen ? LINEAGE_FLAG_VIEWER_COLOR : 0),
       gen: l.gen,
       lastPid: l.lastPid,
       prevPid: l.prevPid,
@@ -321,6 +353,16 @@ export class MockStarts {
       sceneId: this.sceneId,
       board: this.board,
       lineages,
+    });
+  }
+
+  /** The flaps to start for the current scene's `step`: those that differ, or all of them along the wave. */
+  private sceneDeltas(step: number): TileDelta[] {
+    const target = renderSceneFrame(this.sceneId, step);
+    if (!SHOW_SCENES[this.sceneId]?.everyFlap) return diffBoardFrames(this.board, target);
+    return waveOrder().map((tile) => {
+      const o = tile * 4;
+      return { tile, r: target[o]!, g: target[o + 1]!, b: target[o + 2]!, glyph: target[o + 3]! };
     });
   }
 
@@ -357,6 +399,7 @@ export class MockStarts {
         t_client_ms: msg["t_client_ms"] ?? 0,
         t_coord_ms: this.coordNowMs(),
         audit: true,
+        ...(this.sceneCount > UNSTATED_SCENE_COUNT ? { scenes: this.sceneCount } : {}),
         ...(this.beatScenes === null ? {} : { beat_scenes: this.beatScenes }),
       });
       if (ws?.readyState === ws?.OPEN) ws?.send(reply);
@@ -382,7 +425,7 @@ export class MockStarts {
     }
     if (type === "scene") {
       const id = Number(msg["scene_id"]);
-      if (Number.isInteger(id) && id >= 0 && id < SHOW_SCENES.length) {
+      if (Number.isInteger(id) && id >= 0 && id < this.sceneCount) {
         this.sceneId = id;
         this.showScene();
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
@@ -405,16 +448,37 @@ export class MockStarts {
       const glyph = Number(msg["glyph"]) || 32;
       const tileArg = msg["tile"];
       if (this.mode === "remember") {
-        const target =
-          typeof tileArg === "number"
-            ? this.lineages.find((l) => l.tile === tileArg) ?? this.lineages[0]!
-            : this.lineages[this.vmSeq % this.lineages.length]!;
-        target.queuedColor = [r, g, b];
+        // Only a card takes a colour: no tile, or another one, is refused.
+        const target = this.lineages.find((l) => l.tile === tileArg);
+        if (!target) return;
+        target.held = { color: [r, g, b], untilMs: this.coordNowMs() + REMEMBER_HOLD_MS };
         target.nextStepAtMs = this.coordNowMs();
       } else if (typeof tileArg === "number" && tileArg >= 0 && tileArg < BOARD_TILES) {
-        this.pendingDeltas.push({ tile: tileArg, r, g, b, glyph });
+        const dab = { tile: tileArg, r, g, b, glyph };
+        // Behind a whole picture a colour would wait a second and be painted over at once.
+        if (this.mode === "show" && SHOW_SCENES[this.sceneId]?.everyFlap) this.dabs.set(dab.tile, dab);
+        else this.pendingDeltas.push(dab);
       }
     }
+  }
+
+  /** The next `n` flips: a viewer's colour or the scene's, by turns while both wait. */
+  private takeFlips(n: number): TileDelta[] {
+    const batch: TileDelta[] = [];
+    while (batch.length < n) {
+      const dab = this.dabs.values().next().value;
+      if (dab && (!this.dabbedLast || this.pendingDeltas.length === 0)) {
+        this.dabs.delete(dab.tile);
+        this.dabbedLast = true;
+        batch.push(dab);
+        continue;
+      }
+      const flip = this.pendingDeltas.shift();
+      if (!flip) break;
+      this.dabbedLast = false;
+      batch.push(flip);
+    }
+    return batch;
   }
 
   private makeRecord(
@@ -517,13 +581,10 @@ export class MockStarts {
           );
         } else {
           // GET verified! Now mutate -> SET -> SNAPSHOT --stop -> fresh PID next gen.
-          const nextColor =
-            l.queuedColor ??
-            (() => {
-              const p = FLAP_PALETTE[(l.gen + l.idx) % FLAP_PALETTE.length]!;
-              return [p.r, p.g, p.b] as [number, number, number];
-            })();
-          l.queuedColor = null;
+          if (l.held && nowMs >= l.held.untilMs) l.held = null;
+          const auto = FLAP_PALETTE[(l.gen + l.idx) % FLAP_PALETTE.length]!;
+          const nextColor: [number, number, number] = l.held?.color ?? [auto.r, auto.g, auto.b];
+          l.chosen = l.held !== null;
           l.gen += 1;
           l.r = nextColor[0];
           l.g = nextColor[1];
@@ -554,16 +615,15 @@ export class MockStarts {
       // Show mode: delta-driven split-flap images & animations.
       const scene = SHOW_SCENES[this.sceneId] ?? SHOW_SCENES[0]!;
       if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
-        const frameIntervalMs = 1000 / scene.fps;
+        // A scene of every flap has its next picture ready as soon as this one runs low.
+        const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
         if (nowMs - this.lastSceneAdvanceMs >= frameIntervalMs) {
           this.sceneStep += 1;
           this.lastSceneAdvanceMs = nowMs;
-          const target = renderSceneFrame(this.sceneId, this.sceneStep);
-          const deltas = diffBoardFrames(this.board, target);
-          this.pendingDeltas.push(...deltas);
+          this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
         }
       }
-      const batch = this.pendingDeltas.splice(0, perTick);
+      const batch = this.takeFlips(perTick);
       const armed = this.audioSyncActive && this.beatScenesArmed.includes(scene.id);
       for (let i = 0; i < batch.length; i++) {
         const d = batch[i]!;

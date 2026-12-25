@@ -2250,7 +2250,8 @@ host has no admission key.
 
 The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
 2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
-on and `audio_sync` off, whatever the last viewer left. Its pixels are not cleared: what was there
+on, `audio_sync` off and no Remember card holding a viewer's color, whatever the last viewer left.
+Its pixels are not cleared: what was there
 stays until the scene's VMs flip it. A page shows the same before its first keyframe.
 
 The host says when it did that: bit 4 (`0x10`) of the flags (byte 7) is set in the keyframe it
@@ -2267,6 +2268,40 @@ nothing: the demo keeps the keys it has and the host goes on reporting it. The a
 the last list that had a usable key, and posts one the demo refuses again after waits that double
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
+
+#### Modes and scenes
+
+The board is one for every viewer of a host. A page sends `{"type": "mode", "mode": "ping" |
+"remember" | "show"}` and `{"type": "scene", "scene_id": <id>}`, and the stream's keyframes
+carry both. In Show a microVM starts for each flap a scene changes.
+
+| id | scene | its flaps |
+|----|-------|-----------|
+| 0 | Departures | those that differ between two frames, which follow each other at most every 200 ms |
+| 1 | Christmas | the same |
+| 2 | Firecracker | the same |
+| 3 | Fireworks | the same |
+| 4 | Paint | those a viewer paints |
+| 5 | Full board | all 1,000 at every frame, in the order the wave crosses the board, with no pause between frames, so Show runs at the host's full start rate. A flap is not started again while its last start is in flight |
+
+In Remember each of the 36 cards is a lineage that runs one step at a time (restore, check the
+state, change it, snapshot and stop). A host starts the lineage that has waited longest as soon as
+a step slot is free, within `--rate`: it has one slot for each 12.5 starts a second of `--rate`
+(12 at 150, all 36 from 450), and no more than the stores' admission slots together. A lineage whose step
+failed waits a second.
+
+A viewer gives a card a colour with `{"type":"inject_color","tile":t,"r":..,"g":..,"b":..}`, `t`
+being the card's flap. In Remember a host ignores one without a tile or whose tile is no card's.
+The lineage sets that colour at every step for 60 s, or until the card is given another, and its
+summary then has flags bit 2 (4). A page that names no tile changes nothing.
+
+A viewer's color on a Full board takes at most every other start, so dabs cannot stop the wave.
+At most 1,000 wait; a host drops the rest.
+
+A host says how many scenes it draws, `"scenes": 6`, in every `sync_reply`; it draws the ids
+below that and ignores a `scene` message with any other. A `sync_reply` without `scenes` is from
+a host that draws 0 to 4, and a page offers a later scene only to a host that says it has it. A
+page from before Full board labels a board on scene 5 as Departures and draws it as it is.
 
 `audio_sync` is each socket's own wish (`{"type": "audio_sync", "enabled": true}`). The board's
 beat, flag bit 1, is on while any open socket wants it; a socket's wish ends with the socket. A

@@ -465,6 +465,12 @@
   transform: scale(1.08);
 }
 
+.starts-swatch:disabled {
+  opacity: 0.35;
+  cursor: default;
+  transform: none;
+}
+
 .starts-swatch[aria-pressed="true"] {
   border-color: #ffffff;
   transform: scale(1.1);
