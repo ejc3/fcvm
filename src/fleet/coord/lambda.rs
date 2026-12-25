@@ -1220,6 +1220,7 @@ mod tests {
             ec2_layout: watch::channel(None).1,
             broadcast_layout: watch::channel(None).1,
             minecraft_status: Default::default(),
+            machines: Default::default(),
         }
     }
 

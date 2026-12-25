@@ -502,3 +502,65 @@ test("a receipt kept across a host change links to the host that produced it, an
   await expect(audit.first()).toBeVisible();
   expect(await portOf()).toBe(String(b.host.port));
 });
+
+test("Starts says it is on the shared host while its machine starts, when EC2 has none, and nothing once it has moved", async ({ page }) => {
+  const shared = await newHost(150, "gpu-one", "gpu");
+  const own = await newHost(1050, "own-one", "starts");
+  // The keys of the mock's two kinds of machine, so the line can name the one that serves.
+  const gpu = { ...shared.entry, rate: 150, key: "a00000000000" };
+  const machine = page.getByTestId("machine-line");
+  const set = async (list: (Entry & { rate?: number; key?: string })[], fleet: Record<string, unknown>) => {
+    const res = await fetch(`${COORD}/mock/starts-hosts`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hosts: list, fleet }) });
+    expect(res.ok).toBe(true);
+  };
+  await set([gpu], { starts_class: true, starts_boot: { since: Date.now() - 40_000, step: "booted" }, starts_machine_rate: 1050 });
+  await openStarts(page);
+  const notice = page.getByTestId("starts-shared");
+  await expect(notice).toContainText("On the shared GPU host for now, up to 150 starts a second.");
+  await expect(notice).toContainText(/Its own machine is starting: booting, .+ so far\. That one does about 1,050 a second\./);
+  await expect(page.getByTestId("starts-shared-short")).toHaveText("shared host, up to 150/s");
+  await expect(machine).toContainText(/^g4dn\.metal: /, { timeout: 15_000 });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(notice).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await page.screenshot({ path: `../../.scratch/shots/starts-shared-${width}.png` });
+  }
+
+  await set([gpu], { starts_class: true, starts_shortage: { since: Date.now() - 60_000, codes: ["InsufficientInstanceCapacity"] } });
+  await expect(notice).toContainText("EC2 has no spot machine for Starts right now; still trying.");
+
+  await set([{ ...own.entry, rate: 1050, key: "b00000000000" }, gpu], { starts_class: true, starts_machine_rate: 1050 });
+  await expect.poll(async () => (await client(page)).url).toContain(new URL(own.entry.url!).host);
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByTestId("starts-shared-short")).toHaveCount(0);
+  await expect(machine).toContainText(/^c7g\.metal: /, { timeout: 15_000 });
+});
+
+const scenesOffered = (page: Page) => page.evaluate(() => window.__starts!.hud().scenes.length);
+
+test("Full board is offered only by a host that says it draws it", async ({ page }) => {
+  // A host from before the scene: it says nothing about how many it draws.
+  const old = await newHost(200, "gpu-a", "gpu", { sceneCount: 5 });
+  await setHosts([old.entry]);
+  await openStarts(page);
+  await waitServing(page, old.entry.url!);
+  await waitForBoard(page);
+  await page.getByTestId("starts-mode-show").click();
+  await expect(page.getByTestId("starts-scene-paint")).toBeVisible();
+  await expect(page.getByTestId("starts-scene-full")).toHaveCount(0);
+
+  const starts = await newHost(1050, "starts-a", "starts");
+  await setHosts([starts.entry, old.entry]);
+  await waitServing(page, starts.entry.url!);
+  await page.getByTestId("starts-scene-full").click();
+  await expect(page.locator(".starts-bezel-title")).toHaveText("SHOW · FULL BOARD · DELTA VM FLIPS");
+
+  // Back to the old host with Full board on screen: the page does not ask it for the scene.
+  await setHosts([old.entry]);
+  old.host.received.length = 0;
+  await waitServing(page, old.entry.url!);
+  await expect.poll(() => scenesOffered(page)).toBe(5);
+  await expect.poll(() => old.host.received.filter((m) => m["type"] === "sync").length).toBeGreaterThanOrEqual(2);
+  expect(old.host.received.filter((m) => m["type"] === "scene")).toEqual([]);
+});

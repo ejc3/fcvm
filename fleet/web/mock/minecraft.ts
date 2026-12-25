@@ -2,14 +2,16 @@
 // coordinator's `state.minecraft` with the four intents and their rules and refusal texts (reset
 // one or all, fork into the next server on the host, borrow with a cap, a cooldown and one server
 // per client, a reset when a borrow ends), and each server's view socket on a port of its own: a
-// small generated world, three bots that wander and build towers of their colour, and the first
+// small generated world with its blocks for a socket that asks, three bots that wander and build towers of their colour, and the first
 // bot driven by the viewer holding the server. The coordinator keys the per-client rules by
 // client address; the mock keys them by connection, so one machine can play several viewers.
 
 import http from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Rect } from "../core/protocol.ts";
-import { MATERIALS } from "../core/minecraft.ts";
+import type { Runs } from "../core/minecraft-blocks.ts";
+import { BLOCKS, type EXTRA_BLOCKS, MATERIALS } from "../core/minecraft.ts";
+import { encodeBlocks, runsOf } from "./minecraft-blocks.ts";
 import type { Reply } from "./phones.ts";
 
 export const MINECRAFT_SERVER = "Pumpkin 3ea7d281 (Java Edition 26.3)";
@@ -35,7 +37,7 @@ const M = {
   wood: mat("wood"), planks: mat("planks"), brick: mat("brick"), cobblestone: mat("cobblestone"), path: mat("path"),
 };
 /** What stands over a column's ground without being it (the tile's `palette::is_cover`). */
-const COVER = new Set([M.leaves, M.water, M.plant, M.flower]);
+const COVER = new Set([M.leaves, M.water, M.plant, M.flower, mat("crop")]);
 
 export interface MockMinecraftOptions {
   count: number;
@@ -156,6 +158,8 @@ interface Server {
   rng: () => number;
   /** Columns changed since the last delta. */
   changed: Set<number>;
+  /** Blocks that are not the gold world's any more: a code by its place in GOLD_BLOCKS. */
+  edits: Map<number, number>;
   seq: number;
   drive: Drive | null;
   sockets: Set<Viewer>;
@@ -164,6 +168,8 @@ interface Server {
 interface Viewer {
   ws: WebSocket;
   viewer: string;
+  /** Its first message asked for blocks. */
+  blocks: boolean;
   sent: number[];
 }
 
@@ -228,33 +234,51 @@ function noise(x: number, z: number, scale: number): number {
   return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
 }
 
-/** Houses beside the spawn: a corner, a size, how high the walls are, and what the roof is. */
+/** Houses beside the spawn: a corner, a size, how high the walls are, what the roof and the walls are, and the side the door is on. */
 const HOUSES = [
-  { x: 14, z: -10, w: 7, d: 6, walls: 4, roof: M.planks },
-  { x: 24, z: -8, w: 6, d: 7, walls: 3, roof: M.brick },
-  { x: 16, z: 6, w: 9, d: 6, walls: 4, roof: M.brick },
+  { x: 14, z: -10, w: 7, d: 6, walls: 4, roof: "spruce_planks", wall: "planks", post: "wood", door: "south" },
+  { x: 24, z: -9, w: 6, d: 7, walls: 3, roof: "brick", wall: "birch_planks", post: "birch_log", door: "south" },
+  { x: 15, z: 6, w: 9, d: 6, walls: 4, roof: "brick", wall: "planks", post: "spruce_log", door: "north" },
 ] as const;
+/** The level the spawn, the path and the houses are on. */
+const FLAT = 68;
+
+type BlockName = (typeof BLOCKS)[number];
+const B = (name: BlockName) => BLOCKS.indexOf(name) + 1;
+/** The lowest level the mock's world holds, and how many. */
+const LOW = 32;
+const LEVELS = 96;
+/** A block the 3D view draws by itself, as the material the maps show it as (fleet/minecraft/src/palette.rs). */
+const EXTRA_MATERIAL: Record<(typeof EXTRA_BLOCKS)[number], (typeof MATERIALS)[number]> = {
+  birch_log: "wood", spruce_log: "wood", birch_leaves: "leaves", spruce_leaves: "leaves", birch_planks: "planks", spruce_planks: "planks", stone_bricks: "stone",
+  bookshelf: "planks", workbench: "planks", furnace: "stone", chest: "planks", fence: "planks", door: "planks", pane: "glass", torch: "glow",
+};
+/** The material of each block code. */
+const MATERIAL_OF = BLOCKS.map((name, i) => (i < MATERIALS.length ? i : mat(EXTRA_MATERIAL[name as (typeof EXTRA_BLOCKS)[number]])));
 
 /**
  * The world every server is restored to, shaped as the real one is: hills, a mountain, a lake, a
- * beach, a wood of separate trees whose crowns meet (a clearing round the spawn), plants standing
- * on the ground, and three houses by a path. `cells` is what the view socket's `map` carries (each
- * column's top block); `ground` is the highest block that is not leaves, a plant or water, which a
- * tile may send as `map.ground`: under the middle of a tree, its trunk.
+ * beach, a wood of oaks, birches and spruces whose crowns meet (a clearing round the spawn), plants
+ * standing on the ground, and by a path three houses with doors, windows and a room inside, a
+ * garden behind a fence, and lamps. A block code (its place in BLOCKS plus one; 0 is air) for each
+ * of LEVELS levels, column after column.
  */
-export function goldLayers(): { cells: Uint8Array; ground: Uint8Array } {
+export function goldBlocks(): Uint8Array {
   const n = MC_SIDE * MC_SIDE;
-  const cells = new Uint8Array(n * 2);
-  const ground = new Uint8Array(n * 2);
+  const blocks = new Uint8Array(n * LEVELS);
   const at = (wx: number, wz: number) => {
     const x = wx - MC_REGION.x0;
     const z = wz - MC_REGION.z0;
     return x < 0 || z < 0 || x >= MC_SIDE || z >= MC_SIDE ? -1 : z * MC_SIDE + x;
   };
-  const put = (map: Uint8Array, i: number, m: number, y: number) => map.set([m, Math.max(0, Math.min(255, y + 64))], i * 2);
+  const put = (i: number, y: number, name: BlockName) => {
+    if (i >= 0) blocks[i * LEVELS + y - LOW] = B(name);
+  };
+  const clear = (i: number, from: number, to: number) => blocks.fill(0, i * LEVELS + from - LOW, i * LEVELS + to + 1 - LOW);
   const clearing = (wx: number, wz: number) => Math.hypot(wx - 5, wz - 3) < 12;
   const nearHouse = (wx: number, wz: number, by: number) => HOUSES.some((h) => wx >= h.x - by && wx < h.x + h.w + by && wz >= h.z - by && wz < h.z + h.d + by);
   const tops = new Int16Array(n);
+  const skins: BlockName[] = [];
   for (let i = 0; i < n; i++) {
     const wx = (i % MC_SIDE) + MC_REGION.x0;
     const wz = Math.floor(i / MC_SIDE) + MC_REGION.z0;
@@ -262,59 +286,136 @@ export function goldLayers(): { cells: Uint8Array; ground: Uint8Array } {
     let y = 58 + 16 * noise(wx, wz, 29) + 4 * noise(wx, wz, 11);
     y += Math.max(0, (wx - 30) * 0.5) * Math.max(0, (wz + 10) / 60) * (0.6 + 0.8 * noise(wx, wz, 9));
     // the spawn and the houses are on level ground
-    const flat = Math.min(1, Math.max(0, Math.max(1.6 - Math.hypot(wx - 5, wz - 3) / 14, nearHouse(wx, wz, 2) ? 1 : nearHouse(wx, wz, 5) ? 0.6 : 0)));
-    y = y * (1 - flat) + 68 * flat;
+    const flat = Math.min(1, Math.max(0, Math.max(1.6 - Math.hypot(wx - 5, wz - 3) / 14, nearHouse(wx, wz, 3) ? 1 : nearHouse(wx, wz, 6) ? 0.6 : 0)));
+    y = y * (1 - flat) + FLAT * flat;
     if (lake < 1.15) y = Math.min(y, 53 + 9.5 * lake);
     const top = (tops[i] = Math.round(y));
-    let m = M.grass;
-    if (top < 62) m = M.sand;
-    else if (top <= 63) m = M.sand;
-    else if (top >= 86) m = M.snow;
-    else if (top >= 80) m = M.stone;
-    else if (Math.abs(wz - 1) <= 1 && wx > 8 && wx < 30) m = M.path;
-    else if (noise(wx, wz, 5) > 0.93) m = M.gravel;
-    put(ground, i, m, top);
-    if (top < 62) put(cells, i, M.water, 62);
-    else {
-      put(cells, i, m, top);
-      const r = hash2(wx, wz);
-      if (m === M.grass && r < 0.13 && !nearHouse(wx, wz, 0)) put(cells, i, r < 0.02 ? M.flower : M.plant, top + 1);
-    }
+    let m: BlockName = "grass";
+    if (top <= 63) m = "sand";
+    else if (top >= 86) m = "snow";
+    else if (top >= 80) m = "stone";
+    else if (Math.abs(wz - 1) <= 1 && wx > 8 && wx < 32) m = "path";
+    else if (noise(wx, wz, 5) > 0.93) m = "gravel";
+    skins.push(m);
+    const soil: BlockName = m === "sand" || m === "stone" || m === "gravel" ? m : "dirt";
+    for (let k = LOW; k < top; k++) put(i, k, top - k <= 3 ? soil : "stone");
+    put(i, top, m);
+    for (let k = top + 1; k <= 62; k++) put(i, k, "water");
+    const r = hash2(wx, wz);
+    if (m === "grass" && r < 0.13 && !nearHouse(wx, wz, 0)) put(i, top + 1, r < 0.02 ? "flower" : "plant");
   }
-  // Trees: a trunk of 4 to 6 blocks, two layers of leaves 5 across, then one 3 across and a cross.
+  // Trees. An oak or a birch: a trunk of 4 to 6 blocks, two layers of leaves 5 across, then one 3
+  // across and a cross. A spruce: taller, with skirts that narrow to a point.
   const trunks: [number, number][] = [];
   for (let i = 0; i < n; i++) {
     const wx = (i % MC_SIDE) + MC_REGION.x0;
     const wz = Math.floor(i / MC_SIDE) + MC_REGION.z0;
-    if (ground[i * 2] !== M.grass || clearing(wx, wz) || nearHouse(wx, wz, 4)) continue;
+    if (skins[i] !== "grass" || clearing(wx, wz) || nearHouse(wx, wz, 4) || (wx > 5 && wx < 36 && wz > -5 && wz < 15)) continue;
     const wood = noise(wx, wz, 23) * 0.7 + noise(wx, wz, 13) * 0.3;
     if (hash2(wx + 911, wz - 377) > (wood > 0.45 ? 0.08 : 0.006)) continue;
     if (trunks.some(([x, z]) => Math.abs(x - wx) < 3 && Math.abs(z - wz) < 3)) continue;
     trunks.push([wx, wz]);
-    const y = tops[i]! + 4 + Math.floor(hash2(wx, wz + 7) * 3);
-    for (let dz = -2; dz <= 2; dz++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        const j = at(wx + dx, wz + dz);
-        const reach = Math.max(Math.abs(dx), Math.abs(dz));
-        if (j < 0 || (Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2(wx + dx, wz + dz * 3) < 0.6)) continue;
-        const leaf = reach === 2 ? y - 1 : Math.abs(dx) + Math.abs(dz) === 2 ? y : y + 1;
-        if (leaf <= tops[j]! + 1 || (cells[j * 2] === M.leaves && cells[j * 2 + 1]! - 64 >= leaf)) continue;
-        put(cells, j, M.leaves, leaf);
+    const kind = noise(wx + 500, wz, 19) > 0.62 ? "spruce" : hash2(wx + 31, wz) < 0.22 ? "birch" : "oak";
+    const tall = 4 + Math.floor(hash2(wx, wz + 7) * 3) + (kind === "spruce" ? 2 : 0);
+    const y = tops[i]! + tall;
+    const leaves: BlockName = kind === "oak" ? "leaves" : `${kind}_leaves`;
+    const layers: [number, number][] = kind === "spruce" ? [[y + 1, 0], [y, 1], [y - 1, 0], [y - 2, 2], [y - 3, 1], [y - 4, 2]] : [[y + 1, 0], [y, 1], [y - 1, 2], [y - 2, 2]];
+    for (const [ly, reach] of layers) {
+      const wide = Math.max(1, reach);
+      for (let dz = -wide; dz <= wide; dz++) {
+        for (let dx = -wide; dx <= wide; dx++) {
+          const j = at(wx + dx, wz + dz);
+          const corner = Math.abs(dx) === wide && Math.abs(dz) === wide;
+          if (j < 0 || (corner && (reach === 0 || kind === "spruce" || (reach === 2 && hash2(wx + dx, wz + dz * 3) < 0.6)))) continue;
+          if (ly <= tops[j]! + 1 || blocks[j * LEVELS + ly - LOW] !== 0) continue;
+          put(j, ly, leaves);
+        }
       }
     }
-    put(ground, i, M.wood, y);
+    for (let k = tops[i]! + 1; k <= y; k++) put(i, k, kind === "oak" ? "wood" : `${kind}_log`);
   }
-  // Houses: walls of planks between posts, and a roof that rises from two sides to a ridge.
   for (const h of HOUSES) {
-    for (let dz = -1; dz <= h.d; dz++) {
-      for (let dx = 0; dx < h.w; dx++) {
-        const i = at(h.x + dx, h.z + dz);
-        const rise = Math.min(dz + 1, h.d - dz);
-        for (const map of [cells, ground]) put(map, i, h.roof, 68 + h.walls + rise);
+    const x1 = h.x + h.w - 1;
+    const z1 = h.z + h.d - 1;
+    const eaves = FLAT + h.walls;
+    const door = { x: h.x + Math.floor(h.w / 2), z: h.door === "south" ? z1 : h.z };
+    // a roof that rises from two sides to a ridge, and the gables under it
+    for (let z = h.z - 1; z <= z1 + 1; z++) {
+      const rise = Math.min(z - h.z + 1, z1 + 1 - z);
+      for (let x = h.x; x <= x1; x++) {
+        const i = at(x, z);
+        clear(i, FLAT + 1, FLAT + 20);
+        put(i, eaves + rise, h.roof);
+        const inside = x > h.x && x < x1 && z > h.z && z < z1;
+        if (z < h.z || z > z1) continue;
+        put(i, FLAT, inside ? "planks" : "cobblestone");
+        if (inside) continue;
+        const post = (x === h.x || x === x1) && (z === h.z || z === z1);
+        for (let k = FLAT + 1; k < eaves + rise; k++) put(i, k, post && k <= eaves ? h.post : k === FLAT + 1 ? "cobblestone" : h.wall);
+        const along = x === h.x || x === x1 ? z - h.z : x - h.x;
+        const wide = x === h.x || x === x1 ? h.d : h.w;
+        if (!post && (along === 2 || along === wide - 3) && Math.abs(x - door.x) + Math.abs(z - door.z) > 1) put(i, FLAT + 2, "pane");
       }
     }
+    const d = at(door.x, door.z);
+    put(d, FLAT + 1, "door");
+    put(d, FLAT + 2, "door");
+    // what is in the room, along the wall across from the door
+    const back = h.door === "south" ? h.z + 1 : z1 - 1;
+    for (const [k, name] of (["furnace", "workbench", "bookshelf", "chest"] as const).entries()) if (h.x + 1 + k < x1) put(at(h.x + 1 + k, back), FLAT + 1, name);
+    put(at(h.x + 1, back), FLAT + 2, "torch");
     const chimney = at(h.x + 1, h.z + 1);
-    for (const map of [cells, ground]) put(map, chimney, M.cobblestone, 68 + h.walls + 5);
+    for (let k = eaves + 2; k <= eaves + 5; k++) put(chimney, k, "cobblestone");
+  }
+  // a garden behind a fence, beside the third house, and lamps along the path
+  for (let z = 6; z <= 11; z++) {
+    for (let x = 26; x <= 32; x++) {
+      const i = at(x, z);
+      const y = tops[i]!;
+      clear(i, y + 1, y + 1);
+      const edge = x === 26 || x === 32 || z === 6 || z === 11;
+      if (edge && !(z === 6 && x === 29)) put(i, y + 1, "fence");
+      else if (!edge) {
+        put(i, y, "farmland");
+        put(i, y + 1, "crop");
+      }
+    }
+  }
+  for (const [x, z] of [[11, -1], [18, 3], [23, -1], [30, 3]] as const) {
+    const i = at(x, z);
+    const y = tops[i]!;
+    put(i, y + 1, "fence");
+    put(i, y + 2, "fence");
+    put(i, y + 3, "torch");
+  }
+  return blocks;
+}
+
+const GOLD_BLOCKS = goldBlocks();
+/** Air, and the blocks something is seen past (`full` in fleet/minecraft/src/blocks.rs). */
+const SEEN_PAST = new Set([0, ...(["unknown", "water", "leaves", "plant", "flower", "crop", "glass", "birch_leaves", "spruce_leaves", "fence", "door", "pane", "torch"] as const).map(B)]);
+
+/**
+ * That world as its maps show it. `cells` is what the view socket's `map` carries (each column's
+ * top block); `ground` is the highest block that is not leaves, a plant or water, which a tile may
+ * send as `map.ground`: under the middle of a tree, its trunk.
+ */
+export function goldLayers(): { cells: Uint8Array; ground: Uint8Array } {
+  const n = MC_SIDE * MC_SIDE;
+  const cells = new Uint8Array(n * 2);
+  const ground = new Uint8Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    let top = false;
+    for (let k = LEVELS - 1; k >= 0; k--) {
+      const c = GOLD_BLOCKS[i * LEVELS + k]!;
+      if (c === 0) continue;
+      const m = MATERIAL_OF[c - 1]!;
+      if (!top) cells.set([m, LOW + k + 64], i * 2);
+      top = true;
+      if (COVER.has(m)) continue;
+      ground.set([m, LOW + k + 64], i * 2);
+      break;
+    }
   }
   return { cells, ground };
 }
@@ -420,6 +521,7 @@ export class MockMinecraft {
         bots: [],
         rng: mulberry32(n),
         changed: new Set(),
+        edits: new Map(),
         seq: 1,
         drive: null,
         sockets: new Set(),
@@ -547,6 +649,10 @@ export class MockMinecraft {
   statusOff = false;
   /** Every place and dig finds nothing in reach. */
   outOfReach = false;
+  /** Tests: the servers are from before blocks were sent, whatever a view socket asks. */
+  blocksOff = false;
+  /** Tests: the first message of every view socket admitted. */
+  readonly firsts: Record<string, unknown>[] = [];
 
   /** Tests: the servers (by number) whose status rows say failed. */
   failed = new Set<number>();
@@ -808,6 +914,7 @@ export class MockMinecraft {
         }
         s.world = GOLD.slice();
         s.ground = GOLD_GROUND.slice();
+        s.edits = new Map();
         s.dayFrom = { at: this.host.now(), tick: GOLD_DAY_TIME };
         s.changed.clear();
         s.seq += 1;
@@ -841,11 +948,11 @@ export class MockMinecraft {
     dst.lastRelaunch = { clicked_at: clicked, by: `fork:${src.slot}`, first_frame_at: null, phases: {} };
     this.dropSockets(dst);
     h.markDirty();
-    let copy: { world: Uint8Array; ground: Uint8Array; bots: Bot[]; tick: number } | null = null;
+    let copy: { world: Uint8Array; ground: Uint8Array; edits: Map<number, number>; bots: Bot[]; tick: number } | null = null;
     dst.timers.push(
       h.later(snapMs, () => {
         if (dst.generation !== gen) return;
-        copy = { world: src.world.slice(), ground: src.ground.slice(), bots: src.bots.map((b) => ({ ...b, target: null, tower: null })), tick: this.dayTime(src) };
+        copy = { world: src.world.slice(), ground: src.ground.slice(), edits: new Map(src.edits), bots: src.bots.map((b) => ({ ...b, target: null, tower: null })), tick: this.dayTime(src) };
       }),
     );
     dst.timers.push(
@@ -854,6 +961,7 @@ export class MockMinecraft {
         const done = h.now();
         dst.world = copy.world;
         dst.ground = copy.ground;
+        dst.edits = copy.edits;
         dst.dayFrom = { at: this.host.now(), tick: copy.tick };
         dst.changed.clear();
         dst.seq += 1;
@@ -881,6 +989,10 @@ export class MockMinecraft {
   }
 
   private setColumn(s: Server, i: number, m: number, y: number): void {
+    // the blocks above the new top are gone; it, and what a jump left open under it, are of `m`
+    const old = s.world[i * 2 + 1]! - 64;
+    for (let k = y + 1; k <= old; k++) s.edits.set(i * LEVELS + k - LOW, 0);
+    for (let k = Math.min(y, old + 1); k <= y; k++) if (k >= LOW && k < LOW + LEVELS) s.edits.set(i * LEVELS + k - LOW, m + 1);
     s.world[i * 2] = m;
     s.world[i * 2 + 1] = Math.max(0, Math.min(255, y + 64));
     // A top block that is not leaves, a plant or water is the column's ground too. (The mock's
@@ -890,6 +1002,34 @@ export class MockMinecraft {
       s.ground[i * 2 + 1] = s.world[i * 2 + 1]!;
     }
     s.changed.add(i);
+  }
+
+  /** The code of the block at level `y` of column `i`. */
+  private blockAt(s: Server, i: number, y: number): number {
+    const k = i * LEVELS + y - LOW;
+    return y < LOW || y >= LOW + LEVELS ? 0 : (s.edits.get(k) ?? GOLD_BLOCKS[k]!);
+  }
+
+  /** How far down column `i` is seen by itself: three full blocks in a row (`surface` in fleet/minecraft/src/blocks.rs). */
+  private surface(s: Server, i: number): number {
+    let solid = 0;
+    let y = s.world[i * 2 + 1]! - 64;
+    for (; y > LOW; y--) {
+      solid = SEEN_PAST.has(this.blockAt(s, i, y)) ? 0 : solid + 1;
+      if (solid === 3) break;
+    }
+    return y;
+  }
+
+  /** Column `i`'s blocks from its top down, to where the lowest of the columns round it is seen. */
+  private runs(s: Server, i: number, surface = (j: number) => this.surface(s, j)): Runs {
+    const x = i % MC_SIDE;
+    const z = Math.floor(i / MC_SIDE);
+    let low = Number.POSITIVE_INFINITY;
+    for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (x + dx >= 0 && x + dx < MC_SIDE && z + dz >= 0 && z + dz < MC_SIDE) low = Math.min(low, surface((z + dz) * MC_SIDE + x + dx));
+    const codes: number[] = [];
+    for (let y = s.world[i * 2 + 1]! - 64; y >= low; y--) codes.push(this.blockAt(s, i, y));
+    return runsOf(codes);
   }
 
   private tick(): void {
@@ -1037,16 +1177,24 @@ export class MockMinecraft {
       const cells = [...s.changed].map((i) => [i, s.world[i * 2]!, s.world[i * 2 + 1]!]);
       // a tile that sends its ground sends the ground of the columns that changed
       const ground = this.sendsExtras(s) ? { ground: [...s.changed].map((i) => [i, s.ground[i * 2]!, s.ground[i * 2 + 1]!]) } : {};
+      // a column beside one that changed may be seen further down
+      const near = new Set<number>();
+      if ([...s.sockets].some((v) => v.blocks)) for (const i of s.changed) for (const j of [i - MC_SIDE - 1, i - MC_SIDE, i - MC_SIDE + 1, i - 1, i, i + 1, i + MC_SIDE - 1, i + MC_SIDE, i + MC_SIDE + 1]) if (j >= 0 && j < MC_SIDE * MC_SIDE) near.add(j);
       s.changed.clear();
-      if (s.phase === "running") this.broadcast(s, JSON.stringify({ type: "delta", seq: s.seq, cells, ...ground }));
+      if (s.phase !== "running") continue;
+      this.broadcast(s, JSON.stringify({ type: "delta", seq: s.seq, cells, ...ground }), false);
+      if (near.size > 0) this.broadcast(s, JSON.stringify({ type: "delta", seq: s.seq, cells, blocks: [...near].map((i) => [i, ...this.runs(s, i)]) }), true);
     }
   }
 
-  private broadcast(s: Server, text: string): void {
-    for (const v of s.sockets) if (v.ws.readyState === v.ws.OPEN) v.ws.send(text);
+  /** To every view socket, or to those alone that did (or did not) ask for blocks. */
+  private broadcast(s: Server, text: string, blocks?: boolean): void {
+    for (const v of s.sockets) if ((blocks === undefined || v.blocks === blocks) && v.ws.readyState === v.ws.OPEN) v.ws.send(text);
   }
 
-  private mapOf(s: Server): string {
+  private mapOf(s: Server, blocks: boolean): string {
+    const all = blocks ? Array.from({ length: MC_SIDE * MC_SIDE }, (_, i) => this.surface(s, i)) : [];
+    if (blocks) return JSON.stringify({ type: "map", seq: s.seq, region: MC_REGION, cells: Buffer.from(s.world).toString("base64"), blocks: Buffer.from(encodeBlocks(Array.from({ length: MC_SIDE * MC_SIDE }, (_, i) => this.runs(s, i, (j) => all[j]!)))).toString("base64") });
     return JSON.stringify({ type: "map", seq: s.seq, region: MC_REGION, cells: Buffer.from(s.world).toString("base64"), ...(this.sendsExtras(s) ? { ground: Buffer.from(s.ground).toString("base64") } : {}) });
   }
 
@@ -1082,10 +1230,13 @@ export class MockMinecraft {
           ws.close(1008, "admission refused");
           return;
         }
-        v = { ws, viewer, sent: [] };
+        // a tile from before there were blocks reads past the asking
+        const blocks = msg["blocks"] === true && !this.blocksOff;
+        this.firsts.push(msg);
+        v = { ws, viewer, blocks, sent: [] };
         s.sockets.add(v);
-        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null, actions: true }));
-        ws.send(this.mapOf(s));
+        ws.send(JSON.stringify({ type: "hello", tile: s.slot, generation: s.generation, viewer, materials: [...MATERIALS], bots: s.bots.length, bot_names: s.bots.map((b) => b.name), driver: s.drive?.viewer ?? null, actions: true, ...(blocks ? { blocks: [...BLOCKS] } : {}) }));
+        ws.send(this.mapOf(s, blocks));
         ws.send(this.status(s, this.host.now()));
         return;
       }
@@ -1136,6 +1287,7 @@ export class MockMinecraft {
 
   /** Tests: put the servers back as a fresh viewer finds them. */
   reset(over: { release_all?: boolean }): void {
+    this.firsts.length = 0;
     if (over.release_all) {
       for (const s of this.servers) {
         if (s.borrow) clearTimeout(s.borrow.timer);

@@ -12,6 +12,6 @@ RUN test -n "$SERVER_URL" && mkdir -p /srv/mc && curl -fsSL "$SERVER_URL" -o /sr
     && { [ -z "$SERVER_SHA256" ] || echo "$SERVER_SHA256  /srv/server.jar" | sha256sum -c -; } \
     && { [ -z "$SERVER_SHA1" ] || echo "$SERVER_SHA1  /srv/server.jar" | sha1sum -c -; }
 COPY entry.sh /usr/local/bin/entry.sh
-ENV MC_PORT=25565 MC_SEED=fcvm1 MC_VIEW_DISTANCE=6 MC_HEAP=1536M
+ENV MC_PORT=25565 MC_SEED=fcvm5 MC_VIEW_DISTANCE=6 MC_HEAP=1536M
 EXPOSE 25565
 ENTRYPOINT ["/usr/local/bin/entry.sh"]

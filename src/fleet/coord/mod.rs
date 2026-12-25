@@ -22,6 +22,7 @@ pub mod hosts;
 pub mod lambda;
 pub mod lambda_front;
 pub mod live;
+pub mod machines;
 pub mod metrics;
 pub mod minecraft_log;
 pub mod minecraft_status;
@@ -162,6 +163,10 @@ pub struct Outputs {
     pub draining: DrainNotices,
     /// Agent hellos for the host launchers, by host name, each sent as the hello is accepted.
     pub hellos: AgentHellos,
+    /// The hosts' machine reports, which the actor tells where each mode is.
+    pub machines: machines::Machines,
+    /// The hosts' Minecraft status rows for the pages.
+    pub minecraft_status: minecraft_status::MinecraftStatuses,
     /// The shared scene, for the EC2 tiles' renderers.
     pub scene: watch::Sender<Option<SharedScene>>,
     /// The grid budget, for the EC2 tiles' renderers.
@@ -173,6 +178,19 @@ pub struct Outputs {
     /// Turns true once a write the store acknowledged confirms that this coordinator owns the
     /// state object (true from the start without a store); the EC2 driver waits for it.
     pub owned: watch::Sender<bool>,
+}
+
+impl Outputs {
+    /// What a connection sends past the actor to the pages is from now on `conn`'s for `host`:
+    /// a connection it replaced, still open, no longer publishes it or takes it away when it
+    /// closes. Called in the turn that accepts the hello, not by the connection's task, so the
+    /// reports go to the connection the actor kept, whichever of two tasks runs on first.
+    fn claim_reports(&self, host: &str, conn: u64, hello: &AgentMsg) {
+        self.machines.claim(host, conn);
+        if let AgentMsg::Hello { minecraft, .. } = hello {
+            self.minecraft_status.claim(host, conn, *minecraft);
+        }
+    }
 }
 
 /// Minimum time between two browser snapshots; versions in between are skipped.
@@ -540,6 +558,9 @@ impl Actor {
             self.published = self.state.version;
             let next = snapshot_of(Some(&self.out.snapshot.borrow()), &self.state);
             self.out.snapshot.send_replace(next);
+            self.out
+                .machines
+                .place(fleet_core::machine::placement(&self.state, now_ms()));
         }
     }
 
@@ -908,6 +929,7 @@ impl Actor {
                 }
                 let host = host.clone();
                 tracing::info!(%host, conn, "agent hello");
+                self.out.claim_reports(&host, conn, &msg);
                 self.out.hellos.send(&host);
                 self.agents.insert(
                     conn,
@@ -1119,6 +1141,7 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::HostLaunched { at, .. }
         | Event::HostsRetired { at, .. }
         | Event::StartsShortage { at, .. }
+        | Event::StartsBoot { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
         | Event::Published { at, .. } => *at = t,
@@ -1137,6 +1160,8 @@ pub struct Handle {
     /// The hosts' Minecraft status rows, from the agents' connections to the pages' (never
     /// through the actor: they are no part of the state).
     pub minecraft_status: minecraft_status::MinecraftStatuses,
+    /// The hosts' machine reports for the pages.
+    pub machines: machines::Machines,
 }
 
 impl Handle {
@@ -1380,6 +1405,8 @@ pub fn start_with_clock(
     let (lambda_tx, lambda_rx) = watch::channel(Vec::new());
     let (ec2_layout_tx, ec2_layout_rx) = watch::channel(None);
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
+    let machines = machines::Machines::default();
+    machines.spawn_ticker();
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
     let hosts::HostGroups {
@@ -1410,6 +1437,7 @@ pub fn start_with_clock(
     }
     // With named launches, tiles' frame URLs are the launches' published names.
     state.config.names_published = names.is_some();
+    let minecraft_status = minecraft_status::MinecraftStatuses::default();
     let actor = Actor::new(
         state,
         keys,
@@ -1426,6 +1454,8 @@ pub fn start_with_clock(
             scene: scene_tx,
             budget: budget_tx,
             zone: names,
+            machines: machines.clone(),
+            minecraft_status: minecraft_status.clone(),
             store,
             owned: owned_tx,
         },
@@ -1442,7 +1472,8 @@ pub fn start_with_clock(
         lambda: lambda_rx.clone(),
         ec2_layout: ec2_layout_rx,
         broadcast_layout: broadcast_layout_rx,
-        minecraft_status: Default::default(),
+        minecraft_status,
+        machines,
     };
     let tick = handle.clone();
     tokio::spawn(async move {
@@ -2877,6 +2908,8 @@ mod store_tests {
     #[tokio::test]
     async fn a_submitted_claim_comes_back_with_its_receipt() {
         let out = Outputs {
+            machines: Default::default(),
+            minecraft_status: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
@@ -2929,6 +2962,99 @@ mod store_tests {
         assert_eq!(c.id, "claim-1");
     }
 
+    /// Every report a connection sends past the actor is claimed in the turn that accepts its
+    /// hello, so of two connections of one host it goes to the one the actor kept. Claimed by
+    /// each connection's task, the older one could claim after the newer. A report added to
+    /// `Outputs::claim_reports` gets a row here.
+    #[tokio::test]
+    async fn an_accepted_hello_claims_every_report_sent_past_the_actor() {
+        let machines = machines::Machines::default();
+        let statuses = minecraft_status::MinecraftStatuses::default();
+        let out = Outputs {
+            machines: machines.clone(),
+            minecraft_status: statuses.clone(),
+            snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
+            draining: Default::default(),
+            hellos: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: None,
+            store: None,
+            owned: watch::channel(true).0,
+        };
+        let mut actor = Actor::new(
+            State::new(Config::default(), 0),
+            Keys::default(),
+            out,
+            Box::new(|| 1_000),
+        );
+        for conn in [1, 2] {
+            let msg: AgentMsg = serde_json::from_value(serde_json::json!({
+                "type": "hello", "host": "h1", "arch": "x86_64", "capacity": 0, "gpus": [],
+                "minecraft": 2}))
+            .unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (reply, accepted) = oneshot::channel();
+            actor.handle(Cmd::AgentHello {
+                conn,
+                msg,
+                tx,
+                reply,
+            });
+            assert!(accepted.await.unwrap());
+        }
+        // Each row sends a report on a connection and says whether it was taken.
+        type Send<'a> = Box<dyn Fn(u64) -> bool + 'a>;
+        let pages = machines.subscribe();
+        let table: [(&str, Send); 2] = [
+            (
+                "machine",
+                Box::new(|conn| {
+                    let mut pages = pages.clone();
+                    pages.mark_unchanged();
+                    let report = fleet_core::machine::MachineReport {
+                        cpus: Some(4),
+                        ..Default::default()
+                    };
+                    machines.publish("h1", conn, report);
+                    pages.has_changed().unwrap()
+                }),
+            ),
+            (
+                "minecraft_status",
+                Box::new(|conn| {
+                    let status = fleet_core::minecraft::MinecraftStatus {
+                        t: 1,
+                        rows: fleet_core::minecraft::base64(&[]),
+                        cpus: None,
+                        busy: None,
+                        mem_total_mib: None,
+                        mem_used_mib: None,
+                    };
+                    let taken =
+                        statuses.publish_at("h1", conn, status, std::time::Instant::now(), 1_000);
+                    taken != minecraft_status::Taken::Dropped
+                }),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (report, send) in &table {
+            if send(1) {
+                wrong.push(format!("{report}: taken from the replaced connection"));
+            }
+            if !send(2) {
+                wrong.push(format!("{report}: not taken from the live connection"));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
     /// Pages mode's host whose frame socket is not serving has no published frame names: a
     /// report with `serving: false` takes them out of `state.renders` and the subzone, a
     /// report with `serving: true` names the socket again under a new label, and a report
@@ -2945,6 +3071,8 @@ mod store_tests {
         );
         let (zone_tx, zone) = watch::channel(Arc::new(authority::Zone::default()));
         let out = Outputs {
+            machines: Default::default(),
+            minecraft_status: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,
@@ -3057,6 +3185,8 @@ mod store_tests {
     async fn answers_nobody_awaits_are_not_kept() {
         let (tx, _rx) = mpsc::unbounded_channel::<store::StoreCmd>();
         let out = Outputs {
+            machines: Default::default(),
+            minecraft_status: Default::default(),
             snapshot: watch::channel(snapshot_of(None, &State::new(Config::default(), 0))).0,
             ec2: watch::channel(Vec::new()).0,
             lambda: watch::channel(Vec::new()).0,

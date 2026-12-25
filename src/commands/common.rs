@@ -4186,6 +4186,9 @@ pub struct RestoreDocument<'a> {
     /// restore (fc-agent `gpu::attach`).
     pub gpus: &'a [String],
     pub gpus_host_scrubbed: bool,
+    /// Every GPU was seen to have been reset since its last VM (`gpu::reset`), so the guest may
+    /// take the GPU's own word that its memory is cleared.
+    pub gpus_reset_confirmed: bool,
     /// Always sent: the snapshot's guest runs in whatever mode its source had, and a clone
     /// that asked for none gets the kernel's own back.
     pub transparent_hugepage: &'a str,
@@ -4214,6 +4217,9 @@ impl RestoreDocument<'_> {
             document["gpus"] = serde_json::json!(self.gpus);
             if self.gpus_host_scrubbed {
                 document["gpus-host-scrubbed"] = serde_json::json!(true);
+            }
+            if self.gpus_reset_confirmed {
+                document["gpus-reset-confirmed"] = serde_json::json!(true);
             }
         }
         self.identity.write_into(&mut document);
@@ -11348,6 +11354,7 @@ mod tests {
             restore_hook: Some("true"),
             gpus: &["0000:01:00.0".to_string()],
             gpus_host_scrubbed: true,
+            gpus_reset_confirmed: true,
             transparent_hugepage: "madvise",
             identity: &identity,
         };

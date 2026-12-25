@@ -13,8 +13,11 @@ import {
   CLOUD_REPEAT,
   CLOUD_SPEED,
   CLOUD_SQUARE,
+  CUTOUT,
   FACE_WORDS,
   FIGURE_LAYER,
+  HOLED_LAYERS,
+  inTheWay,
   inView,
   layer,
   LAYERS,
@@ -40,9 +43,13 @@ const layerSet = (names: readonly string[]): string => {
   return `uvec4(${words.map((w) => `${w >>> 0}u`).join(", ")})`;
 };
 /** Pictures with no up or down to them: turned a different way on each block, so that a meadow shows no pattern. */
-const TURNED = layerSet(["grass_top", "dirt", "sand", "red_sand", "gravel", "snow", "podzol_top", "path_top", "moss", "netherrack", "mud", "leaves"]);
+const TURNED = layerSet(["grass_top", "dirt", "sand", "red_sand", "gravel", "snow", "podzol_top", "path_top", "moss", "netherrack", "mud", "leaves", "birch_leaves", "spruce_leaves"]);
 /** Greens that vary slowly over the land. */
-const GREENS = layerSet(["grass_top", "grass_side", "leaves", "tall_grass", "moss"]);
+const GREENS = layerSet(["grass_top", "grass_side", "leaves", "birch_leaves", "spruce_leaves", "tall_grass", "moss"]);
+/** Pictures with holes: in the others alpha says how much a pixel lights itself. */
+const HOLED = layerSet(HOLED_LAYERS);
+/** Closed from afar. */
+const LEAVES = layerSet(["leaves", "birch_leaves", "spruce_leaves"]);
 
 /** What the sky is in a direction: the sky's own picture, and what far ground fades into. */
 const AIR = `
@@ -101,7 +108,7 @@ void main() {
   float wide = (a >> 31u) != 0u ? 1.0 : uStep;
   vec3 at = vec3(float(a & 1023u), float((a >> 20u) & 255u), float((a >> 10u) & 1023u));
   uint dir = (a >> 28u) & 7u;
-  float run = float(((b >> 23u) & 63u) + 1u);
+  float run = float(((b >> 23u) & 31u) + 1u);
   uint ao = (b >> 7u) & 255u, sky = (b >> 15u) & 255u;
   // the quad is cut along the diagonal that joins its lighter corners
   uint k = uint(gl_VertexID & 3);
@@ -116,6 +123,14 @@ void main() {
     else if (dir == 3u) { p.z += u * wide; vN = vec3(-1.0, 0.0, 0.0); uv = vec2(p.z, -p.y); }
     else if (dir == 4u) { p.z += wide; p.x += u * wide; vN = vec3(0.0, 0.0, 1.0); uv = vec2(p.x, -p.y); }
     else if (dir == 5u) { p.x += (1.0 - u) * wide; vN = vec3(0.0, 0.0, -1.0); uv = vec2(-p.x, -p.y); }
+    else if (ao != ${CUTOUT.diagonal}u) {
+      // a panel through the middle of its block, whole, one half of it or its post alone, turns its front to the eye
+      vec2 to = uEye.xz - p.xz - 0.5;
+      if (dir == 6u ? to.y < 0.0 : to.x > 0.0) u = 1.0 - u;
+      float w = ao == ${CUTOUT.high}u ? 0.5 + 0.5 * u : ao == ${CUTOUT.low}u ? 0.5 * u : ao == ${CUTOUT.post}u ? 0.375 + 0.25 * u : u;
+      if (dir == 6u) { p.xz += vec2(w, 0.5); vN = vec3(0.0, 0.0, to.y < 0.0 ? -1.0 : 1.0); }
+      else { p.xz += vec2(0.5, w); vN = vec3(to.x < 0.0 ? -1.0 : 1.0, 0.0, 0.0); }
+      uv = vec2(w, -p.y); }
     else {
       // a cut-out turns its front to the eye
       vec2 to = uEye.xz - p.xz - 0.5;
@@ -123,7 +138,8 @@ void main() {
       p.xz += dir == 6u ? vec2(0.1 + 0.8 * u) : vec2(0.1 + 0.8 * u, 0.9 - 0.8 * u); vN = vec3(0.0, 1.0, 0.0); uv = vec2(u, -p.y); }
   }
   vLit = vec2(AO[(ao >> (k * 2u)) & 3u], SKY[(sky >> (k * 2u)) & 3u]);
-  vLayer = b & 127u; vFlags = b >> 29u; vUV = uv;
+  if (dir > 5u) vLit.x = 1.0;
+  vLayer = b & 127u; vFlags = b >> 28u; vUV = uv;
 #ifdef WATER
   if (vN.y > 0.5 || v > 0.5) p.y -= 0.12;
 #endif
@@ -143,7 +159,7 @@ precision highp float; precision highp int; precision mediump sampler2DArray;
 in vec3 vWorld; in vec2 vUV; in vec2 vLit; flat in vec3 vN; flat in uint vLayer; flat in uint vFlags;
 uniform sampler2DArray uTex;
 #ifdef HOLES
-uniform vec3 uSubject; uniform float uCut;
+uniform vec3 uSubject; uniform float uCut; uniform bool uOpen;
 #endif
 out vec4 o;
 #ifdef PLAIN
@@ -155,13 +171,16 @@ float hash(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.
 bool among(uvec4 set) { return ((set[vLayer >> 5u] >> (vLayer & 31u)) & 1u) == 1u; }
 void main() {
 #if defined(HOLES) || !defined(PLAIN)
-  vec3 block = floor(vWorld - vN * 0.5);
+  vec3 block = floor(vWorld - vN * 0.25);
 #endif
 #ifdef HOLES
-  // whole blocks of a tree between the camera and what it looks at are left out, and only a tree's
-  if (uCut > 0.0 && (vFlags & 4u) != 0u) {
+  // Whole blocks of a tree between the camera and what it looks at are left out; those of a build
+  // only where one hides that (uOpen). What the subject stands on stays.
+  if (uCut > 0.0 && (vFlags & (uOpen ? 9u : 8u)) != 0u && block.y + 1.5 > uSubject.y) {
     vec3 c = block + 0.5 - uEye, l = uSubject - uEye;
     float t = clamp(dot(c, l) / dot(l, l), 0.0, 1.0);
+    // and all of a build that is over that line, so that no part of it is left in the air
+    if ((vFlags & 1u) != 0u) { t = clamp(dot(c.xz, l.xz) / max(dot(l.xz, l.xz), 0.01), 0.0, 1.0); c.y = min(c.y, l.y * t); }
     if (distance(c, l * t) < uCut * (0.75 + 0.6 * t) || dot(c, c) < 16.0) discard;
   }
 #endif
@@ -184,8 +203,8 @@ void main() {
 #endif
 #ifdef HOLES
   // far leaves are closed, dark where their holes are: sky through a wood's many small holes would glitter
-  if (tex.a < 0.5) { if (vLayer != ${layer("leaves")}u || !closed) discard; tex.rgb *= 0.55; }
-  float own = 0.0;
+  if (tex.a < 0.5 && among(${HOLED})) { if (!among(${LEAVES}) || !closed) discard; tex.rgb *= 0.55; }
+  float own = among(${HOLED}) ? 0.0 : 1.0 - tex.a;
 #else
   float own = 1.0 - tex.a;
 #endif
@@ -201,9 +220,9 @@ void main() {
 #endif
   vec3 c = mix(alb * light, alb * 1.2, own);
   // a column that changed a moment ago glows
-  if ((vFlags & 1u) != 0u) c = mix(c, alb * 1.15 + 0.22, 0.6);
+  if ((vFlags & 2u) != 0u) c = mix(c, alb * 1.15 + 0.22, 0.6);
   // one that differs from the fork's source is outlined
-  if ((vFlags & 2u) != 0u) {
+  if ((vFlags & 4u) != 0u) {
     vec2 g = fract(vUV); float e = min(min(g.x, 1.0 - g.x), min(g.y, 1.0 - g.y));
     c = mix(c, vec3(1.0, 0.93, 0.55), (1.0 - smoothstep(0.06, 0.16, e)) * 0.95 + 0.12);
   }
@@ -651,11 +670,11 @@ export class McGl {
     // The sections the camera sees, the nearest first: what they hide is then not shaded.
     const away = (s: McSection) => Math.hypot((s.min[0] + s.max[0]) / 2 - cam.eye[0], (s.min[2] + s.max[2]) / 2 - cam.eye[2]);
     const seen = g.sections.filter((s) => s.section.faces.length > 0 && inView(vp, s.section.min, s.section.max)).sort((a, b) => away(a.section) - away(b.section));
-    const faces = (p: Program, first: (s: McSection) => number, count: (s: McSection) => number) => {
+    const faces = (p: Program, first: (s: McSection) => number, count: (s: McSection) => number, among = seen) => {
       gl.uniform1f(p.u["uStep"]!, d.scene.step);
       gl.uniform1i(p.u["uFaces"]!, 0);
       gl.bindVertexArray(this.faceVao);
-      for (const s of seen) {
+      for (const s of among) {
         const n = count(s.section);
         if (n === 0) continue;
         gl.bindTexture(gl.TEXTURE_2D, s.tex);
@@ -671,8 +690,22 @@ export class McGl {
     gl.enable(gl.CULL_FACE);
     const solid = d.plain ? this.plainSolid : this.solid;
     const holes = d.plain ? this.plainHoles : this.holes;
+    const cut = (p: Program) => {
+      gl.uniform3fv(p.u["uSubject"]!, cam.subject);
+      gl.uniform1f(p.u["uCut"]!, cam.cut);
+      gl.uniform1i(p.u["uOpen"]!, cam.open ? 1 : 0);
+    };
+    const [cutOpen, whole] = [true, false].map((open) => seen.filter((s) => (cam.open && inTheWay(cam, s.section)) === open)) as [typeof seen, typeof seen];
+    if (cutOpen.length > 0) {
+      // a build is in the way: it is drawn cut open, and the back of its far walls shows
+      gl.disable(gl.CULL_FACE);
+      lit(holes);
+      cut(holes);
+      faces(holes, () => 0, (s) => s.solid, cutOpen);
+      gl.enable(gl.CULL_FACE);
+    }
     lit(solid);
-    faces(solid, () => 0, (s) => s.solid);
+    faces(solid, () => 0, (s) => s.solid, whole);
 
     lit(this.box);
     gl.bindVertexArray(this.figVao);
@@ -683,8 +716,7 @@ export class McGl {
     // through the holes in a near tree's leaves its far side shows; with less detail they have none
     if (!d.plain) gl.disable(gl.CULL_FACE);
     lit(holes);
-    gl.uniform3fv(holes.u["uSubject"]!, cam.subject);
-    gl.uniform1f(holes.u["uCut"]!, cam.cut);
+    cut(holes);
     faces(holes, (s) => s.solid, (s) => s.cut);
     gl.disable(gl.CULL_FACE);
 

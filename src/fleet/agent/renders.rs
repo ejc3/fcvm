@@ -1217,6 +1217,7 @@ mod tests {
             minecraft: None,
             renders: Some(cfg),
             ipv4_front: None,
+            machine: None,
         };
         let (coord, agent_side) = tokio::io::duplex(1 << 16);
         let (agent_in, agent_out) = tokio::io::split(agent_side);

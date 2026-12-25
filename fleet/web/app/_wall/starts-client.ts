@@ -24,6 +24,7 @@ import {
   type StreamFrame,
   type StartsHudSnapshot,
   type StartsSubMode,
+  UNSTATED_SCENE_COUNT,
 } from "../../core/index.ts";
 
 /** Derive the `/starts/v1` WebSocket URL from either a `/starts/v1` or `/live` URL pathname. */
@@ -74,6 +75,14 @@ interface Conn {
   entry: Entry;
   url: string;
   clock: Clock;
+  /** How many scenes this socket's host has said it draws. */
+  scenes: number;
+  /** Whether it has answered a sync, so `scenes` is its own word. */
+  answered: boolean;
+  /** A scene the viewer had, to ask this host for once it says it draws it. */
+  askScene: number | null;
+  /** The latest keyframe the hold kept off the board while `askScene` waited, to take after all. */
+  heldKeyframe: Extract<StreamFrame, { kind: "keyframe" }> | null;
   opened: boolean;
   ended: boolean;
   openTimer: ReturnType<typeof setTimeout> | null;
@@ -149,6 +158,7 @@ export class StartsClient {
   private clock: Clock = { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY };
   /** The host the last serving socket was on, to tell a reconnect from a move. */
   private lastHost: string | null = null;
+  private boardHost: string | null = null;
 
   rttMs: number | null = null;
   connected = false;
@@ -333,6 +343,9 @@ export class StartsClient {
     this.state.connected = false;
   }
 
+  /** The name of the host the board comes from: on a move, the old one until the new one's board is drawn. */
+  servingHost = (): string | null => this.boardHost;
+
   subscribeHud = (cb: () => void): (() => void) => {
     this.hudListeners.add(cb);
     return () => this.hudListeners.delete(cb);
@@ -341,6 +354,8 @@ export class StartsClient {
   getHud = (): StartsHudSnapshot => this.hudCache;
 
   emitHud(): void {
+    // A socket yet to send a keyframe, or whose board is held for its answer, has drawn nothing.
+    if (this.serving && !this.serving.pendingAdopt && this.state.holdIdentity === null) this.boardHost = this.serving.entry.host;
     this.hudCache = buildHudSnapshot(this.state);
     for (const cb of this.hudListeners) cb();
   }
@@ -416,6 +431,10 @@ export class StartsClient {
       entry,
       url,
       clock: { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY },
+      scenes: UNSTATED_SCENE_COUNT,
+      answered: false,
+      askScene: null,
+      heldKeyframe: null,
       opened: false,
       ended: false,
       openTimer: null,
@@ -502,8 +521,13 @@ export class StartsClient {
       const msg = JSON.parse(data) as Record<string, unknown>;
       if (msg["type"] === "sync_reply") {
         if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        conn.answered = true;
+        if (typeof msg["scenes"] === "number") conn.scenes = msg["scenes"];
         conn.beatScenes = Array.isArray(msg["beat_scenes"]) ? msg["beat_scenes"].map(Number) : BEAT_SCENES_UNSAID;
-        if (conn === this.serving) this.takeBeatScenes(conn.beatScenes);
+        if (conn === this.serving) {
+          this.takeBeatScenes(conn.beatScenes);
+          this.offerScenes(conn);
+        }
         this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
       } else if (msg["type"] === "audit") {
         conn.auditAsked.get(Number(msg["sec"]))?.(typeof msg["grant"] === "string" ? msg["grant"] : null);
@@ -511,6 +535,37 @@ export class StartsClient {
     } catch {
       // ignore malformed text frame
     }
+  }
+
+  /** Offer the serving host's scenes, and ask it for the one held back until it said. */
+  private offerScenes(conn: Conn): void {
+    const wanted = conn.askScene;
+    const kept = conn.heldKeyframe;
+    conn.askScene = null;
+    conn.heldKeyframe = null;
+    if (wanted !== null) {
+      if (wanted < conn.scenes) this.sendScene(wanted);
+      else if (kept !== null) this.takeHostsScene(kept);
+    }
+    if (this.state.sceneCount === conn.scenes) return;
+    this.state.sceneCount = conn.scenes;
+    this.emitHud();
+  }
+
+  /**
+   * The host has said it does not draw the viewer's scene: the page takes the host's. A host sends
+   * a keyframe at subscribe, before it answers anything, and may send no other, so `kept` is drawn
+   * now, unless the viewer's mode is still on its way, which the hold then waits for.
+   */
+  private takeHostsScene(kept: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const held = this.state.holdIdentity;
+    if (held !== null && kept.mode !== held.mode) {
+      this.state.holdIdentity = { mode: held.mode, sceneId: kept.sceneId };
+      return;
+    }
+    this.state.holdIdentity = null;
+    ingestStreamFrame(this.state, kept);
+    this.emitHud();
   }
 
   // ---- the socket that serves, opened when none does ---------------------------
@@ -534,6 +589,7 @@ export class StartsClient {
       this.cancelAttempt();
       this.connected = true;
       this.state.connected = true;
+      this.state.sceneCount = conn.scenes;
       const moved = this.lastHost !== null && this.lastHost !== entry.host;
       if (this.hasConnectedOnce) markStartsReconnect(this.state);
       this.hasConnectedOnce = true;
@@ -584,8 +640,9 @@ export class StartsClient {
           this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
-          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(this.choices(), frame);
+          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(conn, this.choices(), frame);
         }
+        if (conn.askScene !== null && frame.kind === "keyframe") conn.heldKeyframe = frame;
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
         if (frame.kind === "summary" || frame.kind === "keyframe" || frame.kind === "gap") {
@@ -754,19 +811,30 @@ export class StartsClient {
    * What the viewer chose is the page's, not the host's: tell the serving socket's host where its
    * first keyframe differs, and hold the board until it answers in that mode and scene.
    */
-  private carryChoices(prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+  private carryChoices(conn: Conn, prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
     if (!prev.shown) return;
     // The switches go first: the hold below ends at the keyframe in the chosen mode and scene, and
     // by then the host has taken them.
     if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
     if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
-    if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
-    if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
-      this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
+    // A host that has said it does not draw the viewer's scene keeps its own.
+    const undrawn = conn.answered && prev.sceneId >= conn.scenes;
+    const sceneId = undrawn ? first.sceneId : prev.sceneId;
+    if (first.sceneId !== sceneId) {
+      // A scene not every host draws waits for this one to say it does.
+      if (sceneId < conn.scenes) this.sendScene(sceneId);
+      else {
+        conn.askScene = sceneId;
+        conn.heldKeyframe = first;
+      }
+    }
+    if (first.mode !== prev.mode || first.sceneId !== sceneId) {
+      this.state.holdIdentity = { mode: prev.mode, sceneId };
       if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
       this.adoptTimer = setTimeout(() => {
         this.adoptTimer = null;
         this.state.holdIdentity = null;
+        this.emitHud();
       }, this.timings.adoptDeadlineMs);
     }
   }
@@ -793,11 +861,12 @@ export class StartsClient {
     this.state.connected = true;
     markStartsReconnect(this.state);
     rebaseStartsClock(this.state);
+    this.state.sceneCount = conn.scenes;
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
     this.takeBeatScenes(conn.beatScenes ?? BEAT_SCENES_UNSAID);
     this.askForBeat();
-    this.carryChoices(prev, first);
+    this.carryChoices(conn, prev, first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);
     this.emitHud();

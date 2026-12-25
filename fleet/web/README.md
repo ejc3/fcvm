@@ -137,6 +137,17 @@ unless named elsewhere.
 
 **Wall** (the default). Described in detail under "How the wall works" below.
 
+**The machine line.** Every view says what it runs on and how busy that is: "g4dn.metal: 96 CPUs,
+384 GiB, 8 Tesla T4 GPUs" and the CPU use now, under the top row (on the wall, under its caption).
+It opens a panel with memory, network, load, GPU use and the kernel, one block per machine;
+Starts has the panel open in its right column on a wide screen (`core/machine.ts`,
+`app/_wall/Machine.tsx`). Nothing is drawn until the fleet says what the machine is. The mock makes
+up its machines (`mock/machine.ts`, one report every `FLEET_MOCK_MACHINE_MS`); Starts shows the
+line only on the fleet path (`FLEET_MOCK_HOST=127.0.0.2`), as `playwright.machine.config.ts` runs it.
+While a GPU host serves Starts in place of the Starts machine, the page says so under that line and
+beside the rate (`core/starts-notice.ts`, `app/_wall/StartsNotice.tsx`); the mock takes the state
+for it in `POST /mock/starts-hosts`.
+
 **Explainer cards.** The first time a visitor opens a mode, a card over the demo says what is
 running there, what to try and what is notable (`core/explainer.ts`, `app/_wall/Explainer.tsx`).
 Close or Escape dismisses it, and "About this demo" opens it again. That control is an icon after
@@ -171,8 +182,9 @@ from 170 the image is refused).
 **Minecraft** (PROTOCOL.md, "Minecraft mode"; `docs/fleet/minecraft.md`). Each tile opens its
 own WebSocket to the server's view socket, sends the page's direct token first, and draws the
 world in 3D on one WebGL2 canvas under the tiles (`core/minecraft-scene.ts`,
-`core/minecraft3d.ts`, `app/_wall/minecraft-stage.ts`): textured blocks (drawn in code by
-`core/minecraft-textures.ts`, no asset of the game), each player a figure with its name. Without
+`core/minecraft3d.ts`, `app/_wall/minecraft-stage.ts`): the blocks each column holds, asked
+for in the first message (`core/minecraft-blocks.ts`; a server from before them is drawn from its
+top blocks), with textures drawn in code by `core/minecraft-textures.ts` (no asset of the game), each player a figure with its name. Without
 WebGL2 it draws the map from above and says so. A tile shows its slot, ticks per second,
 "Up in X.XX s" and, for a copy, "Forked from mc-N in X.XX s". Reset, Fork and Take over sit on
 each tile; "Join" in the top row has the Java Edition version and a server's address. Take
@@ -183,8 +195,8 @@ and names every server in `minecraft.field`, and the page draws the field: every
 cell, six of them in 3D tiles (`FIELD_TILES`, `core/minecraft-field.ts`). Mock:
 `FLEET_MOCK_MINECRAFT=<n>` with `FLEET_MOCK_MINECRAFT_PORT`; `POST /mock/minecraft
 {"servers": 512, "per_host": 512}` runs that many in place of the ones there,
-`{"status_off": true}` stops the hosts' status rows, and `{"failed": [5]}` has them say server
-5 failed.
+`{"status_off": true}` stops the hosts' status rows, `{"failed": [5]}` has them say server
+5 failed, and `{"blocks_off": true}` makes them servers from before blocks were sent.
 
 **Potato** (PROTOCOL.md, "Potato mode"; ARCHITECTURE.md, "Potato mode"). A ring of CPU-only
 player VMs, each in its colour, bright while awake, dim while asleep and with a bar while it

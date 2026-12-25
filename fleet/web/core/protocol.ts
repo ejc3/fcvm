@@ -574,6 +574,45 @@ export interface MinecraftStatusMsg {
   mem_used_mib: number | null;
 }
 
+/** One mode's running VMs on a host; null for pages and Starts mode, which the state does not count. */
+export interface MachineModeVms {
+  mode: string;
+  vms: number | null;
+}
+
+/** A host's latest reading; `at` is the coordinator's clock when it came. */
+export interface MachineReading {
+  at: number;
+  cpu_pct: number | null;
+  mem_used_mib: number | null;
+  load1: number | null;
+  net_rx_bps: number | null;
+  net_tx_bps: number | null;
+  gpu_pct: number | null;
+}
+
+/** A host the fleet runs on (PROTOCOL.md, "Machine reports"). `key` names no machine. */
+export interface MachineHost {
+  key: string;
+  modes: MachineModeVms[];
+  instance_type: string | null;
+  cpu_model: string | null;
+  cpus: number | null;
+  mem_total_mib: number | null;
+  arch: string | null;
+  gpus: number | null;
+  gpu_name: string | null;
+  kernel: string | null;
+  /** Null once the host's last report is over 20 s old. */
+  reading: MachineReading | null;
+}
+
+export interface MachinesMsg {
+  type: "machines";
+  at: number;
+  hosts: MachineHost[];
+}
+
 /**
  * Potato mode (PROTOCOL.md, "Potato mode"; fleet/core/src/potato.rs, `PotatoView`): a ladder of
  * rings of CPU-only player VMs passing a ball. Absent until a host has run players.
@@ -747,9 +786,20 @@ export interface StartsEndpoint {
 /** One host that serves the Starts board: a host of its own (`starts`) or one of the wall's GPU hosts. */
 export interface StartsHost {
   host: string;
+  /** The host's `key` in a `machines` message; absent from an older coordinator. */
+  key?: string;
   kind: "starts" | "gpu";
   url: string | null;
   v4_url: string | null;
+  /** The starts a second its demo is set to; null from a host that does not report it. */
+  rate: number | null;
+}
+
+/** How far the Starts machine on its way has got. */
+export interface StartsBoot {
+  since: number;
+  /** `instance_pending`, `booted` or `agent_connected`. */
+  step: string;
 }
 
 /**
@@ -873,7 +923,7 @@ export interface FleetState {
   tiles: Tile[];
   /** Width over height of the whole image. */
   image_aspect: number;
-  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power; starts_class: boolean };
+  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power; starts_class: boolean; starts_shortage: { since: number } | null; starts_boot: StartsBoot | null; starts_machine_rate: number | null };
   borrow: Borrow | null;
   counters: Counters | null;
   failures: FleetFailure[];
@@ -1033,7 +1083,7 @@ export interface PauseMsg {
   type: "pause";
 }
 
-export type ServerMsg = SnapshotMsg | PatchMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
+export type ServerMsg = SnapshotMsg | PatchMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg | MachinesMsg;
 
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
@@ -1897,6 +1947,9 @@ const STATE_PARTS: StateParts = {
       power: parsePower(fleet["power"]),
       // Whether the coordinator has a Starts host class; a coordinator that predates the field has none to report.
       starts_class: fleet["starts_class"] === true,
+      starts_shortage: isObj(fleet["starts_shortage"]) ? { since: num(fleet["starts_shortage"], "since", "fleet.starts_shortage") } : null,
+      starts_boot: isObj(fleet["starts_boot"]) ? { since: num(fleet["starts_boot"], "since", "fleet.starts_boot"), step: str(fleet["starts_boot"], "step", "fleet.starts_boot") } : null,
+      starts_machine_rate: typeof fleet["starts_machine_rate"] === "number" ? fleet["starts_machine_rate"] : null,
     };
   },
   borrow: (o) =>
@@ -2064,7 +2117,43 @@ function parseStartsHost(v: unknown, i: number): StartsHost {
   if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
   const kind = str(v, "kind", where);
   if (kind !== "starts" && kind !== "gpu") throw new ProtocolError(`${where}.kind is ${kind}`);
-  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where) };
+  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where), ...(typeof v["key"] === "string" ? { key: v["key"] } : {}), rate: typeof v["rate"] === "number" ? v["rate"] : null };
+}
+
+function parseMachineHost(v: unknown, i: number): MachineHost {
+  const where = `machines.hosts[${i}]`;
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  const r = v["reading"];
+  let reading: MachineReading | null = null;
+  if (isObj(r)) {
+    const w = `${where}.reading`;
+    reading = {
+      at: num(r, "at", w),
+      cpu_pct: numOrNull(r, "cpu_pct", w),
+      mem_used_mib: numOrNull(r, "mem_used_mib", w),
+      load1: numOrNull(r, "load1", w),
+      net_rx_bps: numOrNull(r, "net_rx_bps", w),
+      net_tx_bps: numOrNull(r, "net_tx_bps", w),
+      gpu_pct: numOrNull(r, "gpu_pct", w),
+    };
+  }
+  return {
+    key: str(v, "key", where),
+    modes: arr(v, "modes", where).map((m, j) => {
+      const w = `${where}.modes[${j}]`;
+      if (!isObj(m)) throw new ProtocolError(`${w} is not an object`);
+      return { mode: str(m, "mode", w), vms: numOrNull(m, "vms", w) };
+    }),
+    instance_type: strOrNull(v, "instance_type", where),
+    cpu_model: strOrNull(v, "cpu_model", where),
+    cpus: numOrNull(v, "cpus", where),
+    mem_total_mib: numOrNull(v, "mem_total_mib", where),
+    arch: strOrNull(v, "arch", where),
+    gpus: numOrNull(v, "gpus", where),
+    gpu_name: strOrNull(v, "gpu_name", where),
+    kernel: strOrNull(v, "kernel", where),
+    reading,
+  };
 }
 
 function parseClaim(v: Obj): Claim {
@@ -2165,6 +2254,12 @@ export function readServerMsg(text: string): Exclude<ServerMsg, SnapshotMsg> | R
     }
     case "error":
       return { type: "error", reason: typeof v["reason"] === "string" ? v["reason"] : "" };
+    case "machines":
+      return {
+        type: "machines",
+        at: num(v, "at", "machines"),
+        hosts: arr(v, "hosts", "machines").map(parseMachineHost),
+      };
     case "minecraft_status":
       return {
         type: "minecraft_status",

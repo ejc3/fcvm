@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { FIGURE_LAYER, FIGURE_PARTS, layer, LAYERS, MATERIAL_FACES, TEX, TEX_LEVELS, textureLevels } from "../minecraft-textures.ts";
-import { MATERIAL_COLORS, MATERIALS } from "../minecraft.ts";
+import { FIGURE_LAYER, FIGURE_PARTS, layer, LAYERS, BLOCK_FACES, TEX, TEX_LEVELS, textureLevels } from "../minecraft-textures.ts";
+import { BLOCKS, MATERIAL_COLORS, MATERIALS } from "../minecraft.ts";
 
 const levels = textureLevels();
 /** The mean colour of a layer at full size, over the pixels that are there. */
@@ -22,10 +22,10 @@ const share = (level: number, l: number, size: number, f: (a: number) => boolean
 };
 
 describe("the block textures", () => {
-  it("name a drawn layer for the top, the side and the underside of every material the tile can send", () => {
-    expect(Object.keys(MATERIAL_FACES).sort()).toEqual([...MATERIALS].sort());
-    for (const m of MATERIALS) {
-      const f = MATERIAL_FACES[m];
+  it("name a drawn layer for the top, the side and the underside of every block the tile can send", () => {
+    expect(Object.keys(BLOCK_FACES).sort()).toEqual([...BLOCKS].sort());
+    for (const m of BLOCKS) {
+      const f = BLOCK_FACES[m];
       for (const name of [f.top, f.side, f.bottom, ...(f.kinds ?? [])]) expect(LAYERS, `${m}: ${name}`).toContain(name);
       if (f.shape === "cross") expect(f.kinds?.length, m).toBeGreaterThan(0);
     }
@@ -35,7 +35,7 @@ describe("the block textures", () => {
   });
 
   it("have no layer nothing uses", () => {
-    const used = new Set(MATERIALS.flatMap((m) => [MATERIAL_FACES[m].top, MATERIAL_FACES[m].side, MATERIAL_FACES[m].bottom, ...(MATERIAL_FACES[m].kinds ?? [])]));
+    const used = new Set(BLOCKS.flatMap((m) => [BLOCK_FACES[m].top, BLOCK_FACES[m].side, BLOCK_FACES[m].bottom, ...(BLOCK_FACES[m].kinds ?? [])]));
     const figures = LAYERS.slice(FIGURE_LAYER, FIGURE_LAYER + FIGURE_PARTS.length * 3);
     expect(figures).toEqual(FIGURE_PARTS.flatMap((p) => [`${p}_front`, `${p}_side`, `${p}_top`]));
     expect(LAYERS.filter((l) => !used.has(l) && !figures.includes(l))).toEqual([]);
@@ -43,20 +43,20 @@ describe("the block textures", () => {
 
   it("differ between top, side and underside where a block's do", () => {
     for (const m of ["grass", "snow", "path", "mushroom"] as const) {
-      const f = MATERIAL_FACES[m];
+      const f = BLOCK_FACES[m];
       expect(new Set([f.top, f.side, f.bottom]).size, m).toBe(3);
       expect(f.bottom).toBe("dirt");
     }
-    expect(MATERIAL_FACES.wood.top).not.toBe(MATERIAL_FACES.wood.side);
+    expect(BLOCK_FACES.wood.top).not.toBe(BLOCK_FACES.wood.side);
     // podzol and mycelium are ground, not plants
-    expect(MATERIAL_FACES.mushroom.shape).toBe("cube");
+    expect(BLOCK_FACES.mushroom.shape).toBe("cube");
   });
 
   it("look like the material's own colour on the maps, so a cell of the field and its 3D tile agree", () => {
     MATERIALS.forEach((m, i) => {
       if (m === "glass" || m === "flower") return; // a pane's frame and a flower's head say nothing of its colour
       const v = Number.parseInt(MATERIAL_COLORS[i]!.slice(1), 16);
-      const c = mean(layer(MATERIAL_FACES[m].top));
+      const c = mean(layer(BLOCK_FACES[m].top));
       const off = Math.hypot(c[0] - ((v >> 16) & 255), c[1] - ((v >> 8) & 255), c[2] - (v & 255));
       expect(off, `${m}: ${c.map(Math.round).join()} for ${MATERIAL_COLORS[i]}`).toBeLessThan(75);
     });
