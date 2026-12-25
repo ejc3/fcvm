@@ -69,8 +69,10 @@ export function marksOf(cells: Uint8Array, start: Uint8Array, remap: Uint8Array 
     const raw = cells[2 * k]!;
     if (raw === start[2 * k] && cells[2 * k + 1] === start[2 * k + 1]) continue;
     count++;
-    // higher than it was, or ground replaced at its own height (a path, a farm), or a bot's wool
-    const put = cells[2 * k + 1]! >= start[2 * k + 1]! || DYES.has(remap ? remap[raw]! : raw);
+    // higher than it was, or ground replaced at its own height (a path, a farm), or a bot's wool.
+    // A column the start had not loaded (nothing, at no height) has nothing to be higher than.
+    const known = start[2 * k] !== 0 || start[2 * k + 1] !== 0;
+    const put = (known && cells[2 * k + 1]! >= start[2 * k + 1]!) || DYES.has(remap ? remap[raw]! : raw);
     if (put) built++;
     of[k] = put ? BUILT : CHANGED;
   }

@@ -59,6 +59,16 @@ describe("what a server changed", () => {
     expect([m.of[90 * SIDE + 80], m.of[50 * SIDE + 50], m.of[8000]]).toEqual([BUILT, BUILT, CHANGED]);
   });
 
+  it("does not count a column the starting world had not loaded as built, only a bot's dye there", () => {
+    const from = start();
+    from.fill(0, 0, 2 * 100);
+    const cells = start();
+    cells[2 * 3] = M["red"]!;
+    const m = marksOf(cells, from, null);
+    expect([m.count, m.built]).toEqual([100, 1]);
+    expect([m.of[3], m.of[4]]).toEqual([BUILT, CHANGED]);
+  });
+
   it("is what the picture is cut to, close and in its middle", () => {
     const m = marksOf(wall(start(), "red", 80, 90, 6), start(), null);
     const w = focusOf(m, SIDE, SIDE, 1);
