@@ -1,7 +1,9 @@
 // Minecraft mode with a field: what a cell's picture shows of its server's world. Every server
 // starts from one snapshot, so from above the worlds are one landscape, and what makes a server
 // itself is what its bots built. The starting world is what most worlds agree on; a picture is
-// cut to where its world departs from that, with the bots' blocks bright over a dimmed ground.
+// cut to where its world departs from that, with what was built bright over a dimmed ground.
+// The bots build in natural materials, so what was built is told by how a column departs from
+// the start, not by what it is made of.
 // Pure.
 
 import { BOT_DYES, MATERIAL_COLORS, MATERIALS, shadeOf } from "./minecraft.ts";
@@ -18,9 +20,9 @@ const DIM = 0.5;
 
 /** What a column is, set against the starting world. */
 export const SAME = 0;
-/** Another block is on top, not of a bot's making: something was dug or grew. */
+/** The column is lower than it started: something was dug. */
 export const CHANGED = 1;
-/** One of the bots' blocks is on top. */
+/** Something was put there: the column is higher, or another block lies at its height, or it is a dyed one. */
 export const BUILT = 2;
 
 const DYES = new Set(BOT_DYES.map((d) => MATERIALS.indexOf(d)));
@@ -28,7 +30,7 @@ const BRIGHT = MATERIAL_COLORS.map((hex) => {
   const v = Number.parseInt(hex.slice(1), 16);
   const rgb = [(v >> 16) & 255, (v >> 8) & 255, v & 255];
   const k = 255 / Math.max(1, ...rgb);
-  // brought up to full light, and a little toward white, so the blue reads on a small dark cell
+  // brought up to full light, and a little toward white, so a dark block reads on a small dark cell
   return rgb.map((c) => Math.round(c * k * 0.85 + 255 * 0.15));
 });
 
@@ -67,9 +69,10 @@ export function marksOf(cells: Uint8Array, start: Uint8Array, remap: Uint8Array 
     const raw = cells[2 * k]!;
     if (raw === start[2 * k] && cells[2 * k + 1] === start[2 * k + 1]) continue;
     count++;
-    const dyed = DYES.has(remap ? remap[raw]! : raw);
-    if (dyed) built++;
-    of[k] = dyed ? BUILT : CHANGED;
+    // higher than it was, or ground replaced at its own height (a path, a farm), or a bot's wool
+    const put = cells[2 * k + 1]! >= start[2 * k + 1]! || DYES.has(remap ? remap[raw]! : raw);
+    if (put) built++;
+    of[k] = put ? BUILT : CHANGED;
   }
   return { of, count, built };
 }
@@ -139,7 +142,7 @@ export function focusOf(m: Marks, w: number, h: number, aspect: number): Window 
   return { ...best, x: middle(x0, x1, best.w, w), y: middle(y0, y1, best.h, h) };
 }
 
-/** Over a world's pixels as `shadeWorld` made them: the ground dimmed, what changed left as it is, and the bots' blocks in their bright colours. Nothing changed: nothing is dimmed. */
+/** Over a world's pixels as `shadeWorld` made them: the ground dimmed, what was dug left as it is, and what was built in its material's colour at full light. Nothing changed: nothing is dimmed. */
 export function accent(px: Uint8ClampedArray, m: Marks, cells: Uint8Array, remap: Uint8Array | null): void {
   if (m.count === 0) return;
   for (let k = 0; k < m.of.length; k++) {

@@ -8,6 +8,7 @@
 mod admit;
 mod blocks;
 mod bots;
+mod builder;
 mod drive;
 mod map;
 mod palette;
@@ -16,6 +17,7 @@ mod pumpkin;
 mod server;
 mod tile;
 mod tps;
+mod village;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

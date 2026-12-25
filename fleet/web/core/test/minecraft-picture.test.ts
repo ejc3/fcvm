@@ -39,14 +39,24 @@ describe("the starting world", () => {
 describe("what a server changed", () => {
   it("tells the bots' blocks from other changes, by the tile's own material table", () => {
     const cells = wall(start(), "red", 40, 60, 6);
-    cells[2 * 5000 + 1] = 129; // dug
+    cells[2 * 8000 + 1] = 129; // dug
     const m = marksOf(cells, start(), null);
     expect([m.count, m.built]).toEqual([7, 6]);
-    expect([m.of[60 * SIDE + 40], m.of[5000], m.of[0]]).toEqual([BUILT, CHANGED, SAME]);
+    expect([m.of[60 * SIDE + 40], m.of[8000], m.of[0]]).toEqual([BUILT, CHANGED, SAME]);
     // a tile that numbers red as 200
     const remap = new Uint8Array(256).map((_, i) => (i === 200 ? M["red"]! : i));
     const renamed = cells.map((v, i) => (i % 2 === 0 && v === M["red"] ? 200 : v));
     expect(marksOf(renamed, start(), remap).built).toBe(6);
+  });
+
+  it("counts a build of natural blocks as built, by how it departs from the start and not by its dye", () => {
+    // a cottage's roof, a farm and a path: no wool anywhere
+    const cells = wall(wall(start(), "planks", 80, 90, 5), "cobblestone", 80, 91, 5);
+    cells[2 * (50 * SIDE + 50)] = M["farmland"]!; // ground replaced, at its own height
+    cells[2 * 8000 + 1] = 129; // dug
+    const m = marksOf(cells, start(), null);
+    expect([m.count, m.built]).toEqual([12, 11]);
+    expect([m.of[90 * SIDE + 80], m.of[50 * SIDE + 50], m.of[8000]]).toEqual([BUILT, BUILT, CHANGED]);
   });
 
   it("is what the picture is cut to, close and in its middle", () => {
@@ -62,6 +72,13 @@ describe("what a server changed", () => {
     // against the map's edge it stays on the map
     const edge = focusOf(marksOf(wall(start(), "red", 122, 0, 6), start(), null), SIDE, SIDE, 1);
     expect([edge.x + edge.w, edge.y]).toEqual([SIDE, 0]);
+  });
+
+  it("is cut to a village of natural builds, not to a lone block of wool", () => {
+    let cells = wall(start(), "red", 10, 10, 1);
+    for (let z = 90; z < 95; z++) cells = wall(cells, "brick", 80, z, 5);
+    const w = focusOf(marksOf(cells, start(), null), SIDE, SIDE, 1);
+    expect(holds(w, 80, 90) && holds(w, 84, 94)).toBe(true);
   });
 
   it("shows where most was built when that is spread over the map, and never from so far off that a wall is a dot", () => {
@@ -91,7 +108,7 @@ describe("what a server changed", () => {
   });
 
   it("is brighter than the ground it stands on", () => {
-    for (const dye of ["red", "blue", "purple"]) {
+    for (const dye of ["red", "blue", "purple", "planks", "cobblestone", "brick", "wood", "stone", "gravel"]) {
       const cells = wall(start(), dye, 80, 90, 6);
       const world: McWorld = { region: { x0: 0, z0: 0, w: SIDE, h: SIDE }, cells, seq: 1, ground: null };
       const plain = shadeWorld(world, null);

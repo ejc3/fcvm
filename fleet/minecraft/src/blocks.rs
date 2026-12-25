@@ -528,8 +528,8 @@ pub mod tests {
         }
     }
 
-    /// Column (x, z) of a `map`'s `blocks`, as names and lengths.
-    fn read(blocks: &str, x: usize, z: usize) -> Vec<(String, u8)> {
+    /// The runs of each of the `columns` columns in a `map`'s `blocks`.
+    pub fn decode(blocks: &str, columns: usize) -> Vec<Vec<u8>> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(blocks)
             .unwrap();
@@ -549,9 +549,14 @@ pub mod tests {
         let table: Vec<Vec<u8>> = (0..n())
             .map(|_| (0..n() * 2).map(|_| n() as u8).collect())
             .collect();
-        let columns: Vec<usize> = (0..REGION.len()).map(|_| n()).collect();
+        let columns: Vec<usize> = (0..columns).map(|_| n()).collect();
         assert_eq!(at, raw.len(), "nothing left over");
-        said(&table[columns[z * 16 + x]])
+        columns.into_iter().map(|c| table[c].clone()).collect()
+    }
+
+    /// Column (x, z) of a `map`'s `blocks`, as names and lengths.
+    fn read(blocks: &str, x: usize, z: usize) -> Vec<(String, u8)> {
+        said(&decode(blocks, REGION.len())[z * 16 + x])
     }
 
     fn said(runs: &[u8]) -> Vec<(String, u8)> {

@@ -21,8 +21,9 @@ of a running server next to its source.
   changed. A fork's picture flies from its source to the tile taking the copy for as long as the
   fork runs, and the copy then outlines and counts the columns that differ from its source. A
   browser with no WebGL2 gets the map from above, and the tile says so ("The page in 3D" below).
-  Three bots walk about each world's dry land and build walls, the outlines of houses and
-  towers of their own colour. A tile is
+  Three bots walk about each world's dry land and build a village on it: cottages,
+  watchtowers, wells, fences, paths and farm plots, each marked with a little wool of its
+  bot's colour. A tile is
   labelled with its slot (`mc-3`), its ticks per second, and "Up in X.XX s": the time from the
   click that asked for a fresh server to the first chunk its bots received.
 - **The header.** Servers up, the server's name and version, the median and slowest time to
@@ -36,7 +37,7 @@ of a running server next to its source.
   the first change the page drew from it. When the borrow ends the server is reset.
 - **Fork.** "Fork" on a tile snapshots its running server and restores the copy into the tile
   next to it (the next one on the same host that is running and not lent), so both worlds hold
-  the same towers and then diverge. The target tile shows "Forked from mc-2 in X.XX s": the
+  the same buildings and then diverge. The target tile shows "Forked from mc-2 in X.XX s": the
   click to the copy's first chunk, split into the snapshot and the restore.
 - **Join.** People who own Minecraft Java Edition can join any tile's server at its address
   (`mc-3.<zone>`, port 25565, version 26.3) and build next to the bots.
@@ -80,14 +81,28 @@ fcvm's lockfile.
   the swing bug in the issue and the particles bug in
   [a comment](https://github.com/azalea-rs/azalea/issues/404#issuecomment-6841991366); once
   upstream fixes both, the pin moves back to azalea-rs/azalea. Three bots join over
-  the guest's loopback. A bot that nobody drives walks with azalea's pathfinder to a column of
-  dry land that has dry land all round it, and builds there in its wool (`plan.rs`): a wall of 4
-  to 7 columns, the outline of a house 4 or 5 columns a side with a gap for its door, or a tower,
-  each raised two blocks (a tower three). It walks to the place beside each column before it
-  raises it, and leaves out a column on water, on a tree, or off the level of the first. A bot's
-  targets and standing places are dry columns, and one that is in water swims or walks to the
-  nearest shore before anything else; a walk between two of them can cross water, and that is
-  how it leaves again. After a restore or a new scene a bot's first walk is at most 6 columns, so a
+  the guest's loopback. A bot that nobody drives takes a
+  job and carries it out block by block, or walks to a column of dry land that has dry land all
+  round it when there is none (`plan.rs`). A job is planned as data (`village.rs`): a cottage (a
+  cobblestone footing, plank walls between log corners, a door, glass windows, a stepped or flat
+  roof, a chimney), a watchtower, a well (blue ice for its water), a fence line, a path of gravel
+  or trodden earth, or a farm plot, in natural blocks. One or two blocks of each are the bot's
+  wool. A build takes dry ground that is level to within a block (a path and a farm take level
+  ground), stays two columns clear of water, trees and other builds, and is raised from the
+  ground up, each block against one that is there, from a column outside its footprint and
+  within reach, so no bot stands inside a wall. A block the server refuses is tried three times
+  and then left, and the job is gone over once more at its end. A site the bot cannot get to is
+  given up after three blocks in a row, and so is one the server has sent no chunk for. A site given up is passed over until nothing else is left to build. A tile
+  keeps at most 24 builds: past that, or with no room left, the oldest is taken down, the ground
+  it lay in (and any snow on it) put back, and another of its footprint built. A search for room
+  that found none is not repeated until the map or the builds change, and then no sooner than a
+  wait that doubles from 2 s to 60 s. A bot places or breaks at most one block per 2.3 s, which
+  keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
+  footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
+  bot's targets and standing places are dry columns, and one that is in water swims or walks to
+  the nearest shore before anything else. After a restore or a new scene a bot first builds something small of
+  its own within 24 columns (a full village may hold up to 6 more lots for these), or with no
+  room redoes a build near it that is not the next one due, and then takes its job up again, so a
   copy starts building, and differs from its source, within seconds. A restore keeps
   the bots connected: their connections to Pumpkin are loopback inside the guest, which fcvm's
   restore keeps (it retires only sockets whose peer is outside the guest). When the agent posts
@@ -511,7 +526,7 @@ while a flash runs.
 3. The view socket needs a direct token valid under the scene's keys, as a renderer's frames do.
 4. A fork never stops or restarts its source: the source's server keeps its players and its
    world, and its game time keeps increasing across the fork.
-5. A fork's copy holds the source's world at the snapshot: a tower built before the fork is on
+5. A fork's copy holds the source's world at the snapshot: a cottage built before the fork is on
    both.
 6. A reset or a returned borrow restores the gold snapshot, never a fork.
 7. Pumpkin's configuration turns off telemetry, Bedrock, LAN discovery and plugins.
