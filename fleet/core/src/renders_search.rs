@@ -369,6 +369,13 @@ impl LimitSearch {
         self.mark = self.plain.then_some((now_ms, pressure_usec));
     }
 
+    /// The dwell starts from here: nothing of the drain is in it.
+    fn end_drain(&mut self) {
+        self.draining = false;
+        self.completed = 0;
+        (self.ran_ms, self.read_ms, self.waited_usec) = (0, 0, 0);
+    }
+
     /// The time since the mark is the dwell's.
     fn accumulate(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
         if let Some((at, was)) = self.mark {
@@ -487,7 +494,9 @@ impl LimitSearch {
             self.begin(now_ms, pressure_usec);
             return self.level;
         }
-        if self.plain && !self.draining {
+        // A drain's time counts only for what a failure in it reports: it is dropped when
+        // the drain ends.
+        if self.plain {
             self.accumulate(now_ms, pressure_usec);
         }
         if self.failed_at_level > 0 && self.phase != Phase::Baseline && self.level > 1 {
@@ -509,8 +518,7 @@ impl LimitSearch {
                 .is_some_and(|t| now_ms.saturating_sub(t) >= self.params.dwell_max_ms);
             if waited_out || self.failed_at_level > 0 || self.at_level.iter().any(|v| !v.is_empty())
             {
-                self.draining = false;
-                self.completed = 0;
+                self.end_drain();
                 self.mark = Some((now_ms, pressure_usec));
             }
             return self.level;
@@ -605,7 +613,9 @@ impl LimitSearch {
         self.changed_ms = Some(now_ms);
         self.mark = None;
         self.failed_at_level = 0;
-        self.draining = false;
+        if self.draining {
+            self.end_drain();
+        }
         self.epoch += 1;
         if self.phase == Phase::Baseline && !plain {
             if let Some(level) = self.return_to.take() {
