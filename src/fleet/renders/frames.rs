@@ -783,6 +783,7 @@ pub fn load_certificate(
 
 /// `fcvm fleet renders-frames`: the feed on standard input.
 pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
+    super::refuse_root()?;
     let input = tokio::io::BufReader::new(tokio::io::stdin());
     run(&args, input, |addrs| {
         // on standard output, which the module reads to know the socket serves

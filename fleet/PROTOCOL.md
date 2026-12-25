@@ -2171,7 +2171,8 @@ stops the module at its start with the file and the user named (`withheld` in th
 The images are under the module's run directory and the process is in the module's harness cgroup,
 so the module's reaper removes both however the module ends.
 
-Running as an unprivileged user (a renders host's agent runs as `ubuntu`): the agent writes the
+Pages mode runs as an unprivileged user (a renders host's agent runs as `ubuntu`), and the agent
+with `--renders`, `renders-bench` and `renders-frames` each refuse to start as root. The agent writes the
 certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (the unit's
 `RuntimeDirectory=`), mode 0600 as its user, which the frame process (the same user) reads. The
 IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the
