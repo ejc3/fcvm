@@ -1567,9 +1567,13 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
   test("an opened server stays open past its tile's turn", async ({ page }) => {
     test.slow();
     await openField(page, 512);
-    // the tile whose turn ends first (2 s from the page's start)
-    const n = (await fieldNow(page))!.shown[5]!;
-    await page.getByTestId(`mc-canvas-mc-${n}`).click();
+    // the tile whose turn ends first (2 s from the page's start), read and clicked in one step: a
+    // turn that ends between the two takes the tile off the wall
+    const n = await page.evaluate(() => {
+      const shown = window.__minecraft!.view().field!.shown[5]!;
+      document.querySelector<HTMLCanvasElement>(`[data-testid="mc-canvas-mc-${shown}"]`)!.click();
+      return shown;
+    });
     await expect(page.getByTestId("mc-close")).toBeVisible();
     // two whole turns later it is still the one view (a tile's turn is 12 s)
     await page.waitForTimeout(25_000);

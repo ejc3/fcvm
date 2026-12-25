@@ -149,9 +149,10 @@ describe("StartsClient and its own wish for the beat", () => {
     await blip(host, client, async () => {
       other = await watcher(client);
     });
-    await until(client, "the beat again", () => client.state.audioSyncActive);
+    // Frames the host sent before it heard the wish may still come, so its answer is what is awaited.
+    await until(client, "the wish at the host", () => chosen(host).length > 0);
     await later(client);
-    expect(client.state.audioSyncActive).toBe(true);
+    await until(client, "the beat again", () => client.state.audioSyncActive);
     expect(chosen(host)).toEqual(["audio_sync"]);
     other!.close();
   });
