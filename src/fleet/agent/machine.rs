@@ -36,7 +36,8 @@ fn cpu_count(stat: &str) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
-/// `MemTotal` and what is in use (`MemTotal` less `MemAvailable`) from `/proc/meminfo`, in MiB.
+/// `MemTotal` and what is in use (`MemTotal` less `MemAvailable` and the free huge pages, which
+/// are not counted as available) from `/proc/meminfo`, in MiB.
 pub(crate) fn mem_mib(meminfo: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| {
         meminfo.lines().find_map(|l| {
@@ -48,7 +49,11 @@ pub(crate) fn mem_mib(meminfo: &str) -> Option<(u64, u64)> {
         })
     };
     let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
-    Some((total / 1024, total.saturating_sub(available) / 1024))
+    let pooled = kb("HugePages_Free:")
+        .zip(kb("Hugepagesize:"))
+        .map_or(0, |(pages, size)| pages.saturating_mul(size));
+    let used = total.saturating_sub(available).saturating_sub(pooled);
+    Some((total / 1024, used / 1024))
 }
 
 /// The interface of the default route with the lowest metric: IPv4's from
@@ -271,6 +276,14 @@ mod tests {
         assert_eq!(cpu_ticks("intr 1 2 3"), None);
         assert_eq!(cpu_ticks(""), None);
         assert_eq!(mem_mib("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn free_huge_pages_are_not_used_memory() {
+        let m = "MemTotal: 10485760 kB\nMemAvailable: 2097152 kB\nHugePages_Total: 2048\n\
+                 HugePages_Free: 1024\nHugepagesize: 2048 kB\n";
+        // 8192 MiB not available, 2048 MiB of them a pool nobody is using.
+        assert_eq!(mem_mib(m), Some((10240, 6144)));
     }
 
     #[test]
