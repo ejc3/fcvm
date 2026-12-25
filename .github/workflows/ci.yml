@@ -336,7 +336,9 @@ jobs:
         run: python3 -B scripts/ci-trigger-paths.py check --job fleet-web-reads --output web
 
   # tests/test_documented_make_targets.rs: the make targets and fcvm commands that README.md,
-  # PERFORMANCE.md and the other documents name must exist. The host jobs run it too, but a
+  # PERFORMANCE.md and the other documents name must exist. Two tests read a document from
+  # elsewhere and are run by name: fuse-pipe's check of .claude/CLAUDE.md's fuse.conf guard,
+  # and test_default_kernel_release's check of NESTED.md. The host jobs run all of them, but a
   # change to a document alone runs no VM lane (scripts/ci-pr-scope.sh, `docs`). It builds
   # the fcvm library (the command checks read the CLI definition), not the guest or the VMMs.
   documented-commands:
@@ -380,9 +382,13 @@ jobs:
         shell: bash
         run: |
           ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q libfuse3-dev libclang-dev clang
-          cargo test -p fcvm --test test_documented_make_targets --no-run
+          cargo test -p fcvm --test test_documented_make_targets --test test_default_kernel_release --no-run
+          cargo test -p fuse-pipe --lib --no-run
       - name: Run the document tests
-        run: cargo test -p fcvm --test test_documented_make_targets
+        run: |
+          cargo test -p fcvm --test test_documented_make_targets
+          cargo test -p fcvm --test test_default_kernel_release -- --exact the_x86_64_nested_notes_describe_the_flow_that_works
+          cargo test -p fuse-pipe --lib -- --exact client::mount::tests::the_quickstart_guard_accepts_exactly_what_this_mount_accepts
       - name: Every file the tests read runs this job
         shell: bash
         run: python3 -B scripts/ci-trigger-paths.py check --job documented-commands --output docs

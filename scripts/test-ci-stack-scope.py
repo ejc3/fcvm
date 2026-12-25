@@ -278,9 +278,21 @@ class PrScope(Harness):
         # tests/test_documented_make_targets.rs, through cargo and make (the job's traced step).
         for name in ('DESIGN.md', 'docs/fleet/minecraft.md', '.claude/CLAUDE.md', 'Makefile', 'fuse-pipe/Cargo.toml',
                      'scripts/hugepage-pool-lock.sh', 'bench/chromium/bench.sh', 'fuse-pipe/benches/operations.rs',
-                     'tests/test_reboot.rs', '.github/workflows/ci.yml', 'scripts/ci-trigger-paths.py'):
+                     'tests/test_reboot.rs', '.github/workflows/ci.yml', 'scripts/ci-trigger-paths.py',
+                     '.github/workflows/kernels.yml', 'rootfs-config.toml'):
             self.assertEqual(self.changed(name)['docs'], 'true', name)
         self.assertEqual(self.changed('src/main.rs')['docs'], 'false')
+
+    def test_a_markdown_fixture_under_tests_is_code(self):
+        # tests/test_log_scan.rs reads these; the docs arm's `*.md` also matches across `/`.
+        outputs = self.changed('tests/fixtures/review-gate/cr-clean-walkthrough.md')
+        self.assertEqual(outputs['code'], 'true')
+
+    def test_a_document_a_unit_test_reads_runs_the_document_job_and_not_the_matrix(self):
+        # .claude/CLAUDE.md: fuse-pipe's quickstart guard test. NESTED.md: test_default_kernel_release.
+        for name in ('.claude/CLAUDE.md', 'NESTED.md'):
+            self.assertEqual(self.changed(name), dict(run='true', code='false', bench='false', fleet='false',
+                                                      web='false', docs='true'), name)
 
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.

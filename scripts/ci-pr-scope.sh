@@ -212,18 +212,21 @@ while IFS= read -r f; do
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
     .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;
+    # Everything under tests/ is read by tests, the markdown fixtures included.
+    tests/*) code=true; echo "code path: $f" ;;
     docs/*|*.md) ;;
     *) code=true; echo "code path: $f" ;;
   esac
   # Whether the documented-commands job's tests read it. They check the make targets and
   # fcvm commands that README.md, PERFORMANCE.md, DESIGN.md, docs/ and .claude/CLAUDE.md
   # name against the Makefile and the CLI, and check the Makefile's own recipes and the
-  # shell scripts it runs. These documents need no VM to check, so they are not code; the
+  # shell scripts it runs. The job also runs the one test that reads .claude/CLAUDE.md's
+  # fuse.conf guard (fuse-pipe) and the one that reads NESTED.md (test_default_kernel_release). These documents need no VM to check, so they are not code; the
   # host jobs run the same tests for a change that is. The job's last step
   # (scripts/ci-trigger-paths.py check) fails when a tracked file its tests opened is not
   # sent here.
   case "$f" in
-    README.md|PERFORMANCE.md|DESIGN.md|docs/*|.claude/CLAUDE.md|Makefile|Cargo.toml|*/Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain.toml|scripts/*.sh|bench/chromium/*.sh|fuse-pipe/benches/operations.rs|tests/test_reboot.rs|tests/test_documented_make_targets.rs|.github/workflows/ci.yml|scripts/ci-trigger-paths.py|scripts/strace/*|scripts/test-ci-stack-scope.py)
+    README.md|PERFORMANCE.md|DESIGN.md|NESTED.md|docs/*|.claude/CLAUDE.md|Makefile|Cargo.toml|*/Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain.toml|scripts/*.sh|bench/chromium/*.sh|fuse-pipe/benches/operations.rs|tests/test_reboot.rs|tests/test_documented_make_targets.rs|.github/workflows/ci.yml|.github/workflows/kernels.yml|rootfs-config.toml|scripts/ci-trigger-paths.py|scripts/strace/*|scripts/test-ci-stack-scope.py)
       docs=true; echo "the documented command tests read it: $f" ;;
   esac
   # A second question about the same path, kept out of the arms above (which say which

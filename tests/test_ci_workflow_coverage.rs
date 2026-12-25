@@ -3138,11 +3138,6 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
     );
 }
 
-/// A change to the Minecraft tile program runs its tests (the `fleet-minecraft` job).
-///
-/// fleet/minecraft is its own Cargo workspace on a nightly toolchain, outside fcvm's, so lint
-/// and the VM matrix never build it; without this job its tests ran only inside the host
-/// image's build, after merge.
 /// README.md and PERFORMANCE.md are read by tests/test_documented_make_targets.rs, which
 /// has its own job: a change to them runs it and not the VM matrix.
 #[test]
@@ -3169,6 +3164,27 @@ fn a_linted_document_runs_its_tests_and_not_the_matrix() {
         format!("{job:?}").contains("--test test_documented_make_targets"),
         "`documented-commands` does not run the tests that read the documents"
     );
+    // Two more documents have a reader outside that file, run by name. A name that matches
+    // nothing runs zero tests and passes, so each must still be a test in its source.
+    for (source, test) in [
+        (
+            "fuse-pipe/src/client/mount.rs",
+            "the_quickstart_guard_accepts_exactly_what_this_mount_accepts",
+        ),
+        (
+            "tests/test_default_kernel_release.rs",
+            "the_x86_64_nested_notes_describe_the_flow_that_works",
+        ),
+    ] {
+        assert!(
+            read_file(repo_root().join(source)).contains(&format!("fn {test}(")),
+            "{source} has no test `{test}`; `documented-commands` names it"
+        );
+        assert!(
+            format!("{job:?}").contains(test),
+            "`documented-commands` does not run `{test}`"
+        );
+    }
     let needs = workflow_job(&ci, "summary")
         .get("needs")
         .and_then(Value::as_sequence)
@@ -3181,6 +3197,11 @@ fn a_linted_document_runs_its_tests_and_not_the_matrix() {
     );
 }
 
+/// A change to the Minecraft tile program runs its tests (the `fleet-minecraft` job).
+///
+/// fleet/minecraft is its own Cargo workspace on a nightly toolchain, outside fcvm's, so lint
+/// and the VM matrix never build it; without this job its tests ran only inside the host
+/// image's build, after merge.
 #[test]
 fn a_minecraft_change_runs_the_fleet_minecraft_job() {
     let outputs =
