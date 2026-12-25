@@ -427,7 +427,12 @@ mod tests {
 
     /// A [`fake_gpu`] whose registers can be read: a booted T4 that is not clearing.
     fn readable_gpu(root: &Path) -> PathBuf {
-        let device = fake_gpu(root, SBDF, "bus\n");
+        readable_gpu_at(root, SBDF)
+    }
+
+    /// [`readable_gpu`] at a chosen address, so a test can place more than one GPU.
+    fn readable_gpu_at(root: &Path, sbdf: &str) -> PathBuf {
+        let device = fake_gpu(root, sbdf, "bus\n");
         std::fs::create_dir_all(device.join("power")).unwrap();
         std::fs::write(device.join("power/control"), "auto\n").unwrap();
         std::fs::write(device.join("config"), [0u8; 64]).unwrap();
@@ -558,6 +563,81 @@ mod tests {
             restore(root.path(), Vouched::Nothing, &bus_reset),
             (1, false),
             "confirmed without a record of the mark"
+        );
+    }
+
+    /// A GPU left to the open because its reset method is not `bus` is never reported as a
+    /// confirmed reset, even beside a readable `bus` GPU that was reset and confirmed here.
+    /// Without that, a restore would tell the guest a GPU was reset when the open had not yet
+    /// reset it.
+    #[test]
+    fn a_gpu_left_to_the_open_is_not_confirmed() {
+        let root = tempfile::tempdir().unwrap();
+        let _bus = readable_gpu_at(root.path(), SBDF);
+        let flr = fake_gpu(root.path(), "0000:19:00.0", "flr\n");
+        let resets = std::cell::Cell::new(0);
+        let open = prepare_open(
+            root.path(),
+            &root.path().join("dev"),
+            root.path(),
+            &[
+                (SBDF.into(), Vouched::Nothing),
+                ("0000:19:00.0".into(), Vouched::Nothing),
+            ],
+            &|device| {
+                resets.set(resets.get() + 1);
+                bus_reset(device)
+            },
+        )
+        .unwrap();
+        assert!(
+            !open.reset_confirmed,
+            "a GPU left to the open was reported as a confirmed reset"
+        );
+        assert_eq!(resets.get(), 1, "only the bus GPU is reset here");
+        assert_eq!(
+            method(&flr),
+            "flr\n",
+            "the flr GPU, left to the open, was changed"
+        );
+        drop(open);
+    }
+
+    /// The marked-token takeover is Turing only. A Turing GPU mid-clear with a marked token is
+    /// taken over (not reset here); an Ampere GPU in the same state is reset.
+    #[test]
+    fn the_marked_takeover_is_turing_only() {
+        let root = tempfile::tempdir().unwrap();
+        let device = readable_gpu(root.path());
+        set(&device, SCRATCH, 0);
+        set(&device, CLEARED, 0); // booted, scratch clear, clearing
+        assert_eq!(
+            restore(root.path(), Vouched::Marked, &bus_reset),
+            (0, true),
+            "a Turing GPU mid-clear was not taken over"
+        );
+        set(&device, SCRATCH, 0);
+        set(&device, CLEARED, 0);
+        set(&device, 0, 0x174000a1); // Ampere
+        assert_eq!(
+            restore(root.path(), Vouched::Marked, &bus_reset),
+            (1, true),
+            "an Ampere GPU was taken over on a marked token"
+        );
+    }
+
+    /// The recording step marks the GPU before it writes the token. A token written first
+    /// would let the next restore keep a reset from before this VM. No runtime test separates
+    /// the two writes; the source pins their order.
+    #[test]
+    fn the_recording_marks_before_it_writes_the_token() {
+        let source = include_str!("reset.rs");
+        let body = &source[source.find("fn reset_since_last_vm(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let record = &body[body.find("if let Some(gpu) = &gpu {").unwrap()..];
+        assert!(
+            record.find("gpu.mark(").unwrap() < record.find("write_token(").unwrap(),
+            "the token is written before the GPU is marked"
         );
     }
 }

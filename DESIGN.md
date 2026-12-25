@@ -4115,9 +4115,30 @@ means nothing until the GPU has booted (it read 1 twice in the first 80 ms after
 clear goes on, and the mark stays, while the idle GPU is in D3hot; and it finished 1.17 s after
 the SIGTERM (1.20 s after a SIGKILL of fcvm), 0.9 s after fcvm had exited.
 
+Whether a guest can make a booted T4 read "clearing" without the release's reset was tried on
+2026-12-25, as root in a guest:
+
+| tried | result |
+|---|---|
+| chip reset through config space (0x718 bit 0) | the GPU left the PCIe link and every register read all ones; a restore takes that as unreadable and does not keep the reset. The host could not bring the GPU back on that boot |
+| each PMC_ENABLE bit off and on, and all off | the bit stayed 1, the GPU stayed booted |
+| function-level reset | not supported (device capability bit 28 is 0); writing the request bit did nothing |
+| secondary bus reset, sysfs `reset` | no bridge above the GPU in the guest; sysfs refused it |
+| `VFIO_DEVICE_RESET` from the host with the VM attached | the memory was cleared: 0 of 512 sampled offsets kept a marker |
+
+Not tried: the same chip reset through BAR0's mirror of config space (0x88718), and resets the
+GPU's own microcontrollers might start. The takeover does not rest on there being none. The
+kernel resets the GPU at the release whatever the guest did before, so a guest's own reset
+matters only when that one was dropped as well. A reset the guest started clears the memory
+too, so what could then be left for the next VM is what that same guest wrote behind the
+clear, in the 0.9 s before it exited: its own data, not another VM's.
+
+The reading was measured on Turing only, so `is_clearing_after_a_reset` returns false on any
+other architecture and a restore resets an Ampere or Ada GPU as before.
+
 | step | who resets | who proves it | who may open the GPU | if it dies here |
 |---|---|---|---|---|
-| the VMM exits or is killed | the kernel, at the last close | nobody yet; without a reset the clear's bit stays 1 | nobody until the close returns | no fcvm code runs in this step |
+| the VMM exits or is killed | the kernel, at the last close | nobody yet; a reset dropped here leaves the bit at 1, caught by the next restore | nobody until the close returns | no fcvm code runs in this step |
 | a restore is killed before its load | nobody since the mark | the mark reads 1 | the next handoff holder | the next restore resets |
 | a restore keeps the release's reset | nobody again | token, booted, mark 0, clear running, read with the VFIO group held | that restore's VMM (handoff) | the next restore resets |
 | a restore resets | that restore | the mark, 1 before and 0 after | that restore's VMM (handoff) | the next restore resets, and repairs `reset_method` |
@@ -4126,7 +4147,7 @@ the SIGTERM (1.20 s after a SIGKILL of fcvm), 0.9 s after fcvm had exited.
 | reboot | the platform | nobody: the token names another boot | the first restore | the first restore resets |
 
 What this trusts: the GPU's report of its own clear, as the host scrub does. A GPU on another
-reset method or architecture is reset and scrubbed as before.
+reset method, or of any architecture but Turing, is reset and scrubbed as before.
 
 Measured on 2026-12-25 on one g4dn.metal, one boot, through the fleet agent (root, routed, the
 wall's renderer), the fcvm before and after this change alternating, ten measured restarts of

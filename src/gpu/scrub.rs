@@ -396,6 +396,7 @@ fn confirm_reset(bar0: &Bar0, sbdf: &str, timeout: Duration) -> Result<()> {
 pub(crate) struct IdleGpu {
     bar0: Bar0,
     sbdf: String,
+    arch: &'static str,
     // Dropped in this order: memory decoding, then power control.
     _command: CommandRestore,
     _power: PowerRestore,
@@ -408,12 +409,15 @@ impl IdleGpu {
         let command = enable_memory_decoding(&device.join("config"))?;
         let bar0 = Bar0::open(&device.join("resource0"))?;
         let boot0 = bar0.read32(PMC_BOOT_0);
-        if unreadable(boot0) || architecture(boot0).is_none() {
+        // `unreadable` values (all ones, 0xbadfxxxx) map to no architecture, so this one check
+        // also catches a GPU that does not answer.
+        let Some(arch) = architecture(boot0) else {
             bail!("GPU {sbdf} reports no memory clear (PMC_BOOT_0 = {boot0:#010x})");
-        }
+        };
         Ok(Self {
             bar0,
             sbdf: sbdf.to_string(),
+            arch,
             _command: command,
             _power: power,
         })
@@ -421,12 +425,16 @@ impl IdleGpu {
 
     /// Whether the GPU has been reset since [`Self::mark`] and is still clearing its memory.
     /// A clear that has finished is not enough: software can write the scratch, and the
-    /// finished bit reads 1 in a GPU nobody reset. Only a reset makes that bit read 0 on a
-    /// booted GPU.
+    /// finished bit reads 1 on a GPU nobody reset. DESIGN.md ("The reset at the last VM's
+    /// release") lists what a guest tried on a T4 to make that bit read 0. The reading was
+    /// measured on Turing only, so this is false on any other architecture and the restore
+    /// resets the GPU.
     pub(crate) fn is_clearing_after_a_reset(&self, timeout: Duration) -> bool {
-        self.bar0
-            .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)
-            .is_ok()
+        self.arch == "turing"
+            && self
+                .bar0
+                .poll("boot complete", BOOT_COMPLETE, BOOT_COMPLETE_MASK, timeout)
+                .is_ok()
             && self.bar0.read32(RESET_SCRATCH) == 0
             && {
                 let clear = self.bar0.read32(MEMORY_CLEAR_FINISHED);
@@ -1243,6 +1251,40 @@ mod tests {
         assert!(error.contains("not Turing, Ampere or Ada"), "{error}");
     }
 
+    /// is_clearing_after_a_reset requires a completed boot. Before boot the finished bit can
+    /// read 0, so without the boot-complete poll a GPU that has not booted would be mistaken
+    /// for one mid-clear and its reset wrongly taken over.
+    #[test]
+    fn is_clearing_needs_a_completed_boot() {
+        let fake = Fake::new();
+        fake.set(BOOT_COMPLETE, 0x1ff); // not booted
+        fake.set(RESET_SCRATCH, 0);
+        fake.set(MEMORY_CLEAR_FINISHED, 0);
+        let gpu = IdleGpu::wake(&fake.device(), "0000:18:00.0").unwrap();
+        assert!(
+            !gpu.is_clearing_after_a_reset(Duration::from_millis(50)),
+            "a GPU that has not booted was read as mid-clear"
+        );
+    }
+
+    /// The marked-token takeover was only measured on Turing, so is_clearing_after_a_reset is
+    /// false on any other architecture even when the registers would say a clear is running.
+    #[test]
+    fn is_clearing_is_turing_only() {
+        let fake = Fake::new();
+        fake.set(RESET_SCRATCH, 0);
+        fake.set(MEMORY_CLEAR_FINISHED, 0); // booted, scratch clear, clearing
+        let turing = IdleGpu::wake(&fake.device(), "0000:18:00.0").unwrap();
+        assert!(turing.is_clearing_after_a_reset(Duration::from_millis(50)));
+        drop(turing);
+        fake.set(PMC_BOOT_0, 0x174000a1); // Ampere
+        let ampere = IdleGpu::wake(&fake.device(), "0000:18:00.0").unwrap();
+        assert!(
+            !ampere.is_clearing_after_a_reset(Duration::from_millis(50)),
+            "the takeover ran on a non-Turing GPU"
+        );
+    }
+
     #[test]
     fn a_gpu_without_a_bus_reset_is_refused() {
         let fake = Fake::new();
@@ -1510,6 +1552,30 @@ mod tests {
             take_clean_token_as(state, sbdf, true).unwrap(),
             Vouched::Nothing,
             "a rootless restore did not void the mark"
+        );
+    }
+
+    /// A `marked:` token from another boot vouches for nothing: without the this-boot check a
+    /// token baked into the host image or left by a reboot would be taken as a mark, so the
+    /// GPU it names, which may be a different device now, would skip its reset.
+    #[test]
+    fn a_marked_token_from_another_boot_is_not_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, sbdf) = (root.path(), "0000:18:00.0");
+        create_handoff_file(state, sbdf).unwrap();
+        // A valid token (its key matches) but naming a boot that is not this one.
+        let other = "marked:00000000-0000-0000-0000-000000000000:deadbeef";
+        std::fs::write(clean_key_path(state, sbdf), other).unwrap();
+        std::fs::write(clean_token_path(state, sbdf), other).unwrap();
+        assert_ne!(
+            boot_id().unwrap(),
+            "00000000-0000-0000-0000-000000000000",
+            "the test's placeholder boot id collided with the real one"
+        );
+        assert_eq!(
+            take_clean_token_as(state, sbdf, true).unwrap(),
+            Vouched::Nothing,
+            "a marked token from another boot was honoured"
         );
     }
 
