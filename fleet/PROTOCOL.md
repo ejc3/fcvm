@@ -635,6 +635,12 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   alone or beside one, and neither is a refusal after a host whose agent never said hello. It goes when a
   host is launched or none is wanted, and with a restart. The GPU hosts serve the mode meanwhile. The
   prod smoke then checks their board and says that the Starts host was not checked.
+- `fleet.starts_boot` is there only while the Starts host is on its way or up: `since` (Unix ms) when
+  the launcher or the agent first said so, and `step`, the furthest one reached: `instance_pending`
+  (asked of EC2), `booted` (EC2 says it runs) or `agent_connected` (its agent said hello). It goes when
+  no host is wanted or listed, and when its agent is gone.
+- `fleet.starts_machine_rate` is the starts a second the last Starts host said it is set to, kept after
+  it goes. Absent until one has said.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
   hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
   (`--starts-template`), or with
@@ -2182,7 +2188,11 @@ snapshot only names the hosts that serve it. `starts` is absent while none does.
 `hosts` is in the order a page tries them, and `host`, `url` and `v4_url` name the first. `kind`
 is `starts` for a host that runs only this demo and `gpu` for one of the wall's. `url` is the
 IPv6 name and `v4_url` the IPv4 one; an entry has at least one of them. A host that drains or
-whose demo stopped is not listed. The `starts` hosts with both names come first, then the `gpu`
+whose demo stopped is not listed. An entry's `rate`, the verified starts a second its demo is set to
+(`--starts-rate`), comes from the agent's `starts` message (`"rate": 1050`) and is absent from an
+agent that does not send it. While the host a page streams from is `gpu` and `fleet.starts_class` is
+true, the page says so, with that host's rate, what `fleet.starts_boot` or `fleet.starts_shortage`
+say, and `fleet.starts_machine_rate`. The `starts` hosts with both names come first, then the `gpu`
 hosts, then a `starts` host with one name, so a fault in one family leaves every viewer on a GPU
 host.
 

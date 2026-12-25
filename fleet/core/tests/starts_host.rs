@@ -32,7 +32,10 @@ fn joined(at: u64, viewer: &str) -> Event {
 fn wall_view(s: &State) -> Value {
     let mut v = serde_json::to_value(view(s)).unwrap();
     v.as_object_mut().unwrap().remove("starts");
-    v["fleet"].as_object_mut().unwrap().remove("agents");
+    let fleet = v["fleet"].as_object_mut().unwrap();
+    for k in ["agents", "starts_boot", "starts_machine_rate"] {
+        fleet.remove(k);
+    }
     v
 }
 
@@ -301,4 +304,57 @@ fn the_view_says_whether_the_coordinator_has_a_starts_class() {
         let v = serde_json::to_value(view(&s)).unwrap();
         assert_eq!(v["fleet"]["starts_class"], json!(configured));
     }
+}
+
+/// What a page reads to say that Starts is still on the shared host: each host's rate, how far
+/// the Starts host has got and since when, and the rate the last one was set to. A host that
+/// states no rate has none, and a step already passed is not taken back.
+#[test]
+fn the_view_says_how_far_the_starts_host_has_got_and_at_what_rate() {
+    use fleet_core::state::StartsStep;
+    let boot = |at, step| Event::StartsBoot { at, step };
+    let shown = |s: &State| serde_json::to_value(view(s)).unwrap();
+    let serve = |at, host: &str, rate: Option<u32>| {
+        let mut msg = json!({"type": "starts", "stream_url": format!("ws://{host}/starts/v1")});
+        if let Some(r) = rate {
+            msg["rate"] = json!(r);
+        }
+        agent(at, host, msg)
+    };
+
+    let gpu = json!({"type": "hello", "host": "g1", "arch": "x86_64", "capacity": 1,
+                     "gpus": [{"name": "T4", "sbdf": "0000:01:00.0"}]});
+    let s = apply(watched_wall(), &agent(T + 75_000, "g1", gpu));
+    let s = apply(s, &serve(T + 80_000, "g1", Some(150)));
+    assert_eq!(shown(&s)["starts"]["hosts"][0]["rate"], json!(150));
+    let older = apply(s.clone(), &serve(T + 81_000, "g1", None));
+    assert!(shown(&older)["starts"]["hosts"][0].get("rate").is_none());
+    assert!(shown(&s)["fleet"].get("starts_boot").is_none());
+    assert!(shown(&s)["fleet"].get("starts_machine_rate").is_none());
+
+    let s = apply(s, &boot(T + 90_000, Some(StartsStep::InstancePending)));
+    let s = apply(s, &boot(T + 100_000, Some(StartsStep::Booted)));
+    assert_eq!(
+        shown(&s)["fleet"]["starts_boot"],
+        json!({"since": T + 90_000, "step": "booted"})
+    );
+    let hello = json!({"type": "hello", "host": "s1", "arch": "aarch64", "gpus": [],
+                       "capacity": 0, "starts_only": true});
+    let s = apply(s, &agent(T + 110_000, "s1", hello));
+    // The launcher's next pass still says only that EC2 runs it.
+    let s = apply(s, &boot(T + 111_000, Some(StartsStep::Booted)));
+    assert_eq!(shown(&s)["fleet"]["starts_boot"]["step"], "agent_connected");
+    let s = apply(s, &serve(T + 120_000, "s1", Some(1050)));
+    assert_eq!(shown(&s)["fleet"]["starts_machine_rate"], json!(1050));
+
+    let gone = apply(
+        s,
+        &Event::AgentGone {
+            at: T + 130_000,
+            host: "s1".into(),
+        },
+    );
+    assert!(shown(&gone)["fleet"].get("starts_boot").is_none());
+    // Kept, for what the next one will do.
+    assert_eq!(shown(&gone)["fleet"]["starts_machine_rate"], json!(1050));
 }

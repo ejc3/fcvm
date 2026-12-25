@@ -27,6 +27,7 @@ import {
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { MachineLine, MachinePanel } from "./Machine.tsx";
+import { StartsNotice } from "./StartsNotice.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { VerifyCard } from "./Turnstile.tsx";
 import { WallClient } from "./wall-client.ts";
@@ -57,9 +58,9 @@ function fmtUs(v: number | null): string {
   return Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(2)} ms` : `${Math.round(v)} µs`;
 }
 
-function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
+function modeHeadline(mode: StartsSubMode, sceneLabel: string, remembered: number): string {
   if (mode === "ping") return "Every flip starts a Firecracker microVM.";
-  if (mode === "remember") return "36 microVMs remember state across restarts.";
+  if (mode === "remember") return `${remembered > 0 ? `${remembered} microVMs` : "MicroVMs"} remember state across restarts.`;
   return `Solari ${sceneLabel}: each changed flap runs a microVM.`;
 }
 
@@ -214,6 +215,8 @@ export function Starts({
     client.setAdmitToken(effectiveAdmitToken);
   }, [client, effectiveAdmitToken]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
+  // How many lineages the host keeps, as its keyframes list them.
+  const remembered = useSyncExternalStore(client.subscribeHud, () => client.state.lineages.size, () => 0);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
 
   const fleetVerify = fleetState ? verifyView(fleetState) : null;
@@ -621,6 +624,7 @@ export function Starts({
         )}
       </header>
       <MachineLine client={fleetClient} mode="starts" />
+      <StartsNotice fleet={fleetClient} stream={client} variant="line" />
 
       <main className="starts-main">
         {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
@@ -631,7 +635,7 @@ export function Starts({
         <section className="starts-hero" aria-label="MicroVM throughput overview">
           <div className="starts-hero-copy">
             <div className="starts-hero-title-row">
-              <h1 className="starts-headline">{modeHeadline(hud.mode, activeScene.label)}</h1>
+              <h1 className="starts-headline">{modeHeadline(hud.mode, activeScene.label, remembered)}</h1>
               <span className={`starts-pill ${provenanceClass}`} data-testid="starts-provenance">
                 <span className="starts-pill-dot" aria-hidden="true" />
                 {provenanceText}
@@ -653,6 +657,7 @@ export function Starts({
                 {rateDisplay}
               </span>
               <span className="starts-kpi-label">Verified starts / s</span>
+              <StartsNotice fleet={fleetClient} stream={client} variant="short" />
             </div>
             <div className="starts-kpi">
               <span className="starts-kpi-value" data-testid="starts-latency">
@@ -683,7 +688,7 @@ export function Starts({
                   {hud.mode === "ping"
                     ? "40×25 MICROVM BOARD · 1,000 CARDS"
                     : hud.mode === "remember"
-                      ? "6×6 STATEFUL LINEAGES · 36 CHECKPOINTS"
+                      ? `STATEFUL LINEAGES${remembered > 0 ? ` · ${remembered} CHECKPOINTS` : ""}`
                       : `SHOW · ${activeScene.label.toUpperCase()} · DELTA VM FLIPS`}
                 </span>
                 {noStream ? null : (
@@ -717,7 +722,7 @@ export function Starts({
                     noStream
                       ? "MicroVM split-flap board. No stream is live."
                       : hud.mode === "remember"
-                        ? "6 by 6 stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
+                        ? "Stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
                         : "40 by 25 microVM split-flap board. Use arrow keys and Enter to inspect a card."
                   }
                   className={`starts-canvas${isPaintMode ? " paint-mode" : ""}`}

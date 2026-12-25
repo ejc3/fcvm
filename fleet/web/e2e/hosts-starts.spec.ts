@@ -500,3 +500,33 @@ test("a receipt kept across a host change links to the host that produced it, an
   await expect(audit.first()).toBeVisible();
   expect(await portOf()).toBe(String(b.host.port));
 });
+
+test("Starts says it is on the shared host while its machine starts, when EC2 has none, and nothing once it has moved", async ({ page }) => {
+  const shared = await newHost(150, "gpu-one", "gpu");
+  const own = await newHost(1050, "own-one", "starts");
+  const gpu = { ...shared.entry, rate: 150 };
+  const set = async (list: (Entry & { rate?: number })[], fleet: Record<string, unknown>) => {
+    const res = await fetch(`${COORD}/mock/starts-hosts`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hosts: list, fleet }) });
+    expect(res.ok).toBe(true);
+  };
+  await set([gpu], { starts_class: true, starts_boot: { since: Date.now() - 40_000, step: "booted" }, starts_machine_rate: 1050 });
+  await openStarts(page);
+  const notice = page.getByTestId("starts-shared");
+  await expect(notice).toContainText("On the shared GPU host for now, up to 150 starts a second.");
+  await expect(notice).toContainText(/Its own machine is starting: booting, .+ so far\. That one does about 1,050 a second\./);
+  await expect(page.getByTestId("starts-shared-short")).toHaveText("shared host, up to 150/s");
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(notice).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await page.screenshot({ path: `../../.scratch/shots/starts-shared-${width}.png` });
+  }
+
+  await set([gpu], { starts_class: true, starts_shortage: { since: Date.now() - 60_000, codes: ["InsufficientInstanceCapacity"] } });
+  await expect(notice).toContainText("EC2 has no spot machine for Starts right now; still trying.");
+
+  await set([{ ...own.entry, rate: 1050 }, gpu], { starts_class: true, starts_machine_rate: 1050 });
+  await expect.poll(async () => (await client(page)).url).toContain(new URL(own.entry.url!).host);
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByTestId("starts-shared-short")).toHaveCount(0);
+});

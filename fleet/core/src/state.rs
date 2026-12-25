@@ -347,6 +347,9 @@ pub struct Host {
     /// Starts mode's stream WebSocket on this host, once the agent reports it (`AgentMsg::Starts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_url: Option<String>,
+    /// The verified starts a second its demo is set to (`AgentMsg::Starts::rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_rate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_ipv6: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,6 +393,7 @@ impl Host {
             aggregate_v4_port: None,
             aggregate_published: None,
             starts_url: None,
+            starts_rate: None,
             starts_ipv6: None,
             starts_ipv4: None,
             starts_v4_port: None,
@@ -775,6 +779,26 @@ pub struct StartsDemand {
     pub idle_since: Option<u64>,
 }
 
+/// The Starts host on its way, as far as the launcher and its agent have got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartsBoot {
+    /// Unix ms the launcher first reported it.
+    pub since: u64,
+    pub step: StartsStep,
+}
+
+/// In the order a host passes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartsStep {
+    /// EC2 has been asked for it and does not yet say it runs.
+    InstancePending,
+    /// EC2 says it runs; its agent has not said hello.
+    Booted,
+    /// Its agent has said hello.
+    AgentConnected,
+}
+
 /// EC2 has no Starts host to give: it refused the last launch, every zone of it, for want of spot
 /// capacity or for its price. Not a fault of the fleet's, and the GPU hosts serve the mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -811,6 +835,14 @@ pub struct Fleet {
     /// and the wall's counts read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub starts_hosts: BTreeMap<String, Host>,
+    /// While the Starts host is launched and the launcher or its agent says how far it is
+    /// (`Event::StartsBoot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_boot: Option<StartsBoot>,
+    /// The starts a second the last Starts host said it is set to, kept so a page can say
+    /// what the next one will do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_machine_rate: Option<u32>,
     /// fcvm slots by number (`slot-<n>`).
     pub slots: BTreeMap<u32, Slot>,
     /// EC2 tiles by number (`ec2-<n>`).
@@ -1088,6 +1120,8 @@ impl State {
                 hidden: Default::default(),
                 starts_viewers: Default::default(),
                 starts_demand: StartsDemand::default(),
+                starts_boot: None,
+                starts_machine_rate: None,
                 starts_shortage: None,
                 warming: Default::default(),
                 power: Power {

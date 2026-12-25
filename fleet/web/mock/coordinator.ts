@@ -309,7 +309,9 @@ export class MockCoordinator {
   private server: http.Server;
   private wss: WebSocketServer;
   /** The hosts of the Starts board the state lists (`/mock/starts-hosts`); none: the state has no `starts`. */
-  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null }[] = [];
+  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null; rate?: number }[] = [];
+  /** The Starts machine as `/mock/starts-hosts` last said: the class, its boot, its rate, a shortage. */
+  private startsMachine: Record<string, unknown> = { starts_class: false };
   private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
   private camera: CameraKey[] = [{ t: 0, x: 0, y: 0, zoom: 1 }];
   private timeOfDay = 0.42;
@@ -587,7 +589,7 @@ export class MockCoordinator {
         standby: [],
         // The mock does not run the hour without a new viewer by itself (tests put it to sleep).
         power: { ...this.power, last_arrival_at: this.lastArrivalAt, sleep_without_arrival_at: this.noArrivalDeadline() },
-        starts_class: false,
+        ...(this.startsMachine as { starts_class: boolean }),
       },
       borrow: {
         cap: this.opts.borrowCap,
@@ -2043,7 +2045,9 @@ export class MockCoordinator {
             kind: h["kind"] === "starts" ? ("starts" as const) : ("gpu" as const),
             url: typeof h["url"] === "string" ? h["url"] : null,
             v4_url: typeof h["v4_url"] === "string" ? h["v4_url"] : null,
+            ...(typeof h["rate"] === "number" ? { rate: h["rate"] } : {}),
           }));
+          this.startsMachine = { starts_class: false, ...(typeof b["fleet"] === "object" && b["fleet"] !== null ? (b["fleet"] as Record<string, unknown>) : {}) };
           this.markDirty();
           return { ok: true };
         });

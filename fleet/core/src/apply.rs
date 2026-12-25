@@ -518,6 +518,13 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             });
             None
         }
+        Event::StartsBoot { step, .. } => {
+            match step {
+                Some(step) => starts_boot(&mut state.fleet, *step, at),
+                None => state.fleet.starts_boot = None,
+            }
+            None
+        }
         Event::ScaleInstances { instances, .. } => {
             let p = &mut state.fleet.power;
             if wake_open(p) {
@@ -635,6 +642,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                                 .fleet
                                 .starts_hosts
                                 .insert(host.clone(), Host::new(host, arch, Vec::new(), 0, at));
+                            starts_boot(&mut state.fleet, StartsStep::AgentConnected, at);
                             return None;
                         }
                         state.fleet.starts_hosts.remove(host);
@@ -739,8 +747,13 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     ipv6,
                     ipv4,
                     v4_port,
+                    rate,
                 } => {
+                    if state.fleet.starts_hosts.contains_key(host) && rate.is_some() {
+                        state.fleet.starts_machine_rate = *rate;
+                    }
                     if let Some(h) = starts_host(&mut state.fleet, host) {
+                        h.starts_rate = *rate;
                         h.starts_url = Some(stream_url.clone());
                         h.starts_ipv6 = ipv6.clone();
                         h.starts_ipv4 = ipv4.clone();
@@ -804,6 +817,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             }
             // Nor was a Starts-only host.
             if state.fleet.starts_hosts.remove(host).is_some() {
+                // Its replacement, if the launcher asks for one, starts over.
+                state.fleet.starts_boot = None;
                 return None;
             }
             let cfg = state.config.potato.clone();
@@ -2068,6 +2083,12 @@ fn tick(state: &mut State, at: u64) {
     {
         f.counters.restores_by_minute.pop_front();
     }
+}
+
+/// The Starts host has got as far as `step`; a step already passed is not taken back.
+fn starts_boot(f: &mut Fleet, step: StartsStep, at: u64) {
+    let boot = f.starts_boot.get_or_insert(StartsBoot { since: at, step });
+    boot.step = boot.step.max(step);
 }
 
 /// The host a Starts report is about: one that runs only the demo, or one of the wall's.

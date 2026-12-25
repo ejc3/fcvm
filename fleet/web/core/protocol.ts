@@ -789,6 +789,15 @@ export interface StartsHost {
   kind: "starts" | "gpu";
   url: string | null;
   v4_url: string | null;
+  /** The starts a second its demo is set to; null from a host that does not report it. */
+  rate: number | null;
+}
+
+/** How far the Starts machine on its way has got. */
+export interface StartsBoot {
+  since: number;
+  /** `instance_pending`, `booted` or `agent_connected`. */
+  step: string;
 }
 
 /**
@@ -912,7 +921,7 @@ export interface FleetState {
   tiles: Tile[];
   /** Width over height of the whole image. */
   image_aspect: number;
-  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power; starts_class: boolean; };
+  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power; starts_class: boolean; starts_shortage: { since: number } | null; starts_boot: StartsBoot | null; starts_machine_rate: number | null };
   borrow: Borrow | null;
   counters: Counters | null;
   failures: FleetFailure[];
@@ -1936,6 +1945,9 @@ const STATE_PARTS: StateParts = {
       power: parsePower(fleet["power"]),
       // Whether the coordinator has a Starts host class; a coordinator that predates the field has none to report.
       starts_class: fleet["starts_class"] === true,
+      starts_shortage: isObj(fleet["starts_shortage"]) ? { since: num(fleet["starts_shortage"], "since", "fleet.starts_shortage") } : null,
+      starts_boot: isObj(fleet["starts_boot"]) ? { since: num(fleet["starts_boot"], "since", "fleet.starts_boot"), step: str(fleet["starts_boot"], "step", "fleet.starts_boot") } : null,
+      starts_machine_rate: typeof fleet["starts_machine_rate"] === "number" ? fleet["starts_machine_rate"] : null,
     };
   },
   borrow: (o) =>
@@ -2103,7 +2115,7 @@ function parseStartsHost(v: unknown, i: number): StartsHost {
   if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
   const kind = str(v, "kind", where);
   if (kind !== "starts" && kind !== "gpu") throw new ProtocolError(`${where}.kind is ${kind}`);
-  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where) };
+  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where), rate: typeof v["rate"] === "number" ? v["rate"] : null };
 }
 
 function parseMachineHost(v: unknown, i: number): MachineHost {

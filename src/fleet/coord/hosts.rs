@@ -100,6 +100,7 @@ use super::Handle;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use fleet_core::event::ScaleInstance;
+use fleet_core::state::StartsStep;
 use fleet_core::Event;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -828,6 +829,8 @@ pub async fn run_from(
     let mut reported = false;
     // What the state was last told of a shortage of the Starts host.
     let mut told_shortage: Option<Vec<String>> = None;
+    // None until this launcher has said anything: a stored record it did not make is replaced.
+    let mut told_boot: Option<Option<StartsStep>> = None;
     // Every host whose agent said hello in this process, with when a list last named it (or
     // the hello, if later): kept while lists name it, so one hello is enough, and dropped once
     // no list has named it for the agent deadline (hellos of other groups' hosts included).
@@ -1361,6 +1364,23 @@ pub async fn run_from(
                     })
                     .await;
                 told_shortage = now_short;
+            }
+            // How far EC2 has got with it, for the page to say while the GPU hosts stand in.
+            if errors.is_empty() {
+                let states = || listed.iter().flatten().flatten().map(|h| h.state.as_str());
+                let step = if want == 0 {
+                    None
+                } else if states().any(|s| s == "running") {
+                    Some(StartsStep::Booted)
+                } else if !recent.is_empty() || states().any(|s| s == "pending") {
+                    Some(StartsStep::InstancePending)
+                } else {
+                    None
+                };
+                if Some(step) != told_boot {
+                    handle.send(Event::StartsBoot { at: 0, step }).await;
+                    told_boot = Some(step);
+                }
             }
         }
         if !errors.is_empty() {
@@ -4208,6 +4228,8 @@ mod tests {
         hello_failures: HelloListingFailures,
         /// The codes of each `Event::StartsShortage` the group sent.
         shortages: Arc<Mutex<Vec<Vec<String>>>>,
+        /// The step of each `Event::StartsBoot` the group sent.
+        boots: Arc<Mutex<Vec<Option<StartsStep>>>>,
         logs: Logs,
         _guard: tracing::subscriber::DefaultGuard,
         start: Instant,
@@ -4248,14 +4270,16 @@ mod tests {
             let (cmds, mut rx) = tokio::sync::mpsc::channel(64);
             let shortages: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
             let told = shortages.clone();
+            let boots: Arc<Mutex<Vec<Option<StartsStep>>>> = Arc::default();
+            let told_boots = boots.clone();
             tokio::spawn(async move {
                 while let Some(cmd) = rx.recv().await {
-                    if let super::super::Cmd::Apply {
-                        event: Event::StartsShortage { codes, .. },
-                        ..
-                    } = cmd
-                    {
-                        told.lock().unwrap().push(codes);
+                    if let super::super::Cmd::Apply { event, .. } = cmd {
+                        match event {
+                            Event::StartsShortage { codes, .. } => told.lock().unwrap().push(codes),
+                            Event::StartsBoot { step, .. } => told_boots.lock().unwrap().push(step),
+                            _ => {}
+                        }
                     }
                 }
             });
@@ -4300,6 +4324,7 @@ mod tests {
                 hellos,
                 hello_failures,
                 shortages,
+                boots,
                 logs,
                 _guard: guard,
                 start,
@@ -4361,6 +4386,40 @@ mod tests {
             c.on_demand_max = cap;
             c.agent_deadline = None;
         })
+    }
+
+    /// The Starts group says how far EC2 has got with its host, once per step: asked for,
+    /// running, and none once the fleet sleeps. The GPU group says nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_starts_group_says_how_far_ec2_has_got_with_its_host() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        assert_eq!(
+            *r.boots.lock().unwrap(),
+            [Some(StartsStep::InstancePending)]
+        );
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        r._power.send("asleep".into()).unwrap();
+        r.until(200).await;
+        assert_eq!(
+            *r.boots.lock().unwrap(),
+            [
+                Some(StartsStep::InstancePending),
+                Some(StartsStep::Booted),
+                None
+            ]
+        );
+
+        let gpu = DeadlineRun::start(Arc::new(FakeHosts::default()), "awake");
+        gpu.until(30).await;
+        assert!(gpu.boots.lock().unwrap().is_empty());
     }
 
     fn counts(v: &[(&str, usize)]) -> BTreeMap<String, usize> {

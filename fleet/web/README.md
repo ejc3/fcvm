@@ -144,6 +144,9 @@ Starts has the panel open in its right column on a wide screen (`core/machine.ts
 `app/_wall/Machine.tsx`). Nothing is drawn until the fleet says what the machine is. The mock makes
 up its machines (`mock/machine.ts`, one report every `FLEET_MOCK_MACHINE_MS`); Starts shows the
 line only on the fleet path (`FLEET_MOCK_HOST=127.0.0.2`), as `playwright.machine.config.ts` runs it.
+While a GPU host serves Starts in place of the Starts machine, the page says so under that line and
+beside the rate (`core/starts-notice.ts`, `app/_wall/StartsNotice.tsx`); the mock takes the state
+for it in `POST /mock/starts-hosts`.
 
 **Explainer cards.** The first time a visitor opens a mode, a card over the demo says what is
 running there, what to try and what is notable (`core/explainer.ts`, `app/_wall/Explainer.tsx`).

@@ -328,6 +328,9 @@ export class StartsClient {
     this.state.connected = false;
   }
 
+  /** The name of the host the board comes from. */
+  servingHost = (): string | null => this.serving?.entry.host ?? null;
+
   subscribeHud = (cb: () => void): (() => void) => {
     this.hudListeners.add(cb);
     return () => this.hudListeners.delete(cb);

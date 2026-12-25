@@ -461,6 +461,9 @@ pub enum AgentMsg {
         ipv4: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v4_port: Option<u16>,
+        /// The verified starts a second the demo is set to on this host (`--starts-rate`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<u32>,
     },
     /// The host's Starts split-flap demo exited or failed to start; retract its published
     /// endpoint so viewers fail over to any other host serving Starts.

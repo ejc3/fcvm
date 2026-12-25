@@ -198,6 +198,8 @@ pub struct StartsCfg {
     pub port: u16,
     /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
+    /// The starts a second in `argv`, which the report states.
+    pub rate: u32,
     /// Serving browsers with TLS (same wildcard cert and dual-stack model as the aggregator).
     pub public: Option<AggregatePublic>,
 }
@@ -229,6 +231,7 @@ impl StartsCfg {
             ipv6: p.and_then(|p| p.ipv6).map(|a| a.to_string()),
             v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
             ipv4,
+            rate: Some(self.rate),
         }
     }
 }
@@ -933,6 +936,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 only: args.starts_only,
                 port: args.starts_port,
                 argv,
+                rate,
                 public,
             })
         } else {
@@ -1796,6 +1800,7 @@ mod tests {
                 only: false,
                 port: 20310,
                 argv: vec!["fcvm".into()],
+                rate: 200,
                 public: Some(public.clone()),
             }
             .command(publish_ip);

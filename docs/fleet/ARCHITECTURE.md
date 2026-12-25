@@ -291,7 +291,10 @@ a reload or a locked phone does not cost a boot; not wanted while the fleet slee
 stored, and a restarted coordinator gives the pages 120 s from its start to come back. The host
 is launched on spot only, and a refusal is asked again after a minute, because the GPU hosts run
 the same demo at their own rate: the page is sent to the Starts host once both its names are
-published, and back to a GPU host from the moment it drains, stops or is gone (`starts_view`).
+published, and back to a GPU host from the moment it drains, stops or is gone (`starts_view`). While a
+GPU host serves it, the page says so: each host's configured rate, the step the Starts host has got to
+and since when (`fleet.starts_boot`, from the launcher's passes and the agent's hello), or that EC2 has
+no spot machine.
 Like pages mode's host it is no host of the wall: the state keeps it apart
 (`fleet.starts_hosts`), and its agent's hello must say `starts_only` and offer nothing of the
 wall's. The spend meter charges it under the same daily ceiling. Its types have built-in
