@@ -18,7 +18,7 @@ import {
   REC_FLAG_REMEMBER_GET_OK,
   REC_FLAG_VERIFIED_MAC,
   STREAM_FLAG_AUDIO_SYNC,
-  STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET,
   STREAM_FLAG_SIMULATED,
   VM_RECORD_LEN,
   writeVmRecord,
@@ -231,10 +231,11 @@ export class MockStarts {
   }
 
   connect(ws: WebSocket): void {
-    if (this.resetWhenAlone && this.clients.size === 0) this.returnToDefault();
+    const reset = this.resetWhenAlone && this.clients.size === 0;
+    if (reset) this.returnToDefault();
     this.clients.add(ws);
     // Send immediate keyframe so UI hydrates board & lineages cleanly.
-    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000));
+    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000), reset ? STREAM_FLAG_RESET : 0);
     if (ws.readyState === ws.OPEN) {
       ws.send(kf);
     }
@@ -281,7 +282,7 @@ export class MockStarts {
     }
   }
 
-  private buildKeyframe(baseUs: number): Uint8Array {
+  private buildKeyframe(baseUs: number, extraFlags = 0): Uint8Array {
     const lineages: LineageSummary[] = this.lineages.map((l) => ({
       tile: l.tile,
       r: l.r,
@@ -298,7 +299,7 @@ export class MockStarts {
     return encodeStreamFrame({
       kind: "keyframe",
       mode: this.mode,
-      flags: this.streamFlags(),
+      flags: this.streamFlags() | extraFlags,
       seq: this.seq++,
       baseUs,
       cols: BOARD_COLS,

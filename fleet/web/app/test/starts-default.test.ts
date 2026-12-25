@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import { MockStartsHost } from "../../mock/starts-host.ts";
 import { StartsClient } from "../_wall/starts-client.ts";
 
@@ -44,11 +45,11 @@ function later(client: StartsClient): Promise<void> {
 }
 
 /** Drop every socket of the host and wait for the page's next one; `meanwhile` runs between. */
-async function blip(host: MockStartsHost, client: StartsClient, meanwhile: () => void = () => {}): Promise<void> {
+async function blip(host: MockStartsHost, client: StartsClient, meanwhile: () => void | Promise<void> = () => {}): Promise<void> {
   const gone = until(client, "the socket closes", () => !client.connected);
   host.dropConnections();
   await gone;
-  meanwhile();
+  await meanwhile();
   await until(client, "the page reconnects", () => client.connected);
 }
 
@@ -100,6 +101,33 @@ describe("StartsClient and the default board", () => {
     expect(client.state.mode).toBe("remember");
     expect(chosen(host)).toEqual([]);
   });
+});
+
+describe("StartsClient, back after a blip to a default board that others are watching", () => {
+  for (const [host_, opts] of [
+    ["a host that resets for a lone viewer", {}],
+    ["a host from before the reset", { resetWhenAlone: false }],
+  ] as const) {
+    it(`takes it and switches nobody: ${host_}`, async () => {
+      const { host, client } = await open(opts);
+      client.start();
+      await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+      client.sendMode("ping");
+      await until(client, "Ping", () => client.state.mode === "ping");
+      host.received.length = 0;
+      // While the page is away somebody else watches, and the board is Show on Christmas.
+      let other: WebSocket | null = null;
+      await blip(host, client, async () => {
+        other = new WebSocket(client.url);
+        await new Promise((resolve) => other!.once("message", resolve));
+        host.choose({ type: "mode", mode: "show" });
+      });
+      await later(client);
+      expect([client.state.mode, client.state.sceneId]).toEqual(["show", 1]);
+      expect(chosen(host)).toEqual([]);
+      other!.close();
+    });
+  }
 });
 
 describe("StartsClient and the scenes a host holds for the beat", () => {

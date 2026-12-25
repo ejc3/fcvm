@@ -2157,9 +2157,16 @@ host has no admission key.
 The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
 2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
 on and `audio_sync` off, whatever the last viewer left. Its pixels are not cleared: what was there
-stays until the scene's VMs flip it. A page shows the same before its first keyframe, and one that
-reconnects to the default board sends the choices it held before (`mode`, `scene`, `ram_disk`,
-`audio_sync`) again. The rate is Ping's, so a probe of the rate selects Ping itself.
+stays until the scene's VMs flip it. A page shows the same before its first keyframe.
+
+The host says when it did that: bit 4 (`0x10`) of the flags (byte 7) is set in the keyframe it
+sends a socket that found no other socket open, and in no other frame. A page that reconnects and
+reads the bit sends the choices it held before (`mode`, `scene`, `ram_disk`, `audio_sync`) again.
+Without the bit it takes the board as it finds it, the default board included, because others are
+watching it. A host from before the bit never sets it, and a page from before it ignores it.
+
+The rate is Ping's, so a probe of the rate selects Ping itself, and puts back the `mode` and
+`scene` it found when it is done, whether or not the rate passed.
 
 A later list with no usable key (`POST /admit-keys`: `422`) changes
 nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo

@@ -34,7 +34,7 @@ use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
     BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
     REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
-    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
+    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET, STREAM_FLAG_SIMULATED,
 };
 use fleet_starts::{
     chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
@@ -44,7 +44,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -444,7 +444,13 @@ struct ViewerSeat(Arc<SharedEngine>);
 
 impl Drop for ViewerSeat {
     fn drop(&mut self) {
-        self.0.board_state.lock().unwrap().viewers -= 1;
+        // A drop must not panic: with the lock poisoned that would abort the process.
+        let mut st = self
+            .0
+            .board_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.viewers = st.viewers.saturating_sub(1);
     }
 }
 
@@ -646,7 +652,8 @@ impl SharedEngine {
     /// scene's VMs flip them.
     fn join(self: &Arc<Self>, base_us: u64) -> (ViewerSeat, Subscription) {
         let mut st = self.board_state.lock().unwrap();
-        if st.viewers == 0 {
+        let alone = st.viewers == 0;
+        if alone {
             st.set_mode(DEFAULT_BOARD.0);
             st.set_scene(DEFAULT_BOARD.1);
             self.ram_disk.store(true, Ordering::Relaxed);
@@ -654,11 +661,13 @@ impl SharedEngine {
             // Clicks the launcher has not taken yet belong to the last viewer's board.
             self.injected_tiles.lock().unwrap().clear();
         }
+        let reset = if alone { STREAM_FLAG_RESET } else { 0 };
+        // Subscribed before it is counted, so a panic here leaves nobody to give back. The seat
+        // is built once the lock is free, because its drop takes the lock.
+        let subscription = self.subscribe_locked(&st, base_us, reset);
         st.viewers += 1;
-        (
-            ViewerSeat(Arc::clone(self)),
-            self.subscribe_locked(&st, base_us),
-        )
+        drop(st);
+        (ViewerSeat(Arc::clone(self)), subscription)
     }
 
     /// Atomically subscribe to the broadcast channel and snapshot the current board under
@@ -666,14 +675,14 @@ impl SharedEngine {
     /// receives an older keyframe after its initial hydration snapshot.
     fn subscribe_with_keyframe(&self, base_us: u64) -> Subscription {
         let st = self.board_state.lock().unwrap();
-        self.subscribe_locked(&st, base_us)
+        self.subscribe_locked(&st, base_us, 0)
     }
 
-    fn subscribe_locked(&self, st: &BoardState, base_us: u64) -> Subscription {
+    fn subscribe_locked(&self, st: &BoardState, base_us: u64, flags: u8) -> Subscription {
         let rx = self.tx.subscribe();
         let frame = StreamFrame {
             mode: st.mode,
-            flags: self.stream_flags(),
+            flags: self.stream_flags() | flags,
             seq: 0,
             base_us,
             payload: StreamPayload::Keyframe {
@@ -5345,6 +5354,59 @@ mod tests {
         let (mut ws, _) = joined(addr).await;
         let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
         assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3]));
+    }
+
+    /// A page sends its choices again only to a host that says it went back to its default for
+    /// this socket. Bit 4 of the stream flags.
+    #[tokio::test]
+    async fn only_the_keyframe_of_a_viewer_who_arrives_alone_says_the_board_was_reset() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let (_first, kf) = joined(addr).await;
+        assert_eq!(kf.flags & 0x10, 0x10, "the viewer is alone");
+        let (_second, kf) = joined(addr).await;
+        assert_eq!(kf.flags & 0x10, 0, "somebody is watching");
+        let (_rx, resync) = engine.subscribe_with_keyframe(unix_us_now());
+        assert_eq!(StreamFrame::decode(&resync).unwrap().flags & 0x10, 0);
+    }
+
+    #[test]
+    fn a_seat_gives_its_place_back_on_a_poisoned_lock_and_never_below_zero() {
+        let engine = SharedEngine::new(1);
+        drop(ViewerSeat(Arc::clone(&engine)));
+        assert_eq!(engine.board_state.lock().unwrap().viewers, 0);
+        let poisoner = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.board_state.lock().unwrap();
+            panic!("poison the board");
+        })
+        .join();
+        drop(ViewerSeat(Arc::clone(&engine)));
+        let st = engine.board_state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.viewers, 0);
+    }
+
+    /// A join that panics must unwind: a seat built while the lock is held would take it again as
+    /// it drops.
+    #[test]
+    fn a_join_that_panics_unwinds_and_counts_nobody() {
+        let engine = SharedEngine::new(1);
+        // A board of the wrong size is refused by the keyframe's encoder.
+        engine.board_state.lock().unwrap().board.pop();
+        let joining = Arc::clone(&engine);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(joining.join(0));
+            }));
+            done_tx.send(joined.is_err()).unwrap();
+        });
+        let panicked = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the join never unwound");
+        assert!(panicked);
+        let st = engine.board_state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.viewers, 0);
     }
 
     /// The smokes prove a board by its verified starts, which in Show come only from tiles a

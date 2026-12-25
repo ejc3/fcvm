@@ -8,7 +8,6 @@ import {
   afterLiveFailure,
   buildHudSnapshot,
   createStartsState,
-  DEFAULT_BOARD,
   decodeStreamFrame,
   FIRST_LIVE_TRY,
   ingestStreamFrame,
@@ -21,6 +20,7 @@ import {
   type LiveTry,
   STREAM_FLAG_AUDIO_SYNC,
   STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_RESET,
   type StartsEngineState,
   type StreamFrame,
   type StartsHudSnapshot,
@@ -83,7 +83,7 @@ interface Conn {
   syncId: number;
   /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
   pendingAdopt?: boolean;
-  /** Reopened on the page's host: its first keyframe says whether the host went back to its default. */
+  /** Reopened on the page's host: its first keyframe says whether the host reset the board for this socket. */
   pendingReturn?: boolean;
   /** The scenes its host holds for the beat, from its `sync_reply`. */
   beatScenes?: readonly number[];
@@ -578,11 +578,9 @@ export class StartsClient {
         }
         if (conn.pendingReturn && frame.kind === "keyframe") {
           conn.pendingReturn = false;
-          // A host that nobody else watched goes back to its default board for this socket.
-          // Any other board is one somebody chose, and the page takes it.
-          if (frame.mode === DEFAULT_BOARD.mode && frame.sceneId === DEFAULT_BOARD.sceneId) {
-            this.carryChoices(this.choices(), frame);
-          }
+          // Only the host knows that nobody else was watching and it put the board back. Any
+          // other board is one somebody chose, the default included, and the page takes it.
+          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(this.choices(), frame);
         }
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
