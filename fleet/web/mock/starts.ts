@@ -42,6 +42,23 @@ import {
   waveOrder,
 } from "../core/starts-scenes.ts";
 
+/** The time between ticks. */
+const TICK_MS = 50;
+
+/** One second's receipts, until the tick that closes it. */
+interface SecondAcc {
+  verified: number;
+  failed: number;
+  digest: bigint;
+  latencies: number[];
+  pongRtts: number[];
+  beatErrs: number[];
+}
+
+function emptySecond(): SecondAcc {
+  return { verified: 0, failed: 0, digest: fnv64Init(), latencies: [], pongRtts: [], beatErrs: [] };
+}
+
 /** How long a Remember card keeps the colour a viewer gave it. */
 const REMEMBER_HOLD_MS = 60_000;
 
@@ -108,14 +125,10 @@ export class MockStarts {
   private board = new Uint8Array(BOARD_TILES * 4);
   private readonly tileCounts = new Uint16Array(BOARD_TILES);
 
-  // 1 Hz second-summary accumulator
-  private curSec = 0;
-  private secVerified = 0;
-  private secFailed = 0;
-  private secDigest = fnv64Init();
-  private secLatencies: number[] = [];
-  private secPongRtts: number[] = [];
-  private secBeatErrs: number[] = [];
+  // 1 Hz second summaries: the seconds still open, by the second of their receipts' PONG, and
+  // the next one to close.
+  private readonly openSecs = new Map<number, SecondAcc>();
+  private nextSec = 0;
   private readonly auditBySec = new Map<number, VmRecord[]>();
 
   // Mode 2 stateful lineages (6x6 centered sub-board)
@@ -245,9 +258,9 @@ export class MockStarts {
 
   start(): void {
     if (this.timer !== null) return;
-    this.curSec = Math.floor(this.coordNowMs() / 1000);
+    this.nextSec = Math.floor((this.coordNowMs() - TICK_MS) / 1000);
     this.lastSceneAdvanceMs = this.coordNowMs();
-    this.timer = setInterval(() => this.tick(), 50);
+    this.timer = setInterval(() => this.tick(), TICK_MS);
   }
 
   stop(): void {
@@ -277,10 +290,7 @@ export class MockStarts {
     if (reset) this.returnToDefault();
     this.clients.add(ws);
     // Send immediate keyframe so UI hydrates board & lineages cleanly.
-    // A tick's receipts reach up to 50 ms past its time. Once some of the next second's have gone
-    // out, the keyframe is of that second: the page misses part of it, not of the one before.
-    const nowMs = Math.max(this.coordNowMs(), this.curSec * 1000);
-    const kf = this.buildKeyframe(Math.round(nowMs * 1000), reset ? STREAM_FLAG_RESET : 0);
+    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000), reset ? STREAM_FLAG_RESET : 0);
     if (ws.readyState === ws.OPEN) {
       ws.send(kf);
     }
@@ -516,7 +526,9 @@ export class MockStarts {
       flags,
       vmSeq: seq,
       gen,
-      tStartDu: offsetUs - readyUs - armWaitUs - pongUs,
+      // As from a host, a record is sent after its PONG: the PONGs of a tick's records are spread
+      // over the tick that just ended.
+      tStartDu: offsetUs - TICK_MS * 1000 - readyUs - armWaitUs - pongUs,
       dReadyUs: readyUs,
       dPingUs: armWaitUs,
       dPongUs: pongUs,
@@ -642,30 +654,30 @@ export class MockStarts {
       }
     }
 
-    // Update 1 Hz audit digest + latency percentiles; defer summary broadcasts until AFTER
-    // this tick's records are broadcast so straddling-second records always precede their summary
-    // and frame sequence numbers remain strictly monotonic.
-    const pendingSummaries: SecondSummary[] = [];
+    // Each record counts in the second of its PONG. Summaries are broadcast AFTER this tick's
+    // records, so a second's records always precede its summary and frame sequence numbers
+    // remain strictly monotonic.
     const scratch = new Uint8Array(VM_RECORD_LEN);
     const scratchView = new DataView(scratch.buffer);
     for (const r of records) {
       const tPongSec = Math.floor((baseUs + r.tStartDu + r.dReadyUs + r.dPingUs + r.dPongUs) / 1_000_000);
-      if (tPongSec > this.curSec) {
-        pendingSummaries.push(this.takeSecondSummary(this.curSec));
-        this.curSec = tPongSec;
+      let acc = this.openSecs.get(tPongSec);
+      if (!acc) {
+        acc = emptySecond();
+        this.openSecs.set(tPongSec, acc);
       }
       writeVmRecord(scratchView, 0, r);
-      this.secDigest = fnv64UpdateBytes(this.secDigest, scratch, 0, VM_RECORD_LEN);
-      this.secVerified += 1;
-      this.secLatencies.push(r.dReadyUs + r.dPongUs);
-      this.secPongRtts.push(r.dPongUs);
+      acc.digest = fnv64UpdateBytes(acc.digest, scratch, 0, VM_RECORD_LEN);
+      acc.verified += 1;
+      acc.latencies.push(r.dReadyUs + r.dPongUs);
+      acc.pongRtts.push(r.dPongUs);
       if ((r.flags & REC_FLAG_BEAT_ARMED) !== 0) {
-        this.secBeatErrs.push(((r.vmSeq * 197) % 1400) - 450);
+        acc.beatErrs.push(((r.vmSeq * 197) % 1400) - 450);
       }
-      let bucket = this.auditBySec.get(this.curSec);
+      let bucket = this.auditBySec.get(tPongSec);
       if (!bucket) {
         bucket = [];
-        this.auditBySec.set(this.curSec, bucket);
+        this.auditBySec.set(tPongSec, bucket);
         if (this.auditBySec.size > 15) {
           const oldest = Math.min(...this.auditBySec.keys());
           this.auditBySec.delete(oldest);
@@ -674,11 +686,12 @@ export class MockStarts {
       bucket.push(r);
     }
 
-    // Also flush summary if wall second advanced with 0 records (e.g. Paint mode idle).
-    const wallSec = Math.floor(nowMs / 1000);
-    if (wallSec > this.curSec) {
-      pendingSummaries.push(this.takeSecondSummary(this.curSec));
-      this.curSec = wallSec;
+    // A later tick's records have their PONGs no earlier than one tick before now, however soon
+    // it comes, so the seconds before that are complete (one with no records included).
+    const pendingSummaries: SecondSummary[] = [];
+    const openFrom = Math.floor((nowMs - TICK_MS) / 1000);
+    for (; this.nextSec < openFrom; this.nextSec++) {
+      pendingSummaries.push(this.takeSecondSummary(this.nextSec));
     }
 
     if (records.length > 0 && this.clients.size > 0) {
@@ -718,25 +731,20 @@ export class MockStarts {
       const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * q));
       return sorted[idx]!;
     };
-    const summary: SecondSummary = {
+    const acc = this.openSecs.get(sec) ?? emptySecond();
+    this.openSecs.delete(sec);
+    return {
       secUnix: sec,
-      verifiedCount: this.secVerified,
-      failedCount: this.secFailed,
-      p50StartToPongUs: pct(this.secLatencies, 0.5),
-      p99StartToPongUs: pct(this.secLatencies, 0.99),
-      p50PongRttUs: pct(this.secPongRtts, 0.5),
-      beatErrP50Us: pct(this.secBeatErrs, 0.5),
-      beatErrP99Us: pct(this.secBeatErrs, 0.99),
-      digestFnv64: this.secDigest,
+      verifiedCount: acc.verified,
+      failedCount: acc.failed,
+      p50StartToPongUs: pct(acc.latencies, 0.5),
+      p99StartToPongUs: pct(acc.latencies, 0.99),
+      p50PongRttUs: pct(acc.pongRtts, 0.5),
+      beatErrP50Us: pct(acc.beatErrs, 0.5),
+      beatErrP99Us: pct(acc.beatErrs, 0.99),
+      digestFnv64: acc.digest,
       activeHosts: 1,
       sceneId: this.sceneId,
     };
-    this.secVerified = 0;
-    this.secFailed = 0;
-    this.secDigest = fnv64Init();
-    this.secLatencies = [];
-    this.secPongRtts = [];
-    this.secBeatErrs = [];
-    return summary;
   }
 }
