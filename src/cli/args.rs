@@ -1195,8 +1195,9 @@ pub struct FleetAgentArgs {
 
     /// Pages mode: run pages mode's host module (`fcvm fleet renders-bench`'s) while the
     /// coordinator orders it to (docs/fleet/ARCHITECTURE.md, "Pages mode"). The agent must run
-    /// in a subgroup of a delegated systemd unit, as renders-bench must.
-    #[arg(long, requires = "renders_args")]
+    /// in a subgroup of a delegated systemd unit, as renders-bench must, and not as root, so it
+    /// takes no IPv6 prefix (--frames-ipv6 names the frame socket's address).
+    #[arg(long, requires = "renders_args", conflicts_with_all = ["ipv6_prefix", "ipv6_prefix_from_imds"])]
     pub renders: bool,
 
     /// Pages mode: one of the module's options, as `fcvm fleet renders-bench` takes it
@@ -1207,15 +1208,13 @@ pub struct FleetAgentArgs {
     pub renders_args: Vec<String>,
 
     /// Pages mode: the frame socket's IPv6 address, already on one of the host's interfaces
-    /// (a unit run as root puts it there before the agent). The agent only binds it, so it may
-    /// run as an unprivileged user; without this (and without --frames-ipv6-from-imds) an
-    /// agent with an IPv6 prefix serves on the prefix's ::1, which it puts on the host itself
-    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["frames_ipv6_from_imds", "ipv6_prefix", "ipv6_prefix_from_imds"])]
+    /// (a unit run as root puts it there before the agent). The agent only binds it
+    #[arg(long, requires_all = ["renders", "tls"], conflicts_with = "frames_ipv6_from_imds")]
     pub frames_ipv6: Option<std::net::Ipv6Addr>,
 
     /// Pages mode: the frame socket's IPv6 address is `<prefix>::1` of the IPv6 prefix IMDS
     /// gives the instance's primary interface, already on the host, as --frames-ipv6
-    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["ipv6_prefix", "ipv6_prefix_from_imds"])]
+    #[arg(long, requires_all = ["renders", "tls"])]
     pub frames_ipv6_from_imds: bool,
 
     /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
