@@ -26,6 +26,7 @@ export * from "./windows.ts";
 export * from "./minecraft.ts";
 export * from "./machine.ts";
 export * from "./starts-notice.ts";
+export * from "./minecraft-blocks.ts";
 export * as fmt from "./format.ts";
 export * from "./minecraft-textures.ts";
 export * from "./minecraft-mesh.ts";

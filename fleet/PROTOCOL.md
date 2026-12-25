@@ -4671,12 +4671,18 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
 - `GET /view` (WebSocket): `503` before the first scene in a fleet run. The first message is
   `{"admit": "<direct token>"}`, checked against the scene's `admit_keys` as a renderer checks
   `/frames` (expired, unknown key or anything else: close 1008); with no `admit_keys` (a local
-  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Then the
-  tile sends text messages:
+  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Beside
+  either, `"blocks": true` asks for each column's blocks (below); the page's 3D view asks, a map
+  read for its top blocks does not. A tile from before blocks reads past it and sends what it
+  always sent, and a socket that does not ask gets the messages of a tile from before them. Then
+  the tile sends text messages:
   - `{"type": "hello", "tile": "mc-2", "generation": 7, "viewer": "v-12", "materials": [...48
     names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null, "actions": true}`.
     `actions`: this tile sends an `action` message for each place and dig. Without it the page
-    takes the first change near the driven bot for the action's.
+    takes the first change near the driven bot for the action's. To a socket that asked for
+    blocks: `"blocks": [...63 names]`, what the codes 1 to 63 in the runs below stand for: the 48
+    materials, then 15 more (`birch_log` to `torch`; `fleet/minecraft/src/blocks.rs`). 0 is air.
+    The page draws a name it does not know as unknown.
   - `{"type": "map", "seq": 41, "region": {"x0", "z0", "w", "h"}, "cells": "<base64>"}`: every
     column, row by row (z then x), two bytes each: its top block's material (an index into
     `materials`) and its height (`y + 64`, held to 0..255). Sent on connect, when the region
@@ -4684,9 +4690,25 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     layout and of the same length (the page refuses another length): for each column the highest
     block that is not leaves, a plant or water. The page reads it only under those three; without
     it the page guesses the forest floor and the lake's bed from the columns beside them.
+    To a socket that asked for blocks, `"blocks": "<base64>"` in place of `ground`. Decoded, it is
+    a table and an index into it. The table: a varint count of the different columns, then each
+    column as its number of runs (one byte) and, for each run, the block's code and how many of
+    it (one byte each). The index: one varint for each column of the region, row by row, its
+    place in the table. (A varint is 7 bits a byte, lowest first, the high bit set on all but the
+    last.) A column's runs start at its top block and go down to where nothing more of it can be
+    seen: its first three full blocks in a row, or further, to where the lowest of the eight
+    columns round it stops. What is under the last run is not said; the page draws soil and stone.
+    At most 24 runs over 96 blocks a column, and at most 8 bytes a column over the map: a map over
+    that goes out without `blocks`. The page refuses blocks past 24 runs or 256 levels a column or
+    16 bytes a column over the map, an index outside the table or bytes left over, says so in its
+    console, and draws the top blocks.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
-    ground that changed, read only by a page that holds a `map.ground`.
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional
+    `"ground": [[index, material, height], ...]`, the ground that changed, read only by a page
+    that holds a `map.ground`. A socket whose last `map` had `blocks` is sent, in place of
+    `ground`, `"blocks": [[index, code, count, code, count, ...], ...]`: the whole runs of each
+    column whose runs changed, whether or not its top block did. One that asked for blocks and
+    whose last `map` came without them is sent `ground` as if it had not asked.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
     second. `drive` is the last drive message whose effect the tile saw (the driven bot moved
@@ -4695,8 +4717,8 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     page lights every world at mid-morning.
 
   `ground` and `day_time` are optional: without them the page guesses the forest floor and the
-  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map`, and
-  in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
+  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map` that
+  has no `blocks`, and to a socket with such a map in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
   packets carried no day clock that moved (none in 150 s on five servers, 2026-11-24), so every
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,

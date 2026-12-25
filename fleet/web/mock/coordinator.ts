@@ -1878,7 +1878,7 @@ export class MockCoordinator {
       return;
     }
     if (req.method === "GET" && url.pathname === "/mock/minecraft-record") {
-      json(200, { intents: this.minecraft?.intents ?? [], drives: this.minecraft?.drives ?? [], held: this.minecraft?.held ?? [] });
+      json(200, { intents: this.minecraft?.intents ?? [], drives: this.minecraft?.drives ?? [], held: this.minecraft?.held ?? [], firsts: this.minecraft?.firsts ?? [] });
       return;
     }
     if (req.method === "GET" && url.pathname === "/mock/windows-actions") {
@@ -1918,6 +1918,8 @@ export class MockCoordinator {
           if (typeof b["servers"] === "number") this.minecraft.resize(b["servers"], typeof b["per_host"] === "number" ? b["per_host"] : undefined);
           if (typeof b["status_off"] === "boolean") this.minecraft.statusOff = b["status_off"];
           if (typeof b["out_of_reach"] === "boolean") this.minecraft.outOfReach = b["out_of_reach"];
+          // `blocks_off`: servers from before blocks were sent, for the sockets opened from now on.
+          if (typeof b["blocks_off"] === "boolean") this.minecraft.blocksOff = b["blocks_off"];
           // `failed`: these servers' numbers, as failed in the hosts' status rows.
           if (Array.isArray(b["failed"])) this.minecraft.failed = new Set(b["failed"].map(Number));
           return { ok: true };

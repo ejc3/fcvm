@@ -392,7 +392,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
       });
       stage3d.current = st;
       setRenderer(st === null ? "flat" : "3d");
-      if (st !== null) setLost(false);
+      if (st === null) return;
+      // from now on, through a lost context too: a socket opened then is still open when the view is back
+      tiles.blocks = true;
+      setLost(false);
     };
     start();
     const restored = () => {
@@ -679,7 +682,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           st.frame(localNow(), {
             stage: area,
             dpr,
-            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
+            tiles: v.cards.map((c, index) => ({ id: c.id, slot: c.slot, index, box: c.box, forkOf: c.forkOf, flight: c.flight, timer: c.timer, dark: c.dark, mine: c.mine, opened: c.opened, answering: driverRef.current?.id === c.id && driverRef.current.driver.answering(localNow()) })),
             reducedMotion,
             labels: (tid) => canvases.current.get(tid),
             flights: flightsRef.current,
