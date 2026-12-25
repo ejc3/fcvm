@@ -977,6 +977,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             scrub: args.scrub,
             scrub_timeout: Duration::from_secs(120),
             quarantine_after: 3,
+            gone_for: slot::GONE_FOR,
             phone,
         },
         spot_notice_url: args.spot_notice_url,
@@ -1292,7 +1293,7 @@ where
         let out = out.clone();
         tokio::spawn(renders::run(cfg, renders_rx, out))
     });
-    let (potato_tx, potato_rx) = watch::channel(None);
+    let (potato_tx, potato_rx) = watch::channel(potato::Order::default());
     let potato_task = agent.potato.clone().map(|cfg| {
         let out = out.clone();
         tokio::spawn(async move {
@@ -1421,8 +1422,14 @@ where
                 }
                 renders_tx.send_replace(Some(order));
             }
-            CoordMsg::Potato { round } => {
-                potato_tx.send_replace(round);
+            CoordMsg::Potato {
+                round,
+                snapshot_steps,
+            } => {
+                potato_tx.send_replace(potato::Order {
+                    round,
+                    snapshot_steps,
+                });
             }
             CoordMsg::Assign {
                 slots: list,
