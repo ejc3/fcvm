@@ -33,7 +33,7 @@ const NAMESPACE_IP: &str = "10.0.2.1";
 pub const NAMESPACE_MAC: &str = "02:fc:00:00:02:01";
 
 /// [`NAMESPACE_MAC`] as bytes.
-fn namespace_mac() -> [u8; 6] {
+pub(super) fn namespace_mac() -> [u8; 6] {
     let mut mac = [0u8; 6];
     for (byte, text) in mac.iter_mut().zip(NAMESPACE_MAC.split(':')) {
         *byte = u8::from_str_radix(text, 16).expect("NAMESPACE_MAC is six hex bytes");
@@ -3815,9 +3815,8 @@ mod tests {
             NAMESPACE_MAC
         );
         assert!(
-            routed.contains("\"address\","),
-            "routed mode references NAMESPACE_MAC but never sets a link address \
-             with it"
+            routed.contains("Some(crate::network::pasta::namespace_mac())"),
+            "routed mode references NAMESPACE_MAC but never makes its bridge with it"
         );
         assert!(
             routed.contains(&format!("GUEST_GATEWAY: &str = \"{}\"", NAMESPACE_IP)),

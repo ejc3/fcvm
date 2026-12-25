@@ -3,6 +3,7 @@ use tracing::{debug, info, warn};
 
 use super::names;
 use super::namespace;
+use super::rtnl;
 use super::tcp_proxy;
 use super::types::generate_mac;
 use super::veth;
@@ -1130,15 +1131,13 @@ impl NetworkManager for RoutedNetwork {
         //     skips DAD only when net.ipv6.conf.all.accept_dad AND the per-device value
         //     are both < 1, and `default` supplies the per-device value for interfaces
         //     created in — or moved into — the namespace after this point.
-        namespace::exec_in_namespace_checked(
-            &ns_name,
-            &[
-                "sysctl",
-                "-w",
-                "net.ipv6.conf.all.accept_dad=0",
-                "net.ipv6.conf.default.accept_dad=0",
-            ],
-        )
+        namespace::within_namespace(&ns_name, || {
+            for conf in ["all", "default"] {
+                std::fs::write(format!("/proc/sys/net/ipv6/conf/{conf}/accept_dad"), "0")
+                    .with_context(|| format!("writing {conf}/accept_dad"))?;
+            }
+            Ok(())
+        })
         .await
         .context("disabling IPv6 DAD in the VM namespace")?;
 
@@ -1192,9 +1191,8 @@ impl NetworkManager for RoutedNetwork {
         )
         .await;
 
-        // 3. Create TAP in namespace
-        // 3-5. In one `ip -batch` (each of these was a process of its own): the TAP Firecracker
-        //      uses, and a bridge with BOTH the TAP and the veth. The bridge does L2
+        // 3-5. What the namespace holds (NamespaceLinks), in one visit by a thread: the TAP
+        //      Firecracker uses, and a bridge with BOTH the TAP and the veth. The bridge does L2
         //      forwarding: VM → TAP → bridge → veth → host. IPv6 for the bridge's own address
         //      (fd00::1) is locally delivered; IPv6 for external destinations traverses the
         //      bridge to the veth peer on the host.
@@ -1209,45 +1207,31 @@ impl NetworkManager for RoutedNetwork {
         //      The gateway IPv6 address takes nodad, so it is usable at once: without it the
         //      address stays "tentative" for ~1-3s and the kernel silently drops all IPv6
         //      packets to it, breaking the VM's default route via fd00::1.
-        let tap = self.tap_device.clone();
-        let gw_cidr = format!("{}/24", GUEST_GATEWAY);
-        let gw6_cidr = &format!("{ROUTED_GATEWAY_IPV6}/64");
-        namespace::ip_batch_in_namespace(
-            &ns_name,
-            &[
-                vec!["tuntap", "add", &tap, "mode", "tap"],
-                vec!["link", "add", BRIDGE_DEVICE, "type", "bridge"],
-                vec![
-                    "link",
-                    "set",
-                    BRIDGE_DEVICE,
-                    "address",
-                    crate::network::pasta::NAMESPACE_MAC,
-                ],
-                vec!["link", "set", &tap, "master", BRIDGE_DEVICE],
-                vec!["link", "set", &guest_veth, "master", BRIDGE_DEVICE],
-                vec!["link", "set", "lo", "up"],
-                vec!["link", "set", &tap, "up"],
-                vec!["link", "set", &guest_veth, "up"],
-                vec!["link", "set", BRIDGE_DEVICE, "up"],
-                vec!["addr", "add", &gw_cidr, "dev", BRIDGE_DEVICE],
-                vec!["addr", "add", gw6_cidr, "dev", BRIDGE_DEVICE, "nodad"],
-            ],
-        )
-        .await
-        .context("configuring the VM namespace's TAP and bridge")?;
-        veth::spread_tap_receive(&ns_name, &tap).await;
+        //
+        //      The default IPv6 route goes through bridge → veth → host: the bridge forwards
+        //      L2 frames from br0 to the veth, and the host kernel routes what its end
+        //      receives. The next hop is the host veth's link-local (reachable by NDP on the
+        //      bridge), which step 8 assigns. The veth was created with `host_mac`, so its
+        //      link-local is known here and needs no `ip link show`.
+        let host_ll: std::net::Ipv6Addr = link_local_from_mac(&host_mac)
+            .with_context(|| format!("deriving a link-local from host veth MAC {host_mac}"))?
+            .parse()
+            .context("parsing the host veth's link-local")?;
+        let links = NamespaceLinks {
+            tap: self.tap_device.clone(),
+            veth: guest_veth.clone(),
+            next_hop: host_ll,
+        };
+        namespace::within_namespace(&ns_name, move || links.make_here())
+            .await
+            .context("configuring the VM namespace's TAP and bridge")?;
 
         // 6. Bring up host veth
-        let output = tokio::process::Command::new("ip")
-            .args(["link", "set", &host_veth, "up"])
-            .output()
-            .await
+        let host_veth_index = rtnl::link_index(&host_veth)
+            .with_context(|| format!("looking up host veth {host_veth}"))?;
+        rtnl::Rtnl::open()
+            .and_then(|mut rtnl| rtnl.set_link(host_veth_index, &LINK_UP))
             .context("bringing up host veth")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("failed to bring up host veth: {}", stderr);
-        }
         // 7. Enable IPv6 forwarding on the host veth only (not all.forwarding —
         //    that prevents link-local auto-assignment on future interfaces).
         write_host_sysctls(
@@ -1300,10 +1284,7 @@ impl NetworkManager for RoutedNetwork {
         //    `tentative` — the instant the VM starts sending. Step 2b keeps the kernel
         //    from claiming it first; assign_link_local_nodad repairs the address if
         //    anything did claim it anyway (see its doc comment).
-        // the veth was created with this MAC, so its link-local needs no `ip link show`
-        let host_ll = link_local_from_mac(&host_mac)
-            .with_context(|| format!("deriving a link-local from host veth MAC {host_mac}"))?;
-        assign_link_local_nodad(&host_veth, &host_ll)
+        assign_link_local_nodad(&host_veth, host_ll)
             .await
             .with_context(|| {
                 format!(
@@ -1313,45 +1294,18 @@ impl NetworkManager for RoutedNetwork {
             })?;
         info!(host_ll = %host_ll, "assigned link-local to host veth");
 
-        // 9. In namespace: default IPv6 route goes through bridge → veth → host.
-        //     The bridge forwards L2 frames from br0 to veth (bridge member).
-        //     The host veth receives them and the host kernel routes to eth0.
-        //     Use the host veth's link-local as nexthop (reachable via NDP on bridge).
-        namespace::exec_in_namespace_checked(
-            &ns_name,
-            &[
-                "ip",
-                "-6",
-                "route",
-                "add",
-                "default",
-                "via",
-                &host_ll,
-                "dev",
-                BRIDGE_DEVICE,
-            ],
-        )
-        .await?;
-
-        // 10. Enable IPv6 forwarding in namespace (for VM traffic forwarding)
-        namespace::exec_in_namespace_checked(
-            &ns_name,
-            &["sysctl", "-w", "net.ipv6.conf.all.forwarding=1"],
-        )
-        .await?;
-
         // IPv4 stays internal to the namespace (bridge at 10.0.2.1 for health checks).
         // All external traffic uses IPv6 — each clone gets a unique IPv6 address,
         // so return routing works naturally without CONNMARK or ECMP workarounds.
 
         // 11. On host: route VM's IPv6 back through veth to the namespace (per-VM, no collision)
-        let vm_route = format!("{}/128", vm_ipv6);
-        run_host_command(
-            "adding host return route for VM IPv6",
-            "ip",
-            &["-6", "route", "replace", &vm_route, "dev", &host_veth],
-        )
-        .await;
+        let vm_address: std::net::Ipv6Addr =
+            vm_ipv6.parse().context("parsing the VM's IPv6 address")?;
+        if let Err(error) = rtnl::Rtnl::open()
+            .and_then(|mut rtnl| rtnl.replace_device_route6(vm_address, host_veth_index))
+        {
+            warn!(%error, "adding host return route for VM IPv6 failed");
+        }
 
         // 12. Add proxy NDP so the network fabric routes VM's IPv6 to this host
         // (default_iface already detected above). Recorded first, with step 13's rule:
@@ -1359,7 +1313,7 @@ impl NetworkManager for RoutedNetwork {
         crate::reclaim::record(
             &self.vm_id,
             crate::reclaim::Resource::RoutedAddress {
-                address: vm_ipv6.parse().context("parsing the VM's IPv6 address")?,
+                address: vm_address,
                 iface: default_iface.clone(),
                 masquerade: self.ipv6_prefix.is_none(),
             },
@@ -1371,22 +1325,13 @@ impl NetworkManager for RoutedNetwork {
             &[(&format!("net/ipv6/conf/{}/proxy_ndp", default_iface), "1")],
         )
         .await;
-        if run_host_command(
-            "adding proxy NDP entry",
-            "ip",
-            &[
-                "-6",
-                "neigh",
-                "add",
-                "proxy",
-                &vm_ipv6,
-                "dev",
-                &default_iface,
-            ],
-        )
-        .await
+        match rtnl::link_index(&default_iface)
+            .and_then(|index| rtnl::Rtnl::open()?.add_proxy_neighbour6(index, vm_address))
         {
-            info!(vm_ipv6 = %vm_ipv6, iface = %default_iface, "added proxy NDP");
+            Ok(()) => info!(vm_ipv6 = %vm_ipv6, iface = %default_iface, "added proxy NDP"),
+            Err(error) => {
+                warn!(%error, iface = %default_iface, "adding proxy NDP entry failed")
+            }
         }
 
         // 13. MASQUERADE outbound IPv6 traffic from the namespace.
@@ -1441,11 +1386,13 @@ impl NetworkManager for RoutedNetwork {
         //     loopback from the host namespace: 127.0.0.1:<port>, or [::1]:<port>
         //     when nothing accepts on 127.0.0.1.
         if !self.forward_localhost.is_empty() {
-            let alias_cidr = format!("{}/32", HOST_LOOPBACK_ALIAS);
-            namespace::exec_in_namespace_checked(
-                &ns_name,
-                &["ip", "addr", "add", &alias_cidr, "dev", BRIDGE_DEVICE],
-            )
+            let alias: std::net::Ipv4Addr = HOST_LOOPBACK_ALIAS
+                .parse()
+                .context("parsing the host loopback alias")?;
+            namespace::within_namespace(&ns_name, move || {
+                let bridge = rtnl::link_index(BRIDGE_DEVICE)?;
+                Ok(rtnl::Rtnl::open()?.add_address(bridge, alias, 32)?)
+            })
             .await
             .context("assigning host loopback alias for --forward-localhost")?;
 
@@ -1675,6 +1622,57 @@ async fn run_host_command(what: &str, program: &str, args: &[&str]) -> bool {
     }
 }
 
+/// `ip link set ... up`.
+const LINK_UP: rtnl::LinkChange = rtnl::LinkChange {
+    mtu: None,
+    master: None,
+    up: true,
+    no_ipv6_link_local: false,
+};
+
+/// What a routed VM's namespace holds besides its end of the veth.
+struct NamespaceLinks {
+    tap: String,
+    veth: String,
+    /// The host veth's link-local.
+    next_hop: std::net::Ipv6Addr,
+}
+
+impl NamespaceLinks {
+    /// Make them in the calling thread's namespace. By netlink and `/proc/sys`: as `ip`,
+    /// `sysctl` and `sh` processes these were 9 of the 13 processes a routed wake started,
+    /// one after another.
+    fn make_here(self) -> Result<()> {
+        let mut rtnl = rtnl::Rtnl::open().context("opening a netlink socket")?;
+        rtnl::add_tap(&self.tap).with_context(|| format!("creating TAP {}", self.tap))?;
+        rtnl.add_bridge(BRIDGE_DEVICE, Some(crate::network::pasta::namespace_mac()))
+            .context("creating the bridge")?;
+        let index =
+            |name: &str| rtnl::link_index(name).with_context(|| format!("looking up {name}"));
+        let bridge = index(BRIDGE_DEVICE)?;
+        for port in [&self.tap, &self.veth] {
+            let port_up = rtnl::LinkChange {
+                master: Some(bridge),
+                ..LINK_UP
+            };
+            rtnl.set_link(index(port)?, &port_up)
+                .with_context(|| format!("putting {port} on the bridge"))?;
+        }
+        for link in [index("lo")?, bridge] {
+            rtnl.set_link(link, &LINK_UP).context("bringing links up")?;
+        }
+        rtnl.add_address(bridge, GUEST_GATEWAY.parse()?, 24)
+            .context("assigning the gateway address")?;
+        rtnl.add_address6(bridge, ROUTED_GATEWAY_IPV6.parse()?, 64)
+            .context("assigning the IPv6 gateway address")?;
+        veth::spread_tap_receive_here(&self.tap);
+        rtnl.add_default_route6(self.next_hop, bridge)
+            .context("adding the default IPv6 route")?;
+        std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1")
+            .context("enabling IPv6 forwarding in the namespace")
+    }
+}
+
 /// Assign `link_local` to `iface` as a scope-link address that is usable immediately.
 ///
 /// "Immediately" is the whole point: this address is the VM namespace's IPv6
@@ -1693,34 +1691,16 @@ async fn run_host_command(what: &str, program: &str, args: &[&str]) -> bool {
 /// address already. Any other add failure (wrong device, permissions, ENOBUFS)
 /// propagates as an error without deleting anything: a blind `addr del` on such a
 /// failure could remove a valid in-use address.
-async fn assign_link_local_nodad(iface: &str, link_local: &str) -> Result<()> {
-    let cidr = format!("{}/64", link_local);
-    let add = || async {
-        tokio::process::Command::new("ip")
-            .args([
-                "-6", "addr", "add", &cidr, "dev", iface, "scope", "link", "nodad",
-            ])
-            .output()
-            .await
-            .context("running `ip -6 addr add` for host veth link-local")
-    };
-
-    let first = add().await?;
-    if first.status.success() {
-        return Ok(());
+async fn assign_link_local_nodad(iface: &str, link_local: std::net::Ipv6Addr) -> Result<()> {
+    let index = rtnl::link_index(iface).with_context(|| format!("looking up {iface}"))?;
+    let add = || rtnl::Rtnl::open()?.add_address6(index, link_local, 64);
+    match add() {
+        Ok(()) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("adding {link_local}/64 to {iface}"));
+        }
     }
-
-    // Decide from the interface's actual state, not iproute2's error text (which
-    // varies across versions/locales), whether this is the already-assigned case.
-    if !iface_holds_ipv6_address(iface, link_local).await? {
-        anyhow::bail!(
-            "`ip -6 addr add {} dev {}` failed and the address is not present: {}",
-            cidr,
-            iface,
-            String::from_utf8_lossy(&first.stderr).trim()
-        );
-    }
-
     warn!(
         iface = %iface,
         link_local = %link_local,
@@ -1729,51 +1709,22 @@ async fn assign_link_local_nodad(iface: &str, link_local: &str) -> Result<()> {
     run_host_command(
         "removing pre-existing link-local from host veth",
         "ip",
-        &["-6", "addr", "del", &cidr, "dev", iface],
+        &[
+            "-6",
+            "addr",
+            "del",
+            &format!("{link_local}/64"),
+            "dev",
+            iface,
+        ],
     )
     .await;
-
-    let second = add().await?;
-    if second.status.success() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "could not assign a non-tentative link-local {} to {}: the guest's IPv6 \
-         default-route nexthop would be unreachable: {}",
-        link_local,
-        iface,
-        String::from_utf8_lossy(&second.stderr).trim()
-    );
-}
-
-/// Whether `iface` currently holds the IPv6 address `address`.
-///
-/// Addresses are compared parsed (`Ipv6Addr`), so a textual-form difference between
-/// what fcvm computed and what the kernel prints can never cause a false negative.
-async fn iface_holds_ipv6_address(iface: &str, address: &str) -> Result<bool> {
-    let want: std::net::Ipv6Addr = address
-        .parse()
-        .with_context(|| format!("parsing IPv6 address {}", address))?;
-    let output = tokio::process::Command::new("ip")
-        .args(["-j", "-6", "addr", "show", "dev", iface])
-        .output()
-        .await
-        .context("running `ip -j -6 addr show`")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`ip -j -6 addr show dev {}` failed: {}",
-            iface,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let links: Vec<serde_json::Value> =
-        serde_json::from_slice(&output.stdout).context("parsing `ip -j -6 addr show` JSON")?;
-    Ok(links
-        .iter()
-        .flat_map(|link| link["addr_info"].as_array().into_iter().flatten())
-        .filter_map(|addr| addr["local"].as_str())
-        .filter_map(|s| s.parse::<std::net::Ipv6Addr>().ok())
-        .any(|a| a == want))
+    add().with_context(|| {
+        format!(
+            "could not assign a non-tentative link-local {link_local} to {iface}: the guest's \
+             IPv6 default-route nexthop would be unreachable"
+        )
+    })
 }
 
 /// Generate the EUI-64 link-local address for an interface from its MAC.
@@ -2051,21 +2002,14 @@ async fn hold_hairpin_rule_with(
 
 /// Detect the default IPv6 outgoing interface
 pub(crate) async fn detect_default_ipv6_interface() -> Option<String> {
-    let output = tokio::process::Command::new("ip")
-        .args(["-6", "route", "show", "default"])
-        .output()
-        .await
-        .ok()?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Parse "default via fe80::face:b00c dev eth0 ..."
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let Some(idx) = parts.iter().position(|&p| p == "dev") {
-            return parts.get(idx + 1).map(|s| s.to_string());
+    let found = rtnl::Rtnl::open().and_then(|mut rtnl| rtnl.default_link6());
+    match found {
+        Ok(index) => index.and_then(rtnl::link_name),
+        Err(error) => {
+            warn!(%error, "reading the host's default IPv6 route failed");
+            None
         }
     }
-    None
 }
 
 #[cfg(test)]
@@ -2151,45 +2095,149 @@ mod tests {
             .next()
             .expect("routed.rs has a production section");
         assert!(routed.contains("host_ipv6: Some(ROUTED_GATEWAY_IPV6.to_string())"));
-        assert!(routed.contains("&format!(\"{ROUTED_GATEWAY_IPV6}/64\")"));
-        assert!(routed.contains("crate::network::pasta::NAMESPACE_MAC"));
+        assert!(routed.contains("rtnl.add_address6(bridge, ROUTED_GATEWAY_IPV6.parse()?, 64)"));
+        assert!(routed.contains("Some(crate::network::pasta::namespace_mac())"));
     }
 
-    /// The network step of a routed setup, from "setting up routed networking" to the host
-    /// veth's link-local, runs as few helper processes as it can: each was 4 to 9 ms in a
-    /// row, and the step took 144 ms at the median with 8 restores at once against 76 ms
-    /// once the namespace's links went into one `ip -batch`, the host sysctls were written
-    /// from fcvm and the link-local came from the MAC the veth was created with.
-    ///
-    /// RED BEFORE THE FIX: the step ran 7 `exec_in_namespace_checked` calls besides the
-    /// TAP and bridge helpers, `sysctl` for the host veth, and `ip link show` for its MAC.
+    /// `setup` starts no process of its own for a VM with `--ipv6-prefix` but the ones in
+    /// `names::reserve`, `create_veth_pair` and `host_route_for`: each was 2 ms or more, one
+    /// after another, and a wake waited for 13 of them. The two commands left in it are for a
+    /// host whose prefix was detected (the default route check and the MASQUERADE rule).
     #[test]
-    fn the_routed_network_step_runs_few_helper_processes() {
+    fn a_routed_setup_starts_no_process_per_link_address_or_route() {
         let source = include_str!("routed.rs");
-        let start = source.find("\"setting up routed networking\"").unwrap();
-        let end = source.find("\"assigned link-local to host veth\"").unwrap();
-        let step = &source[start..end];
+        let step = &source[source.find("    async fn setup(&mut self)").unwrap()..];
+        let step = &step[..step.find("\n    async fn cleanup(&mut self)").unwrap()];
+        assert!(!step.contains("exec_in_namespace"));
+        assert!(!step.contains("create_tap_in_ns(") && !step.contains("connect_tap_to_veth("));
+        assert_eq!(step.matches("Command::new(").count(), 1);
+        assert_eq!(step.matches("run_host_command(").count(), 1);
+        assert!(step.contains(".args([\"-6\", \"route\", \"show\", \"default\"])"));
+        assert!(step.contains("\"adding IPv6 MASQUERADE rule\""));
+    }
+
+    /// What the namespace holds after its one visit, read back with `ip` and `sysctl`: the
+    /// links, addresses, default route and settings that commands made before. And the host
+    /// end's link-local is usable at once, also when the address was there already.
+    #[cfg(feature = "privileged-tests")]
+    #[tokio::test]
+    async fn a_namespace_gets_its_links_addresses_and_default_route() {
+        let (name, host_veth, guest_veth) = ("fcvm-test-links", "test-links-h", "test-links-g");
+        let _ = veth::delete_veth_pair(host_veth).await;
+        let _ = namespace::delete_namespace(name).await;
         assert_eq!(
-            step.matches("exec_in_namespace_checked(").count(),
-            1,
-            "one in-namespace command besides the batch (the DAD sysctls)"
+            namespace::create_namespace(name).await.unwrap(),
+            namespace::NamespaceCreation::Created
         );
-        assert_eq!(step.matches("ip_batch_in_namespace(").count(), 1);
+        let (host_mac, _) = veth::create_veth_pair(host_veth, guest_veth, name)
+            .await
+            .unwrap();
+        let next_hop: std::net::Ipv6Addr = link_local_from_mac(&host_mac).unwrap().parse().unwrap();
+        let links = NamespaceLinks {
+            tap: "test-links-t".to_string(),
+            veth: guest_veth.to_string(),
+            next_hop,
+        };
+        namespace::within_namespace(name, move || links.make_here())
+            .await
+            .unwrap();
         assert_eq!(
-            step.matches("\"sysctl\"").count(),
-            1,
-            "a sysctl process besides the namespace's DAD one"
+            rtnl::link_index("test-links-t").ok(),
+            None,
+            "the TAP was made in the host's namespace"
         );
-        for one_process_each in [
-            "create_tap_in_ns(",
-            "connect_tap_to_veth(",
-            "generate_link_local_from_mac(",
-        ] {
-            assert!(
-                !step.contains(one_process_each),
-                "the network step calls {one_process_each}"
-            );
+        let run = |args: &'static [&'static str]| async move {
+            let out = namespace::exec_in_namespace(name, args).await.unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let shown: Vec<serde_json::Value> =
+            serde_json::from_str(&run(&["ip", "-j", "-d", "addr", "show"]).await).unwrap();
+        let link = |wanted: &str| {
+            shown
+                .iter()
+                .find(|l| l["ifname"] == wanted)
+                .unwrap_or_else(|| panic!("no {wanted} in {shown:?}"))
+        };
+        let up = |wanted: &str| {
+            let flags = link(wanted)["flags"].as_array().unwrap();
+            flags.iter().any(|f| f == "UP")
+        };
+        for wanted in ["lo", "br0", "test-links-t", guest_veth] {
+            assert!(up(wanted), "{wanted} is down");
         }
+        for port in ["test-links-t", guest_veth] {
+            assert_eq!(link(port)["master"], "br0");
+        }
+        assert_eq!(link("br0")["address"], crate::network::pasta::NAMESPACE_MAC);
+        assert_eq!(
+            link("test-links-t")["linkinfo"]["info_data"]["persist"],
+            true
+        );
+        let addresses: Vec<(&str, u64)> = link("br0")["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["local"].as_str().unwrap(),
+                    a["prefixlen"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(addresses.contains(&(GUEST_GATEWAY, 24)), "{addresses:?}");
+        assert!(
+            addresses.contains(&(ROUTED_GATEWAY_IPV6, 64)),
+            "{addresses:?}"
+        );
+        let route: Vec<serde_json::Value> =
+            serde_json::from_str(&run(&["ip", "-j", "-6", "route", "show", "default"]).await)
+                .unwrap();
+        assert_eq!(route.len(), 1, "{route:?}");
+        assert_eq!(route[0]["gateway"], next_hop.to_string());
+        assert_eq!(route[0]["dev"], "br0");
+        assert_eq!(
+            run(&["sysctl", "-n", "net.ipv6.conf.all.forwarding"])
+                .await
+                .trim(),
+            "1"
+        );
+        // SAFETY: sysconf has no preconditions.
+        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+        let mask = run(&["cat", "/sys/class/net/test-links-t/queues/rx-0/rps_cpus"]).await;
+        assert_eq!(
+            mask.trim().trim_start_matches(['0', ',']),
+            veth::rps_mask(cpus as usize)
+        );
+
+        // The link is down, so an address added without `nodad` stays tentative.
+        let host = |args: &[&str]| {
+            let out = std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let cidr = format!("{next_hop}/64");
+        let show = ["-6", "addr", "show", "dev", host_veth];
+        assign_link_local_nodad(host_veth, next_hop).await.unwrap();
+        let text = host(&show);
+        assert!(
+            text.contains(&cidr) && !text.contains("tentative"),
+            "{text}"
+        );
+        host(&["-6", "addr", "del", &cidr, "dev", host_veth]);
+        host(&["-6", "addr", "add", &cidr, "dev", host_veth]);
+        assert!(host(&show).contains("tentative"));
+        assign_link_local_nodad(host_veth, next_hop).await.unwrap();
+        let text = host(&show);
+        assert!(
+            text.contains(&cidr) && !text.contains("tentative"),
+            "{text}"
+        );
+        veth::delete_veth_pair(host_veth).await.unwrap();
+        namespace::delete_namespace(name).await.unwrap();
     }
 
     #[test]
