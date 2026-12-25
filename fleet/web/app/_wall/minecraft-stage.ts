@@ -272,7 +272,9 @@ export class McStage {
     const lively = this.flights.size > 0 || f.tiles.some((t) => t.answering);
     const paced = Math.min(this.budgetOn ? this.budget.everyMs : 33, lively ? DRIVING_MS : Number.POSITIVE_INFINITY);
     const step = this.budgetOn ? this.budget.step : 1;
-    this.turn = stepTurn(f.tiles.map((t) => ({ id: t.id, step: this.scenes.get(t.id)?.scene.step ?? null, answering: t.answering === true })), step);
+    const held = (id: string, answering: boolean) => ({ id, step: this.scenes.get(id)?.scene.step ?? null, answering });
+    // a fork's flying picture has a world of its own, and takes its turn after the tiles
+    this.turn = stepTurn([...f.tiles.map((t) => held(t.id, t.answering === true)), ...[...this.flights].map(([id, fl]) => held(`${fl.from}>${id}`, false))], step);
     // A new level is taken a tile a frame, and those frames do not wait for its pace.
     const every = this.turn !== null ? Math.min(DRIVING_MS, paced) : f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
     this.everyMs = every;
@@ -429,6 +431,8 @@ export class McStage {
       if (!to?.box || !from?.box || !s || s.world === null) {
         // Nothing to draw this frame (the source's world is between sockets): no frame round nothing.
         if (fl.el) fl.el.style.display = "none";
+        // and no world kept that would hold a turn it cannot take
+        this.drop(`${fl.from}>${id}`);
         continue;
       }
       const rect = flightBox(from.box, to.box, flightProgress(now - fl.startedAt, fl.landedAt === null ? null : now - fl.landedAt));
