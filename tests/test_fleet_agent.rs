@@ -1497,6 +1497,32 @@ async fn a_failure_naming_the_gpu_quarantines_it_at_once() {
     c.close().await;
 }
 
+/// The quarantine says whether the GPU left the PCIe link, by its config space and not by the
+/// error: the same failure on a GPU that answers is an ordinary one.
+#[tokio::test]
+async fn a_quarantine_says_whether_the_gpu_left_the_link() {
+    for (config_space, want) in [([0xffu8; 64], true), ([0x10u8; 64], false)] {
+        let f = fake(1, &[("FAKE_FAIL_START", "gpu")]);
+        let sysfs = tempfile::tempdir().unwrap();
+        let dev = sysfs.path().join("bus/pci/devices/0000:01:00.0");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("config"), config_space).unwrap();
+        let mut config = cfg(&f.fcvm);
+        config.sysfs_root = sysfs.path().to_path_buf();
+        let mut c = Coord::start(&f, 1, config);
+        c.next().await;
+        c.send(scene());
+        c.assign(&[("slot-1", 0, 1, rect(0.0))]);
+        let gone = loop {
+            if let AgentMsg::Quarantine { gone, .. } = c.next().await {
+                break gone;
+            }
+        };
+        assert_eq!(gone, want);
+        c.close().await;
+    }
+}
+
 /// The hello carries the modification time of the host's store-ready marker, so the
 /// coordinator can show when the store was ready during a wake.
 #[tokio::test]

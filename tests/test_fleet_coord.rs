@@ -5259,6 +5259,7 @@ async fn a_quarantine_is_acknowledged_once_a_stored_state_holds_it() {
             sbdf: "0000:01:00.0".into(),
             error: "GPU 0000:01:00.0 did not reset".into(),
             report: Some("report-1".into()),
+            gone: false,
         })
         .unwrap();
     // The next acknowledgement within `secs`, if any.
@@ -5326,6 +5327,7 @@ async fn a_quarantined_gpu_returns_only_by_the_operator() {
             sbdf: "0000:01:00.0".into(),
             error: "GPU 0000:01:00.0 did not reset".into(),
             report: Some("report-1".into()),
+            gone: false,
         })
         .unwrap();
     let slots = loop {
@@ -5382,6 +5384,7 @@ async fn a_replayed_quarantine_does_not_undo_an_operators_release() {
         sbdf: "0000:01:00.0".into(),
         error: "GPU 0000:01:00.0 did not reset".into(),
         report: Some(report.into()),
+        gone: false,
     };
     // Read until the acknowledgement of `report`, returning the last assignment seen.
     async fn acked(agent: &mut FakeAgent, report: &str, mut slots: usize) -> usize {
@@ -6875,6 +6878,109 @@ async fn a_reclaimed_host_of_two_is_replaced_in_another_zone_and_the_tiles_stay_
         "{:?}",
         fake.calls()
     );
+}
+
+/// A GPU of one of two hosts leaves the PCIe link: a third host is launched while the first
+/// keeps its other tile, a coordinator restart meanwhile terminates none of the three, and
+/// the host with the dead GPU is terminated once the third host's GPUs render.
+#[tokio::test]
+async fn a_host_with_a_dead_gpu_is_replaced_across_a_coordinator_restart() {
+    use fcvm::fleet::coord::hosts::FakeHosts;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.json");
+    let config = Config {
+        power_managed: true,
+        fcvm_tiles: 4,
+        fill_from_serving_hosts: true,
+        replace_dead_gpu_hosts: true,
+        ..Config::default()
+    };
+    let fake = Arc::new(FakeHosts::default());
+    *fake.launch_state.lock().unwrap() = Some("running".into());
+    let begin = |state: State| {
+        start(
+            state,
+            Some(store::spawn_writer(path.clone())),
+            None,
+            None,
+            Some(host_config(&fake, &["us-east-1"], 2, 8)),
+            None,
+        )
+    };
+    async fn join(handle: &Handle, id: &str) -> FakeAgent {
+        let mut a = FakeAgent::connect(handle, id, 2);
+        for slot in a.assign().await {
+            a.report(&slot.id, "running", slot.generation);
+        }
+        a
+    }
+    let live = || fake.live_zones("us-east-1").into_keys().collect::<Vec<_>>();
+    let ended = || {
+        let calls = fake.calls().into_iter();
+        calls
+            .filter(|c| c.starts_with("terminate"))
+            .collect::<Vec<_>>()
+    };
+
+    let (handle, actor) = begin(State::new(config.clone(), now_ms()));
+    let mut v = page_viewer(&handle).await;
+    until_hosts(&fake, "two hosts", |_| live().len() == 2).await;
+    let first = live();
+    let (old, other) = (first[0].clone(), first[1].clone());
+    let a = join(&handle, &old).await;
+    let b = join(&handle, &other).await;
+    v.until_within(|s| s["fleet"]["n"] == 4 && every_tile_has_a_gpu(s))
+        .await;
+    a.to_coord
+        .send(AgentMsg::Quarantine {
+            slot: "slot-1".into(),
+            sbdf: "0000:01:00.0".into(),
+            error: "GPU 0000:01:00.0 did not reset".into(),
+            report: Some("report-1".into()),
+            gone: true,
+        })
+        .unwrap();
+    let s = v
+        .until_within(|s| {
+            let f = s["failures"].as_array().unwrap();
+            f.iter().any(|f| f["kind"] == "host_replacing")
+        })
+        .await;
+    assert_eq!(s["fleet"]["n"], 3, "its other tile left the wall: {s}");
+    until_hosts(&fake, "the replacement", |_| live().len() == 3).await;
+    until_hosts(&fake, "the replacement stored", |_| {
+        let stored = store::load(&path).unwrap();
+        stored.is_some_and(|s| s.fleet.replacing.contains_key(&old))
+    })
+    .await;
+    actor.abort();
+    let _ = actor.await;
+    drop((a, b, v, handle));
+
+    let lists = |f: &FakeHosts| {
+        let calls = f.calls().into_iter();
+        calls.filter(|c| c.starts_with("list")).count()
+    };
+    let before = lists(&fake);
+    let stored = store::load(&path).unwrap().expect("a stored state");
+    let (handle, _actor) = begin(stored.resumed(config, now_ms()));
+    let mut v = page_viewer(&handle).await;
+    until_hosts(&fake, "passes of the second coordinator", |f| {
+        lists(f) >= before + 5
+    })
+    .await;
+    assert!(ended().is_empty(), "{:?}", fake.calls());
+    let _a = join(&handle, &old).await;
+    let _b = join(&handle, &other).await;
+    v.until_within(|s| s["fleet"]["n"] == 3).await;
+    assert_eq!(live().len(), 3, "{:?}", fake.calls());
+    let new = live().into_iter().find(|id| !first.contains(id)).unwrap();
+    let _c = join(&handle, &new).await;
+    until_hosts(&fake, "the old host gone", |_| live().len() == 2).await;
+    assert_eq!(ended(), [format!("terminate us-east-1 {old}")]);
+    v.until_within(|s| s["fleet"]["n"] == 4 && every_tile_has_a_gpu(s))
+        .await;
+    assert_eq!(launches(&fake).len(), 2, "{:?}", fake.calls());
 }
 
 /// A reclaimed host's agent can go before EC2's lists show the instance going: the host still

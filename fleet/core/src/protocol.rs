@@ -478,13 +478,17 @@ pub enum AgentMsg {
     },
     /// The agent took a GPU out of rotation: its reset, scrub or attach failed. `report`
     /// names this report (random per quarantine), so a replay of it is told apart from a
-    /// new failure of the same GPU.
+    /// new failure of the same GPU. `gone`: the GPU left the PCIe link (its config space
+    /// read all ones), so the fleet replaces the host; an agent built before the field
+    /// never says it.
     Quarantine {
         slot: String,
         sbdf: String,
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gone: bool,
     },
 }
 

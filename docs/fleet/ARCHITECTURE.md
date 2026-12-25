@@ -3016,7 +3016,8 @@ cleared between customers). DECIDED, all owner-approved:
 
 - **GPU memory is scrubbed twice:** inside each new VM before its workload runs (fails
   closed), and on the host before a GPU returns to the pool. A GPU whose reset or scrub fails
-  is quarantined and the wall re-tiles around it. The residue test and both scrub times are
+  is quarantined and the wall re-tiles around it; when the GPU has left the PCIe link, its
+  host is replaced too (`fleet/PROTOCOL.md`, `host_replacing`). The residue test and both scrub times are
   published.
 - **A standby pool:** GPUs beyond `max_tiles` stay reset, scrubbed and bound, ready for a
   failed or reclaimed tile or a claim.

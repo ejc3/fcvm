@@ -45,13 +45,14 @@ use crate::fleet::now_ms;
 use crate::fleet::tunnel;
 use anyhow::{bail, Context, Result};
 use fleet_core::protocol::{AgentMsg, AssignSlot, BudgetPlan, ClaimMsg, CoordMsg, SharedScene};
+use fleet_core::state::Fleet;
 use fleet_core::tiling::Rect;
 use fleet_core::view::{
     ec2_assignment, host_assignments, host_regions, lambda_assignment, shared_scene,
 };
 use fleet_core::{apply, view, Config, Event, Receipt, State};
 pub use snapshot::Snapshot;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -286,6 +287,9 @@ impl Actor {
             .out
             .snapshot
             .send_replace(snapshot_of(None, &actor.state));
+        // Before a launcher's first pass, which would find a replacement one host too many.
+        let notices = host_notices(&actor.state.fleet);
+        actor.out.draining.publish(notices);
         actor
     }
 
@@ -352,6 +356,7 @@ impl Actor {
         let potato_marks = potato_log::Marks::of(&self.state);
         let minecraft_marks = minecraft_log::Marks::of(&self.state);
         let was_asleep = self.state.fleet.power.state == "asleep";
+        let replacing = self.state.fleet.replacing.clone();
         let state = std::mem::replace(&mut self.state, State::new(Config::default(), 0));
         self.state = apply(state, &event);
         self.name_launches();
@@ -359,6 +364,15 @@ impl Actor {
         potato_log::log_rounds(&potato_log::notes(&potato_marks, &self.state));
         minecraft_log::log(&minecraft_log::notes(&minecraft_marks, &self.state));
         let f = &self.state.fleet;
+        for (host, r) in &f.replacing {
+            match replacing.get(host) {
+                None => tracing::warn!(%host, sbdf = %r.sbdf,
+                    "a GPU left the PCIe link and will not come back: replacing its host, which serves until the replacement does"),
+                Some(old) if r.drained && !old.drained => tracing::info!(%host, sbdf = %r.sbdf,
+                    "the replacement serves: draining the host with the dead GPU"),
+                Some(_) => {}
+            }
+        }
         if !was_asleep && f.power.state == "asleep" {
             tracing::info!(
                 viewers = f.viewers.len(),
@@ -515,24 +529,7 @@ impl Actor {
             *cur = starts_power.to_string();
             changed
         });
-        // The wall's hosts, the Starts-only hosts and pages mode's host: each launcher keeps
-        // the notices of its own instances.
-        let f = &self.state.fleet;
-        self.out.draining.publish(
-            f.hosts
-                .iter()
-                .chain(&f.starts_hosts)
-                .filter(|(_, h)| h.draining)
-                .map(|(name, _)| name.clone())
-                .chain(
-                    f.renders
-                        .hosts
-                        .iter()
-                        .filter(|(_, h)| h.draining)
-                        .map(|(name, _)| name.clone()),
-                )
-                .collect(),
-        );
+        self.out.draining.publish(host_notices(&self.state.fleet));
         let ec2 = ec2_assignment(&self.state);
         self.out.ec2.send_if_modified(|cur| {
             if *cur == ec2 {
@@ -1260,34 +1257,48 @@ impl Handle {
     }
 }
 
-/// Spot interruption notices, each host's sent once to every host launcher (one per host
-/// group) on a channel that keeps every notice until the launcher reads it. A watch of the
-/// draining hosts would lose a notice whose host left the state (its agent disconnected)
+/// Notices of hosts that drain or are to be replaced, each sent once to every host launcher
+/// (one per host group) on a channel that keeps every notice until the launcher reads it. A
+/// watch of the draining hosts would lose a notice whose host left the state (its agent disconnected)
 /// before the launcher looked. A launcher keeps only the notices of its own instances.
 #[derive(Default)]
 pub struct DrainNotices {
-    tx: Vec<mpsc::UnboundedSender<String>>,
-    /// The hosts draining now whose notice was sent.
-    sent: std::collections::BTreeSet<String>,
+    tx: Vec<mpsc::UnboundedSender<hosts::HostNotice>>,
+    /// The notices that hold now and were sent.
+    sent: BTreeSet<hosts::HostNotice>,
 }
 
 impl DrainNotices {
     /// A launcher's channel: every notice published from now on.
-    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<String> {
+    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<hosts::HostNotice> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.tx.push(tx);
         rx
     }
 
-    /// Send the notice of every host in `draining` not sent yet.
-    fn publish(&mut self, draining: std::collections::BTreeSet<String>) {
-        for id in draining.difference(&self.sent) {
+    /// Send every notice of `now` not sent yet.
+    fn publish(&mut self, now: BTreeSet<hosts::HostNotice>) {
+        for notice in now.difference(&self.sent) {
             for tx in &self.tx {
-                let _ = tx.send(id.clone());
+                let _ = tx.send(notice.clone());
             }
         }
-        self.sent = draining;
+        self.sent = now;
     }
+}
+
+/// The notices that hold in `f`: of the wall's hosts, the Starts-only hosts and pages mode's
+/// host. Each launcher keeps those of its own instances.
+fn host_notices(f: &Fleet) -> BTreeSet<hosts::HostNotice> {
+    let starts = f.starts_hosts.iter().filter(|(_, h)| h.draining);
+    let renders = f.renders.hosts.iter().filter(|(_, h)| h.draining);
+    fleet_core::apply::leaving_hosts(f)
+        .into_iter()
+        .chain(starts.map(|(name, _)| name.clone()))
+        .chain(renders.map(|(name, _)| name.clone()))
+        .map(hosts::HostNotice::Draining)
+        .chain(f.replacing.keys().cloned().map(hosts::HostNotice::Replace))
+        .collect()
 }
 
 /// Agent hellos, each host's name sent to every host launcher (one per host group) as its
@@ -1852,6 +1863,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         max_tiles: args.max_tiles,
         fcvm_tiles: args.fcvm_tiles.min(args.max_tiles),
         fill_from_serving_hosts: args.awake_hosts > 1,
+        replace_dead_gpu_hosts: !args.host_templates.is_empty(),
         ec2_max: match args.ec2 {
             FleetEc2::None => 0,
             FleetEc2::Fake | FleetEc2::Aws => args.ec2_tiles.min(args.max_tiles),

@@ -517,7 +517,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   "failures": [
     {"kind": "host_reclaimed", "host": "<host>", "since": 1761134400000, "retiling": true},
     {"kind": "coordinator_degraded", "component": "text_check", "reason": "...", "since": 1761134400000},
-    {"kind": "gpu_quarantined", "host": "<host>", "sbdf": "0000:05:00.0", "error": "...", "since": 1761134400000}
+    {"kind": "gpu_quarantined", "host": "<host>", "sbdf": "0000:05:00.0", "error": "...", "since": 1761134400000},
+    {"kind": "host_replacing", "host": "<host>", "sbdf": "0000:05:00.0", "since": 1761134400000}
   ],
   "counters": {"restores": 1834, "restores_last_hour": 96, "scrubs": 212, "scrub_failures": 1},
   "claims": [{"session": "claim-3", "viewer": "v-9", "slot": "slot-2", "gpu": {...}, "host": "<host>",
@@ -756,6 +757,14 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   while its host is connected,
   and it stays out (also when its agent reconnects or the coordinator restarts with its state
   file) until an operator releases it with `POST /quarantine/release`.
+- A GPU that left the PCIe link (`gone` in the agent's `quarantine`) does not come back, so a
+  coordinator that launches the GPU hosts replaces its host. `failures` lists the host as
+  `host_replacing` while it is connected. Its other tiles stay on the wall until every host
+  kept without it is connected with every GPU in rotation running or in standby; then it
+  drains as a reclaimed host does (`fleet.hosts[].draining`), without a `host_reclaimed`, and
+  is terminated once nothing on it is lent. Hosts are replaced one at a time, at most two per
+  wake. An operator's release of the GPU returns it to the tiling and does not withdraw the
+  replacement.
 - `borrow`: at most `cap` wall tiles are lent at once, `lent` are now, and the next comes
   back at `next_return_at`.
 - A tile whose VM did not come back carries `failure` (`kind: "relaunch_failed"`, the
@@ -1174,7 +1183,11 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   EC2 takes the instance (the spot quota must hold the extra host, or the replacement falls
   back to on demand), and the draining host is terminated once the listed regions run
   `--awake-hosts` other hosts; with 1 the replacement is launched when EC2 takes the
-  instance. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
+  instance. A host with a dead GPU (`host_replacing`) is not counted either, whatever
+  `--awake-hosts` is, and is terminated only once it drains. Refused for capacity, quota or
+  price, its replacement is asked for again as any shortfall is, and the host serves
+  meanwhile. After `--awake-hosts` replacements terminated because their agents never said
+  hello, the host counts again and no more are launched for it in that wake. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
   joined while any GPU renders: it re-tiles across the GPUs that render (coarser at the
   notice) and finer again as the replacement's GPUs render. `--host-spread az` (also
   `FLEET_HOST_SPREAD`; default `none`, one request for the whole shortfall) launches the
@@ -1272,8 +1285,8 @@ A coordinator that starts from a stored state (`State::resumed` in `fleet/core/s
 restores what it can and releases what was bound to the old process:
 
 - Kept: the version, the scene (words, lights), the director, finished races, receipts, the
-  action log, the per-address limits and cooldowns, quarantines and their reports, counters
-  and potato mode's ladder and records.
+  action log, the per-address limits and cooldowns, quarantines and their reports, the hosts
+  being replaced for a dead GPU, counters and potato mode's ladder and records.
 - The open stop vote: kept with its votes when the stored offer is the open round's;
   otherwise the vote starts again. A stored vote may not have been answered (a coordinator
   that dies after the write and before the receipt goes); the page that resends the intent
@@ -2597,13 +2610,17 @@ until the host stops.
 A GPU scrub finished (with `--scrub`: `<fcvm> gpu scrub <sbdf>`, exit status 0 is ok).
 
 ```json
-{"type": "quarantine", "slot": "slot-5", "sbdf": "0000:05:00.0", "error": "...", "report": "<32 hex>"}
+{"type": "quarantine", "slot": "slot-5", "sbdf": "0000:05:00.0", "error": "...", "report": "<32 hex>", "gone": true}
 ```
 
 The agent took a GPU out of rotation and runs nothing on it again: its scrub failed, a
 relaunch failed with an error naming the GPU's address, or three relaunches in a row
 failed before fcvm's `restored` record (the GPU reset and attach) or while the GPU was
 still held. Failures after the restore (the container or the renderer) do not count.
+`gone` (left out when false) says the GPU left the PCIe link: the vendor and device ids in its
+config space read all ones in every read for 5 s, longer than a reset takes. A config space
+that cannot be read is not `gone`. An agent built before the field never says it, and a
+coordinator built before it ignores it.
 `report` names this report (random per quarantine). The agent sends it again at the start
 of every connection until the coordinator answers with `quarantine_stored` for that report.
 A replay of a report whose quarantine an operator released (the coordinator keeps the last

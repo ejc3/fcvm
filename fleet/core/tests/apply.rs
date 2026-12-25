@@ -1131,6 +1131,7 @@ fn a_quarantined_gpu_holds_for_its_instance_and_is_listed_while_its_host_is_conn
             sbdf: "0000:02:00.0".into(),
             error: "VFIO error: Device does not provide MSIx irq".into(),
             report: Some("r1".into()),
+            gone: false,
         },
     };
     let gone = |at: u64| Event::AgentGone {
@@ -2545,4 +2546,272 @@ fn a_renders_host_is_not_a_host_of_the_wall_views() {
         .values()
         .all(|x| x.host.as_deref() != Some("h2")));
     assert!(s.fleet.renders.hosts.contains_key("h2"));
+}
+
+/// The agent of `host` took its first GPU out of rotation; `gone` when it left the PCIe link.
+fn first_gpu_out(at: u64, host: &str, gone: bool) -> Event {
+    Event::Agent {
+        at,
+        host: host.into(),
+        msg: AgentMsg::Quarantine {
+            slot: "slot-1".into(),
+            sbdf: "0000:01:00.0".into(),
+            error: "GPU 0000:01:00.0 is unreadable".into(),
+            report: Some(format!("{host}-{at}")),
+            gone,
+        },
+    }
+}
+
+fn expected(at: u64, hosts: &[&str]) -> Event {
+    Event::HostsExpected {
+        at,
+        hosts: Some(hosts.iter().map(|h| h.to_string()).collect()),
+    }
+}
+
+/// `host` with two GPUs joins, each of its slots (`slots`) running.
+fn join(mut s: State, at: u64, host: &str, slots: [u32; 2]) -> State {
+    s = apply(s, &hello(at, host, 2));
+    for n in slots {
+        s = apply(s, &running(at, host, &format!("slot-{n}")));
+    }
+    s
+}
+
+/// A fleet that launches its hosts, awake with `b` (slots 1 and 2) and `a` (3 and 4).
+fn two_hosts(overrides: serde_json::Value) -> State {
+    let mut config = serde_json::json!({
+        "power_managed": true, "idle_scale_down_secs": 60, "ec2_max": 0, "fcvm_tiles": 4,
+        "fill_from_serving_hosts": true, "replace_dead_gpu_hosts": true
+    });
+    for (k, v) in overrides.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    let mut s = State::new(config_with(config), 0);
+    for e in events(serde_json::json!([
+        {"type": "viewer_joined", "at": 1000, "viewer": "v1", "client": "192.0.2.70"},
+    ])) {
+        s = apply(s, &e);
+    }
+    s = join(s, 1100, "b", [1, 2]);
+    s = join(s, 1200, "a", [3, 4]);
+    s = apply(s, &expected(1300, &["a", "b"]));
+    assert_eq!(s.fleet.power.state, "awake");
+    s
+}
+
+fn replaced_hosts(s: &State) -> Vec<&str> {
+    s.fleet.replacing.keys().map(String::as_str).collect()
+}
+
+fn on_wall(s: &State, slot: u32) -> bool {
+    s.fleet.slots[&slot].position.is_some()
+}
+
+fn told_draining(s: &State) -> Vec<String> {
+    fleet_core::apply::leaving_hosts(&s.fleet)
+        .into_iter()
+        .collect()
+}
+
+fn failure_kinds(s: &State) -> Vec<String> {
+    let kind = |f| {
+        serde_json::to_value(f).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    view(s).failures.iter().map(kind).collect()
+}
+
+/// A host whose GPU left the PCIe link is replaced: its other tile stays on the wall until
+/// every host kept without it serves, and only then does the host drain. The failure list
+/// says so, and the host's end is not listed as a reclaim.
+#[test]
+fn a_host_with_a_gone_gpu_drains_once_its_replacement_serves() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    assert_eq!(failure_kinds(&s), ["gpu_quarantined", "host_replacing"]);
+    assert!(on_wall(&s, 4), "its other tile plays on");
+    // The launcher keeps b and the replacement c, which boots, joins and starts its GPUs.
+    s = apply(s, &expected(3000, &["b", "c"]));
+    assert!(on_wall(&s, 4), "c is not there yet");
+    s = apply(s, &hello(4000, "c", 2));
+    s = apply(s, &running(4100, "c", "slot-5"));
+    assert!(on_wall(&s, 4), "c does not serve every GPU yet");
+    assert!(told_draining(&s).is_empty());
+    s = apply(s, &running(4200, "c", "slot-6"));
+    assert!(s.fleet.hosts["a"].draining);
+    assert_eq!(told_draining(&s), ["a"]);
+    assert!(!on_wall(&s, 4) && on_wall(&s, 5) && on_wall(&s, 6));
+    s = apply(
+        s,
+        &Event::AgentGone {
+            at: 5000,
+            host: "a".into(),
+        },
+    );
+    assert!(failure_kinds(&s).is_empty(), "{:?}", failure_kinds(&s));
+}
+
+/// Only a GPU known to be gone replaces its host, and only in a fleet that launches its hosts.
+#[test]
+fn an_ordinary_gpu_failure_replaces_no_host() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", false));
+    s = apply(s, &Event::Tick { at: 3000 });
+    assert!(replaced_hosts(&s).is_empty());
+    assert_eq!(failure_kinds(&s), ["gpu_quarantined"]);
+
+    let mut s = two_hosts(serde_json::json!({"replace_dead_gpu_hosts": false}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert!(replaced_hosts(&s).is_empty());
+}
+
+/// The field is the only thing that says a GPU is gone: an agent built before it sends none,
+/// and an agent that has nothing to say sends the message an older coordinator knows.
+#[test]
+fn a_quarantine_without_the_gone_field_is_an_ordinary_one() {
+    let old =
+        r#"{"type":"quarantine","slot":"slot-1","sbdf":"0000:01:00.0","error":"gone, all ones"}"#;
+    let msg: AgentMsg = serde_json::from_str(old).unwrap();
+    assert!(matches!(msg, AgentMsg::Quarantine { gone: false, .. }));
+    assert_eq!(serde_json::to_string(&msg).unwrap(), old);
+}
+
+/// Hosts are replaced one after the other, at most two in a wake (a replacement whose own GPU
+/// is gone included), and the next wake starts the count again.
+#[test]
+fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &first_gpu_out(2100, "b", true));
+    assert_eq!(replaced_hosts(&s), ["a"], "b waits for a's replacement");
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(!s.fleet.hosts["b"].draining);
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    // c's GPU is gone too: the wake's replacements are spent, so c stays with its other GPU.
+    s = apply(s, &first_gpu_out(5000, "c", true));
+    s = apply(s, &expected(5100, &["c", "d"]));
+    s = join(s, 6000, "d", [7, 8]);
+    assert!(s.fleet.hosts["b"].draining);
+    s = apply(s, &Event::Tick { at: 7000 });
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
+    assert!(!s.fleet.hosts["c"].draining && on_wall(&s, 6));
+    // Asleep, nothing is replaced; the next wake counts from none, and c, if it is still
+    // there, is replaced in it.
+    for e in events(serde_json::json!([
+        {"type": "viewer_left", "at": 8000, "viewer": "v1"},
+        {"type": "tick", "at": 80_000},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert_eq!(s.fleet.power.state, "asleep");
+    s = apply(s, &Event::Tick { at: 81_000 });
+    assert!(!replaced_hosts(&s).contains(&"c"));
+    for e in events(serde_json::json!([
+        {"type": "viewer_joined", "at": 90_000, "viewer": "v2", "client": "192.0.2.71"},
+        {"type": "tick", "at": 91_000},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert_ne!(s.fleet.power.state, "asleep");
+    assert_eq!(replaced_hosts(&s), ["c"]);
+}
+
+/// A coordinator restart keeps both steps: a host whose replacement is coming is still being
+/// replaced, and one that drains drains again when its agent is back, without its tiles
+/// returning to the wall.
+#[test]
+fn a_restart_keeps_the_hosts_being_replaced() {
+    let restart = |s: State, at: u64| {
+        let config = s.config.clone();
+        let stored = serde_json::to_string(&s).unwrap();
+        let back: State = serde_json::from_str(&stored).unwrap();
+        back.resumed(config, at)
+    };
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = restart(s, 3500);
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    s = join(s, 4000, "a", [1, 2]);
+    s = join(s, 4100, "b", [3, 4]);
+    assert!(!s.fleet.hosts["a"].draining, "c does not serve yet");
+    s = join(s, 4200, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    s = restart(s, 5000);
+    assert_eq!(told_draining(&s), ["a"], "its instance is still to go");
+    s = apply(s, &hello(5100, "a", 2));
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(!on_wall(&s, 2));
+}
+
+/// A tile lent to a viewer on the old host: the host drains (nothing new is lent there), and
+/// the launcher is told so only once the loan ends. A spot notice does not wait.
+#[test]
+fn a_replaced_host_goes_once_nothing_on_it_is_lent() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(
+        serde_json::json!([{"type": "intent", "at": 2500, "viewer": "v1",
+        "client": "192.0.2.70", "id": "c1", "name": "claim_gpu", "args": {}, "secret": "t"}]),
+    ) {
+        s = apply(s, &e);
+    }
+    let claim = s.fleet.slots[&4].claim.clone().expect("a's tile is lent");
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining);
+    assert!(told_draining(&s).is_empty(), "the loan is cut short");
+    let spot = Event::Agent {
+        at: 4500,
+        host: "a".into(),
+        msg: AgentMsg::Draining {
+            reason: "spot interruption notice".into(),
+        },
+    };
+    assert_eq!(told_draining(&apply(s.clone(), &spot)), ["a"]);
+    s = apply(
+        s,
+        &Event::Tick {
+            at: claim.expires_at + 1,
+        },
+    );
+    assert!(s.fleet.slots[&4].claim.is_none());
+    assert_eq!(told_draining(&s), ["a"]);
+}
+
+/// A host that already drains is the reclaim's to replace. An operator's release returns the
+/// GPU to the wall and leaves the replacement going: withdrawn, the launcher would hold one
+/// host too many and could terminate one with nothing wrong.
+#[test]
+fn a_reclaimed_host_is_not_replaced_twice_and_a_release_does_not_withdraw_a_replacement() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(
+        s,
+        &Event::Agent {
+            at: 1900,
+            host: "a".into(),
+            msg: AgentMsg::Draining {
+                reason: "spot interruption notice".into(),
+            },
+        },
+    );
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    assert!(replaced_hosts(&s).is_empty());
+
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(serde_json::json!([
+        {"type": "release_quarantine", "at": 2100, "host": "a", "sbdf": "0000:01:00.0"},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert!(s.fleet.quarantined.is_empty());
+    assert_eq!(replaced_hosts(&s), ["a"]);
 }

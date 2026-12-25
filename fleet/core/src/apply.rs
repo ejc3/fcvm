@@ -79,6 +79,7 @@ pub fn apply(mut state: State, event: &Event) -> State {
     budget_step(&mut state, event.at());
     let receipt = apply_inner(&mut state, event);
     budget_step(&mut state, event.at());
+    replace_step(&mut state, event.at());
     // Retile, step the power state on what is placed, and retile again when that changed
     // the power (asleep, the EC2 side has no tiles).
     retile(&mut state.fleet, &state.config, event.at());
@@ -797,13 +798,22 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     sbdf,
                     error,
                     report,
+                    gone,
                     ..
                 } => {
                     let key = gpu_key(host, sbdf);
                     let released = report.is_some()
                         && state.fleet.released_reports.get(&key) == report.as_ref();
                     if !released {
-                        quarantine(&mut state.fleet, host, sbdf, error, report.clone(), at);
+                        let q = Quarantined {
+                            host: host.clone(),
+                            sbdf: sbdf.clone(),
+                            error: error.clone(),
+                            since: at,
+                            report: report.clone(),
+                            gone: *gone,
+                        };
+                        quarantine(&mut state.fleet, q);
                     }
                 }
                 AgentMsg::Potato(e) => {
@@ -848,8 +858,10 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             f.phones.retain(|_, s| s.host.as_deref() != Some(host));
             forget_windows(f, |s| s.host.as_deref() == Some(host.as_str()), at);
             forget_minecraft(f, |s| s.host.as_deref() == Some(host.as_str()), at);
-            // A host the coordinator scaled away is not a reclaimed one.
-            if f.power.state != "asleep" || f.reclaimed.contains_key(host) {
+            // A host the coordinator scaled away, or drained for its replacement, is not a
+            // reclaimed one.
+            let replaced = f.replacing.get(host).is_some_and(|r| r.drained);
+            if (f.power.state != "asleep" && !replaced) || f.reclaimed.contains_key(host) {
                 f.reclaimed.entry(host.clone()).or_insert((at, None)).1 = Some(at);
             }
             drop_missing_from_races(f, at);
@@ -1180,23 +1192,15 @@ pub fn is_quarantined(f: &Fleet, s: &Slot) -> bool {
 
 /// Take a GPU out of rotation: its slot leaves the tiling (and any race and claim), and
 /// stays out until an operator releases it.
-fn quarantine(f: &mut Fleet, host: &str, sbdf: &str, error: &str, report: Option<String>, at: u64) {
-    let key = gpu_key(host, sbdf);
+fn quarantine(f: &mut Fleet, q: Quarantined) {
+    let (host, sbdf, at) = (q.host.clone(), q.sbdf.clone(), q.since);
+    let key = gpu_key(&host, &sbdf);
     if f.quarantined.contains_key(&key) {
         return;
     }
-    f.quarantined.insert(
-        key,
-        Quarantined {
-            host: host.to_string(),
-            sbdf: sbdf.to_string(),
-            error: error.to_string(),
-            since: at,
-            report,
-        },
-    );
+    f.quarantined.insert(key, q);
     let on_gpu = |s: &Slot| {
-        s.host.as_deref() == Some(host) && s.gpu.as_ref().is_some_and(|g| g.sbdf == sbdf)
+        s.host.as_deref() == Some(host.as_str()) && s.gpu.as_ref().is_some_and(|g| g.sbdf == sbdf)
     };
     let claimed: Vec<u32> = f
         .slots
@@ -1208,6 +1212,121 @@ fn quarantine(f: &mut Fleet, host: &str, sbdf: &str, error: &str, report: Option
         release(f, n, at);
     }
     drop_from_races(f, on_gpu, at);
+}
+
+/// Hosts replaced in one wake because a GPU of theirs left the PCIe link: more than this is a
+/// fault that new hosts do not cure, and each costs a boot of one more host.
+pub const MAX_REPLACED_PER_WAKE: usize = 2;
+
+/// Replace the hosts whose GPU left the PCIe link, one at a time so at most one host runs
+/// beyond the awake ones. A host is admitted to `Fleet::replacing`, and the launcher runs one
+/// more beside it; once every host the launcher keeps without it (`expected_hosts`) serves, it
+/// drains as a reclaimed host does. Asleep, all are forgotten: their hosts go with the others.
+fn replace_step(state: &mut State, at: u64) {
+    let f = &mut state.fleet;
+    if f.power.state == "asleep" {
+        f.replacing.clear();
+        return;
+    }
+    let waiting = f.replacing.iter().find(|(_, r)| !r.drained);
+    if let Some(host) = waiting.map(|(host, _)| host.clone()) {
+        let ready = f.expected_hosts.as_ref().is_some_and(|kept| {
+            !kept.is_empty() && !kept.contains(&host) && kept.iter().all(|h| host_serves(f, h))
+        });
+        if ready {
+            if let Some(r) = f.replacing.get_mut(&host) {
+                r.drained = true;
+            }
+            drop_from_races(f, |s| s.host.as_ref() == Some(&host), at);
+        }
+    }
+    let one_waits = f.replacing.values().any(|r| !r.drained);
+    if state.config.replace_dead_gpu_hosts
+        && !one_waits
+        && f.replacing.len() < MAX_REPLACED_PER_WAKE
+    {
+        let stays = |q: &Quarantined| {
+            f.hosts.get(&q.host).is_some_and(|h| !h.draining) && !f.replacing.contains_key(&q.host)
+        };
+        let next = f
+            .quarantined
+            .values()
+            .filter(|q| q.gone && stays(q))
+            .min_by_key(|q| q.since)
+            .map(|q| (q.host.clone(), q.sbdf.clone()));
+        if let Some((host, sbdf)) = next {
+            let entry = Replacing {
+                sbdf,
+                since: at,
+                drained: false,
+            };
+            f.replacing.insert(host, entry);
+        }
+    }
+    // Each time, not once: a hello starts its host's record again.
+    for host in f
+        .replacing
+        .iter()
+        .filter(|(_, r)| r.drained)
+        .map(|(h, _)| h)
+    {
+        if let Some(h) = f.hosts.get_mut(host) {
+            h.draining = true;
+        }
+    }
+}
+
+/// Whether every GPU in rotation of `host` runs, or stands by with the wall full.
+fn host_serves(f: &Fleet, host: &str) -> bool {
+    let mut gpus = f
+        .slots
+        .values()
+        .chain(f.phones.values())
+        .filter(|s| s.host.as_deref() == Some(host) && !is_quarantined(f, s))
+        .peekable();
+    f.hosts.get(host).is_some_and(|h| !h.draining)
+        && gpus.peek().is_some()
+        && gpus.all(|s| {
+            matches!(s.observed.phase.as_str(), "running" | "standby")
+                && s.observed.generation >= s.generation
+        })
+}
+
+/// The wall's hosts the launcher is told are draining. One that drains because it was
+/// replaced is held back while anything on it is lent; a spot notice waits for nobody.
+pub fn leaving_hosts(f: &Fleet) -> std::collections::BTreeSet<String> {
+    let replaced = f.replacing.iter().filter(|(_, r)| r.drained);
+    let replaced: Vec<&String> = replaced.map(|(host, _)| host).collect();
+    f.hosts
+        .iter()
+        .filter(|(_, h)| h.draining)
+        .map(|(host, _)| host)
+        .chain(replaced.iter().copied())
+        .filter(|host| {
+            !replaced.contains(host) || f.reclaimed.contains_key(*host) || !lends(f, host)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a viewer holds anything on `host`, a claim its agent has not come back for since a
+/// restart included.
+fn lends(f: &Fleet, host: &str) -> bool {
+    let here = |s: &&Slot| s.host.as_deref() == Some(host);
+    f.held_claims.iter().any(|h| h.host == host)
+        || f.slots.values().filter(here).any(|s| s.claim.is_some())
+        || f.phones
+            .values()
+            .filter(here)
+            .any(|s| phone_claim(s).is_some())
+        || f.windows
+            .values()
+            .filter(here)
+            .any(|s| windows_claim(s).is_some())
+        || f.minecraft
+            .values()
+            .filter(here)
+            .any(|s| minecraft_claim(s).is_some())
 }
 
 /// Count a restore in the totals and in this minute's bucket.

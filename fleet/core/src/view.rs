@@ -308,6 +308,13 @@ pub enum FailureView {
         error: String,
         since: u64,
     },
+    /// The host is being replaced because its GPU `sbdf` left the PCIe link; its other tiles
+    /// play until its replacement serves.
+    HostReplacing {
+        host: String,
+        sbdf: String,
+        since: u64,
+    },
 }
 
 /// The slot's rectangle before the current layout generation moved it.
@@ -1541,6 +1548,16 @@ fn failures(state: &State) -> Vec<FailureView> {
                 sbdf: q.sbdf.clone(),
                 error: hide_account_ids(&q.error),
                 since: q.since,
+            }),
+    );
+    out.extend(
+        f.replacing
+            .iter()
+            .filter(|(host, _)| f.hosts.contains_key(*host))
+            .map(|(host, r)| FailureView::HostReplacing {
+                host: host.clone(),
+                sbdf: r.sbdf.clone(),
+                since: r.since,
             }),
     );
     out
