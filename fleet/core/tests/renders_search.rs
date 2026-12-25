@@ -398,6 +398,62 @@ fn a_side_capped_below_its_bend_holds_at_the_cap() {
     assert_eq!(v.limit, Some(24));
 }
 
+/// With no overlay a side decides as it did before a dwell was summed over the stretches
+/// of captured pages (the second each level began, and the level).
+#[test]
+fn with_no_overlay_the_levels_are_these() {
+    let fcvm: &[(usize, u32)] = &[
+        (23, 2),
+        (35, 4),
+        (42, 8),
+        (47, 16),
+        (51, 32),
+        (56, 17),
+        (61, 16),
+        (361, 17),
+        (365, 16),
+        (665, 17),
+        (669, 16),
+        (969, 17),
+        (973, 16),
+    ];
+    let kitesurf: &[(usize, u32)] = &[
+        (43, 2),
+        (66, 4),
+        (79, 8),
+        (88, 16),
+        (97, 32),
+        (105, 64),
+        (113, 33),
+        (122, 34),
+        (130, 35),
+        (138, 36),
+        (147, 37),
+        (155, 38),
+        (163, 39),
+        (171, 40),
+        (180, 41),
+        (188, 40),
+        (488, 41),
+        (496, 40),
+        (796, 41),
+        (803, 40),
+        (1103, 41),
+        (1112, 40),
+    ];
+    for (name, gap, pinned) in [("fcvm", 85.0, fcvm), ("kitesurf", 46.0, kitesurf)] {
+        let r = run(&ladder(name, gap), SearchParams::default(), 1, 1200);
+        let changed: Vec<(usize, u32)> = r
+            .levels
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] != w[1])
+            .map(|(i, w)| (i + 2, w[1]))
+            .collect();
+        assert_eq!(changed, pinned, "{name}");
+    }
+}
+
 /// One seed, twice: the same levels second by second.
 #[test]
 fn a_run_replays_exactly() {

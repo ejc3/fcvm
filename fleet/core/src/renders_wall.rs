@@ -10,7 +10,7 @@
 use crate::renders::{
     RendersOrder, RendersPage, RendersReport, SideReport, TileReport, SIDE_FCVM, SIDE_KITESURF,
 };
-use crate::renders_search::{page_mean_ms, Pair, Render, SearchParams, Work};
+use crate::renders_search::{page_mean_ms, Pair, Render, SearchParams};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The sides in the order the wall indexes them.
@@ -190,16 +190,13 @@ impl Meter {
     }
 }
 
-/// What `order`'s overlay puts on a side's pages: a Chromium-only transform is on the
-/// `fcvm` side's alone.
-fn work(order: &RendersOrder, side: usize) -> Work {
-    order.overlay.as_ref().map_or_else(Work::default, |o| Work {
-        text: o.text.clone(),
-        transform: o
-            .transform
-            .clone()
-            .filter(|_| side == 0 || !o.chromium_only),
-    })
+/// Whether a side's pages are as captured under `order`: a Chromium-only transform is on
+/// the `fcvm` side's alone.
+fn plain(order: &RendersOrder, side: usize) -> bool {
+    order
+        .overlay
+        .as_ref()
+        .is_none_or(|o| o.text.is_none() && (o.transform.is_none() || side == 1 && o.chromium_only))
 }
 
 /// A completed render, as the host's drivers hand it over.
@@ -277,7 +274,7 @@ impl Wall {
         if changed {
             self.ordered_seq = seq;
             for (side, search) in self.pair.sides.iter_mut().enumerate() {
-                search.pages_changed(work(order, side), now);
+                search.pages_changed(plain(order, side), now);
             }
             self.empty_windows(now);
         }
@@ -713,8 +710,8 @@ mod tests {
         let mut order = overlay(1);
         let o = order.overlay.as_mut().unwrap();
         (o.text, o.transform, o.chromium_only) = (None, Some("invert".into()), true);
-        assert_eq!(work(&order, 1), Work::default());
-        assert_eq!(work(&order, 0).transform.as_deref(), Some("invert"));
+        assert!(plain(&order, 1));
+        assert!(!plain(&order, 0));
     }
 
     #[test]
@@ -795,6 +792,12 @@ mod tests {
     #[test]
     fn the_baseline_starts_when_the_last_refresh_render_has_ended() {
         let mut w = changed_wall(64);
+        // a clear: the captured pages again, which alone a baseline is taken on
+        let cleared = RendersOrder {
+            run: true,
+            overlay: None,
+        };
+        w.order(&cleared, 1_200);
         let pages = hand_out(&mut w, 0);
         let pass = w.epochs()[0];
         // a render from before the change is no page's refresh

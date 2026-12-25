@@ -148,7 +148,7 @@ pub struct Search {
     /// While `holding` below the most the side may run: when the hold ends and the side probes
     /// the level above (Unix ms). A hold starts at a back-off and again after a probe that
     /// held, so it is not always timed from `backed_off.at`. A side held at its most renews its
-    /// hold there and has none.
+    /// hold there and has none, and so does one whose pages an overlay has changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_until: Option<u64>,
     /// The highest level that held without a spike; none before a side has found one.

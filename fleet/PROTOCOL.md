@@ -1834,20 +1834,20 @@ on another snapshot or engine build, searches from nothing.
 **After an overlay change** (set, transform, clear, expiry) each side renders every page it
 renders once, all at once up to its most in flight, so the tiles show the change soon. Those
 renders count toward nothing in the search. The side then goes on at its level, phase, limit,
-curve and hold, and starts the interrupted dwell again. A page whose refresh render fails is
+curve and hold. A page whose refresh render fails is
 left to the rotation. Another change starts another pass.
 
-The baseline is of the pages it was taken on. While a side's pages carry other content, the
-render time says nothing: the side raises no level (a climb starts its dwell again, a hold is
-renewed) and still backs off on CPU pressure or a failure, and no curve point is added. What
-a dwell had on the baseline's content is kept for when that content is back (a clear), so a
-climb goes on between changes. A dwell that changes keep interrupting ends after 90 s once
-half the pages have a render, and the first baseline takes the plain pages' renders when they
-cover that many. A climbing side whose baseline was taken under an overlay takes it again
-once the pages have been plain for 90 s. A side also takes its baseline again after the other
-side found its limit, again only once the pages have been plain for 90 s; an overlay that
-lands in such a baseline sends the side straight back to its level, to hold, and the
-baseline is taken later.
+A dwell is a sum over the time a side renders the pages as captured: its render times, its
+time, its CPU pressure and its completed renders add up over those stretches, and it ends and
+is judged as a dwell in one piece would be (every page has its renders, or 90 s). While a side's
+pages carry other content, a refresh pass runs, or the renders over a level drain, nothing is
+added and nothing is decided but a failed render, which still backs off. So a side raises no
+level and gets no curve point under an overlay, a set and a clear in turn only slow it down,
+and visitors who keep other content up without a break hold it where it is: a side that has no
+baseline yet stays at one in flight until they stop (an overlay goes two minutes after its last
+change). A side takes its baseline again, after the other side found its limit, once the pages
+have been plain for 90 s; an overlay that lands in that baseline sends the side straight back
+to its level, to hold, and the baseline is taken later.
 
 `state.renders` is absent while no host runs the mode. With one:
 
@@ -2392,8 +2392,8 @@ coordinator built before the field ignores it.
   when `in_flight` is the renders of the pass not yet ended, up to the side's most), `adding` or
   `holding`;
   `backed_off`, the last step back (`from`, `cause` one of `render_time`, `cpu_pressure`,
-  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`
-  below the most the side may run, when the hold ends and the side probes the level above (Unix
+  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding` on the
+  captured pages below the most the side may run, when the hold ends and the side probes the level above (Unix
   ms; a hold starts at a back-off and again after a probe that held); `limit`, the highest level that
   held, absent before a side has found one; `curve`, what each level last measured. The rest
   is over the host's window: `renders_per_s`, `render_ms` (the mean over the pages of each
