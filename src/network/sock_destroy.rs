@@ -34,10 +34,12 @@ fn request(family: u8, sockid: &[u8]) -> Vec<u8> {
     request
 }
 
-const SOCKSTAT_PATH: &str = "/proc/self/net/sockstat";
-const SOCKSTAT6_PATH: &str = "/proc/self/net/sockstat6";
+/// The calling thread's: `/proc/self` is the thread group leader, which stays in the host's
+/// namespace when one thread enters a VM's (`namespace::within_namespace`).
+const SOCKSTAT_PATH: &str = "/proc/thread-self/net/sockstat";
+const SOCKSTAT6_PATH: &str = "/proc/thread-self/net/sockstat6";
 
-/// Parse `TCP: inuse <N> ... tw <T>` from `/proc/self/net/sockstat`.
+/// Parse `TCP: inuse <N> ... tw <T>` from `/proc/thread-self/net/sockstat`.
 ///
 /// Returns `None` if either counter is missing or unparseable, which causes the caller
 /// to fall back to the unconditional `SOCK_DIAG_BY_FAMILY` dump.
@@ -64,7 +66,7 @@ fn parse_sockstat_v4(text: &str) -> Option<(u64, u64)> {
     None
 }
 
-/// Parse `TCP6: inuse <N>` from `/proc/self/net/sockstat6`.
+/// Parse `TCP6: inuse <N>` from `/proc/thread-self/net/sockstat6`.
 fn parse_sockstat_v6(text: &str) -> Option<u64> {
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -284,6 +286,17 @@ mod tests {
             .status()
             .expect("bringing up loopback");
         assert!(status.success(), "ip link set lo up failed");
+
+        // 0. The sockets of the calling thread's namespace, which `within_namespace` entered,
+        // while the thread group leader's has none.
+        std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("a namespace");
+            let _listener = TcpListener::bind("0.0.0.0:0").expect("bind in the thread's netns");
+            let (destroyed, _) = destroy_tcp_sockets_report().expect("the thread's netns");
+            assert_eq!(destroyed, 1, "the thread's namespace was not looked at");
+        })
+        .join()
+        .expect("the thread in a namespace of its own");
 
         // 1. Empty namespace: 0 dumps, 0 destroyed.
         let (destroyed, dumps) = destroy_tcp_sockets_report().expect("empty netns");

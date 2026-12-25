@@ -465,6 +465,11 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         if (tile && l.phase === 1 && (l.flags & 1) === 0) {
           tile.outlineOnly = true;
           tile.outlineGen = l.gen;
+        } else if (tile && l.phase === 0) {
+          // The lineage began again from the base: the outline waited for a later generation than
+          // the lost one, and the new ones count from 1.
+          tile.outlineOnly = false;
+          tile.outlineGen = null;
         }
       }
     }

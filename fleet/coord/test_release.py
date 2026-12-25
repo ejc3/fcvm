@@ -798,6 +798,17 @@ class ViewerPathTests(unittest.TestCase):
                 self.assertGreaterEqual(p.detail["lumaSpread"], smoke.FLAT_SPREAD)
                 self.assertEqual(server.first, [{"admit": "v1.9.v-1.mac"}], "the token is the first message")
 
+    def test_a_tile_is_asked_for_the_quality_its_page_asks_for(self):
+        asked = []
+        class Refused:
+            def __init__(self, url, **kwargs):
+                asked.append(url.split("?", 1)[1])
+                raise OSError("the test ends here")
+        with patch.object(smoke, "Socket", Refused):
+            for mode in ("wall", "phones", "windows"):
+                self.probe(mode, self.tile(mode), ports={20208})
+        self.assertEqual(asked, ["h=180&q=mid", "h=180", "h=180"])
+
     def test_a_tile_with_no_url_in_the_family_fails(self):
         # Minecraft before #1833: view sockets on IPv6 names only.
         tile = {"id": "mc:1", "slot": "mc-1", "phase": "running",
@@ -4289,6 +4300,7 @@ class RendersNamesTests(unittest.TestCase):
         """The verdict of a run that saw OLD withdrawn, whose host withdraws more while a name is
         asked for or while its socket is checked, and the labels the nameserver was asked."""
         names, asked, clock = smoke.RendersNames(), [], [1000.0]
+        self.clock = clock
         for s in (self.state(self.OLD), self.state(serving=False)):
             names.see(s)
         def answered(server, host, qtype):
@@ -4316,6 +4328,28 @@ class RendersNamesTests(unittest.TestCase):
                 probe, asked = self.follow(**{during: again})
                 self.assertEqual((probe.ok, probe.detail["withdrawnNames"]), (True, "passed"))
                 self.assertEqual(asked, [self.OLD, self.OLD, self.NEW, self.NEW])
+
+    def test_a_slow_socket_check_leaves_time_for_the_name_withdrawn_during_it(self):
+        def slow(names):
+            self.clock[0] += 300
+            names.see(self.state(self.NEW))
+            names.see(self.state(serving=False))
+        probe, asked = self.follow(during_socket=slow)
+        self.assertEqual((probe.ok, probe.error), (True, None))
+        self.assertEqual(asked, [self.OLD, self.OLD, self.NEW, self.NEW])
+
+    def test_a_name_withdrawn_after_the_verdict_is_counted_as_unchecked(self):
+        for later, unchecked in ((False, 0), (True, 1)):
+            names, out = smoke.RendersNames(), io.StringIO()
+            names.see(self.state(serving=False))
+            verdict = names.prove(lambda: {}, "v4", None, [])
+            if later:
+                names.see(self.state(self.OLD))
+                names.see(self.state(serving=False))
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(names.report(verdict, "v4"), 0)
+            line = json.loads(out.getvalue())
+            self.assertEqual((line["result"], line["withdrawalsUnchecked"]), ("passed", unchecked))
 
     def test_a_host_that_goes_on_withdrawing_names_ends_the_check_without_a_pass(self):
         def flap(names):

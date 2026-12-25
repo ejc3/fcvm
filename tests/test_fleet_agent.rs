@@ -2918,6 +2918,109 @@ async fn a_starts_only_agent_refuses_the_walls_and_a_rate_must_be_given() {
     assert!(!agent.starts_only);
 }
 
+/// Pages mode does not run as root: the frame process, which answers the internet, the module
+/// that starts it and the agent that starts that each refuse, before they make or serve
+/// anything. The same frame process as an unprivileged user serves.
+#[cfg(feature = "privileged-tests")]
+#[tokio::test]
+async fn pages_mode_refuses_to_run_as_root() {
+    use fcvm::fleet::renders::frames::{Feed, FrameKeys};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    assert!(nix::unistd::geteuid().is_root(), "this test runs as root");
+    let dir = tempfile::tempdir().unwrap();
+    // A copy any user can reach: the build's directory can be closed to others.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = dir.path().join("fcvm");
+    std::fs::copy(env!("CARGO_BIN_EXE_fcvm"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = |program: &Path| {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        arm_test_pdeathsig(&mut cmd);
+        cmd
+    };
+
+    let frames = |mut cmd: tokio::process::Command| {
+        let store = dir.path().join("shots");
+        async move {
+            cmd.args(["fleet", "renders-frames", "--listen", "127.0.0.1:0"])
+                .arg("--store")
+                .arg(store);
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            for line in [
+                Feed::Roster { pages: vec![] },
+                Feed::Admit {
+                    keys: FrameKeys(vec!["ab".repeat(32)]),
+                },
+            ] {
+                let line = format!("{}\n", serde_json::to_string(&line).unwrap());
+                // A process that refused is gone, and its pipe with it.
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+            // The line that says it serves, or the end of a process that does not.
+            let served = tokio::time::timeout(Duration::from_secs(120), said.next_line())
+                .await
+                .expect("the frame process serves or exits")
+                .unwrap();
+            drop(stdin);
+            let mut err = String::new();
+            let mut stderr = child.stderr.take().unwrap();
+            let ended = async {
+                stderr.read_to_string(&mut err).await.unwrap();
+                child.wait().await.unwrap()
+            };
+            let status = tokio::time::timeout(Duration::from_secs(120), ended)
+                .await
+                .expect("the frame process ends with its feed");
+            (served, status.success(), err)
+        }
+    };
+    let (served, ok, err) = frames(command(&exe)).await;
+    assert_eq!(served, None, "the frame process served as root");
+    assert!(!ok && err.contains("does not run as root"), "{err}");
+    let mut unprivileged = command(Path::new("setpriv"));
+    unprivileged
+        .args(["--reuid=65534", "--regid=65534", "--clear-groups", "--"])
+        .arg(&exe);
+    let (served, ok, err) = frames(unprivileged).await;
+    assert!(served.is_some() && ok, "{served:?} {err}");
+
+    let module = ["--out=o", "--run-dir=r", "--bench=b", "--corpus=c"]
+        .into_iter()
+        .chain(["--urls=https://a.test/", "--snapshot-tag=t"]);
+    let mut bench = command(&exe);
+    bench.args(["fleet", "renders-bench"]).args(module.clone());
+    let mut agent = command(&exe);
+    agent
+        .args(["fleet", "agent", "--stdio", "--host", "r1", "--image", "x"])
+        .args(["--base-port", "1", "--sysfs-root", "/nonexistent-sysfs"])
+        .arg("--renders")
+        .args(module.map(|a| format!("--renders-arg={a}")));
+    for (name, mut cmd) in [("renders-bench", bench), ("agent --renders", agent)] {
+        let out = cmd.current_dir(dir.path()).stdin(Stdio::null()).output();
+        let out = tokio::time::timeout(Duration::from_secs(120), out)
+            .await
+            .unwrap_or_else(|_| panic!("{name} neither refused nor ended"))
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name} ran as root: {err}");
+        assert!(err.contains("does not run as root"), "{name}: {err}");
+        assert!(out.stdout.is_empty(), "{name} said something: {out:?}");
+        for made in ["o", "r"] {
+            assert!(!dir.path().join(made).exists(), "{name} made {made}");
+        }
+    }
+}
+
 /// The words the renders image's build writes for its Starts role (starts.env, from
 /// fleet/ami/renders/renders.conf) are ones this agent takes, and make a Starts-only host of it.
 #[test]

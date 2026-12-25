@@ -32,7 +32,7 @@ export function useMedia(query: string): boolean {
   return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => false);
 }
 
-/** A bandwidth budget from ?budget=<Mbit/s>, for trying the q=lo rule on a fast link. */
+/** A bandwidth budget from ?budget=<Mbit/s>, for trying the quality steps on a fast link. */
 export function budgetParam(): number | undefined {
   if (typeof window === "undefined") return undefined;
   const v = Number(new URLSearchParams(window.location.search).get("budget"));

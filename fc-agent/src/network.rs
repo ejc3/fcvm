@@ -1202,6 +1202,9 @@ const RTM_GETADDR: u16 = 22;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const IFA_F_NODAD: u8 = 0x02;
+/// Flags of an address the kernel does not use as it uses a new one: duplicate address
+/// detection failed (0x08) or is under way (0x40), or the address is deprecated (0x20).
+const IFA_F_NOT_IN_FULL_USE: u8 = 0x08 | 0x20 | 0x40;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 
 /// `struct ifaddrmsg`, the fixed part of every address message.
@@ -1222,6 +1225,13 @@ const _: () = assert!(std::mem::size_of::<IfAddrMessage>() == 8);
 struct Ipv6Prefix {
     address: Ipv6Addr,
     prefix_len: u8,
+}
+
+/// A global address on an interface, with its `ifa_flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldIpv6 {
+    prefix: Ipv6Prefix,
+    flags: u8,
 }
 
 impl std::fmt::Display for Ipv6Prefix {
@@ -1705,6 +1715,11 @@ fn eth0_route_channel() -> anyhow::Result<(KernelChannel, u32)> {
 /// /128 without duplicate address detection. Every failure is a warning, and a
 /// failed lookup or removal still adds the new address. Returns the address it
 /// removed.
+///
+/// A guest that restores with the address it was snapshotted with, already a usable
+/// /128, keeps it: the interface ends as the swap would leave it. The removal and the
+/// add each wait in the kernel, and so does the solicited-node join after them, about
+/// 6 ms of a restore in all.
 fn swap_global_ipv6<C: NetlinkChannel>(
     channel: &mut C,
     index: u32,
@@ -1714,8 +1729,17 @@ fn swap_global_ipv6<C: NetlinkChannel>(
         eprintln!("[fc-agent] WARNING: failed to list IPv6 addrs: {error:#}");
         None
     });
+    if let Some(held) = old {
+        if held.prefix.prefix_len == 128
+            && held.flags & IFA_F_NOT_IN_FULL_USE == 0
+            && new_ipv6.parse() == Ok(held.prefix.address)
+        {
+            eprintln!("[fc-agent] eth0 already holds IPv6 {}", held.prefix);
+            return None;
+        }
+    }
     let mut removed = None;
-    if let Some(old) = old {
+    if let Some(HeldIpv6 { prefix: old, .. }) = old {
         match change_address(channel, RTM_DELADDR, 0, index, old, 0) {
             Ok(()) => {
                 eprintln!("[fc-agent] removed old IPv6 {old} from eth0");
@@ -1750,7 +1774,7 @@ fn swap_global_ipv6<C: NetlinkChannel>(
 fn first_global_ipv6<C: NetlinkChannel>(
     channel: &mut C,
     index: u32,
-) -> anyhow::Result<Option<Ipv6Prefix>> {
+) -> anyhow::Result<Option<HeldIpv6>> {
     let sequence = NEXT_NETLINK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     channel.send(&address_dump_request(sequence))?;
     let mut first = None;
@@ -1779,7 +1803,7 @@ fn first_global_ipv6<C: NetlinkChannel>(
 /// The address one RTM_NEWADDR record describes, if it is a global IPv6 on
 /// interface `index`. That is IFA_LOCAL when the record carries one (an address
 /// with a peer) and IFA_ADDRESS otherwise, the address `ip` prints.
-fn global_address_on(payload: &[u8], index: u32) -> anyhow::Result<Option<Ipv6Prefix>> {
+fn global_address_on(payload: &[u8], index: u32) -> anyhow::Result<Option<HeldIpv6>> {
     let message: IfAddrMessage = read_unaligned(payload)?;
     if message.family != libc::AF_INET6 as u8
         || message.index != index
@@ -1805,9 +1829,12 @@ fn global_address_on(payload: &[u8], index: u32) -> anyhow::Result<Option<Ipv6Pr
         }
         offset += netlink_align(length);
     }
-    Ok(local.or(address).map(|address| Ipv6Prefix {
-        address,
-        prefix_len: message.prefix_len,
+    Ok(local.or(address).map(|address| HeldIpv6 {
+        prefix: Ipv6Prefix {
+            address,
+            prefix_len: message.prefix_len,
+        },
+        flags: message.flags,
     }))
 }
 
@@ -3327,8 +3354,12 @@ mod ipv6_swap_tests {
 
     #[test]
     fn the_swap_sends_the_requests_ip_sent() {
+        // one that failed duplicate address detection, so the same address is swapped
         let mut route = ModelRoute {
-            table: vec![entry(1, "2001:db8::5", 128, RT_SCOPE_UNIVERSE)],
+            table: vec![Entry {
+                flags: 0x08,
+                ..entry(1, "2001:db8::5", 128, RT_SCOPE_UNIVERSE)
+            }],
             ..Default::default()
         };
         swap_global_ipv6(&mut route, 1, "2001:db8::5");
@@ -3338,6 +3369,43 @@ mod ipv6_swap_tests {
         );
         assert_eq!(with_sequence(&route.sent[1], IP_SEQUENCE), IP_ADDR_DEL);
         assert_eq!(with_sequence(&route.sent[2], IP_SEQUENCE), IP_ADDR_ADD);
+    }
+
+    /// A guest that wakes with its own address changes nothing on the interface. One whose
+    /// address is not a usable /128 gets the address added anew.
+    #[test]
+    fn an_address_the_guest_already_holds_is_kept() {
+        for (prefix_len, flags, kept) in [
+            (128, IFA_F_NODAD, true),
+            (128, 0x80, true),
+            (64, IFA_F_NODAD, false),
+            (128, 0x08, false),
+            (128, 0x20, false),
+            (128, 0x40, false),
+        ] {
+            let held = Entry {
+                flags,
+                ..entry(2, "2001:db8::1", prefix_len, RT_SCOPE_UNIVERSE)
+            };
+            let mut route = ModelRoute {
+                table: vec![held.clone()],
+                ..Default::default()
+            };
+            let removed = swap_global_ipv6(&mut route, 2, "2001:db8::1");
+            let case = format!("/{prefix_len} flags {flags:#x}");
+            if kept {
+                assert_eq!(message_types(&route.sent), vec![RTM_GETADDR], "{case}");
+                assert_eq!(route.table, vec![held], "{case}");
+                assert_eq!(removed, None, "{case}");
+            } else {
+                assert_eq!(
+                    message_types(&route.sent),
+                    vec![RTM_GETADDR, RTM_DELADDR, RTM_NEWADDR],
+                    "{case}"
+                );
+                assert_eq!(removed, Some(held.address), "{case}");
+            }
+        }
     }
 
     #[test]

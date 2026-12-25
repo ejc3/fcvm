@@ -942,8 +942,8 @@ test("aggregated is the default: no seam, and tile state drawn exactly as in dir
 
 test("over the bandwidth budget, every direct tile asks for q=lo", async ({ page }) => {
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
-  // Under what 15 streams cost at std's floor (9 Mbit/s), whatever the screen.
-  await page.goto("/?debug=1&budget=5");
+  // Under what 15 streams cost at mid's floor (4.5 Mbit/s), whatever the screen.
+  await page.goto("/?debug=1&budget=4");
   await page.waitForFunction(() => window.__fleet !== undefined && window.__fleet.view().plan.direct.length > 0);
   const urls = await page.evaluate(() => window.__fleet!.view().plan.direct.map((d) => d.url!));
   // All of them, so no lo tile sits beside a std one.
@@ -951,7 +951,7 @@ test("over the bandwidth budget, every direct tile asks for q=lo", async ({ page
   await expect.poll(() => page.evaluate(() => window.__fleet!.client.bench?.tilesSynced ?? 0), { timeout: 30_000 }).toBeGreaterThanOrEqual(15);
 });
 
-test("a resize that moves the tiles to q=lo reopens their streams at q=lo, all of them together", async ({ page }) => {
+test("a resize that moves the tiles to q=mid reopens their streams at q=mid, all of them together", async ({ page }) => {
   const stats = async () => (await (await fetch(`${COORD}/mock/render-stats`)).json()) as { subscribersByQuality: Record<string, number> };
   const plan = () => page.evaluate(() => window.__fleet!.view().plan);
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
@@ -961,25 +961,26 @@ test("a resize that moves the tiles to q=lo reopens their streams at q=lo, all o
   await page.goto("/?debug=1");
   await page.waitForFunction(() => window.__fleet !== undefined && window.__fleet.view().plan.direct.length > 0);
   const st = await page.evaluate(() => window.__fleet!.client.getState().accepted!);
-  const cost = (w: number, h: number) =>
-    layoutMosaic({ x: 0, y: 0, w, h }, st.tiles, 1, st.image_aspect).tiles.reduce((sum, p) => sum + streamBitrate(st.tiles.find((t) => t.id === p.id)!.rect, st.image_aspect, p.streamHeight, "std"), 0);
+  const cost = (w: number, h: number, q: "std" | "mid" = "std") =>
+    layoutMosaic({ x: 0, y: 0, w, h }, st.tiles, 1, st.image_aspect).tiles.reduce((sum, p) => sum + streamBitrate(st.tiles.find((t) => t.id === p.id)!.rect, st.image_aspect, p.streamHeight, q), 0);
   const small = cost(960, 600);
   const big = cost(1920, 1080);
   expect(big).toBeGreaterThan(small * 1.5);
   const budget = (small + big) / 2;
+  expect(cost(1920, 1080, "mid")).toBeLessThanOrEqual(budget);
   await page.goto(`/?debug=1&budget=${budget / 1e6}`);
   await page.waitForFunction(() => window.__fleet !== undefined && window.__fleet.view().plan.direct.length > 0);
   await expect.poll(() => page.evaluate(() => window.__fleet!.client.bench?.tilesSynced ?? 0), { timeout: 30_000 }).toBeGreaterThanOrEqual(15);
   const before = await plan();
-  expect(before.direct.some((d) => d.url!.includes("q=lo"))).toBe(false);
+  expect(before.direct.some((d) => d.url!.includes("q="))).toBe(false);
   await expect.poll(async () => (await stats()).subscribersByQuality.std ?? 0).toBeGreaterThanOrEqual(15);
-  // A bigger screen asks for more pixels: the same budget now puts every tile at lo, on the same streams.
+  // A bigger screen asks for more pixels: the same budget now puts every tile at mid, on the same streams.
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await expect.poll(async () => (await plan()).direct.filter((d) => d.url!.includes("q=lo")).length, { timeout: 15_000 }).toBe(15);
+  await expect.poll(async () => (await plan()).direct.filter((d) => d.url!.includes("q=mid")).length, { timeout: 15_000 }).toBe(15);
   const after = await plan();
-  console.log(`bps ${before.estimatedBps} -> ${after.estimatedBps}; budget ${Math.round(budget)}; every tile asked for q=lo`);
-  // The renderer reads q only when a socket opens, so these tiles are served at lo only if their sockets were reopened.
-  await expect.poll(async () => (await stats()).subscribersByQuality.lo ?? 0, { timeout: 15_000 }).toBe(15);
+  console.log(`bps ${before.estimatedBps} -> ${after.estimatedBps}; budget ${Math.round(budget)}; every tile asked for q=mid`);
+  // The renderer reads q only when a socket opens, so these tiles are served at mid only if their sockets were reopened.
+  await expect.poll(async () => (await stats()).subscribersByQuality.mid ?? 0, { timeout: 15_000 }).toBe(15);
   // Every tile decodes frames from its reopened stream.
   const ids = after.direct.map((d) => d.id);
   const newest = () => page.evaluate((x) => x.map((id) => window.__fleet!.client.getState().frames?.tiles[id]?.newestT ?? null), ids);
