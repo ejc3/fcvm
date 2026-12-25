@@ -25,6 +25,10 @@
 //!   holds (a level that held alone may not once the other side is at its own limit).
 //! - **Failure.** A failed render at the level backs off at once, to half.
 //!
+//! After the pages change under viewers, a side first renders each page once, as many in
+//! flight as it may run (the refresh pass), so every tile shows the change soon. Those renders
+//! decide nothing here; the search's next dwell begins when the last of them has ended.
+//!
 //! The other side's load makes this side's renders slower without sharing a core with it, so
 //! a baseline taken while the other side was idle reads its load as this side's
 //! oversubscription. [`Pair`] has each side take its baseline again, one at a time, once
@@ -99,6 +103,14 @@ struct Measured {
     render_ms: Option<f64>,
 }
 
+/// Where a page is in a refresh pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Waiting,
+    Out,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitSearch {
     params: SearchParams,
@@ -123,6 +135,8 @@ pub struct LimitSearch {
     curve: BTreeMap<u32, (f64, f64)>,
     /// The level to go back to once a baseline taken again is done.
     return_to: Option<u32>,
+    /// The refresh pass under way, by page.
+    refresh: Option<Vec<Refresh>>,
     /// The side runs nothing on this host (`--max-fcvm 0`): no search, no level, and it
     /// does not hold the other side's baseline back.
     off: bool,
@@ -173,6 +187,7 @@ impl LimitSearch {
             backed_off: None,
             curve: BTreeMap::new(),
             return_to: None,
+            refresh: None,
             off: false,
         }
     }
@@ -198,7 +213,40 @@ impl LimitSearch {
             }
             self.failed_at_level = 0;
             self.completed = 0;
-            self.epoch += 1;
+            // a pass's renders are told apart by the epoch: it stays for them
+            self.epoch += u64::from(self.refresh.is_none());
+        }
+    }
+
+    /// Render every page but the `skipped` once before the search goes on.
+    pub fn start_refresh(&mut self, skipped: impl Fn(usize) -> bool) {
+        let pass: Vec<Refresh> = (0..self.pages)
+            .map(|p| match skipped(p) {
+                true => Refresh::Done,
+                false => Refresh::Waiting,
+            })
+            .collect();
+        self.refresh = (!self.off && pass.contains(&Refresh::Waiting)).then_some(pass);
+    }
+
+    pub fn refreshing(&self) -> bool {
+        self.refresh.is_some()
+    }
+
+    /// The next page of the pass to render; none once each has been handed out.
+    pub fn take_refresh(&mut self) -> Option<usize> {
+        let pass = self.refresh.as_mut()?;
+        let page = pass.iter().position(|p| *p == Refresh::Waiting)?;
+        pass[page] = Refresh::Out;
+        Some(page)
+    }
+
+    /// A page taken for the pass was not rendered after all.
+    pub fn give_back(&mut self, page: usize) {
+        if let Some(p) = self.refresh.as_mut().and_then(|r| r.get_mut(page)) {
+            if *p == Refresh::Out {
+                *p = Refresh::Waiting;
+            }
         }
     }
 
@@ -211,6 +259,8 @@ impl LimitSearch {
     pub fn in_flight(&self) -> u32 {
         if self.off {
             0
+        } else if self.refresh.is_some() {
+            self.params.max_in_flight
         } else {
             self.level
         }
@@ -225,7 +275,7 @@ impl LimitSearch {
     /// The side found a limit (it stepped back from a spike, or reached the most it may
     /// run) and holds a level.
     pub fn settled(&self) -> bool {
-        self.off || self.limit.is_some() && self.phase == Phase::Holding
+        self.off || self.limit.is_some() && self.phase == Phase::Holding && !self.refreshing()
     }
 
     pub fn taking_baseline(&self) -> bool {
@@ -237,6 +287,18 @@ impl LimitSearch {
     /// started at another level or in an earlier dwell is not kept beyond that.
     pub fn render(&mut self, r: Render) {
         if r.page >= self.pages {
+            return;
+        }
+        if let Some(pass) = &mut self.refresh {
+            // one attempt a page, failed or not; a render of an earlier epoch is not it
+            if r.epoch == self.epoch && pass[r.page] == Refresh::Out {
+                pass[r.page] = Refresh::Done;
+                if pass.iter().all(|p| *p == Refresh::Done) {
+                    self.refresh = None;
+                    self.epoch += 1;
+                    self.since_ms = None;
+                }
+            }
             return;
         }
         if r.ok {
@@ -349,6 +411,9 @@ impl LimitSearch {
         if self.off {
             return 0;
         }
+        if self.refresh.is_some() {
+            return self.in_flight();
+        }
         if self.since_ms.is_none() {
             self.begin(now_ms, pressure_usec);
             return self.level;
@@ -422,7 +487,7 @@ impl LimitSearch {
 
     /// Take the baseline again at one in flight, then go back to the level held now.
     pub fn rebaseline(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
-        if self.off || self.phase == Phase::Baseline {
+        if self.off || self.refresh.is_some() || self.phase == Phase::Baseline {
             return;
         }
         self.return_to = Some(self.limit.unwrap_or(self.level));
@@ -445,16 +510,24 @@ impl LimitSearch {
         if self.off {
             return Search::default();
         }
+        // A pass says how many of its renders it has left, as many as run together.
+        let pass = self.refresh.as_ref().map(|pass| {
+            let left = pass.iter().filter(|p| **p != Refresh::Done).count() as u32;
+            left.min(self.params.max_in_flight)
+        });
         Search {
-            in_flight: self.level,
+            in_flight: pass.unwrap_or(self.level),
             phase: match self.phase {
+                _ if pass.is_some() => SearchPhase::Starting,
                 Phase::Baseline => SearchPhase::Starting,
                 Phase::Adding => SearchPhase::Adding,
                 Phase::Holding => SearchPhase::Holding,
             },
             backed_off: self.backed_off.clone(),
             // A side held at the most it may run renews its hold and never probes higher.
-            hold_until: (self.phase == Phase::Holding && self.level < self.params.max_in_flight)
+            hold_until: (pass.is_none()
+                && self.phase == Phase::Holding
+                && self.level < self.params.max_in_flight)
                 .then_some(self.hold_until_ms),
             limit: self.limit,
             curve: self

@@ -1066,11 +1066,33 @@ impl Module {
         });
     }
 
+    /// The level `side` runs and the epoch its renders are tagged with, as the wall has them
+    /// now (the held levels under `--levels`).
+    fn decide(&mut self, side: usize) {
+        let level = match self.fixed {
+            Some(fixed) => fixed[side],
+            None => self.wall.levels()[side],
+        };
+        let epoch = self.wall.epochs()[side];
+        let s = &mut self.sides[side];
+        s.level = level.min(s.workers.len() as u32);
+        s.epoch = epoch;
+    }
+
+    /// [`Module::decide`] between ticks, which a change of pages or the end of a refresh
+    /// pass moves the wall between. A side no tick has given a level waits for one.
+    fn follow(&mut self, side: usize) {
+        if self.sides[side].level > 0 {
+            self.decide(side);
+        }
+    }
+
     /// Start renders on `side` until it has its level in flight or no worker can take one.
     async fn dispatch(&mut self, side: usize) {
         if self.survivor.is_some() {
             return;
         }
+        self.follow(side);
         while self.sides[side].in_flight < self.sides[side].level {
             if self.sides[side]
                 .wait_until
@@ -1116,6 +1138,7 @@ impl Module {
             if !sent {
                 // Its exit is on the way as an event; nothing was started.
                 w.ready = false;
+                self.wall.unsent(side, page);
                 continue;
             }
             w.job = Some(job);
@@ -1419,16 +1442,11 @@ impl Module {
         if !self.engines.is_empty() {
             self.wall.engines(up, self.recycles);
         }
-        let levels = match self.fixed {
-            Some(fixed) => fixed,
-            None => self.wall.step(now, pressure),
-        };
-        for (side, level) in levels.iter().enumerate() {
-            self.sides[side].level = (*level).min(self.sides[side].workers.len() as u32);
+        if self.fixed.is_none() {
+            self.wall.step(now, pressure);
         }
-        let epochs = self.wall.epochs();
-        for (side, epoch) in epochs.iter().enumerate() {
-            self.sides[side].epoch = *epoch;
+        for side in 0..2 {
+            self.decide(side);
         }
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let (pool, room) = hugepages(&meminfo);
@@ -2148,6 +2166,8 @@ async fn run(
                 if module.apply(order.as_ref(), now_ms())? == Applied::Stop {
                     break "an order to stop";
                 }
+                module.dispatch(FCVM).await;
+                module.dispatch(KITE).await;
             }
             event = rx.recv() => match event {
                 Some(event) => {
@@ -3596,6 +3616,31 @@ mod tests {
         );
         job.answered_at = Some(5);
         assert_eq!(job.recorded_at(99), 5);
+    }
+
+    /// A change of pages is rendered when it arrives, not at the next tick: a render takes
+    /// the wall's level and epoch of that moment, and a page taken for a render that never
+    /// reached a worker goes back to the wall.
+    #[test]
+    fn an_overlay_change_is_rendered_at_once() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let dispatch = &source[source.find("    async fn dispatch(&mut self").unwrap()..];
+        let dispatch = &dispatch[..dispatch.find("\n    }\n").unwrap()];
+        let follows = dispatch
+            .find("self.follow(side);")
+            .expect("dispatch follows the wall");
+        assert!(follows < dispatch.find("while ").unwrap(), "{dispatch}");
+        assert!(
+            dispatch.contains("self.wall.unsent(side, page)"),
+            "{dispatch}"
+        );
+        let ordered = &source[source.find("changed = orders.changed() => {").unwrap()..];
+        let ordered = &ordered[..ordered.find("event = rx.recv()").unwrap()];
+        for side in ["FCVM", "KITE"] {
+            let call = format!("module.dispatch({side}).await;");
+            assert!(ordered.contains(&call), "{ordered}");
+        }
     }
 
     /// A clone that survived teardown ends the run: the module stops and reaps it, rather
