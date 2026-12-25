@@ -55,31 +55,54 @@ export interface SweepTurn {
   n: number;
   /** When its read may start. */
   at: number;
+  /** Its last read failed. */
+  retry: boolean;
+}
+
+/** What the sweep has open and when it last did something, as nextRead needs it. */
+export interface SweepNow {
+  /** The servers being read, and those in the 3D tiles, whose worlds are here already. */
+  reading: ReadonlySet<number>;
+  held: ReadonlySet<number>;
+  /** When the last read that was not a retry began, and when the last of any kind did. */
+  last: number;
+  began: number;
+  /** When a read last failed. */
+  failedAt: number;
 }
 
 /**
  * Whose turn it is: a server that came back from a reset or a fork since its picture was read,
- * or a moment ago, then one with no picture, then the one whose picture is oldest. `skip` are the servers being
- * read and those in the 3D tiles, whose worlds are here already. `last` is when the last read
- * began, and `refused` whether the last read to end failed.
+ * or a moment ago, then one with no picture, then the one whose picture is oldest. A server whose
+ * last read failed has a turn only when none of the others is due, so however many fail, and
+ * however fast, the others are read as often as if they were alone.
  */
-export function nextRead(cells: readonly FieldCell[], pictures: ReadonlyMap<number, PictureState>, skip: ReadonlySet<number>, last: number, now: number, refused = false): SweepTurn | null {
+export function nextRead(cells: readonly FieldCell[], pictures: ReadonlyMap<number, PictureState>, sweep: SweepNow, now: number): SweepTurn | null {
+  // reads that have failed since the server's present launch: a reset or a fork starts over
+  const failedOf = (c: FieldCell, p: PictureState | undefined) => (p === undefined || (c.ageS !== null && p.tried < now - c.ageS * 1000) ? 0 : p.failed);
   let retries = 0;
-  for (const n of skip) if ((pictures.get(n)?.failed ?? 0) > 0) retries++;
-  let best: { n: number; rank: number; tried: number } | null = null;
+  for (const n of sweep.reading) if ((pictures.get(n)?.failed ?? 0) > 0) retries++;
+  type Best = { n: number; rank: number; tried: number } | null;
+  let best = null as Best;
+  let again = null as Best;
   for (const c of cells) {
-    if (c.phase !== "running" || skip.has(c.n)) continue;
+    if (c.phase !== "running" || sweep.reading.has(c.n) || sweep.held.has(c.n)) continue;
     const p = pictures.get(c.n);
     const at = p?.at ?? null;
     const rank = pictureIsCurrent(c, at, now) ? 2 : at !== null || (c.ageS !== null && c.ageS < JUST_BACK_S) ? 0 : 1;
     const tried = p?.tried ?? 0;
-    // one that could not be read waits, longer each time, while the others are read
-    const failed = p?.failed ?? 0;
+    const failed = failedOf(c, p);
+    const over = failed > 0 ? again : best;
     if (failed > 0 && (retries >= SWEEP_RETRIES || now - tried < retryAfterMs(failed))) continue;
-    if (best === null || rank < best.rank || (rank === best.rank && tried < best.tried)) best = { n: c.n, rank, tried };
+    if (over !== null && (rank > over.rank || (rank === over.rank && tried >= over.tried))) continue;
+    if (failed > 0) again = { n: c.n, rank, tried };
+    else best = { n: c.n, rank, tried };
   }
-  if (best === null) return null;
-  return { n: best.n, at: best.rank < 2 ? (refused ? last + SWEEP_MIN_GAP_MS : now) : last + Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length) };
+  // just after a failed read the first reads and the retries keep apart, so a host that refuses is not asked in a tight loop
+  const soon = now - sweep.failedAt < 2 * SWEEP_MIN_GAP_MS ? Math.max(now, sweep.failedAt + SWEEP_MIN_GAP_MS, sweep.began + SWEEP_MIN_GAP_MS) : now;
+  const turn = best === null ? null : { n: best.n, at: best.rank < 2 ? soon : sweep.last + Math.max(SWEEP_MIN_GAP_MS, SWEEP_ROUND_MS / cells.length), retry: false };
+  if (again === null || (turn !== null && turn.at <= now)) return turn;
+  return turn !== null && turn.at <= soon ? turn : { n: again.n, at: soon, retry: true };
 }
 
 /** How old a cell's picture is, as its readout says it (it is never called live), and how many columns of that world are not the starting world's, once that is known. */

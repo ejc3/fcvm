@@ -1333,13 +1333,15 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     // (one read early in the round, whose picture is older than its new launch)
     const n = 40;
     const before = (await sweep()).last[n]!;
+    expect(await sweep()).toMatchObject({ failed: 0 });
     await page.evaluate((slot) => void window.__minecraft!.client.act("minecraft_reset", { slot }), `mc-${n}`);
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 10_000 }).toBe("restoring");
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 12_000 }).toBe("running");
     await expect.poll(async () => (await sweep()).last[n], { timeout: 12_000 }).toBeGreaterThan(before);
     await expect.poll(async () => (await sweep()).own.includes(n), { timeout: 12_000 }).toBe(true);
     const s = await sweep();
-    expect(s.failed).toBe(0);
+    // the reset cuts a read of that server that is under way; no other read fails
+    expect(s.failed === 0 || (s.failed === 1 && s.lastFailed === n), `${s.failed} failed, the last of server ${s.lastFailed}`).toBe(true);
     // the 3D tiles' six and the sweep's eight; a tile's cut may have the old one closing yet
     expect(s.mostOpen).toBeLessThanOrEqual(8);
     expect(views.most).toBeLessThanOrEqual(17);

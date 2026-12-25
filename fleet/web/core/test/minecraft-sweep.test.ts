@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { nextRead, pictureIsCurrent, pictureText, retryAfterMs, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, type PictureState } from "../minecraft-sweep.ts";
+import { nextRead, pictureIsCurrent, pictureText, retryAfterMs, SWEEP_MIN_GAP_MS, SWEEP_READ_MS, SWEEP_ROUND_MS, SWEEP_SOCKETS, type PictureState, type SweepNow } from "../minecraft-sweep.ts";
 import { fieldKey, type FieldCell } from "../minecraft-field.ts";
 
 const NOW = 1_000_000_000;
 const cell = (n: number, over: Partial<FieldCell> = {}): FieldCell => ({ n, slot: `mc-${n}`, id: fieldKey(n), frame: null, frameV4: null, phase: "running", tps: 20, players: 3, ageS: 3600, launchMs: 410, seenAt: null, ...over });
+const idle = (over: Partial<SweepNow> = {}): SweepNow => ({ reading: new Set(), held: new Set(), last: 0, began: 0, failedAt: 0, ...over });
 const read = (at: number): PictureState => ({ at, tried: at, failed: 0 });
 
 describe("whose world is read next", () => {
@@ -14,7 +15,7 @@ describe("whose world is read next", () => {
     const began: number[] = [];
     let [now, last] = [NOW, 0];
     for (let k = 0; k < 3 * 128; k++) {
-      const turn = nextRead(cells, pictures, new Set(), last, now)!;
+      const turn = nextRead(cells, pictures, idle({ last }), now)!;
       now = Math.max(now, turn.at);
       order.push(turn.n);
       began.push(now);
@@ -35,21 +36,22 @@ describe("whose world is read next", () => {
     const pictures = new Map<number, PictureState>();
     const reading = new Map<number, number>();
     const [begun, came]: [{ n: number; t: number }[], { n: number; t: number }[]] = [[], []];
-    let [last, refused] = [0, false];
+    let [last, began, failedAt] = [0, 0, 0];
     for (let t = 0; t < 300_000; t += 16) {
       for (const [n, ends] of reading) {
         if (t < ends) continue;
         reading.delete(n);
-        refused = n <= bad;
         const p = pictures.get(n)!;
-        pictures.set(n, refused ? { ...p, failed: p.failed + 1 } : read(NOW + t));
-        if (!refused) came.push({ n, t });
+        if (n <= bad) [failedAt, p.failed] = [NOW + t, p.failed + 1];
+        else pictures.set(n, read(NOW + t));
+        if (n > bad) came.push({ n, t });
       }
       if (reading.size >= SWEEP_SOCKETS) continue;
-      const turn = nextRead(cells, pictures, new Set(reading.keys()), last, NOW + t, refused);
+      const turn = nextRead(cells, pictures, idle({ reading: new Set(reading.keys()), last, began, failedAt }), NOW + t);
       if (turn === null || NOW + t < turn.at) continue;
-      last = NOW + t;
-      pictures.set(turn.n, { ...(pictures.get(turn.n) ?? { at: null, failed: 0 }), tried: last });
+      began = NOW + t;
+      if (!turn.retry) last = began;
+      pictures.set(turn.n, { ...(pictures.get(turn.n) ?? { at: null, failed: 0 }), tried: NOW + t });
       begun.push({ n: turn.n, t });
       reading.set(turn.n, t + (turn.n <= bad ? failMs : 100));
     }
@@ -57,13 +59,15 @@ describe("whose world is read next", () => {
     return { good: new Set(came.map((x) => x.n)).size, lastMinute: late(came), triedLastMinute: late(begun), firstTen: begun.filter((x) => x.t < 10_000).length };
   };
 
-  it("servers that never answer do not keep the others from being read, first or again", () => {
+  it("servers that cannot be read do not keep the others from being read, first or again, silent or refusing at once", () => {
     const healthy = sweep(512, 0, 0);
     expect(healthy.good).toBe(512);
-    for (const silent of [2, 8, 128]) {
-      const s = sweep(512, silent, SWEEP_READ_MS);
-      expect(s.good, `${silent} silent`).toBe(512 - silent);
-      expect(s.lastMinute, `${silent} silent`).toBeGreaterThan(healthy.lastMinute * 0.6);
+    for (const failMs of [SWEEP_READ_MS, 30, 0]) {
+      for (const bad of [1, 2, 128, 256]) {
+        const s = sweep(512, bad, failMs);
+        expect(s.good, `${bad} fail after ${failMs} ms`).toBe(512 - bad);
+        expect(s.lastMinute, `${bad} fail after ${failMs} ms`).toBeGreaterThan(healthy.lastMinute * 0.9);
+      }
     }
   });
 
@@ -77,6 +81,18 @@ describe("whose world is read next", () => {
 
   it("leaves a server alone longer after each read of it that fails, up to a round", () => {
     expect([0, 1, 2, 3, 4, 5, 40].map(retryAfterMs)).toEqual([0, 5000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+    const three = new Map([[1, { at: null, tried: NOW - 15_000, failed: 3 }]]);
+    expect(nextRead([cell(1)], three, idle(), NOW)).toBeNull();
+    expect(nextRead([cell(1)], three, idle(), NOW + 5000)).toMatchObject({ n: 1, retry: true });
+    // unless it was reset or forked since: its failures were of the launch before
+    expect(nextRead([cell(1, { ageS: 3 })], three, idle(), NOW)).toMatchObject({ n: 1, retry: false });
+  });
+
+  it("gives servers that failed at most two sockets, and does not count those in the 3D tiles", () => {
+    const failed = new Map([1, 2, 3].map((n) => [n, { at: null, tried: NOW - 60_000, failed: 1 }]));
+    const cells = [cell(1), cell(2), cell(3)];
+    expect(nextRead(cells, failed, idle({ reading: new Set([1, 2]) }), NOW)).toBeNull();
+    expect(nextRead(cells, failed, idle({ held: new Set([1, 2]) }), NOW)).toMatchObject({ n: 3, retry: true });
   });
 
   it("puts a server that was reset or forked first, and takes its old picture off its cell", () => {
@@ -84,27 +100,27 @@ describe("whose world is read next", () => {
     const pictures = new Map([[1, read(NOW - 50_000)], [2, read(NOW - 40_000)], [3, read(NOW - 30_000)]]);
     // 3 came back 4 s ago, after its picture was read; 4 has none
     expect(pictureIsCurrent(cells[2]!, NOW - 30_000, NOW)).toBe(false);
-    expect(nextRead(cells, pictures, new Set(), 0, NOW)!.n).toBe(3);
+    expect(nextRead(cells, pictures, idle(), NOW)!.n).toBe(3);
     pictures.set(3, read(NOW));
     expect(pictureIsCurrent(cells[2]!, NOW, NOW)).toBe(true);
-    expect(nextRead(cells, pictures, new Set(), 0, NOW)!.n).toBe(4);
+    expect(nextRead(cells, pictures, idle(), NOW)!.n).toBe(4);
     // one the page had not read is as urgent when it has just come back
-    expect(nextRead([cell(5), cell(6, { ageS: 2 })], new Map(), new Set(), 0, NOW)!.n).toBe(6);
+    expect(nextRead([cell(5), cell(6, { ageS: 2 })], new Map(), idle(), NOW)!.n).toBe(6);
     pictures.set(4, read(NOW));
-    expect(nextRead(cells, pictures, new Set(), 0, NOW)!.n).toBe(1);
+    expect(nextRead(cells, pictures, idle(), NOW)!.n).toBe(1);
   });
 
   it("reads only running servers, and none that is being read or is in a 3D tile", () => {
     const cells = [cell(1, { phase: "restoring" }), cell(2), cell(3, { phase: "none" }), cell(4)];
-    expect(nextRead(cells, new Map(), new Set([2]), 0, NOW)!.n).toBe(4);
-    expect(nextRead(cells, new Map(), new Set([2, 4]), 0, NOW)).toBeNull();
+    expect(nextRead(cells, new Map(), idle({ held: new Set([2]) }), NOW)!.n).toBe(4);
+    expect(nextRead(cells, new Map(), idle({ reading: new Set([2]), held: new Set([4]) }), NOW)).toBeNull();
   });
 
   it("does not stay on a server that cannot be read", () => {
     const cells = [cell(1), cell(2)];
     const tried = new Map([[1, { at: null, tried: NOW - 100, failed: 1 }], [2, read(NOW - 1000)]]);
-    expect(nextRead(cells, tried, new Set(), 0, NOW)!.n).toBe(2);
-    expect(nextRead(cells, tried, new Set(), 0, NOW + SWEEP_READ_MS)!.n).toBe(1);
+    expect(nextRead(cells, tried, idle(), NOW)!.n).toBe(2);
+    expect(nextRead(cells, tried, idle({ last: NOW }), NOW + SWEEP_READ_MS)!.n).toBe(1);
   });
 
   it("says how old a picture is, never that it is live", () => {

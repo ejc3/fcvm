@@ -61,9 +61,10 @@ const HELD_EVERY_MS = 2000;
 export class McSweep {
   private pictures = new Map<number, Picture>();
   private reading = new Map<number, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>();
+  /** When the last read that was not a retry began, when the last of any kind did, and when a read last failed. */
   private last = 0;
-  /** The last read to end failed. */
-  private refused = false;
+  private began = 0;
+  private failedAt = 0;
   private full = document.createElement("canvas");
   private pixels: Uint8ClampedArray | undefined;
   /** The world the servers start from, as the worlds read so far agree, and its picture whole. */
@@ -75,8 +76,8 @@ export class McSweep {
   private look = 1;
   /** Moves with every picture taken: the field is painted again. */
   rev = 0;
-  /** For the test hook and for measuring: reads begun, maps taken and reads given up, the maps' text, and the time spent turning maps into pictures. */
-  stats = { opened: 0, read: 0, failed: 0, bytes: 0, workMs: 0, mostOpen: 0 };
+  /** For the test hook and for measuring: reads begun, maps taken and reads given up (and of which server the last was), the maps' text, and the time spent turning maps into pictures. */
+  stats = { opened: 0, read: 0, failed: 0, lastFailed: 0, bytes: 0, workMs: 0, mostOpen: 0 };
 
   /** Start the read whose turn has come, if a socket is free. Called every frame the page is shown. */
   step(inp: SweepInput, now: number): void {
@@ -98,14 +99,25 @@ export class McSweep {
       left--;
     }
     if (this.reading.size >= SWEEP_SOCKETS) return;
-    const turn = nextRead(inp.cells, this.pictures, new Set([...this.reading.keys(), ...inp.held.keys()]), this.last, now, this.refused);
+    const turn = nextRead(inp.cells, this.pictures, { reading: new Set(this.reading.keys()), held: new Set(inp.held.keys()), last: this.last, began: this.began, failedAt: this.failedAt }, now);
     if (turn === null || now < turn.at) return;
     const c = inp.cells.find((x) => x.n === turn.n)!;
     const socket = inp.socketOf(c);
-    this.last = now;
+    this.began = now;
+    if (!turn.retry) this.last = now;
     const p = this.pictures.get(c.n);
     this.pictures.set(c.n, { ...(p ?? NOT_READ), tried: now });
     if (socket !== null) this.read(c.n, socket.url, socket.first, upMsOf(c));
+    else this.fail(c.n);
+  }
+
+  /** A read of `n` brought no map, or there was no socket to read it over. */
+  private fail(n: number): void {
+    this.stats.failed++;
+    this.stats.lastFailed = n;
+    this.failedAt = performance.timeOrigin + performance.now();
+    const p = this.pictures.get(n) ?? NOT_READ;
+    this.pictures.set(n, { ...p, failed: p.failed + 1 });
   }
 
   private read(n: number, url: string, first: string, upMs: number): void {
@@ -113,7 +125,7 @@ export class McSweep {
     try {
       ws = new WebSocket(url);
     } catch {
-      this.stats.failed++;
+      this.fail(n);
       return;
     }
     this.stats.opened++;
@@ -122,10 +134,8 @@ export class McSweep {
       const r = this.reading.get(n);
       if (r?.ws !== ws) return;
       this.end(n);
-      this.stats[read ? "read" : "failed"]++;
-      this.refused = !read;
-      const p = this.pictures.get(n) ?? NOT_READ;
-      if (!read) this.pictures.set(n, { ...p, failed: p.failed + 1 });
+      if (read) this.stats.read++;
+      else this.fail(n);
     };
     this.reading.set(n, { ws, timer: setTimeout(() => done(false), SWEEP_READ_MS) });
     this.stats.mostOpen = Math.max(this.stats.mostOpen, this.reading.size);

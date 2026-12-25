@@ -440,8 +440,9 @@ rows") names more servers than the page can draw. The page then shows two things
   Only the six servers in tiles, and any lent one, keep a socket and have a world on the GPU.
 - **Each cell's picture** is its server's own world from above, read over a view socket that is
   closed once the map has come, up to eight at a time (`SWEEP_SOCKETS`). A server that cannot be
-  read is left alone for 5 s, then twice as long each time up to a minute, and such servers have at
-  most two of the eight (`SWEEP_RETRIES`). Measured on a host of 128 servers: 8 at a time read 96
+  read is left alone for 5 s, then twice as long each time up to a minute, has
+  at most two of the eight sockets with others like it (`SWEEP_RETRIES`), and is read only when no
+  other server's turn is due. Measured on a host of 128 servers: 8 at a time read 96
   worlds in 2.6 s, 32 at a time took 10.2 s and 3 failed. Once every cell has its picture, each is
   read again about once a minute.
 - **The headline** counts the servers that are up and the states of the others from the rows,
