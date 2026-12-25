@@ -793,6 +793,31 @@ test("a new level of detail is taken by one tile a frame, not by all of them in 
   await page.evaluate(() => window.__minecraft!.setBudget(true));
 });
 
+test("a fork's picture in flight takes a new level of detail before it lands", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  await page.getByTestId("mc-fork-mc-3").click();
+  // the page itself watches it: the flight lasts under 3 s
+  const seen = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const flying = () => Object.entries(m.stage()!.steps).find(([id]) => id.includes(">"))?.[1] ?? null;
+    return new Promise<(number | null)[]>((resolve) => {
+      const seen: (number | null)[] = [];
+      const look = () => {
+        const step = flying();
+        if (step !== null && seen.length === 0) m.setBudget(false);
+        if (seen.length > 0 || step !== null) if (seen.at(-1) !== step || seen.length === 0) seen.push(step);
+        if (seen.length > 0 && step === null) resolve(seen);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // the coarsest step (this renderer is software), full detail, landed
+  expect(seen).toEqual([4, 1, null]);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
 test("a browser that cannot build the shaders gets the flat map, and its console says what it had against them", async ({ browser }) => {
   const context = await browser.newContext();
   await context.addInitScript(() => {
