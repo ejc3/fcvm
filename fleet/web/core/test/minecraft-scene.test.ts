@@ -304,6 +304,50 @@ describe("a world whose tile sends each column's blocks", () => {
   });
 });
 
+describe("a world of blocks that goes on changing", () => {
+  it("is the same after every change as one built from nothing, at every level of detail and round a driven bot", () => {
+    let a = 7;
+    const r = (n: number) => Math.floor(((a = (Math.imul(a, 1664525) + 1013904223) >>> 0) / 4294967296) * n);
+    const side = 40;
+    const n = side * side;
+    const code = (name: (typeof BLOCKS)[number]) => BLOCKS.indexOf(name) + 1;
+    const kinds = ["red", "planks", "leaves", "wood", "glass", "fence", "water", "plant", "stone", "brick"] as const;
+    const cells = new Uint8Array(n * 2);
+    const runs: Runs[] = [];
+    const set = (i: number, top: number, list: number[]) => {
+      cells[i * 2] = Math.min(list[0]! - 1, MATERIALS.length - 1);
+      cells[i * 2 + 1] = top;
+      runs[i] = Uint8Array.from(list);
+    };
+    for (let i = 0; i < n; i++) set(i, 100, [code("grass"), 1, code("dirt"), 2]);
+    const mesher = new McMesher();
+    let step = 1;
+    let near: { x: number; z: number } | null;
+    let fewer = 0;
+    for (let k = 0; k < 120; k++) {
+      for (let c = r(3); c >= 0; c--) {
+        const up = r(12);
+        const under = [code("grass"), 1, code("dirt"), 2];
+        const over = up === 0 ? [] : up > 4 ? [code(kinds[r(kinds.length)]!), up - 3, 0, 2, code(kinds[r(kinds.length)]!), 1] : [code(kinds[r(kinds.length)]!), up];
+        set(r(n), (k % 40 === 39 ? 60 : 100) + up, [...over, ...under]);
+      }
+      // a column nobody has read yet
+      if (k % 25 === 24) set(r(n), 0, [1, 1]);
+      if (k % 25 === 24) cells[cells.findIndex((y, j) => j % 2 === 1 && y === 0) - 1] = 0;
+      if (k % 20 === 19) step = [1, 2, 4][r(3)]!;
+      near = step > 1 && r(3) > 0 ? { x: r(side / step), z: r(side / step) } : null;
+      const w: McWorld = { region: { x0: 0, z0: 0, w: side, h: side }, cells: cells.slice(), seq: k, blocks: { runs: runs.slice(), codes: Uint8Array.of(0) } };
+      const opts = { step, near, recent: new Set(r(2) ? [r(n), r(n)] : []) };
+      const got = mesher.build(w, null, opts);
+      if (mesher.meshed < got.sections.length) fewer++;
+      const want = sceneOf(w, null, opts);
+      expect([got.floor, got.sections.length, got.sites], `${k}`).toEqual([want.floor, want.sections.length, want.sites]);
+      got.sections.forEach((q, j) => expect(Buffer.from(q.faces.buffer).equals(Buffer.from(want.sections[j]!.faces.buffer)), `change ${k} step ${step} section ${j}`).toBe(true));
+    }
+    expect(fewer).toBeGreaterThan(20);
+  });
+});
+
 describe("a world in which a few blocks changed", () => {
   const side = 128;
   const at = (x: number, z: number) => `${x},${z}`;

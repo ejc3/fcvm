@@ -379,6 +379,10 @@ export class McMesher {
   private volume: Volume | null = null;
   private spare: Volume | null = null;
   private tops: Tops | null = null;
+  /** What each column of `volume` was filled from, when its tile sends blocks: its runs (null: left empty), its top byte and its place in the world. */
+  private from: { runs: (Runs | null)[]; high: Uint8Array; pick: Int32Array } | null = null;
+  /** What the runs of each column said at the last build: read again only where they are others. */
+  private read: { runs: (Runs | null)[]; high: Uint8Array; ground: Uint8Array; land: Int16Array; firm: Uint8Array } | null = null;
   private last: { step: number; w: number; h: number; sections: McSection[] } | null = null;
   /** Sections meshed by the last build. */
   meshed = 0;
@@ -409,6 +413,9 @@ export class McMesher {
     const ground = new Uint8Array(n);
     let land = ground;
     const lands = new Int16Array(runs === null ? 0 : n);
+    if (runs === null) this.read = null;
+    else if (this.read?.runs.length !== n) this.read = { runs: new Array<Runs | null>(n).fill(null), high: new Uint8Array(n), ground: new Uint8Array(n), land: new Int16Array(n), firm: new Uint8Array(n) };
+    const known = this.read;
     let lowest = 255;
     let highest = 0;
     for (let i = 0; i < n; i++) {
@@ -419,11 +426,18 @@ export class McMesher {
       if (high[i]! > highest) highest = high[i]!;
       let bed: number;
       if (cols === null) {
-        const read = readRuns(runs![i]!, high[i]!);
-        ground[i] = read.ground;
-        lands[i] = read.land;
-        bed = read.firm;
-        if (read.land >= 0 && read.ground > read.land + 1) builds.push(i);
+        if (known!.runs[i] !== runs![i] || known!.high[i] !== high[i]) {
+          const read = readRuns(runs![i]!, high[i]!);
+          known!.runs[i] = runs![i]!;
+          known!.high[i] = high[i]!;
+          known!.ground[i] = read.ground;
+          known!.land[i] = read.land;
+          known!.firm[i] = read.firm;
+        }
+        ground[i] = known!.ground[i]!;
+        lands[i] = known!.land[i]!;
+        bed = known!.firm[i]!;
+        if (lands[i]! >= 0 && ground[i]! > lands[i]! + 1) builds.push(i);
       } else {
         // a trunk is not ground: nobody stands in it, and the camera leaves it out of its way
         ground[i] = cols.wet[i]! || (CLASS[top[i]!] === BUILT || (cols.builtH[i] && cols.builtM[i] !== WOOD) ? cols.builtH[i]! : cols.soilH[i]!);
@@ -446,13 +460,44 @@ export class McMesher {
     const dh = Math.ceil(h / step);
     const isNear = (dx: number, dz: number) => near !== null && Math.abs(dx - near.x) <= NEAR_SQUARES && Math.abs(dz - near.z) <= NEAR_SQUARES;
     const levels = levelsFor(floor, highest);
-    const v = makeVolume(dw, dh, floor, levels, this.spare);
+    const side = SECTION / step;
+    const nx = Math.ceil(dw / side);
+    const nz = Math.ceil(dh / side);
+    const cur = this.last;
+    const same = cur !== null && this.volume !== null && cur.step === step && cur.w === w && cur.h === h;
+    // With real blocks a column is its runs: the last volume is changed where they are others. A
+    // guessed column leans on those round it, so that volume is filled anew and compared.
+    const kept = runs !== null && same && this.from !== null && this.volume!.floor === floor && this.volume!.high === levels ? this.from : null;
+    const v = kept !== null ? this.volume! : makeVolume(dw, dh, floor, levels, this.spare);
+    const columns = (dw + 2) * (dh + 2);
+    const from = kept ?? (runs === null ? null : { runs: new Array<Runs | null>(columns).fill(null), high: new Uint8Array(columns), pick: new Int32Array(columns) });
+    const changed = kept === null ? null : new Uint8Array(nx * nz);
     const stand = (vol: Volume, c: number, i: number) => {
       const unknown = top[i] === 0 && high[i] === 0;
       vol.land[c] = land[i]!;
       if (unknown) return;
       if (cols === null) fillRuns(vol, c, runs![i]!, high[i]!, i % w, Math.floor(i / w));
       else fillColumn(vol, c, cols, i, i % w, Math.floor(i / w));
+    };
+    /** Column `i` of the world (-1: nothing) into column c of the volume, unless it is there already. */
+    const put = (dx: number, dz: number, c: number, i: number, fl: number) => {
+      const own = i < 0 || (top[i] === 0 && high[i] === 0) ? null : (runs?.[i] ?? null);
+      if (from !== null) {
+        const on = i < 0 ? 255 : land[i]!;
+        const y = i < 0 ? 0 : high[i]!;
+        if (kept !== null) {
+          if (from.runs[c] === own && from.high[c] === y && from.pick[c] === i && v.flags[c] === fl && v.land[c] === on) return;
+          v.blocks.fill(0, c * v.high, (c + 1) * v.high);
+          v.land[c] = 255;
+          // its light and its sides reach a block over
+          for (const zz of [dz - 1, dz + 1]) for (const xx of [dx - 1, dx + 1]) changed![Math.min(nz - 1, Math.max(0, Math.floor(zz / side))) * nx + Math.min(nx - 1, Math.max(0, Math.floor(xx / side)))] = 1;
+        }
+        from.runs[c] = own;
+        from.high[c] = y;
+        from.pick[c] = i;
+      }
+      v.flags[c] = fl;
+      if (i >= 0) stand(v, c, i);
     };
     for (let dz = 0; dz < dh; dz++) {
       for (let dx = 0; dx < dw; dx++) {
@@ -474,19 +519,17 @@ export class McMesher {
             }
           }
           // the squares round the driven bot are drawn a block at a time, below
-          if (isNear(dx, dz)) continue;
+          if (isNear(dx, dz)) {
+            put(dx, dz, c, -1, 0);
+            continue;
+          }
         }
-        v.flags[c] = fl;
-        stand(v, c, pick);
+        put(dx, dz, c, pick, fl);
       }
     }
 
     // Mesh what changed since the last build, and keep the rest.
-    const side = SECTION / step;
-    const nx = Math.ceil(dw / side);
-    const nz = Math.ceil(dh / side);
-    const cur = this.last;
-    const dirty = cur !== null && this.volume !== null && cur.step === step && cur.w === w && cur.h === h ? changedSections(this.volume, v, side) : null;
+    const dirty = changed ?? (same ? changedSections(this.volume!, v, side) : null);
     this.meshed = 0;
     const box = (sx: number, sz: number) => [sx * side, sz * side, Math.min(dw, (sx + 1) * side), Math.min(dh, (sz + 1) * side)] as const;
     // a column that changed is in a section to mesh; the tops of the rest are as they were
@@ -523,8 +566,9 @@ export class McMesher {
         this.meshed++;
       }
     }
-    this.spare = this.volume;
+    if (kept === null) this.spare = this.volume;
     this.volume = v;
+    this.from = from;
     this.last = { step, w, h, sections: sections.slice(0, nx * nz) };
     return { w, h, ground, land, step, sections, faces: sections.reduce((k, s) => k + s.solid + s.cut + s.water, 0), floor, sites: sitesOf(builds, w), diff };
   }

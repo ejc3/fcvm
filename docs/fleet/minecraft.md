@@ -384,13 +384,16 @@ library).
   faces are in a texture the vertex shader reads by the corner's number; one instance a face
   cost a software renderer more than all the pixels. A section the camera cannot see is not
   drawn. A changed column is meshed and uploaded with its section and the ones it touches, the
-  rest stay. This is done when the world, its fork's source or its glowing columns change, at most
+  rest stay; of a tile that sends its blocks, only the columns whose runs changed are read again. This is done when the world, its fork's source or its glowing columns change, at most
   every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, and the held server while its viewer acts,
   are built at once). A new level of detail means every world is meshed again, on a device that
   is already late, so one tile takes it a frame and the rest keep their last scene until then. The page takes a grid of at most 262,144 columns,
-  1,024 a side, which is the largest region a tile serves (512 x 512). In node, on a shared development host, one changed
-  block took 4 ms for the tile's 128 x 128, 13 ms for 256 x 256 and 50 ms for 512 x 512; a whole
-  world, as after a launch, took 15, 56 and 218 ms.
+  1,024 a side, which is the largest region a tile serves (512 x 512). No fleet asks for more than the 128 x 128
+  it serves unasked (`--region` is an operator's flag). In node, on a shared development host, one
+  changed block took 4 ms for the tile's 128 x 128, 10 ms for 256 x 256 and 37 ms for 512 x 512; a
+  whole world with its blocks, as after a launch, took 20, 73 and 282 ms, and decoding its blocks
+  0.4, 0.3 and 1.1 ms. The page before it drew real blocks, measured in turn with it on its own
+  test world (62,000 faces, not 75,000), took 5, 14 and 49 ms and 15, 55 and 213 ms.
 - **The textures** are 91 pictures of 16 x 16 pixels, in one texture array with smaller copies for
   the distance. Every block the tile can send has one for its top, its sides and its underside,
   which differ where they do in the game (`BLOCK_FACES`). Up close a pixel has a sharp edge.
@@ -420,7 +423,10 @@ library).
   and 24 to 29 ms at the 95th percentile, and a frame with a pixel read back from the GPU took 7
   to 9 ms. In WebKit on an iPhone 14 Pro Max (1197 x 2089) the page drew 28 frames a second and
   such a frame took 26 ms. The flat boxes drawn before the textures, measured in turn with it,
-  took 6 to 8 ms and 35 ms. The page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
+  took 6 to 8 ms and 35 ms. With real blocks, in turn with the page before them, the Mac still
+  drew 29 to 30 frames a second in both browsers (such a frame took 5 to 9 ms, before them 5 to 7).
+  The phone drew 27.2 and 27.8 in two runs of 20 s against 27.5 and 28.4, and such a frame took 35
+  and 31 ms against 27 and 22. The page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
   is never queued behind, and it carries a guard (`FrameBudget`): each frame's time until the GPU
   had drawn it is sampled, and when the median of 20 is over 40 ms, or three in a row are over
   160 ms, the page
@@ -440,7 +446,8 @@ library).
   software renderer starts at the last level. The floor, measured on Chromium's software renderer
   (the kind CI has) on a shared development host: four tiles in a 1232 x 584 canvas took 0.09 s a
   frame at full detail and 0.03 s at the last level (the flat boxes drawn before the textures,
-  measured in turn with it, took 1.9 s and 0.15 s).
+  measured in turn with it, took 1.9 s and 0.15 s). With real blocks the same four tiles took 0.12 s
+  and 0.033 s, and in turn with that, the same worlds sent as top blocks alone, 0.10 s and 0.030 s.
 - **What it holds.** A tile off the screen and a hidden tab hold no buffers on the GPU; they are
   uploaded again when next drawn. No WebGL2 is the flat map with "Flat map: no WebGL2 in this
   browser." on each tile; a lost context is the flat map with "3D view lost; showing the flat
