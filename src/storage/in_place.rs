@@ -122,7 +122,7 @@ impl InPlace {
     /// state is saved, and Firecracker wrote where its memory is to `map`. `next` is the file's
     /// new path and `link` the new snapshot's `memory.bin`; `record` records `next` for a reclaim.
     ///
-    /// After an error before the parent was marked the parent is whole.
+    /// After an error before the file has its new path the parent is whole and not marked.
     pub fn write<T>(
         self,
         map: &Path,
@@ -138,21 +138,20 @@ impl InPlace {
         let lookup_us = started.elapsed().as_micros() as u64;
         std::fs::remove_file(map).context("removing the map of the VM's memory")?;
 
-        File::create_new(self.parent.join(CONSUMED_FILE))
-            .context("marking the parent snapshot as one without a memory of its own")?;
-        // The mark is on disk before a byte of the file changes. A file that a reboot takes away
-        // leaves the parent without a memory, which is refused too, and needs no flush.
-        if !self.path.parent().is_some_and(is_lost_at_a_reboot) {
-            File::open(&self.parent)
-                .and_then(|dir| dir.sync_all())
-                .context("flushing the mark of the parent snapshot")?;
-        }
-        failpoint::hit("snapshot.in_place.marked");
+        // Neither of these is the parent's, so a failure here costs it nothing.
         let recorded = record()?;
         std::os::unix::fs::symlink(next, link)
             .with_context(|| format!("linking {} to {}", link.display(), next.display()))?;
-        std::fs::rename(&self.path, next)
-            .with_context(|| format!("renaming {}", self.path.display()))?;
+
+        let mark = self.parent.join(CONSUMED_FILE);
+        File::create_new(&mark)
+            .context("marking the parent snapshot as one without a memory of its own")?;
+        if let Err(error) = take_the_file(&self.parent, &self.path, next) {
+            // The file still has its name and every byte, so the parent keeps its memory.
+            std::fs::remove_file(&mark)
+                .with_context(|| format!("unmarking the parent snapshot after: {error:#}"))?;
+            return Err(error);
+        }
         std::fs::remove_file(self.parent.join(SNAPSHOT_MEMORY_FILE))
             .context("removing the parent's link to the memory file")?;
 
@@ -200,6 +199,19 @@ impl InPlace {
             recorded,
         ))
     }
+}
+
+/// Give `file`, the memory of the marked snapshot in `parent`, the path `next`.
+fn take_the_file(parent: &Path, file: &Path, next: &Path) -> Result<()> {
+    // The mark is on disk before a byte of the file changes. A file that a reboot takes away
+    // leaves the parent without a memory, which is refused too, and needs no flush.
+    if !file.parent().is_some_and(is_lost_at_a_reboot) {
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .context("flushing the mark of the parent snapshot")?;
+    }
+    failpoint::hit("snapshot.in_place.marked");
+    std::fs::rename(file, next).with_context(|| format!("renaming {}", file.display()))
 }
 
 /// `pieces` in order, as ranges of about [`PIECE`] bytes: a VM's own pages lie in many short runs,
@@ -338,15 +350,28 @@ mod tests {
     #[test]
     fn the_mark_is_on_disk_before_the_file_changes() {
         let source = include_str!("in_place.rs");
-        let write = &source[source.find("pub fn write<T>(").unwrap()..];
-        let order = [
-            "File::create_new(self.parent.join(CONSUMED_FILE))",
-            "dir.sync_all()",
-            "std::fs::rename(&self.path, next)",
-            ".write_all_at(bytes, *at)",
-        ]
-        .map(|step| write.find(step).unwrap_or_else(|| panic!("no {step}")));
-        assert!(order.is_sorted(), "{order:?}");
+        for (function, steps) in [
+            (
+                "pub fn write<T>(",
+                [
+                    "File::create_new(&mark)",
+                    "take_the_file(&self.parent",
+                    ".write_all_at(bytes, *at)",
+                ],
+            ),
+            (
+                "fn take_the_file(",
+                [
+                    "dir.sync_all()",
+                    "failpoint::hit(\"snapshot.in_place.marked\")",
+                    "std::fs::rename(file, next)",
+                ],
+            ),
+        ] {
+            let body = &source[source.find(function).unwrap()..];
+            let order = steps.map(|step| body.find(step).unwrap_or_else(|| panic!("no {step}")));
+            assert!(order.is_sorted(), "{function}: {order:?}");
+        }
     }
 
     /// The file has what the VM's memory had, and only the pages that the VM wrote were written.
@@ -380,6 +405,36 @@ mod tests {
         crate::storage::disk::remove_linked_memory_file(&vm.parent).unwrap();
         assert!(link.exists());
         assert!(!vm.staging.join("memory.map").exists());
+    }
+
+    /// A save that fails before the file has its new path leaves a parent that can be restored:
+    /// one that cannot record the file, and one that cannot rename it.
+    #[test]
+    fn a_save_that_fails_before_the_file_moves_leaves_the_parent_whole() {
+        let map = |vm: &Fixture| vm.staging.join("memory.map");
+        let link = |vm: &Fixture| vm.staging.join("memory.bin");
+        let whole = |vm: &Fixture| {
+            ensure_not_consumed("parent", &vm.parent).unwrap();
+            let memory = std::fs::read(vm.parent.join("memory.bin")).unwrap();
+            assert!((0..PAGES).all(|page| memory[page * P] == byte(page)));
+        };
+        let mut vm = fixture();
+        vm.memory[3 * P] = 77;
+        let next = vm.memory_dir.join("fcvm-memory-new.bin");
+        let no_record = || -> Result<()> { anyhow::bail!("no space for the record") };
+        let save = vm.prepare().unwrap();
+        let error = save.write(&map(&vm), &next, &link(&vm), no_record);
+        assert!(format!("{:#}", error.unwrap_err()).contains("no space"));
+        whole(&vm);
+
+        let mut vm = fixture();
+        vm.memory[3 * P] = 77;
+        let next = vm.memory_dir.join("fcvm-memory-new.bin");
+        std::fs::create_dir(&next).unwrap();
+        let save = vm.prepare().unwrap();
+        let error = save.write(&map(&vm), &next, &link(&vm), || Ok(()));
+        assert!(format!("{:#}", error.unwrap_err()).contains("renaming"));
+        whole(&vm);
     }
 
     /// Everything that is said no to leaves the parent as it was.

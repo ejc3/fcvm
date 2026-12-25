@@ -1555,6 +1555,8 @@ impl NetworkManager for RoutedNetwork {
         if !link_left {
             self.delete_veth().await;
         }
+        // Before anything below can fail: nothing records a veth that is left.
+        self.link_left = link_left;
         // Only now that nothing on the host names the address may another VM take it.
         self.address_lease.take();
 
@@ -1570,13 +1572,9 @@ impl NetworkManager for RoutedNetwork {
         if let Some(ref ns_name) = self.namespace_id {
             if let Err(e) = namespace::delete_namespace(ns_name).await {
                 warn!(error = %e, namespace = %ns_name, "namespace cleanup failed");
-                if link_left {
-                    self.delete_veth().await;
-                    link_left = false;
-                }
+                self.delete_left_link().await;
             }
         }
-        self.link_left = link_left;
 
         Ok(())
     }

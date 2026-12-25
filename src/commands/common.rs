@@ -7763,7 +7763,7 @@ async fn stage_snapshot_files(
 
 /// Make the staged snapshot in `temp_snapshot_dir` ([`stage_snapshot_files`]) the one in
 /// `snapshot_dir`. `memory_file` is the memory file in --memory-dir and its reclaim record.
-/// A failure removes the staging directory.
+/// A failure before the renames removes the staging directory.
 async fn publish_snapshot_dir(
     temp_snapshot_dir: &Path,
     snapshot_dir: &Path,
@@ -9646,8 +9646,11 @@ pub async fn create_snapshot_core(
         );
     }
 
+    // Only for a VM that stays paused: its pages are written after a VM that goes on would have
+    // been resumed.
+    let stays_paused = source_disposition == SnapshotSourceDisposition::LeavePaused;
     let mut in_place = match (parent_memory, memory_dir) {
-        (ParentMemory::TakenOver(parent), Some(dir)) => {
+        (ParentMemory::TakenOver(parent), Some(dir)) if stays_paused => {
             parents_file_to_take_over(client, parent, dir, &snapshot_config).await
         }
         _ => None,
@@ -14821,6 +14824,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             "create_snapshot_core",
             core,
             &[
+                "source_disposition == SnapshotSourceDisposition::LeavePaused",
+                "(ParentMemory::TakenOver(parent), Some(dir)) if stays_paused",
                 "reflink_disks_to_snapshot(",
                 "extra_files_while_paused(",
                 "read_extra_files(",

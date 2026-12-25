@@ -1204,7 +1204,8 @@ Deleting a veth waits 25 to 40 ms for the kernel (two `rcu_barrier` calls). `fcv
 VM, so there step 5 removes only the route: the peer is in the namespace, and the kernel destroys the pair with the
 namespace once its last process is gone. In both cases nothing on the host names the address when its lease is given
 back. Steps 2 to 6 run beside the wait for the VMM's exit. When step 4 fails, or the VMM is still there after that
-wait, the pair is deleted.
+wait, the pair is deleted. An fcvm killed during that wait leaves a pair that nothing records, which goes when the
+VMM, already sent SIGKILL, does.
 
 **Characteristics**:
 - Requires root and global IPv6 on host
@@ -1948,11 +1949,12 @@ mapping has a page of its own for each page the VM wrote, so those are the pages
 present or swapped and not of the file. The VM is paused and never resumes, and the pages are looked up after the
 state is saved, since saving a device can write to guest memory. The pages are written last, after the disk is copied
 and everything else of the new snapshot is in place, so a create that fails before then leaves the parent whole. The
-parent is marked `memory.consumed` before the first byte of its file changes, and the file gets a new name. From then
-on every restore, serve and export of the parent is refused, also when the create is killed half way.
+parent is marked `memory.consumed`, the file gets a new name, and then its bytes change. A create that cannot rename the
+file takes the mark back. From the new name on every restore, serve and export of the parent is refused, also when the create is killed half way.
 
 Whether anything else reads the file is known from the shared lock (`flock`) that a restore's VMM and a memory server
-hold on it. A restore or a serve that cannot take that lock fails.
+hold on it. A restore or a serve that cannot take that lock fails, so a store on a filesystem without `flock` cannot
+be restored from.
 
 Where the file cannot be taken over, the create writes a whole new file, leaves the parent as it was and logs the
 reason: the parent's file is not in DIR (a VM's first sleep, whose parent is the snapshot all of them are made from),
