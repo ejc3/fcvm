@@ -277,7 +277,7 @@ impl Wall {
         if changed {
             self.ordered_seq = seq;
             for (side, search) in self.pair.sides.iter_mut().enumerate() {
-                search.pages_changed(work(order, side));
+                search.pages_changed(work(order, side), now);
             }
             self.empty_windows(now);
         }
@@ -638,7 +638,8 @@ mod tests {
         let mut w = running(0);
         w.step(0, [Some(0), Some(0)]);
         let mut now = 0;
-        for _ in 0..10 {
+        // short of a limit: the sides are still climbing
+        for _ in 0..4 {
             for (side, name) in SIDES.iter().enumerate() {
                 let level = w.report(now, None, None).sides[*name].search.in_flight;
                 for page in 0..2 {
