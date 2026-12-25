@@ -32,6 +32,11 @@ class Bookkeeping(unittest.TestCase):
         self.assertFalse(pb.catch_ok(3, 0, ZERO, dict(good, chain="11" * 32)), "the right colour and counter, a wrong chain")
         self.assertFalse(pb.catch_ok(3, 0, ZERO, dict(good, colour=5)))
 
+    def test_the_hosts_cpu_time_is_the_sum_of_its_cpus_run_times(self):
+        text = ("version 17\ntimestamp 4298790027\ncpu0 0 0 0 0 0 0 42000000 9 1\n"
+                "domain0 MC ffffffff 0 0 0 0 0 0 77\ncpu1 0 0 0 0 0 0 1500000 5 2\n")
+        self.assertEqual(pb.host_cpu_ms(text), 43.5)
+
     def test_an_answer_is_decoded(self):
         self.assertTrue(pb.reply_ok(b'{"type":"ok"}\n'))
         self.assertFalse(pb.reply_ok(b'{"type":"refused","reason":"ok"}'))

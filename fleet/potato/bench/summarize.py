@@ -31,6 +31,7 @@ STAGES = [
     ("wake_vmm_to_loaded_ms", "  Firecracker start + snapshot load"),
     ("wake_guest_to_ack_ms", "  guest restore until fc-agent acknowledges"),
     ("cycle_ms", "whole cycle (ball in to awake again)"),
+    ("cycle_cpu_ms", "CPU time of the host for the cycle, less its idle use"),
 ]
 
 

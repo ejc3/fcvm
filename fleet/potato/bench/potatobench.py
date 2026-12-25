@@ -149,6 +149,30 @@ def ms(a, b):
     return round((b - a) * 1000.0, 3)
 
 
+def host_cpu_ms(text):
+    """CPU time every task of the host has used, ms, from /proc/schedstat's text: the seventh
+    number of each cpu line, ns. Kernel threads are in it, so what a command leaves for one to
+    finish (a network namespace's cleanup) counts too."""
+    return sum(int(l.split()[7]) for l in text.splitlines() if l.startswith("cpu")) / 1e6
+
+
+def read_host_cpu():
+    with open("/proc/schedstat") as f:
+        return host_cpu_ms(f.read()), now()
+
+
+# What a cycle leaves for kernel threads is given this long to be done before its CPU is read.
+CPU_SETTLE = 0.2
+
+
+async def idle_cpu_rate(seconds=5.0):
+    """CPU ms the host uses per ms with the players awake and nothing else to do."""
+    c0, t0 = read_host_cpu()
+    await asyncio.sleep(seconds)
+    c1, t1 = read_host_cpu()
+    return (c1 - c0) / ms(t0, t1)
+
+
 def imds(path):
     tok = urllib.request.urlopen(urllib.request.Request(
         "http://169.254.169.254/latest/api/token", method="PUT",
@@ -588,8 +612,11 @@ async def cmd_cycles(a):
     for p in host.players:
         b = await p.boot(env[p.k])
         print(f"{p.name} ({arms[p.k % len(arms)][0]}) booted in {b:.0f} ms", flush=True)
+    idle = await idle_cpu_rate()
+    print(f"idle host uses {idle:.4f} CPUs", flush=True)
     for i in range(a.cycles):
         p = host.players[i % len(host.players)]
+        cpu0, cpu_at = read_host_cpu()
         exp_colour, exp_counter = expected_after_catch(p)
         ball = cycle_ball(i, p.ball_addr(), sink)
         t0 = now()
@@ -601,6 +628,8 @@ async def cmd_cycles(a):
         p.colour, p.counter, p.chain = caught["colour"], caught["counter"], caught["chain"]
         s = await p.sleep(env=env[p.k])
         t_w, hello_t, hello, probe_t, probe, refusals = await p.wake(full=a.full, env=env[p.k])
+        await asyncio.sleep(CPU_SETTLE)
+        cpu1, cpu_until = read_host_cpu()
         ok_wake = (hello["colour"], hello["counter"], hello["chain"]) == (p.colour, p.counter, p.chain) \
             and (probe["colour"], probe["counter"]) == (p.colour, p.counter)
         row = {"cycle": i, "arm": arms[p.k % len(arms)][0], "player": p.k, "full": a.full, "ball_in_ms": in_ms,
@@ -608,6 +637,7 @@ async def cmd_cycles(a):
                "threw_report_ms": ms(t0, tt), **s,
                "restore_to_hello_ms": ms(t_w, hello_t), "restore_to_listen_ms": ms(t_w, probe_t),
                "probe_refusals": refusals, "cycle_ms": ms(t0, max(hello_t, probe_t)),
+               "cycle_cpu_ms": round(cpu1 - cpu0 - idle * ms(cpu_at, cpu_until), 3),
                **{"wake_" + k if not k.startswith("wake_") and k not in ("guest_phases", "ack_ms") else k: v
                   for k, v in p.last_wake.items()},
                "proof_ok": ok_catch and ok_wake, "colour": p.colour, "counter": p.counter}
