@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advancePlayout, buildHudSnapshot, createStartsState, ingestStreamFrame, pinSpecificReceipt, pinTileSelection, type StartsEngineState } from "../starts.ts";
+import { advancePlayout, buildHudSnapshot, createStartsState, ingestStreamFrame, pinSpecificReceipt, pinTileSelection, rebaseStartsClock, type StartsEngineState } from "../starts.ts";
 import { REC_FLAG_VERIFIED_MAC, type VmRecord } from "../starts-proto.ts";
 
 // The VM panel stays on the VM that was clicked, and says whether the flap has had another since.
@@ -51,6 +51,15 @@ describe("the VM panel", () => {
     pinTileSelection(state, 7);
     flip(state, 100, 2_000, HOST_B);
     expect(view(state)).toEqual({ shown: 100, latest: false, newer: 100 });
+  });
+
+  it("offers the latest after a hand-over to a host whose clock is behind", () => {
+    const state = createStartsState();
+    flip(state, 100, 100_000);
+    pinTileSelection(state, 7);
+    rebaseStartsClock(state);
+    flip(state, 5, 2_000, HOST_B);
+    expect(view(state)).toEqual({ shown: 100, latest: false, newer: 5 });
   });
 
   it("does not call an older VM newer than the one shown", () => {

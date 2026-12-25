@@ -38,6 +38,7 @@ import "./starts.css";
 declare global {
   interface Window {
     __starts?: {
+      audio: () => unknown;
       client: StartsClient;
       hud: () => StartsHudSnapshot;
       backend: () => string;
@@ -101,10 +102,10 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
-/** The receipt as the page copies it: the host's record, without the page's note of where it came from. */
-function copyable(receipt: InspectedVmReceipt | null): Omit<InspectedVmReceipt, "auditOrigin"> | null {
+/** The receipt as the page copies it: the host's record, without the page's notes of where and when it came. */
+function copyable(receipt: InspectedVmReceipt | null): Omit<InspectedVmReceipt, "auditOrigin" | "arrival"> | null {
   if (receipt === null) return null;
-  const { auditOrigin: _origin, ...rest } = receipt;
+  const { auditOrigin: _origin, arrival: _arrival, ...rest } = receipt;
   return rest;
 }
 
@@ -227,6 +228,10 @@ export function Starts({
       : null;
 
   const [soundOn, setSoundOn] = useState(false);
+  // Music is this viewer's own wish; the beat sync it needs is the board's, which everyone shares.
+  const [musicWanted, setMusicWanted] = useState(false);
+  const inspectorRef = useRef<HTMLDivElement>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [failedSong, setFailedSong] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [selectedColorIdx, setSelectedColorIdx] = useState(1);
@@ -264,11 +269,16 @@ export function Starts({
     client.start();
     const audio = new StartsAudioEngine(() => client.playoutCoordNowMs() - client.state.playoutDelayMs);
     audioRef.current = audio;
+    audio.onBlocked = () => setAudioBlocked(audio.blocked);
+    const onAudioVisibility = () => audio.setHidden(document.hidden);
+    onAudioVisibility();
+    document.addEventListener("visibilitychange", onAudioVisibility);
 
     if (new URLSearchParams(window.location.search).get("debug") === "1") {
       window.__starts = {
         client,
         hud: () => client.getHud(),
+        audio: () => audioRef.current,
         backend: () => rendererRef.current?.backend ?? "none",
       };
     }
@@ -280,6 +290,7 @@ export function Starts({
     }, 150);
     return () => {
       clearInterval(hudTick);
+      document.removeEventListener("visibilitychange", onAudioVisibility);
       audio.destroy();
       audioRef.current = null;
       client.stop();
@@ -387,27 +398,30 @@ export function Starts({
     const audio = audioRef.current;
     if (!audio) return;
     const scene = SHOW_SCENES[hud.sceneId] ?? SHOW_SCENES[0]!;
-    const music = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive ? scene.music : null;
+    const music = soundOn && musicWanted && !paused && hud.mode === "show" && hud.audioSyncActive ? scene.music : null;
     audio.btOffsetMs = btOffsetMs;
     void audio.setEnabled(soundOn && !paused, music).then(() => setFailedSong(audio.failedSong));
-  }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
+  }, [client, soundOn, musicWanted, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
-  // Music is on for this viewer when the board's beat sync, which everyone shares, is on and
-  // their sound is on.
+  // Music is on for this viewer when they asked for it, their sound is on and the board's beat
+  // sync, which everyone shares, is on. What the flaps do depends on the beat sync alone.
   const song = hud.mode === "show" ? (SHOW_SCENES[hud.sceneId]?.music ?? null) : null;
-  const musicOn = soundOn && hud.audioSyncActive;
-  const songFailed = musicOn && song !== null && failedSong === song.url;
+  const musicOn = soundOn && musicWanted && hud.audioSyncActive;
+  const notPlaying = musicOn && (audioBlocked || (song !== null && failedSong === song.url));
   const sceneOnBeat = hud.beatScenes.includes(hud.sceneId);
-  const beatFigure = musicOn && sceneOnBeat && hud.beatErrP99Us !== null && hud.beatErrP99Us > 0 ? fmtUs(hud.beatErrP99Us) : null;
+  const beatFigure = hud.audioSyncActive && sceneOnBeat && hud.beatErrP99Us !== null && hud.beatErrP99Us > 0 ? fmtUs(hud.beatErrP99Us) : null;
   const onMusic = () => {
     if (musicOn) {
-      client.sendAudioSync(false);
+      // Held back by the browser: this press may be what it was waiting for.
+      if (audioBlocked && audioRef.current?.resume()) return;
+      setMusicWanted(false);
       return;
     }
     // In the click itself: a browser lets a page make sound only from one.
     setSoundOn(true);
+    setMusicWanted(true);
     if (!hud.audioSyncActive) client.sendAudioSync(true);
   };
   const brushColor = eraserOn ? ERASER_COLOR : activeColor;
@@ -875,7 +889,7 @@ export function Starts({
                     {activeScene.music ? (
                       <div className="starts-control-group">
                         <button type="button" className="starts-btn" aria-pressed={musicOn} onClick={onMusic} data-testid="starts-music-sync">
-                          {songFailed ? "Music: not playing" : musicOn ? "Music: on" : "Music: off"}
+                          {notPlaying ? "Music: not playing" : musicOn ? "Music: on" : "Music: off"}
                         </button>
                         {beatFigure !== null ? (
                           <span className="starts-mono-chip" data-testid="starts-beat-err">
@@ -945,7 +959,7 @@ export function Starts({
 
           <aside className="starts-rail" aria-label="Receipt inspector and live activity">
             {rec ? (
-              <div className="starts-inspector" data-testid="starts-inspector">
+              <div className="starts-inspector" data-testid="starts-inspector" ref={inspectorRef} tabIndex={-1}>
                 <div className="starts-inspector-head">
                   <div>
                     <div className="starts-inspector-title">
@@ -971,7 +985,11 @@ export function Starts({
                   <button
                     type="button"
                     className="starts-btn"
-                    onClick={() => client.selectTile(rec.tile)}
+                    onClick={() => {
+                        client.selectTile(rec.tile);
+                        // This button goes away: keep the keyboard in the panel.
+                        inspectorRef.current?.focus();
+                      }}
                     data-testid="starts-inspector-latest"
                   >
                     Show the latest VM (#{hud.newerVmSeq.toLocaleString("en-US")})
@@ -1074,9 +1092,9 @@ export function Starts({
                   <p className="starts-note">{modeSummary(hud.mode)}</p>
                   {song !== null ? (
                     <p className="starts-note">
-                      {sceneOnBeat
-                        ? "Turn on Music and the flaps flip on the beat. Each microVM starts early and waits. On the next beat, two a second, it is asked to answer."
-                        : "Turn on Music to hear this scene's song."}
+                      {!sceneOnBeat
+                        ? "Turn on Music to hear this scene's song."
+                        : `${hud.audioSyncActive ? "The flaps are flipping on the beat." : "Turn on Music and the flaps flip on the beat."} Each microVM starts early and waits. On the next beat, two a second, it is asked to answer.${hud.audioSyncActive && !musicOn ? " Turn on Music to hear the song." : ""}`}
                       {beatFigure !== null ? ` Right now 99 of 100 flips land within ${beatFigure} of the beat.` : ""}
                     </p>
                   ) : null}

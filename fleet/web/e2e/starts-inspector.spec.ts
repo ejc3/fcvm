@@ -27,7 +27,9 @@ test("a flap that flips again offers its latest VM, and moves there only when as
   const latest = page.getByTestId("starts-inspector-latest");
   await expect(latest).toHaveText(/^Show the latest VM \(#[\d,]+\)$/);
   await expect(title(page)).toHaveText(shown!);
-  await latest.click();
+  await latest.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("starts-inspector")).toBeFocused();
   await expect(title(page)).not.toHaveText(shown!);
 });
 

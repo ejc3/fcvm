@@ -75,6 +75,113 @@ afterEach(() => {
   for (const r of restore.splice(0)) r();
 });
 
+/** An engine that makes its own context, a fake one: `state` and whether `resume` is granted. */
+function system(nowMs: () => number, resumes = () => true, has = true) {
+  const calls: string[] = [];
+  const sources: Array<{ offset: number; stopped: boolean; loop: boolean }> = [];
+  const node = () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} });
+  const ctx = {
+    state: "suspended",
+    currentTime: 0,
+    destination: {},
+    onstatechange: null as null | (() => void),
+    becomes(state: string) {
+      this.state = state;
+      this.onstatechange?.();
+    },
+    async resume() {
+      calls.push("resume");
+      if (!resumes()) throw new Error("not allowed");
+      this.becomes("running");
+    },
+    async suspend() {
+      calls.push("suspend");
+      this.becomes("suspended");
+    },
+    close: async () => {},
+    createGain: node,
+    decodeAudioData: async () => ({ duration: 33.3 }),
+    createBufferSource: () => ({
+      buffer: null,
+      playbackRate: { value: 1 },
+      loop: false,
+      loopStart: 0,
+      loopEnd: 0,
+      offset: -1,
+      stopped: false,
+      connect: () => {},
+      disconnect: () => {},
+      start(_when = 0, offset = 0) {
+        this.offset = offset;
+        sources.push(this);
+      },
+      stop() {
+        this.stopped = true;
+      },
+    }),
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) }) as Response) as typeof fetch;
+  restore.push(() => {
+    globalThis.fetch = realFetch;
+  });
+  type Made = StartsAudioEngine & { blocked: boolean; setHidden(hidden: boolean): void };
+  const Engine = StartsAudioEngine as unknown as new (clock: () => number, make: () => unknown) => Made;
+  const e = new Engine(nowMs, () => (has ? ctx : null));
+  const songs = () => sources.filter((s) => s.loop && !s.stopped).map((s) => s.offset);
+  return { e, ctx, calls, songs };
+}
+
+/** Let what a state change started finish: every promise here is already resolved. */
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("the song when the system takes the sound away", () => {
+  const christmas = () => song(1)!;
+
+  for (const taken of ["suspended", "interrupted"]) {
+    it(`resumes a context left ${taken} and starts the song again in its place`, async () => {
+      let now = 1_000;
+      const { e, ctx, songs } = system(() => now);
+      await e.setEnabled(true, christmas());
+      expect(songs()).toEqual([1]);
+      now = 6_000;
+      ctx.becomes(taken);
+      await settled();
+      expect([ctx.state, e.blocked, songs()]).toEqual(["running", false, [6]]);
+    });
+  }
+
+  it("says it is not playing when resume is refused, or there is no audio context", async () => {
+    let allowed = true;
+    const refused = system(() => 0, () => allowed);
+    await refused.e.setEnabled(true, christmas());
+    allowed = false;
+    refused.ctx.becomes("interrupted");
+    await settled();
+    expect(refused.e.blocked).toBe(true);
+    const none = system(() => 0, () => true, false);
+    await none.e.setEnabled(true, christmas());
+    expect(none.e.blocked).toBe(true);
+  });
+
+  it("suspends while the page is hidden, and comes back on the beat", async () => {
+    let now = 2_000;
+    const { e, ctx, calls, songs } = system(() => now);
+    await e.setEnabled(true, christmas());
+    calls.length = 0;
+    e.setHidden(true);
+    await settled();
+    expect([ctx.state, songs(), calls]).toEqual(["suspended", [], ["suspend"]]);
+    // A scene change from another viewer does not wake a hidden page.
+    await e.setEnabled(true, song(3)!);
+    expect([ctx.state, songs()]).toEqual(["suspended", []]);
+    now = 9_000;
+    e.setHidden(false);
+    await settled();
+    expect([ctx.state, songs()]).toEqual(["running", [9]]);
+  });
+});
+
 describe("the Show scenes' songs", () => {
   it("gives Christmas, Firecracker and Fireworks a song each, with its loop length", () => {
     expect(SHOW_SCENES.map((s) => song(s.id))).toEqual([

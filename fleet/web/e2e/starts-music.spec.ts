@@ -39,11 +39,68 @@ test("one press on Music turns the sound on too", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Recent verified VMs" })).toBeInViewport({ ratio: 1 });
   await expect(page.getByTestId("starts-waterfall")).toBeInViewport();
 
-  // Off stops the music and leaves the flap sound on.
+  // Off stops the music and leaves the flap sound on. The beat is the board's, so it stays.
   await music.click();
   await expect(music).toHaveText("Music: off");
   await expect(sound).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("starts-sound-delay")).toHaveCount(0);
+  await expect(how).toContainText("The flaps are flipping on the beat.");
+});
+
+test("Music off is this viewer's own: nobody else's music stops", async ({ page, context }) => {
+  await open(page);
+  const other = await context.newPage();
+  await other.goto("/?mode=starts");
+  const theirs = other.getByTestId("starts-music-sync");
+  await theirs.click();
+  await expect(theirs).toHaveText("Music: on");
+
+  // This viewer has not pressed it: off, and the text says what the flaps are doing.
+  const mine = page.getByTestId("starts-music-sync");
+  await expect(mine).toHaveText("Music: off");
+  await expect(page.getByTestId("starts-how")).toContainText("The flaps are flipping on the beat.");
+  await expect(page.getByTestId("starts-how")).toContainText("Turn on Music to hear the song.");
+  await mine.click();
+  await expect(mine).toHaveText("Music: on");
+  await mine.click();
+  await expect(mine).toHaveText("Music: off");
+  // The host takes a socket's messages in order, so a later choice of this page's seen by the
+  // other one is past anything the press sent.
+  await page.getByTestId("starts-scene-fireworks").click();
+  await expect(other.getByTestId("starts-scene-fireworks")).toHaveAttribute("aria-pressed", "true");
+  await expect(theirs).toHaveText("Music: on");
+  await other.close();
+});
+
+test("a hidden page's audio is suspended, and comes back with the page", async ({ page }) => {
+  await open(page);
+  await page.goto("/?mode=starts&debug=1");
+  await page.getByTestId("starts-music-sync").click();
+  const audio = () =>
+    page.evaluate(() => {
+      const a = (window.__starts as unknown as { audio(): { ctx: AudioContext; musicPlaying: boolean } }).audio();
+      return [a.ctx?.state, a.musicPlaying];
+    });
+  await expect.poll(audio).toEqual(["running", true]);
+  const hide = (hidden: boolean) =>
+    page.evaluate((h) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await hide(true);
+  await expect.poll(audio).toEqual(["suspended", false]);
+  await hide(false);
+  await expect.poll(audio).toEqual(["running", true]);
+});
+
+test("a browser with no audio says the music is not playing", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "AudioContext", { value: undefined });
+    Object.defineProperty(window, "webkitAudioContext", { value: undefined });
+  });
+  await open(page);
+  await page.getByTestId("starts-music-sync").click();
+  await expect(page.getByTestId("starts-music-sync")).toHaveText("Music: not playing");
 });
 
 test("each scene with music plays its own song, and the others none", async ({ page }) => {

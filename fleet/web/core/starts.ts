@@ -91,6 +91,8 @@ export interface InspectedVmReceipt {
   totalUs: number;
   /** The audit endpoint of the host that produced this receipt; its NDJSON holds this receipt's record. */
   auditOrigin: string;
+  /** The receipt's place in the order the page got them, across hosts. */
+  arrival: number;
 }
 
 export interface PendingEvent {
@@ -172,6 +174,7 @@ export interface StartsEngineState {
    * host's other frames do not change the board or the mode the page shows.
    */
   holdIdentity: { mode: StartsSubMode; sceneId: number } | null;
+  receiptsSeen: number;
 }
 
 function emptyTile(): TileFlapState {
@@ -242,13 +245,14 @@ export function createStartsState(): StartsEngineState {
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
     holdIdentity: null,
+    receiptsSeen: 0,
   };
 }
 
 const SCRATCH_REC = new Uint8Array(VM_RECORD_LEN);
 const SCRATCH_VIEW = new DataView(SCRATCH_REC.buffer);
 
-function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): InspectedVmReceipt {
+function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string, arrival: number): InspectedVmReceipt {
   const t = recordTimingsUs(rec);
   const tStartUs = baseUs + rec.tStartDu;
   const tPongUs = tStartUs + t.startToPongUs;
@@ -284,6 +288,7 @@ function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): Inspecte
     teardownUs: t.teardownUs,
     totalUs: t.totalUs,
     auditOrigin,
+    arrival,
   };
 }
 
@@ -487,7 +492,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   for (let i = 0; i < frame.records.length; i++) {
     const rec = frame.records[i]!;
     if (rec.tile >= BOARD_TILES) continue;
-    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin);
+    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin, (state.receiptsSeen += 1));
     const sec = Math.floor(receipt.tPongUs / 1_000_000);
     if (receipt.verifiedMac && !receipt.failed) {
       let acc = state.accumBySec.get(sec);
@@ -729,8 +734,14 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const last = tile === null ? null : (state.tiles[tile]?.lastReceipt ?? null);
   const selectedReceipt = tile === null ? null : state.pinnedReceipt;
   const selectedIsLatest = selectedReceipt !== null && last !== null && sameVm(selectedReceipt, last);
-  // By pong time, so that a receipt picked from the recent list is never offered an older one.
-  const newer = selectedReceipt !== null && last !== null && !selectedIsLatest && last.tPongUs >= selectedReceipt.tPongUs;
+  // So that a receipt picked from the recent list is never offered an older one. One host's
+  // receipts compare by pong time. Two hosts' clocks do not compare, so theirs go by which
+  // reached the page first.
+  const newer =
+    selectedReceipt !== null &&
+    last !== null &&
+    !selectedIsLatest &&
+    (last.auditOrigin === selectedReceipt.auditOrigin ? last.tPongUs >= selectedReceipt.tPongUs : last.arrival > selectedReceipt.arrival);
   const selectedLineage =
     tile === null
       ? null

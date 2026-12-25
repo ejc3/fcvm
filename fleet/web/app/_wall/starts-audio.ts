@@ -13,6 +13,12 @@ export function computeMusicOffsetSec(nowMs: number, btOffsetMs: number, duratio
   return raw < 0 ? raw + durationSec : raw;
 }
 
+/** This browser's audio context, or null where it has none. */
+function defaultContext(): AudioContext | null {
+  const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  return AC ? new AC() : null;
+}
+
 export class StartsAudioEngine {
   private ctx: AudioContext | null = null;
   private clackBuf: AudioBuffer | null = null;
@@ -28,16 +34,64 @@ export class StartsAudioEngine {
   private lastClackAtMs = 0;
   private appliedBtOffsetMs = 0;
   private requestSeq = 0;
+  private hidden = false;
   private readonly musicClockMs: () => number;
+  private readonly makeContext: () => AudioContext | null;
 
   enabled = false;
   musicPlaying = false;
   btOffsetMs = 0;
   /** The wanted song's URL when it could not be loaded, so that the page says it is not playing. */
   failedSong: string | null = null;
+  /** Sound is wanted on a page in front, and the browser has no audio or holds it back. */
+  blocked = false;
+  /** Called when `blocked` changes. */
+  onBlocked: () => void = () => {};
 
-  constructor(musicClockMs: () => number = () => performance.now()) {
+  constructor(musicClockMs: () => number = () => performance.now(), makeContext = defaultContext) {
     this.musicClockMs = musicClockMs;
+    this.makeContext = makeContext;
+  }
+
+  private setBlocked(blocked: boolean): void {
+    if (this.blocked === blocked) return;
+    this.blocked = blocked;
+    this.onBlocked();
+  }
+
+  /** Play if the context runs; if it does not, stop the song so that it starts again in its place. */
+  private follow(): void {
+    if (!this.enabled || this.hidden || !this.ctx) return;
+    if (this.ctx.state === "running") {
+      this.setBlocked(false);
+      this.startMusic();
+    } else {
+      this.stopMusic();
+      this.setBlocked(true);
+    }
+  }
+
+  /** Ask for a context the system suspended (WebKit: "interrupted", after a call) to run again.
+   *  True when there was one to ask. A press calls this, which is when a browser is sure to agree. */
+  resume(): boolean {
+    const ctx = this.ctx;
+    if (!ctx || !this.enabled || this.hidden) return false;
+    this.follow();
+    if (ctx.state !== "running") void ctx.resume().then(() => this.follow(), () => {});
+    return true;
+  }
+
+  /** A hidden page plays nothing and suspends its context, so that the music does not keep a
+   *  phone working. A page back in front resumes it and takes the song up on the beat. */
+  setHidden(hidden: boolean): void {
+    this.hidden = hidden;
+    if (!hidden) {
+      this.resume();
+      return;
+    }
+    this.stopMusic();
+    this.setBlocked(false);
+    if (this.ctx?.state === "running") void this.ctx.suspend().catch(() => {});
   }
 
   /** `music` is the song to play while enabled, or null for flap sounds alone. */
@@ -47,6 +101,7 @@ export class StartsAudioEngine {
     this.music = on ? music : null;
     this.failedSong = null;
     if (!on) {
+      this.setBlocked(false);
       this.stopMusic();
       if (this.ctx && this.ctx.state === "running") {
         await this.ctx.suspend().catch(() => {});
@@ -55,21 +110,30 @@ export class StartsAudioEngine {
     }
     if (this.playingUrl !== null && this.playingUrl !== this.music?.url) this.stopMusic();
     if (!this.ctx) {
-      const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AC) return;
-      this.ctx = new AC();
+      this.ctx = this.makeContext();
+      if (!this.ctx) {
+        this.setBlocked(true);
+        return;
+      }
+      this.ctx.onstatechange = () => {
+        // Suspending a hidden or muted page is ours and needs no answer.
+        if (!this.enabled || this.hidden) return;
+        const running = this.ctx?.state === "running";
+        this.follow();
+        if (!running) void this.ctx?.resume().catch(() => {});
+      };
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.65;
       this.masterGain.connect(this.ctx.destination);
     }
-    if (this.ctx.state === "suspended") {
+    if (this.ctx.state !== "running" && !this.hidden) {
       await this.ctx.resume().catch(() => {});
     }
     const wanted = this.music?.url ?? null;
     await Promise.all([this.ensureClack(), wanted === null ? null : this.ensureSong(wanted)]);
     if (seq !== this.requestSeq) return;
     if (wanted !== null && !this.songs.has(wanted)) this.failedSong = wanted;
-    this.startMusic();
+    this.follow();
   }
 
   private async load(url: string): Promise<AudioBuffer | null> {
@@ -107,7 +171,8 @@ export class StartsAudioEngine {
   startMusic(): void {
     const music = this.music;
     const buffer = music ? this.songs.get(music.url) : undefined;
-    if (!this.enabled || !this.ctx || !this.masterGain || !music || !buffer) return;
+    if (!this.enabled || this.hidden || !this.ctx || !this.masterGain || !music || !buffer) return;
+    if (this.ctx.state !== "running") return;
     if (this.musicPlaying) {
       if (this.playingUrl === music.url && this.appliedBtOffsetMs === this.btOffsetMs) return;
       this.stopMusic();
