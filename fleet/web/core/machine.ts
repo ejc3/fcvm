@@ -8,6 +8,8 @@ export type MachineMode = "wall" | "phones" | "potato" | "windows" | "minecraft"
 
 /** A reading older than this says how old it is. The agents report every 5 s. */
 export const MACHINE_STALE_MS = 12_000;
+/** How old a reading is shown at all: the coordinator's `fleet_core::machine::EXPIRE_MS`. */
+export const MACHINE_EXPIRE_MS = 20_000;
 /** CPU readings kept per host for the sparkline: five minutes of them. */
 export const MACHINE_HISTORY = 60;
 
@@ -106,8 +108,10 @@ export interface MachineView {
 const PROCESSORS: Record<string, string> = { x86_64: "x86-64", aarch64: "Arm64" };
 
 function row(h: MachineHost, name: string, mode: MachineMode, history: MachineHistory | undefined, now: number): MachineRow {
-  const r = h.reading;
-  const readAt = r?.at ?? history?.at ?? null;
+  // A dropped connection leaves the page its last message: a reading ends here as it does at
+  // the coordinator, the facts do not.
+  const r = h.reading !== null && now - h.reading.at <= MACHINE_EXPIRE_MS ? h.reading : null;
+  const readAt = h.reading?.at ?? history?.at ?? null;
   const old = readAt === null ? null : Math.max(0, now - readAt);
   const stale = r === null ? (old === null ? null : `No reading for ${age(old)}`) : old !== null && old > MACHINE_STALE_MS ? `Read ${age(old)} ago` : null;
   const meters: MachineMeter[] = [];

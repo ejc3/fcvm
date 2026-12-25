@@ -522,9 +522,11 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             let mut hosts = state.fleet.starts_hosts.values();
             let serving = hosts
                 .any(|h| h.starts_url.is_some() && instance.as_ref().is_none_or(|i| *i == h.name));
+            let served = instance.is_some() && *instance == state.fleet.starts_served;
             match step {
-                // The launcher still sees it running once it serves: that boot is over.
-                Some(step) if !serving => {
+                // The launcher still sees it running once it serves: that boot is over. What it
+                // read before the host went can arrive after it.
+                Some(step) if !serving && !served => {
                     starts_boot(&mut state.fleet, instance.as_deref(), *step, at)
                 }
                 Some(_) => {}
@@ -758,7 +760,10 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     rate,
                 } => {
                     if state.fleet.starts_hosts.contains_key(host) {
-                        state.fleet.starts_boot = None;
+                        state.fleet.starts_served = Some(host.to_string());
+                        if starts_boot_is_of(&state.fleet, host) {
+                            state.fleet.starts_boot = None;
+                        }
                         if rate.is_some() {
                             state.fleet.starts_machine_rate = *rate;
                         }
@@ -829,7 +834,9 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             // Nor was a Starts-only host.
             if state.fleet.starts_hosts.remove(host).is_some() {
                 // Its replacement, if the launcher asks for one, starts over.
-                state.fleet.starts_boot = None;
+                if starts_boot_is_of(&state.fleet, host) {
+                    state.fleet.starts_boot = None;
+                }
                 return None;
             }
             let cfg = state.config.potato.clone();
@@ -2110,6 +2117,12 @@ fn starts_boot(f: &mut Fleet, instance: Option<&str>, step: StartsStep, at: u64)
     }
     let boot = f.starts_boot.get_or_insert(StartsBoot { since: at, step });
     boot.step = boot.step.max(step);
+}
+
+/// Whether the boot progress is `host`'s to end: its own, or nobody's by name. A replacement's
+/// is not ended by what the host before it still says, nor by its going.
+fn starts_boot_is_of(f: &Fleet, host: &str) -> bool {
+    f.starts_boot_instance.as_deref().is_none_or(|i| i == host)
 }
 
 /// The host a Starts report is about: one that runs only the demo, or one of the wall's.

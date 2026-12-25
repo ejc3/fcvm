@@ -1861,3 +1861,30 @@ describe("mock renderer, more streams than it can draw", () => {
     expect(everywhere.length, `frames on all 8 streams: ${everywhere.length} of ${all.size}`).toBeGreaterThanOrEqual(all.size - 1);
   }, 20_000);
 });
+
+// Last: it takes the mock's GPUs away, which restarts every aggregate.
+describe("the mock's machine reports", () => {
+  const isMachines = (m: Record<string, unknown>) => m["type"] === "machines";
+  const wallHosts = (m: Record<string, unknown>) =>
+    (m["hosts"] as { modes: { mode: string }[] }[]).filter((h) => h.modes.some((x) => x.mode === "wall")).length;
+
+  it("lists the GPU hosts it has now, and says them again to a page that is shown again", async () => {
+    const page = await live();
+    expect(wallHosts(await page.next(isMachines))).toBe(2);
+    await admin("/mock/fault", { fcvm_gpus: 0 });
+    try {
+      const from = page.msgs.length;
+      page.ws.send(JSON.stringify({ type: "visibility", visible: false }));
+      page.ws.send(JSON.stringify({ type: "visibility", visible: true }));
+      // The reply to a ping follows whatever the two before it were answered with.
+      page.ws.send(JSON.stringify({ type: "ping", client_unix_ms: 1 }));
+      await page.next((m) => m["type"] === "clock");
+      const again = page.msgs.slice(from).find(isMachines);
+      expect(again, "nothing on being shown again").toBeDefined();
+      expect(wallHosts(again!)).toBe(0);
+    } finally {
+      await admin("/mock/fault", { fcvm_gpus: 2 });
+      page.ws.close();
+    }
+  });
+});

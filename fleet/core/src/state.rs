@@ -843,6 +843,10 @@ pub struct Fleet {
     /// is told it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_boot_instance: Option<String>,
+    /// The last instance that served: its boot is over, so a launcher report of it that
+    /// arrives late starts none. No page is told it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_served: Option<String>,
     /// The starts a second the last Starts host said it is set to, kept so a page can say
     /// what the next one will do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,6 +1130,7 @@ impl State {
                 starts_demand: StartsDemand::default(),
                 starts_boot: None,
                 starts_boot_instance: None,
+                starts_served: None,
                 starts_machine_rate: None,
                 starts_shortage: None,
                 warming: Default::default(),

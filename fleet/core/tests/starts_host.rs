@@ -388,3 +388,65 @@ fn a_replaced_starts_host_starts_over() {
         json!({"since": T + 200_000, "step": "instance_pending"})
     );
 }
+
+fn starts_hello(at: u64, host: &str) -> Event {
+    let msg = json!({"type": "hello", "host": host, "arch": "aarch64", "gpus": [],
+                     "capacity": 0, "starts_only": true});
+    agent(at, host, msg)
+}
+
+fn launcher(at: u64, id: &str, step: fleet_core::state::StartsStep) -> Event {
+    serde_json::from_value(json!({"type": "starts_boot", "at": at, "step": step, "instance": id}))
+        .unwrap()
+}
+
+fn boot_shown(s: &State) -> Value {
+    serde_json::to_value(view(s)).unwrap()["fleet"]["starts_boot"].clone()
+}
+
+/// The launcher's list is read before what it says is applied: a host that has served and gone
+/// is not booting again because EC2 still listed it.
+#[test]
+fn a_late_launcher_report_of_a_host_that_served_starts_nothing() {
+    use fleet_core::state::StartsStep;
+    let s = apply(watched_wall(), &starts_hello(T + 80_000, "i-a"));
+    let msg = json!({"type": "starts", "stream_url": "ws://192.0.2.20/starts/v1"});
+    let s = apply(s, &agent(T + 90_000, "i-a", msg));
+    let gone = Event::AgentGone {
+        at: T + 100_000,
+        host: "i-a".into(),
+    };
+    let s = apply(s, &gone);
+    let s = apply(s, &launcher(T + 101_000, "i-a", StartsStep::Booted));
+    assert_eq!(boot_shown(&s), Value::Null);
+    // Its replacement is timed as ever.
+    let s = apply(
+        s,
+        &launcher(T + 102_000, "i-b", StartsStep::InstancePending),
+    );
+    assert_eq!(
+        boot_shown(&s),
+        json!({"since": T + 102_000, "step": "instance_pending"})
+    );
+}
+
+/// The progress is one instance's: what the one before it says late, or its going, leaves it.
+#[test]
+fn an_old_starts_host_takes_nothing_from_its_replacement() {
+    let s = apply(watched_wall(), &starts_hello(T + 80_000, "i-a"));
+    let s = apply(s, &starts_hello(T + 90_000, "i-b"));
+    let connected = json!({"since": T + 90_000, "step": "agent_connected"});
+    assert_eq!(boot_shown(&s), connected);
+    let msg = json!({"type": "starts", "stream_url": "ws://192.0.2.20/starts/v1"});
+    let late = apply(s.clone(), &agent(T + 91_000, "i-a", msg));
+    assert_eq!(boot_shown(&late), connected, "the old host's late report");
+    let gone = Event::AgentGone {
+        at: T + 92_000,
+        host: "i-a".into(),
+    };
+    assert_eq!(
+        boot_shown(&apply(s, &gone)),
+        connected,
+        "the old host's going"
+    );
+}

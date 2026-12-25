@@ -789,7 +789,7 @@ The page names the hardware each mode runs on and shows how busy it is.
 `machine` is optional; one the agent could not read is left out.
 
 ```json
-{"type": "health", "id": "machine", "ok": true,
+{"type": "health", "id": "machine", "ok": true, "fps": 0,
  "machine": {"instance_type": "c7g.metal", "cpu_model": "AWS Graviton3", "cpus": 64,
              "mem_total_mib": 130000, "arch": "aarch64", "kernel": "6.18.0",
              "cpu_pct": 41.2, "mem_used_mib": 20480, "load1": 12.4,
@@ -802,9 +802,11 @@ the instance type, and absent when neither says. `cpu_pct` is the whole host's C
 interval, `mem_used_mib` is `MemTotal` less `MemAvailable` and the free huge pages, and the network figures are bytes a
 second on the default route's interface. A coordinator from before these reports ignores the field.
 
-**To a page.** `/live` sends every visible page its own message, when a connection opens, every
-5 s, when a host appears, goes or changes which modes it runs, and when a hidden page is shown
-again:
+**To a page.** `/live` sends every visible page its own message: the latest set when a
+connection opens (none before any host has reported) and when a hidden page is shown again, then
+only when the set changes, at once when a host appears, goes or changes which modes it runs, and
+otherwise at most every 5 s. It is no heartbeat: a page stops showing a reading 20 s after its
+`at`, whether or not another message came.
 
 ```json
 {"type": "machines", "at": 1761134400000,

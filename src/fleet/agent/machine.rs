@@ -101,8 +101,8 @@ fn graviton(instance_type: &str) -> Option<&'static str> {
         "a1" => "AWS Graviton",
         "t4g" | "m6g" | "m6gd" | "c6g" | "c6gd" | "c6gn" | "r6g" | "r6gd" | "x2gd" | "im4gn"
         | "is4gen" | "g5g" => "AWS Graviton2",
-        "c7g" | "c7gd" | "c7gn" | "m7g" | "m7gd" | "r7g" | "r7gd" => "AWS Graviton3",
-        "hpc7g" => "AWS Graviton3E",
+        "c7g" | "c7gd" | "m7g" | "m7gd" | "r7g" | "r7gd" => "AWS Graviton3",
+        "c7gn" | "hpc7g" => "AWS Graviton3E",
         "c8g" | "c8gd" | "c8gn" | "m8g" | "m8gd" | "r8g" | "r8gd" | "x8g" | "i8g" | "i8ge" => {
             "AWS Graviton4"
         }
@@ -168,7 +168,9 @@ impl Sampler {
                 .map(|m| m.0),
             arch: Some(std::env::consts::ARCH.to_string()),
             gpus: u32::try_from(gpus.len()).ok(),
-            gpu_name: gpus.first().cloned(),
+            // A GPU the inventory does not know is named by its PCI id, and a page is told no
+            // text with a colon.
+            gpu_name: gpus.first().map(|g| g.replacen("10de:", "device ", 1)),
             kernel: read(&root, "proc/sys/kernel/osrelease").map(|k| k.trim().to_string()),
             ..MachineReport::default()
         };
@@ -284,6 +286,24 @@ mod tests {
                  HugePages_Free: 1024\nHugepagesize: 2048 kB\n";
         // 8192 MiB not available, 2048 MiB of them a pool nobody is using.
         assert_eq!(mem_mib(m), Some((10240, 6144)));
+    }
+
+    #[test]
+    fn a_gpu_the_inventory_does_not_name_is_still_named_to_a_page() {
+        let r = sampler("x86", None, &["NVIDIA 10de:2236"]).sample(Instant::now());
+        let told = fleet_core::machine::clean(&r, "a-host");
+        assert_eq!(told.gpu_name.as_deref(), Some("NVIDIA device 2236"));
+    }
+
+    #[test]
+    fn each_graviton_family_has_its_generation() {
+        for (kind, is) in [
+            ("c7g.metal", "AWS Graviton3"),
+            ("c7gn.large", "AWS Graviton3E"),
+            ("hpc7g.4xlarge", "AWS Graviton3E"),
+        ] {
+            assert_eq!(graviton(kind), Some(is), "{kind}");
+        }
     }
 
     #[test]

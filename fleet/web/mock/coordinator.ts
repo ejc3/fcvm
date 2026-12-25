@@ -700,9 +700,11 @@ export class MockCoordinator {
       if (m["type"] === "ping") {
         this.sendTo(client, { type: "clock", server_unix_ms: this.now(), client_unix_ms: m["client_unix_ms"] });
       } else if (m["type"] === "visibility") {
+        const shown = !client.visible && m["visible"] === true;
         client.visible = m["visible"] === true;
         client.minecraft = m["minecraft"] === true;
         client.starts = typeof m["starts"] === "boolean" ? m["starts"] : undefined;
+        if (shown) this.sendTo(client, this.machinesMsg());
         this.markDirty();
         if (this.seats !== null) {
           // The mock gives a hidden page's seat back at once; the coordinator holds it for 60 s.
@@ -787,7 +789,7 @@ export class MockCoordinator {
     return mockMachines({
       now: this.now(),
       step: this.machineStep,
-      gpuHosts: Math.ceil(this.opts.fcvmGpus / this.opts.gpusPerHost),
+      gpuHosts: new Set(this.fcvmSlots.map((k) => this.hostOf(k))).size,
       gpusPerHost: this.opts.gpusPerHost,
       phones: this.opts.phones?.count ?? 0,
       startsKeys: this.startsHosts.flatMap((h) => (h.key === undefined ? [] : [h.key])),

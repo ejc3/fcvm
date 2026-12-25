@@ -86,6 +86,17 @@ describe("the machine line and panel", () => {
     expect(view([host({ reading: null })])!.rows[0]!.stale).toBeNull();
   });
 
+  it("shows no reading older than 20 s, whether or not another message came", () => {
+    // The coordinator's connection dropped after this one: the page still has it.
+    const kept = view([host()], T + 20_000)!.rows[0]!;
+    expect(kept.meters.length).toBeGreaterThan(0);
+    const v = view([host()], T + 21_000)!;
+    expect(v.lineCpu).toBe("No reading for 21 s");
+    expect(v.rows[0]!.cpu).toBeNull();
+    expect(v.rows[0]!.meters).toEqual([]);
+    expect(v.rows[0]!.facts.map((f) => f.label)).toEqual(["This demo's VMs here", "Processor", "Linux kernel"]);
+  });
+
   it("names the machine that serves the Starts board, of those that run it", () => {
     const starts = [{ mode: "starts", vms: null }];
     const hosts = [
