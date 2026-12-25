@@ -91,6 +91,7 @@ itself with its last 7 frames reprojected through a guard band the renderer draw
 rect (over the sky, clamped to the frame's own colours around each pixel, so a near cloud
 leaves no trail), and pixels with few samples are denoised by an edge-aware a-trous filter
 over the radiance divided by an albedo guide, guided by the first hit's distance and normal,
+except pixels whose samples hit two of land, water and sky (`src/denoise.h`),
 over pixels drawn under the same rules, so moving frames also match across tile edges. Views
 that would get under half a sample per pixel (720p and 1080p at the default budget) draw a
 checkerboard, half or a quarter of the pixels per frame, and fill the rest along the edge
@@ -115,6 +116,7 @@ src/render.cu      kernels: tables, path tracer, accumulation, denoiser, tone ma
 src/clouds.h       the clouds' shape and the march through them, shared by GPU and host tests
 src/world.h        terrain and noise, shared by GPU and host (host keeps the eye above ground)
 src/relief.h       the ground near the camera: gullies, rock, trees and materials, baked into levels
+src/denoise.h      the denoiser's arithmetic: which samples share an albedo, and the filter's weights
 src/params.h       the scene's per-frame constants and tuning
 src/checker.h      which pixels a checkerboard frame draws
 src/budget.h       the budget's fit, the cost model and the height guard

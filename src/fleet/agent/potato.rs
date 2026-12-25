@@ -175,6 +175,12 @@ impl PotatoCfg {
     /// `fcvm snapshot create` for putting player `n`, whose fcvm is `pid`, to sleep, its memory
     /// in `memory_dir` when given.
     ///
+    /// `--consume-parent`, there: a player that woke from its own snapshot is the only VM on it,
+    /// so the sleep writes what it changed over that snapshot's memory file and nothing else. A
+    /// first sleep, whose parent is the gold all players boot from, writes a file of its own. A
+    /// save that fails half way costs the player's snapshot, and the player then boots from the
+    /// gold as after any failed save.
+    ///
     /// `--no-probe`: a sleep whose parent gives it no write set (a first sleep from a gold
     /// that has none) would otherwise restore the new snapshot once to record one, about 2.2 s
     /// of the sleep (#2482, #2840). That set is never used: a player's snapshot is restored
@@ -196,6 +202,7 @@ impl PotatoCfg {
         if let Some(dir) = memory_dir {
             args.push("--memory-dir".into());
             args.push(dir.display().to_string());
+            args.push("--consume-parent".into());
         }
         args
     }
@@ -593,7 +600,11 @@ pub fn sleep_stages(log: &str) -> BTreeMap<String, f64> {
                 ("disk_ms", "disk_ms"),
             ]
         } else if line.contains("snapshot created successfully") {
-            &[("stage_ms", "stage_ms"), ("publish_ms", "publish_ms")]
+            &[
+                ("stage_ms", "stage_ms"),
+                ("memory_ms", "memory_ms"),
+                ("publish_ms", "publish_ms"),
+            ]
         } else if line.contains("stopped the VM after its snapshot") {
             &[("stop_ms", "stop_ms")]
         } else if line.contains("diff written in place") || line.contains("memory file written") {
@@ -1170,6 +1181,16 @@ fn start_vm(cfg: &PotatoCfg, args: &[String], slot: &str) -> Result<Vm> {
     })
 }
 
+/// Start the fcvm that restores player `n`: as [`start_vm`], and the VM stays in the ring's
+/// cgroup ([`RingCgroup::confine_player`]).
+fn start_player(cfg: &PotatoCfg, args: &[String], n: u32) -> Result<Vm> {
+    Vm::spawn_args_in(&cfg.fcvm, args, &PotatoCfg::tag(n), |cmd| {
+        if let Some(cgroup) = &cfg.cgroup {
+            cgroup.confine_player(cmd);
+        }
+    })
+}
+
 /// Wait for `port`, which only a running `vm` can answer. If the VM's fcvm exits first (a
 /// refused preflight, a snapshot that is gone), fail at once with its exit status and last
 /// lines instead of waiting out the port's deadline, and say so at warn: nothing else logs
@@ -1280,8 +1301,7 @@ impl Ops for FcvmOps {
                     let _slot = slots.acquire().await.map_err(|e| unstarted(e.into()))?;
                     let addr = cfg.net.player(n).map_err(unstarted)?;
                     let args = cfg.restore_args(GOLD, n).map_err(unstarted)?;
-                    let mut vm =
-                        holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
+                    let mut vm = holder.hold(start_player(&cfg, &args, n).map_err(unstarted)?);
                     let assigned = while_running(&mut vm, &PotatoCfg::tag(n), async {
                         until_listening(addr, BOOT_DEADLINE).await?;
                         let answer = ask(
@@ -1416,8 +1436,7 @@ impl Ops for FcvmOps {
                 let r = async {
                     let args = cfg.restore_args(&PotatoCfg::tag(n), n).map_err(unstarted)?;
                     let addr = cfg.net.player(n).map_err(unstarted)?;
-                    let mut vm =
-                        holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
+                    let mut vm = holder.hold(start_player(&cfg, &args, n).map_err(unstarted)?);
                     let listening = while_running(&mut vm, &PotatoCfg::tag(n), async {
                         let probed = until_listening(addr, WAKE_DEADLINE).await?;
                         // it catches only once told it woke: a report connection can fail for other
@@ -2740,10 +2759,11 @@ mod tests {
     fn sleep_stages_reads_the_boundary_and_the_stop() {
         let log = "2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot boundary timings snapshot=potato-3 prepare_ms=20.1 pause_ms=0.3 save_ms=61.5 disk_ms=40.2 resume_ms=0\n\
                    2026-11-05T04:00:00Z  INFO fcvm::commands::common: diff written in place, building atomic update snapshot=potato-3 written_bytes=20971520 ranges=2\n\
-                   2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot created successfully snapshot=potato-3 snapshot_type=\"Diff\" disk=/s/potato-3/disk/disk.raw stage_ms=412.5 publish_ms=7218.3\n\
+                   2026-11-05T04:00:00Z  INFO fcvm::commands::common: snapshot created successfully snapshot=potato-3 snapshot_type=\"Diff\" disk=/s/potato-3/disk/disk.raw stage_ms=412.5 memory_ms=6.4 publish_ms=7218.3\n\
                    2026-11-05T04:00:00Z  INFO fcvm::commands::snapshot: stopped the VM after its snapshot pid=7 stop_ms=96.4 killed=false\n";
         let s = sleep_stages(log);
         assert_eq!(s["stage_ms"], 412.5);
+        assert_eq!(s["memory_ms"], 6.4);
         assert_eq!(s["publish_ms"], 7218.3);
         assert_eq!(s["prepare_ms"], 20.1);
         assert_eq!(s["save_ms"], 61.5);
@@ -2902,7 +2922,8 @@ mod tests {
     }
 
     /// A sleep keeps the player's memory in the memory directory when the agent has one, so it
-    /// commits no btrfs transaction, and on the store when it has none.
+    /// commits no btrfs transaction, and there writes what the player changed over its last
+    /// snapshot's file. It is on the store when the agent has none.
     #[test]
     fn a_sleep_puts_the_memory_in_the_sleep_memory_dir() {
         assert_eq!(
@@ -2920,6 +2941,7 @@ mod tests {
                 "--no-probe",
                 "--memory-dir",
                 "/dev/shm/fcvm-potato",
+                "--consume-parent",
             ]
         );
         assert_eq!(

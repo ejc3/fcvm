@@ -257,7 +257,7 @@ fn scope_from_env() -> Option<String> {
     std::env::var(SCOPE_ENV).ok().filter(|s| !s.is_empty())
 }
 
-fn boot_id() -> String {
+fn boot_id() -> Result<String> {
     crate::sweep::boot_id()
 }
 
@@ -510,15 +510,21 @@ impl OwnerDir {
     /// A VM an older build started can outlive the upgrade, and its records are where that
     /// build wrote them: only the sweep reads them, and not reading them would leak what
     /// such a VM's fcvm made if it is killed.
-    fn record_dirs(self) -> Result<Vec<Self>> {
-        let mut dirs = Vec::new();
-        for name in crate::store_buckets::names().chain(OLD_BUCKETS.chars().map(String::from)) {
-            if let Some(bucket) = self.open_bucket(&name)? {
-                dirs.push(bucket);
+    ///
+    /// Each is opened when the iterator reaches it, so a sweep holds one or two of them. Held
+    /// all at once they take descriptors 64, 128 and 256, and at each of those the kernel
+    /// makes the process a larger descriptor table: with more than one thread that waits for
+    /// an RCU grace period, and the start that swept paid 45 ms for the three.
+    fn record_dirs(self) -> impl Iterator<Item = Result<Self>> {
+        let mut names = crate::store_buckets::names().chain(OLD_BUCKETS.chars().map(String::from));
+        let mut owner = Some(self);
+        std::iter::from_fn(move || {
+            let dir = owner.as_ref()?;
+            match names.find_map(|name| dir.open_bucket(&name).transpose()) {
+                Some(bucket) => Some(bucket),
+                None => owner.take().map(Ok),
             }
-        }
-        dirs.push(self);
-        Ok(dirs)
+        })
     }
 
     fn display(&self, name: &str) -> String {
@@ -714,7 +720,7 @@ fn write_record(
     use std::io::Write;
     let record = Record {
         pid: std::process::id(),
-        boot_id: boot_id(),
+        boot_id: boot_id()?,
         user_namespace: current_user_namespace(),
         scope: scope.map(str::to_string),
         resources: resources.to_vec(),
@@ -2183,8 +2189,8 @@ fn recorded_ids(area: &Path, euid: u32) -> Result<Vec<String>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         }
-        for dir in OwnerDir::open(&path)?.record_dirs()? {
-            for name in dir.names()? {
+        for dir in OwnerDir::open(&path)?.record_dirs() {
+            for name in dir?.names()? {
                 if let Some(id) = name
                     .strip_suffix(".lock")
                     .or_else(|| name.strip_suffix(".json"))
@@ -2202,22 +2208,29 @@ fn recorded_ids(area: &Path, euid: u32) -> Result<Vec<String>> {
 /// directory itself.
 pub async fn reclaim_abandoned_in(path: &Path) -> Reclaimed {
     let mut done = Reclaimed::default();
-    let dirs = match OwnerDir::open(path).and_then(OwnerDir::record_dirs) {
-        Ok(dirs) => dirs,
+    let unreadable = |error: anyhow::Error| warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot read owner records");
+    let owner = match OwnerDir::open(path) {
+        Ok(owner) => owner,
         Err(error) => {
-            warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot read owner records");
+            unreadable(error);
             return done;
         }
     };
     let started = std::time::Instant::now();
-    let mut owners_seen = 0;
-    for dir in &dirs {
-        owners_seen += reclaim_dir(dir, &mut done).await;
+    let (mut owners_seen, mut directories) = (0, 0);
+    for dir in owner.record_dirs() {
+        match dir {
+            Ok(dir) => {
+                directories += 1;
+                owners_seen += reclaim_dir(&dir, &mut done).await;
+            }
+            Err(error) => unreadable(error),
+        }
     }
     debug!(
         dir = %path.display(),
         owners_seen,
-        directories = dirs.len(),
+        directories,
         elapsed_us = started.elapsed().as_micros() as u64,
         "swept owner records"
     );
@@ -2285,12 +2298,25 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
             }
         };
         let total = record.resources.len();
+        // Which kernel objects are still there depends on the boot the record is from.
+        let boot = match boot_id() {
+            Ok(boot) => boot,
+            Err(error) => {
+                warn!(owner = %id, error = %format!("{error:#}"), "leaving an owner record");
+                done.remaining += total;
+                if let Some(scope) = record.scope {
+                    *done.scoped.entry(scope).or_default() += total;
+                }
+                release(lock);
+                continue;
+            }
+        };
         // Kernel objects are this process's to undo only when they were made in this
         // boot and in this user namespace's view of the host (a replaced container's
         // records share this directory; their objects went with it).
         let same_namespace = record.user_namespace.unwrap_or(INITIAL_USER_NAMESPACE)
             == current_user_namespace().unwrap_or(INITIAL_USER_NAMESPACE);
-        let same_boot = record.boot_id == boot_id() && same_namespace;
+        let same_boot = record.boot_id == boot && same_namespace;
         let remaining = undo_all(&id, record.resources, same_boot, |list| {
             write_record(dir, &id, record.scope.as_deref(), list)
         })
@@ -4067,21 +4093,26 @@ mod tests {
             remove.contains("delete_subvolume(") && !remove.contains("Command"),
             "remove_snapshot_dir spawns a helper of its own: check it and list it here"
         );
-        let checked: [(&str, &str, &[&str]); 6] = [
+        // These run no helper: the process that calls makes the system calls itself.
+        for (source, function) in [
+            (
+                include_str!("network/namespace.rs"),
+                "pub async fn delete_namespace(",
+            ),
+            (
+                include_str!("network/veth.rs"),
+                "pub async fn delete_veth_pair(",
+            ),
+        ] {
+            assert!(!body_of(source, function).contains("ommand"), "{function}");
+        }
+        let checked: [(&str, &str, &[&str]); 5] = [
             ("reclaim", reclaim, &["async fn undo_rule("]),
             ("storage::disk", disk, &["async fn delete_subvolume("]),
             (
-                "network::namespace",
-                include_str!("network/namespace.rs"),
-                &["pub async fn delete_namespace("],
-            ),
-            (
                 "network::veth",
                 include_str!("network/veth.rs"),
-                &[
-                    "pub async fn delete_veth_pair(",
-                    "pub async fn delete_host_route_to_guest(",
-                ],
+                &["pub async fn delete_host_route_to_guest("],
             ),
             (
                 "network::portmap",
@@ -4198,7 +4229,7 @@ mod tests {
     fn stuck_record(scope: Option<&str>) -> Record {
         Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: scope.map(str::to_string),
             resources: vec![Resource::Rule {
@@ -4287,7 +4318,7 @@ mod tests {
         std::fs::write(&temp, b"x").unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: Some(current_user_namespace().unwrap() + 1),
             scope: None,
             resources: vec![
@@ -4452,7 +4483,7 @@ mod tests {
         std::fs::write(&old, b"x").unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp { path: old.clone() }],
@@ -4473,7 +4504,7 @@ mod tests {
             .unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp {
@@ -4511,6 +4542,33 @@ mod tests {
         assert!(dir.join(SWEEP_LOCK).exists() && dir.join(SWEEP_STAMP).exists());
     }
 
+    /// A sweep opens its 256 buckets one after another. A process that holds them all at once
+    /// grows its descriptor table three times, and each growth waits for an RCU grace period.
+    ///
+    /// RED BEFORE THE CHANGE: 257 different descriptors.
+    #[test]
+    fn a_sweep_does_not_hold_its_directories_open_together() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().join("0");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&owner)
+            .unwrap();
+        for name in crate::store_buckets::names() {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(owner.join(name))
+                .unwrap();
+        }
+        let (mut opened, mut descriptors) = (0, std::collections::HashSet::new());
+        for dir in OwnerDir::open(&owner).unwrap().record_dirs() {
+            opened += 1;
+            descriptors.insert(std::os::fd::AsRawFd::as_raw_fd(&dir.unwrap().fd));
+        }
+        assert_eq!(opened, 257);
+        assert!(descriptors.len() < 64, "{} descriptors", descriptors.len());
+    }
+
     /// A launch sweeps when no sweep began in this boot within the interval, and otherwise
     /// reclaims nothing and leaves the records for the sweep that is due next. A stamp of
     /// another boot, a stamp later than now, an unreadable stamp and a missing one all make
@@ -4538,7 +4596,7 @@ mod tests {
         assert!(!first.exists());
         let written = std::fs::read_to_string(&stamp).unwrap();
         let (boot, began) = written.split_once(' ').unwrap();
-        assert_eq!(boot, boot_id());
+        assert_eq!(boot, boot_id().unwrap());
         assert!(began.parse::<u64>().unwrap() <= crate::sweep::boottime_ns());
 
         // Swept within the interval: not due, and the record stays whole.
@@ -4594,7 +4652,7 @@ mod tests {
             (
                 "vm-fourth",
                 crate::sweep::stamp_text(
-                    &boot_id(),
+                    &boot_id().unwrap(),
                     crate::sweep::boottime_ns() + 3_600_000_000_000,
                 ),
             ),
@@ -4609,6 +4667,35 @@ mod tests {
             );
             assert!(!temp.exists());
         }
+    }
+
+    /// A sweep that cannot read the boot id does not take a record of this boot for another
+    /// boot's: the record stays as it is, and the next sweep reclaims it. Nor is a record
+    /// written then.
+    #[tokio::test]
+    async fn a_record_is_left_alone_and_none_is_written_without_the_boot_id() {
+        use crate::sweep::testing::BOOT_ID_UNREADABLE;
+        let (root, dir) = test_dir();
+        let temp = root.path().join("left.tmp");
+        std::fs::write(&temp, b"x").unwrap();
+        let owner = Owner::begin_in(&dir, "vm-left").unwrap();
+        owner.record(Resource::Temp { path: temp.clone() }).unwrap();
+        drop(owner);
+        let record = std::fs::read(record_path(&dir, "vm-left")).unwrap();
+
+        BOOT_ID_UNREADABLE.set(true);
+        let swept = reclaim_abandoned_in(&dir).await;
+        let next = Owner::begin_in(&dir, "vm-next").unwrap();
+        let written = next.record(Resource::Temp { path: temp.clone() });
+        BOOT_ID_UNREADABLE.set(false);
+
+        assert_eq!((swept.owners, swept.resources, swept.remaining), (0, 0, 1));
+        assert!(temp.exists());
+        assert_eq!(std::fs::read(record_path(&dir, "vm-left")).unwrap(), record);
+        assert!(written.is_err() && !record_path(&dir, "vm-next").exists());
+        drop(next);
+        assert_eq!(reclaim_abandoned_in(&dir).await.resources, 1);
+        assert!(!temp.exists());
     }
 
     /// While one launch holds the sweep lock, another launch does not sweep and does not
@@ -4799,7 +4886,7 @@ mod tests {
         std::fs::create_dir(&forged).unwrap();
         let record = Record {
             pid: 1,
-            boot_id: boot_id(),
+            boot_id: boot_id().unwrap(),
             user_namespace: current_user_namespace(),
             scope: None,
             resources: vec![Resource::Temp {

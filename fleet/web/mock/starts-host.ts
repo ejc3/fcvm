@@ -18,10 +18,14 @@ export class MockStartsHost {
   private readonly wss = new WebSocketServer({ noServer: true });
   port = 0;
 
-  /** With `silent` the host accepts connections and sends nothing, as one whose stream has not begun. */
-  constructor(rate: number, opts: NonNullable<ConstructorParameters<typeof MockStarts>[1]> & { silent?: boolean } = {}) {
+  /**
+   * With `silent` the host accepts connections and sends nothing, as one whose stream has not begun.
+   * With `answerFirst` a connection's frames are held until its first `sync_reply` has been sent.
+   */
+  constructor(rate: number, opts: NonNullable<ConstructorParameters<typeof MockStarts>[1]> & { silent?: boolean; answerFirst?: boolean } = {}) {
     this.engine = new MockStarts(rate, opts);
     const silent = opts.silent === true;
+    const answerFirst = opts.answerFirst === true;
     this.server = createServer((req, res) => {
       if (req.url === "/starts/audit") this.engine.serveAudit(req, res);
       else res.writeHead(404).end();
@@ -43,6 +47,7 @@ export class MockStartsHost {
           this.open -= 1;
           this.sockets.delete(ws);
         });
+        if (answerFirst) holdUntilAnswered(ws);
         if (!silent) this.engine.connect(ws);
       });
     });
@@ -82,4 +87,21 @@ export class MockStartsHost {
     for (const ws of this.sockets) ws.terminate();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
+}
+
+/** Keep the socket's binary frames back until a `sync_reply` has gone out, then send them in order. */
+function holdUntilAnswered(ws: WebSocket): void {
+  const send = ws.send.bind(ws) as (data: string | Uint8Array) => void;
+  let held: Uint8Array[] | null = [];
+  ws.send = ((data: string | Uint8Array) => {
+    if (held !== null && typeof data !== "string") {
+      held.push(data);
+      return;
+    }
+    send(data);
+    if (held === null || typeof data !== "string" || (JSON.parse(data) as { type?: unknown }).type !== "sync_reply") return;
+    const frames = held;
+    held = null;
+    for (const frame of frames) send(frame);
+  }) as WebSocket["send"];
 }
