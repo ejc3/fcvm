@@ -26,6 +26,28 @@ pub fn in_water(grid: &Grid, x: i32, z: i32) -> bool {
     cell(grid, x, z).is_some_and(|c| c.material == palette::index("water"))
 }
 
+/// What a bot that is not on land is on or in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Off {
+    Water,
+    /// On top of a tree, not under it. The server's spawn point can be there, and the pathfinder,
+    /// which falls three blocks at the most, seldom finds a way down.
+    Crown,
+}
+
+/// Whether a bot in column `(x, z)` with its feet at `feet` has to leave where it is before it
+/// can walk to a job. `None` on land, and off the map.
+pub fn off_land(grid: &Grid, x: i32, z: i32, feet: i32) -> Option<Off> {
+    let c = cell(grid, x, z)?;
+    if in_water(grid, x, z) {
+        Some(Off::Water)
+    } else if c.material == palette::index("leaves") && feet >= c.height as i32 - 64 {
+        Some(Off::Crown)
+    } else {
+        None
+    }
+}
+
 /// The dry column nearest `(x, z)`, searched in growing squares up to `reach` columns away.
 pub fn nearest_land(grid: &Grid, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
     nearest_land_counted(grid, x, z, reach).0
@@ -121,6 +143,22 @@ mod tests {
         }
         g.known = g.cells.len();
         g
+    }
+
+    #[test]
+    fn a_bot_on_a_tree_has_to_leave_it_and_one_under_it_has_not() {
+        let g = grid();
+        // the crown's top block is at y = 76, so a bot on it has its feet at 77
+        assert_eq!(off_land(&g, 10, 10, 77), Some(Off::Crown));
+        assert_eq!(off_land(&g, 10, 10, 71), None, "under the tree");
+        assert_eq!(off_land(&g, 9, 10, 71), None, "beside it");
+        assert_eq!(off_land(&g, 22, 6, 62), Some(Off::Water));
+        assert_eq!(off_land(&g, -1, 10, 77), None, "off the map");
+        // where it goes: the nearest land, right beside the trunk's crown
+        assert_eq!(
+            nearest_land(&g, 10, 10, 64).map(|p| (p.0 - 10).abs() + (p.1 - 10).abs()),
+            Some(1)
+        );
     }
 
     #[test]

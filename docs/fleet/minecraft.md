@@ -99,8 +99,8 @@ fcvm's lockfile.
   wait that doubles from 2 s to 60 s. A bot places or breaks at most one block per 2.3 s, which
   keeps its share of the CPU where the walls and towers it replaced had it. It walks round a
   footprint in straight legs and uses the pathfinder only for longer walks, with mining off. A
-  bot's targets and standing places are dry columns, and one that is in water swims or walks to
-  the nearest shore before anything else. After a restore or a new scene a bot first builds something small of
+  bot's targets and standing places are dry columns, and one that is in water, or on top of a
+  tree (the spawn point can be), makes for the nearest land before anything else. After a restore or a new scene a bot first builds something small of
   its own within 24 columns (a full village may hold up to 6 more lots for these), or with no
   room redoes a build near it that is not the next one due, and then takes its job up again, so a
   copy starts building, and differs from its source, within seconds. A restore keeps

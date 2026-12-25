@@ -8,7 +8,7 @@ use crate::builder::{Builder, Doing, Eyes, Plans, Step, WALK_MS, walk_over};
 use crate::drive::{self, Action, Aim, Key, Outcome, Watch};
 use crate::map::{self, Cell, Grid, Region};
 use crate::palette;
-use crate::plan;
+use crate::plan::{self, Off};
 use crate::tile::{Player, Tile, unix_ms};
 use crate::village::{self, Block, Face, Op, Rect, Work};
 use azalea::block::BlockState;
@@ -206,9 +206,9 @@ enum Pilot {
         until: u64,
         doing: Option<Doing>,
     },
-    /// In the water: swimming straight for a dry column (up, and forward) until it stands on
-    /// land or the time runs out.
-    Swim { x: i32, z: i32, until: u64 },
+    /// In the water or on a tree's crown: straight for a dry column (up, and forward) until it
+    /// is over land or the time runs out.
+    Leave { x: i32, z: i32, until: u64 },
     /// Building: the job's ops, one at a time (`builder`).
     Build(Builder),
     /// Standing until `until`. `near`: the next build or walk is close by (a bot just restored
@@ -628,22 +628,23 @@ fn fly(
     match p.clone() {
         Pilot::Idle { until, near: short } if now >= until => {
             let Some((x, z)) = column_of(bot) else { return };
+            let feet = bot.position().map_or(i32::MIN, |q| q.y.round() as i32);
             let grid = tile.grid.read();
             let Some(grid) = grid.as_ref() else { return };
-            // A bot in the water leaves it before anything else: half the time it swims
-            // straight for the nearest shore, half the time the pathfinder takes it there (one
-            // gets it out where the other is stuck). The shore is looked for once.
-            let wet = plan::in_water(grid, x, z);
-            let shore = if wet {
+            // A bot in the water or on a tree's crown leaves it before anything else: straight
+            // for the nearest land, or by the pathfinder (one gets it out where the other is
+            // stuck; the pathfinder seldom finds a way down a tree). The land is looked for once.
+            let off = plan::off_land(grid, x, z, feet);
+            let shore = if off.is_some() {
                 plan::nearest_land(grid, x, z, 64)
             } else {
                 None
             };
             if let Some((tx, tz)) = shore
-                && rng.random::<bool>()
+                && rng.random_ratio(if off == Some(Off::Crown) { 7 } else { 4 }, 8)
             {
                 bot.stop_pathfinding();
-                *p = Pilot::Swim {
+                *p = Pilot::Leave {
                     x: tx,
                     z: tz,
                     until: now + 8_000,
@@ -651,7 +652,7 @@ fn fly(
                 return;
             }
             // The next job (`Plans::next_job`).
-            if !wet {
+            if off.is_none() {
                 let reach = region.w.max(region.h) as i32;
                 let doing = plans.next_job(grid, (x, z), n, rng.random(), short, reach, now);
                 if let Some(doing) = doing {
@@ -659,7 +660,7 @@ fn fly(
                     return;
                 }
             }
-            let target = if wet {
+            let target = if off.is_some() {
                 shore
             } else {
                 let reach = if short { NEAR_REACH } else { WALK_REACH };
@@ -691,7 +692,7 @@ fn fly(
             }
         }
         Pilot::Idle { .. } => {}
-        Pilot::Swim { x, z, until } => {
+        Pilot::Leave { x, z, until } => {
             let Some((bx, bz)) = column_of(bot) else {
                 return;
             };
@@ -709,7 +710,7 @@ fn fly(
                 };
                 return;
             }
-            // Head for the shore at eye level; holding jump in water is swimming up.
+            // Head for the land at eye level; holding jump in water is swimming up.
             let eye = bot.position().map_or(64, |q| q.y.floor() as i32 + 1);
             bot.look_at(BlockPos::new(x, eye, z).center());
             bot.walk(WalkDirection::Forward);
@@ -745,11 +746,11 @@ fn fly(
         }
         Pilot::Build(mut b) => {
             let Ok(world) = bot.world() else { return };
-            let step = {
             // Before the world is locked: the client's tick holds the ECS, which these read, while
             // it waits to write the world.
             let at = bot.position().ok();
             let path_done = bot.is_goto_target_reached();
+            let step = {
                 let world = world.read();
                 let sight = Sight {
                     at,
@@ -1439,7 +1440,6 @@ mod tests {
         assert!(mark < turn.find("Step::Place(op) => act(bot, op)").unwrap());
     }
 
-    /// A viewer's drive with one action on the blocks `at`, sent at 0.
     /// The client's tick holds the ECS while it waits to write the world, so a thread that reads
     /// the world and then asks the bot anything (its position is in the ECS) stops both for good.
     #[test]
@@ -1466,6 +1466,7 @@ mod tests {
         assert!(locked >= 4, "{locked}");
     }
 
+    /// A viewer's drive with one action on the blocks `at`, sent at 0.
     fn driven(
         world: &azalea::world::World,
         map: &Grid,
