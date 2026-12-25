@@ -5541,16 +5541,11 @@ pub async fn restore_from_snapshot(
         // A File-backed restore maps the memory file in this VMM and starts no memory server,
         // so this VMM's manager marks the file in use (`uffd::release`) for as long as the
         // process runs. A memory server that starts for another snapshot then leaves its
-        // page cache alone. Best effort, like a server's mark: without it the restore works
-        // and may read pages from disk.
+        // page cache alone, and a create of another VM that would write its own pages into the
+        // file, or give its blocks back, finds that it is read (`--consume-parent`). Without the
+        // mark this VM could read another VM's memory, so the restore fails.
         if let MemoryBackend::File { memory_path, .. } = &restore_config.memory_backend {
-            if let Err(error) = vm_manager.mark_memory_in_use(memory_path).await {
-                warn!(
-                    error = %format!("{error:#}"),
-                    "could not mark the memory file in use: a server that starts for another \
-                     snapshot may drop its cached pages"
-                );
-            }
+            vm_manager.mark_memory_in_use(memory_path).await?;
             // One restore per memory file reads it into the page cache on a thread of its own
             // (`firecracker::file_warmup`); this restore does not wait for it. The manager holds the
             // read, so it ends with this VMM, a kill after a rejected load included. Its lock
