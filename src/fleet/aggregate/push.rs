@@ -799,7 +799,7 @@ mod tests {
                 au: e.au,
             }
             .encode();
-            shared.publish(Out::Frame { key: e.key, bytes });
+            shared.publish(0, Out::Frame { key: e.key, bytes });
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         cancel.cancel();
@@ -893,10 +893,13 @@ mod tests {
             let mut f = frame(10.0 + i as f64 / 30.0, true);
             f.au.extend_from_slice(&[0, 0, 0, 1, 0x0c]);
             f.au.extend(std::iter::repeat_n(0xff, 256 * 1024));
-            shared.publish(Out::Frame {
-                key: true,
-                bytes: f.encode(),
-            });
+            shared.publish(
+                0,
+                Out::Frame {
+                    key: true,
+                    bytes: f.encode(),
+                },
+            );
         }
     }
 

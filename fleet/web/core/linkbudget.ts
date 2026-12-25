@@ -30,11 +30,12 @@ export const LINK_RUNGS_BPS = [BANDWIDTH_BUDGET_BPS, 160_000_000, 320_000_000] a
 /**
  * The rungs under it, for a link that does not carry the fixed budget. The highest is what the
  * 16-tile wall needs at lo (43 Mbit/s) with room: a link that carries lo but not mid keeps its heights.
+ * The phones' rungs leave the top one out.
  */
 export const LOW_RUNGS_BPS = [10_000_000, 20_000_000, 40_000_000, 56_000_000] as const;
 const WALL_RUNGS_BPS: readonly number[] = [...LOW_RUNGS_BPS, ...LINK_RUNGS_BPS];
 /** Without the wall's step between lo and mid: every count of phones asks the same at 56 as at 40 Mbit/s. */
-const PHONES_RUNGS_BPS = WALL_RUNGS_BPS.filter((bps) => bps !== 56_000_000);
+const PHONES_RUNGS_BPS = WALL_RUNGS_BPS.filter((bps) => bps !== LOW_RUNGS_BPS.at(-1));
 
 export interface LinkPolicy {
   /** What the budget steps through, ascending. */
@@ -129,6 +130,7 @@ export class LinkBudget {
   constructor(policy: LinkPolicy = WALL_LINK) {
     this.policy = policy;
     this.fixed = policy.rungs.indexOf(BANDWIDTH_BUDGET_BPS);
+    if (this.fixed < 0) throw new Error(`no rung of ${BANDWIDTH_BUDGET_BPS} bits per second`);
     this.start = policy.rungs.indexOf(policy.startBps);
     if (this.start < 0) throw new Error(`no rung of ${policy.startBps} bits per second`);
     this.rung = this.start;
