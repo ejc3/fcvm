@@ -426,7 +426,8 @@ library).
 - **The camera** stands by a bot: 7 blocks behind it and 3.5 over its feet, or circling it 9 to
   15 blocks off. In woods (leaves over 30 percent of the columns round it) it is under the crowns,
   6 blocks behind or 7 to 9 round, and 3 up. With a slope at the bot's back it comes closer rather than climb. Each tile
-  of a world takes another bot, and the bots take turns. It looks over the region from above only
+  of a world takes another bot, and the bots take turns. With the region's edge within 24 blocks
+  ahead it turns towards the middle, so it never looks out past a bot at an empty sky. It looks over the region from above only
   when nobody is in it and nothing is built. The camera keeps above the ground, leaves out the leaves and logs between it and what it
   looks at, and circles from a side its subject can be seen from when a hill is in the way. With
   real blocks it knows the land from what was put up on it: a tower or a house that hides the

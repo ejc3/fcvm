@@ -307,6 +307,24 @@ describe("the camera", () => {
     }
   });
 
+  it("looks into the world past a player at the region's edge, wherever that player faces", () => {
+    for (const [x, z] of [[2, 32], [60, 3], [32, 61], [62, 62]] as const) {
+      for (let yaw = 0; yaw < 2 * Math.PI; yaw += 0.7) {
+        const p = { ...bot(x, z, 130), yaw };
+        for (const how of [{ still: true }, { still: false, slow: true }, { still: false }]) {
+          for (let seed = 0; seed < 4; seed++) {
+            const { cam } = shotOf({ scene: s, players: [p], seed, timeMs: seed * SHOT_MS + 1, ...how });
+            const [dx, dz] = [cam.target[0] - cam.eye[0], cam.target[2] - cam.eye[2]];
+            const d = Math.hypot(dx, dz);
+            // ten blocks past the player along the view there is still land
+            const [ax, az] = [p.x + (dx / d) * 10, p.z + (dz / d) * 10];
+            expect(ax > 0 && az > 0 && ax < 64 && az < 64, `${x},${z} yaw ${yaw} seed ${seed} ${JSON.stringify(how)}: ${ax},${az}`).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
   it("does not fade a player at the edge of the region with that edge", () => {
     const at = (x: number, z: number) => chaseCam(s, bot(x, z, 130)).edgeFade;
     expect(at(32, 32)).toBe(14);
@@ -504,7 +522,7 @@ describe("the camera", () => {
     expect(frame.indexOf("this.trackFlights(now, f);")).toBeLessThan(frame.indexOf("if (this.gl.busy(now)) return false;"));
     // a still view whose scene put a rebuild off (REBUILD_MIN_MS) is not yet the picture of its world
     expect(frame).toContain("if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;");
-    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS\) \{\s+this\.owed = true;\s+return cur\.scene;/);
+    expect(stage).toMatch(/if \(same\) return cur\.scene;\s+if \(!t\.answering && now - cur\.builtAt < REBUILD_MIN_MS && cur\.follows === follows\) \{\s+this\.owed = true;\s+return cur\.scene;/);
   });
 
   it("a tile's socket remembers changed columns by what changed, forgets them with their grid, and counts bots only", () => {

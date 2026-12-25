@@ -189,6 +189,19 @@ function edgeFadeAt(s: McScene, x: number, z: number): number {
   return Math.max(2, Math.min(EDGE_FADE, Math.min(x, z, s.w - x, s.h - z) - 4));
 }
 
+/** With the region's edge nearer than this ahead of a player, the camera looks past it into the world instead. */
+const EDGE_NEAR = 24;
+
+/** The way (dx, dz), a length of one, turned towards the middle of the region the nearer the edge is that way from (x, z). */
+function inward(s: McScene, x: number, z: number, dx: number, dz: number): [number, number] {
+  const ahead = Math.min(dx > 0 ? (s.w - x) / dx : dx < 0 ? -x / dx : Infinity, dz > 0 ? (s.h - z) / dz : dz < 0 ? -z / dz : Infinity);
+  if (ahead >= EDGE_NEAR) return [dx, dz];
+  const to = Math.atan2(s.h / 2 - z, s.w / 2 - x);
+  const at = Math.atan2(dz, dx);
+  const turn = Math.atan2(Math.sin(to - at), Math.cos(to - at)) * Math.min(1, 2 - (2 * Math.max(0, ahead)) / EDGE_NEAR);
+  return [Math.cos(at + turn), Math.sin(at + turn)];
+}
+
 /** Behind and above a player, looking past it at what it faces. */
 export function chaseCam(s: McScene, p: { x: number; y: number; z: number; yaw: number }, o: { back?: number; up?: number; side?: number } = {}): McCamera {
   const fx = -Math.sin(p.yaw);
@@ -299,7 +312,11 @@ export function shotOf(inp: ShotInput): McShot {
   const pick = cut + inp.seed;
   const turn = hash2(cut, inp.seed) * Math.PI * 2;
   const shown = inp.players.filter((p) => showsAbove(s, p));
-  const near = (p: ScenePlayer, side: number): McShot => ({ kind: "chase", cam: chaseCam(s, p, wooded(s, p) ? { back: 6, up: 2.6, side: side * 0.7 } : { side }), figScale: 1, follows: p.name });
+  const near = (p: ScenePlayer, side: number): McShot => {
+    const [fx, fz] = inward(s, p.x, p.z, -Math.sin(p.yaw), Math.cos(p.yaw));
+    const cam = chaseCam(s, { ...p, yaw: Math.atan2(-fx, fz) }, wooded(s, p) ? { back: 6, up: 2.6, side: side * 0.7 } : { side });
+    return { kind: "chase", cam, figScale: 1, follows: p.name };
+  };
   if (inp.still && shown.length > 0) {
     const own = shown.filter((p) => !p.driven);
     return near(shown.find((p) => p.name === inp.keep) ?? (own.length > 0 ? own : shown)[pick % (own.length || shown.length)]!, 2.5);
@@ -309,7 +326,8 @@ export function shotOf(inp: ShotInput): McShot {
   const site = (p: { x: number; z: number }, r: number): McShot => ({ kind: "orbit", cam: orbitCam(s, p, { az: turn + u, r, up: r * 0.55, look: -2 }), figScale: 1.15, follows: null });
   const round = (p: ScenePlayer): McShot => {
     const [r, up] = wooded(s, p) ? [7 + (pick % 3), 3] : [9 + (pick % 3) * 3, 3.5 + (pick % 3)];
-    return { kind: "orbit", cam: orbitCam(s, p, { az: turn + u, r, up, look: 1.5 }), figScale: 1, follows: p.name };
+    const [lx, lz] = inward(s, p.x, p.z, -Math.cos(turn + u), -Math.sin(turn + u));
+    return { kind: "orbit", cam: orbitCam(s, p, { az: Math.atan2(-lz, -lx), r, up, look: 1.5 }), figScale: 1, follows: p.name };
   };
   const cue = inp.cue ?? null;
   const recent = cue !== null && cue >= 0 && cue < s.w * s.h ? siteOf(cue) : null;
