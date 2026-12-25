@@ -2087,6 +2087,48 @@ transaction commit: the snapshot's staged copy of the previous snapshot (before 
 the snapshot's disk (while the VM is paused), or the clone's disk (during the wake). One ring
 at 2 players loses the ball to one such stall.
 
+### Measured: a shorter cycle (2026-12-25)
+
+c8gd.metal-24xl (96 vCPU), `uname -r` 7.0.0-1018-aws, the store btrfs on a RAID0 of the box's three instance NVMe
+disks, sleeping players' memory in a tmpfs. One player at a time, 180 cycles in each arm, the arms taking turns in one
+session that began with the 1 minute load at 0.86 (`potatobench.py cycles`). "Before" is the build this work started from,
+"saves" has the changes to the sleep, and "all" also those to the network and to the sweep. Each cell is p50 / p99, in
+ms.
+
+| stage | before | saves | all |
+|---|---|---|---|
+| sleep: `fcvm snapshot create --stop`, less its wait for the VM to end | 155.9 / 165.7 | 31.6 / 40.2 | 30.9 / 37.9 |
+| of which: the guest closes its network gate | 32.3 / 34.9 | 11.7 / 12.5 | 11.5 / 12.4 |
+| of which: save of the VMM's state and the memory | 102.2 / 104.9 | 6.7 / 10.4 | 6.5 / 8.0 |
+| of which: the disk | 5.4 / 9.6 | 5.0 / 8.9 | 4.9 / 8.7 |
+| of which: publish | 3.0 / 6.3 | 2.7 / 5.7 | 2.7 / 5.5 |
+| teardown, until the VM's fcvm has exited | 86.0 / 100.8 | 52.2 / 69.2 | 11.9 / 13.6 |
+| of which: the VM's processes | 47.2 / 50.3 | 10.4 / 11.8 | 10.2 / 12.2 |
+| of which: its network | 37.0 / 51.8 | 39.7 / 56.4 | 0.4 / 0.4 |
+| wake: `fcvm snapshot run` to the ball port accepting | 71.8 / 118.5 | 63.3 / 115.4 | 53.9 / 56.4 |
+| of which: routed network setup | 22.9 / 72.1 | 22.1 / 72.2 | 9.2 / 12.6 |
+| of which: guest restore until fc-agent acknowledges | 31.9 / 36.6 | 30.6 / 34.4 | 26.3 / 32.9 |
+| whole cycle, ball in to awake again | 324.3 / 372.1 | 152.7 / 217.2 | 98.3 / 106.5 |
+| CPU time of the host for the cycle, less its idle use | 356.0 / 569.8 | 228.1 / 410.5 | 184.9 / 301.6 |
+
+- **The memory save** wrote 256 MiB; it writes the pages the player changed, over the file it was woken from ("Only the
+  changed pages are saved", below).
+- **The guest's gate** took ten iptables processes and a second read of every file the restore path uses. It takes one
+  `iptables-restore` per address family, and reads a file again only when it changed.
+- **The processes' end** freed the memory file the player was woken from, 256 MiB of a tmpfs that nothing but the VMM still
+  held once the sleep had replaced it. The file is now kept and written over. (In the build before, a first sleep, whose
+  parent is the snapshot all players share, ended in 21 ms where later ones took 47.)
+- **The network's removal** waited for the kernel to unregister a veth (two `rcu_barrier` calls, no CPU). The kernel now
+  does that after fcvm has exited, when it destroys the namespace. The CPU row counts it: the whole host's time per cycle
+  went down with the wall time, so the work is less and not only later.
+- **The network's setup** ran 13 processes one after another, and runs three.
+- **The wake's tail** was one start a second that sweeps the records of killed fcvm processes. It held 256 directories
+  open at once, the kernel enlarged its descriptor table three times, and each time waited for a grace period: 45 ms. It
+  now holds one or two.
+- **`favordynmods`**, the cgroup mount option that makes a move between cgroups cheap, is not needed. Two
+  sessions of the build before the sweep's change, one with the option and one without, had a whole cycle of 98.4 and
+  98.0 ms p50 (350.7 and 351.3 for the build this started from).
+
 ### Measured: 96 players on one host
 
 The same host, 96 players booted at 8 at a time, then all put to sleep, then woken one at a
