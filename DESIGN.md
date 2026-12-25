@@ -1195,13 +1195,16 @@ to the address.
 1. Stop TCP proxy relays and wait for them, which closes their listeners and ends their connections (in-process, no external PIDs)
 2. Remove ip6tables MASQUERADE rule (scoped to vm_ipv6/128), when there is one
 3. Remove proxy NDP entry
-4. Delete the veth pair, which takes the VM's host route and the peer with it
-5. Delete the namespace's name
+4. Destroy every TCP socket in the namespace. Only this VM uses it. A connection whose guest is dead otherwise repeats
+   its FIN for about 100 s, and the kernel keeps the namespace that long
+5. Delete the veth pair, which takes the VM's host route and the peer with it
+6. Delete the namespace's name
 
 Deleting a veth waits 25 to 40 ms for the kernel (two `rcu_barrier` calls). `fcvm snapshot run` exits after its last
-VM, so there step 4 removes only the route: the peer is in the namespace, and the kernel destroys the pair with the
+VM, so there step 5 removes only the route: the peer is in the namespace, and the kernel destroys the pair with the
 namespace once its last process is gone. In both cases nothing on the host names the address when its lease is given
-back. Steps 2 to 5 run beside the wait for the VMM's exit.
+back. Steps 2 to 6 run beside the wait for the VMM's exit. When step 4 fails, or the VMM is still there after that
+wait, the pair is deleted.
 
 **Characteristics**:
 - Requires root and global IPv6 on host
@@ -1943,9 +1946,13 @@ fcvm snapshot create --pid <p7 pid> --tag p7 --stop --memory-dir /dev/shm/x --co
 Firecracker saves the VM's state alone, and fcvm writes the VM's own pages over the file. A private file
 mapping has a page of its own for each page the VM wrote, so those are the pages `/proc/PID/pagemap` shows as
 present or swapped and not of the file. The VM is paused and never resumes, and the pages are looked up after the
-state is saved, since saving a device can write to guest memory. The parent is marked `memory.consumed` before the
-first byte of its file changes, and the file gets a new name. From then on every restore, serve and export of the
-parent is refused, also when the create is killed half way.
+state is saved, since saving a device can write to guest memory. The pages are written last, after the disk is copied
+and everything else of the new snapshot is in place, so a create that fails before then leaves the parent whole. The
+parent is marked `memory.consumed` before the first byte of its file changes, and the file gets a new name. From then
+on every restore, serve and export of the parent is refused, also when the create is killed half way.
+
+Whether anything else reads the file is known from the shared lock (`flock`) that a restore's VMM and a memory server
+hold on it. A restore or a serve that cannot take that lock fails.
 
 Where the file cannot be taken over, the create writes a whole new file, leaves the parent as it was and logs the
 reason: the parent's file is not in DIR (a VM's first sleep, whose parent is the snapshot all of them are made from),
