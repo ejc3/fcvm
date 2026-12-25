@@ -3363,13 +3363,17 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   tile still holds, and takes over with a new header and a keyframe once the old composite
   has sent its slots before `from_frame`, without waiting for late tiles, and ended. The
   old composite has 1 s for that, then 250 ms once cancelled; nothing it encodes later is
-  sent. The new composite's output is held meanwhile, 60 slots at most: past that it starts
-  at its next keyframe. Until the new layout takes over viewers hold the old composite's
-  last frame. No frame mixes the two generations. A layout of the same generation (a tile's
-  URL changed) replaces the old one at once. If the new layout's pipeline stops before it
-  takes over (its encoder failed), the old layout keeps composing past `from_frame`; a
-  publishing pipeline that stops is started again after 1 s, doubling to 30 s. A viewer
-  that falls behind the stream starts again from the newest keyframe.
+  sent. The new composite's output is held meanwhile, for as many slots as that takes (60
+  at a 500 ms wait, 58 at 150). Past that, which takes an aggregator that has stalled, it
+  is dropped up to its next keyframe: viewers hold the old composite's last frame until
+  that keyframe has been encoded, then the picture jumps ahead, by 2 s if the first
+  keyframe alone was dropped. Across a new header `t` may repeat once or jump. Until the
+  new layout takes over viewers hold the old composite's last frame. No frame mixes the two
+  generations. A layout of the same generation (a tile's URL changed) replaces the old one
+  at once. If the new layout's pipeline stops before it takes over (its encoder failed),
+  the old layout keeps composing past `from_frame`; a publishing pipeline that stops is
+  started again after 1 s, doubling to 30 s. A viewer that falls behind the stream starts
+  again from the newest keyframe.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
   the fcvm half of a 1920 x 1080 image is 960 x 1080. `?h=` is accepted and ignored. A
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than

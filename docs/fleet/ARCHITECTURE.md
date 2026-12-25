@@ -733,13 +733,13 @@ slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
 wait).
 
-A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes
-over, and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot
-and the longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every
-tile at its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming
-composite keeps at most 17 decoded frames a tile until it is ready, then composes as any other
-and holds its encoded output, 60 slots at most. The peak resident memory with re-tiles was 353
-to 449 MiB on 4 CPUs and 184 to 187 on 8.
+A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes over,
+and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot and the
+longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every tile at
+its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming composite keeps at
+most 17 decoded frames a tile until it is ready, then composes as any other and holds its
+encoded output, at most the 60 slots a swap can take at this wait. The peak resident memory with
+re-tiles was 353 to 449 MiB on 4 CPUs and 184 to 187 on 8.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,
