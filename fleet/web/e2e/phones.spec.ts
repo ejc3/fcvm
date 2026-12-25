@@ -368,6 +368,18 @@ test("a phone taken over is given back from the top of its panel, in view howeve
   await expect(page.getByTestId("phone-back")).toBeFocused();
 });
 
+test("a claim that ends by itself, with one of the phone's buttons focused, leaves the focus in the panel", async ({ page }) => {
+  await openPhones(page);
+  await page.getByTestId("phone-hit-phone:3").click();
+  await page.getByTestId("phone-take").click();
+  await page.getByTestId("phone-action-open_browser").focus();
+  await expect(page.getByTestId("phone-action-open_browser")).toBeFocused();
+  const claim = (await mockPhones()).tiles[2]!.borrowed!.session;
+  await page.evaluate((c) => void window.__phones!.client.act("release_phone", { claim: c }), claim);
+  await expect(page.getByTestId("phone-give-back")).toHaveCount(0);
+  await expect(page.getByTestId("phone-back")).toBeFocused();
+});
+
 test("Open nvidia.com and Robot Park reach the phone taken over, in order, as their own actions", async ({ page }) => {
   await openPhones(page);
   await page.getByTestId("phone-hit-phone:3").click();
