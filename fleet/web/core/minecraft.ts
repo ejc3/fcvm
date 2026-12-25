@@ -2,9 +2,10 @@
 // tile's view socket (PROTOCOL.md, "Minecraft tile"), and the take-over panel of the one server
 // this viewer holds. Pure: the page measures the stage, passes the time in, feeds the view
 // sockets' messages through the parsers below and draws what comes back: in 3D where the browser
-// has WebGL2 (minecraft3d.ts), else as a flat map. The colours are ours: one flat colour per
-// material. No texture, sound or other asset of the game.
+// has WebGL2 (minecraft3d.ts), else as a flat map. The colours and the textures
+// (minecraft-textures.ts) are ours: no texture, sound or other asset of the game.
 
+import { decodeBlocks, decodeColumn, recode, sameBlocks, type BlockTable, type Runs } from "./minecraft-blocks.ts";
 import { landingView, type LandingView } from "./landing.ts";
 import type { Box } from "./layout.ts";
 import * as fmt from "./format.ts";
@@ -67,7 +68,7 @@ export const MATERIALS = [
   "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
 ] as const;
 
-/** One flat colour per material, in the order of `MATERIALS`: our own choice, read from no game file. */
+/** One colour per material for the flat maps, in the order of `MATERIALS`: our own choice, read from no game file. */
 export const MATERIAL_COLORS: readonly string[] = [
   "#1b2027", // unknown
   "#3a6fd0", // water
@@ -119,6 +120,14 @@ export const MATERIAL_COLORS: readonly string[] = [
   "#1c1c21", // black
 ];
 
+/**
+ * The blocks the 3D view draws apart from the materials, named as a tile names them (`EXTRA` in
+ * fleet/minecraft/src/blocks.rs): a fence is not a cube, and two kinds of tree stand side by side.
+ */
+export const EXTRA_BLOCKS = ["birch_log", "spruce_log", "birch_leaves", "spruce_leaves", "birch_planks", "spruce_planks", "stone_bricks", "bookshelf", "workbench", "furnace", "chest", "fence", "door", "pane", "torch"] as const;
+/** Every block the 3D view draws. A block's code is its place here plus one; code 0 is air. */
+export const BLOCKS = [...MATERIALS, ...EXTRA_BLOCKS] as const;
+
 /** The page behind the tiles, and a column the tile has not read yet. */
 export const MC_BACKGROUND = "#06080b";
 export const MC_UNKNOWN = "#11151a";
@@ -156,6 +165,17 @@ export function remapOf(materials: readonly string[]): Uint8Array {
   return out;
 }
 
+/** Our block code for each of the tile's, by the names in its hello's `blocks`; a block we do not know is drawn as unknown, and air is air. */
+export function blockCodes(names: readonly string[]): Uint8Array {
+  const out = new Uint8Array(256).fill(1 + BLOCKS.indexOf("unknown"));
+  out[0] = 0;
+  names.slice(0, 255).forEach((name, i) => {
+    const k = BLOCKS.indexOf(name as (typeof BLOCKS)[number]);
+    if (k >= 0) out[i + 1] = k + 1;
+  });
+  return out;
+}
+
 // ---- the view socket ------------------------------------------------------------------------
 
 /**
@@ -187,9 +207,9 @@ export interface McPlayer {
 }
 
 export type ViewMsg =
-  | { type: "hello"; tile: string; generation: number; viewer: string | null; materials: string[]; bots: number; bot_names: string[]; driver: string | null; actions: boolean }
-  | { type: "map"; seq: number; region: McRegion; cells: Uint8Array; ground?: Uint8Array | null }
-  | { type: "delta"; seq: number; cells: [number, number, number][]; ground?: [number, number, number][] }
+  | { type: "hello"; tile: string; generation: number; viewer: string | null; materials: string[]; bots: number; bot_names: string[]; driver: string | null; actions: boolean; blocks: string[] | null }
+  | { type: "map"; seq: number; region: McRegion; cells: Uint8Array; ground?: Uint8Array | null; blocks?: BlockTable | null; blocksError?: string }
+  | { type: "delta"; seq: number; cells: [number, number, number][]; ground?: [number, number, number][]; blocks?: [number, Runs][] }
   | { type: "status"; t: number; tps: number | null; players: McPlayer[]; drive: { seq: number; moved_at: number } | null; day_time: number | null }
   | { type: "drive_ack"; seq: number; ok: boolean; at: number | null; reason: string | null }
   | { type: "action"; seq: number; action: DriveAction; result: string };
@@ -222,9 +242,9 @@ const B64_INDEX = (() => {
 })();
 
 /** Standard base64 (padding optional) to bytes; anything else is a protocol error. */
-export function decodeBase64(text: string): Uint8Array {
+export function decodeBase64(text: string, what = "map.cells"): Uint8Array {
   const clean = text.replace(/=+$/, "");
-  if (clean.length % 4 === 1) throw new ProtocolError("map.cells is not base64");
+  if (clean.length % 4 === 1) throw new ProtocolError(`${what} is not base64`);
   const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
   let acc = 0;
   let bits = 0;
@@ -232,7 +252,7 @@ export function decodeBase64(text: string): Uint8Array {
   for (let i = 0; i < clean.length; i++) {
     const c = clean.charCodeAt(i);
     const v = c < 128 ? B64_INDEX[c]! : -1;
-    if (v < 0) throw new ProtocolError("map.cells is not base64");
+    if (v < 0) throw new ProtocolError(`${what} is not base64`);
     acc = (acc << 6) | v;
     bits += 6;
     if (bits >= 8) {
@@ -279,6 +299,8 @@ export function parseViewMsg(text: string): ViewMsg | null {
         bot_names: names,
         driver: sOrNull(v, "driver", w),
         actions: v["actions"] === true,
+        // Optional: the names its blocks' codes stand for, on a socket that asked for blocks.
+        blocks: Array.isArray(v["blocks"]) ? v["blocks"].map(String) : null,
       };
     }
     case "map": {
@@ -294,7 +316,14 @@ export function parseViewMsg(text: string): ViewMsg | null {
       // Optional: the block under each column's leaves, plant or water, in the cells' layout.
       const ground = typeof v["ground"] === "string" ? decodeBase64(v["ground"]) : null;
       if (ground !== null && ground.length !== cells.length) throw new ProtocolError(`map.ground holds ${ground.length} bytes, not ${cells.length}`);
-      return { type: "map", seq: n(v, "seq", w), region, cells, ground };
+      const map = { type: "map" as const, seq: n(v, "seq", w), region, cells, ground };
+      if (typeof v["blocks"] !== "string") return map;
+      // Blocks this page cannot read leave it what the cells say: a world, drawn from its top blocks.
+      try {
+        return { ...map, blocks: decodeBlocks(decodeBase64(v["blocks"], "map.blocks"), region.w * region.h) };
+      } catch (e) {
+        return { ...map, blocksError: (e as Error).message };
+      }
     }
     case "delta": {
       const w = "delta";
@@ -305,8 +334,16 @@ export function parseViewMsg(text: string): ViewMsg | null {
           }
           return c as [number, number, number];
         });
-      const cells = triples("cells");
-      return v["ground"] === undefined || v["ground"] === null ? { type: "delta", seq: n(v, "seq", w), cells } : { type: "delta", seq: n(v, "seq", w), cells, ground: triples("ground") };
+      const has = (k: string) => v[k] !== undefined && v[k] !== null;
+      const blocks = () =>
+        list(v, "blocks", w).map((c, i) => {
+          try {
+            return decodeColumn(c, MC_MAX_COLUMNS);
+          } catch (e) {
+            throw new ProtocolError(`delta.blocks[${i}] ${(e as Error).message}`);
+          }
+        });
+      return { type: "delta", seq: n(v, "seq", w), cells: triples("cells"), ...(has("ground") ? { ground: triples("ground") } : {}), ...(has("blocks") ? { blocks: blocks() } : {}) };
     }
     case "status": {
       const w = "status";
@@ -347,6 +384,11 @@ export function viewFirstMessage(s: ClientState): string | null {
   return null;
 }
 
+/** A view socket's first message that also asks for the columns' blocks: for the 3D view, whose maps are the larger for it. */
+export function askForBlocks(first: string): string {
+  return JSON.stringify({ ...(JSON.parse(first) as object), blocks: true });
+}
+
 // ---- the world a tile draws ---------------------------------------------------------------
 
 /** A tile's columns as its view socket last described them: two bytes each, material and height. */
@@ -356,6 +398,8 @@ export interface McWorld {
   seq: number;
   /** The ground under each column, in the cells' layout, when the tile sends it. */
   ground?: Uint8Array | null;
+  /** Each column's blocks from its top block down, in this page's codes, when the tile sends them; `codes` turns the tile's into them. */
+  blocks?: { runs: Runs[]; codes: Uint8Array } | null;
 }
 
 /**
@@ -370,14 +414,21 @@ export function sameGrid(a: McWorld, remapA: Uint8Array | null, b: McWorld, rema
   return remapA.length === remapB.length && remapA.every((v, i) => v === remapB[i]);
 }
 
-/** The world after a `map`: the whole grid, replaced. */
-export function worldFromMap(m: Extract<ViewMsg, { type: "map" }>): McWorld {
-  return { region: { ...m.region }, cells: m.cells.slice(), seq: m.seq, ground: m.ground?.slice() ?? null };
+/** The world after a `map`: the whole grid, replaced. Its blocks are kept when `codes` (blockCodes) says what the tile's codes stand for. */
+export function worldFromMap(m: Extract<ViewMsg, { type: "map" }>, codes: Uint8Array | null = null): McWorld {
+  const table = codes === null || !m.blocks ? null : m.blocks.table.map((runs) => recode(runs, codes));
+  return {
+    region: { ...m.region },
+    cells: m.cells.slice(),
+    seq: m.seq,
+    ground: m.ground?.slice() ?? null,
+    blocks: table === null ? null : { runs: Array.from(m.blocks!.of, (k) => table[k]!), codes: codes! },
+  };
 }
 
 /**
- * Apply a `delta` in place; returns how many columns changed (their top block, or the ground of a
- * world that holds one). A delta before any map, or older than what the world holds, changes
+ * Apply a `delta` in place; returns how many changes it made (a column's top block, or the ground or
+ * the blocks of a world that holds them), and puts in `columns` those that look different. A delta before any map, or older than what the world holds, changes
  * nothing; an index outside the grid is skipped.
  */
 export function applyDelta(world: McWorld | null, d: Extract<ViewMsg, { type: "delta" }>, columns?: Set<number>): number {
@@ -385,6 +436,19 @@ export function applyDelta(world: McWorld | null, d: Extract<ViewMsg, { type: "d
   world.seq = d.seq;
   const len = world.region.w * world.region.h;
   let changed = 0;
+  const b = world.blocks ?? null;
+  // a column sent with its blocks is compared before its top block is replaced
+  if (b !== null) {
+    const tops = new Map(d.cells.map(([i, , h]) => [i, h & 255]));
+    for (const [i, sent] of d.blocks ?? []) {
+      if (i >= len) continue;
+      const runs = recode(sent, b.codes);
+      const h = world.cells[i * 2 + 1]!;
+      if (!sameBlocks(b.runs[i]!, h, runs, tops.get(i) ?? h)) columns?.add(i);
+      b.runs[i] = runs;
+      changed++;
+    }
+  }
   for (const [i, m, h] of d.cells) {
     if (i >= len) continue;
     if (world.cells[i * 2] !== (m & 255) || world.cells[i * 2 + 1] !== (h & 255)) {

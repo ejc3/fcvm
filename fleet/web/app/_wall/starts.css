@@ -465,6 +465,12 @@
   transform: scale(1.08);
 }
 
+.starts-swatch:disabled {
+  opacity: 0.35;
+  cursor: default;
+  transform: none;
+}
+
 .starts-swatch[aria-pressed="true"] {
   border-color: #ffffff;
   transform: scale(1.1);
@@ -495,7 +501,7 @@
   accent-color: var(--fcvm, #7cc4ff);
 }
 
-/* ---- Persistent Right Rail (Activity Waterfall / Pinned Receipt Inspector) ---- */
+/* ---- Persistent Right Rail (Activity Waterfall / Receipt Inspector) ---- */
 
 .starts-rail {
   background: var(--panel, #13161b);
@@ -615,7 +621,7 @@
 .starts-wf-pong { background: #fad744; min-width: 2px; }
 .starts-wf-gone { background: #3fe09d; }
 
-/* ---- Pinned Receipt Inspector ---- */
+/* ---- Receipt Inspector ---- */
 
 .starts-inspector {
   display: flex;

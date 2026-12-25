@@ -102,7 +102,7 @@ uint32_t H264Encoder::rate_bps(int q, int w, int h, int fps) {
 
 int H264Encoder::preset(int q) { return q == kQualityHi ? 4 : 6; }
 
-bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int fps, int q, std::string* err) {
+bool H264Encoder::open(void* cu_ctx, void* nv12, size_t pitch, int w, int h, int fps, StreamQuality q, std::string* err) {
   if (!load(err)) return false;
   w_ = w; h_ = h; pitch_ = pitch;
   NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op;

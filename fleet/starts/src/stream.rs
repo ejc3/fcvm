@@ -53,6 +53,9 @@ pub const STREAM_FLAG_AUDIO_SYNC: u8 = 1 << 1;
 pub const STREAM_FLAG_RAM_DISK: u8 = 1 << 2;
 /// Set when the feed is driven by a synthetic/simulated backend rather than live Firecracker KVM VMs.
 pub const STREAM_FLAG_SIMULATED: u8 = 1 << 3;
+/// Set only in the keyframe of a socket that found nobody else connected, for which the host put
+/// the board back to its default.
+pub const STREAM_FLAG_RESET: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmRecord {
@@ -123,6 +126,9 @@ impl VmRecord {
         })
     }
 }
+
+/// `LineageSummary::flags`: a viewer chose the card's colour, and its lineage is keeping it.
+pub const LINEAGE_FLAG_VIEWER_COLOR: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineageSummary {

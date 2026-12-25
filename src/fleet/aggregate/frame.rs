@@ -53,6 +53,8 @@ pub struct Frame {
 }
 
 pub const FCVF_HEADER: usize = 22;
+/// A bit of the flags byte that an aggregator sets on a picture with a tile drawn black.
+pub const FLAG_HOLED: u8 = 0x02;
 
 impl Frame {
     pub fn parse(b: &[u8]) -> Result<Frame> {

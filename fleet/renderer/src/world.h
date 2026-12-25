@@ -55,14 +55,11 @@ HD float fbm(V2 p, int oct, const V4* tab) {
 }
 
 // Large-scale terrain fields: where land is, where mountains rise, and the
-// domain warp. They vary over tens of kilometres, so the GPU reads them from a
-// baked texture (MACRO_*) and the host evaluates them directly.
+// domain warp. They vary over tens of kilometres.
 struct Macro {
   float land, massif;
   V2 w;
 };
-#define MACRO_N 2048
-#define MACRO_KM 1024.0f  // the baked square spans [-512, 512) km in x and z
 
 HD Macro macro_direct(V2 pw, const V4* tab) {
   Macro m;

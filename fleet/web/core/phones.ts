@@ -442,6 +442,7 @@ export function directPlan(inp: DirectPlanInput): DrawPlan {
     darkFadeMs: inp.reducedMotion ? REDUCED_MOTION_DARK_FADE_MS : 0,
     suspended: s.ui.suspended,
     posterFull: false,
+    posterFixed: false,
     gen: 0,
     atT: 0,
   };
@@ -874,6 +875,7 @@ export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
   darkFadeMs: 0,
   suspended: s.ui.suspended,
   posterFull: false,
+  posterFixed: false,
   gen: 0,
   atT: 0,
 });

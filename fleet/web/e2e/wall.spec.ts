@@ -997,7 +997,7 @@ test("a resize that moves the tiles to q=mid reopens their streams at q=mid, all
   await expect.poll(() => page.evaluate(() => window.__fleet!.client.bench?.tilesSynced ?? 0), { timeout: 30_000 }).toBeGreaterThanOrEqual(15);
 });
 
-test("a coordinator with no poster yet shows no broken image", async ({ page }) => {
+test("a coordinator with no poster yet shows the video's first frame, and no broken image", async ({ page }) => {
   // After a coordinator restart /poster.jpg answers 404 until a scene is captured.
   await admin("/mock/fault", { renderers_silent: true, no_poster: true });
   try {
@@ -1006,7 +1006,9 @@ test("a coordinator with no poster yet shows no broken image", async ({ page }) 
     await expect.poll(() =>
       page.evaluate(() => [...document.querySelectorAll("img")].filter((i) => i.complete && i.naturalWidth === 0 && i.getAttribute("src")).map((i) => `${i.className}|${i.getAttribute("src")}`)),
     ).toEqual([]);
-    await expect(page.getByTestId("poster")).toHaveCount(0);
+    await expect(page.getByTestId("poster")).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    // The canvas draws it too, so a region without a frame is not black once another has one.
+    await expect.poll(() => page.evaluate(() => window.__fleet!.client.painted)).toBe(true);
   } finally {
     await admin("/mock/fault", { renderers_silent: false, no_poster: false });
   }
@@ -2048,6 +2050,99 @@ test("with less motion asked for, the poster stays and a button plays the record
     await wakeUp(page);
   }
 });
+
+test("asleep, the still under the video is its first frame, with or without a coordinator poster; awake it is the coordinator's again", async ({ page }) => {
+  await openWall(page, 15);
+  const still = page.getByTestId("poster");
+  const width = () => still.evaluate((el) => (el as HTMLImageElement).naturalWidth);
+  const stills: Promise<Record<string, string>>[] = []; // what each fetch of the still was sent with
+  page.on("request", (r) => {
+    if (r.url().endsWith("/media/wall-reel-poster.jpg")) stills.push(r.allHeaders());
+  });
+  await admin("/mock/fault", { no_poster: true });
+  try {
+    await sleepNow();
+    await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    await expect.poll(width).toBe(1280);
+    await expect(page.getByTestId("reel")).toHaveAttribute("data-state", "playing", { timeout: 15_000 });
+    const past = (await Promise.all(stills)).filter((h) => /no-cache|no-store/.test(`${h["cache-control"]} ${h["pragma"]}`));
+    expect(past, "fetches of the still that skip the browser's cache").toEqual([]);
+    // A page that arrives at a sleeping fleet with no coordinator poster draws the frame too.
+    await page.reload();
+    await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    await expect.poll(width).toBe(1280);
+    await expect.poll(() => page.evaluate(() => window.__fleet!.client.painted)).toBe(true);
+  } finally {
+    await admin("/mock/fault", { no_poster: false });
+    await wakeUp(page);
+  }
+  await expect(still).toHaveAttribute("src", /\/poster\.jpg$/);
+});
+
+test("before the fleet's state arrives, a missing coordinator poster gives way to the video's first frame", { tag: "@engines" }, async ({ page }) => {
+  await admin("/mock/fault", { no_poster: true });
+  try {
+    // The coordinator's socket opens and never says anything.
+    await page.routeWebSocket(/\/live/, () => {});
+    await page.goto("/");
+    const still = page.getByTestId("poster");
+    await expect(still).toHaveAttribute("src", /\/media\/wall-reel-poster\.jpg$/);
+    await expect.poll(() => still.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBe(1280);
+  } finally {
+    await admin("/mock/fault", { no_poster: false });
+  }
+});
+
+test("a rendered video is badged pre-rendered, and plays the tier for the picture's size", { tag: "@engines" }, async ({ page }) => {
+  const at = Date.UTC(2026, 11, 24, 12, 0);
+  const mp4 = { src: "wall-reel.mp4", type: 'video/mp4; codecs="avc1.42c01f"' };
+  const webm = { src: "wall-reel.webm", type: 'video/webm; codecs="vp09.00.31.08"' };
+  const tier = (height: number, files: (typeof mp4)[]) => ({ height, bps: 1_000_000, files });
+  await page.route("**/media/wall-reel.json", (route) =>
+    route.fulfill({
+      headers: { "access-control-allow-origin": "*" },
+      json: { kind: "rendered", recorded_at: at, duration_s: 4, measured: null, poster: "wall-reel-poster.jpg", tiers: [tier(360, [webm]), tier(2160, [mp4, webm]), tier(4320, [mp4])] },
+    }),
+  );
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await openWall(page, 15);
+  await sleepNow();
+  try {
+    await expect(page.getByTestId("reel-play")).toHaveText("Play the video");
+    const sources = await page.getByTestId("reel-video").locator("source").evaluateAll((els) => els.map((el) => el.getAttribute("src")!.split("/").at(-1)));
+    expect(sources).toEqual([mp4.src, webm.src]);
+    await page.getByTestId("reel-play").click();
+    await expect(page.getByTestId("reel")).toHaveAttribute("data-state", "playing", { timeout: 15_000 });
+    await expect(page.getByTestId("reel-badge")).toHaveText(`◉ PRE-RENDERED · ${utcDate(at)}`);
+  } finally {
+    await wakeUp(page);
+  }
+});
+
+for (const size of [{ width: 390, height: 844 }, { width: 800, height: 600 }]) {
+  test(`asleep at ${size.width}x${size.height}, the badge and the FCVM and EC2 tags do not cover each other`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await openWall(page, 15);
+    await sleepNow();
+    try {
+      await expect(page.getByTestId("reel-badge")).toBeVisible({ timeout: 15_000 });
+      // Each pair that intersects, read in one frame once the layout has both.
+      const covered = () =>
+        page.evaluate(() => {
+          const box = (id: string) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
+          const badge = document.querySelector('[data-testid="reel-badge"] .mark')!.getBoundingClientRect();
+          return ["side-fcvm", "side-ec2"].filter((id) => {
+            const t = box(id);
+            if (!t) return true;
+            return badge.left < t.right && t.left < badge.right && badge.top < t.bottom && t.top < badge.bottom;
+          });
+        });
+      await expect.poll(covered).toEqual([]);
+    } finally {
+      await wakeUp(page);
+    }
+  });
+}
 
 test("a missing recording leaves the poster, with nothing broken on top", async ({ page }) => {
   await admin("/mock/media", { missing: true });

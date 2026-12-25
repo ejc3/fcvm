@@ -19,6 +19,7 @@ import {
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { boxOf, sameBox, useMedia, useTabVisibility } from "./hooks.ts";
@@ -66,16 +67,19 @@ function Caption({ c, onTake }: { c: WindowCard; onTake: () => void }) {
 function Sheet({ panel, narrow, top, onGiveBack, onAction }: { panel: WindowsPanel; narrow: boolean; top: number; onGiveBack: () => void; onAction: (action: string, claim: string) => void }) {
   return (
     <aside className={`win-sheet${narrow ? " narrow" : ""}`} role="dialog" aria-labelledby="win-sheet-title" data-testid="win-panel" style={top > 0 ? { top } : undefined}>
+      <div className="win-sheet-head">
+        <span className="total" data-testid="win-countdown">
+          {panel.countdown}
+        </span>
+        <button type="button" className="btn" onClick={onGiveBack} data-testid="win-give-back">
+          {panel.giveBack}
+        </button>
+      </div>
       <div className="win-sheet-body">
         <section className="card">
-          <div className="head">
-            <h2 id="win-sheet-title" data-testid="win-panel-title">
-              {panel.title}
-            </h2>
-            <span className="total" data-testid="win-countdown">
-              {panel.countdown}
-            </span>
-          </div>
+          <h2 id="win-sheet-title" data-testid="win-panel-title">
+            {panel.title}
+          </h2>
           <p className="note" data-testid="win-panel-note">
             {panel.note}
           </p>
@@ -86,9 +90,6 @@ function Sheet({ panel, narrow, top, onGiveBack, onAction }: { panel: WindowsPan
               </button>
             ))}
           </div>
-          <button type="button" className="btn" style={{ justifyContent: "center" }} onClick={onGiveBack} data-testid="win-give-back">
-            {panel.giveBack}
-          </button>
         </section>
       </div>
     </aside>
@@ -215,6 +216,7 @@ export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: 
             </button>
           </div>
         </header>
+        <MachineLine client={client} mode="windows" />
         {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
         {view.banner ? (
           <p className="win-banner" role="status" data-testid="win-banner">

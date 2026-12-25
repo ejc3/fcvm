@@ -95,27 +95,33 @@ inline double samples_for(double b, double px) {
   return px / st * spp;
 }
 
-// The largest budget whose frame draws no more than `fit` samples on `px` drawn
-// pixels (samples_for). A frame's samples are a step function of its budget:
+// What those samples cost to trace, in samples of a frame that draws every pixel: the pixels of a
+// checkerboard lie further apart and share less of the baked ground's texture reads (measured on
+// a T4 at strides 1, 2 and 4: README, round 22).
+inline double stride_cost(int stride) { return stride >= 4 ? 2.0 : stride >= 2 ? 1.5 : 1.0; }
+inline double trace_work(double b, double px) { return samples_for(b, px) * stride_cost(stride_for(b / px)); }
+
+// The largest budget whose frame does no more than `fit` of trace_work on `px` drawn
+// pixels. A frame's samples are a step function of its budget:
 // under 0.3 px a quarter of the pixels draw, under 0.5 px half, and from there
 // every pixel draws round(b / px) samples, so a budget just past 0.5 px draws
-// twice what one just under it does. A renderer reports its fit as this budget,
+// twice the samples one just under it does. A renderer reports its fit as this budget,
 // so a controller that takes the reported fit as a budget never posts one whose
 // samples the tile cannot draw in time: a 432-line staging tile (550,896 drawn
-// pixels) fitting 359,222 samples reported 359,222, and the rung under it / 1.15
-// (297,302) drew 550,896 samples (2026-11-04).
-inline double budget_for_samples(double fit, double px) {
+// pixels) fitting 359,222 samples at stride 2 reported 359,222, and the rung under
+// it / 1.15 (297,302) drew 550,896 samples (2026-11-04).
+inline double budget_for_work(double fit, double px) {
   if (fit <= 0 || px <= 0) return fit;
   for (int k = 64; k >= 1; k--)
     if (k * px <= fit) return k == 64 ? fit : (k + 0.5) * px * 0.999;
-  if (0.5 * px <= fit) return 0.5 * px * 0.999;
-  if (0.25 * px <= fit) return 0.3 * px * 0.999;
-  return fit;  // not even the floor fits: the fit itself, under every rung that draws
+  if (0.5 * px * stride_cost(2) <= fit) return 0.5 * px * 0.999;
+  if (0.25 * px * stride_cost(4) <= fit) return 0.3 * px * 0.999;
+  return fit / stride_cost(4);  // not even the floor fits: its samples, under every rung that draws
 }
 
-// What a renderer reports as `budget_fit`: its cost model's fit, in samples,
-// as the largest budget whose frame draws that many samples or fewer.
-inline double reported_fit(double fit_samples, double px) { return budget_for_samples(fit_samples, px); }
+// What a renderer reports as `budget_fit`: its cost model's fit, in trace_work,
+// as the largest budget whose frame does that much or less.
+inline double reported_fit(double fit_work, double px) { return budget_for_work(fit_work, px); }
 
 // The ladder a controller rounds a fit down to: 250,000 x 2^(n/4) for
 // n = -8 .. 40 (62,500 to 256,000,000), so budgets change in steps of 19%.
@@ -129,24 +135,25 @@ inline double ladder_floor(double fit) {
 }
 
 // The rung a renderer drawing alone takes: the highest at or under its fit
-// whose frame really draws no more samples than the fit (a stride rounds a
+// whose frame really does no more trace_work than the fit (a stride rounds a
 // budget up to its share of the pixels).
 inline double local_budget(double fit, double px) {
   double b = ladder_floor(fit);
-  while (b > 62500 && samples_for(b, px) > fit) b = ladder_floor(b * 0.999);
+  while (b > 62500 && trace_work(b, px) > fit) b = ladder_floor(b * 0.999);
   return b;
 }
 
 // The budget a whole-image renderer drawing alone takes, from its fits in
-// samples (the window's, else the latest frames'): local_budget compares samples,
-// so it is given the samples, not the reported budget. 0 when neither is known.
-inline double own_budget(double fit_samples, double fit_now_samples, double px) {
-  double own = fit_samples > 0 ? fit_samples : fit_now_samples;
+// trace_work (the window's, else the latest frames'): local_budget compares work,
+// so it is given the work, not the reported budget. 0 when neither is known.
+inline double own_budget(double fit_work, double fit_now_work, double px) {
+  double own = fit_work > 0 ? fit_work : fit_now_work;
   return own > 0 ? local_budget(own, px) : 0;
 }
 
 // A renderer's cost model for its fit: the fixed part of a frame (everything
-// but the samples) and the cost per sample of each path, from the frames it
+// but the samples) and the cost per sample of each path (per unit of trace_work:
+// "samples" below are those of a frame that draws every pixel), from the frames it
 // drew. The fit is the largest budget whose predicted frame takes `frac` of a
 // slot: on the fast path below HQ_SPP samples per drawn pixel, on the
 // high-quality path from it, whichever allows more.
@@ -261,9 +268,9 @@ struct CostModel {
 // 180 for a 432 or 540 view, which the page scaled up 2.4 to 3 times.
 class HeightGuard {
  public:
-  // One frame: its render, the part of it that traced `samples` samples, and its encodes.
+  // One frame: its render, the part of it that traced `work` (trace_work), and its encodes.
   struct Cost {
-    double render_ms = 0, trace_ms = 0, enc_ms = 0, samples = 0;
+    double render_ms = 0, trace_ms = 0, enc_ms = 0, work = 0;
     double frame_ms() const { return render_ms + enc_ms; }
   };
   double slot_ms = 1000.0 / 30;
@@ -285,10 +292,10 @@ class HeightGuard {
   }
 
   // The height to draw for the asked heights (ascending, distinct); px(h) is
-  // the pixels a frame at h draws and samples(h) the samples it traces at the
+  // the pixels a frame at h draws and work(h) the trace_work it does at the
   // budget in force. 0 when nothing is asked.
-  template <class Px, class Samples>
-  int choose(const std::vector<int>& asked, Px px, Samples samples, double now_s) {
+  template <class Px, class Work>
+  int choose(const std::vector<int>& asked, Px px, Work work, double now_s) {
     if (asked.empty()) return 0;
     prune(now_s);
     auto in = [&](int h) { return std::find(asked.begin(), asked.end(), h) != asked.end(); };
@@ -303,9 +310,9 @@ class HeightGuard {
     double p90 = enough ? pct90([](const Cost& c) { return c.frame_ms(); }) : -1;
     // a frame at h predicted from each frame drawn now: its 90th percentile
     auto predicted = [&](int h) {
-      double pr = px(h) / px(drawn_), sh = samples(h);
+      double pr = px(h) / px(drawn_), wh = work(h);
       return pct90([&](const Cost& c) {
-        double tr = c.samples > 0 ? c.trace_ms * sh / c.samples : c.trace_ms * pr;
+        double tr = c.work > 0 ? c.trace_ms * wh / c.work : c.trace_ms * pr;
         return c.enc_ms + (c.render_ms - c.trace_ms) * pr + tr;
       });
     };

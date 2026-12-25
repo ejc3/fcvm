@@ -32,7 +32,7 @@ pub const OFFER: usize = 3;
 /// Keyframes kept from before the current stop, so the spline segment being drawn when the
 /// camera arrives keeps its neighbours.
 pub const HISTORY_SECS: f64 = 4.0;
-/// How far above the ground or water a flight keeps the eye (the renderer clamps at 60 m).
+/// How far above the ground or water a flight keeps the eye (the renderer clamps at 120 m).
 pub const CLEARANCE_KM: f64 = 0.25;
 /// The cumulus layer (fleet/renderer/README.md, "Clouds").
 pub const CLOUD_BASE_KM: f64 = 2.7;

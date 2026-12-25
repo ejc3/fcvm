@@ -823,7 +823,7 @@ async fn park_steps(done: &mut Done, journal: &mut Journal) -> Result<Parked> {
 pub async fn unpark(
     parked: &Parked,
     announced: &[String],
-    host_scrubbed: bool,
+    host_word: gpu::HostWord,
 ) -> Result<gpu::AttachReport> {
     if announced.len() != parked.uuids.len() {
         bail!(
@@ -852,7 +852,7 @@ pub async fn unpark(
     let (usable_tx, usable_rx) = tokio::sync::oneshot::channel();
     let bring_up = |usable| async move {
         let started = Instant::now();
-        let up = gpu::bring_up(announced, false, host_scrubbed, usable).await;
+        let up = gpu::bring_up(announced, false, host_word, usable).await;
         (up, started.elapsed().as_secs_f64() * 1000.0)
     };
     let ((up, up_ms), early_retake) = if early {
@@ -1008,7 +1008,9 @@ impl RecoverySteps for Guest {
 
     async fn unpark(&self, parked: &Parked) -> Result<()> {
         // The source keeps its own GPUs: they hold nobody else's memory, and no host scrub ran.
-        unpark(parked, &parked.addresses, false).await.map(|_| ())
+        unpark(parked, &parked.addresses, gpu::HostWord::Nothing)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -1839,7 +1841,7 @@ mod tests {
         let code = source.split("#[cfg(test)]").next().unwrap();
         let body = &code[code.find("pub async fn unpark(").unwrap()..];
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("no {needle}"));
-        let up = at("gpu::bring_up(announced, false, host_scrubbed, usable)");
+        let up = at("gpu::bring_up(announced, false, host_word, usable)");
         let restore = at("action(\"restore\", pid)");
         let unlock = at("action(\"unlock\", pid)");
         let record = at("remove_file(&record)");

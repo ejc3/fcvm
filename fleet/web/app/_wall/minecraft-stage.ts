@@ -6,7 +6,6 @@
 
 import {
   displayTick,
-  drivenPlayer,
   figureBoxes,
   flightBox,
   flightProgress,
@@ -15,17 +14,22 @@ import {
   labelsOf,
   MATERIAL_RGB01,
   MATERIALS,
+  McGait,
+  McMesher,
+  motionTime,
+  nearOf,
   BOT_DYES,
   onScreen,
   REBUILD_MIN_MS,
   RECENT_GLOW_MS,
   pixelScale,
-  sceneOf,
   scenePlayer,
+  shadowBox,
   stillShotOf,
   shotCue,
   type ShotCue,
   skyOf,
+  stepTurn,
   type Box,
   type McScene,
   type McShot,
@@ -57,6 +61,8 @@ export interface StageTile {
   dark: boolean;
   /** This page's viewer holds the server: its bot is theirs to drive. */
   mine?: boolean;
+  /** The viewer has opened it: it fills the stage. */
+  opened?: boolean;
   /** They hold a key or pressed one a moment ago: the change is drawn when it arrives. */
   answering?: boolean;
 }
@@ -85,6 +91,8 @@ interface Held {
   scene: McScene;
   builtAt: number;
   near: string;
+  /** Whose surroundings are drawn block for block. */
+  round: string | null;
 }
 
 interface Flight {
@@ -103,6 +111,8 @@ export interface StageDebug {
   /** Blocks a drawn column spans each way at this level. */
   step: number;
   still: boolean;
+  /** Per tile id: the step its world was meshed at. */
+  steps: Record<string, number>;
   /** Worlds holding buffers on the GPU. */
   held: number;
   calls: number;
@@ -141,9 +151,15 @@ export class McStage {
   private flights = new Map<string, Flight>();
   /** Per tile: when a copy landed there and whose camera it keeps for a moment. */
   private landed = new Map<string, { at: number; seed: number }>();
+  /** Per tile: its last blocks, so that a change is meshed only where it is. */
+  private meshers = new Map<string, McMesher>();
+  /** Per tile: where its players are between two messages. */
+  private gaits = new Map<string, McGait>();
   private shots = new Map<string, McShot>();
   /** Each tile's cue: the changed column its present cut features. */
   private cues = new Map<string, ShotCue>();
+  /** The one tile that takes a new step in this frame (stepTurn); null when every world has it. */
+  private turn: string | null = null;
   /** A scene put its rebuild off (REBUILD_MIN_MS): a still view is not yet the picture of its world. */
   private owed = false;
   private lastDrawAt = Number.NEGATIVE_INFINITY;
@@ -191,31 +207,34 @@ export class McStage {
   }
 
   /**
-   * The tile's world as instances: rebuilt when the world, its fork's source, its glowing columns
-   * or the detail changed, and at most every REBUILD_MIN_MS (a new launch or a new detail is
-   * built at once).
+   * The tile's world as faces: rebuilt when the world, its fork's source, its glowing columns
+   * or the detail changed, and at most every REBUILD_MIN_MS (a new launch is built at once, a new
+   * detail when the tile's turn comes, and at once when the camera turns to another player whose
+   * surroundings are drawn block for block: `follows`, nearOf).
    */
-  private scene(t: StageTile, s: TileState, now: number, glow: boolean, step: number): McScene {
+  private scene(t: StageTile, s: TileState, now: number, glow: boolean, step: number, follows: string | null): McScene {
     const w = s.world!;
     for (const [i, at] of s.recent) if (now - at > RECENT_GLOW_MS) s.recent.delete(i);
     const recentSig = glow ? [...s.recent.keys()].join() : "";
     const from = t.forkOf === null ? null : this.tiles.source(t.id);
     const fromSeq = from?.seq ?? -1;
-    // The blocks round the viewer's own bot are drawn one for one, whatever the detail.
-    const bot = t.mine && step > 1 ? drivenPlayer(s.players) : null;
-    const near = bot === null ? null : { x: Math.floor((bot.x - w.region.x0) / step), z: Math.floor((bot.z - w.region.z0) / step) };
+    const near = nearOf(t, s.players, follows, w.region, step);
+    const round = near === null ? null : follows;
     const nearSig = near === null ? "" : `${near.x},${near.z}`;
     const cur = this.scenes.get(t.id);
+    if (cur && cur.key === s.key && cur.scene.step !== step && this.turn !== t.id) return cur.scene;
     if (cur && cur.key === s.key && cur.scene.step === step && cur.scene.w === w.region.w && cur.scene.h === w.region.h) {
       const same = cur.seq === w.seq && cur.recentSig === recentSig && cur.from === (from?.cells ?? null) && cur.fromSeq === fromSeq && cur.near === nearSig;
       if (same) return cur.scene;
-      if (!t.answering && now - cur.builtAt < REBUILD_MIN_MS) {
+      if (!t.answering && now - cur.builtAt < REBUILD_MIN_MS && cur.round === round) {
         this.owed = true;
         return cur.scene;
       }
     }
-    const scene = sceneOf(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
-    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig });
+    let mesher = this.meshers.get(t.id);
+    if (!mesher) this.meshers.set(t.id, (mesher = new McMesher()));
+    const scene = mesher.build(w, s.remap, { ground: w.ground ?? null, diffFrom: from?.cells ?? null, recent: glow && s.recent.size > 0 ? new Set(s.recent.keys()) : null, step, near });
+    this.scenes.set(t.id, { seq: w.seq, key: s.key, recentSig, from: from?.cells ?? null, fromSeq, scene, builtAt: now, near: nearSig, round });
     this.rebuilds++;
     return scene;
   }
@@ -223,6 +242,8 @@ export class McStage {
   private drop(id: string): void {
     this.gl.release(id);
     this.scenes.delete(id);
+    this.meshers.delete(id);
+    this.gaits.delete(id);
     this.shots.delete(id);
     this.cues.delete(id);
   }
@@ -246,24 +267,31 @@ export class McStage {
       const cost = now - this.lastDrawAt;
       this.costs.push(cost);
       if (this.costs.length > 20) this.costs.shift();
-      if (this.budgetOn) this.budget.sample(cost, now, displayTick(this.ticks));
+      // a frame with worlds of the last level in it says nothing about this one
+      if (this.budgetOn && this.turn === null) this.budget.sample(cost, now, displayTick(this.ticks));
       this.lastDrew = false;
     }
-    const still = f.reducedMotion || (this.budgetOn && this.budget.still);
+    // Reduced motion holds the camera; a device too slow for a flight has one picture a second.
+    const slow = this.budgetOn && this.budget.still;
+    const still = f.reducedMotion;
     // A fork in flight, and a wall whose viewer drives, are drawn up to ten times a second, whatever the pace.
     const lively = this.flights.size > 0 || f.tiles.some((t) => t.answering);
     const paced = Math.min(this.budgetOn ? this.budget.everyMs : 33, lively ? DRIVING_MS : Number.POSITIVE_INFINITY);
-    const every = f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
-    this.everyMs = every;
     const step = this.budgetOn ? this.budget.step : 1;
+    const held = (id: string, answering: boolean) => ({ id, step: this.scenes.get(id)?.scene.step ?? null, answering });
+    // a fork's flying picture has a world of its own, and takes its turn after the tiles
+    this.turn = stepTurn([...f.tiles.map((t) => held(t.id, t.answering === true)), ...[...this.flights].map(([id, fl]) => held(`${fl.from}>${id}`, false))], step);
+    // A new level is taken a tile a frame, and those frames do not wait for its pace.
+    const every = this.turn !== null ? Math.min(DRIVING_MS, paced) : f.reducedMotion ? Math.max(STILL_REDRAW_MS, paced) : paced;
+    this.everyMs = every;
     // A tile that moved is drawn in its new place at once, whatever the pace.
     const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w},${t.box.h}` : "")).join()}`;
     if (layout === this.lastLayout && now - this.lastDrawAt < every - 4) return false;
     this.lastLayout = layout;
-    if (still) {
+    if (still || slow) {
       // A still view is drawn again only when something in it changed.
       const sig = `${layout}|${f.tiles.map((t) => `${this.tiles.peek(t.id)?.rev ?? -1}:${this.tiles.source(t.id)?.seq ?? -1}`).join()}|${this.flights.size}`;
-      if (sig === this.lastSig && this.flights.size === 0 && !this.owed) return false;
+      if (sig === this.lastSig && this.flights.size === 0 && !this.owed && this.turn === null) return false;
       this.lastSig = sig;
     }
     this.owed = false;
@@ -281,9 +309,8 @@ export class McStage {
       seen.add(t.id);
       const landed = this.landed.get(t.id);
       if (landed && now - landed.at > LANDED_CAMERA_MS) this.landed.delete(t.id);
-      const shot = this.draw(t, s, now, t.box, f, still, this.landed.get(t.id)?.seed ?? t.index, step);
+      const { shot, players } = this.draw(t, s, now, t.box, f, still, this.landed.get(t.id)?.seed ?? t.index, step);
       if (canvas) {
-        const players = s.players.map((p) => scenePlayer(s.world!.region, p));
         this.names(canvas, t.box, f.dpr, labelsOf(this.scenes.get(t.id)!.scene, players, shot.cam, t.box.w, t.box.h, shot.figScale));
       }
     }
@@ -304,17 +331,25 @@ export class McStage {
     return this.shots.has(id);
   }
 
-  private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): McShot {
-    const scene = this.scene(t, s, now, !f.reducedMotion, step);
-    const players = s.players.map((p) => scenePlayer(s.world!.region, p));
+  private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): { shot: McShot; players: ScenePlayer[] } {
+    const last = this.shots.get(t.id) ?? null;
+    let scene = this.scene(t, s, now, !f.reducedMotion, step, last?.follows ?? null);
+    let gait = this.gaits.get(t.id);
+    if (!gait) this.gaits.set(t.id, (gait = new McGait()));
+    const players = gait.step(s.key, s.players.map((p) => scenePlayer(s.world!.region, p)), now, still);
     // The changed column this cut features is chosen when the cut begins and kept for it.
     const cue = still ? null : shotCue(this.cues.get(t.id) ?? null, { seed, timeMs: now, last: s.lastChange });
     if (cue !== null) this.cues.set(t.id, cue);
     // A tile that stands still keeps its view while its world changes (stillShotOf).
-    const shot = stillShotOf(this.shots.get(t.id) ?? null, { scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
+    const shot = stillShotOf(last, { scene, players, seed, timeMs: now, still, slow: this.budgetOn && this.budget.still, mine: t.mine === true, cue: cue?.site ?? null });
+    if (step > 1 && shot.follows !== (last?.follows ?? null)) scene = this.scene(t, s, now, !f.reducedMotion, step, shot.follows);
     const sky = skyOf(s.dayTime);
     const figures: number[] = [];
-    for (const p of players) figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.figScale >= 1.25 });
+    const shadows: number[] = [];
+    for (const p of players) {
+      figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.kind === "wide" });
+      shadowBox(shadows, scene, p, shot.figScale);
+    }
     this.gl.world({
       id: t.id,
       rect: { x: box.x - f.stage.x, y: box.y - f.stage.y, w: box.w, h: box.h },
@@ -322,10 +357,14 @@ export class McStage {
       cam: shot.cam,
       sky,
       figures: new Float32Array(figures),
+      shadows: new Float32Array(shadows),
       lamps: players.slice(0, 3).map((p) => [p.x, p.y + 2.4, p.z]),
+      // the clouds and the water stand still with the view
+      time: still ? 0 : motionTime(now),
+      plain: scene.step > 1,
     });
     this.shots.set(t.id, shot);
-    return shot;
+    return { shot, players };
   }
 
   /** The bots' names, on the tile's own canvas over the 3D picture: drawn again only when a name or its place changed. */
@@ -400,6 +439,8 @@ export class McStage {
       if (!to?.box || !from?.box || !s || s.world === null) {
         // Nothing to draw this frame (the source's world is between sockets): no frame round nothing.
         if (fl.el) fl.el.style.display = "none";
+        // and no world kept that would hold a turn it cannot take
+        this.drop(`${fl.from}>${id}`);
         continue;
       }
       const rect = flightBox(from.box, to.box, flightProgress(now - fl.startedAt, fl.landedAt === null ? null : now - fl.landedAt));
@@ -438,6 +479,7 @@ export class McStage {
       level: this.budget.level,
       step: this.budgetOn ? this.budget.step : 1,
       still: this.budget.still,
+      steps: Object.fromEntries([...this.scenes].map(([id, h]) => [id, h.scene.step])),
       held: this.gl.held,
       calls: this.gl.calls,
       shots: Object.fromEntries([...this.shots].map(([id, s]) => [id, { kind: s.kind, eye: [...s.cam.eye], follows: s.follows }])),

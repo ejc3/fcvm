@@ -58,6 +58,7 @@ Pipeline::Pipeline(const Options& o) : opt_(o) {
   fit_scale_ = o.fit_scale;
   r_.set_fps(o.fps);
   r_.set_margin(o.margin);
+  r_.set_relief_per_frame(4000000);  // about 7 ms of a T4 a frame, for half a second
   height_guard_.slot_ms = 1000.0 / o.fps;
 }
 
@@ -155,7 +156,7 @@ void Pipeline::open_async(std::shared_ptr<std::vector<std::pair<int, Enc>>> list
         e.nv12 = r->alloc_nv12(e.ew, e.eh, &e.pitch);
         e.enc = std::make_unique<H264Encoder>();
         std::string err;
-        if (!e.enc->open(ctx, e.nv12, e.pitch, e.ew, e.eh, fps, key % 4, &err)) {
+        if (!e.enc->open(ctx, e.nv12, e.pitch, e.ew, e.eh, fps, StreamQuality(encoder_key_quality(key)), &err)) {
           fprintf(stderr, "fleet-renderer: encoder %dx%d: %s\n", e.ew, e.eh, err.c_str());
           e.enc.reset();
           e.failed = true;
@@ -556,8 +557,8 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
     };
     // the samples a frame at h traces at this slot's budget
     const char* bsrc;
-    auto samples_at = [&](int h) { return samples_for(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
-    drawn_h = height_guard_.choose(asked, px_at, samples_at, mono_s());
+    auto work_at = [&](int h) { return trace_work(budget_at(std::llround(t * opt_.fps), &bsrc, px_at(h)), px_at(h)); };
+    drawn_h = height_guard_.choose(asked, px_at, work_at, mono_s());
     render_h = encode_geometry(*sc, drawn_h).h;
     warm_h_ = drawn_h;  // a later scene warms at the height last streamed
   }
@@ -632,12 +633,12 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
       fit_px_ = px;
     }
     double now = mono_s();
-    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp, rs.trace_ms, rs.render_ms, now);
-    // the fits in samples; reported as the largest budget whose samples fit
-    double fit_samples = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
-    double fit_now_samples = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
-    fit_ = reported_fit(fit_samples, px);
-    fit_now_ = reported_fit(fit_now_samples, px);
+    if (rs.spp > 0) cost_.observe(rs.hq, px / rs.half * rs.spp * stride_cost(rs.half), rs.trace_ms, rs.render_ms, now);
+    // the fits in trace_work; reported as the largest budget whose work fits
+    double fit_work = cost_.fit(px, HQ_SPP, 1000.0 / opt_.fps, now) * fit_scale_;
+    double fit_now_work = cost_.fit_now(px, HQ_SPP, 1000.0 / opt_.fps) * fit_scale_;
+    fit_ = reported_fit(fit_work, px);
+    fit_now_ = reported_fit(fit_now_work, px);
     used_budget_ = budget;
     budget_source_ = source;
     used_every_pixel_ = every_pixel;
@@ -645,7 +646,7 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
     // a whole-image renderer alone follows its own fit, on the ladder (the
     // latest frames' until the window is ready)
     if (opt_.adapt && whole) {
-      double b = own_budget(fit_samples, fit_now_samples, px);
+      double b = own_budget(fit_work, fit_now_work, px);
       if (b > 0) budget_ = b;
     }
   }
@@ -808,8 +809,8 @@ void Pipeline::frame_once(double t, uint32_t frame_no) {
   }
   if (!prime && drawn_h > 0) {
     const RenderStats& rs = r_.stats();
-    double samples = rs.spp > 0 ? px / rs.half * rs.spp : 0;
-    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, samples});
+    double work = rs.spp > 0 ? px / rs.half * rs.spp * stride_cost(rs.half) : 0;
+    height_guard_.observe(mono_s(), drawn_h, {rs.render_ms, rs.trace_ms, enc_ms, work});
   }
   std::lock_guard<std::mutex> l(hmu_);
   last_t_ = t;

@@ -124,6 +124,13 @@ pub enum ServerMsg {
         #[serde(flatten)]
         status: crate::minecraft::MinecraftStatus,
     },
+    /// The hosts the fleet runs on and how busy they are, to a visible page, at most every
+    /// [`crate::machine::REPORT_EVERY_MS`] ([`crate::machine`]). It is no part of a
+    /// snapshot. `at` is the coordinator's clock (unix ms) when it was made.
+    Machines {
+        at: u64,
+        hosts: Vec<crate::machine::MachineHost>,
+    },
     /// The viewer's own GPU, to the claiming connection only, whenever it changes and once
     /// more when it ends.
     Claim { claim: ClaimMsg },
@@ -317,6 +324,10 @@ pub struct HealthReport {
     /// The VM's CPU and memory, from the host. An agent that cannot read them sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_stats: Option<VmStats>,
+    /// What the host is and how busy it is, in a report whose `id` is
+    /// [`crate::machine::REPORT_ID`] ([`crate::machine`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<crate::machine::MachineReport>,
 }
 
 impl HealthReport {
@@ -335,6 +346,7 @@ impl HealthReport {
             budget_every_pixel: num(h.get("budget_every_pixel")).filter(|v| *v > 0.0),
             boot_id: boot_id(h),
             minecraft: None,
+            machine: None,
             vm_stats: None,
         }
     }
@@ -449,6 +461,9 @@ pub enum AgentMsg {
         ipv4: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v4_port: Option<u16>,
+        /// The verified starts a second the demo is set to on this host (`--starts-rate`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<u32>,
     },
     /// The host's Starts split-flap demo exited or failed to start; retract its published
     /// endpoint so viewers fail over to any other host serving Starts.

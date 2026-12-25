@@ -5,6 +5,7 @@
 // exactly.
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <cstdio>
 #include <algorithm>
@@ -18,7 +19,7 @@
 #include "budget.h"
 #include "checker.h"
 #include "render.h"
-#include "world.h"
+#include "relief.h"
 
 #define CK(x)                                                                                   \
   do {                                                                                          \
@@ -41,9 +42,12 @@ struct Globals {
   const V4* noise;
   const V4* trans;
   const V4* sky;
-  cudaTextureObject_t cloud;
-  cudaTextureObject_t macro;
-  const float4* macro_arr;  // the same fields, for C1-smooth sampling in shading
+  cudaTextureObject_t cloud;         // the clouds' billows, their detail and the map of cells (clouds.h)
+  cudaTextureObject_t cloud_detail;
+  cudaTextureObject_t cloud_map;
+  cudaTextureObject_t relief_h;  // the baked ground (relief.h), a layer per level: height with trees, water level
+  cudaTextureObject_t relief_n;  // normal x and z, what covers the rock (Surface.green), the snow line below which it is bare
+  cudaTextureObject_t relief_a;  // albedo of what covers the rock, how light the rock is
   cudaTextureObject_t sdf;  // Inter's signed distance atlas (font_sdf.h)
   const short* puffs;       // smoke puffs along the glyphs' centrelines (x, y, half-width; 1/4096 em)
 };
@@ -123,6 +127,11 @@ __global__ void k_transmittance(V4* out) {
 __device__ __forceinline__ float phase_ray(float c) { return 3.0f / (16.0f * PI_F) * (1.0f + c * c); }
 
 __device__ __forceinline__ float cloud_tex(V3 q) { return tex3D<float>(cG.cloud, q.x, q.y, q.z); }
+__device__ __forceinline__ float cloud_detail_tex(V3 q) { return tex3D<float>(cG.cloud_detail, q.x, q.y, q.z); }
+__device__ __forceinline__ V4 cloud_map_tex(float u, float v) {
+  float4 m = tex2D<float4>(cG.cloud_map, u, v);
+  return {m.x, m.y, m.z, m.w};
+}
 #include "clouds.h"
 
 __device__ __forceinline__ float phase_mie(float c) {
@@ -298,93 +307,100 @@ __device__ V3 shafts(V3 o, V3 d, float tmax, float u, float* T) {
 
 // ---------------------------------------------------------------- terrain
 
-// Terrain on the GPU: large-scale fields from the baked texture inside the
-// baked square, computed directly outside it.
-__device__ __forceinline__ Macro macro_at(V2 p) {
-  float u = p.x * (1.0f / MACRO_KM) + 0.5f, v = p.y * (1.0f / MACRO_KM) + 0.5f;
-  if (u > 0.001f && u < 0.999f && v > 0.001f && v < 0.999f) {
-    float4 m = tex2D<float4>(cG.macro, u, v);
-    Macro r;
-    r.land = m.x; r.massif = m.y; r.w = v2(m.z, m.w);
-    return r;
-  }
-  return macro_direct(p, cG.noise);
+// Bake w x h texels of a level from texel (X0, Y0) on (relief.h). First the ground, with a border
+// of one texel for the normals, into scratch; then what shading reads, into the level's layer.
+__global__ void k_relief_ground(float4* a, float4* b, int level, int X0, int Y0, int w, int h) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
+  if (i >= w + 2 || j >= h + 2) return;
+  float s = relief_texel(level);
+  Ground g = relief_at(v2((X0 + i - 0.5f) * s, (Y0 + j - 0.5f) * s), s, cG.noise);
+  a[j * (w + 2) + i] = make_float4(g.h, g.canopy, g.water, g.flow);
+  b[j * (w + 2) + i] = make_float4(g.forest, g.tint, g.up, g.crag);
 }
-// The terrain field, out of line like scatter: every march step, normal and
-// shading point calls these.
-__device__ __noinline__ float terrain_h(V2 p, Macro m, int oct) { return terrain_from(p, m, oct, cG.noise); }
-__device__ __noinline__ V2 terrain_hw(V2 p, Macro m, int oct) {
-  float w;
-  float h = terrain_from(p, m, oct, cG.noise, &w);
-  return v2(h, w);
+__device__ __forceinline__ ushort4 half4_bits(float x, float y, float z, float w) {
+  __half2 a = __floats2half2_rn(x, y), b = __floats2half2_rn(z, w);
+  ushort2 p = *reinterpret_cast<ushort2*>(&a), q = *reinterpret_cast<ushort2*>(&b);
+  return make_ushort4(p.x, p.y, q.x, q.y);
 }
-__device__ __forceinline__ float terrain(V2 p, int oct) { return terrain_h(p, macro_at(p), oct); }
+__global__ void k_relief_surface(const float4* a, const float4* b, cudaSurfaceObject_t sh, cudaSurfaceObject_t sn,
+                                 cudaSurfaceObject_t sa, int level, int X0, int Y0, int w, int h) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
+  if (i >= w || j >= h) return;
+  float s = relief_texel(level);
+  int k = (j + 1) * (w + 2) + i + 1;
+  float4 c = a[k], x0 = a[k - 1], x1 = a[k + 1], z0 = a[k - w - 2], z1 = a[k + w + 2], e = b[k];
+  V3 n = normalize(v3((x0.x + x0.y - x1.x - x1.y) * (0.5f / s), 1.0f, (z0.x + z0.y - z1.x - z1.y) * (0.5f / s)));
+  Ground g;
+  g.h = c.x; g.canopy = c.y; g.water = c.z; g.flow = c.w; g.forest = e.x; g.tint = e.y; g.up = e.z; g.crag = e.w;
+  Surface m = relief_surface(v2((X0 + i + 0.5f) * s, (Y0 + j + 0.5f) * s), g, s, cG.noise);
+  int tx = (X0 + i) & (RELIEF_N - 1), ty = (Y0 + j) & (RELIEF_N - 1);
+  surf2DLayeredwrite(make_float2(g.h + g.canopy, g.water), sh, tx * 8, ty, level);
+  surf2DLayeredwrite(half4_bits(n.x, n.z, m.green, m.snow), sn, tx * 8, ty, level);
+  surf2DLayeredwrite(half4_bits(m.albedo.x, m.albedo.y, m.albedo.z, m.rock), sa, tx * 8, ty, level);
+}
 
-// The baked fields through a quadratic B-spline (9 texels). Hardware bilinear
-// filtering is only C0 and steps its weights in 1/256 of a texel, which shows
-// in shading normals as streaks; marching does not see that, shading does.
-__device__ __noinline__ Macro macro_smooth(V2 p) {
-  float x = (p.x * (1.0f / MACRO_KM) + 0.5f) * MACRO_N - 0.5f;
-  float y = (p.y * (1.0f / MACRO_KM) + 0.5f) * MACRO_N - 0.5f;
-  if (!(x > 2.0f && y > 2.0f && x < MACRO_N - 3.0f && y < MACRO_N - 3.0f)) return macro_direct(p, cG.noise);
-  int ix = (int)floorf(x + 0.5f), iy = (int)floorf(y + 0.5f);
-  float fx = x - ix, fy = y - iy;
-  float wx[3] = {0.5f * (0.5f - fx) * (0.5f - fx), 0.75f - fx * fx, 0.5f * (0.5f + fx) * (0.5f + fx)};
-  float wy[3] = {0.5f * (0.5f - fy) * (0.5f - fy), 0.75f - fy * fy, 0.5f * (0.5f + fy) * (0.5f + fy)};
-  float4 a = make_float4(0, 0, 0, 0);
-  for (int j = 0; j < 3; j++)
-    for (int i = 0; i < 3; i++) {
-      float4 v = __ldg(cG.macro_arr + (iy - 1 + j) * MACRO_N + (ix - 1 + i));
-      float w = wx[i] * wy[j];
-      a.x += v.x * w; a.y += v.y * w; a.z += v.z * w; a.w += v.w * w;
-    }
-  Macro r;
-  r.land = a.x; r.massif = a.y; r.w = v2(a.z, a.w);
+// The level a point is read from: the finest whose reach covers its distance to the camera, eased
+// into the next one over the last third of its range.
+struct Lod { int l; float f; };
+__device__ __forceinline__ Lod relief_lod(V3 p) {
+  V3 e = p - cP.cam.pos;
+  float x = 0.5f * log2f(fmaxf(dot(e, e), 1e-9f) * (1.0f / (RELIEF_REACH * RELIEF_S0 * RELIEF_REACH * RELIEF_S0)));
+  float fl = floorf(x);
+  Lod r;
+  r.l = (int)fl + 1;
+  r.f = sat((x - fl - 0.68f) * 3.125f);
+  if (r.l < cP.relief_min) { r.l = cP.relief_min; r.f = 0.0f; }
+  if (r.l >= cP.relief_max) { r.l = cP.relief_max; r.f = 0.0f; }
   return r;
 }
-__device__ __forceinline__ float terrain_s(V2 p, int oct) { return terrain_h(p, macro_smooth(p), oct); }
-// Terrain, or the water over it (the sea at 0, lakes in basins).
-__device__ __forceinline__ float ground_h(V2 p, int oct) {
-  V2 hw = terrain_hw(p, macro_at(p), oct);
+__device__ __forceinline__ float4 relief_tex(cudaTextureObject_t t, V3 p, Lod r) {
+  float k = 1.0f / (RELIEF_N * RELIEF_S0) / (float)(1 << r.l);
+  float4 a = tex2DLayered<float4>(t, p.x * k, p.z * k, r.l);
+  if (r.f > 0.0f) {
+    float4 b = tex2DLayered<float4>(t, p.x * k * 0.5f, p.z * k * 0.5f, r.l + 1);
+    a.x += (b.x - a.x) * r.f; a.y += (b.y - a.y) * r.f; a.z += (b.z - a.z) * r.f; a.w += (b.w - a.w) * r.f;
+  }
+  return a;
+}
+// Ground (with trees) and water level at p.
+__device__ __noinline__ V2 relief_hw(V3 p) {
+  Lod r = relief_lod(p);
+  float k = 1.0f / (RELIEF_N * RELIEF_S0) / (float)(1 << r.l);
+  float2 a = tex2DLayered<float2>(cG.relief_h, p.x * k, p.z * k, r.l);
+  if (r.f > 0.0f) {
+    float2 b = tex2DLayered<float2>(cG.relief_h, p.x * k * 0.5f, p.z * k * 0.5f, r.l + 1);
+    a.x += (b.x - a.x) * r.f; a.y += (b.y - a.y) * r.f;
+  }
+  return v2(a.x, a.y);
+}
+__device__ __forceinline__ float relief_ground(V3 p) {
+  V2 hw = relief_hw(p);
   return fmaxf(hw.x, hw.y);
 }
 
-__global__ void k_macro(float4* out) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y;
-  if (i >= MACRO_N) return;
-  // texel centres, matching normalized-coordinate filtering
-  V2 p = v2(((i + 0.5f) / MACRO_N - 0.5f) * MACRO_KM, ((j + 0.5f) / MACRO_N - 0.5f) * MACRO_KM);
-  Macro m = macro_direct(p, cG.noise);
-  out[j * MACRO_N + i] = make_float4(m.land, m.massif, m.w.x, m.w.y);
-}
-
-__device__ __forceinline__ int march_oct(float t) { return t < 3.0f ? 9 : t < 12.0f ? 8 : t < 40.0f ? 7 : 6; }
-
 // Intersect the ray with terrain and sea. Returns distance or -1. `tol` is the
 // accepted miss as a fraction of distance (about a pixel's angle).
-__device__ __noinline__ float march_terrain(V3 o, V3 d, float tmin, float tmax, int max_steps, int oct_cap, float tol = 0.0008f) {
+__device__ __noinline__ float march_terrain(V3 o, V3 d, float tmin, float tmax, int max_steps, float tol = 0.0008f) {
   float t = tmin, tp = tmin;
   for (int i = 0; i < max_steps; i++) {
     V3 p = o + d * t;
-    int oct = min(march_oct(t), oct_cap);
     float a = alt_flat(p);
-    float dh = a - ground_h(v2(p.x, p.z), oct);
-    if (dh < tol * t + 0.0002f) {
+    float dh = a - relief_ground(p);
+    if (dh < tol * t + 0.00005f) {
       if (i == 0) return t;
       // bisect between tp (above) and t (below)
       float lo = tp, hi = t;
-      for (int k = 0; k < 5; k++) {
+      for (int k = 0; k < 6; k++) {
         float m = 0.5f * (lo + hi);
         V3 q = o + d * m;
-        float e = alt_flat(q) - ground_h(v2(q.x, q.z), oct);
-        if (e < 0.0f) hi = m; else lo = m;
+        if (alt_flat(q) < relief_ground(q)) hi = m; else lo = m;
       }
       return 0.5f * (lo + hi);
     }
     float rise = d.y + (p.x * d.x + p.z * d.z) * (1.0f / PLANET_R);
     if (a > TERRAIN_MAX && rise > 0.0f) return -1.0f;
     tp = t;
-    t += fmaxf(dh * (t < 4.0f ? 0.45f : 0.6f), 0.0005f + 0.002f * t);
+    t += fmaxf(dh * 0.45f, 0.0004f + 0.0012f * t);
     if (t > tmax) return -1.0f;
   }
   return -1.0f;
@@ -394,73 +410,48 @@ __device__ __noinline__ float march_terrain(V3 o, V3 d, float tmin, float tmax, 
 __device__ __noinline__ float ring_cover(V3 o, V3 d);  // the orbital ring's opacity along a ray (below)
 
 __device__ __noinline__ float terrain_shadow(V3 p, V3 l) {
-  float t = 0.004f;
-  const int n = cP.hq ? 56 : 32;  // the high-quality path follows long low-sun shadows further
+  float t = 0.0008f;
+  const int n = cP.hq ? 160 : 72;  // the high-quality path follows long low-sun shadows further
   for (int i = 0; i < n; i++) {
     V3 q = p + l * t;
     float a = alt_flat(q);
     if (a > TERRAIN_MAX) break;
-    float dh = a - ground_h(v2(q.x, q.z), t < 0.6f ? 7 : 5);
+    float dh = a - relief_ground(q);
     if (dh < 0.0f) return 0.0f;
-    t += fmaxf(dh * 0.55f, 0.004f + 0.006f * t);
+    t += fmaxf(dh * 0.5f, 0.0008f + 0.006f * t);
     if (t > (cP.hq ? 60.0f : 40.0f)) break;
   }
   return 1.0f;
 }
 
-__device__ V3 terrain_normal(V3 p, float eps, int oct) {
-  V2 q = v2(p.x, p.z);
-  float hx0 = terrain_s(q - v2(eps, 0), oct), hx1 = terrain_s(q + v2(eps, 0), oct);
-  float hz0 = terrain_s(q - v2(0, eps), oct), hz1 = terrain_s(q + v2(0, eps), oct);
-  return normalize(v3(hx0 - hx1, 2.0f * eps, hz0 - hz1));
-}
-
 struct Material {
   V3 albedo;
   float rough;
-  float rock;  // how much of the surface is bare rock (for detail normals)
+  V3 n;
 };
 
-__device__ Material terrain_material(V3 p, float h, V3 n) {
-  V2 q = v2(p.x, p.z);
-  float v = fbm(q * 2.3f + v2(3.1f, 1.7f), 3, cG.noise);
-  float v2_ = noise(q * 7.0f, cG.noise);
-  float slope = n.y;
-  // rock: warm sandstone low down, cool granite high up, in strata
-  float strata = 0.86f + 0.14f * sinf(h * 55.0f + v * 4.0f + 2.0f * v2_);
-  V3 rock_lo = v3(0.42f, 0.33f, 0.24f), rock_hi = v3(0.40f, 0.40f, 0.41f);
-  V3 rock = mix(rock_lo, rock_hi, smoothstepf(0.6f, 1.6f, h + 0.3f * v)) * strata;
-  V3 scree = v3(0.47f, 0.45f, 0.42f);
-  rock = mix(rock, scree, smoothstepf(0.45f, 0.62f, slope) * (1.0f - smoothstepf(0.62f, 0.78f, slope)) * 0.7f);
-  // vegetation: lowland grass, dark forest, bright alpine meadow, autumn heath
-  V3 grass = mix(v3(0.10f, 0.17f, 0.045f), v3(0.15f, 0.21f, 0.06f), sat(v * 1.2f + 0.5f));
-  V3 meadow = v3(0.21f, 0.25f, 0.075f);
-  V3 heath = v3(0.30f, 0.20f, 0.09f);
-  V3 veg = mix(grass, meadow, smoothstepf(0.5f, 1.1f, h + 0.2f * v));
-  veg = mix(veg, heath, smoothstepf(0.15f, 0.45f, v + 0.25f * v2_) * smoothstepf(0.7f, 1.3f, h));
-  float fo = fbm(q * 1.1f + v2(7.7f, 3.3f), 4, cG.noise) + 0.25f * v2_;
-  // forests: soft-edged stands on gentle lower slopes, mottled by the canopy
-  // (a flat near-black forest read as holes in the ground)
-  float wf = smoothstepf(-0.05f, 0.35f, fo) * smoothstepf(0.84f, 0.92f, slope) *
-             (1.0f - smoothstepf(0.6f, 1.0f, h + 0.3f * v)) * smoothstepf(0.02f, 0.06f, h);
-  float canopy = 0.75f + 0.5f * noise(q * 160.0f, cG.noise);
-  veg = mix(veg, v3(0.085f, 0.125f, 0.05f) * canopy, wf * 0.85f);
-  float wg = smoothstepf(0.76f, 0.86f, slope + 0.05f * v2_) * (1.0f - smoothstepf(1.45f, 1.85f, h + v * 0.3f));
-  V3 a = mix(rock, veg, wg);
-  V3 sand = v3(0.62f, 0.55f, 0.42f);
-  float ws = smoothstepf(0.014f, 0.003f, h + 0.004f * v2_) * smoothstepf(0.55f, 0.8f, slope);
-  a = mix(a, sand, ws);
-  V3 snow = v3(0.95f, 0.96f, 1.0f);
-  float sl = cP.snow_line;  // weather: 1.6 km by default
-  float wsn = smoothstepf(sl - 0.15f, sl + 0.15f, h + v * 0.4f + 0.45f * (slope - 0.7f)) * smoothstepf(0.6f, 0.74f, slope + 0.05f * v2_);
-  a = mix(a, snow, wsn);
-  // fine albedo variation (tens of metres)
-  float fd = fbm(q * 23.0f + v2(1.3f, 8.1f), 4, cG.noise);
-  a = a * (1.0f + 0.35f * fd * (1.0f - wsn));
+// The surface at p, from the baked ground, under the weather's snow line.
+__device__ __noinline__ Material terrain_material(V3 p) {
+  Lod r = relief_lod(p);
+  float4 a = relief_tex(cG.relief_n, p, r), b = relief_tex(cG.relief_a, p, r);
+  // Below the texels: breakup a few of them wide, laid on slopes rather than stretched down them.
+  float k = 1.0f / (4.6f * relief_texel(r.l));
+  V2 q = v2(p.x + 0.6f * p.y, p.z + 0.9f * p.y) * k;
+  float n1 = noise(q, cG.noise), n2 = noise(q * 2.03f + v2(5.2f, 1.3f), cG.noise);
+  if (r.f > 0.0f) {
+    n1 = mixf(n1, noise(q * 0.5f, cG.noise), r.f);
+    n2 = mixf(n2, noise(q * 1.015f + v2(5.2f, 1.3f), cG.noise), r.f);
+  }
   Material m;
-  m.albedo = a;
-  m.rough = mixf(mixf(0.9f, 0.65f, 1.0f - wg), 0.3f, wsn);
-  m.rock = (1.0f - wg) * (1.0f - wsn) * (1.0f - ws);
+  float d = 0.6f * n1 + 0.4f * n2;
+  float snow = smoothstepf(cP.snow_line - 0.05f, cP.snow_line + 0.05f, a.w + 0.10f * d);
+  float green = smoothstepf(-0.05f, 0.05f, a.z + 0.13f * d);
+  float bump = mixf(mixf(0.18f, 0.10f, green), 0.03f, snow);
+  float nx = a.x + bump * n1, nz = a.y + bump * n2;
+  m.n = normalize(v3(nx, sqrtf(fmaxf(1.0f - a.x * a.x - a.y * a.y, 0.0025f)), nz));
+  V3 rock = mix(v3(0.285f, 0.245f, 0.20f), v3(0.27f, 0.265f, 0.262f), smoothstepf(0.4f, 1.3f, p.y)) * b.w;
+  m.albedo = mix(mix(rock, v3(b.x, b.y, b.z), green) * (1.0f + 0.4f * d), v3(0.86f, 0.88f, 0.92f), snow);
+  m.rough = mixf(mixf(0.72f, 0.95f, green), 0.4f, snow);
   return m;
 }
 
@@ -595,29 +586,11 @@ __device__ __noinline__ float landmark_vis(V3 p, V3 l) {
 // Radiance leaving a terrain point toward the eye, with one bounce of sky and ground light.
 __device__ V3 shade_terrain(V3 p, V3 rd, float t, float pix, Rng& rng, bool full, V3* alb_out = nullptr,
                              V3* nrm_out = nullptr) {
-  float h = terrain_s(v2(p.x, p.z), 8);
-  float eps = fmaxf(0.0012f, t * pix);
-  int oct = (int)clampf(floorf(log2f(2.0f / eps)) + 1.0f, 5.0f, 12.0f);
-  V3 n = terrain_normal(p, eps, oct);
-  Material m = terrain_material(p, h, n);
+  Material m = terrain_material(p);
+  V3 n = m.n;
   if (alb_out) *alb_out = m.albedo;
   if (nrm_out) *nrm_out = n;
-  // Rock detail the heightfield cannot carry: gullies running down the slope
-  // and fractured faces, as a normal perturbation, faded out where a pixel
-  // covers more than the detail.
-  if (m.rock > 0.05f && eps < 0.03f) {
-    V2 q = v2(p.x, p.z);
-    V3 g1 = noised(q * 45.0f + v2(2.1f, 7.3f), cG.noise);
-    V3 g2 = noised(oct_step(q * 45.0f) * 2.3f, cG.noise);
-    float k = m.rock * 0.07f * sat(1.0f - eps / 0.03f);
-    // ridged: |noise| creases make gullies; the tilt is bounded so no facet
-    // turns away from the light by more than the slope of a gully
-    float s1 = g1.x < 0.0f ? -1.0f : 1.0f, s2 = g2.x < 0.0f ? -1.0f : 1.0f;
-    V2 grad = v2(g1.y * s1 + 0.5f * g2.y * s2, g1.z * s1 + 0.5f * g2.z * s2);
-    float gl = length(grad);
-    if (gl > 3.0f) grad = grad * (3.0f / gl);
-    n = normalize(n + v3(-grad.x, 0.0f, -grad.y) * k);
-  }
+  float lift = 0.0003f + 0.7f * t * pix;  // off the surface by about a pixel
   V3 v = -rd;
   V3 L = v3(0.0f);
   // sun
@@ -625,7 +598,7 @@ __device__ V3 shade_terrain(V3 p, V3 rd, float t, float pix, Rng& rng, bool full
   float nl = dot(n, l);
   V3 Es = sun_at(p);
   if (nl > 0.0f && Es.x + Es.y + Es.z > 1e-4f) {
-    float vis = full ? terrain_shadow(p + n * 0.003f, l) : 1.0f;
+    float vis = full ? terrain_shadow(p + n * lift, l) : 1.0f;
     if (vis > 0.0f) vis *= cloud_shadow(p, l) * (1.0f - ring_cover(p, l));
     if (vis > 0.0f && full) vis *= landmark_vis(p + n * 0.003f, l);
     float spec = ggx_spec(n, v, l, m.rough, 0.03f);
@@ -634,26 +607,22 @@ __device__ V3 shade_terrain(V3 p, V3 rd, float t, float pix, Rng& rng, bool full
   // one bounce: sky or lit ground
   V3 bd = cosine_dir(n, rng.next(), rng.next());
   V3 Lin;
-  // the bounce ray starts with the octaves the surface was found with (a
-  // coarser surface lies above it in places, and every bounce from there hit
-  // at once: black patches); farther out march_oct lowers them
   float th = !full ? -1.0f
-             : cP.hq ? march_terrain(p + n * 0.004f, bd, 0.0f, 8.0f, 24, 9, 0.004f)
-                     : march_terrain(p + n * 0.004f, bd, 0.0f, 6.0f, 14, 9, 0.004f);
+             : cP.hq ? march_terrain(p + n * lift, bd, 0.0f, 8.0f, 40, 0.004f)
+                     : march_terrain(p + n * lift, bd, 0.0f, 6.0f, 20, 0.004f);
   if (th < 0.0f) {
     Lin = sky_lookup(bd);
   } else {
-    V3 q = p + n * 0.004f + bd * th;
-    float h2 = terrain(v2(q.x, q.z), 6);
-    V3 n2 = terrain_normal(q, 0.01f, 6);
-    Material m2 = terrain_material(q, h2, n2);
+    V3 q = p + n * lift + bd * th;
+    Material m2 = terrain_material(q);
+    V3 n2 = m2.n;
     if (cP.hq) {
       // the high-quality path: the bounce point's sunlight is shadowed, and
       // its own light comes from a second bounce (sky, or the ground's
       // albedo under the sky)
-      float vis2 = terrain_shadow(q + n2 * 0.003f, cP.sun_dir);
+      float vis2 = terrain_shadow(q + n2 * 0.001f, cP.sun_dir);
       V3 bd2 = cosine_dir(n2, rng.next(), rng.next());
-      float th2 = march_terrain(q + n2 * 0.004f, bd2, 0.0f, 6.0f, 14, 7, 0.004f);
+      float th2 = march_terrain(q + n2 * 0.001f, bd2, 0.0f, 6.0f, 20, 0.004f);
       V3 L2 = th2 < 0.0f ? sky_lookup(bd2) : m2.albedo * sky_lookup(v3(0, 1, 0)) * 0.6f;
       Lin = m2.albedo * (sun_at(q) * (vis2 * fmaxf(dot(n2, cP.sun_dir), 0.0f) / PI_F) + L2);
     } else {
@@ -810,25 +779,32 @@ __device__ __noinline__ V3 sky_ray(V3 o, V3 d, bool with_sun) {
 
 // Water at p (on the sea, or on a lake at `level`).
 __device__ __noinline__ V3 shade_water(V3 p, V3 rd, float t, float level, Rng& rng, bool full) {
-  V2 q = v2(p.x, p.z) * 70.0f;
   float wt = cP.wave_t;
-  V3 n1 = noised(q + v2(wt, 0.35f * wt), cG.noise);
-  V3 n2 = noised(oct_step(q) * 1.3f + v2(-0.6f * wt, wt), cG.noise);
-  V3 n3 = noised(q * 0.21f + v2(0.2f * wt, -0.1f * wt), cG.noise);
-  V2 g = v2(n1.y + n2.y * 0.7f + n3.y * 1.5f, n1.z + n2.z * 0.7f + n3.z * 1.5f);
   // gusts: patches a few hundred metres across where the wind roughens the
   // water and calm ones that mirror, which still read from kilometres away
-  float gust = smoothstepf(-0.2f, 0.5f, noise(v2(p.x, p.z) * 2.2f + v2(0.15f * wt, 0.05f * wt), cG.noise));
-  float s = (0.025f + 0.06f * gust) / (1.0f + t * 0.35f);
-  V3 n = normalize(v3(-g.x * s, 1.0f, -g.y * s));
-  // ripples smaller than the pixel blur the reflection instead: tilt the
-  // normal by a random amount that grows with distance and gusts
-  {
-    float rough = (0.004f + 0.01f * gust) * fminf(t, 20.0f);
-    float u1 = rng.next(), u2 = rng.next();
-    float r = rough * sqrtf(u1), ang = 6.2831853f * u2;
-    n = normalize(n + v3(r * cosf(ang), 0.0f, r * sinf(ang)));
+  float gust = smoothstepf(-0.2f, 0.5f, noise(v2(p.x, p.z) * 2.2f + v2(GUST_RATE_X * wt, GUST_RATE_Z * wt), cG.noise));
+  // Waves from 40 m down to a metre, crests across the wind. What a pixel cannot
+  // carry blurs the reflection instead: the slope is jittered by its spread.
+  float foot = t * 2.0f * cP.cam.tan_half / cP.full_h;
+  float graze = fmaxf(-rd.y, 0.03f), lam = 0.040f, amp = 0.020f + 0.045f * gust, lost = 0.0f;
+  V2 g = v2(0.0f, 0.0f), q = v2(p.x, p.z);
+  for (int i = 0; i < WAVES; i++) {
+    float k = smoothstepf(1.0f, 4.0f, lam * graze / fmaxf(foot, 1e-7f)), dir = 0.45f + 1.9f * (float)i;
+    float ca = cosf(0.35f * sinf(dir)), sa = sinf(0.35f * sinf(dir));
+    if (k > 0.0f) {
+      V3 w = noised(v2((q.x * ca + q.y * sa) / lam + wt * WAVE_RATE(i), (q.y * ca - q.x * sa) / (2.2f * lam) + 7.0f * i), cG.noise);
+      float gx = w.y * amp * k, gz = w.z * amp * k * (1.0f / 2.2f);
+      g = g + v2(gx * ca - gz * sa, gx * sa + gz * ca);
+    }
+    lost += amp * amp * (1.0f - k * k);
+    lam *= 0.52f;
+    amp *= 0.86f;
   }
+  {
+    float r = 0.55f * sqrtf(lost * -logf(fmaxf(1.0f - rng.next(), 1e-6f))), ang = 6.2831853f * rng.next();
+    g = g + v2(r * cosf(ang), r * sinf(ang));
+  }
+  V3 n = normalize(v3(-g.x, 1.0f, -g.y));
   V3 v = -rd;
   float cv = fmaxf(dot(n, v), 0.0f);
   float F = 0.02f + 0.98f * powf(sat(1.0f - cv), 5.0f);
@@ -836,13 +812,12 @@ __device__ __noinline__ V3 shade_water(V3 p, V3 rd, float t, float level, Rng& r
   if (r.y < 0.004f) r = normalize(v3(r.x, 0.004f, r.z));
   // reflection
   V3 R;
-  float tr = full ? march_terrain(p + v3(0, 0.0005f, 0), r, 0.0f, 80.0f, 56, 6, 0.002f) : -1.0f;
+  float tr = full ? march_terrain(p + v3(0, 0.0005f, 0), r, 0.0f, 80.0f, cP.hq ? 800 : 200, 0.002f) : -1.0f;
   if (tr >= 0.0f) {
     // the reflected slope: its material in sun and sky light, without shadows
     V3 qh = p + r * tr;
-    float h2 = terrain(v2(qh.x, qh.z), 6);
-    V3 n2 = terrain_normal(qh, fmaxf(0.004f, tr * 0.002f), 6);
-    Material m2 = terrain_material(qh, h2, n2);
+    Material m2 = terrain_material(qh);
+    V3 n2 = m2.n;
     V3 Ls = sun_at(qh) * (fmaxf(dot(n2, cP.sun_dir), 0.0f) / PI_F) + sky_lookup(n2.y > 0.0f ? n2 : v3(0, 1, 0));
     V3 Tair;
     V3 ins = scatter(p, r, tr, 6, &Tair);
@@ -850,8 +825,13 @@ __device__ __noinline__ V3 shade_water(V3 p, V3 rd, float t, float level, Rng& r
   } else {
     R = sky_ray(p, r, false);
     if (full) {
-      CloudOut c = march_clouds(p, r, 1e9f, 16, rng.next(), true);
-      R = R * c.T + c.L;
+      CloudOut c = march_clouds(p, r, 1e9f, 40, rng.next(), true);
+      if (c.T < 0.999f) {
+        // behind the haze up to it, as the eye sees a cloud
+        V3 Tc;
+        V3 ins = scatter(p, r, c.depth, 6, &Tc);
+        R = R * c.T + c.L * Tc + ins * (1.0f - c.T);
+      }
     }
   }
   // glitter of the sun
@@ -860,7 +840,7 @@ __device__ __noinline__ V3 shade_water(V3 p, V3 rd, float t, float level, Rng& r
   if (full && vis > 0.0f) vis *= landmark_vis(p + v3(0, 0.002f, 0), l);
   V3 spec = sun_at(p) * (ggx_spec(n, v, l, fminf(0.07f + 0.004f * t, 0.3f), 0.02f) * vis);
   // body of the water: seabed seen through absorbing water
-  float depth_m = fmaxf(level - terrain(v2(p.x, p.z), 7), 0.0f) * 1000.0f;
+  float depth_m = fmaxf(level - relief_hw(p).x, 0.0f) * 1000.0f;
   V3 sigma = v3(0.32f, 0.055f, 0.028f);  // per metre
   V3 path = vexp(sigma * (-2.2f * fminf(depth_m, 300.0f)));
   V3 Ein = sun_at(p) * (fmaxf(cP.sun_dir.y, 0.0f) / PI_F) + sky_lookup(v3(0, 1, 0)) * 0.8f;
@@ -895,12 +875,8 @@ __global__ void k_sunvis() {
 
 // The eye ray's distance to terrain or sea, or -1.
 __device__ __forceinline__ float primary_march(V3 o, V3 d, float pix) {
-  // far enough to reach the horizon from any height (from 100 km it is 1,130 km away)
-  float hz = sqrtf(2.0f * PLANET_R * fmaxf(alt_flat(o), 0.0f)) + 300.0f;
-  // below 10 km the horizon is inside 360 km and haze hides what lies past it;
-  // from higher up the march reaches the horizon, with more steps
-  bool high = hz > 360.0f + 300.0f;
-  return march_terrain(o, d, 0.0f, high ? hz : 360.0f, high ? 360 : 260, 9, fmaxf(0.6f * pix, 0.0002f));
+  float far = march_reach(alt_flat(o));
+  return march_terrain(o, d, 0.0f, far, far > 360.0f ? 420 : 340, fmaxf(0.6f * pix, 0.0002f));
 }
 
 // th_pre: the eye ray's march, when k_march already took it (-2 when not).
@@ -909,10 +885,11 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
   hres.alb = v3(1.0f);
   hres.nrm = -d;
   float th = th_pre > -1.5f ? th_pre : primary_march(o, d, pix);
+  const bool over_cirrus = alt_flat(o) > CIRRUS_KM;
   V3 L;
   if (th >= 0.0f) {
     V3 p = o + d * th;
-    V2 hw = terrain_hw(v2(p.x, p.z), macro_at(v2(p.x, p.z)), 8);
+    V2 hw = relief_hw(p);
     float h = hw.x, wl = hw.y;
     if (h <= wl) {
       L = shade_water(p, d, th, wl, rng, true);
@@ -932,11 +909,16 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
     hres.dist = th;
   } else {
     L = sky_ray(o, d, true);
+    if (!over_cirrus) {
+      float Tc;
+      V3 ci = cirrus(o, d, &Tc);
+      L = L * Tc + ci;
+    }
     hres.dist = 1e9f;
     hres.id = 0.0f;
   }
   // clouds in front of whatever was hit
-  CloudOut c = march_clouds(o, d, th >= 0.0f ? th : 1e9f, 40, rng.next(), false);
+  CloudOut c = march_clouds(o, d, th >= 0.0f ? th : 1e9f, 96, rng.next(), false);
   if (c.T < 0.999f) {
     V3 Ta;
     V3 ins = scatter(o, d, c.depth, 8, &Ta);
@@ -953,6 +935,12 @@ __device__ Hit trace(V3 o, V3 d, float pix, Rng& rng, float th_pre = -2.0f) {
     hres.dist = c.depth;
     hres.nrm = -d;
     hres.cloud = true;
+  }
+  // from above it, the high ice lies in front of everything under it
+  if (over_cirrus) {
+    float Tc;
+    V3 ci = cirrus(o, d, &Tc);
+    L = L * Tc + ci;
   }
   // crepuscular rays, in front of the cloud or ground they reach
   if (cP.rays > 0.0f) {
@@ -998,7 +986,7 @@ __device__ float occ_vis(const Occ& o, float t) {
   float cov = 0.0f;
   bool ground = false;
   for (int k = 0; k < 4; k++) {
-    float th = march_terrain(cP.cam.pos, ray_dir(cP.cam, o.X + ox[k], o.Y + oy[k]), 0.0f, t, 260, 9,
+    float th = march_terrain(cP.cam.pos, ray_dir(cP.cam, o.X + ox[k], o.Y + oy[k]), 0.0f, t, 260,
                              fmaxf(0.6f * o.pix, 0.0002f));
     cov += th >= 0.0f ? 0.0f : 0.25f;
     ground = ground || th >= 0.0f;
@@ -1044,12 +1032,12 @@ __device__ V3 draw_type(const GText& g, int gi, V3 o, V3 d, V3 base, float pix, 
   V3 tr = g_ttr[gi], ins = g_tins[gi];
   float haze = 1.0f - (tr.x + tr.y + tr.z) * (1.0f / 3.0f);
   float out = fmaxf(dist, 0.0f);
-  // The shade: near the letters, what lies behind is held below 0.22 of the
+  // The shade: near the letters, what lies behind is held below 0.17 of the
   // exposed range (bright cloud is darkened, dark sky and ground are left
   // alone), fading out over about 0.14 em.
   float sh = g.shade * g.alpha * __expf(-out * (1.0f / 0.14f));
   float lb = lum(base) * cP.exposure;
-  if (lb > 0.22f) base = base * (1.0f - sh * (1.0f - 0.22f / lb));
+  if (lb > 0.17f) base = base * (1.0f - sh * (1.0f - 0.17f / lb));
   // the type's light is set against the frame's exposure, so it reads as
   // near white at any time of day
   V3 Le = g.color * (1.0f / cP.exposure);
@@ -1761,7 +1749,7 @@ __global__ void k_finish(uint8_t* rgba, float4* hdr, const float4* resolved, con
                    0.01f * __expf(-ang * (1.0f / 0.35f)));
   }
   hdr[idx] = make_float4(color.x, color.y, color.z, c.w);  // w: the samples resolved into the pixel (`quality --encode`)
-  // tone map: ACES (fitted RRT + ODT), a warm/cool split, a light vignette in
+  // tone map: ACES (fitted RRT + ODT), a warm/cool split, some colour back, a light vignette in
   // whole-image coordinates, sRGB, dither by whole-image pixel
   V3 t = color * cP.exposure;
   // lift the deepest shadows before the curve's toe crushes them: up to 1.5x
@@ -1769,7 +1757,9 @@ __global__ void k_finish(uint8_t* rgba, float4* hdr, const float4* resolved, con
   t = t * (1.0f + 0.5f * __expf(-lum(t) * (1.0f / 0.04f)));
   t = aces_fitted(t);
   float l = lum(t);
-  t = t * mix(v3(0.96f, 0.99f, 1.06f), v3(1.05f, 1.0f, 0.93f), smoothstepf(0.1f, 0.7f, l));
+  t = t * mix(v3(0.97f, 0.99f, 1.05f), v3(1.04f, 1.0f, 0.95f), smoothstepf(0.1f, 0.7f, l));
+  l = lum(t);
+  t = v3(l) + (t - v3(l)) * 1.16f;  // the curve mutes colour: put it back
   float vx = (X + 0.5f) / cP.full_w - 0.5f, vy = (Y + 0.5f) / cP.full_h - 0.5f;
   t = t * (1.0f - 0.28f * (vx * vx + vy * vy));
   float dith = (u01(hash4((uint32_t)X, (uint32_t)Y, 0xD17Eu, 0u)) - 0.5f) * (1.0f / 255.0f);
@@ -1844,12 +1834,17 @@ __global__ void k_nv12(const uint8_t* src, int sw, int sh, uint8_t* dst, size_t 
   uv[1] = (uint8_t)clampf(Cr + 0.5f, 0.0f, 255.0f);
 }
 
-// ---------------------------------------------------------------- cloud volume
+// ---------------------------------------------------------------- cloud volumes
 
-__global__ void k_cloud_volume(float* out) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, z = blockIdx.z;
-  if (x >= CLOUD_N) return;
-  out[(z * CLOUD_N + y) * CLOUD_N + x] = cloud_voxel(x, y, z);
+__global__ void k_cloud_volume(cudaSurfaceObject_t out, bool detail) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, z = blockIdx.z;
+  float v = detail ? cloud_detail_voxel(x, y, z) : cloud_voxel(x, y, z);
+  surf3Dwrite((unsigned short)(v * 65535.0f + 0.5f), out, x * sizeof(unsigned short), y, z);
+}
+__global__ void k_cloud_map(cudaSurfaceObject_t out) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+  V4 m = cloud_map_texel(x, y);
+  surf2Dwrite(make_float4(m.x, m.y, m.z, m.w), out, x * sizeof(float4), y);
 }
 
 // ---------------------------------------------------------------- host
@@ -1943,66 +1938,201 @@ bool Renderer::init(std::string* err) {
     CK(cudaMalloc(&sky_, sizeof(V4) * SKY_W * SKY_H));
     k_transmittance<<<dim3((TRANS_W + 63) / 64, TRANS_H), 64, 0, st>>>((V4*)trans_);
     CK(cudaGetLastError());
-    // cloud volume -> 3D texture with trilinear filtering and wrap
-    float* vol = nullptr;
-    CK(cudaMalloc(&vol, sizeof(float) * CLOUD_N * CLOUD_N * CLOUD_N));
-    k_cloud_volume<<<dim3(CLOUD_N / 64, CLOUD_N, CLOUD_N), 64, 0, st>>>(vol);
-    CK(cudaGetLastError());
-    cudaChannelFormatDesc cd = cudaCreateChannelDesc<float>();
-    cudaArray_t arr;
-    CK(cudaMalloc3DArray(&arr, &cd, make_cudaExtent(CLOUD_N, CLOUD_N, CLOUD_N)));
-    cudaMemcpy3DParms cp = {};
-    cp.srcPtr = make_cudaPitchedPtr(vol, CLOUD_N * sizeof(float), CLOUD_N, CLOUD_N);
-    cp.dstArray = arr;
-    cp.extent = make_cudaExtent(CLOUD_N, CLOUD_N, CLOUD_N);
-    cp.kind = cudaMemcpyDeviceToDevice;
-    CK(cudaMemcpy3DAsync(&cp, st));
-    cloud_arr_ = arr;
-    cudaResourceDesc rd = {};
-    rd.resType = cudaResourceTypeArray;
-    rd.res.array.array = arr;
-    cudaTextureDesc td = {};
-    td.addressMode[0] = td.addressMode[1] = td.addressMode[2] = cudaAddressModeWrap;
-    td.filterMode = cudaFilterModeLinear;
-    td.readMode = cudaReadModeElementType;
-    td.normalizedCoords = 1;
-    cudaTextureObject_t tex;
-    CK(cudaCreateTextureObject(&tex, &rd, &td, nullptr));
-    cloud_tex_ = tex;
-    Globals g{(const V4*)noise_, (const V4*)trans_, (const V4*)sky_, tex, 0, nullptr};
+    // the clouds' two volumes and map -> textures, filtered and wrapping
+    auto cloud_texture = [&](cudaArray_t arr, cudaTextureReadMode mode, cudaSurfaceObject_t* surf) {
+      cudaResourceDesc rd = {};
+      rd.resType = cudaResourceTypeArray;
+      rd.res.array.array = arr;
+      CK(cudaCreateSurfaceObject(surf, &rd));
+      cudaTextureDesc td = {};
+      td.addressMode[0] = td.addressMode[1] = td.addressMode[2] = cudaAddressModeWrap;
+      td.filterMode = cudaFilterModeLinear;
+      td.readMode = mode;
+      td.normalizedCoords = 1;
+      cudaTextureObject_t t;
+      CK(cudaCreateTextureObject(&t, &rd, &td, nullptr));
+      return t;
+    };
+    Globals g{(const V4*)noise_, (const V4*)trans_, (const V4*)sky_};
+    for (int i = 0; i < 2; i++) {
+      cudaChannelFormatDesc cd = cudaCreateChannelDesc<unsigned short>();
+      cudaArray_t arr;
+      CK(cudaMalloc3DArray(&arr, &cd, make_cudaExtent(CLOUD_N, CLOUD_N, CLOUD_N), cudaArraySurfaceLoadStore));
+      cudaSurfaceObject_t surf;
+      (i ? g.cloud_detail : g.cloud) = cloud_texture(arr, cudaReadModeNormalizedFloat, &surf);
+      k_cloud_volume<<<dim3(CLOUD_N / 16, CLOUD_N / 8, CLOUD_N), dim3(16, 8), 0, st>>>(surf, i == 1);
+      CK(cudaGetLastError());
+    }
+    {
+      cudaChannelFormatDesc cd = cudaCreateChannelDesc<float4>();
+      cudaArray_t arr;
+      CK(cudaMallocArray(&arr, &cd, CLOUD_MAP_N, CLOUD_MAP_N, cudaArraySurfaceLoadStore));
+      cudaSurfaceObject_t surf;
+      g.cloud_map = cloud_texture(arr, cudaReadModeElementType, &surf);
+      k_cloud_map<<<dim3(CLOUD_MAP_N / 16, CLOUD_MAP_N / 8), dim3(16, 8), 0, st>>>(surf);
+      CK(cudaGetLastError());
+    }
     CK(cudaMemcpyToSymbolAsync(cG, &g, sizeof g, 0, cudaMemcpyHostToDevice, st));
-    // bake the large-scale terrain fields into a filtered 2D texture
-    float4* mac = nullptr;
-    CK(cudaMalloc(&mac, sizeof(float4) * MACRO_N * MACRO_N));
-    k_macro<<<dim3(MACRO_N / 128, MACRO_N), 128, 0, st>>>(mac);
-    CK(cudaGetLastError());
-    cudaChannelFormatDesc md = cudaCreateChannelDesc<float4>();
-    cudaArray_t marr;
-    CK(cudaMallocArray(&marr, &md, MACRO_N, MACRO_N));
-    CK(cudaMemcpy2DToArrayAsync(marr, 0, 0, mac, MACRO_N * sizeof(float4), MACRO_N * sizeof(float4), MACRO_N,
-                                cudaMemcpyDeviceToDevice, st));
-    cudaResourceDesc mrd = {};
-    mrd.resType = cudaResourceTypeArray;
-    mrd.res.array.array = marr;
-    cudaTextureDesc mtd = {};
-    mtd.addressMode[0] = mtd.addressMode[1] = cudaAddressModeClamp;
-    mtd.filterMode = cudaFilterModeLinear;
-    mtd.readMode = cudaReadModeElementType;
-    mtd.normalizedCoords = 1;
-    cudaTextureObject_t mtex;
-    CK(cudaCreateTextureObject(&mtex, &mrd, &mtd, nullptr));
-    g.macro = mtex;
-    g.macro_arr = mac;
+    relief_alloc();
+    g.relief_h = relief_tex_[0];
+    g.relief_n = relief_tex_[1];
+    g.relief_a = relief_tex_[2];
     g.sdf = sdf_tex_;
     g.puffs = (const short*)puffs_dev;
     CK(cudaMemcpyToSymbolAsync(cG, &g, sizeof g, 0, cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
-    CK(cudaFree(vol));
   } catch (const std::exception& e) {
     *err = e.what();
     return false;
   }
   return true;
+}
+
+// The baked ground's textures: three arrays of RELIEF_LEVELS layers, and the scratch a bake uses.
+void Renderer::relief_alloc() {
+  for (int i = 0; i < 3; i++) {
+    cudaChannelFormatDesc d = i == 0 ? cudaCreateChannelDesc<float2>() : cudaCreateChannelDescHalf4();
+    cudaArray_t arr;
+    CK(cudaMalloc3DArray(&arr, &d, make_cudaExtent(RELIEF_N, RELIEF_N, RELIEF_LEVELS),
+                         cudaArrayLayered | cudaArraySurfaceLoadStore));
+    cudaResourceDesc rd = {};
+    rd.resType = cudaResourceTypeArray;
+    rd.res.array.array = arr;
+    cudaTextureDesc td = {};
+    td.addressMode[0] = td.addressMode[1] = cudaAddressModeWrap;
+    td.filterMode = cudaFilterModeLinear;
+    td.readMode = cudaReadModeElementType;
+    td.normalizedCoords = 1;
+    cudaTextureObject_t t;
+    CK(cudaCreateTextureObject(&t, &rd, &td, nullptr));
+    relief_tex_[i] = t;
+    cudaSurfaceObject_t s;
+    CK(cudaCreateSurfaceObject(&s, &rd));
+    relief_surf_[i] = s;
+  }
+  for (auto& p : relief_scratch_) CK(cudaMalloc(&p, sizeof(float4) * (RELIEF_N + 2) * (RELIEF_ROWS + 2)));
+  for (auto& c : relief_at_) c = {INT_MIN, INT_MIN};
+}
+
+void Renderer::relief_bake(int level, int x0, int y0, int w, int h) {
+  cudaStream_t st = (cudaStream_t)stream_;
+  for (int y = 0; y < h; y += RELIEF_ROWS) {
+    int n = std::min(RELIEF_ROWS, h - y);
+    dim3 bs(8, 8);
+    k_relief_ground<<<dim3((w + 9) / 8, (n + 9) / 8), bs, 0, st>>>((float4*)relief_scratch_[0], (float4*)relief_scratch_[1],
+                                                                 level, x0, y0 + y, w, n);
+    k_relief_surface<<<dim3((w + 7) / 8, (n + 7) / 8), bs, 0, st>>>(
+        (const float4*)relief_scratch_[0], (const float4*)relief_scratch_[1], relief_surf_[0], relief_surf_[1],
+        relief_surf_[2], level, x0, y0 + y, w, n);
+    CK(cudaGetLastError());
+  }
+  stats_.relief_texels += (long long)w * h;
+}
+
+__global__ void k_relief_clear(cudaSurfaceObject_t sh, cudaSurfaceObject_t sn, cudaSurfaceObject_t sa, int level) {
+  int x = (blockIdx.x * blockDim.x + threadIdx.x) * 8, y = blockIdx.y * blockDim.y + threadIdx.y;
+  // far below any ground: nothing hits it, nothing is in its shadow
+  surf2DLayeredwrite(make_float2(-50.0f, -50.0f), sh, x, y, level);
+  surf2DLayeredwrite(half4_bits(0.0f, 0.0f, 0.4f, 0.0f), sn, x, y, level);
+  surf2DLayeredwrite(half4_bits(0.1f, 0.1f, 0.1f, 1.0f), sa, x, y, level);
+}
+
+// The directions over the ground the whole image sees: around `mid`, up to `half` radians either
+// side (PI_F: all of them, as when it looks down). Of the image and not of this tile: rays go on
+// from what a tile sees to ground it does not (shadows, reflections, the sun's glare), and tiles
+// that start together must have the same ground there.
+struct ViewWedge {
+  float mid = 0, half = PI_F;
+};
+static ViewWedge view_wedge(const FrameParams& p) {
+  ViewWedge w;
+  const GCam& c = p.cam;
+  const float x0 = -1.05f, x1 = 1.05f, y0 = 1.05f, y1 = -1.05f;  // and the guard around it
+  auto ray = [&](float u, float v) { return normalize(c.fwd + c.right * (u * c.tan_half * c.aspect) + c.up * (v * c.tan_half)); };
+  V3 m = ray(0.5f * (x0 + x1), 0.5f * (y0 + y1));
+  if (m.x * m.x + m.z * m.z < 0.1f) return w;
+  float mid = atan2f(m.z, m.x), half = 0;
+  for (int i = 0; i <= 8; i++)
+    for (int j = 0; j <= 8; j++) {
+      V3 d = ray(x0 + (x1 - x0) * i / 8.0f, y0 + (y1 - y0) * j / 8.0f);
+      if (d.x * d.x + d.z * d.z < 0.1f) return w;
+      half = fmaxf(half, fabsf(remainderf(atan2f(d.z, d.x) - mid, 2 * PI_F)));
+    }
+  w.mid = mid;
+  w.half = fminf(half + 0.03f, PI_F);
+  return w;
+}
+
+void Renderer::set_relief_per_frame(long long n) {
+  relief_per_frame_ = n;
+  relief_cold_.clear();
+  for (auto& c : relief_at_) c = {INT_MIN, INT_MIN};
+}
+
+// Bring every level a frame reads around the camera: bake what came into range since the last frame.
+void Renderer::relief_update(const FrameParams& p) {
+  stats_.relief_texels = 0;
+  auto cold = [&](auto drop) { relief_cold_.erase(std::remove_if(relief_cold_.begin(), relief_cold_.end(), drop), relief_cold_.end()); };
+  auto floor_div = [](int a, int b) { return a >= 0 ? a / b : -((b - 1 - a) / b); };
+  bool fresh = false;
+  for (int l = p.relief_min; l <= p.relief_max; l++) {
+    float s = relief_texel(l) * RELIEF_SNAP;
+    int cx = (int)floorf(p.cam.pos.x / s + 0.5f) * RELIEF_SNAP, cy = (int)floorf(p.cam.pos.z / s + 0.5f) * RELIEF_SNAP;
+    std::pair<int, int>& at = relief_at_[l];
+    int x0 = cx - RELIEF_N / 2, y0 = cy - RELIEF_N / 2;
+    long long dx = (long long)cx - at.first, dy = (long long)cy - at.second;
+    if (std::llabs(dx) >= RELIEF_N || std::llabs(dy) >= RELIEF_N) {
+      if (relief_per_frame_ > 0) {
+        cold([&](const ReliefBlock& b) { return b.level == l; });
+        k_relief_clear<<<dim3(RELIEF_N / 16, RELIEF_N / 16), dim3(16, 16), 0, (cudaStream_t)stream_>>>(relief_surf_[0], relief_surf_[1], relief_surf_[2], l);
+        for (int y = floor_div(y0, RELIEF_BLOCK); y * RELIEF_BLOCK < y0 + RELIEF_N; y++)
+          for (int x = floor_div(x0, RELIEF_BLOCK); x * RELIEF_BLOCK < x0 + RELIEF_N; x++) relief_cold_.push_back({l, x, y});
+        fresh = true;
+      } else {
+        relief_bake(l, x0, y0, RELIEF_N, RELIEF_N);
+      }
+    } else {
+      int ax = (int)std::llabs(dx), ay = (int)std::llabs(dy);
+      if (ax) relief_bake(l, dx > 0 ? x0 + RELIEF_N - ax : x0, y0, ax, RELIEF_N);
+      if (ay) relief_bake(l, dx < 0 ? x0 + ax : x0, dy > 0 ? y0 + RELIEF_N - ay : y0, RELIEF_N - ax, ay);
+    }
+    at = {cx, cy};
+  }
+  if (relief_cold_.empty()) return;
+  // The part of a block still in range, baked together with the ones after it in its row.
+  auto bake = [&](std::vector<ReliefBlock>& v) {
+    std::sort(v.begin(), v.end(), [](const ReliefBlock& a, const ReliefBlock& b) {
+      return std::tie(a.level, a.y, a.x) < std::tie(b.level, b.y, b.x);
+    });
+    for (size_t i = 0, j; i < v.size(); i = j) {
+      for (j = i + 1; j < v.size() && v[j].level == v[i].level && v[j].y == v[i].y && v[j].x == v[j - 1].x + 1;) j++;
+      int X0 = relief_at_[v[i].level].first - RELIEF_N / 2, Y0 = relief_at_[v[i].level].second - RELIEF_N / 2;
+      int x0 = std::max(v[i].x * RELIEF_BLOCK, X0), x1 = std::min((v[j - 1].x + 1) * RELIEF_BLOCK, X0 + RELIEF_N);
+      int y0 = std::max(v[i].y * RELIEF_BLOCK, Y0), y1 = std::min((v[i].y + 1) * RELIEF_BLOCK, Y0 + RELIEF_N);
+      if (x0 < x1 && y0 < y1) relief_bake(v[i].level, x0, y0, x1 - x0, y1 - y0);
+    }
+  };
+  ViewWedge w = view_wedge(p);
+  auto seen = [&](const ReliefBlock& b) {
+    float s = relief_texel(b.level), size = RELIEF_BLOCK * s;
+    float x = (b.x + 0.5f) * size - p.cam.pos.x, z = (b.y + 0.5f) * size - p.cam.pos.z;
+    float d = sqrtf(x * x + z * z), r = 0.7072f * size + 2 * s;
+    if (d - r > RELIEF_REACH * s) return false;  // past the distance this level is read to
+    return d <= r || fabsf(remainderf(atan2f(z, x) - w.mid, 2 * PI_F)) <= w.half + asinf(r / d);
+  };
+  std::vector<ReliefBlock> now;
+  auto first = [&](const ReliefBlock& b) { return b.level >= p.relief_min && b.level <= p.relief_max && seen(b); };
+  for (const ReliefBlock& b : relief_cold_)
+    if (first(b)) now.push_back(b);
+  cold(first);
+  // of the rest, the coarse levels first: they hold the mountains that cast the long shadows
+  if (fresh) std::stable_sort(relief_cold_.begin(), relief_cold_.end(), [](const ReliefBlock& a, const ReliefBlock& b) { return a.level < b.level; });
+  if (!fresh)
+    for (long long n = 0; !relief_cold_.empty() && n < relief_per_frame_; n += RELIEF_BLOCK * RELIEF_BLOCK) {
+      now.push_back(relief_cold_.back());
+      relief_cold_.pop_back();
+    }
+  bake(now);
 }
 
 double Renderer::drawn_pixels(const Tile& t) const {
@@ -2086,6 +2216,10 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
   uint64_t key = 0;
   bool held = false;
   FrameParams p = build_frame(s, tile, t, &key, &held);
+  CK(cudaEventRecord((cudaEvent_t)ev0_, st));
+  relief_update(p);
+  const bool was_cold = relief_was_cold_, cold = !relief_cold_.empty();
+  relief_was_cold_ = cold;
   // Under 0.5 samples per drawn pixel, draw a checkerboard: one sample on
   // half the pixels per frame, or on a quarter under 0.3. (A checkerboard
   // frame is noisier, which costs bits and seams in the encoder, so wall tiles
@@ -2123,7 +2257,9 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     p.hold = 0;
     reset_history();
   } else if (held) {
-    if (new_hold) {
+    // what missing ground shades is not final: the hold starts over on each frame drawn without it,
+    // and on the first one drawn with all of it
+    if (new_hold || cold || was_cold) {
       CK(cudaMemsetAsync(hold_sum_, 0, ne * sizeof(float4), st));
       CK(cudaMemsetAsync(hold_aux_, 0, ne * sizeof(float2), st));
       CK(cudaMemsetAsync(hold_g_, 0, ne * sizeof(float4), st));
@@ -2155,7 +2291,6 @@ void Renderer::render(const Scene& s, const Tile& tile, double t, bool accumulat
     if (have) p.hist_cam[h] = ring_cam_[r];
   }
   CK(cudaMemcpyToSymbolAsync(cP, &p, sizeof p, 0, cudaMemcpyHostToDevice, st));
-  CK(cudaEventRecord((cudaEvent_t)ev0_, st));
   k_sky<<<dim3(SKY_W / 64, SKY_H), 64, 0, st>>>((V4*)sky_);
   k_sunvis<<<1, 1, 0, st>>>();
   k_textlight<<<1, MAX_TEXTS, 0, st>>>();

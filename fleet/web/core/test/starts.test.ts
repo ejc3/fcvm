@@ -37,7 +37,6 @@ import {
   pinSpecificReceipt,
   pinTileSelection,
   rebaseStartsClock,
-  setFollowSelectedTile,
   tileToVisualCell,
   visualCellToTile,
 } from "../starts.ts";
@@ -224,7 +223,7 @@ describe("starts binary protocol", () => {
     expect(state.tiles[11]!.outlineOnly).toBe(true);
     expect(state.tiles[12]!.outlineOnly).toBe(false);
 
-    state.selectedTile = 12;
+    pinTileSelection(state, 12);
     const hud = buildHudSnapshot(state);
     expect(hud.selectedReceipt?.tile).toBe(12);
     expect(hud.selectedReceipt?.rememberGetOk).toBe(true);
@@ -235,7 +234,8 @@ describe("starts binary protocol", () => {
       const f0 = renderSceneFrame(scene.id, 0);
       const f1 = renderSceneFrame(scene.id, 1);
       expect(f0.byteLength).toBe(BOARD_TILES * 4);
-      if (scene.fps > 0) {
+      // Full board is the one that changes every flap (starts-full.test.ts).
+      if (scene.fps > 0 && !scene.everyFlap) {
         const deltas = diffBoardFrames(f0, f1);
         expect(deltas.length).toBeGreaterThan(0);
         expect(deltas.length).toBeLessThan(BOARD_TILES);
@@ -1061,12 +1061,14 @@ describe("starts binary protocol", () => {
     const internal = engine as unknown as {
       ctx: unknown;
       masterGain: unknown;
-      musicBuf: { duration: number };
+      songs: Map<string, unknown>;
+      music: { url: string; loopSec: number };
     };
     engine.enabled = true;
     internal.ctx = fakeCtx;
     internal.masterGain = { connect: () => {}, disconnect: () => {} };
-    internal.musicBuf = { duration: 10 };
+    internal.music = { url: "/audio/test.mp3", loopSec: 10 };
+    internal.songs.set("/audio/test.mp3", { duration: 10 });
 
     engine.btOffsetMs = 0;
     engine.startMusic();
@@ -1115,13 +1117,15 @@ describe("starts binary protocol", () => {
     const internal = engine as unknown as {
       ctx: unknown;
       masterGain: unknown;
-      musicBuf: { duration: number };
+      songs: Map<string, unknown>;
+      music: { url: string; loopSec: number };
     };
     engine.enabled = true;
     engine.btOffsetMs = 150;
     internal.ctx = fakeCtx;
     internal.masterGain = { connect: () => {}, disconnect: () => {} };
-    internal.musicBuf = { duration: 10 };
+    internal.music = { url: "/audio/test.mp3", loopSec: 10 };
+    internal.songs.set("/audio/test.mp3", { duration: 10 });
 
     engine.startMusic();
     expect(starts.length).toBe(1);
@@ -1168,9 +1172,9 @@ describe("starts binary protocol", () => {
       internal.ctx = fakeCtx;
       internal.masterGain = { connect: () => {}, disconnect: () => {} };
 
-      const first = engine.setEnabled(true, true);
+      const first = engine.setEnabled(true, { url: "/audio/test.mp3", loopSec: 10 });
       // User disables Music Sync while the initial asset download is still pending.
-      const second = engine.setEnabled(true, false);
+      const second = engine.setEnabled(true, null);
       while (resolvers.length > 0) resolvers.shift()!();
       await Promise.all([first, second]);
 
@@ -1403,7 +1407,7 @@ describe("starts binary protocol", () => {
     expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
   });
 
-  it("tracks STREAM_FLAG_SIMULATED provenance and pins inspected receipts immutably until follow is enabled", () => {
+  it("tracks STREAM_FLAG_SIMULATED provenance and keeps an inspected receipt while its tile moves on", () => {
     const state = createStartsState();
     const baseUs = 20_000_000;
     ingestStreamFrame(state, {
@@ -1434,15 +1438,10 @@ describe("starts binary protocol", () => {
     expect(state.tiles[42]!.lastReceipt?.vmSeq).toBe(1002);
     expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(1001);
 
-    // Opting into Follow switches the inspector to live updates on tile 42.
-    setFollowSelectedTile(state, true);
-    expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(1002);
-
     // Pinning a specific historical receipt restores exact pinned inspection.
     const oldRec = { ...state.tiles[42]!.lastReceipt!, vmSeq: 777 };
     pinSpecificReceipt(state, oldRec);
     expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(777);
-    expect(buildHudSnapshot(state).followSelectedTile).toBe(false);
   });
 
   it("picks WCAG AA (>= 4.5:1) glyph ink for every Solari palette color and keeps scenes free of fabricated rates", () => {
@@ -1863,13 +1862,6 @@ describe("the stream moves to another host", () => {
     pinSpecificReceipt(state, state.waterfall[0]!);
     // The inspector and the copied record carry no lineage for host A's receipt.
     expect(buildHudSnapshot(state).selectedLineage).toBeNull();
-    // Following the live tile, whose last receipt is host B's here, pairs it with B's lineage; once the tile's receipt is A's it pairs none.
-    const tileRec = state.tiles[7]!.lastReceipt!;
-    state.tiles[7]!.lastReceipt = { ...tileRec, auditOrigin: "ws://host-a/starts/v1" };
-    state.followSelectedTile = true;
-    expect(buildHudSnapshot(state).selectedLineage).toBeNull();
-    state.tiles[7]!.lastReceipt = tileRec;
-    state.followSelectedTile = false;
     pinSpecificReceipt(state, state.waterfall[1]!);
     expect(buildHudSnapshot(state).selectedLineage).toEqual(expect.objectContaining({ tile: 7 }));
   });

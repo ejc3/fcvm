@@ -27,12 +27,14 @@
 #include "../src/jpeg.h"
 #include "../src/json.h"
 #include "../src/nvenc.h"
+#include "../src/ppm.h"
 #include "../src/proto.h"
 #include "../src/scene.h"
 #include "../src/server.h"
 #include "../src/subscriber.h"
 #include "../src/threads.h"
 #include "../src/world.h"
+#include "../src/relief.h"
 #include "check.h"
 #include "clouds_check.h"
 #include "tls_check.h"
@@ -691,7 +693,7 @@ static Scene two_holds() {
 // renderer: fleet/core/tests/autopilot_lap.json holds one lap of keyframes, the same
 // path paused part way, and the pose the coordinator computes at every quarter second.
 // The coordinator starts a pause or a drag from the pose it computes, so it must be the
-// pose this renderer draws; and the eye must clear the ground by more than the 60 m the
+// pose this renderer draws; and the eye must clear the ground by more than the 120 m the
 // renderer would otherwise lift it, which would move the camera off the path.
 static void check_autopilot_lap() {
   std::string me = __FILE__;
@@ -703,7 +705,7 @@ static void check_autopilot_lap() {
   if (ss.str().empty()) return;
   Json j = Json::parse(ss.str());
   const V4* tab = host_noise().tab.data();
-  double min_clear = 1e9, worst_t = 0, max_err = 0;
+  double min_clear = 1e9, min_baked = 1e9, worst_t = 0, max_err = 0;
   int samples = 0;
   for (const char* part : {"lap", "paused"}) {
     std::vector<Keyframe> kf;
@@ -727,12 +729,15 @@ static void check_autopilot_lap() {
       max_err = std::max(max_err, std::fabs(p.fov_deg - s.at("fov_deg").number("fov_deg")));
       double ground = std::max(0.0, (double)surface_h(v2((float)p.pos[0], (float)p.pos[2]), 9, tab));
       if (p.pos[1] - ground < min_clear) { min_clear = p.pos[1] - ground; worst_t = t; }
+      Ground g = relief_at(v2((float)p.pos[0], (float)p.pos[2]), relief_texel(5), tab);
+      min_baked = std::min(min_baked, p.pos[1] - (double)(g.h + g.canopy));
       samples++;
     }
   }
   CHECK(samples > 200, "%d samples", samples);
   CHECK(max_err < 1e-9, "the coordinator's camera differs from the renderer's by %g", max_err);
   CHECK(min_clear > 0.15, "the eye is %.3f km above the ground at t=%.2f", min_clear, worst_t);
+  CHECK(min_baked > 0.08, "the eye is %.3f km above the baked ground", min_baked);
 }
 
 int main() {
@@ -1194,7 +1199,7 @@ int main() {
   {
     // Lakes: somewhere in the basins around the golden-hour view the water
     // stands above the carved floor, and an eye placed at the lake's level is
-    // lifted 60 m above the water, not above the lake bed.
+    // lifted 120 m above the water, not above the lake bed.
     const V4* tab = host_noise().tab.data();
     float bx = 0, bz = 0, bw = 0, bg = 0;
     bool found = false;
@@ -1214,7 +1219,7 @@ int main() {
     Tile t = tile_geometry(s.rect, 16.0 / 9, 180);
     FrameParams p = build_frame(s, t, 0.0, &k, &held);
     double alt = p.cam.pos.y + (bx * bx + bz * bz) / (2.0 * PLANET_R);
-    CHECK(alt >= bw + 0.0599, "an eye at a lake is lifted 60 m above its water");
+    CHECK(alt >= bw + 0.1199, "an eye at a lake is lifted 120 m above its water");
   }
   {
     // The sky clock in Pacific time across both changes of 2026 and 2027, at
@@ -1300,11 +1305,11 @@ int main() {
               ladder_floor(1e6) == 1000000 && ladder_floor(10) == 62500,
           "ladder: %.0f %.0f %.0f %.0f", ladder_floor(250000), ladder_floor(297300), ladder_floor(1e6), ladder_floor(10));
     // A renderer alone at 1280x720 (about 1.08 M drawn pixels) whose fit is
-    // 406 k samples: a stride-2 budget would draw 540 k, so it stays on
+    // 609 k of work (406 k samples at stride 2): a stride-2 budget would draw 540 k samples, so it stays on
     // stride 4 (the 720p row of round 8's first run sat on stride 2 at 31 ms).
     double px720 = 1.08e6;
-    CHECK(samples_for(local_budget(406000, px720), px720) <= 406000 && stride_for(local_budget(406000, px720) / px720) == 4,
-          "a stride's share is not chosen over the fit (budget %.0f)", local_budget(406000, px720));
+    CHECK(trace_work(local_budget(609000, px720), px720) <= 609000 && stride_for(local_budget(609000, px720) / px720) == 4,
+          "a stride's share is not chosen over the fit (budget %.0f)", local_budget(609000, px720));
     CHECK(local_budget(5e6, 50000) == ladder_floor(5e6), "at many samples per pixel the ladder rung stands");
     // The cost model: 50,000 drawn pixels, a fixed 4 ms, the fast path 40 ns
     // per sample. Slot 33.3 ms, target 23.3 ms: 19.3 ms of samples.
@@ -1331,12 +1336,12 @@ int main() {
     // the grid controller's next raise (the rung under fit / 1.15, 297,302) put
     // every pixel at one sample, 550,896 samples, 1.53 times the fit.
     {
-      const double px = 550896, fit = 359222;
+      const double px = 550896, fit = 359222 * stride_cost(2);  // its samples were drawn at stride 2
       double rep = reported_fit(fit, px);
       double up = ladder_floor(rep / 1.15);
-      CHECK(samples_for(up, px) <= fit && samples_for(rep, px) <= fit,
-            "a reported fit never leads to a budget drawing more than the fit (reported %.0f, raise to %.0f draws %.0f of %.0f)",
-            rep, up, samples_for(up, px), fit);
+      CHECK(trace_work(up, px) <= fit && trace_work(rep, px) <= fit,
+            "a reported fit never leads to a budget costing more than the fit (reported %.0f, raise to %.0f costs %.0f of %.0f)",
+            rep, up, trace_work(up, px), fit);
       CHECK(samples_for(rep, px) == px / 2, "and it keeps the stride the tile affords (%.0f)", samples_for(rep, px));
       // a tile that affords every pixel reports up to the edge of one sample a pixel
       double rich = reported_fit(1.2 * px, px);
@@ -1346,9 +1351,15 @@ int main() {
       bool under = true;
       for (double f = 0.1 * px; f < 70 * px; f *= 1.07) {
         double r = reported_fit(f, px);
-        for (double b = 0.05 * px; b <= r; b *= 1.05) under = under && samples_for(b, px) <= std::max(f, px / 4);
+        for (double b = 0.05 * px; b <= r; b *= 1.05) under = under && trace_work(b, px) <= std::max(f, px / 4 * 2.0);
       }
-      CHECK(under, "no budget at or under a reported fit draws more than the fit");
+      // A tile whose whole pixels take 1 ms per 0.02 px keeps to its slot whichever stride it goes to,
+      // with the cost of a stride as measured (README, round 22).
+      for (double f = 0.5 * px; f < 1.1 * px; f *= 1.03) {
+        double r = reported_fit(f, px), measured = stride_for(r / px) == 4 ? 0.51 * px : stride_for(r / px) == 2 ? 0.76 * px : px;
+        under = under && measured <= 1.03 * f;
+      }
+      CHECK(under, "no budget at or under a reported fit costs more than the fit");
     }
     // A drawn-size change keeps the cost model (and so the fit) and scales its
     // fixed part: started again, a tile moved by its height guard between 270 and
@@ -1365,12 +1376,12 @@ int main() {
       // a whole-image renderer alone picks its rung from the fit in samples (Codex
       // on #1515: given the reported budget, 1,000,000 pixels fitting 600,000
       // samples took 297,302, a quarter-sample stride-2 frame, not 420,448)
-      CHECK(own_budget(600000, 0, 1e6) == 420448, "a whole-image renderer fitting 600,000 samples on 1,000,000 pixels takes 420,448 (%.0f)",
-            own_budget(600000, 0, 1e6));
+      CHECK(own_budget(800000, 0, 1e6) == 420448, "a whole-image renderer fitting 800,000 samples of work on 1,000,000 pixels takes 420,448 (%.0f)",
+            own_budget(800000, 0, 1e6));
       bool own_raw = false;
       for (auto& l : source_lines("../src/pipeline.cpp"))
-        own_raw = own_raw || l.find("own_budget(fit_samples, fit_now_samples, px)") != std::string::npos;
-      CHECK(own_raw, "the pipeline gives a whole-image renderer's rung the fits in samples");
+        own_raw = own_raw || l.find("own_budget(fit_work, fit_now_work, px)") != std::string::npos;
+      CHECK(own_raw, "the pipeline gives a whole-image renderer's rung the fits in trace_work");
       bool reset = false;
       for (auto& l : source_lines("../src/pipeline.cpp")) reset = reset || l.find("cost_ = CostModel()") != std::string::npos;
       CHECK(!reset, "the pipeline keeps its cost model when the drawn size changes");
@@ -1505,17 +1516,17 @@ int main() {
     // and a viewer asks 432, at the grid budget of 176,777. A frame here costs
     // 45 ns per sample traced, 2.7 us per 1,000 drawn pixels for the rest of the
     // render and 1.5 ms of encodes (a T4 at full clocks, a terrain tile: 6.2 ms
-    // render, 5.9 ms trace at 180; 12 ms, 10.8 ms at 432). At 180 the budget
-    // draws 2 samples a pixel, at 432 a stride-2 checkerboard: about the same
-    // samples, so 432 costs about what 180 does. Predicted from the drawn pixels
-    // alone, 432 looked 4.4 times as costly and the tile stayed at 180.
+    // render, 5.9 ms trace at 180). At 180 the budget draws 2 samples a pixel, at
+    // 432 a stride-2 checkerboard: about the same samples, each half as costly
+    // again. Predicted from the drawn pixels alone, 432 looked 4.4 times as
+    // costly and the tile stayed at 180.
     {
       const double budget = 176777;
-      auto samples = [&](int h) { return samples_for(budget, px(h)); };
+      auto work = [&](int h) { return trace_work(budget, px(h)); };
       auto cost = [&](int h) {
         HeightGuard::Cost c;
-        c.samples = samples(h);
-        c.trace_ms = 45e-6 * c.samples;
+        c.work = work(h);
+        c.trace_ms = 45e-6 * c.work;
         c.render_ms = c.trace_ms + 2.7e-6 * px(h);
         c.enc_ms = 1.5;
         return c;
@@ -1528,7 +1539,7 @@ int main() {
         // the aggregator first, alone for 20 s; then the viewer as well
         std::vector<int> asked = pass == 0 ? std::vector<int>{180} : std::vector<int>{180, 432};
         for (double end = t + (pass == 0 ? 20 : 30); t < end;) {
-          int h = both.choose(asked, px, samples, t);
+          int h = both.choose(asked, px, work, t);
           HeightGuard::Cost c = cost(h);
           long long slots = std::max(1LL, (long long)std::ceil(c.frame_ms() / fslot - 1e-9));
           both.observe(t, h, c);
@@ -1539,20 +1550,39 @@ int main() {
       }
       CHECK(last == 432 && skipped == 0, "a tile asked 180 and 432 at one budget draws 432 (drew %d, %lld skipped; %.1f ms at 432)",
             last, skipped, cost(432).frame_ms());
+      // On ground where 432 really takes 30 ms a frame it is never tried: its samples cost more
+      // than the ones measured at 180.
+      HeightGuard dear;
+      auto units = [&](int h) { return samples_for(budget, px(h)) * (h == 432 ? 1.5 : 1.0); };  // measured: stride 2 costs half as much again
+      const double ns = (30 - 1.5 - 2.7e-6 * px(432)) / units(432);
+      int tried = 0;
+      for (int k = 0; k < 900; k++) {
+        double now = k * fslot / 1000.0;
+        std::vector<int> asked = k < 300 ? std::vector<int>{180} : std::vector<int>{180, 432};
+        int h = dear.choose(asked, px, work, now);
+        tried += h == 432;
+        HeightGuard::Cost c;
+        c.work = work(h);
+        c.trace_ms = ns * units(h);
+        c.render_ms = c.trace_ms + 2.7e-6 * px(h);
+        c.enc_ms = 1.5;
+        dear.observe(now, h, c);
+      }
+      CHECK(tried == 0, "432 lines at 30 ms a frame drawn %d times on a prediction from 180", tried);
       // and a budget at which 432 really costs more than the slot affords keeps
       // 180: one sample on every pixel at 432 (4 a pixel at 180)
       const double big = px(432);
-      auto samples2 = [&](int h) { return samples_for(big, px(h)); };
+      auto work2 = [&](int h) { return trace_work(big, px(h)); };
       HeightGuard heavy;
       int last2 = 0;
       double t2 = 0;
       for (int pass = 0; pass < 2; pass++) {
         std::vector<int> asked = pass == 0 ? std::vector<int>{180} : std::vector<int>{180, 432};
         for (double end = t2 + 20; t2 < end;) {
-          int h = heavy.choose(asked, px, samples2, t2);
+          int h = heavy.choose(asked, px, work2, t2);
           HeightGuard::Cost c;
-          c.samples = samples2(h);
-          c.trace_ms = 45e-6 * c.samples;
+          c.work = work2(h);
+          c.trace_ms = 45e-6 * c.work;
           c.render_ms = c.trace_ms + 2.7e-6 * px(h);
           c.enc_ms = 1.5;
           heavy.observe(t2, h, c);
@@ -1561,7 +1591,7 @@ int main() {
         }
       }
       CHECK(last2 == 180, "at a budget of 1 sample a pixel at 432 (%.1f ms there) the tile keeps 180 (drew %d)",
-            45e-6 * samples_for(big, px(432)) + 2.7e-6 * px(432) + 1.5, last2);
+            45e-6 * trace_work(big, px(432)) + 2.7e-6 * px(432) + 1.5, last2);
     }
   }
   {
@@ -2059,6 +2089,95 @@ int main() {
     for (auto& l : source_lines("../src/render.cu"))
       passed = passed || l.find("occ.cloud = cloud_bit(cur_g[") != std::string::npos;
     CHECK(passed, "k_finish gives occ_vis the pixel's cloud bit");
+  }
+
+  // The baked ground (relief.h): gullies' spurs, rock and trees stand above surface_h.
+  {
+    const V4* tab = host_noise().tab.data();
+    Tile tl = tile_geometry(Rect{0, 0, 1, 1}, 16.0 / 9, 432);
+    uint64_t k;
+    bool held;
+    auto top = [&](V2 q, int level) {
+      Ground g = relief_at(q, relief_texel(level), tab);
+      return fmaxf(g.h + g.canopy, g.water);
+    };
+    auto rise = [&](V2 q, int level) { return top(q, level) - surface_h(q, 9, tab); };
+    // the highest rises: the best of a coarse sweep, each climbed from there
+    float highest = 0, least = 1e9f;
+    V2 where = v2(0, 0);
+    std::vector<std::pair<float, V2>> best;
+    for (int i = 0; i < 40000; i++) {
+      V2 q = v2(-120 + 180 * relief_u(relief_hash(i, 1, 7u)), -120 + 180 * relief_u(relief_hash(i, 2, 7u)));
+      best.push_back({rise(q, 3), q});
+    }
+    std::partial_sort(best.begin(), best.begin() + 40, best.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    best.resize(40);
+    best.push_back({0, v2(-26.6731f, -62.2588f)});  // found by a longer search: 174 m
+    for (auto& [r0, q] : best) {
+      for (float step = 0.05f; step > 0.0005f; step *= 0.6f)
+        for (int i = 0; i < 24; i++) {
+          V2 n = q + v2(cosf(i * 0.2618f), sinf(i * 0.2618f)) * step;
+          if (rise(n, 3) > rise(q, 3)) q = n;
+        }
+      for (int l = 0; l < 8; l++) highest = fmaxf(highest, rise(q, l));
+      // the camera put on the ground there is lifted clear of all of it
+      Scene s = default_scene();
+      s.loop_s = 0;
+      s.camera = {{0, {q.x, 0, q.y}, {q.x + 1, 0.2, q.y}, 50}};
+      FrameParams p = build_frame(s, tl, 1.0, &k, &held);
+      for (int l = 0; l < 8; l++)
+        if (float c = alt_flat(p.cam.pos) - top(v2(p.cam.pos.x, p.cam.pos.z), l); c < least) { least = c; where = q; }
+    }
+    CHECK(highest > 0.15f && highest < RELIEF_RISE_KM, "the ground rises %.0f m above surface_h (RELIEF_RISE_KM allows %.0f)",
+          1000 * highest, 1000 * RELIEF_RISE_KM);
+    // nothing stands above the height the marches stop looking at
+    float peak = 0;
+    for (int i = 0; i < 20000; i++) {
+      V2 q = v2(-400 + 800 * relief_u(relief_hash(i, 3, 7u)), -400 + 800 * relief_u(relief_hash(i, 4, 7u)));
+      peak = fmaxf(peak, top(q, 6));
+    }
+    CHECK(peak < TERRAIN_MAX, "a summit at %.2f km (TERRAIN_MAX %.2f)", peak, TERRAIN_MAX);
+    CHECK(least > 0.03f, "the eye put on the ground at %.4f, %.4f is %.0f m above it", where.x, where.y, 1000 * least);
+
+    // The levels a frame reads reach as far as its rays go, from any height the eye is kept to.
+    for (double up : {0.5, 5.0, 30.0, 84.0, 150.0, 420.0, 1000.0, 3000.0}) {
+      Scene s = default_scene();
+      s.loop_s = 0;
+      s.camera = {{0, {-30, up, -30}, {-30, 0, -100}, 50}};
+      FrameParams p = build_frame(s, tl, 1.0, &k, &held);
+      float reach = relief_texel(p.relief_max) * RELIEF_REACH, far = march_reach(alt_flat(p.cam.pos));
+      // the furthest water in view, a lake as high as any summit
+      float water = fminf(far, sqrtf(2 * PLANET_R * alt_flat(p.cam.pos)) + sqrtf(2 * PLANET_R * TERRAIN_MAX));
+      CHECK(p.relief_max < RELIEF_LEVELS && p.relief_min <= p.relief_max && reach >= far + 50 && reach >= water + 80,
+            "from %.1f km rays go %.0f km, the ground %.0f (levels %d to %d)", up, far, reach, p.relief_min, p.relief_max);
+    }
+  }
+
+  // What drifts with the time starts over without a jump: each rate times the period is whole
+  // periods of the noise.
+  {
+    double wave = 0;
+    auto over = [&](float rate) { wave = std::max(wave, std::fabs(std::remainder(std::round(rate * 1e4) / 1e4 * WAVE_PERIOD, NOISE_N))); };
+    for (int i = 0; i < WAVES; i++) over(WAVE_RATE(i));
+    over(GUST_RATE_X);
+    over(GUST_RATE_Z);
+    CHECK(wave < 1e-6, "the waves jump by %g of the noise's lattice", wave);
+    double fine = std::remainder((double)CLOUD_FINE_FREQ * CLOUD_TILE_KM / CLOUD_DET_KM, 1.0);
+    CHECK(std::fabs(fine) < 1e-6, "the clouds' finest detail jumps by %g of its volume", fine);
+  }
+
+  // `reel` never leaves a short file under a frame's name.
+  {
+    std::vector<uint8_t> px(3 * 64 * 64, 7);
+    CHECK(!write_ppm("/dev/full", 64, 64, px), "a frame that did not fit on the disk is reported");
+    CHECK(write_ppm("/dev/null", 64, 64, px), "one that did is not");
+    CHECK(partial_name("/x/00001.ppm") != partial_name("/x/00001.ppm"), "two writers of one frame share a file");
+    char dir[] = "/tmp/fleet-ppm-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr, "mkdtemp");
+    std::string frame = std::string(dir) + "/00001.ppm";
+    CHECK(publish_ppm(frame, 64, 64, px) && access(frame.c_str(), F_OK) == 0, "a frame is published under its name");
+    unlink(frame.c_str());
+    CHECK(rmdir(dir) == 0, "a published frame leaves nothing beside it");
   }
   DONE();
 }

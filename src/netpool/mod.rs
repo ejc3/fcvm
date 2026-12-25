@@ -25,7 +25,9 @@
 //! close before its VMM has been told to die, and the pool would lend the namespace while
 //! that VMM still had its TAP. So the VMM inherits the lease across its exec
 //! ([`crate::utils::NamespaceParams::keep_fds`]), and the connection reads end-of-file only
-//! when the clone and its VMM are both gone.
+//! when the clone and its VMM have both closed it, the VMM by exiting. A process closes its
+//! files partway through its exit, so at that moment the VMM may not be a zombie yet; it
+//! runs no more of its own code and has no descriptor of the TAP.
 //!
 //! # Reset
 //!

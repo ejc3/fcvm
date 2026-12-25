@@ -19,6 +19,7 @@
 //! One task per server ([`supervise`]) alone starts, watches and stops its VM. Every VM child is
 //! armed with `PR_SET_PDEATHSIG` ([`Vm::spawn_args`]), so a dead agent leaves no VM behind.
 
+use super::machine::{cpu_ticks, mem_mib};
 use super::slot::AgentCfg;
 use super::vm::Vm;
 use anyhow::{bail, Context, Result};
@@ -523,35 +524,6 @@ const STATUS_EVERY: Duration = Duration::from_millis(fleet_core::minecraft::STAT
 const STATUS_PARALLEL: usize = 64;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// The time the host's CPUs were busy, from `/proc/stat`'s first line, in ticks.
-fn cpu_busy_ticks(stat: &str) -> Option<u64> {
-    let mut f = stat.lines().next()?.split_ascii_whitespace();
-    if f.next()? != "cpu" {
-        return None;
-    }
-    let v: Vec<u64> = f.take(8).filter_map(|x| x.parse().ok()).collect();
-    if v.len() < 5 {
-        return None;
-    }
-    // idle and iowait are the time nothing ran
-    Some(v.iter().sum::<u64>() - v[3] - v[4])
-}
-
-/// `MemTotal` and what is in use (`MemTotal` less `MemAvailable`) from `/proc/meminfo`, in MiB.
-fn mem_mib(meminfo: &str) -> Option<(u64, u64)> {
-    let kb = |key: &str| {
-        meminfo.lines().find_map(|l| {
-            l.strip_prefix(key)?
-                .split_ascii_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    };
-    let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
-    Some((total / 1024, total.saturating_sub(available) / 1024))
-}
-
 /// The memory a cgroup uses, from its `memory.current` and `memory.stat`, in MiB: without the
 /// page cache, which the kernel gives back when it needs to (`MemAvailable` counts a host's so).
 fn cgroup_mem_mib(current: &str, stat: &str) -> Option<u64> {
@@ -605,7 +577,7 @@ impl Machine {
         if self.container {
             return cgroup_cpu_usec(&cgroup_file("cpu.stat")?);
         }
-        let ticks = cpu_busy_ticks(&std::fs::read_to_string("/proc/stat").ok()?)?;
+        let ticks = cpu_ticks(&std::fs::read_to_string("/proc/stat").ok()?)?.0;
         let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
         Some(ticks * 1_000_000 / hz.max(1))
     }
@@ -722,6 +694,7 @@ async fn status_loop(
             budget_every_pixel: None,
             boot_id: None,
             minecraft: Some(status),
+            machine: None,
             vm_stats: None,
         };
         if out.send(AgentMsg::Health(report)).is_err() {
@@ -2273,18 +2246,6 @@ mod tests {
         let last_server = stop.find("in self.retired").unwrap();
         let finish = stop.find("removals.finish()").unwrap();
         assert!(last_server < finish && finish < stop.find("sweep_fork_snapshots(").unwrap());
-    }
-
-    #[test]
-    fn the_host_readings_come_from_proc() {
-        let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
-        assert_eq!(cpu_busy_ticks(stat), Some(150));
-        assert_eq!(cpu_busy_ticks("intr 1 2 3"), None);
-        assert_eq!(cpu_busy_ticks(""), None);
-        let meminfo =
-            "MemTotal:       395264000 kB\nMemFree:        1000 kB\nMemAvailable:   374784000 kB\n";
-        assert_eq!(mem_mib(meminfo), Some((386000, 20000)));
-        assert_eq!(mem_mib("MemTotal: 1 kB\n"), None);
     }
 
     /// In a container the figures are its cgroup's: `/proc` shows the whole machine, which other

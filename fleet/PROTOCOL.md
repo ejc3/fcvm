@@ -635,6 +635,13 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   alone or beside one, and neither is a refusal after a host whose agent never said hello. It goes when a
   host is launched or none is wanted, and with a restart. The GPU hosts serve the mode meanwhile. The
   prod smoke then checks their board and says that the Starts host was not checked.
+- `fleet.starts_boot` is there only while the Starts host is on its way or up: `since` (Unix ms) when
+  the launcher or the agent first said so, and `step`, the furthest one reached: `instance_pending`
+  (asked of EC2), `booted` (EC2 says it runs) or `agent_connected` (its agent said hello). It goes when
+  the host reports its stream, when no host is wanted, when EC2 lists none pending or running, and
+  when its agent is gone.
+- `fleet.starts_machine_rate` is the starts a second the last Starts host said it is set to, kept after
+  it goes. Absent until one has said.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
   hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
   (`--starts-template`), or with
@@ -773,6 +780,60 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   `viewer` that sent it, the intent `id`, its `args` (a refused word's are `{}`, so its
   text appears nowhere), and the outcome.
 
+### Machine reports
+
+The page names the hardware each mode runs on and shows how busy it is.
+
+**From an agent.** Every 5 s an agent sends a `health` message with `"id": "machine"` and a
+`machine` object. The other `health` fields are a renderer's and say nothing here. Every field of
+`machine` is optional; one the agent could not read is left out.
+
+```json
+{"type": "health", "id": "machine", "ok": true, "fps": 0,
+ "machine": {"instance_type": "c7g.metal", "cpu_model": "AWS Graviton3", "cpus": 64,
+             "mem_total_mib": 130000, "arch": "aarch64", "kernel": "6.18.0",
+             "cpu_pct": 41.2, "mem_used_mib": 20480, "load1": 12.4,
+             "net_rx_bps": 310000, "net_tx_bps": 5200000}}
+```
+
+(`gpus` and `gpu_name` too, on a host with GPUs.) `instance_type` is from the instance's metadata
+and absent off EC2. `cpu_model` is `/proc/cpuinfo`'s name, or on Arm the Graviton generation of
+the instance type, and absent when neither says. `cpu_pct` is the whole host's CPUs busy over the
+interval, `mem_used_mib` is `MemTotal` less `MemAvailable` and the free huge pages, and the network figures are bytes a
+second on the default route's interface. A coordinator from before these reports ignores the field.
+
+**To a page.** `/live` sends every visible page its own message: the latest set when a
+connection opens (none before any host has reported) and when a hidden page is shown again, then
+only when the set changes, at once when a host appears, goes or changes which modes it runs, and
+otherwise at most every 5 s. It is no heartbeat: a page stops showing a reading 20 s after its
+`at`, whether or not another message came.
+
+```json
+{"type": "machines", "at": 1761134400000,
+ "hosts": [{"key": "3f9a0c2b7d1e", "modes": [{"mode": "starts"}, {"mode": "wall", "vms": 8}],
+            "instance_type": "g4dn.metal", "cpus": 96, "mem_total_mib": 385024, "arch": "x86_64",
+            "gpus": 8, "gpu_name": "Tesla T4", "kernel": "6.12.0",
+            "reading": {"at": 1761134399000, "cpu_pct": 41.2, "mem_used_mib": 98304,
+                        "load1": 31.0, "net_rx_bps": 2400000, "net_tx_bps": 48000000,
+                        "gpu_pct": 62}}]}
+```
+
+It is no part of the state: it moves no version, nothing stores it, and it sends no snapshot. A
+page from before it refuses a message type it does not know and only counts it, which nothing
+shows, so either side may deploy first. A page that reads `machines` but not the `key` in
+`starts.hosts` names every Starts machine listed, not only the one serving its board. `key` is the hash of the host's name that Minecraft's rows use, never the
+name. `modes` is what the state says runs on the host, with `vms` where the state counts them. Every
+host listed in `starts.hosts` has `starts`, and each entry there carries the host's `key`: the
+page names the one that serves its board.
+`reading` is absent once the host's last report is more than 20 s old; `gpu_pct` is the use of
+the host's GPUs as its wall and phone renderers read it within 20 s, one value for each GPU,
+summed and divided by `gpus`, the count in the same entry, because the host itself cannot read
+a GPU its VMs hold. A host whose new connection replaces its old one stays listed; one whose
+connection closed is listed again from its next hello, with its last report if that came within
+20 s. The coordinator takes a report only from the host's current connection,
+drops a number out of range, and drops a string that is long, has other than plain characters, or
+names the host, an address or an instance. A host that has sent no report is not listed.
+
 ### `GET /poster.jpg`
 
 The latest converged still of the whole image, for link previews and the page's first
@@ -782,12 +843,26 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A stop that gets no capture says why in the coordinator's log
-(`poster skipped` with its `reason`), once each time the reason changes.
+(through the `ffmpeg` CLI). A source whose first read fails, or has no header within half the
+time left to the capture time, is read once more; the second read has until the stop's capture
+ends. A frame more than 5 frames past the capture time is refused. A capture that can start
+only with less than 1 s left to that time, or after it (a place filled late), takes the frame
+1 s after its start instead, if the hold lasts 5 frames longer than that.
+
+The poster is the page's first paint, so only a whole one is published. A stop keeps the
+previous poster when a place of the wall has no picture to give (its tile is lent to a
+visitor or not running, or the place is dark; an aggregator draws these black inside its own
+region), when a source fails twice, when an aggregator's frame has a tile drawn black (flags
+bit 1), or when the parts leave part of the image uncovered (no uncovered square wider than 4
+pixels: that is rounding). A capture is also thrown away when, by the time it is encoded, a
+tile has been lent, a place has emptied, a race or a placed tile is starting, or the sources
+or the layout generation have changed. Standby GPUs have no place on the wall and do not
+count. A stop that gets no capture says why in the coordinator's log (`poster skipped` with
+its `reason`), once each time the reason changes.
 Served with `Cache-Control: public, max-age=10` and `Access-Control-Allow-Origin: *` (the
 page reads it from its own origin); `404` with `no-store` until the first poster exists. A stop whose capture does not finish before the flight keeps the previous
 poster, and so does a stop while a race runs or any placed tile is starting or
-relaunching (its region would be black; claimed GPUs and dark tiles do not count). Borrowed tiles are black in it, as on the wall.
+relaunching.
 
 ### Running it
 
@@ -1807,6 +1882,34 @@ is measured on the host from completed renders. Screenshots and per-render event
 host to the page on the host's frame socket ("The frame socket", below); the coordinator carries
 the summary below.
 
+**The search.** A side takes each page's render time at one render in flight as its baseline.
+Then the renders in flight double (1, 2, 4, up to the side's most) until a level spikes: render
+time over 1.25 times the baseline, more than 0.15 of the time with a task waiting for a CPU, or
+a failed render. The first spike on a doubled step goes back to the last level that held and
+climbs from there by one; after going back, the dwell is measured once a render has ended at
+the new level, so the renders still over it do not count against it. A level that spikes on a
+step of one sends the side back to the level below, its limit (half the level on a failure),
+which it holds for five minutes before trying one more. A stop and a start, or a host started
+on another snapshot or engine build, searches from nothing.
+
+**After an overlay change** (set, transform, clear, expiry) each side renders every page it
+renders once, all at once up to its most in flight, so the tiles show the change soon. Those
+renders count toward nothing in the search. The side then goes on at its level, phase, limit,
+curve and hold. A page whose refresh render fails is
+left to the rotation. Another change starts another pass.
+
+A dwell is a sum over the time a side renders the pages as captured: its render times, its
+time, its CPU pressure and its completed renders add up over those stretches, and it ends and
+is judged as a dwell in one piece would be (every page has its renders, or 90 s). While a side's
+pages carry other content, a refresh pass runs, or the renders over a level drain, nothing is
+added and nothing is decided but a failed render, which still backs off. So a side raises no
+level and gets no curve point under an overlay, a set and a clear in turn only slow it down,
+and visitors who keep other content up without a break hold it where it is: a side that has no
+baseline yet stays at one in flight until they stop (an overlay goes two minutes after its last
+change). A side takes its baseline again, after the other side found its limit, once the pages
+have been plain for 90 s; an overlay that lands in that baseline sends the side straight back
+to its level, to hold, and the baseline is taken later.
+
 `state.renders` is absent while no host runs the mode. With one:
 
 | field | what |
@@ -1820,7 +1923,7 @@ the summary below.
 | `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's; absent while the last report says `serving: false` |
 | `overlay` | `{"text"?, "transform"?, "chromium_only", "until", "seq"}`: what viewers put on every page; absent with none |
 | `transforms` | `{"both": [...], "chromium_only": [...]}`: the names a viewer may pick from |
-| `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two changes from one viewer |
+| `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two texts or transforms from one viewer |
 
 The host is no host of the wall's: it is not in `fleet.hosts` (the hosts the phones, Windows
 and Minecraft pages count), it has no slot and no entry in `fleet.power.hosts`, and its spot
@@ -1837,8 +1940,11 @@ sides render different work, and a page compares nothing across them.
 | `renders_transform` | `{"name": "mirror"}` | one of `transforms`; any other name is refused |
 | `renders_clear` | `{}` | the text and the transform go; refused with nothing set |
 
-A change is refused with no host of the mode, within 30 s of the same client's last change, and
-within 10 s of anyone's (every change starts both sides' searches again). A change keeps the
+A text or a transform is refused with no host of the mode, within 30 s of the same client's last
+one, and within 10 s of anyone's (every change renders every page again on both sides). A clear
+is refused only with no host of the mode or nothing set: it waits out neither interval, and it
+does not count toward them, so it neither holds up the next change nor lets it in sooner. A
+change keeps the
 other part of the overlay and sets `until` to two minutes on, so an overlay goes two minutes
 after its last change, whoever made it. A change that arrives at `until` or after it starts
 from nothing. The overlay leaves `/live` and the hosts' order at the coordinator's next tick, up to
@@ -2123,7 +2229,11 @@ snapshot only names the hosts that serve it. `starts` is absent while none does.
 `hosts` is in the order a page tries them, and `host`, `url` and `v4_url` name the first. `kind`
 is `starts` for a host that runs only this demo and `gpu` for one of the wall's. `url` is the
 IPv6 name and `v4_url` the IPv4 one; an entry has at least one of them. A host that drains or
-whose demo stopped is not listed. The `starts` hosts with both names come first, then the `gpu`
+whose demo stopped is not listed. An entry's `rate`, the verified starts a second its demo is set to
+(`--starts-rate`), comes from the agent's `starts` message (`"rate": 1050`) and is absent from an
+agent that does not send it. While the host a page streams from is `gpu` and `fleet.starts_class` is
+true, the page says so, with that host's rate, what `fleet.starts_boot` or `fleet.starts_shortage`
+say, and `fleet.starts_machine_rate`. The `starts` hosts with both names come first, then the `gpu`
 hosts, then a `starts` host with one name, so a fault in one family leaves every viewer on a GPU
 host.
 
@@ -2138,11 +2248,71 @@ decide.
 
 `/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
-host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
+host has no admission key.
+
+The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
+2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
+on, `audio_sync` off and no Remember card holding a viewer's color, whatever the last viewer left.
+Its pixels are not cleared: what was there
+stays until the scene's VMs flip it. A page shows the same before its first keyframe.
+
+The host says when it did that: bit 4 (`0x10`) of the flags (byte 7) is set in the keyframe it
+sends a socket that found no other socket open, and in no other frame. A page that reconnects and
+reads the bit sends the choices it held before (`mode`, `scene`, `ram_disk`) again.
+Without the bit it takes the board as it finds it, the default board included, because others are
+watching it. A host from before the bit never sets it, and a page from before it ignores it.
+
+The rate is Ping's, so a probe of the rate selects Ping itself. When it is done, whether or not
+the rate passed, it puts back the `mode` and `scene` it found if the board is still in that Ping.
+
+A later list with no usable key (`POST /admit-keys`: `422`) changes
 nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo
 the last list that had a usable key, and posts one the demo refuses again after waits that double
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
+
+#### Modes and scenes
+
+The board is one for every viewer of a host. A page sends `{"type": "mode", "mode": "ping" |
+"remember" | "show"}` and `{"type": "scene", "scene_id": <id>}`, and the stream's keyframes
+carry both. In Show a microVM starts for each flap a scene changes.
+
+| id | scene | its flaps |
+|----|-------|-----------|
+| 0 | Departures | those that differ between two frames, which follow each other at most every 200 ms |
+| 1 | Christmas | the same |
+| 2 | Firecracker | the same |
+| 3 | Fireworks | the same |
+| 4 | Paint | those a viewer paints |
+| 5 | Full board | all 1,000 at every frame, in the order the wave crosses the board, with no pause between frames, so Show runs at the host's full start rate. A flap is not started again while its last start is in flight |
+
+In Remember each of the 36 cards is a lineage that runs one step at a time (restore, check the
+state, change it, snapshot and stop). A host starts the lineage that has waited longest as soon as
+a step slot is free, within `--rate`: it has one slot for each 12.5 starts a second of `--rate`
+(12 at 150, all 36 from 450), and no more than the stores' admission slots together. A lineage whose step
+failed waits a second.
+
+A viewer gives a card a colour with `{"type":"inject_color","tile":t,"r":..,"g":..,"b":..}`, `t`
+being the card's flap. In Remember a host ignores one without a tile or whose tile is no card's.
+The lineage sets that colour at every step for 60 s, or until the card is given another, and its
+summary then has flags bit 2 (4). A page that names no tile changes nothing.
+
+A viewer's color on a Full board takes at most every other start, so dabs cannot stop the wave.
+At most 1,000 wait; a host drops the rest.
+
+A host says how many scenes it draws, `"scenes": 6`, in every `sync_reply`; it draws the ids
+below that and ignores a `scene` message with any other. A `sync_reply` without `scenes` is from
+a host that draws 0 to 4, and a page offers a later scene only to a host that says it has it. A
+page from before Full board labels a board on scene 5 as Departures and draws it as it is.
+
+`audio_sync` is each socket's own wish (`{"type": "audio_sync", "enabled": true}`). The board's
+beat, flag bit 1, is on while any open socket wants it; a socket's wish ends with the socket. A
+page sends `false` when its viewer turns the music off or mutes it, and sends `true` again on a
+new socket while its viewer still wants the music.
+
+While the beat is on, a host holds each VM of the scenes with a song until the next beat (every
+500 ms) before it sends the VM its ping. Every `sync_reply` names those scenes, `"beat_scenes":
+[1, 2, 3]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
 
 #### Content of an admitted socket
 
@@ -2343,10 +2513,12 @@ counts as serving, so a rolling deploy in either order keeps a serving host's na
 coordinator built before the field ignores it.
 
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
-  now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
+  now; `phase` `starting` (no baseline at one in flight yet, or the pass after an overlay change,
+  when `in_flight` is the renders of the pass not yet ended, up to the side's most), `adding` or
+  `holding`;
   `backed_off`, the last step back (`from`, `cause` one of `render_time`, `cpu_pressure`,
-  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`
-  below the most the side may run, when the hold ends and the side probes the level above (Unix
+  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding` on the
+  captured pages below the most the side may run, when the hold ends and the side probes the level above (Unix
   ms; a hold starts at a back-off and again after a probe that held); `limit`, the highest level that
   held, absent before a side has found one; `curve`, what each level last measured. The rest
   is over the host's window: `renders_per_s`, `render_ms` (the mean over the pages of each
@@ -2473,6 +2645,8 @@ connection on it.
 Every addition to these messages is an optional field. The coordinator closes an agent's
 connection on a message it cannot parse, so a new `kind` or a new message type from an agent
 would disconnect it from a coordinator built before it; an unknown field is ignored.
+
+A machine report (`health` with `"id": "machine"`) is described under "Machine reports".
 
 ### Coordinator to agent
 
@@ -2652,8 +2826,8 @@ for none: `text` (plain text; the host escapes it), `transform` (a name; the sty
 the host's), `chromium_only` (the transform goes into the `fcvm` side's pages only), and `seq`,
 which the host's reports repeat as `overlay_seq` once its replays serve it. A render sees the
 old overlay or the new one whole. An overlay whose content or `seq` differs from the one the
-replays serve is written again; one with another `seq` (a clear included) also starts both
-sides' searches again. The same order sent again changes nothing.
+replays serve is written again; one with another `seq` (a clear included) also has every page
+rendered again ("Pages mode", above). The same order sent again changes nothing.
 
 ### Grid budget
 
@@ -3159,8 +3333,9 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   `{"codec","width","height","full_width","full_height","x0","y0","fps":30,
   "crop":{"left":0,"top":0,"right":0,"bottom":0},"aggregate":true,"tiles":[...]}`,
   `x0, y0` the region's top-left pixel in the whole image; then FCVF frames, each at the
-  slot's `t`. A viewer that joins gets the header and every frame since the last
-  keyframe, then live frames; one that falls behind resumes at the next keyframe. A
+  slot's `t`, with flags bit 1 set when any of its tiles is drawn black. A viewer that
+  joins gets the header and every frame since the last keyframe, then live frames; one that
+  falls behind resumes at the next keyframe. A
   layout change sends a new header and a keyframe. A tile stream's own header can change
   mid-stream (a re-tile changes its height at `rect_from_frame`); the aggregator takes the
   new header and decodes the frames that follow at its size. Each generation subscribes
@@ -3356,14 +3531,15 @@ and closes one past its cap without a response:
   `z` are horizontal, the second number is the altitude above sea level. The
   renderer bends the world into a planet (radius 6360 km) itself, so altitudes
   stay altitudes anywhere on the map. The default flight works around
-  `x, z in [-60, 0]`; land, sea and mountains continue in every direction
-  (the GPU's baked terrain covers |x|, |z| < 512 km and is computed directly
-  beyond, at a higher cost per frame).
-- The eye is kept at least 60 m above the ground and the sea; a keyframe
-  below that is lifted. It may go as high as you like: above about 10 km the
-  terrain march reaches the horizon, and above 60 km the camera is outside the
-  atmosphere, which is then drawn as a limb around the curved planet
-  (`tools/scene-high.json` holds at 80 km).
+  `x, z in [-60, 0]`; land, sea and mountains continue in every direction, at
+  the same cost per frame.
+- The eye is kept at least 120 m above the sea, the lakes and the broad shape
+  of the ground, and about 80 m above any spur that stands higher than that; a
+  keyframe below is lifted. One above 1,000 km is lowered to it, and a scene
+  with a camera more than 10,000 km from `x, z = 0, 0` is refused. Above about
+  10 km the terrain march reaches the horizon, and above 60 km the camera is
+  outside the atmosphere, which is then drawn as a limb around the curved
+  planet (`tools/scene-high.json` holds at 80 km).
 - The world has one fixed landmark: an orbital ring, a band 120 km wide at
   420 km above the surface on an axis through the planet's centre, seen as an
   arc over the southern sky: lanes of plating and solar panels, lattice edges
@@ -3371,7 +3547,7 @@ and closes one past its cap without a response:
   the sun and is dark where the planet's shadow falls on it. It is part of the
   world, like the terrain, and needs nothing in the scene.
 - Round 6: mountain basins hold lakes (water at a level of their own, a few
-  metres below the basin floor); the sea is at altitude 0. The eye is kept 60 m
+  metres below the basin floor); the sea is at altitude 0. The eye is kept 120 m
   above either.
 - **`t`** is seconds since `epoch_unix_ms` on the VM's clock (chrony keeps the
   VMs in step): `t = (now_unix_ms - epoch_unix_ms) / 1000`.
@@ -3597,7 +3773,7 @@ Then binary messages, each one access unit:
 |-------|---------|
 | 0-3 | ASCII `FCVF` |
 | 4 | version, 1 |
-| 5 | flags: bit 0 keyframe |
+| 5 | flags: bit 0 keyframe; bit 1, set only by an aggregator: a tile of the region is black ("Aggregator") |
 | 6-7 | width, u16 LE (the delivered picture, overlap included) |
 | 8-9 | height, u16 LE |
 | 10-17 | `t`, f64 LE |
@@ -3807,11 +3983,13 @@ frame can draw in 70% of a slot, on the fast path below `HQ_SPP` samples per dra
 high-quality path from it; until a renderer has drawn a high-quality frame it
 assumes that path costs `HQ_COST_PRIOR` (1.0) times the fast one per sample.
 So a tile that cannot afford the high-quality path fits just under
-`HQ_SPP` samples per pixel. The fit is reported as the largest budget whose frame
-draws no more than those samples (`budget_for_samples`): a frame's samples step with
-its budget (a quarter of the pixels under 0.3 per drawn pixel, half under 0.5, then
-every pixel at round(budget / pixels) samples), so a budget just over half a sample a
-pixel draws twice the samples of one just under it.
+`HQ_SPP` samples per pixel. Samples here are those of a frame that draws every pixel:
+one on a checkerboard costs more, and counts as 1.5 at half the pixels and 2 at a
+quarter. The fit is reported as the largest budget whose frame costs no more than that
+(`budget_for_work`): a frame's samples step with its budget (a quarter of the pixels
+under 0.3 per drawn pixel, half under 0.5, then every pixel at round(budget / pixels)
+samples), so a budget just over half a sample a pixel draws twice the samples of one
+just under it.
 
 One controller sets one budget for all tiles of a grid. Every 2 s it reads
 every tile's `budget_fit`, takes the smallest (the slowest tile governs) and
@@ -4493,12 +4671,18 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
 - `GET /view` (WebSocket): `503` before the first scene in a fleet run. The first message is
   `{"admit": "<direct token>"}`, checked against the scene's `admit_keys` as a renderer checks
   `/frames` (expired, unknown key or anything else: close 1008); with no `admit_keys` (a local
-  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Then the
-  tile sends text messages:
+  run) it may be `{"viewer": "<id>"}`. The socket acts as the viewer the token names. Beside
+  either, `"blocks": true` asks for each column's blocks (below); the page's 3D view asks, a map
+  read for its top blocks does not. A tile from before blocks reads past it and sends what it
+  always sent, and a socket that does not ask gets the messages of a tile from before them. Then
+  the tile sends text messages:
   - `{"type": "hello", "tile": "mc-2", "generation": 7, "viewer": "v-12", "materials": [...48
     names], "bots": 3, "bot_names": ["fcvm_bot1", ...], "driver": "v-12" | null, "actions": true}`.
     `actions`: this tile sends an `action` message for each place and dig. Without it the page
-    takes the first change near the driven bot for the action's.
+    takes the first change near the driven bot for the action's. To a socket that asked for
+    blocks: `"blocks": [...63 names]`, what the codes 1 to 63 in the runs below stand for: the 48
+    materials, then 15 more (`birch_log` to `torch`; `fleet/minecraft/src/blocks.rs`). 0 is air.
+    The page draws a name it does not know as unknown.
   - `{"type": "map", "seq": 41, "region": {"x0", "z0", "w", "h"}, "cells": "<base64>"}`: every
     column, row by row (z then x), two bytes each: its top block's material (an index into
     `materials`) and its height (`y + 64`, held to 0..255). Sent on connect, when the region
@@ -4506,9 +4690,25 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     layout and of the same length (the page refuses another length): for each column the highest
     block that is not leaves, a plant or water. The page reads it only under those three; without
     it the page guesses the forest floor and the lake's bed from the columns beside them.
+    To a socket that asked for blocks, `"blocks": "<base64>"` in place of `ground`. Decoded, it is
+    a table and an index into it. The table: a varint count of the different columns, then each
+    column as its number of runs (one byte) and, for each run, the block's code and how many of
+    it (one byte each). The index: one varint for each column of the region, row by row, its
+    place in the table. (A varint is 7 bits a byte, lowest first, the high bit set on all but the
+    last.) A column's runs start at its top block and go down to where nothing more of it can be
+    seen: its first three full blocks in a row, or further, to where the lowest of the eight
+    columns round it stops. What is under the last run is not said; the page draws soil and stone.
+    At most 24 runs over 96 blocks a column, and at most 8 bytes a column over the map: a map over
+    that goes out without `blocks`. The page refuses blocks past 24 runs or 256 levels a column or
+    16 bytes a column over the map, an index outside the table or bytes left over, says so in its
+    console, and draws the top blocks.
   - `{"type": "delta", "seq": 42, "cells": [[index, material, height], ...]}`: the columns that
-    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional `"ground": [[index, material, height], ...]`, the
-    ground that changed, read only by a page that holds a `map.ground`.
+    changed, at most every 200 ms, or every 100 ms within 6 blocks of a driven bot. Optional
+    `"ground": [[index, material, height], ...]`, the ground that changed, read only by a page
+    that holds a `map.ground`. A socket whose last `map` had `blocks` is sent, in place of
+    `ground`, `"blocks": [[index, code, count, code, count, ...], ...]`: the whole runs of each
+    column whose runs changed, whether or not its top block did. One that asked for blocks and
+    whose last `map` came without them is sent `ground` as if it had not asked.
   - `{"type": "status", "t": <unix ms>, "tps": 19.98 | null, "players": [{"name", "x", "y",
     "z", "yaw", "bot", "driven"}], "drive": {"seq": 12, "moved_at": <unix ms>} | null}`, ten a
     second. `drive` is the last drive message whose effect the tile saw (the driven bot moved
@@ -4517,8 +4717,8 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
     page lights every world at mid-morning.
 
   `ground` and `day_time` are optional: without them the page guesses the forest floor and the
-  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map`, and
-  in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
+  lake's bed and lights every world at mid-morning. The tile sends `ground` in every `map` that
+  has no `blocks`, and to a socket with such a map in a `delta` when the ground changed. No tile sends `day_time`: Pumpkin 3ea7d281's time
   packets carried no day clock that moved (none in 150 s on five servers, 2026-11-24), so every
   world keeps the one sky. The page's mock sends both from every other server.
   - `{"type": "drive_ack", "seq": 12, "ok": true, "at": <unix ms>}` or `{"ok": false,

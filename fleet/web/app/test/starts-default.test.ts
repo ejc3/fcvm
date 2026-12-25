@@ -1,0 +1,236 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { MockStartsHost } from "../../mock/starts-host.ts";
+import { StartsClient } from "../_wall/starts-client.ts";
+
+// What the page shows and asks for around the host's default board: before its first keyframe,
+// and when its socket blips and the host, with nobody else watching, goes back to the default.
+
+const hosts: MockStartsHost[] = [];
+const clients: StartsClient[] = [];
+
+afterEach(async () => {
+  for (const c of clients.splice(0)) c.stop();
+  for (const h of hosts.splice(0)) await h.stop();
+});
+
+async function open(opts: ConstructorParameters<typeof MockStartsHost>[1] = {}) {
+  const host = new MockStartsHost(200, opts);
+  hosts.push(host);
+  const client = new StartsClient(await host.start(), null);
+  clients.push(client);
+  return { host, client };
+}
+
+/** Resolve at the first HUD update, or now, at which `met` holds; the guard only ends a hang. */
+function until(client: StartsClient, what: string, met: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (met()) return resolve();
+    const guard = setTimeout(() => reject(new Error(`never happened: ${what}`)), 15_000);
+    const off = client.subscribeHud(() => {
+      if (!met()) return;
+      clearTimeout(guard);
+      off();
+      resolve();
+    });
+  });
+}
+
+const identity = (c: StartsClient) => [c.state.mode, c.state.sceneId, c.state.ramDiskMode, c.state.audioSyncActive];
+const chosen = (host: MockStartsHost) => host.received.filter((m) => m["type"] !== "sync").map((m) => m["type"]);
+/** A summary of a second at least two past the newest one now: the stream has moved on. */
+function later(client: StartsClient): Promise<void> {
+  const from = client.state.lastSummary?.secUnix ?? 0;
+  return until(client, "two more seconds of stream", () => (client.state.lastSummary?.secUnix ?? 0) >= from + 2);
+}
+
+/** Drop every socket of the host and wait for the page's next one; `meanwhile` runs between. */
+async function blip(host: MockStartsHost, client: StartsClient, meanwhile: () => void | Promise<void> = () => {}): Promise<void> {
+  const gone = until(client, "the socket closes", () => !client.connected);
+  host.dropConnections();
+  await gone;
+  await meanwhile();
+  await until(client, "the page reconnects", () => client.connected);
+}
+
+describe("StartsClient and the default board", () => {
+  it("shows Show and Christmas while no keyframe has arrived, and asks the host for nothing", async () => {
+    const { host, client } = await open({ silent: true });
+    client.start();
+    await until(client, "connected", () => client.connected);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(chosen(host)).toEqual([]);
+  });
+
+  it("keeps a lone viewer's choices across a blip, and never shows the default meanwhile", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    client.sendMode("ping");
+    client.sendRamDisk(false);
+    client.sendAudioSync(true);
+    await until(client, "the choices", () => client.state.mode === "ping" && !client.state.ramDiskMode && client.state.audioSyncActive);
+    const seen = new Set<string>();
+    client.subscribeHud(() => seen.add(JSON.stringify(identity(client))));
+    host.received.length = 0;
+    await blip(host, client);
+    await later(client);
+    expect([...seen]).toEqual([JSON.stringify(["ping", 1, false, true])]);
+    expect(client.state.appliedBoardMode).toBe("ping");
+    expect(chosen(host).sort()).toEqual(["audio_sync", "mode", "ram_disk"]);
+  });
+
+  it("asks for nothing after a blip when the viewer was on the default", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    await blip(host, client);
+    await later(client);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(chosen(host)).toEqual([]);
+  });
+
+  it("takes a board somebody else chose during its blip, as it did before", async () => {
+    // A host that keeps its board when a viewer arrives: another viewer's, or an older host's.
+    const { host, client } = await open({ mode: "ping", resetWhenAlone: false });
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "ping");
+    expect(chosen(host)).toEqual([]);
+    await blip(host, client, () => host.choose({ type: "mode", mode: "remember" }));
+    await later(client);
+    expect(client.state.mode).toBe("remember");
+    expect(chosen(host)).toEqual([]);
+  });
+});
+
+describe("StartsClient, back after a blip to a default board that others are watching", () => {
+  for (const [host_, opts] of [
+    ["a host that resets for a lone viewer", {}],
+    ["a host from before the reset", { resetWhenAlone: false }],
+  ] as const) {
+    it(`takes it and switches nobody: ${host_}`, async () => {
+      const { host, client } = await open(opts);
+      client.start();
+      await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+      client.sendMode("ping");
+      await until(client, "Ping", () => client.state.mode === "ping");
+      host.received.length = 0;
+      // While the page is away somebody else watches, and the board is Show on Christmas.
+      let other: WebSocket | null = null;
+      await blip(host, client, async () => {
+        other = new WebSocket(client.url);
+        await new Promise((resolve) => other!.once("message", resolve));
+        host.choose({ type: "mode", mode: "show" });
+      });
+      await later(client);
+      expect([client.state.mode, client.state.sceneId]).toEqual(["show", 1]);
+      expect(chosen(host)).toEqual([]);
+      other!.close();
+    });
+  }
+});
+
+describe("StartsClient and its own wish for the beat", () => {
+  /** Another viewer's socket, open once its first keyframe is in. */
+  async function watcher(client: StartsClient): Promise<WebSocket> {
+    const ws = new WebSocket(client.url);
+    await new Promise((resolve) => ws.once("message", resolve));
+    return ws;
+  }
+
+  it("asks again after a blip while others watch, since the host dropped it with the socket", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    client.sendAudioSync(true);
+    await until(client, "the beat", () => client.state.audioSyncActive);
+    host.received.length = 0;
+    let other: WebSocket | null = null;
+    await blip(host, client, async () => {
+      other = await watcher(client);
+    });
+    // Frames the host sent before it heard the wish may still come, so its answer is what is awaited.
+    await until(client, "the wish at the host", () => chosen(host).length > 0);
+    await later(client);
+    await until(client, "the beat again", () => client.state.audioSyncActive);
+    expect(chosen(host)).toEqual(["audio_sync"]);
+    other!.close();
+  });
+
+  it("does not take over somebody else's wish when the host resets for it", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    host.choose({ type: "audio_sync", enabled: true });
+    await until(client, "their beat", () => client.state.audioSyncActive);
+    host.received.length = 0;
+    await blip(host, client);
+    await later(client);
+    expect(client.state.audioSyncActive).toBe(false);
+    expect(chosen(host)).toEqual([]);
+  });
+});
+
+describe("StartsClient and the scenes a host holds for the beat", () => {
+  const scenes = (c: StartsClient) => c.getHud().beatScenes;
+
+  it("takes them from the host, and assumes Christmas and Fireworks of a host that does not say", async () => {
+    const newer = await open();
+    newer.client.start();
+    await until(newer.client, "the host's scenes", () => scenes(newer.client)?.length === 3);
+    expect(scenes(newer.client)).toEqual([1, 2, 3]);
+    const older = await open({ beatScenes: null });
+    older.client.start();
+    await later(older.client);
+    expect(scenes(older.client)).toEqual([1, 3]);
+  });
+});
+
+describe("StartsClient and the host its board comes from", () => {
+  it("names the old host until the new one has sent a board", async () => {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200, { silent: true });
+    hosts.push(second);
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts([
+      { host: "first", urls: [await first.start()] },
+      { host: "second", urls: [await second.start()] },
+    ]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    expect(client.servingHost()).toBe("first");
+    const gone = until(client, "the socket closes", () => !client.connected);
+    await first.stop();
+    await gone;
+    expect(client.servingHost(), "between sockets the board is still the first's").toBe("first");
+    await until(client, "the second host's socket opens", () => client.connected);
+    expect(client.servingHost()).toBe("first");
+  });
+});
+
+describe("StartsClient, a move the new host has not caught up with", () => {
+  it("names the old host while the board is held for the new one's answer", async () => {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200);
+    hosts.push(second);
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts([
+      { host: "first", urls: [await first.start()] },
+      { host: "second", urls: [await second.start()] },
+    ]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    client.sendMode("ping");
+    await until(client, "the viewer's mode", () => client.state.mode === "ping");
+    const seen: [boolean, string | null][] = [];
+    client.subscribeHud(() => seen.push([client.state.holdIdentity !== null, client.servingHost()]));
+    await first.stop();
+    await until(client, "the second host's board", () => client.servingHost() === "second");
+    expect(seen.some(([held]) => held), "the move held the board").toBe(true);
+    expect(seen.filter(([held, host]) => held && host !== "first")).toEqual([]);
+    expect(client.state.holdIdentity).toBeNull();
+    expect(client.state.mode).toBe("ping");
+  });
+});

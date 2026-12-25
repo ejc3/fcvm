@@ -21,7 +21,9 @@ async function newHost(
   opts: ConstructorParameters<typeof MockStartsHost>[1] = {},
   stream = true,
 ): Promise<{ host: MockStartsHost; entry: Entry }> {
-  const host = new MockStartsHost(rate, opts);
+  // In Ping unless a test says otherwise: these tests need every flap to start, and a board that
+  // is not the page's own first one (Show, Christmas), so that what follows the page shows.
+  const host = new MockStartsHost(rate, { mode: "ping", sceneId: 0, ...opts });
   const url = await host.start("127.0.0.1", 0, { stream });
   hosts.push(host);
   return { host, entry: { host: name, kind, url, v4_url: null } };
@@ -198,7 +200,7 @@ test("a new host that cannot be reached leaves the old one serving, and the page
   await watchBoard(page);
 
   // A Starts host that is listed with names that refuse connections.
-  const later = new MockStartsHost(1050);
+  const later = new MockStartsHost(1050, { mode: "ping", sceneId: 0 });
   const url = await later.start();
   await later.stop();
   const entry: Entry = { host: "starts-a", kind: "starts", url, v4_url: null };
@@ -211,7 +213,7 @@ test("a new host that cannot be reached leaves the old one serving, and the page
   await expect.poll(async () => (await client(page)).total, { timeout: 30_000 }).toBeGreaterThan(held.total + 100);
 
   // The host comes up on the same names: the page tries again and moves.
-  const up = new MockStartsHost(1050);
+  const up = new MockStartsHost(1050, { mode: "ping", sceneId: 0 });
   hosts.push(up);
   await up.start("127.0.0.1", Number(new URL(url).port));
   await waitServing(page, entry.url!);
@@ -408,7 +410,7 @@ test("the serving socket dropping starts again at the top of the list, and moves
   await waitForBoard(page, 100);
 
   // A is listed first but is not up: the try beside the serving socket fails.
-  const lateA = new MockStartsHost(200);
+  const lateA = new MockStartsHost(200, { mode: "ping", sceneId: 0 });
   const aUrl = await lateA.start();
   await lateA.stop();
   const aEntry: Entry = { host: "starts-a", kind: "starts", url: aUrl, v4_url: null };
@@ -416,7 +418,7 @@ test("the serving socket dropping starts again at the top of the list, and moves
   await expect.poll(async () => (await client(page)).failures, { timeout: 30_000 }).toBeGreaterThan(0);
 
   // A comes up, and B drops before the page's next try: it goes to A, not on to C.
-  const a = new MockStartsHost(200);
+  const a = new MockStartsHost(200, { mode: "ping", sceneId: 0 });
   hosts.push(a);
   await a.start("127.0.0.1", Number(new URL(aUrl).port));
   b.host.dropConnections();
@@ -499,4 +501,66 @@ test("a receipt kept across a host change links to the host that produced it, an
   await pinFrom(b.entry.url!);
   await expect(audit.first()).toBeVisible();
   expect(await portOf()).toBe(String(b.host.port));
+});
+
+test("Starts says it is on the shared host while its machine starts, when EC2 has none, and nothing once it has moved", async ({ page }) => {
+  const shared = await newHost(150, "gpu-one", "gpu");
+  const own = await newHost(1050, "own-one", "starts");
+  // The keys of the mock's two kinds of machine, so the line can name the one that serves.
+  const gpu = { ...shared.entry, rate: 150, key: "a00000000000" };
+  const machine = page.getByTestId("machine-line");
+  const set = async (list: (Entry & { rate?: number; key?: string })[], fleet: Record<string, unknown>) => {
+    const res = await fetch(`${COORD}/mock/starts-hosts`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hosts: list, fleet }) });
+    expect(res.ok).toBe(true);
+  };
+  await set([gpu], { starts_class: true, starts_boot: { since: Date.now() - 40_000, step: "booted" }, starts_machine_rate: 1050 });
+  await openStarts(page);
+  const notice = page.getByTestId("starts-shared");
+  await expect(notice).toContainText("On the shared GPU host for now, up to 150 starts a second.");
+  await expect(notice).toContainText(/Its own machine is starting: booting, .+ so far\. That one does about 1,050 a second\./);
+  await expect(page.getByTestId("starts-shared-short")).toHaveText("shared host, up to 150/s");
+  await expect(machine).toContainText(/^g4dn\.metal: /, { timeout: 15_000 });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(notice).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await page.screenshot({ path: `../../.scratch/shots/starts-shared-${width}.png` });
+  }
+
+  await set([gpu], { starts_class: true, starts_shortage: { since: Date.now() - 60_000, codes: ["InsufficientInstanceCapacity"] } });
+  await expect(notice).toContainText("EC2 has no spot machine for Starts right now; still trying.");
+
+  await set([{ ...own.entry, rate: 1050, key: "b00000000000" }, gpu], { starts_class: true, starts_machine_rate: 1050 });
+  await expect.poll(async () => (await client(page)).url).toContain(new URL(own.entry.url!).host);
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByTestId("starts-shared-short")).toHaveCount(0);
+  await expect(machine).toContainText(/^c7g\.metal: /, { timeout: 15_000 });
+});
+
+const scenesOffered = (page: Page) => page.evaluate(() => window.__starts!.hud().scenes.length);
+
+test("Full board is offered only by a host that says it draws it", async ({ page }) => {
+  // A host from before the scene: it says nothing about how many it draws.
+  const old = await newHost(200, "gpu-a", "gpu", { sceneCount: 5 });
+  await setHosts([old.entry]);
+  await openStarts(page);
+  await waitServing(page, old.entry.url!);
+  await waitForBoard(page);
+  await page.getByTestId("starts-mode-show").click();
+  await expect(page.getByTestId("starts-scene-paint")).toBeVisible();
+  await expect(page.getByTestId("starts-scene-full")).toHaveCount(0);
+
+  const starts = await newHost(1050, "starts-a", "starts");
+  await setHosts([starts.entry, old.entry]);
+  await waitServing(page, starts.entry.url!);
+  await page.getByTestId("starts-scene-full").click();
+  await expect(page.locator(".starts-bezel-title")).toHaveText("SHOW · FULL BOARD · DELTA VM FLIPS");
+
+  // Back to the old host with Full board on screen: the page does not ask it for the scene.
+  await setHosts([old.entry]);
+  old.host.received.length = 0;
+  await waitServing(page, old.entry.url!);
+  await expect.poll(() => scenesOffered(page)).toBe(5);
+  await expect.poll(() => old.host.received.filter((m) => m["type"] === "sync").length).toBeGreaterThanOrEqual(2);
+  expect(old.host.received.filter((m) => m["type"] === "scene")).toEqual([]);
 });

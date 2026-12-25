@@ -137,7 +137,8 @@ test("each tile draws its world from its own view socket, and says its slot, tic
   await expect(page.getByTestId("mc-join-panel")).toContainText("Join with Java Edition 26.3:");
   await expect(page.getByTestId("mc-server")).toHaveText(SERVER);
   await expect(page.getByTestId("mc-join-panel")).toBeInViewport({ ratio: 1 });
-  // and it is over the tiles, all of it, where they reach under it: a press on it is not one on a server
+  // and all of it is on top: a press on it is not one on a server. The desktop window is narrowed so the tiles
+  // reach under it; on a phone the machine line keeps them below it.
   const size = page.viewportSize()!;
   if (!isPhone(info)) await page.setViewportSize({ width: 720, height: 900 });
   await page.waitForTimeout(200);
@@ -147,7 +148,8 @@ test("each tile draws its world from its own view socket, and says its slot, tic
     const at = [0.05, 0.35, 0.65, 0.95].flatMap((x) => [0.1, 0.5, 0.9].map((y) => [r.x + x * r.width, r.y + y * r.height] as const));
     return { tile: at.some(([x, y]) => tiles.some((t) => x > t.left && x < t.right && y > t.top && y < t.bottom)), covered: at.filter(([x, y]) => !el.contains(document.elementFromPoint(x, y))).length };
   });
-  expect(over).toEqual({ tile: true, covered: 0 });
+  expect(over.covered).toBe(0);
+  if (!isPhone(info)) expect(over.tile).toBe(true);
   await page.setViewportSize(size);
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
@@ -298,7 +300,10 @@ test("taking a server over drives its first bot: a key moves it, the panel times
   }
   const seqs = drives.map((d) => d.msg["seq"] as number);
   expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
-  // give it back: Escape on a keyboard, the button on a phone
+  // give it back: Escape on a keyboard, the button (above the part of the panel that scrolls) on a phone
+  await expect(panel.locator(".win-sheet-body").getByTestId("mc-give-back")).toHaveCount(0);
+  await expect(page.getByTestId("mc-give-back")).toBeInViewport({ ratio: 1 });
+  if (process.env.FLEET_SCREENSHOT_DIR) await page.screenshot({ path: `${process.env.FLEET_SCREENSHOT_DIR}/mc-back-${page.viewportSize()!.width}.png` });
   if (isPhone(info)) await page.getByTestId("mc-give-back").click();
   else await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
@@ -561,7 +566,7 @@ test("the page sends only the four intents and, on a view socket, its admission 
   expect(intents).toEqual(["claim_minecraft", "release_minecraft"]);
   for (const m of onView) {
     const keys = Object.keys(m).sort();
-    if (keys.length === 1) expect(keys).toEqual(["admit"]);
+    if (keys.includes("admit")) expect(keys).toEqual(["admit", "blocks"]);
     else {
       expect(keys).toEqual(["action", "keys", "pitch", "seq", "type", "yaw"]);
       for (const k of m["keys"] as string[]) expect(["forward", "back", "left", "right", "jump", "sprint"]).toContain(k);
@@ -717,8 +722,10 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
     expect(st.level).toBeGreaterThan(0);
     for (const slot of SLOTS) await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(/, reduced detail$/);
   }
-  // six draw calls a world
-  expect(st.calls).toBe(SLOTS.length * 6);
+  // a world is its sky, figures and shadows, and up to three draws for each of its sections that show
+  // (16 of them, and the one round a driven bot)
+  expect(st.calls).toBeGreaterThanOrEqual(SLOTS.length * 4);
+  expect(st.calls).toBeLessThanOrEqual(SLOTS.length * (3 + 17 * 3));
   // no two tiles look from the same place
   const eyes = Object.values(st.shots).map((s) => s.eye.map((v) => v.toFixed(1)).join());
   expect(new Set(eyes).size).toBe(SLOTS.length);
@@ -760,6 +767,101 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
 });
 
+test("a tile asks for its server's blocks and draws them, and draws a server from before them from its top blocks", async ({ page }) => {
+  const firsts = async () => ((await (await fetch(`${COORD}/mock/minecraft-record`)).json()) as { firsts: Record<string, unknown>[] }).firsts;
+  try {
+    for (const old of [false, true]) {
+      await admin("/mock/minecraft", { release_all: true, blocks_off: old });
+      await openMinecraft(page);
+      expect(await renderer(page)).toBe("3d");
+      expect((await firsts()).length).toBeGreaterThanOrEqual(SLOTS.length);
+      for (const m of await firsts()) expect(m["blocks"]).toBe(true);
+      expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => !old));
+      for (const slot of SLOTS) {
+        await expect.poll(async () => (await drawnShare(page, slot)).share, { message: `${slot} old ${old}` }).toBeGreaterThan(0.9);
+        expect((await drawnShare(page, slot)).colours, slot).toBeGreaterThan(8);
+      }
+      // and what the bots build goes on arriving, in either form
+      const seq = (await tilesNow(page))["mc:1"]!.worldSeq!;
+      await expect.poll(async () => (await tilesNow(page))["mc:1"]!.worldSeq!, { timeout: 30_000 }).toBeGreaterThan(seq);
+      expect(Object.values(await tilesNow(page)).map((t) => t.errors)).toEqual(SLOTS.map(() => 0));
+    }
+  } finally {
+    await admin("/mock/minecraft", { blocks_off: false });
+  }
+});
+
+test("a new level of detail is taken by one tile a frame, not by all of them in one", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  const [seen, start] = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const steps = () => Object.values(m.stage()!.steps);
+    const start = steps()[0]!;
+    // the guard off is full detail: every world is meshed again
+    m.setBudget(false);
+    const seen: { frames: number; done: number }[] = [];
+    return new Promise<[{ frames: number; done: number }[], number]>((resolve) => {
+      const look = () => {
+        const s = m.stage()!;
+        const done = steps().filter((x) => x === 1).length;
+        if (seen.at(-1)?.frames !== s.frames) seen.push({ frames: s.frames, done });
+        if (done === steps().length) resolve([seen, start]);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // this renderer is software: it starts at the coarsest step
+  expect(start).toBe(4);
+  for (const [i, s] of seen.entries()) {
+    const was = i === 0 ? { frames: s.frames, done: 0 } : seen[i - 1]!;
+    expect(s.done - was.done, JSON.stringify(seen)).toBeLessThanOrEqual(s.frames - was.frames);
+  }
+  expect(seen.at(-1)!.done).toBe(SLOTS.length);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
+test("a fork's picture in flight takes a new level of detail before it lands", async ({ page }) => {
+  await openMinecraft(page);
+  await expect.poll(async () => Object.keys((await stageNow(page))?.steps ?? {}).length).toBe(SLOTS.length);
+  await page.getByTestId("mc-fork-mc-3").click();
+  // the page itself watches it: the flight lasts under 3 s
+  const seen = await page.evaluate(async () => {
+    const m = window.__minecraft!;
+    const flying = () => Object.entries(m.stage()!.steps).find(([id]) => id.includes(">"))?.[1] ?? null;
+    return new Promise<(number | null)[]>((resolve) => {
+      const seen: (number | null)[] = [];
+      const look = () => {
+        const step = flying();
+        if (step !== null && seen.length === 0) m.setBudget(false);
+        if (seen.length > 0 || step !== null) if (seen.at(-1) !== step || seen.length === 0) seen.push(step);
+        if (seen.length > 0 && step === null) resolve(seen);
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
+  });
+  // the coarsest step (this renderer is software), full detail, landed
+  expect(seen).toEqual([4, 1, null]);
+  await page.evaluate(() => window.__minecraft!.setBudget(true));
+});
+
+test("a browser that cannot build the shaders gets the flat map, and its console says what it had against them", async ({ browser }) => {
+  const context = await browser.newContext();
+  await context.addInitScript(() => {
+    WebGL2RenderingContext.prototype.getShaderParameter = () => false;
+    WebGL2RenderingContext.prototype.getShaderInfoLog = () => "ERROR: 0:7: no such thing";
+  });
+  const page = await context.newPage();
+  const said: string[] = [];
+  page.on("console", (m) => m.type() === "error" && said.push(m.text()));
+  await openMinecraft(page);
+  expect(await renderer(page)).toBe("flat");
+  expect(said.filter((t) => t.includes("Minecraft 3D view"))).toEqual(["Minecraft 3D view: shader: ERROR: 0:7: no such thing"]);
+  await context.close();
+});
+
 test("a browser with no WebGL2 gets the flat map, and the page says so", async ({ browser }, info) => {
   const context = await browser.newContext(info.project.use);
   await context.addInitScript(() => {
@@ -773,6 +875,8 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   expect(await renderer(page)).toBe("flat");
   await expect(page.getByTestId("mc-gl")).toHaveCount(0);
   expect(await stageNow(page)).toBeNull();
+  // a map from above needs no blocks, and does not ask for them
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => false));
   await expect(page.getByTestId("mc-note")).toHaveText("Flat map: no WebGL2 in this browser.");
   expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
   for (const slot of SLOTS) {
@@ -786,7 +890,7 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   await context.close();
 });
 
-test("with reduced motion every tile is one still 3D view, drawn again only when its world changes", async ({ browser }, info) => {
+test("with reduced motion every tile is a still 3D view from behind a bot, drawn again only when its world changes", async ({ browser }, info) => {
   const context = await browser.newContext({ ...info.project.use, reducedMotion: "reduce" });
   const page = await context.newPage();
   await openMinecraft(page);
@@ -795,8 +899,21 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // the stage's count of frames drawn, with the page's own clock at that moment
   const drawn = () => page.evaluate(() => ({ st: window.__minecraft!.stage()!, at: performance.now() }));
   const { st: a, at: aAt } = await drawn();
-  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "wide"));
-  // the bots move and the page draws them again, from the same place
+  expect(Object.values(a.shots).map((s) => s.kind)).toEqual(SLOTS.map(() => "chase"));
+  // every place each tile's camera stands in, at each of the page's ticks
+  await page.evaluate(() => {
+    const seen: Record<string, string[]> = {};
+    (window as unknown as { __eyes: typeof seen }).__eyes = seen;
+    const look = () => {
+      for (const [id, s] of Object.entries(window.__minecraft!.stage()!.shots)) {
+        const at = (seen[id] ??= []);
+        if (at.at(-1) !== s.eye.join()) at.push(s.eye.join());
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  // the bots move and the page draws them again
   const where = async () => JSON.stringify((await tilesNow(page))["mc:1"]!.players.map((p) => [p.x, p.z]));
   const before = await where();
   await expect.poll(where, { timeout: 30_000 }).not.toBe(before);
@@ -804,7 +921,10 @@ test("with reduced motion every tile is one still 3D view, drawn again only when
   // long enough to count frames against time
   await expect.poll(async () => (await drawn()).at - aAt, { timeout: 10_000 }).toBeGreaterThan(3000);
   const { st: b, at: bAt } = await drawn();
-  for (const id of Object.keys(a.shots)) expect(b.shots[id]!.eye, id).toEqual(a.shots[id]!.eye);
+  // the camera does not move with its bot: it stands still, for 4 s at least, until the bot has left the picture
+  const eyes = await page.evaluate(() => (window as unknown as { __eyes: Record<string, string[]> }).__eyes);
+  const most = 2 + Math.floor((bAt - aAt) / 4000);
+  for (const id of Object.keys(a.shots)) expect(eyes[id]!.length, id).toBeLessThanOrEqual(most);
   // never more than four frames a second: the frames drawn over the page's own elapsed time
   // (the pacer lets a frame go 4 ms early, so 246 ms apart; one more for a frame at either end)
   expect(b.frames - a.frames).toBeLessThanOrEqual(Math.ceil((bAt - aAt) / 246) + 1);
@@ -921,11 +1041,17 @@ test("a lost WebGL context gives the flat map and says the 3D view was lost; a r
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
   // the tile taking the copy shows its own timer, or the world once it runs: never nothing
   await expect(page.getByTestId("mc-tile-mc-2")).not.toHaveClass(/\btaking\b/);
+  // a server reset while the view is lost: its new socket asks for the blocks the view will draw
+  expect((await tilesNow(page))["mc:3"]!.worldSeq).not.toBeNull();
+  await page.getByTestId("mc-reset-mc-3").click();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null).toBeNull();
+  await expect.poll(async () => (await tilesNow(page))["mc:3"]?.worldSeq ?? null, { timeout: 15_000 }).not.toBeNull();
   await page.evaluate(() => (window as unknown as { __lose: WEBGL_lose_context }).__lose.restoreContext());
   await expect.poll(() => renderer(page), { timeout: 15_000 }).toBe("3d");
   await expect.poll(async () => (await stageNow(page))?.held ?? 0, { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(page.getByText("3D view lost; showing the flat map.")).toHaveCount(0);
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
+  expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => true));
 });
 
 // ---- a fleet of hundreds: the field ----------------------------------------------------------
@@ -1298,7 +1424,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 
-  test("each cell is its server's own world once read, a few sockets at a time, a reset server first, and nothing is read while the tab is hidden", async ({ page }, info) => {
+  test("each cell is its server's own world once read, eight sockets at a time, a reset server again, and nothing is read while the tab is hidden", async ({ page }, info) => {
     const views = { open: 0, most: 0 };
     page.on("websocket", (ws) => {
       if (!ws.url().endsWith("/view")) return;
@@ -1328,19 +1454,23 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
       await page.mouse.move(box.x + ((i % f.layout!.cols) + 0.5) * f.layout!.cellW, box.y + (Math.floor(i / f.layout!.cols) + 0.5) * f.layout!.cellH);
       await expect(page.getByTestId("mc-cell-readout")).toHaveText(new RegExp(`^mc-${i + 1} · .* · picture \\d+ s old, \\d+ columns? changed$`));
     }
-    // a server far down the queue is reset: its new world is read next, before hundreds never read
-    const far = Array.from({ length: 100 }, (_, k) => 512 - k);
-    const before = await sweep();
-    const n = far.find((x) => !before.own.includes(x))!;
+    // every server's picture comes, and one that is reset is read again once it is back
+    await expect.poll(async () => (await sweep()).own.length, { timeout: 60_000 }).toBeGreaterThan(500);
+    // (one read early in the round, whose picture is older than its new launch)
+    const n = 40;
+    const before = (await sweep()).last[n]!;
+    expect(await sweep()).toMatchObject({ failed: 0 });
     await page.evaluate((slot) => void window.__minecraft!.client.act("minecraft_reset", { slot }), `mc-${n}`);
     await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 10_000 }).toBe("restoring");
+    await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 12_000 }).toBe("running");
+    await expect.poll(async () => (await sweep()).last[n], { timeout: 12_000 }).toBeGreaterThan(before);
     await expect.poll(async () => (await sweep()).own.includes(n), { timeout: 12_000 }).toBe(true);
     const s = await sweep();
-    expect(s.own.length, "it did not wait for the others").toBeLessThan(400);
-    expect(s.failed).toBe(0);
-    // the 3D tiles' six and the sweep's three; a tile's cut may have the old one closing yet
-    expect(s.mostOpen).toBeLessThanOrEqual(3);
-    expect(views.most).toBeLessThanOrEqual(12);
+    // the reset cuts a read of that server that is under way; no other read fails
+    expect(s.failed === 0 || (s.failed === 1 && s.lastFailed === n), `${s.failed} failed, the last of server ${s.lastFailed}`).toBe(true);
+    // the 3D tiles' six and the sweep's eight; a tile's cut may have the old one closing yet
+    expect(s.mostOpen).toBeLessThanOrEqual(8);
+    expect(views.most).toBeLessThanOrEqual(17);
     // the tab is hidden: what is being read is dropped, and nothing more is
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
@@ -1355,6 +1485,27 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await expect.poll(async () => (await sweep()).opened).toBeGreaterThan(hidden.opened);
+  });
+
+  test("eight servers are read at once while none of them answers, and the rest as they do", async ({ page }) => {
+    let go = () => {};
+    const gate = new Promise<void>((done) => (go = done));
+    await page.routeWebSocket(/\/view$/, async (ws) => {
+      const early: (string | Buffer)[] = [];
+      let up: ReturnType<typeof ws.connectToServer> | null = null;
+      ws.onMessage((m) => (up ? up.send(m) : void early.push(m)));
+      await gate;
+      up = ws.connectToServer();
+      up.onMessage((m) => ws.send(m));
+      for (const m of early) up.send(m);
+    });
+    await openField(page, 512);
+    const sweep = () => page.evaluate(() => window.__minecraft!.sweep()!);
+    await expect.poll(async () => (await sweep()).mostOpen, { timeout: 20_000 }).toBe(8);
+    expect((await sweep()).read).toBe(0);
+    go();
+    await expect.poll(async () => (await sweep()).read, { timeout: 30_000 }).toBeGreaterThan(40);
+    expect((await sweep()).mostOpen).toBe(8);
   });
 
   test("a tile whose world is on its way shows its server's square until the 3D view is there", async ({ page }) => {
@@ -1416,9 +1567,13 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
   test("an opened server stays open past its tile's turn", async ({ page }) => {
     test.slow();
     await openField(page, 512);
-    // the tile whose turn ends first (2 s from the page's start)
-    const n = (await fieldNow(page))!.shown[5]!;
-    await page.getByTestId(`mc-canvas-mc-${n}`).click();
+    // the tile whose turn ends first (2 s from the page's start), read and clicked in one step: a
+    // turn that ends between the two takes the tile off the wall
+    const n = await page.evaluate(() => {
+      const shown = window.__minecraft!.view().field!.shown[5]!;
+      document.querySelector<HTMLCanvasElement>(`[data-testid="mc-canvas-mc-${shown}"]`)!.click();
+      return shown;
+    });
     await expect(page.getByTestId("mc-close")).toBeVisible();
     // two whole turns later it is still the one view (a tile's turn is 12 s)
     await page.waitForTimeout(25_000);
@@ -1590,5 +1745,27 @@ test("a hidden tab gives its place back, and the tab that waits for it starts by
     await expect.poll(() => worlds(first), { timeout: 5_000 }).toBe(0);
   } finally {
     await admin("/mock/seats", { seats: null });
+  }
+});
+
+test("asleep: the check before a wake covers no Wake card", async ({ page }, info) => {
+  const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
+  await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+  await admin("/mock/power", { sleep: true, hold: true });
+  try {
+    await page.addInitScript(() => {
+      (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+    });
+    await page.goto("/?mode=minecraft");
+    const check = page.locator(".verify-pop");
+    await expect(check).toContainText("One check, then the GPUs wake.");
+    const card = page.getByTestId("sleep-card");
+    await expect(card).toBeAttached();
+    await page.screenshot({ path: info.outputPath("check-asleep.png") });
+    await expect(card).toBeHidden();
+  } finally {
+    await admin("/mock/turnstile", { sitekey: null });
+    await admin("/mock/power", { wake: true });
+    await expect.poll(power, { timeout: 30_000 }).toBe("awake");
   }
 });

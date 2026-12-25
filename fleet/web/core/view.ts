@@ -32,7 +32,7 @@ import { suggestMode } from "./mode.ts";
 import { FRAME_RATE, sameViewer, WAKE_PHASES, type Action, type Aggregate, type Backing, type FleetState, type Half, type IntentMsg, type Nudges, type Rect, type Tile } from "./protocol.ts";
 import { KIND_TAG, NOT_AWAKE_NOTE, raceOnImage, resultLine, runningRace, scoreView, type RaceOnImage, type ScoreView } from "./race.ts";
 import { sceneUnixMs } from "./scene.ts";
-import { reelView, type ReelMeta, type ReelView } from "./reel.ts";
+import { reelStill, reelView, type ReelMeta, type ReelView } from "./reel.ts";
 import { ownAutopilot, type ClientState, type FrameStats, type GpuSample, type Notice, type StreamMode, type TileFrameStats } from "./store.ts";
 import { sceneAgeMs } from "./lag.ts";
 import { landingView, type LandingView } from "./landing.ts";
@@ -197,8 +197,8 @@ export interface WallInput {
   budgetBps?: number;
   /** The coordinator's poster URL. */
   poster?: string | null;
-  /** Where the recording's files are served from, and what its metadata says. */
-  media?: { base: string; meta: ReelMeta | null };
+  /** Where the video's files are served from, and what its metadata says. */
+  media?: { base: string; meta: ReelMeta | null | undefined };
   /** The browser asks to save data. */
   saveData?: boolean;
   /** In broadcast mode, how far the frame on screen is behind the coordinator (ms), once one is shown. */
@@ -1240,6 +1240,8 @@ export interface DrawPlan {
   suspended: boolean;
   /** The fleet is asleep or waking: the poster fills the image again, under tiles as they arrive. */
   posterFull: boolean;
+  /** The poster is a file that does not change (the video's first frame), not the coordinator's latest picture. */
+  posterFixed: boolean;
   /**
    * The layout generation this plan is, and the scene t from which its tiles are
    * drawn. A plan of a newer generation is drawn once every one of its regions has
@@ -1408,6 +1410,9 @@ export interface StageLabels {
  */
 export const SIDE_TAG_FULL_W = 320;
 
+/** Room for a side tag's line (14 px text) and a gap: what is drawn below the tags starts this far under them. */
+export const SIDE_TAG_H = 28;
+
 /** The desktop's top row (56 px) and the gap under it; labels drawn on the image start below. */
 export const HUD_BAND = 64;
 
@@ -1480,7 +1485,7 @@ export interface WallView {
   isolation: IsolationView;
   /** Asleep or waking: the poster full size and a card instead of tiles. */
   sleep: SleepView | null;
-  /** The recording of the wall, while asleep or waking and until the live image replaces it. */
+  /** The video, while asleep or waking and until the live image replaces it. */
   reel: ReelView | null;
   focus: FocusView | null;
   /** The image zoomed around an opened VM (also while it zooms back out), or null. */
@@ -1731,6 +1736,7 @@ export function wallView(input: WallInput): WallView {
     darkFadeMs: input.reducedMotion ? REDUCED_MOTION_DARK_FADE_MS : 0,
     suspended: s.ui.suspended,
     posterFull: false,
+    posterFixed: false,
     gen: s.accepted?.layout.generation ?? 0,
     atT: 0,
   };
@@ -1908,6 +1914,8 @@ export function wallView(input: WallInput): WallView {
     estimatedBps: fitted.bps,
     image: own ? null : zoom ? zoom.layout.image : planLayout?.image ?? null,
     posterFull: sleep !== null || unseated,
+    // Until the live image has replaced the video, the still under it is the video's own first frame.
+    ...((sleep !== null || s.ui.reelOn) && input.media?.meta ? { poster: reelStill(input.media.base, input.media.meta), posterFixed: true } : {}),
     gen: st.layout.generation,
     atT: st.layout.from_frame / FRAME_RATE,
     tiles: st.tiles.map((t, i) => {
@@ -1945,6 +1953,10 @@ export function wallView(input: WallInput): WallView {
           allLive: pictureWhole,
           reducedMotion: input.reducedMotion ?? false,
           saveData: input.saveData ?? false,
+          // A phone held upright may be turned: the picture is then as high as the phone is wide.
+          boxHeight: (input.phone ? planLayout?.image.w : planLayout?.image.h) ?? 0,
+          dpr: input.dpr,
+          downlinkMbps: input.downlinkMbps ?? null,
         })
       : null,
     focus,
@@ -1964,7 +1976,7 @@ export function wallView(input: WallInput): WallView {
     returning,
     bandwidth: `${fmt.count(plan.direct.length, "direct stream", "direct streams")}, about ${fmt.mbps(plan.estimatedBps)} at the renderer's bit rate`,
     wallRate: wallRateLine(s.frames, st.tiles),
-    // Asleep there is nothing to broadcast: the recording shows, over the poster.
+    // Asleep there is nothing to broadcast: the video shows, over its first frame.
     broadcast:
       broadcast && s.admission?.broadcast && st.fleet.power.state !== "asleep"
         ? {
