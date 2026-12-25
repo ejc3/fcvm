@@ -527,7 +527,9 @@ pub async fn create_podman_snapshot(
     drop(_vm_lock);
     drop(_generation_locks);
     if let Some(published_memory) = published_memory {
-        published_memory.log_data_runs().await;
+        if let Err(error) = published_memory.log_data_runs().await {
+            warn!(%error, "the memory file's measurement panicked");
+        }
     }
 
     Ok(SnapshotInstall::Created(generation))

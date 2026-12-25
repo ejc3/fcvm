@@ -2983,7 +2983,14 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
 
     let memory_published = published_memory.is_some();
     if let Some(published_memory) = published_memory {
-        published_memory.log_data_runs().await;
+        let measured = published_memory.log_data_runs();
+        // With --stop the VM is paused with its CPU and memory held until this returns, so the
+        // walk runs beside the stop. The runtime waits for it before the process exits.
+        if !args.stop {
+            if let Err(error) = measured.await {
+                warn!(%error, "the memory file's measurement panicked");
+            }
+        }
     }
 
     // After the generation lock is back: the probe is a restore of this generation.
@@ -7171,6 +7178,15 @@ async fn cmd_snapshot_run_inner(
         output_listener_handle: output_handle, // abort output listener task
         container_log,
     };
+    // A run that ends as it should is the last VM of this process. After a failed one `podman
+    // run` may boot another here, which belongs in the scope.
+    if args.prepare.is_none()
+        && clone_failure.is_none()
+        && verify_result.is_ok()
+        && lifecycle_ready_result.is_ok()
+    {
+        crate::cgroup::start_leaving();
+    }
     let cleanup_result = if args.prepare.is_some() {
         super::common::cleanup_vm_verified(
             cleanup_context,

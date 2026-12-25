@@ -9079,31 +9079,29 @@ impl PublishedMemoryFile {
     /// Firecracker syncs the memory file it writes, and `punch_in_place_diff` and
     /// merge_diff_snapshot sync the file they finish. On a btrfs file with dirty pages the
     /// same walk measured about 1,000 times slower (13 to 70 s for 8k to 32k runs).
-    pub async fn log_data_runs(self) {
+    ///
+    /// The walk starts here and logs by itself; the handle is for a caller that waits for it.
+    pub fn log_data_runs(self) -> JoinHandle<()> {
         let Self { snapshot, file } = self;
-        let measured = match file {
-            Ok(file) => tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        tokio::task::spawn_blocking(move || {
+            let measured = file.and_then(|file| {
                 let len = file.metadata().context("reading its length")?.len();
                 Ok((len, data_run_bytes(&file)?))
-            })
-            .await
-            .context("memory file measurement task panicked")
-            .and_then(|measured| measured),
-            Err(e) => Err(e),
-        };
-        match measured {
-            Ok((memory_len, memory_data_bytes)) => info!(
-                snapshot = %snapshot,
-                memory_len,
-                memory_data_bytes,
-                "measured the snapshot's memory file"
-            ),
-            Err(e) => warn!(
-                snapshot = %snapshot,
-                error = %format!("{e:#}"),
-                "could not measure the memory file's data runs"
-            ),
-        }
+            });
+            match measured {
+                Ok((memory_len, memory_data_bytes)) => info!(
+                    snapshot = %snapshot,
+                    memory_len,
+                    memory_data_bytes,
+                    "measured the snapshot's memory file"
+                ),
+                Err(e) => warn!(
+                    snapshot = %snapshot,
+                    error = %format!("{e:#}"),
+                    "could not measure the memory file's data runs"
+                ),
+            }
+        })
     }
 }
 
@@ -16325,7 +16323,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
         assert_in_order(
             "PublishedMemoryFile::log_data_runs",
-            body_of(source, "pub async fn log_data_runs("),
+            body_of(source, "pub fn log_data_runs("),
             &["spawn_blocking(", "data_run_bytes("],
         );
         for (name, source, signature) in [
