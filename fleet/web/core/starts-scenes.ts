@@ -1,7 +1,7 @@
 // Deterministic 40x25 Solari split-flap scenes and frame delta calculator.
 // Pure TypeScript: shared by the UI preview/paint controls and the mock/live coordinator.
 
-import { BOARD_COLS, BOARD_ROWS, BOARD_TILES } from "./starts-proto.ts";
+import { BOARD_COLS, BOARD_ROWS, BOARD_TILES, type StartsSubMode } from "./starts-proto.ts";
 
 export interface SplitFlapSceneInfo {
   id: number;
@@ -10,10 +10,33 @@ export interface SplitFlapSceneInfo {
   description: string;
   /** Target frame advance rate in Hz (each changed tile launches one real microVM). */
   fps: number;
-  hasMusic: boolean;
+  /** The scene's song, or null: what the audio engine plays and whether the page offers Music. */
+  music: SceneMusic | null;
   /** Every flap differs from the step before, so the host never waits between steps. */
   everyFlap?: boolean;
 }
+
+export interface SceneMusic {
+  url: string;
+  /**
+   * Seconds the song loops after, a whole number of the host's 500 ms beats. The file holds a
+   * little of its own start again past this, so its duration is not the loop's length.
+   */
+  loopSec: number;
+}
+
+/**
+ * The scenes a host holds for the beat when its `sync_reply` does not say (`beat_scenes`): what
+ * hosts from before that field do.
+ */
+export const BEAT_SCENES_UNSAID: readonly number[] = [1, 3];
+
+/**
+ * The board a Starts host starts with and returns to for a viewer who arrives alone, and what the
+ * page shows before its first keyframe: Show, on the Christmas scene. `DEFAULT_BOARD` in
+ * src/fleet/starts.rs is the same (core/test/starts-default.test.ts).
+ */
+export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 1 };
 
 /**
  * The scenes (ids below this) a host draws when its `sync_reply` does not say how many it has
@@ -31,15 +54,15 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Departures",
     description: "Grand Central split-flap departure schedule with live status flips",
     fps: 4,
-    hasMusic: false,
+    music: null,
   },
   {
     id: 1,
     key: "christmas",
     label: "Christmas",
-    description: "Twinkling Christmas tree and drifting snow synced to holiday beats",
+    description: "Twinkling Christmas tree and drifting snow. With Music on, the flaps flip on the beat",
     fps: 6,
-    hasMusic: true,
+    music: { url: "/audio/starts-holiday.mp3", loopSec: 16 },
   },
   {
     id: 2,
@@ -47,7 +70,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Firecracker",
     description: "Animated Firecracker flame emblem driven by microVM launches",
     fps: 6,
-    hasMusic: false,
+    music: { url: "/audio/starts-firecracker.mp3", loopSec: 32 },
   },
   {
     id: 3,
@@ -55,7 +78,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Fireworks",
     description: "Expanding radial starbursts erupting across 1,000 microVM flaps",
     fps: 6,
-    hasMusic: true,
+    music: { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
   },
   {
     id: 4,
@@ -63,7 +86,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Paint",
     description: "Click or drag any tile to launch a VM that flips that pixel",
     fps: 0,
-    hasMusic: false,
+    music: null,
   },
   {
     id: 5,
@@ -71,7 +94,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Full board",
     description: "Every flap changes, so every flap starts a microVM, as fast as the machine can",
     fps: 1,
-    hasMusic: false,
+    music: null,
     everyFlap: true,
   },
 ];

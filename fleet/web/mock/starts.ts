@@ -18,7 +18,7 @@ import {
   REC_FLAG_REMEMBER_GET_OK,
   REC_FLAG_VERIFIED_MAC,
   STREAM_FLAG_AUDIO_SYNC,
-  STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET,
   STREAM_FLAG_SIMULATED,
   VM_RECORD_LEN,
   writeVmRecord,
@@ -29,6 +29,8 @@ import {
   LINEAGE_FLAG_VIEWER_COLOR,
 } from "../core/starts-proto.ts";
 import {
+  BEAT_SCENES_UNSAID,
+  DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
   REMEMBER_COUNT,
@@ -81,10 +83,18 @@ const PING_PALETTE: readonly [number, number, number][] = [
 export class MockStarts {
   private readonly clients = new Set<WebSocket>();
   private timer: ReturnType<typeof setInterval> | null = null;
-  private mode: StartsSubMode = "ping";
-  private sceneId = 0;
+  private mode: StartsSubMode = DEFAULT_BOARD.mode;
+  private sceneId = DEFAULT_BOARD.sceneId;
+  /** The board this host starts with, and returns to for a viewer who arrives alone. */
+  private readonly home: { mode: StartsSubMode; sceneId: number };
+  private readonly resetWhenAlone: boolean;
+  /** `beat_scenes` in the sync reply; null is a host from before the field. */
+  private readonly beatScenes: readonly number[] | null;
+  private readonly beatScenesArmed: readonly number[];
   private ramDiskMode = true;
   private audioSyncActive = false;
+  /** The sockets that want the beat (null: another viewer, from `choose`); held while any does. */
+  private readonly beatWishes = new Set<WebSocket | null>();
 
   private seq: number;
   private vmSeq = 1;
@@ -118,28 +128,38 @@ export class MockStarts {
   private readonly sceneCount: number;
 
   /**
-   * `mode` and `sceneId` start a host somewhere other than Ping; `ignoreChoices` makes it deaf to a
-   * page's mode, scene, RAM disk and audio sync messages, as a host that has not answered yet.
+   * `mode` and `sceneId` are the host's default board (`DEFAULT_BOARD` without them);
+   * `resetWhenAlone: false` keeps the board as it is when a viewer arrives, as a host from before
+   * that rule does; `ignoreChoices` makes it deaf to a page's mode, scene, RAM disk and audio
+   * sync messages, as a host that has not answered yet.
    */
   constructor(
     targetRate = 1000,
     {
       clockSkewMs = 0,
       firstSeq = 1,
-      mode = "ping",
-      sceneId = 0,
+      mode = DEFAULT_BOARD.mode,
+      sceneId = DEFAULT_BOARD.sceneId,
+      resetWhenAlone = true,
       ignoreChoices = false,
       sceneCount = SHOW_SCENES.length,
+      beatScenes = SHOW_SCENES.filter((s) => s.music !== null).map((s) => s.id),
     }: {
+      beatScenes?: readonly number[] | null;
       clockSkewMs?: number;
       firstSeq?: number;
       mode?: StartsSubMode;
       sceneId?: number;
+      resetWhenAlone?: boolean;
       ignoreChoices?: boolean;
       /** How many scenes this host draws. At `UNSTATED_SCENE_COUNT` it is a host from before it said. */
       sceneCount?: number;
     } = {},
   ) {
+    this.home = { mode, sceneId };
+    this.resetWhenAlone = resetWhenAlone;
+    this.beatScenes = beatScenes;
+    this.beatScenesArmed = beatScenes ?? BEAT_SCENES_UNSAID;
     this.ignoreChoices = ignoreChoices;
     this.sceneCount = sceneCount;
     this.epochBaseMs = Date.now() + clockSkewMs;
@@ -174,11 +194,44 @@ export class MockStarts {
         nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
       });
     }
-    if (mode === "show") {
-      this.mode = "show";
-      this.sceneId = sceneId;
-      this.pendingDeltas = this.sceneDeltas(0);
+    this.sceneId = sceneId;
+    this.enterMode(mode);
+  }
+
+  private enterMode(mode: StartsSubMode): void {
+    this.mode = mode;
+    this.pendingDeltas = [];
+    if (mode === "remember") {
+      this.clearBoardToCharcoal();
+      for (const l of this.lineages) {
+        const o = l.tile * 4;
+        this.board[o] = l.r;
+        this.board[o + 1] = l.g;
+        this.board[o + 2] = l.b;
+        this.board[o + 3] = 48 + (l.gen % 10);
+      }
+    } else if (mode === "show") {
+      this.showScene();
     }
+  }
+
+  private showScene(): void {
+    this.sceneStep = 0;
+    this.pendingDeltas = this.sceneDeltas(0);
+    this.lastSceneAdvanceMs = this.coordNowMs();
+  }
+
+  private returnToDefault(): void {
+    this.ramDiskMode = true;
+    this.audioSyncActive = false;
+    this.beatWishes.clear();
+    for (const l of this.lineages) {
+      l.held = null;
+      l.chosen = false;
+    }
+    if (this.mode === this.home.mode && this.sceneId === this.home.sceneId) return;
+    this.sceneId = this.home.sceneId;
+    this.enterMode(this.home.mode);
   }
 
   private coordNowMs(): number {
@@ -207,16 +260,29 @@ export class MockStarts {
     this.clients.clear();
   }
 
+  private wantBeat(ws: WebSocket | null, on: boolean): void {
+    if (on) this.beatWishes.add(ws);
+    else this.beatWishes.delete(ws);
+    this.audioSyncActive = this.beatWishes.size > 0;
+    this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+  }
+
   connect(ws: WebSocket): void {
+    const reset = this.resetWhenAlone && this.clients.size === 0;
+    if (reset) this.returnToDefault();
     this.clients.add(ws);
     // Send immediate keyframe so UI hydrates board & lineages cleanly.
-    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000));
+    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000), reset ? STREAM_FLAG_RESET : 0);
     if (ws.readyState === ws.OPEN) {
       ws.send(kf);
     }
     ws.on("message", (raw) => this.onMessage(ws, raw));
-    ws.on("close", () => this.clients.delete(ws));
-    ws.on("error", () => this.clients.delete(ws));
+    const gone = () => {
+      this.clients.delete(ws);
+      if (this.beatWishes.has(ws)) this.wantBeat(ws, false);
+    };
+    ws.on("close", gone);
+    ws.on("error", gone);
   }
 
   /** Grants given and not used: each opens one second's receipts once, while its socket is open. */
@@ -257,7 +323,7 @@ export class MockStarts {
     }
   }
 
-  private buildKeyframe(baseUs: number): Uint8Array {
+  private buildKeyframe(baseUs: number, extraFlags = 0): Uint8Array {
     const lineages: LineageSummary[] = this.lineages.map((l) => ({
       tile: l.tile,
       r: l.r,
@@ -274,7 +340,7 @@ export class MockStarts {
     return encodeStreamFrame({
       kind: "keyframe",
       mode: this.mode,
-      flags: this.streamFlags(),
+      flags: this.streamFlags() | extraFlags,
       seq: this.seq++,
       baseUs,
       cols: BOARD_COLS,
@@ -311,6 +377,15 @@ export class MockStarts {
     } catch {
       return;
     }
+    this.apply(ws, msg);
+  }
+
+  /** A choice another viewer makes, applied at once. */
+  choose(msg: Record<string, unknown>): void {
+    this.apply(null, msg);
+  }
+
+  private apply(ws: WebSocket | null, msg: Record<string, unknown>): void {
     const type = msg["type"];
     if (type === "sync") {
       const reply = JSON.stringify({
@@ -320,11 +395,13 @@ export class MockStarts {
         t_coord_ms: this.coordNowMs(),
         audit: true,
         ...(this.sceneCount > UNSTATED_SCENE_COUNT ? { scenes: this.sceneCount } : {}),
+        ...(this.beatScenes === null ? {} : { beat_scenes: this.beatScenes }),
       });
-      if (ws.readyState === ws.OPEN) ws.send(reply);
+      if (ws?.readyState === ws?.OPEN) ws?.send(reply);
       return;
     }
     if (type === "audit") {
+      if (ws === null) return;
       const sec = Number(msg["sec"]);
       const grant = randomUUID();
       this.auditGrants.set(grant, { ws, sec });
@@ -336,22 +413,7 @@ export class MockStarts {
     if (type === "mode") {
       const m = msg["mode"];
       if (m === "ping" || m === "remember" || m === "show") {
-        this.mode = m;
-        this.pendingDeltas = [];
-        if (m === "remember") {
-          this.clearBoardToCharcoal();
-          for (const l of this.lineages) {
-            const o = l.tile * 4;
-            this.board[o] = l.r;
-            this.board[o + 1] = l.g;
-            this.board[o + 2] = l.b;
-            this.board[o + 3] = 48 + (l.gen % 10);
-          }
-        } else if (m === "show") {
-          this.sceneStep = 0;
-          this.pendingDeltas = this.sceneDeltas(0);
-          this.lastSceneAdvanceMs = this.coordNowMs();
-        }
+        this.enterMode(m);
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
       }
       return;
@@ -360,9 +422,7 @@ export class MockStarts {
       const id = Number(msg["scene_id"]);
       if (Number.isInteger(id) && id >= 0 && id < this.sceneCount) {
         this.sceneId = id;
-        this.sceneStep = 0;
-        this.pendingDeltas = this.sceneDeltas(0);
-        this.lastSceneAdvanceMs = this.coordNowMs();
+        this.showScene();
         this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
       }
       return;
@@ -373,8 +433,7 @@ export class MockStarts {
       return;
     }
     if (type === "audio_sync") {
-      this.audioSyncActive = Boolean(msg["enabled"]);
-      this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      this.wantBeat(ws, Boolean(msg["enabled"]));
       return;
     }
     if (type === "inject_color") {
@@ -541,7 +600,7 @@ export class MockStarts {
         }
       }
       const batch = this.pendingDeltas.splice(0, perTick);
-      const armed = this.audioSyncActive && scene.hasMusic;
+      const armed = this.audioSyncActive && this.beatScenesArmed.includes(scene.id);
       for (let i = 0; i < batch.length; i++) {
         const d = batch[i]!;
         const offsetUs = armed ? 25_000 : Math.round((i / Math.max(1, batch.length)) * 45_000);

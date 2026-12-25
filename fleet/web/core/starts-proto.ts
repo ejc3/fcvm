@@ -41,6 +41,8 @@ export const REC_FLAG_STALE_BOARD = 1 << 5;
 export const STREAM_FLAG_AUDIO_SYNC = 1 << 1;
 export const STREAM_FLAG_RAM_DISK = 1 << 2;
 export const STREAM_FLAG_SIMULATED = 1 << 3;
+/** Only in the keyframe of a socket that found nobody else connected: the host put the board back to its default. */
+export const STREAM_FLAG_RESET = 1 << 4;
 
 export interface VmRecord {
   tile: number;

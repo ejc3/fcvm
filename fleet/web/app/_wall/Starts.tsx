@@ -38,6 +38,7 @@ import "./starts.css";
 declare global {
   interface Window {
     __starts?: {
+      audio: () => unknown;
       client: StartsClient;
       hud: () => StartsHudSnapshot;
       backend: () => string;
@@ -68,7 +69,7 @@ function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
 
 function modeSummary(mode: StartsSubMode, everyFlap: boolean): string {
   if (mode === "ping") {
-    return "Each card launches a fresh microVM, verifies an HMAC-SHA256 PONG over vsock, flips at its measured timestamp, then tears down.";
+    return "Each flap starts a new microVM. The flap turns once its VM has answered a signed ping, and the VM is then shut down.";
   }
   if (mode === "remember") {
     return "Each card is a microVM that is stopped and started again from its own snapshot, over and over. Give one a color and it is still there after every restart, because it is in the VM's memory.";
@@ -76,7 +77,7 @@ function modeSummary(mode: StartsSubMode, everyFlap: boolean): string {
   if (everyFlap) {
     return "Every flap changes from one picture to the next, and every change is a microVM that started and answered, so the board runs at the machine's full start rate.";
   }
-  return "Only tiles that change between animation frames launch microVMs. Unchanged flaps stay quiet while verified deltas snap into place.";
+  return "Only the flaps that change start a microVM, one each. A flap turns once its VM has answered.";
 }
 
 function VolumeIcon({ on }: { on: boolean }) {
@@ -108,10 +109,10 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
-/** The receipt as the page copies it: the host's record, without the page's note of where it came from. */
-function copyable(receipt: InspectedVmReceipt | null): Omit<InspectedVmReceipt, "auditOrigin"> | null {
+/** The receipt as the page copies it: the host's record, without the page's notes of where and when it came. */
+function copyable(receipt: InspectedVmReceipt | null): Omit<InspectedVmReceipt, "auditOrigin" | "arrival"> | null {
   if (receipt === null) return null;
-  const { auditOrigin: _origin, ...rest } = receipt;
+  const { auditOrigin: _origin, arrival: _arrival, ...rest } = receipt;
   return rest;
 }
 
@@ -234,6 +235,11 @@ export function Starts({
       : null;
 
   const [soundOn, setSoundOn] = useState(false);
+  // Music is this viewer's own wish; the board keeps the beat while any viewer's wish asks for it.
+  const [musicWanted, setMusicWanted] = useState(false);
+  const inspectorRef = useRef<HTMLDivElement>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [failedSong, setFailedSong] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [selectedColorIdx, setSelectedColorIdx] = useState(1);
   const [eraserOn, setEraserOn] = useState(false);
@@ -270,11 +276,16 @@ export function Starts({
     client.start();
     const audio = new StartsAudioEngine(() => client.playoutCoordNowMs() - client.state.playoutDelayMs);
     audioRef.current = audio;
+    audio.onBlocked = () => setAudioBlocked(audio.blocked);
+    const onAudioVisibility = () => audio.setHidden(document.hidden);
+    onAudioVisibility();
+    document.addEventListener("visibilitychange", onAudioVisibility);
 
     if (new URLSearchParams(window.location.search).get("debug") === "1") {
       window.__starts = {
         client,
         hud: () => client.getHud(),
+        audio: () => audioRef.current,
         backend: () => rendererRef.current?.backend ?? "none",
       };
     }
@@ -286,6 +297,7 @@ export function Starts({
     }, 150);
     return () => {
       clearInterval(hudTick);
+      document.removeEventListener("visibilitychange", onAudioVisibility);
       audio.destroy();
       audioRef.current = null;
       client.stop();
@@ -393,13 +405,34 @@ export function Starts({
     const audio = audioRef.current;
     if (!audio) return;
     const scene = SHOW_SCENES[hud.sceneId] ?? SHOW_SCENES[0]!;
-    const wantMusic = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive && scene.hasMusic;
+    const music = soundOn && musicWanted && !paused && hud.mode === "show" && hud.audioSyncActive ? scene.music : null;
     audio.btOffsetMs = btOffsetMs;
-    void audio.setEnabled(soundOn && !paused, wantMusic);
-  }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
+    void audio.setEnabled(soundOn && !paused, music).then(() => setFailedSong(audio.failedSong));
+  }, [client, soundOn, musicWanted, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
+  // Music is on for this viewer when they asked for it, their sound is on and the board's beat
+  // sync, which everyone shares, is on. What the flaps do depends on the beat sync alone.
+  const song = hud.mode === "show" ? (SHOW_SCENES[hud.sceneId]?.music ?? null) : null;
+  const musicOn = soundOn && musicWanted && hud.audioSyncActive;
+  const notPlaying = musicOn && (audioBlocked || (song !== null && failedSong === song.url));
+  const sceneOnBeat = hud.beatScenes.includes(hud.sceneId);
+  const beatFigure = hud.audioSyncActive && sceneOnBeat && hud.beatErrP99Us !== null && hud.beatErrP99Us > 0 ? fmtUs(hud.beatErrP99Us) : null;
+  const onMusic = () => {
+    if (musicOn) {
+      // Held back by the browser: this press may be what it was waiting for.
+      if (audioBlocked && audioRef.current?.resume()) return;
+      setMusicWanted(false);
+      client.sendAudioSync(false);
+      return;
+    }
+    // In the click itself: a browser lets a page make sound only from one.
+    setSoundOn(true);
+    setMusicWanted(true);
+    // Asked even while others hold the beat, so that it stays when they let it go.
+    client.sendAudioSync(true);
+  };
   const brushColor = eraserOn ? ERASER_COLOR : activeColor;
 
   const paintTileAt = useCallback(
@@ -624,7 +657,11 @@ export function Starts({
               className="starts-btn starts-sound-btn"
               aria-pressed={soundOn}
               aria-label={soundOn ? "Mute sound" : "Enable split-flap sound"}
-              onClick={() => setSoundOn((prev) => !prev)}
+              onClick={() => {
+                setSoundOn(!soundOn);
+                // Muted music holds nobody to the beat.
+                if (musicWanted) client.sendAudioSync(!soundOn);
+              }}
               data-testid="starts-sound"
             >
               <VolumeIcon on={soundOn} />
@@ -873,33 +910,29 @@ export function Starts({
                       ))}
                     </div>
 
-                    {activeScene.hasMusic ? (
+                    {activeScene.music ? (
                       <div className="starts-control-group">
-                        <button
-                          type="button"
-                          className="starts-btn"
-                          aria-pressed={hud.audioSyncActive}
-                          onClick={() => client.sendAudioSync(!hud.audioSyncActive)}
-                          data-testid="starts-music-sync"
-                        >
-                          {hud.audioSyncActive ? "Beat Arm: On" : "Beat Arm: Off"}
+                        <button type="button" className="starts-btn" aria-pressed={musicOn} onClick={onMusic} data-testid="starts-music-sync">
+                          {notPlaying ? "Music: not playing" : musicOn ? "Music: on" : "Music: off"}
                         </button>
-                        {hud.audioSyncActive ? (
+                        {beatFigure !== null ? (
                           <span className="starts-mono-chip" data-testid="starts-beat-err">
-                            Beat err p50 {fmtUs(hud.beatErrP50Us)} · p99 {fmtUs(hud.beatErrP99Us)}
+                            Flips land within {beatFigure} of the beat
                           </span>
                         ) : null}
-                        <label className="starts-slider-wrap">
-                          <span>Audio delay {btOffsetMs >= 0 ? `+${btOffsetMs}` : btOffsetMs} ms</span>
-                          <input
-                            type="range"
-                            min={-300}
-                            max={300}
-                            step={10}
-                            value={btOffsetMs}
-                            onChange={(e) => setBtOffsetMs(Number(e.target.value))}
-                          />
-                        </label>
+                        {musicOn ? (
+                          <label className="starts-slider-wrap" title="For Bluetooth speakers, which play late" data-testid="starts-sound-delay">
+                            <span>Sound delay: {btOffsetMs >= 0 ? `+${btOffsetMs}` : btOffsetMs} ms</span>
+                            <input
+                              type="range"
+                              min={-300}
+                              max={300}
+                              step={10}
+                              value={btOffsetMs}
+                              onChange={(e) => setBtOffsetMs(Number(e.target.value))}
+                            />
+                          </label>
+                        ) : null}
                       </div>
                     ) : null}
                     {isPaintMode ? (
@@ -941,6 +974,7 @@ export function Starts({
                         </button>
                       </div>
                     ) : null}
+                    <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>
                   </div>
                 </div>
               ) : null}
@@ -949,7 +983,7 @@ export function Starts({
 
           <aside className="starts-rail" aria-label="Receipt inspector and live activity">
             {rec ? (
-              <div className="starts-inspector" data-testid="starts-inspector">
+              <div className="starts-inspector" data-testid="starts-inspector" ref={inspectorRef} tabIndex={-1}>
                 <div className="starts-inspector-head">
                   <div>
                     <div className="starts-inspector-title">
@@ -963,16 +997,6 @@ export function Starts({
                     <button
                       type="button"
                       className="starts-btn starts-btn-compact"
-                      aria-pressed={hud.followSelectedTile}
-                      onClick={() => client.setFollowSelectedTile(!hud.followSelectedTile)}
-                      data-testid="starts-inspector-follow"
-                      title="Keep this receipt frozen or follow live flips on this card"
-                    >
-                      {hud.followSelectedTile ? "Following" : "Pinned"}
-                    </button>
-                    <button
-                      type="button"
-                      className="starts-btn starts-btn-compact"
                       onClick={() => client.selectTile(null)}
                       data-testid="starts-inspector-close"
                     >
@@ -980,6 +1004,25 @@ export function Starts({
                     </button>
                   </div>
                 </div>
+
+                {hud.newerVmSeq !== null ? (
+                  <button
+                    type="button"
+                    className="starts-btn"
+                    onClick={() => {
+                        client.selectTile(rec.tile);
+                        // This button goes away: keep the keyboard in the panel.
+                        inspectorRef.current?.focus();
+                      }}
+                    data-testid="starts-inspector-latest"
+                  >
+                    Show the latest VM (#{hud.newerVmSeq.toLocaleString("en-US")})
+                  </button>
+                ) : hud.selectedIsLatest ? (
+                  <p className="starts-note">
+                    This flap&apos;s latest microVM.{hud.mode === "show" ? " Only flaps that change start one." : ""}
+                  </p>
+                ) : null}
 
                 <div className={`starts-status-banner${rec.verifiedMac ? " ok" : " bad"}`}>
                   <span>{rec.verifiedMac ? "PONG MAC VERIFIED" : "UNVERIFIED"}</span>
@@ -1063,9 +1106,17 @@ export function Starts({
               </div>
             ) : (
               <div className="starts-rail-overview">
-                <div className="starts-rail-section">
+                <div className="starts-rail-section" data-testid="starts-how">
                   <h2 className="starts-rail-heading">How this mode works</h2>
                   <p className="starts-note">{modeSummary(hud.mode, activeScene.everyFlap === true)}</p>
+                  {song !== null ? (
+                    <p className="starts-note">
+                      {!sceneOnBeat
+                        ? "Turn on Music to hear this scene's song."
+                        : `${hud.audioSyncActive ? "The flaps are flipping on the beat." : "Turn on Music and the flaps flip on the beat."} Each microVM starts early and waits. On the next beat, two a second, it is asked to answer.${hud.audioSyncActive && !musicOn ? " Turn on Music to hear the song." : ""}`}
+                      {beatFigure !== null ? ` Right now 99 of 100 flips land within ${beatFigure} of the beat.` : ""}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="starts-rail-section starts-rail-wf">

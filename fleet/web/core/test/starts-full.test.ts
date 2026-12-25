@@ -8,7 +8,7 @@ const frame = (step: number) => renderSceneFrame(FULL_BOARD_SCENE, step);
 describe("the Full board scene", () => {
   it("is in the scene table, without music", () => {
     const scene = SHOW_SCENES[FULL_BOARD_SCENE]!;
-    expect([scene.id, scene.label, scene.hasMusic, scene.everyFlap]).toEqual([5, "Full board", false, true]);
+    expect([scene.id, scene.label, scene.music, scene.everyFlap]).toEqual([5, "Full board", null, true]);
   });
 
   it("changes every flap's colour and glyph at every step", () => {

@@ -26,7 +26,7 @@ import {
   type VmRecord,
   LINEAGE_FLAG_VIEWER_COLOR,
 } from "./starts-proto.ts";
-import { FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
+import { BEAT_SCENES_UNSAID, DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
 export const DEFAULT_PLAYOUT_DELAY_MS = 300;
@@ -92,6 +92,8 @@ export interface InspectedVmReceipt {
   totalUs: number;
   /** The audit endpoint of the host that produced this receipt; its NDJSON holds this receipt's record. */
   auditOrigin: string;
+  /** The receipt's place in the order the page got them, across hosts. */
+  arrival: number;
 }
 
 export interface PendingEvent {
@@ -110,6 +112,8 @@ export interface StartsEngineState {
   simulated: boolean;
   connected: boolean;
   playoutDelayMs: number;
+  /** The scenes the serving host holds for the beat (`beat_scenes` in its `sync_reply`). */
+  beatScenes: readonly number[];
   /** Last frame sequence number received from the binary stream. */
   lastSeq: number;
   gapCount: number;
@@ -153,15 +157,16 @@ export interface StartsEngineState {
   waterfall: InspectedVmReceipt[];
   /** Currently inspected tile index (null if drawer closed). */
   selectedTile: number | null;
-  /** Immutable receipt snapshot pinned on inspection so live flips do not mutate under the reader. */
+  /**
+   * The VM the inspector shows: a copy of the one selected, or of the first to flip a tile that
+   * had none. Later flips do not change it.
+   */
   pinnedReceipt: InspectedVmReceipt | null;
   /**
    * Immutable lineage snapshot pinned alongside `pinnedReceipt`, or null when there was none to
    * pin: the inspector then reads the serving host's for the receipt it shows (`liveLineageFor`).
    */
   pinnedLineage: LineageSummary | null;
-  /** When true, inspector tracks the latest receipt on `selectedTile` instead of staying pinned. */
-  followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
   flipsInLastStep: number;
   /**
@@ -174,6 +179,7 @@ export interface StartsEngineState {
    * host's other frames do not change the board or the mode the page shows.
    */
   holdIdentity: { mode: StartsSubMode; sceneId: number } | null;
+  receiptsSeen: number;
 }
 
 function emptyTile(): TileFlapState {
@@ -208,14 +214,15 @@ export function createStartsState(): StartsEngineState {
     tiles[i] = emptyTile();
   }
   return {
-    mode: "ping",
-    sceneId: 0,
+    mode: DEFAULT_BOARD.mode,
+    sceneId: DEFAULT_BOARD.sceneId,
     sceneCount: UNSTATED_SCENE_COUNT,
     ramDiskMode: false,
     audioSyncActive: false,
     simulated: false,
     connected: false,
     playoutDelayMs: DEFAULT_PLAYOUT_DELAY_MS,
+    beatScenes: BEAT_SCENES_UNSAID,
     lastSeq: 0,
     gapCount: 0,
     droppedRecords: 0,
@@ -242,17 +249,17 @@ export function createStartsState(): StartsEngineState {
     selectedTile: null,
     pinnedReceipt: null,
     pinnedLineage: null,
-    followSelectedTile: false,
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
     holdIdentity: null,
+    receiptsSeen: 0,
   };
 }
 
 const SCRATCH_REC = new Uint8Array(VM_RECORD_LEN);
 const SCRATCH_VIEW = new DataView(SCRATCH_REC.buffer);
 
-function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): InspectedVmReceipt {
+function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string, arrival: number): InspectedVmReceipt {
   const t = recordTimingsUs(rec);
   const tStartUs = baseUs + rec.tStartDu;
   const tPongUs = tStartUs + t.startToPongUs;
@@ -288,6 +295,7 @@ function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): Inspecte
     teardownUs: t.teardownUs,
     totalUs: t.totalUs,
     auditOrigin,
+    arrival,
   };
 }
 
@@ -297,6 +305,8 @@ export function markStartsReconnect(state: StartsEngineState): void {
   state.expectRebaseSeq = true;
   state.connectedCoordSec = null;
   state.keepFacesOnHydrate = true;
+  // Another socket, perhaps another host: it has not said yet which scenes it holds.
+  state.beatScenes = BEAT_SCENES_UNSAID;
 }
 
 /**
@@ -492,7 +502,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   for (let i = 0; i < frame.records.length; i++) {
     const rec = frame.records[i]!;
     if (rec.tile >= BOARD_TILES) continue;
-    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin);
+    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin, (state.receiptsSeen += 1));
     const sec = Math.floor(receipt.tPongUs / 1_000_000);
     if (receipt.verifiedMac && !receipt.failed) {
       let acc = state.accumBySec.get(sec);
@@ -580,6 +590,8 @@ function applyPendingEvent(state: StartsEngineState, ev: PendingEvent, animate: 
     tile.outlineGen = null;
   }
   tile.lastReceipt = r;
+  // A tile selected before any VM had flipped it shows its first one, and stays on it.
+  if (state.selectedTile === r.tile && state.pinnedReceipt === null) state.pinnedReceipt = { ...r };
   if (animate) {
     state.waterfall.push(r);
     if (state.waterfall.length > WATERFALL_CAP) {
@@ -631,6 +643,8 @@ export interface StartsHudSnapshot {
   simulated: boolean;
   connected: boolean;
   playoutDelayMs: number;
+  /** The scenes the serving host holds for the beat (`beat_scenes` in its `sync_reply`). */
+  beatScenes: readonly number[];
   verifiedPerSec: number;
   totalVerified: number;
   totalFailed: number;
@@ -651,7 +665,10 @@ export interface StartsHudSnapshot {
   selectedLineage: LineageSummary | null;
   /** Restarts the selected card has kept a viewer's colour, as the card is now; null without one. */
   selectedKept: number | null;
-  followSelectedTile: boolean;
+  /** The receipt shown is of the VM that flipped its tile last. */
+  selectedIsLatest: boolean;
+  /** The VM that has flipped the tile since the one shown, or null. */
+  newerVmSeq: number | null;
   lastSummarySec: number | null;
   lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
@@ -675,17 +692,20 @@ function keptRestarts(state: StartsEngineState, tile: number): number | null {
   return l && since ? l.gen - since.gen : null;
 }
 
+/** A host numbers its own VMs, so a number names a VM only with its host. */
+function sameVm(a: InspectedVmReceipt, b: InspectedVmReceipt): boolean {
+  return a.vmSeq === b.vmSeq && a.auditOrigin === b.auditOrigin;
+}
+
 /** Pin the currently displayed receipt & lineage for `tile` so live flips do not mutate under the reader. */
 export function pinTileSelection(state: StartsEngineState, tile: number | null): void {
   if (tile === null || tile < 0 || tile >= BOARD_TILES) {
     state.selectedTile = null;
     state.pinnedReceipt = null;
     state.pinnedLineage = null;
-    state.followSelectedTile = false;
     return;
   }
   state.selectedTile = tile;
-  state.followSelectedTile = false;
   const rec = state.tiles[tile]?.lastReceipt ?? null;
   state.pinnedReceipt = rec ? { ...rec } : null;
   state.pinnedLineage = pinLineageFor(state, tile, rec);
@@ -706,19 +726,8 @@ function pinLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmR
 /** Pin a specific historical receipt (e.g. from the rolling waterfall strip). */
 export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedVmReceipt): void {
   state.selectedTile = receipt.tile;
-  state.followSelectedTile = false;
   state.pinnedReceipt = { ...receipt };
   state.pinnedLineage = pinLineageFor(state, receipt.tile, receipt);
-}
-
-/** Toggle whether the inspector stays pinned to the clicked receipt or follows live updates on that tile. */
-export function setFollowSelectedTile(state: StartsEngineState, follow: boolean): void {
-  state.followSelectedTile = follow;
-  if (!follow && state.selectedTile !== null) {
-    const rec = state.tiles[state.selectedTile]?.lastReceipt ?? null;
-    if (rec) state.pinnedReceipt = { ...rec };
-    state.pinnedLineage = pinLineageFor(state, state.selectedTile, state.pinnedReceipt);
-  }
 }
 
 /** WCAG 2.1 linearized sRGB relative luminance (0..1). */
@@ -751,18 +760,21 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const s = state.lastSummary;
   const scene = SHOW_SCENES.find((sc) => sc.id === state.sceneId) ?? SHOW_SCENES[0]!;
   const tile = state.selectedTile;
-  const selectedReceipt =
-    tile === null
-      ? null
-      : state.followSelectedTile
-        ? (state.tiles[tile]?.lastReceipt ?? state.pinnedReceipt)
-        : (state.pinnedReceipt ?? state.tiles[tile]?.lastReceipt ?? null);
+  const last = tile === null ? null : (state.tiles[tile]?.lastReceipt ?? null);
+  const selectedReceipt = tile === null ? null : state.pinnedReceipt;
+  const selectedIsLatest = selectedReceipt !== null && last !== null && sameVm(selectedReceipt, last);
+  // So that a receipt picked from the recent list is never offered an older one. One host's
+  // receipts compare by pong time. Two hosts' clocks do not compare, so theirs go by which
+  // reached the page first.
+  const newer =
+    selectedReceipt !== null &&
+    last !== null &&
+    !selectedIsLatest &&
+    (last.auditOrigin === selectedReceipt.auditOrigin ? last.tPongUs >= selectedReceipt.tPongUs : last.arrival > selectedReceipt.arrival);
   const selectedLineage =
     tile === null
       ? null
-      : state.followSelectedTile || state.pinnedLineage === null
-        ? liveLineageFor(state, tile, selectedReceipt)
-        : state.pinnedLineage;
+      : (state.pinnedLineage ?? (selectedReceipt === null || selectedIsLatest ? liveLineageFor(state, tile, selectedReceipt) : null));
   return {
     mode: state.mode,
     sceneId: state.sceneId,
@@ -772,6 +784,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     simulated: state.simulated,
     connected: state.connected,
     playoutDelayMs: state.playoutDelayMs,
+    beatScenes: state.beatScenes,
     verifiedPerSec: s ? s.verifiedCount : 0,
     totalVerified: state.totalVerified,
     totalFailed: state.totalFailed,
@@ -791,7 +804,8 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedReceipt,
     selectedLineage,
     selectedKept: tile === null ? null : keptRestarts(state, tile),
-    followSelectedTile: state.followSelectedTile,
+    selectedIsLatest,
+    newerVmSeq: newer ? last.vmSeq : null,
     lastSummarySec: s ? s.secUnix : null,
     lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,
