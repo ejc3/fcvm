@@ -21,7 +21,9 @@ async function newHost(
   opts: ConstructorParameters<typeof MockStartsHost>[1] = {},
   stream = true,
 ): Promise<{ host: MockStartsHost; entry: Entry }> {
-  const host = new MockStartsHost(rate, opts);
+  // In Ping unless a test says otherwise: these tests need every flap to start, and a board that
+  // is not the page's own first one (Show, Christmas), so that what follows the page shows.
+  const host = new MockStartsHost(rate, { mode: "ping", sceneId: 0, ...opts });
   const url = await host.start("127.0.0.1", 0, { stream });
   hosts.push(host);
   return { host, entry: { host: name, kind, url, v4_url: null } };
@@ -198,7 +200,7 @@ test("a new host that cannot be reached leaves the old one serving, and the page
   await watchBoard(page);
 
   // A Starts host that is listed with names that refuse connections.
-  const later = new MockStartsHost(1050);
+  const later = new MockStartsHost(1050, { mode: "ping", sceneId: 0 });
   const url = await later.start();
   await later.stop();
   const entry: Entry = { host: "starts-a", kind: "starts", url, v4_url: null };
@@ -211,7 +213,7 @@ test("a new host that cannot be reached leaves the old one serving, and the page
   await expect.poll(async () => (await client(page)).total, { timeout: 30_000 }).toBeGreaterThan(held.total + 100);
 
   // The host comes up on the same names: the page tries again and moves.
-  const up = new MockStartsHost(1050);
+  const up = new MockStartsHost(1050, { mode: "ping", sceneId: 0 });
   hosts.push(up);
   await up.start("127.0.0.1", Number(new URL(url).port));
   await waitServing(page, entry.url!);
@@ -408,7 +410,7 @@ test("the serving socket dropping starts again at the top of the list, and moves
   await waitForBoard(page, 100);
 
   // A is listed first but is not up: the try beside the serving socket fails.
-  const lateA = new MockStartsHost(200);
+  const lateA = new MockStartsHost(200, { mode: "ping", sceneId: 0 });
   const aUrl = await lateA.start();
   await lateA.stop();
   const aEntry: Entry = { host: "starts-a", kind: "starts", url: aUrl, v4_url: null };
@@ -416,7 +418,7 @@ test("the serving socket dropping starts again at the top of the list, and moves
   await expect.poll(async () => (await client(page)).failures, { timeout: 30_000 }).toBeGreaterThan(0);
 
   // A comes up, and B drops before the page's next try: it goes to A, not on to C.
-  const a = new MockStartsHost(200);
+  const a = new MockStartsHost(200, { mode: "ping", sceneId: 0 });
   hosts.push(a);
   await a.start("127.0.0.1", Number(new URL(aUrl).port));
   b.host.dropConnections();

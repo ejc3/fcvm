@@ -336,6 +336,22 @@ describe("the mock's overlay, as the coordinator applies it", () => {
   });
 });
 
+describe("the mock's clear, as the coordinator applies it", () => {
+  type Out = { outcome: string; reason?: string; summary?: string };
+  const reply = { refuse: (reason: string): Out => ({ outcome: "refused", reason }), committed: (summary: string): Out => ({ outcome: "committed", summary }) };
+
+  it("waits out no interval, and neither locks the next change nor unlocks it", async () => {
+    r.fault({ reset: true });
+    expect(await r.apply("c1", "renders_overlay", { text: "one" }, reply)).toMatchObject({ outcome: "committed" });
+    expect(await r.apply("c1", "renders_clear", {}, reply)).toMatchObject({ outcome: "committed" });
+    expect((await r.apply("c1", "renders_overlay", { text: "two" }, reply))!.reason).toMatch(/^one change every/);
+    expect((await r.apply("c2", "renders_overlay", { text: "two" }, reply))!.reason).toMatch(/^the pages changed less than/);
+    now += 31_000;
+    expect(await r.apply("c2", "renders_overlay", { text: "two" }, reply)).toMatchObject({ outcome: "committed" });
+    expect(await r.apply("c3", "renders_clear", {}, reply)).toMatchObject({ outcome: "committed" });
+  });
+});
+
 describe("the mock's state.renders is main's RendersView", () => {
   it("has the view's fields and no others, the frame names at its top level, and the overlay's and transforms' fields", async () => {
     const view = rustFields("RendersView");

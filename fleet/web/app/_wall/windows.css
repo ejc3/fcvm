@@ -61,10 +61,12 @@
 
 /* It ends above the page's caption, which keeps its whole line. */
 .win-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 72px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
+/* Above the part that scrolls: the time left and the way to end it are always in view. */
+.win-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 0 22px; }
 .win-sheet-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; padding: 10px; }
 .win-sheet .card { background: rgba(255, 255, 255, 0.035); border-color: rgba(255, 255, 255, 0.08); padding: 10px 12px; gap: 8px; }
 .win-sheet .card h2 { font: 600 18px var(--mono); color: var(--fcvm); white-space: nowrap; }
-.win-sheet .card .total { white-space: nowrap; font: 600 16px var(--mono); color: var(--fcvm); font-variant-numeric: tabular-nums; }
+.win-sheet .total { white-space: nowrap; font: 600 16px var(--mono); color: var(--fcvm); font-variant-numeric: tabular-nums; }
 .win-sheet .note, .win-sheet .label { margin: 0; font-size: 13px; color: var(--muted); }
 .win-sheet .actions-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .win-sheet .actions-grid .btn { justify-content: center; padding: 0 8px; }

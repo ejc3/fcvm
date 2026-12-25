@@ -495,7 +495,7 @@
   accent-color: var(--fcvm, #7cc4ff);
 }
 
-/* ---- Persistent Right Rail (Activity Waterfall / Pinned Receipt Inspector) ---- */
+/* ---- Persistent Right Rail (Activity Waterfall / Receipt Inspector) ---- */
 
 .starts-rail {
   background: var(--panel, #13161b);
@@ -615,7 +615,7 @@
 .starts-wf-pong { background: #fad744; min-width: 2px; }
 .starts-wf-gone { background: #3fe09d; }
 
-/* ---- Pinned Receipt Inspector ---- */
+/* ---- Receipt Inspector ---- */
 
 .starts-inspector {
   display: flex;

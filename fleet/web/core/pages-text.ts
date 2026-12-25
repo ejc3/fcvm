@@ -34,14 +34,24 @@ export const notApplied = (transform: string) => `${transform}: not applied here
 
 export const tileName = (page: string) => `${page} ↗`;
 export const tileAria = (page: string) => `${page}: open the live site`;
-export const rate = (r: string) => `${r}/s`;
-export const every = (s: string) => `every ${s} s`;
 export const vmCount = (n: string) => `VM ${n}`;
 export const renderCount = (n: string) => `render ${n}`;
 export const msText = (ms: string) => `${ms} ms`;
 export const failedCount = (n: string) => `${n} failed`;
 export const KEY_FCVM = "One mark, one VM. Length is render time; the tall start is the restore.";
 export const KEY_KITESURF = "One mark, one render. No restore.";
+
+// A tile zoomed in on.
+export const zoomIn = (page: string, side: string) => `${page} on ${side}: zoom in`;
+export const ZOOM_VM = "VMs so far";
+export const ZOOM_RENDER = "Renders so far";
+export const ZOOM_RESTORED = "Restored in";
+export const ZOOM_DRAWN = "Page drawn in";
+export const ZOOM_TOTAL = "Total";
+export const zoomOther = (side: string) => `Same page on ${side}`;
+export const ZOOM_FCVM = "Each picture comes from a new VM, which is discarded once the page is drawn.";
+export const ZOOM_KITESURF = "Each picture is a new render in an engine that is kept running.";
+export const ZOOM_CLOSE = "Close";
 
 // Tile states.
 export const WAITING = "Waiting for the first render";
@@ -67,7 +77,8 @@ export const microVms = (n: string) => `${n} microVMs restored and discarded`;
 export const engines = (n: string) => `${n} engines, one per render in flight`;
 export const failedLine = (a: string, b: string, c: string, d: string) => `Failed: ${a} of ${b} · ${c} of ${d}`;
 export const CURVE_CAPTION = "Renders a second and render time against renders in flight.";
-export const legendFilled = (t: string) => `Filled meter: sooner on that page by more than ${t}%.`;
+export const LEGEND_TIME = "The time on a tile: how long its last render took.";
+export const legendFilled = (t: string) => `Filled time: faster on that page by more than ${t}%.`;
 export const LEGEND_STRIP = "Strip: one mark per render.";
 
 // ---- the overlay and the transforms -------------------------------------------------------------
@@ -95,7 +106,9 @@ export function band(text: string | null, transform: string | null, s: string): 
   return `On every page: ${parts.join(" · ")}`;
 }
 export const notShown = (reason: string) => `Not shown: ${reason}.`;
-export const oneChangeEvery = (n: string) => `One change every ${n} s.`;
+export const oneChangeEvery = (n: string) => `One change per visitor every ${n} s.`;
+export const lockedNote = (n: string, s: string) => `${oneChangeEvery(n)} You can change the pages again in ${s} s.`;
+export const JUST_CHANGED = "Another visitor just changed the pages. Try again in a few seconds.";
 
 // ---- Setup lists ----------------------------------------------------------------------------------
 
@@ -181,14 +194,14 @@ export const ofCount = (a: string, b: string) => `${a} of ${b}`;
 
 /**
  * What a template's argument may be: a number (digits, grouping commas, a decimal part), one word
- * with no space (a page id, a commit, a kernel), a transform's button label, or any text (the host's
+ * with no space (a page id, a commit, a kernel), a transform's button label or a side's name, or any text (the host's
  * reason, a page size). Numeric arguments are numbers only, so a sentence a template does not give
  * fails the check.
  */
 const KINDS = {
   n: "\\d[\\d,]*(?:\\.\\d+)?",
   w: "\\S+",
-  l: `(?:${Object.values(TRANSFORM_LABELS).join("|")})`,
+  l: `(?:${[...Object.values(TRANSFORM_LABELS), SIDE_NAMES.fcvm, SIDE_NAMES.kitesurf].join("|")})`,
   t: "[^\\s]+(?: [^\\s]+)*",
 } as const;
 type Kind = keyof typeof KINDS;
@@ -213,6 +226,7 @@ const LITERALS: string[] = [
   KEY_FCVM,
   KEY_KITESURF,
   WAITING,
+  JUST_CHANGED,
   UNREACHABLE,
   NO_VIDEO_TILE,
   SOONER_ON,
@@ -221,7 +235,16 @@ const LITERALS: string[] = [
   CPU_PER_RENDER,
   RENDERS_A_SECOND,
   CURVE_CAPTION,
+  LEGEND_TIME,
   LEGEND_STRIP,
+  ZOOM_VM,
+  ZOOM_RENDER,
+  ZOOM_RESTORED,
+  ZOOM_DRAWN,
+  ZOOM_TOTAL,
+  ZOOM_FCVM,
+  ZOOM_KITESURF,
+  ZOOM_CLOSE,
   PLACEHOLDER,
   ADD,
   CLEAR,
@@ -254,9 +277,9 @@ const TEMPLATES: RegExp[] = [
   pattern(notApplied, ["l"]),
   pattern(tileName, ["w"]),
   pattern(tileAria, ["w"]),
-  pattern(rate, ["n"]),
-  pattern(every, ["n"]),
   pattern(vmCount, ["n"]),
+  pattern(zoomIn, ["w", "l"]),
+  pattern(zoomOther, ["l"]),
   pattern(renderCount, ["n"]),
   pattern(msText, ["n"]),
   pattern(NOT_IN_TEXT.renderingFor, ["n"]),
@@ -276,6 +299,7 @@ const TEMPLATES: RegExp[] = [
   pattern(legendFilled, ["n"]),
   pattern(notShown, ["t"]),
   pattern(oneChangeEvery, ["n"]),
+  pattern(lockedNote, ["n", "n"]),
   pattern(setupVcpu, ["n"]),
   pattern(setupMem, ["n"]),
   pattern(setupPageSize, ["t"]),

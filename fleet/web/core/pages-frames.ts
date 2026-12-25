@@ -178,6 +178,8 @@ export interface Mark {
   /** Of `ms`, the restore, when the host said. */
   restoreMs: number | null;
   kind: "ok" | "failed" | "skipped";
+  /** The render's image; null for a render with none. */
+  sha: string | null;
 }
 
 export interface TileFrames {
@@ -292,8 +294,8 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
       // connection) has its seq and its time: it adds no mark. A lower seq at a later time is a
       // new render from a host whose count started over.
       if (!isRepeat(prev, m)) {
-        for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, restoreMs: null, kind: "skipped" });
-        marks.push({ at: m.at, ms: m.ms, restoreMs: m.restoreMs, kind: m.ok ? "ok" : "failed" });
+        for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, restoreMs: null, kind: "skipped", sha: null });
+        marks.push({ at: m.at, ms: m.ms, restoreMs: m.restoreMs, kind: m.ok ? "ok" : "failed", sha: m.sha256 });
       }
       const tile: TileFrames = {
         seq: m.seq,

@@ -59,6 +59,11 @@ export class MockStartsHost {
     return this.url(host);
   }
 
+  /** Another viewer's choice, applied at once. */
+  choose(msg: Record<string, unknown>): void {
+    this.engine.choose(msg);
+  }
+
   beginStream(): void {
     this.engine.start();
   }

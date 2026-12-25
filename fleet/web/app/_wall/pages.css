@@ -40,8 +40,9 @@
 .pg-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pg-group-head { font-size: 14px; color: var(--muted); margin-right: 2px; }
 .pg-transform { padding: 0 12px; }
-.pg-note, .pg-refused { flex-basis: 100%; font-size: 14px; color: var(--muted); }
-.pg-refused { color: var(--refused); }
+.pg-note, .pg-refused { flex-basis: 100%; }
+.pg-note { font-size: 15px; color: var(--text); }
+.pg-refused { font-size: 14px; color: var(--refused); }
 .pg-band { margin: 0 0 12px; padding: 8px 14px; border-radius: 8px; border: 1px solid #5a4d16; background: #1d1a0c; color: #ffe9a6; font: 500 15px var(--sans); overflow-wrap: anywhere; }
 
 /* ---- the wall ------------------------------------------------------------------------------- */
@@ -65,13 +66,17 @@
 .pg-tile-head { display: flex; align-items: flex-start; min-height: 40px; }
 .pg-name { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: break-word; font-size: 14px; line-height: 20px; color: var(--text); text-decoration: none; }
 .pg-name:hover { text-decoration: underline; }
-/* The meter sits on its own plate in the screenshot's corner, so the name has the tile's width. */
-.pg-meter { position: absolute; top: 4px; right: 4px; z-index: 1; font: 600 14px var(--mono); color: var(--c); padding: 0 5px; border-radius: 4px; background: rgba(11, 13, 16, 0.86); }
+/* The render's time sits on its own plate in the screenshot's corner, so the name has the tile's width. */
+.pg-time { position: absolute; top: 4px; right: 4px; z-index: 1; font: 600 16px var(--mono); color: var(--c); padding: 0 5px; border-radius: 4px; background: rgba(11, 13, 16, 0.86); }
 .pg-rendering { position: absolute; bottom: 4px; left: 4px; z-index: 1; font: 400 14px var(--mono); color: var(--text); padding: 0 5px; border-radius: 4px; background: rgba(11, 13, 16, 0.86); }
-.pg-meter.filled { background: var(--c); color: #0b0d10; }
+.pg-time.filled { background: var(--c); color: #0b0d10; }
 .pg-shot { position: relative; aspect-ratio: 16 / 9; border-radius: 4px; overflow: hidden; background: var(--p-tile); border: 1px solid var(--line); }
 .pg-shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
 .pg-shot.dim img { opacity: 0.35; }
+/* The whole picture opens the zoom. Over the tile's words, which take no press of their own. */
+.pg-open { position: absolute; inset: 0; z-index: 2; width: 100%; padding: 0; border: 0; border-radius: 4px; background: none; cursor: zoom-in; }
+.pg-open:hover { box-shadow: inset 0 0 0 2px var(--c); }
+.pg-open:focus-visible { outline: 2px solid var(--c); outline-offset: -2px; }
 .pg-status { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 28px 6px 6px; text-align: center; font-size: 14px; line-height: 1.25; color: var(--text); background: rgba(11, 13, 16, 0.72); }
 .pg-status .clock { font: 600 15px var(--mono); }
 .pg-status .age { color: var(--muted); }
@@ -84,6 +89,31 @@
 .pg-count { display: flex; justify-content: space-between; gap: 6px; font: 400 14px var(--mono); color: var(--muted); margin-top: 2px; }
 .pg-count .failed { color: var(--refused); }
 .pg-key { margin: 0; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: 14px; color: var(--muted); align-self: start; }
+
+/* ---- a tile zoomed in on: the picture as large as the screen lets it be, 1280 px at most, its own size ---- */
+
+.pg-zoom { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: none; color: var(--text); overflow-y: auto; }
+.pg-zoom[open] { display: grid; place-items: center; }
+.pg-zoom::backdrop { background: rgba(5, 6, 8, 0.86); }
+.pg-zoom-panel { box-sizing: border-box; width: min(1314px, calc(100vw - 16px), calc((100dvh - 236px) * 16 / 9 + 34px)); min-width: min(320px, calc(100vw - 16px)); padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.pg-zoom header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.pg-zoom h2 { min-width: 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.pg-zoom .side { font-family: var(--mono); color: var(--c); margin-right: 6px; }
+.pg-zoom-name { color: var(--text); text-decoration: none; }
+.pg-zoom-name:hover { text-decoration: underline; }
+.pg-zoom dl { display: flex; flex-wrap: wrap; gap: 6px 28px; margin: 12px 0 0; }
+.pg-zoom dt { font-size: 14px; color: var(--muted); }
+.pg-zoom dd { margin: 0; font: 600 18px var(--mono); }
+.pg-zoom-note { margin-top: 10px; font-size: 15px; color: var(--muted); }
+/* A screen wider than tall and short (a phone on its side): the picture beside its figures. */
+@media (orientation: landscape) and (max-height: 560px) {
+  .pg-zoom-panel { width: fit-content; max-width: calc(100vw - 16px); display: grid; grid-template: "shot head" auto "shot rows" auto "shot note" 1fr "strip note" auto / min(62vw, 100vw - 242px, (100dvh - 70px) * 16 / 9) minmax(0, 300px); column-gap: 16px; padding: 10px 14px; }
+  .pg-zoom header { grid-area: head; }
+  .pg-zoom .pg-shot { grid-area: shot; align-self: start; }
+  .pg-zoom .pg-strip { grid-area: strip; }
+  .pg-zoom dl { grid-area: rows; margin: 0; gap: 4px 18px; align-content: start; }
+  .pg-zoom-note { grid-area: note; font-size: 14px; }
+}
 
 /* ---- the centre ------------------------------------------------------------------------------ */
 

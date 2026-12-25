@@ -15,8 +15,8 @@ of a running server next to its source.
 
 - `?mode=minecraft` opens it; without the parameter the wall is unchanged.
 - **The tiles.** Every server is a tile showing its world in 3D, drawn by the page from the top
-  block of each column: plain boxes, one flat colour per block material, with each player as a
-  block figure and its name. Each tile's camera flies through its own world, cutting every 10 s
+  block of each column: textured blocks, trees, water and sky, with each player as a figure
+  that walks and its name. Each tile's camera flies through its own world, cutting every 10 s
   between a bot, something the bots built and the whole region, and to a column that just
   changed. A fork's picture flies from its source to the tile taking the copy for as long as the
   fork runs, and the copy then outlines and counts the columns that differ from its source. A
@@ -115,8 +115,8 @@ fcvm's lockfile.
   block of every column of a 128 x 128 region around the spawn (the chunk heightmaps the server
   sends, then the block below the first empty one) and turns its registry name into one of 48
   materials of our own (`palette.rs`: water, grass, sand, wood, leaves, the 16 dye colours and
-  so on). The page holds the colours. No texture, colour table, sound or other asset of the game
-  is used anywhere. Beside each top block the map carries the column's ground: the highest block
+  so on). The page draws them with textures and colours of its own. No texture, colour table,
+  sound or other asset of the game is used anywhere. Beside each top block the map carries the column's ground: the highest block
   that is not leaves, a plant or water, up to 48 blocks down, so the page draws the forest floor
   under a canopy and a lake's bed from what is there. A column whose top block has not changed
   keeps the ground it had; one row in 16 is read again each time, so a block another bot places
@@ -375,38 +375,59 @@ namespace's):
 
 ### The page in 3D
 
-`fleet/web/core/minecraft3d.ts` (the geometry, the cameras, the sky, the fork's flight, the frame
-guard; pure and unit-tested) and `fleet/web/app/_wall/minecraft-gl.ts` and `minecraft-stage.ts`
-(WebGL2, no library).
+In `fleet/web/core`, pure and unit-tested: `minecraft-scene.ts` (a tile's columns to blocks),
+`minecraft-mesh.ts` (blocks to faces), `minecraft-textures.ts` (the pictures), `minecraft-gait.ts`
+(figures between two messages) and `minecraft3d.ts` (figures, cameras, sky, the fork's flight, the
+frame guard). In `fleet/web/app/_wall`: `minecraft-gl.ts` and `minecraft-stage.ts` (WebGL2, no
+library).
 
 - **One context.** One WebGL2 canvas the size of the stage sits under the tiles. Each world is
-  drawn into its tile's rectangle with viewport and scissor, in six draw calls: sky, the columns'
-  tops, their sides, the world's boxes, the figures, water. The canvas is held to 2.5 M device
-  pixels.
-- **A world on the GPU** is three lists of column instances of 8 bytes (x, z, material, height,
-  how far down its sides reach, flags): a top for every column and every canopy column, sides
-  only for the ones that stand above a neighbour (the two that face the camera are drawn), and
-  the water's surface. Trunks, plants, lone trees and the figures are boxes of 44 bytes. It is
-  rebuilt and uploaded when the world, its fork's source or its glowing columns change, at most
-  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, a new level of detail, and
-  the held server while its viewer acts are built at once). The page takes a grid of at most 262,144 columns, 1,024 a side, which is the
-  largest region a tile serves (512 x 512): a rebuild took 4 ms for the tile's 128 x 128, 16 ms
-  for 256 x 256 and 66 ms for 512 x 512 (node, a shared development host).
-- **What one block per column cannot say is guessed**: a cliff is solid down to its lowest
-  neighbour; the ground under leaves is taken from the columns beside them that are not leaves,
-  spreading inward, with a trunk under each canopy's top; a lake's bed deepens up to 4 blocks from
-  its shore; a plant is a small box on the block under it. The optional `map.ground`
-  (fleet/PROTOCOL.md, "Minecraft tile") replaces each guess.
-- **The camera** keeps above the ground, leaves out the canopy between it and what it looks at,
-  and circles from a side its subject can be seen from when a hill is in the way.
-- **The sky** is the world's time of day when the tile sends `status.day_time`, else mid-morning.
-- **Within a device's means.** Frame times on a laptop's and a phone's GPU are not measured. The
-  page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
+  drawn into its tile's rectangle with viewport and scissor: the solid blocks nearest first, the
+  figures, what has holes (leaves, plants, glass) with the logs, the sky behind them, the
+  figures' shadows, the water. The canvas is held to 2.5 M device pixels.
+- **A world on the GPU** is sections of 32 x 32 columns. A section is a list of faces of 8 bytes:
+  place, direction, texture, how closed in each corner is and how much sky it sees, and how many
+  equal faces in a row this one stands for. Faces between two solid blocks are left out. The
+  faces are in a texture the vertex shader reads by the corner's number; one instance a face
+  cost a software renderer more than all the pixels. A section the camera cannot see is not
+  drawn. A changed column is meshed and uploaded with its section and the ones it touches, the
+  rest stay. This is done when the world, its fork's source or its glowing columns change, at most
+  every 200 ms a tile (`REBUILD_MIN_MS`; a new launch, and the held server while its viewer acts,
+  are built at once). A new level of detail means every world is meshed again, on a device that
+  is already late, so one tile takes it a frame and the rest keep their last scene until then. The page takes a grid of at most 262,144 columns,
+  1,024 a side, which is the largest region a tile serves (512 x 512). In node, on a shared development host, one changed
+  block took 4 ms for the tile's 128 x 128, 13 ms for 256 x 256 and 50 ms for 512 x 512; a whole
+  world, as after a launch, took 15, 56 and 218 ms.
+- **The textures** are 70 pictures of 16 x 16 pixels, in one texture array with smaller copies for
+  the distance. Every material the tile can send has one for its top, its sides and its underside,
+  which differ where they do in the game (`MATERIAL_FACES`). Up close a pixel has a sharp edge.
+- **What one block per column cannot say is guessed**: a grass column is three or four blocks of
+  dirt on stone; the ground under leaves and builds is taken from the columns beside them,
+  spreading inward; leaves are up to four blocks thick over open air, with a trunk under each
+  crown's top; a lake's bed deepens up to 4 blocks from its shore; a plant is two crossed
+  cut-outs on the block under it; a build is solid from its top to the ground, so a house has no
+  door. The optional `map.ground` (fleet/PROTOCOL.md, "Minecraft tile") replaces the guesses of
+  the ground, the trunks and the lake beds; the rest stay.
+- **The camera** keeps above the ground, leaves out the leaves and logs between it and what it
+  looks at, and circles from a side its subject can be seen from when a hill is in the way.
+- **The figures** have a head with a face, arms and legs, and a shirt of the player's colour.
+  They move smoothly between two messages, and their limbs swing as far as they walk.
+- **The sky** is the world's time of day when the tile sends `status.day_time`, else mid-morning:
+  a square sun or moon, clouds, stars, and a fog of the sky's own colour in the distance.
+- **Within a device's means.** On an Apple M5 Pro, with other work running on it, six tiles at
+  full detail in a 2253 x 1110 canvas drew at the page's 30 frames a second in Chrome and in
+  Playwright's WebKit: over 20 s the time between animation frames was 16 to 17 ms at the median
+  and 24 to 29 ms at the 95th percentile, and a frame with a pixel read back from the GPU took 7
+  to 9 ms. In WebKit on an iPhone 14 Pro Max (1197 x 2089) the page drew 28 frames a second and
+  such a frame took 26 ms. The flat boxes drawn before the textures, measured in turn with it,
+  took 6 to 8 ms and 35 ms. The page draws no frame while the GPU is still drawing the last (a fence sync), so a slow renderer
   is never queued behind, and it carries a guard (`FrameBudget`): each frame's time until the GPU
   had drawn it is sampled, and when the median of 20 is over 40 ms, or three in a row are over
   160 ms, the page
   gives up a level: first detail (one column for every 2 x 2 blocks), then frames (10 a second),
-  then the flight (one still view a second, a column for every 4 x 4 blocks). A reduced view says
+  then the flight (one still view a second, a column for every 4 x 4 blocks). With less than full
+  detail there are no plants, leaves have no holes, and light is worked out at a face's corners,
+  not at each pixel. A reduced view says
   "Reduced detail" on its tile, and a coarse column is outlined when any column it stands for
   differs from the fork's source, so the outline agrees with the count. Whatever the level,
   the squares round the viewer's own bot (two each way) are drawn block for block, and while the
@@ -417,8 +438,9 @@ guard; pure and unit-tested) and `fleet/web/app/_wall/minecraft-gl.ts` and `mine
   level up; a recovery that fails doubles the wait before the next, to 320 s, and one that holds
   starts it over. A frame the GPU never reports done is drawn past after 5 s and counted. A
   software renderer starts at the last level. The floor, measured on Chromium's software renderer
-  (the kind CI has) on a shared development host: four tiles in a 1232 x 541 canvas took 1.8 s a
-  frame at full detail, the guard reached its last level, and a frame there took 0.16 s.
+  (the kind CI has) on a shared development host: four tiles in a 1232 x 584 canvas took 0.09 s a
+  frame at full detail and 0.03 s at the last level (the flat boxes drawn before the textures,
+  measured in turn with it, took 1.9 s and 0.15 s).
 - **What it holds.** A tile off the screen and a hidden tab hold no buffers on the GPU; they are
   uploaded again when next drawn. No WebGL2 is the flat map with "Flat map: no WebGL2 in this
   browser." on each tile; a lost context is the flat map with "3D view lost; showing the flat
@@ -455,7 +477,15 @@ rows") names more servers than the page can draw. The page then shows two things
   under that the field scrolls.
 - **Six 3D tiles**, each a real view socket to one server. They cut to other running servers
   every 12 s; a click or Enter on a cell brings that server into the first tile for a minute.
-  Only the six servers in tiles, and any lent one, have a socket and a world on the GPU.
+  Only the six servers in tiles, and any lent one, keep a socket and have a world on the GPU.
+- **Each cell's picture** is its server's own world from above, read over a view socket that is
+  closed once the map has come, up to eight at a time (`SWEEP_SOCKETS`). A server that cannot be
+  read is left alone for 5 s, then twice as long each time up to a minute, has
+  at most two of the eight sockets with others like it (`SWEEP_RETRIES`), and is read when no
+  other server's turn is due or it has waited twice its time. First pictures come in an order that
+  keeps neighbours apart, so one host's silent servers are not all tried before the others. Measured on a host of 128 servers: 8 at a time read 96
+  worlds in 2.6 s, 32 at a time took 10.2 s and 3 failed. Once every cell has its picture, each is
+  read again about once a minute.
 - **The headline** counts the servers that are up and the states of the others from the rows,
   and gives the CPU and the memory per server from the hosts' own readings (`busy`,
   `mem_used_mib`). With a host
@@ -486,7 +516,8 @@ while a flash runs.
    both.
 6. A reset or a returned borrow restores the gold snapshot, never a fork.
 7. Pumpkin's configuration turns off telemetry, Bedrock, LAN discovery and plugins.
-8. No Mojang asset is in the image, the repository or the page.
+8. No Mojang asset is in the image, the repository or the page: the block and figure textures
+   are drawn by the page's own code.
 
 ### Failure states
 
@@ -507,8 +538,10 @@ while a flash runs.
   binary is public. The one change from upstream, the login timeout, is public in ejc3/Pumpkin.
 - **azalea** is MIT. Both fixes are public in `ejc3/azalea`; both bugs are reported upstream in
   azalea-rs/azalea#404.
-- **No Mojang asset.** The page draws flat colours of our own; the image holds no client or
-  server jar, texture, sound or language file.
+- **No Mojang asset.** The page's textures are drawn at load by small seeded generators in
+  `fleet/web/core/minecraft-textures.ts`, in the 16 x 16 pixel style many block games share.
+  There is no image file, and nothing is copied, traced or converted from the game or from a
+  texture pack. The image holds no client or server jar, texture, sound or language file.
 - **Offline mode** means the servers check no Minecraft account, so anyone with a Java Edition
   client can join under any name. The owner chose open joins in offline mode (2026-11-08), with
   the servers reset from their snapshot: on the schedule above, on Reset, and when a borrow
