@@ -24,6 +24,7 @@ export * from "./phones.ts";
 export * from "./potato.ts";
 export * from "./windows.ts";
 export * from "./minecraft.ts";
+export * from "./minecraft-blocks.ts";
 export * as fmt from "./format.ts";
 export * from "./minecraft-textures.ts";
 export * from "./minecraft-mesh.ts";

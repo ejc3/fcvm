@@ -5,6 +5,8 @@
 
 import {
   applyDelta,
+  askForBlocks,
+  blockCodes,
   botCount,
   sameColumns,
   countDiff,
@@ -67,6 +69,8 @@ class TileSocket {
   tells = false;
   botNames: string[] = [];
   remap: Uint8Array | null = null;
+  /** What the tile's block codes stand for, when it sends blocks. */
+  private codes: Uint8Array | null = null;
   world: McWorld | null = null;
   players: McPlayer[] = [];
   tps: number | null = null;
@@ -134,7 +138,7 @@ class TileSocket {
       this.attempt = 0;
       this.failures = 0;
       this.connectingSince = null;
-      ws.send(this.first);
+      ws.send(this.owner.blocks ? askForBlocks(this.first) : this.first);
       this.owner.changed();
     };
     ws.onmessage = (e) => {
@@ -219,11 +223,16 @@ class TileSocket {
         this.tells = m.actions;
         this.botNames = m.bot_names;
         this.remap = remapOf(m.materials);
+        this.codes = m.blocks === null ? null : blockCodes(m.blocks);
         this.owner.changed();
         return;
       case "map": {
         const old = this.world;
-        this.world = worldFromMap(m);
+        this.world = worldFromMap(m, this.codes);
+        if (m.blocksError !== undefined) {
+          this.errors++;
+          console.warn(`Minecraft tile ${this.id}: drawn from its top blocks:`, m.blocksError);
+        }
         // Column indices remembered from another grid would name other columns in this one.
         if (!sameColumns(old, this.world)) {
           this.recent.clear();
@@ -235,7 +244,7 @@ class TileSocket {
         return;
       }
       case "delta": {
-        // every column whose top block or ground changed, once each
+        // every column whose top block, ground or blocks changed, once each
         const changed = new Set<number>();
         if (applyDelta(this.world, m, changed) > 0) {
           this.dirty = true;
@@ -371,6 +380,8 @@ export class McTiles {
   /** For a fork's copy (by tile id): the tile whose world it was copied from. */
   private forks = new Map<string, string>();
   events: TileEvents | null = null;
+  /** Ask for the columns' blocks when a socket opens: only the 3D view draws them. */
+  blocks = false;
 
   /** Open what is asked for, close what is not; a changed `key` replaces a tile's socket. */
   sync(wanted: readonly { id: string; socket: { url: string; first: string; key: string } | null; forkOf?: string | null }[]): void {

@@ -386,10 +386,12 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
         // browser can give the context back.
         st?.dispose();
         st = stage3d.current = null;
+        tiles.blocks = false;
         setLost(true);
         setRenderer("flat");
       });
       stage3d.current = st;
+      tiles.blocks = st !== null;
       setRenderer(st === null ? "flat" : "3d");
       if (st !== null) setLost(false);
     };
