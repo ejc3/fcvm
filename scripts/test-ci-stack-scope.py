@@ -256,6 +256,32 @@ class PrScope(Harness):
             outputs, _, _ = self.scope(fixture)
             self.assertEqual(self.flags(outputs), dict(run='true', code='true', bench='false', fleet=fleet, web='false'), action)
 
+    def changed(self, *names):
+        fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                   f'repos/{REPO}/pulls/12/files': files(*names)}
+        outputs, _, _ = self.scope(fixture)
+        return dict(self.flags(outputs), docs=outputs.get('docs'))
+
+    def test_a_linted_document_alone_runs_its_tests_and_not_the_matrix(self):
+        only = dict(run='true', code='false', bench='false', fleet='false', web='false', docs='true')
+        for name in ('README.md', 'PERFORMANCE.md'):
+            self.assertEqual(self.changed(name), only, name)
+        self.assertEqual(self.changed('README.md', 'PERFORMANCE.md'), only)
+
+    def test_a_linted_document_with_code_also_runs_what_the_code_reaches(self):
+        self.assertEqual(self.changed('README.md', 'fleet/web/app/page.tsx'),
+                         dict(run='true', code='false', bench='false', fleet='false', web='true', docs='true'))
+        self.assertEqual(self.changed('README.md', 'src/main.rs'),
+                         dict(run='true', code='true', bench='false', fleet='true', web='false', docs='true'))
+
+    def test_what_the_document_tests_read_runs_them(self):
+        # tests/test_documented_make_targets.rs, through cargo and make (the job's traced step).
+        for name in ('DESIGN.md', 'docs/fleet/minecraft.md', '.claude/CLAUDE.md', 'Makefile', 'fuse-pipe/Cargo.toml',
+                     'scripts/hugepage-pool-lock.sh', 'bench/chromium/bench.sh', 'fuse-pipe/benches/operations.rs',
+                     'tests/test_reboot.rs', '.github/workflows/ci.yml', 'scripts/ci-trigger-paths.py'):
+            self.assertEqual(self.changed(name)['docs'], 'true', name)
+        self.assertEqual(self.changed('src/main.rs')['docs'], 'false')
+
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
         for changed in ('fleet/core/tests/vectors/33_potato.json', 'fleet/core/src/potato.rs', 'fleet/PROTOCOL.md',
@@ -542,7 +568,7 @@ class Workflow(unittest.TestCase):
 
 
 class TriggerPaths(unittest.TestCase):
-    """Every job gated on the bench, fleet or web output runs its steps through
+    """Every job gated on the bench, fleet, web or docs output runs its steps through
     scripts/ci-trigger-paths.py and ends by checking that a change to each file they read
     runs it. Fleet Web runs in the Playwright image, which has no strace, so the
     fleet-web-reads job traces its tests in its place."""
@@ -566,6 +592,8 @@ class TriggerPaths(unittest.TestCase):
                            'Every file the tests read runs this job',
                            'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
                            'Export the phone app build image'},
+        'documented-commands': {'Install strace', 'Build the patched strace', 'Build the document tests',
+                                'Every file the tests read runs this job'},
         'fleet-web-reads': {'Install strace and ffmpeg', 'Build the patched strace',
                             'Every file the tests read runs fleet-web'},
     }
@@ -614,8 +642,9 @@ class TriggerPaths(unittest.TestCase):
         conditions = {name: m.group(1) for name, body in jobs.items()
                       if (m := re.search(r'^    if: (.*(?:\n      .*)*)', body, re.M))}
         gated = {name: m.group(1) for name, condition in conditions.items()
-                 if (m := re.search(r'needs\.changes\.outputs\.(bench|fleet|web)\b', condition))}
-        self.assertGreaterEqual(set(gated), {'bench-tests', 'fleet-web', 'fleet-minecraft', 'fleet-renderer'})
+                 if (m := re.search(r'needs\.changes\.outputs\.(bench|fleet|web|docs)\b', condition))}
+        self.assertGreaterEqual(set(gated), {'bench-tests', 'documented-commands', 'fleet-web',
+                                          'fleet-minecraft', 'fleet-renderer'})
         for name, output in sorted(gated.items()):
             tracer = self.COVERED_BY.get(name, name)
             body = jobs[tracer]
