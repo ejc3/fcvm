@@ -151,6 +151,19 @@ describe("the song when the system takes the sound away", () => {
     });
   }
 
+  it("suspends a context that runs after the page was hidden or the sound switched off", async () => {
+    for (const leave of [(e: StartsAudioEngine & { setHidden(h: boolean): void }) => e.setHidden(true), (e: StartsAudioEngine) => void e.setEnabled(false, null)]) {
+      const { e, ctx, songs } = system(() => 0);
+      await e.setEnabled(true, christmas());
+      // A call takes the context; the resume asked for meanwhile lands after the viewer left.
+      ctx.state = "interrupted";
+      leave(e);
+      ctx.becomes("running");
+      await settled();
+      expect([ctx.state, songs()]).toEqual(["suspended", []]);
+    }
+  });
+
   it("says it is not playing when resume is refused, or there is no audio context", async () => {
     let allowed = true;
     const refused = system(() => 0, () => allowed);

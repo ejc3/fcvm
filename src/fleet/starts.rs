@@ -389,6 +389,8 @@ struct BoardState {
     /// `tx.receiver_count()`, so that asking whether a viewer is alone and counting it in are one
     /// step under this lock.
     viewers: usize,
+    /// Those of them that want the beat; it is held while there is one.
+    beat_wishes: usize,
 }
 
 impl BoardState {
@@ -440,13 +442,40 @@ impl BoardState {
 type Subscription = (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>);
 
 /// One connected viewer, from [`SharedEngine::join`] until its socket ends.
-struct ViewerSeat(Arc<SharedEngine>);
+struct ViewerSeat {
+    engine: Arc<SharedEngine>,
+    /// This socket's own `audio_sync`.
+    wants_beat: bool,
+}
+
+impl ViewerSeat {
+    /// Take this socket's wish and hold the board to the beat while any socket wants it.
+    fn want_beat(&mut self, on: bool) {
+        let mut st = self
+            .engine
+            .board_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.wants_beat != on {
+            self.wants_beat = on;
+            if on {
+                st.beat_wishes += 1;
+            } else {
+                st.beat_wishes = st.beat_wishes.saturating_sub(1);
+            }
+        }
+        self.engine.hold_beat(&mut st);
+    }
+}
 
 impl Drop for ViewerSeat {
     fn drop(&mut self) {
+        if self.wants_beat {
+            self.want_beat(false);
+        }
         // A drop must not panic: with the lock poisoned that would abort the process.
         let mut st = self
-            .0
+            .engine
             .board_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -516,6 +545,7 @@ impl SharedEngine {
                 tile_order: vec![(0, 0); BOARD_TILES],
                 lineages: Vec::new(),
                 viewers: 0,
+                beat_wishes: 0,
             }),
             ram_disk: AtomicBool::new(true),
             audio_sync: AtomicBool::new(false),
@@ -623,6 +653,12 @@ impl SharedEngine {
         self.board_state.lock().unwrap().mode
     }
 
+    /// Set the board's beat from the wishes counted under the lock `st` holds.
+    fn hold_beat(&self, st: &mut BoardState) {
+        self.audio_sync.store(st.beat_wishes > 0, Ordering::Relaxed);
+        st.keyframe_dirty = true;
+    }
+
     fn stream_flags(&self) -> u8 {
         let mut f = 0u8;
         if self.audio_sync.load(Ordering::Relaxed) {
@@ -667,7 +703,11 @@ impl SharedEngine {
         let subscription = self.subscribe_locked(&st, base_us, reset);
         st.viewers += 1;
         drop(st);
-        (ViewerSeat(Arc::clone(self)), subscription)
+        let seat = ViewerSeat {
+            engine: Arc::clone(self),
+            wants_beat: false,
+        };
+        (seat, subscription)
     }
 
     /// Atomically subscribe to the broadcast channel and snapshot the current board under
@@ -2576,7 +2616,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     // Atomically count the viewer in, subscribe and snapshot the board under `board_state`
     // (released BEFORE the async WebSocket send) so an earlier broadcast keyframe cannot arrive
     // after hydration. The seat is held until this socket ends.
-    let (_seat, (mut rx, kf)) = engine.join(unix_us_now());
+    let (mut seat, (mut rx, kf)) = engine.join(unix_us_now());
     if sink
         .send(Message::Binary((*kf).clone().into()))
         .await
@@ -2693,8 +2733,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
             }
             Some("audio_sync") => {
                 if let Some(on) = val.get("enabled").and_then(|v| v.as_bool()) {
-                    engine.audio_sync.store(on, Ordering::Relaxed);
-                    engine.mark_keyframe_dirty();
+                    seat.want_beat(on);
                 }
             }
             Some("inject_color") => {
@@ -5356,6 +5395,38 @@ mod tests {
         assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3]));
     }
 
+    /// The beat is held while any socket wants it, and each socket speaks only for itself.
+    #[tokio::test]
+    async fn the_beat_is_held_while_any_socket_wants_it() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let held = |engine: &SharedEngine| engine.stream_flags() & STREAM_FLAG_AUDIO_SYNC != 0;
+        let sync = |on: bool| [serde_json::json!({"type": "audio_sync", "enabled": on})];
+        // Somebody stays who never asks for it, so that nobody later arrives alone.
+        let (mut watcher, _) = joined(addr).await;
+        let (mut first, _) = joined(addr).await;
+        let (mut second, _) = joined(addr).await;
+        choose(&mut first, &sync(true)).await;
+        choose(&mut second, &sync(true)).await;
+        choose(&mut first, &sync(false)).await;
+        assert!(held(&engine), "the second socket still wants it");
+        // Off twice, and off from a socket that never asked, take nobody else's wish away.
+        choose(&mut first, &sync(false)).await;
+        choose(&mut watcher, &sync(false)).await;
+        assert!(held(&engine), "the second socket still wants it");
+        choose(&mut second, &sync(false)).await;
+        assert!(!held(&engine), "both turned it off");
+
+        choose(&mut first, &sync(true)).await;
+        engine.board_state.lock().unwrap().keyframe_dirty = false;
+        leave(first).await;
+        assert!(!held(&engine), "the socket that wanted it has gone");
+        assert!(
+            engine.board_state.lock().unwrap().keyframe_dirty,
+            "the others are told"
+        );
+    }
+
     /// A page sends its choices again only to a host that says it went back to its default for
     /// this socket. Bit 4 of the stream flags.
     #[tokio::test]
@@ -5373,7 +5444,10 @@ mod tests {
     #[test]
     fn a_seat_gives_its_place_back_on_a_poisoned_lock_and_never_below_zero() {
         let engine = SharedEngine::new(1);
-        drop(ViewerSeat(Arc::clone(&engine)));
+        drop(ViewerSeat {
+            engine: Arc::clone(&engine),
+            wants_beat: false,
+        });
         assert_eq!(engine.board_state.lock().unwrap().viewers, 0);
         let poisoner = Arc::clone(&engine);
         let _ = std::thread::spawn(move || {
@@ -5381,7 +5455,10 @@ mod tests {
             panic!("poison the board");
         })
         .join();
-        drop(ViewerSeat(Arc::clone(&engine)));
+        drop(ViewerSeat {
+            engine: Arc::clone(&engine),
+            wants_beat: false,
+        });
         let st = engine.board_state.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.viewers, 0);
     }

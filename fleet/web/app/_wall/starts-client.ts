@@ -18,7 +18,6 @@ import {
   rebaseStartsClock,
   type InspectedVmReceipt,
   type LiveTry,
-  STREAM_FLAG_AUDIO_SYNC,
   STREAM_FLAG_RAM_DISK,
   STREAM_FLAG_RESET,
   type StartsEngineState,
@@ -83,7 +82,7 @@ interface Conn {
   syncId: number;
   /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
   pendingAdopt?: boolean;
-  /** Reopened on the page's host: its first keyframe says whether the host reset the board for this socket. */
+  /** Opened on the page's host: its first keyframe says whether the host reset the board for this socket. */
   pendingReturn?: boolean;
   /** The scenes its host holds for the beat, from its `sync_reply`. */
   beatScenes?: readonly number[];
@@ -145,6 +144,7 @@ export class StartsClient {
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
   private locked = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private beatWish = false;
   /** The serving socket's clock estimate. */
   private clock: Clock = { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY };
   /** The host the last serving socket was on, to tell a reconnect from a move. */
@@ -380,7 +380,10 @@ export class StartsClient {
     this.sendJson({ type: "ram_disk", enabled });
   }
 
+  /** This viewer's own wish for the beat. The host holds it for as long as any socket wants it,
+   *  and forgets a socket's wish with the socket. */
   sendAudioSync(enabled: boolean): void {
+    this.beatWish = enabled;
     this.sendJson({ type: "audio_sync", enabled });
   }
 
@@ -550,7 +553,7 @@ export class StartsClient {
       } else {
         this.lastHost = entry.host;
         this.state.auditOrigin = entry.coordUrl;
-        conn.pendingReturn = this.state.appliedBoardMode !== null;
+        conn.pendingReturn = true;
       }
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.clock = moved ? conn.clock : { offsetMs: this.clock.offsetMs, bestRttMs: Number.POSITIVE_INFINITY };
@@ -578,6 +581,7 @@ export class StartsClient {
         }
         if (conn.pendingReturn && frame.kind === "keyframe") {
           conn.pendingReturn = false;
+          this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
           if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(this.choices(), frame);
@@ -732,12 +736,16 @@ export class StartsClient {
   }
 
   /** What the page shows of the viewer's choices; `shown` once a board has been drawn. */
+  /** A new socket knows nothing of this viewer's wish for the beat. */
+  private askForBeat(): void {
+    if (this.beatWish) this.sendJson({ type: "audio_sync", enabled: true });
+  }
+
   private choices() {
     return {
       mode: this.state.mode,
       sceneId: this.state.sceneId,
       ram: this.state.ramDiskMode,
-      audio: this.state.audioSyncActive,
       shown: this.state.appliedBoardMode !== null,
     };
   }
@@ -751,7 +759,6 @@ export class StartsClient {
     // The switches go first: the hold below ends at the keyframe in the chosen mode and scene, and
     // by then the host has taken them.
     if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
-    if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
     if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
     if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
     if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
@@ -789,6 +796,7 @@ export class StartsClient {
     this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
     if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
     this.takeBeatScenes(conn.beatScenes ?? BEAT_SCENES_UNSAID);
+    this.askForBeat();
     this.carryChoices(prev, first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);

@@ -116,9 +116,13 @@ export class StartsAudioEngine {
         return;
       }
       this.ctx.onstatechange = () => {
-        // Suspending a hidden or muted page is ours and needs no answer.
-        if (!this.enabled || this.hidden) return;
         const running = this.ctx?.state === "running";
+        // Suspending a hidden or muted page is ours and needs no answer. One that runs anyway (a
+        // resume or the end of a call landing late) is suspended again.
+        if (!this.enabled || this.hidden) {
+          if (running) void this.ctx?.suspend().catch(() => {});
+          return;
+        }
         this.follow();
         if (!running) void this.ctx?.resume().catch(() => {});
       };

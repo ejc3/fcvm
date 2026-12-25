@@ -1356,27 +1356,28 @@ STARTS_MODES = ("ping", "remember", "show")
 def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, seconds=STARTS_WINDOW_SECONDS,
                       least=STARTS_LEAST_PER_SECOND):
     """A Starts socket's rate. The board starts in Show, where only changed tiles start VMs, so the
-    probe selects Ping, the mode the rate is for, and puts back the mode and scene it found: the
-    board is everybody's. Then: its keyframe and a sync round trip, then `seconds` consecutive second
+    probe selects Ping, the mode the rate is for, and puts back the mode and scene it found while
+    the board is still in that Ping: a mode a viewer chose meanwhile stays theirs. Then: its keyframe and a sync round trip, then `seconds` consecutive second
     summaries after `warm` of them. The receipts are counted from the tick records themselves, each in
     the second its pong came back (as the server buckets them), and the summaries must say what was
     counted. The mean must reach `least` a second and every start in the window must be verified.
-    Time is the stream's seconds, so a slow runner reads the same stream the same way. The mode and scene found are put back after:
-    the board is everybody's."""
-    found = []
+    Time is the stream's seconds, so a slow runner reads the same stream the same way."""
+    board = {}
     try:
-        return _measure_starts_rate(connection, deadline, probe, warm, seconds, least, found)
+        return _measure_starts_rate(connection, deadline, probe, warm, seconds, least, board)
     finally:
-        if found:
-            mode, scene = found[0]
+        # Until a frame shows Ping the host may not have applied it yet, and it is still ours.
+        if "found" in board and (board["latest"] == "ping" or not board["pinged"]):
+            mode, scene = board["found"]
             # A socket that has gone cannot be told, and its own failure is the one to report.
             with contextlib.suppress(OSError):
                 connection.send({"type": "mode", "mode": mode})
                 connection.send({"type": "scene", "scene_id": scene})
 
 
-def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, found):
-    """`prove_starts_rate`'s reading of the socket; `found` takes the board it found."""
+def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, board):
+    """`prove_starts_rate`'s reading of the socket; `board` takes the mode and scene it found, the
+    latest frame's mode, and whether any frame since showed the Ping it asked for."""
     probe.step = "starts keyframe"
     saw_keyframe = saw_sync = False
     counted, unverified, ready = {}, {}, {}
@@ -1396,16 +1397,20 @@ def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, foun
         if len(payload) < 24 or payload[:4] != b"FSTR" or payload[4] != 1:
             raise InvalidViewerPayload("the starts stream sent an invalid FSTR frame")
         frame_type = payload[5]
+        if payload[6] >= len(STARTS_MODES):
+            raise InvalidViewerPayload("the starts stream sent a frame that names no mode")
+        if "found" in board:
+            board["latest"] = STARTS_MODES[payload[6]]
+            board["pinged"] = board["pinged"] or board["latest"] == "ping"
         if frame_type == 1:  # FRAME_KEYFRAME
             if len(payload) < 32:
                 raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
             cols, rows, lcount, scene = struct.unpack_from("<HHHH", payload, 24)
             if cols == 0 or rows == 0 or len(payload) != 32 + cols * rows * 4 + lcount * 32:
                 raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
-            if payload[6] >= len(STARTS_MODES):
-                raise InvalidViewerPayload("the starts stream keyframe names no mode")
             if not saw_keyframe:
-                found.append((STARTS_MODES[payload[6]], scene))
+                mode = STARTS_MODES[payload[6]]
+                board.update(found=(mode, scene), latest=mode, pinged=False)
                 saw_keyframe = True
                 connection.send({"type": "mode", "mode": "ping"})
                 connection.send({"type": "sync", "id": 1, "t_client_ms": 0})

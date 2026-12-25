@@ -228,7 +228,7 @@ export function Starts({
       : null;
 
   const [soundOn, setSoundOn] = useState(false);
-  // Music is this viewer's own wish; the beat sync it needs is the board's, which everyone shares.
+  // Music is this viewer's own wish; the board keeps the beat while any viewer's wish asks for it.
   const [musicWanted, setMusicWanted] = useState(false);
   const inspectorRef = useRef<HTMLDivElement>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
@@ -417,12 +417,14 @@ export function Starts({
       // Held back by the browser: this press may be what it was waiting for.
       if (audioBlocked && audioRef.current?.resume()) return;
       setMusicWanted(false);
+      client.sendAudioSync(false);
       return;
     }
     // In the click itself: a browser lets a page make sound only from one.
     setSoundOn(true);
     setMusicWanted(true);
-    if (!hud.audioSyncActive) client.sendAudioSync(true);
+    // Asked even while others hold the beat, so that it stays when they let it go.
+    client.sendAudioSync(true);
   };
   const brushColor = eraserOn ? ERASER_COLOR : activeColor;
 
@@ -641,7 +643,11 @@ export function Starts({
               className="starts-btn starts-sound-btn"
               aria-pressed={soundOn}
               aria-label={soundOn ? "Mute sound" : "Enable split-flap sound"}
-              onClick={() => setSoundOn((prev) => !prev)}
+              onClick={() => {
+                setSoundOn(!soundOn);
+                // Muted music holds nobody to the beat.
+                if (musicWanted) client.sendAudioSync(!soundOn);
+              }}
               data-testid="starts-sound"
             >
               <VolumeIcon on={soundOn} />

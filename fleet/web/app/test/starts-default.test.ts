@@ -130,6 +130,46 @@ describe("StartsClient, back after a blip to a default board that others are wat
   }
 });
 
+describe("StartsClient and its own wish for the beat", () => {
+  /** Another viewer's socket, open once its first keyframe is in. */
+  async function watcher(client: StartsClient): Promise<WebSocket> {
+    const ws = new WebSocket(client.url);
+    await new Promise((resolve) => ws.once("message", resolve));
+    return ws;
+  }
+
+  it("asks again after a blip while others watch, since the host dropped it with the socket", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    client.sendAudioSync(true);
+    await until(client, "the beat", () => client.state.audioSyncActive);
+    host.received.length = 0;
+    let other: WebSocket | null = null;
+    await blip(host, client, async () => {
+      other = await watcher(client);
+    });
+    await until(client, "the beat again", () => client.state.audioSyncActive);
+    await later(client);
+    expect(client.state.audioSyncActive).toBe(true);
+    expect(chosen(host)).toEqual(["audio_sync"]);
+    other!.close();
+  });
+
+  it("does not take over somebody else's wish when the host resets for it", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
+    host.choose({ type: "audio_sync", enabled: true });
+    await until(client, "their beat", () => client.state.audioSyncActive);
+    host.received.length = 0;
+    await blip(host, client);
+    await later(client);
+    expect(client.state.audioSyncActive).toBe(false);
+    expect(chosen(host)).toEqual([]);
+  });
+});
+
 describe("StartsClient and the scenes a host holds for the beat", () => {
   const scenes = (c: StartsClient) => c.getHud().beatScenes;
 

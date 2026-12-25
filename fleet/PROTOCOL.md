@@ -2161,12 +2161,12 @@ stays until the scene's VMs flip it. A page shows the same before its first keyf
 
 The host says when it did that: bit 4 (`0x10`) of the flags (byte 7) is set in the keyframe it
 sends a socket that found no other socket open, and in no other frame. A page that reconnects and
-reads the bit sends the choices it held before (`mode`, `scene`, `ram_disk`, `audio_sync`) again.
+reads the bit sends the choices it held before (`mode`, `scene`, `ram_disk`) again.
 Without the bit it takes the board as it finds it, the default board included, because others are
 watching it. A host from before the bit never sets it, and a page from before it ignores it.
 
-The rate is Ping's, so a probe of the rate selects Ping itself, and puts back the `mode` and
-`scene` it found when it is done, whether or not the rate passed.
+The rate is Ping's, so a probe of the rate selects Ping itself. When it is done, whether or not
+the rate passed, it puts back the `mode` and `scene` it found if the board is still in that Ping.
 
 A later list with no usable key (`POST /admit-keys`: `422`) changes
 nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo
@@ -2174,7 +2174,12 @@ the last list that had a usable key, and posts one the demo refuses again after 
 from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
 
-While `audio_sync` is on, a host holds each VM of the scenes with a song until the next beat (every
+`audio_sync` is each socket's own wish (`{"type": "audio_sync", "enabled": true}`). The board's
+beat, flag bit 1, is on while any open socket wants it; a socket's wish ends with the socket. A
+page sends `false` when its viewer turns the music off or mutes it, and sends `true` again on a
+new socket while its viewer still wants the music.
+
+While the beat is on, a host holds each VM of the scenes with a song until the next beat (every
 500 ms) before it sends the VM its ping. Every `sync_reply` names those scenes, `"beat_scenes":
 [1, 2, 3]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
 

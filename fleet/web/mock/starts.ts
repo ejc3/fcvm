@@ -84,6 +84,8 @@ export class MockStarts {
   private readonly beatScenesArmed: readonly number[];
   private ramDiskMode = true;
   private audioSyncActive = false;
+  /** The sockets that want the beat (null: another viewer, from `choose`); held while any does. */
+  private readonly beatWishes = new Set<WebSocket | null>();
 
   private seq: number;
   private vmSeq = 1;
@@ -199,6 +201,7 @@ export class MockStarts {
   private returnToDefault(): void {
     this.ramDiskMode = true;
     this.audioSyncActive = false;
+    this.beatWishes.clear();
     if (this.mode === this.home.mode && this.sceneId === this.home.sceneId) return;
     this.sceneId = this.home.sceneId;
     this.enterMode(this.home.mode);
@@ -230,6 +233,13 @@ export class MockStarts {
     this.clients.clear();
   }
 
+  private wantBeat(ws: WebSocket | null, on: boolean): void {
+    if (on) this.beatWishes.add(ws);
+    else this.beatWishes.delete(ws);
+    this.audioSyncActive = this.beatWishes.size > 0;
+    this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+  }
+
   connect(ws: WebSocket): void {
     const reset = this.resetWhenAlone && this.clients.size === 0;
     if (reset) this.returnToDefault();
@@ -240,8 +250,12 @@ export class MockStarts {
       ws.send(kf);
     }
     ws.on("message", (raw) => this.onMessage(ws, raw));
-    ws.on("close", () => this.clients.delete(ws));
-    ws.on("error", () => this.clients.delete(ws));
+    const gone = () => {
+      this.clients.delete(ws);
+      if (this.beatWishes.has(ws)) this.wantBeat(ws, false);
+    };
+    ws.on("close", gone);
+    ws.on("error", gone);
   }
 
   /** Grants given and not used: each opens one second's receipts once, while its socket is open. */
@@ -381,8 +395,7 @@ export class MockStarts {
       return;
     }
     if (type === "audio_sync") {
-      this.audioSyncActive = Boolean(msg["enabled"]);
-      this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      this.wantBeat(ws, Boolean(msg["enabled"]));
       return;
     }
     if (type === "inject_color") {

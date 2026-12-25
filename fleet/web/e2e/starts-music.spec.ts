@@ -39,12 +39,19 @@ test("one press on Music turns the sound on too", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Recent verified VMs" })).toBeInViewport({ ratio: 1 });
   await expect(page.getByTestId("starts-waterfall")).toBeInViewport();
 
-  // Off stops the music and leaves the flap sound on. The beat is the board's, so it stays.
+  // Muting lets the beat go as Off does, and unmuting takes it up again.
+  await sound.click();
+  await expect(how).toContainText("Turn on Music and the flaps flip on the beat.");
+  await sound.click();
+  await expect(music).toHaveText("Music: on");
+  await expect(how).toContainText("The flaps are flipping on the beat.");
+
+  // Off stops the music and leaves the flap sound on. Nobody else wants the beat, so it goes.
   await music.click();
   await expect(music).toHaveText("Music: off");
   await expect(sound).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("starts-sound-delay")).toHaveCount(0);
-  await expect(how).toContainText("The flaps are flipping on the beat.");
+  await expect(how).toContainText("Turn on Music and the flaps flip on the beat.");
 });
 
 test("Music off is this viewer's own: nobody else's music stops", async ({ page, context }) => {
@@ -62,13 +69,22 @@ test("Music off is this viewer's own: nobody else's music stops", async ({ page,
   await expect(page.getByTestId("starts-how")).toContainText("Turn on Music to hear the song.");
   await mine.click();
   await expect(mine).toHaveText("Music: on");
+  // Theirs goes off: this viewer's own wish still holds the beat.
+  await theirs.click();
+  await expect(theirs).toHaveText("Music: off");
+  await expect(mine).toHaveText("Music: on");
+  await expect(other.getByTestId("starts-how")).toContainText("The flaps are flipping on the beat.");
+  await theirs.click();
+  await expect(theirs).toHaveText("Music: on");
+  // And this one going off leaves theirs, and their beat, alone.
   await mine.click();
   await expect(mine).toHaveText("Music: off");
   // The host takes a socket's messages in order, so a later choice of this page's seen by the
-  // other one is past anything the press sent.
+  // other one is past what the press sent.
   await page.getByTestId("starts-scene-fireworks").click();
   await expect(other.getByTestId("starts-scene-fireworks")).toHaveAttribute("aria-pressed", "true");
   await expect(theirs).toHaveText("Music: on");
+  await expect(page.getByTestId("starts-how")).toContainText("The flaps are flipping on the beat.");
   await other.close();
 });
 
