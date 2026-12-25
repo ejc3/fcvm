@@ -2781,6 +2781,69 @@ fn a_restart_keeps_the_hosts_being_replaced() {
     assert!(!on_wall(&s, 2));
 }
 
+/// The old host says hello last, after a coordinator restart or its own agent's: its tiles are
+/// not back on the wall yet, and a replacement that runs nothing does not have them.
+#[test]
+fn a_host_that_reconnects_after_its_replacement_keeps_its_tiles_until_that_serves() {
+    let waits = || {
+        let mut s = two_hosts(serde_json::json!({}));
+        s = apply(s, &first_gpu_out(2000, "a", true));
+        apply(s, &expected(3000, &["b", "c"]))
+    };
+    // The slots a host has in rotation, whatever numbers they were given.
+    let slots = |s: &State, host: &str| -> Vec<u32> {
+        let gone = &s.fleet.quarantined;
+        let on = |v: &fleet_core::state::Slot| {
+            let sbdf = v.gpu.as_ref().map(|g| &g.sbdf);
+            v.host.as_deref() == Some(host)
+                && !gone
+                    .values()
+                    .any(|q| q.host == host && Some(&q.sbdf) == sbdf)
+        };
+        let all = s.fleet.slots.iter().filter(|(_, v)| on(v));
+        all.map(|(n, _)| *n).collect()
+    };
+    let check = |mut s: State, what: &str| {
+        s = apply(s, &hello(5200, "a", 2));
+        let [a] = slots(&s, "a")[..] else {
+            panic!("{what}: a has one GPU left, not {:?}", slots(&s, "a"));
+        };
+        assert!(!s.fleet.hosts["a"].draining, "{what}: c runs nothing");
+        s = apply(s, &running(5300, "a", &format!("slot-{a}")));
+        assert!(on_wall(&s, a), "{what}");
+        for n in slots(&s, "c") {
+            s = apply(s, &running(5400, "c", &format!("slot-{n}")));
+        }
+        assert_eq!(told_draining(&s), ["a"], "{what}");
+    };
+
+    let s = waits();
+    let config = s.config.clone();
+    let mut s = join(s.resumed(config, 5000), 5050, "b", [1, 2]);
+    s = apply(s, &hello(5100, "c", 2));
+    check(s, "coordinator restart");
+
+    let mut s = apply(waits(), &hello(4000, "c", 2));
+    let host = "a".to_string();
+    s = apply(s, &Event::AgentGone { at: 5000, host });
+    check(s, "agent restart");
+}
+
+/// The coordinator is down as the wait for a replacement runs out: the hosts come back one by
+/// one, and the old one is not given up for not being first.
+#[test]
+fn a_restart_starts_the_wait_for_a_replacement_again() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    let end = 4000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    let config = s.config.clone();
+    s = s.resumed(config, end + 1);
+    s = apply(s, &hello(end + 2, "c", 2));
+    assert!(told_draining(&s).is_empty(), "a is not back yet");
+}
+
 /// A tile lent to a viewer on the old host: the host drains (nothing new is lent there), and
 /// the launcher is told so only once the loan ends. A spot notice does not wait.
 #[test]

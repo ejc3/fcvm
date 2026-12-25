@@ -1351,8 +1351,9 @@ fn working_gpus(f: &Fleet, host: &str) -> usize {
 }
 
 /// Whether each host of `next` serves what `host` still does, so that nothing is missed when
-/// `host` drains: a running GPU for each of its tiles on the wall, and a running phone, sandbox
-/// and server for each it has that did not fail. With the wall full they take the places of its
+/// `host` drains: a running GPU for each of its tiles on the wall and each that is still to
+/// return there (a host that has just said hello has none placed yet), and a running phone,
+/// sandbox and server for each it has that did not fail. With the wall full they take the places of its
 /// tiles, so they are counted off the wall. When `host` runs the potato ring, another host's
 /// players must be able to start. A host whose agent is away is not judged.
 fn takes_over(
@@ -1366,9 +1367,11 @@ fn takes_over(
     }
     let works = |s: &&Slot| s.observed.phase != "failed";
     let placed = |s: &&Slot| s.position.is_some();
+    let wall_full = f.slots.values().filter(|s| placed(s)).count() >= c.max_tiles;
+    let to_return = |s: &&Slot| !wall_full && s.observed.phase != "standby";
     let tiles = in_rotation(f, &f.slots, host)
         .filter(works)
-        .filter(placed)
+        .filter(|s| placed(s) || to_return(s))
         .count();
     let ready = |h: &str| {
         in_rotation(f, &f.slots, h)
@@ -1379,7 +1382,6 @@ fn takes_over(
             })
     };
     let off_wall: usize = next.iter().map(|h| ready(h).1).sum();
-    let wall_full = f.slots.values().filter(|s| placed(s)).count() >= c.max_tiles;
     let serves = |h: &String| {
         let (on, off) = ready(h);
         on + off >= tiles

@@ -1254,6 +1254,11 @@ impl State {
         f.potato.resumed();
         // the overlay stays and ends at its time; the hosts went with their connections
         f.renders.resumed();
+        // Every agent is away until it reconnects: a wait that ran out meanwhile would end
+        // against whichever host is not back yet.
+        for r in f.replacing.values_mut() {
+            r.next_since = None;
+        }
         // Registrations it had not stored are lost, and agents reconnect only once it is back.
         f.registrations = Registrations {
             since: now_ms,
