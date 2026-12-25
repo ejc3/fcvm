@@ -349,6 +349,15 @@ test("a new host in another Show scene that has not answered paints nothing and 
   const scene = () => page.evaluate(() => window.__starts!.client.state.sceneId);
   await expect.poll(scene).toBe(1);
   await watchBoard(page);
+  // The page waits a few seconds for the answer and then takes the host's own scene. What is looked
+  // at here is the wait, so it lasts longer than the test on any machine.
+  const was = await page.evaluate((ms) => {
+    const { timings } = window.__starts!.client as unknown as { timings: { adoptDeadlineMs: number } };
+    const before = timings.adoptDeadlineMs;
+    timings.adoptDeadlineMs = ms;
+    return before;
+  }, 600_000);
+  expect(was).toBe(5000);
 
   // Show on scene 0, and deaf to the page's request for scene 1.
   const b = await newHost(1050, "starts-b", "starts", { mode: "show", sceneId: 0, ignoreChoices: true });

@@ -305,7 +305,7 @@ pub async fn create_podman_snapshot(
             crate::commands::common::acquire_snapshot_create_generation_locks(
                 &snapshot_dir,
                 expected_parent_dir.as_deref(),
-                false,
+                crate::commands::common::ParentLock::Shared,
             ),
         )
         .await?;
@@ -527,7 +527,9 @@ pub async fn create_podman_snapshot(
     drop(_vm_lock);
     drop(_generation_locks);
     if let Some(published_memory) = published_memory {
-        published_memory.log_data_runs().await;
+        if let Err(error) = published_memory.log_data_runs().await {
+            warn!(%error, "the memory file's measurement panicked");
+        }
     }
 
     Ok(SnapshotInstall::Created(generation))

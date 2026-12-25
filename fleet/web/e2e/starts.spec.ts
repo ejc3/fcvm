@@ -70,6 +70,8 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   if (shots) await page.screenshot({ path: `${shots}/starts-inspector.png` });
 
   // One click on the audit gives the second's verified records, as a file.
+  // A mock held up for more than a second closes one with nothing in it.
+  await page.waitForFunction(() => (window.__starts!.client.state.lastSummary?.verifiedCount ?? 0) > 10);
   const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Audit NDJSON" }).first().click()]);
   expect(download.suggestedFilename()).toMatch(/^starts-audit-\d+\.ndjson$/);
   const auditLines = readFileSync((await download.path())!, "utf8").trim().split("\n").filter(Boolean);

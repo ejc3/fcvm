@@ -13,6 +13,7 @@ pub mod fs_handle;
 pub mod guest_memory;
 pub mod handover;
 pub mod hugepage_spares;
+pub mod in_place;
 pub mod inherit;
 pub mod inode_flags;
 pub mod memory_runs;

@@ -234,3 +234,28 @@ describe("StartsClient, a move the new host has not caught up with", () => {
     expect(client.state.mode).toBe("ping");
   });
 });
+
+describe("StartsClient, a move to a host that answers before its first keyframe", () => {
+  it("names the old host until the new one's board is drawn, whatever scenes it holds for the beat", async () => {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200, { answerFirst: true });
+    hosts.push(first, second);
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    const old = { host: "first", urls: [await first.start()] };
+    client.setHosts([old]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    client.sendMode("ping");
+    await until(client, "the viewer's mode", () => client.state.mode === "ping");
+    const seen: [boolean, string | null][] = [];
+    client.subscribeHud(() => seen.push([client.state.holdIdentity !== null, client.servingHost()]));
+    client.setHosts([{ host: "second", urls: [await second.start()] }, old]);
+    await until(client, "the second host's board", () => client.servingHost() === "second" && client.state.holdIdentity === null);
+    const held = seen.findIndex(([h]) => h);
+    expect(held, "the move held the board").toBeGreaterThanOrEqual(0);
+    expect(seen.slice(0, held + 1).filter(([, host]) => host !== "first")).toEqual([]);
+    expect(seen.filter(([h, host]) => h && host !== "first")).toEqual([]);
+    expect(client.getHud().beatScenes).toEqual([1, 2, 3]);
+  });
+});
