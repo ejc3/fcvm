@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { DIR, FACE_WORDS, unpackFace, type McFace } from "../minecraft-mesh.ts";
-import { countDiff, groundAt, McMesher, sceneOf, type McScene } from "../minecraft-scene.ts";
+import type { Runs } from "../minecraft-blocks.ts";
+import { countDiff, groundAt, landAt, McMesher, sceneOf, type McScene } from "../minecraft-scene.ts";
 import { layer } from "../minecraft-textures.ts";
-import { MATERIALS, type McWorld } from "../minecraft.ts";
+import { BLOCKS, MATERIALS, type McWorld } from "../minecraft.ts";
 
 const M = (name: (typeof MATERIALS)[number]) => MATERIALS.indexOf(name);
 const SIDE = 16;
@@ -206,6 +207,144 @@ describe("a tile's columns as blocks", () => {
     expect([2 * 32 + 2, 2 * 32 + 3, 3 * 32 + 2]).toContain(s.sites[0]);
     expect(s.sites[1]).toBe(13 * 32 + 13);
     expect(sceneOf(world(), null).sites).toEqual([]);
+  });
+});
+
+describe("a world whose tile sends each column's blocks", () => {
+  type Name = (typeof BLOCKS)[number] | "air";
+  const run = (...parts: [Name, number][]): Runs => Uint8Array.from(parts.flatMap(([name, n]) => [name === "air" ? 0 : BLOCKS.indexOf(name) + 1, n]));
+  const GRASS = run(["grass", 1], ["dirt", 2]);
+  /** Grass at byte 130, and other columns by "x,z": its top byte, the material its map says, and its blocks from the top down. */
+  function real(put: Record<string, [number, (typeof MATERIALS)[number], Runs]> = {}): McWorld {
+    const w = world(Object.fromEntries(Object.entries(put).map(([k, [y, m]]) => [k, [M(m), y]])));
+    const runs = Array.from({ length: SIDE * SIDE }, (_, i) => put[`${i % SIDE},${Math.floor(i / SIDE)}`]?.[2] ?? GRASS);
+    return { ...w, blocks: { runs, codes: Uint8Array.from({ length: BLOCKS.length + 1 }, (_, i) => i) } };
+  }
+  const floor = (top: Name): Runs => run([top, 1], ["air", 3], ["planks", 1], ["dirt", 2]);
+
+  it("draws a room under its roof: the roof, the air, the floor and the soil it is on, each once", () => {
+    const put: Parameters<typeof real>[0] = {};
+    for (let x = 4; x < 9; x++) for (let z = 4; z < 9; z++) put[`${x},${z}`] = x === 4 || x === 8 || z === 4 || z === 8 ? [134, "brick", run(["brick", 4], ["cobblestone", 1], ["dirt", 1])] : [134, "brick", floor("brick")];
+    const s = sceneOf(real(put), null);
+    expect(tops(s, 6, 6)).toEqual([[129, T("dirt")], [130, T("planks")], [134, T("brick")]]);
+    // under the roof is its underside, and the walls show inside the room
+    expect(faces(s).some((f) => f.dir === DIR.down && f.x <= 6 && 6 < f.x + f.run && f.z === 6)).toBe(true);
+    expect(sides(s, 4, 6, DIR.east).reduce((k, f) => k + f.run, 0)).toBe(3);
+    // a guess from the top alone has no room
+    const { blocks: _, ...topOnly } = real(put);
+    expect(tops(sceneOf(topOnly, null), 6, 6)).toEqual([[134, T("brick")]]);
+    // whoever is on the roof stands on it, and the land is the floor's level all through the house
+    expect(groundAt(s, 6.5, 6.5)).toBe(134);
+    expect([landAt(s, 6.5, 6.5), landAt(s, 4.5, 6.5), landAt(s, 1.5, 1.5)]).toEqual([129, 129, 130]);
+  });
+
+  it("puts soil and stone under a column's last block, and nothing it did not send in the open", () => {
+    const s = sceneOf(real({ "3,3": [124, "stone", run(["stone", 1])] }), null);
+    expect(s.floor).toBe(114);
+    const edge = sides(s, 0, 7, DIR.west);
+    expect(edge.map((f) => f.layer)).toEqual([T("grass_side"), T("dirt"), T("stone")]);
+    expect(edge.reduce((k, f) => k + f.run, 0)).toBe(16);
+    expect(tops(s, 3, 3)).toEqual([[124, T("stone")]]);
+  });
+
+  it("reads the land under what was put up: a tower whose foot was not sent takes the land beside it, a boulder is land", () => {
+    const s = sceneOf(
+      real({
+        "5,5": [150, "red", run(["red", 8])],
+        "6,5": [150, "red", run(["red", 8])],
+        "10,10": [140, "stone", run(["stone", 10], ["dirt", 1])],
+        "2,10": [134, "stone", run(["stone", 5])],
+        "12,3": [135, "leaves", run(["leaves", 2], ["wood", 3], ["dirt", 1])],
+        "3,12": [131, "plant", run(["plant", 1], ["grass", 1])],
+        "8,14": [130, "water", run(["water", 3], ["sand", 1])],
+      }),
+      null,
+    );
+    const at = (x: number, z: number) => [groundAt(s, x, z), landAt(s, x, z)];
+    expect(at(5, 5)).toEqual([150, 130]);
+    expect(at(6, 5)).toEqual([150, 130]);
+    // stone stacked on soil was put there; stone alone is a hill
+    expect(at(10, 10)).toEqual([140, 130]);
+    expect(at(2, 10)).toEqual([134, 134]);
+    // a tree is neither ground nor a build
+    expect(at(12, 3)).toEqual([130, 130]);
+    expect(at(3, 12)).toEqual([130, 130]);
+    expect(at(8, 14)).toEqual([130, 130]);
+  });
+
+  it("marks what stands over the land as built and a tree as canopy, for the camera to see past", () => {
+    const s = sceneOf(real({ "5,5": [134, "red", run(["red", 4], ["dirt", 1])], "11,11": [135, "leaves", run(["leaves", 2], ["wood", 3], ["dirt", 1])] }), null);
+    const all = faces(s);
+    expect(all.filter((f) => f.built).every((f) => f.x === 5 && f.z === 5)).toBe(true);
+    expect(sides(s, 5, 5, DIR.west).every((f) => f.built && !f.canopy)).toBe(true);
+    expect(sides(s, 11, 11, DIR.west).every((f) => f.canopy && !f.built)).toBe(true);
+    expect(all.filter((f) => f.y <= 130 && f.dir === DIR.up).every((f) => !f.built)).toBe(true);
+  });
+
+  it("draws the land a build stands on and against, and the blocks inside it, so nothing is missing where it is cut open", () => {
+    const tower = run(["red", 4], ["grass", 1], ["dirt", 1]);
+    const bank = run(["grass", 1], ["dirt", 3]);
+    const s = sceneOf(real({ "5,5": [134, "red", tower], "6,5": [132, "grass", bank] }), null);
+    // the grass under the tower, and the top of each of its blocks
+    expect(tops(s, 5, 5)).toEqual([[130, T("grass_top")], ...[131, 132, 133, 134].map((y) => [y, T("wool_red")])]);
+    // the bank's side where the tower leans on it
+    expect(sides(s, 6, 5, DIR.west).map((f) => [f.y, f.built])).toEqual([[132, false], [131, false]]);
+  });
+
+  it("is meshed again only where a block changed, and is the same as one meshed whole", () => {
+    const mesher = new McMesher();
+    const before = real({ "5,5": [134, "brick", floor("brick")] });
+    mesher.build(before, null);
+    // a change that leaves the column's top as it was: the floor alone
+    const after = real({ "5,5": [134, "brick", run(["brick", 1], ["air", 3], ["cobblestone", 1], ["dirt", 2])] });
+    const s = mesher.build(after, null);
+    const whole = sceneOf(after, null);
+    expect(tops(s, 5, 5)).toEqual([[129, T("dirt")], [130, T("cobblestone")], [134, T("brick")]]);
+    expect(s.sections.map((q) => [...q.faces])).toEqual(whole.sections.map((q) => [...q.faces]));
+  });
+});
+
+describe("a world of blocks that goes on changing", () => {
+  it("is the same after every change as one built from nothing, at every level of detail and round a driven bot", () => {
+    let a = 7;
+    const r = (n: number) => Math.floor(((a = (Math.imul(a, 1664525) + 1013904223) >>> 0) / 4294967296) * n);
+    const side = 40;
+    const n = side * side;
+    const code = (name: (typeof BLOCKS)[number]) => BLOCKS.indexOf(name) + 1;
+    const kinds = ["red", "planks", "leaves", "wood", "glass", "fence", "water", "plant", "stone", "brick"] as const;
+    const cells = new Uint8Array(n * 2);
+    const runs: Runs[] = [];
+    const set = (i: number, top: number, list: number[]) => {
+      cells[i * 2] = Math.min(list[0]! - 1, MATERIALS.length - 1);
+      cells[i * 2 + 1] = top;
+      runs[i] = Uint8Array.from(list);
+    };
+    for (let i = 0; i < n; i++) set(i, 100, [code("grass"), 1, code("dirt"), 2]);
+    const mesher = new McMesher();
+    let step = 1;
+    let near: { x: number; z: number } | null;
+    let fewer = 0;
+    for (let k = 0; k < 120; k++) {
+      for (let c = r(3); c >= 0; c--) {
+        const up = r(12);
+        const under = [code("grass"), 1, code("dirt"), 2];
+        const over = up === 0 ? [] : up > 4 ? [code(kinds[r(kinds.length)]!), up - 3, 0, 2, code(kinds[r(kinds.length)]!), 1] : [code(kinds[r(kinds.length)]!), up];
+        set(r(n), (k % 40 === 39 ? 60 : 100) + up, [...over, ...under]);
+      }
+      // a column nobody has read yet
+      if (k % 25 === 24) set(r(n), 0, [1, 1]);
+      if (k % 25 === 24) cells[cells.findIndex((y, j) => j % 2 === 1 && y === 0) - 1] = 0;
+      if (k % 20 === 19) step = [1, 2, 4][r(3)]!;
+      near = step > 1 && r(3) > 0 ? { x: r(side / step), z: r(side / step) } : null;
+      const w: McWorld = { region: { x0: 0, z0: 0, w: side, h: side }, cells: cells.slice(), seq: k, blocks: { runs: runs.slice(), codes: Uint8Array.of(0) } };
+      const opts = { step, near, recent: new Set(r(2) ? [r(n), r(n)] : []) };
+      const got = mesher.build(w, null, opts);
+      if (mesher.meshed < got.sections.length) fewer++;
+      const want = sceneOf(w, null, opts);
+      expect([got.floor, got.sections.length, got.sites], `${k}`).toEqual([want.floor, want.sections.length, want.sites]);
+      got.sections.forEach((q, j) => expect(Buffer.from(q.faces.buffer).equals(Buffer.from(want.sections[j]!.faces.buffer)), `change ${k} step ${step} section ${j}`).toBe(true));
+    }
+    expect(fewer).toBeGreaterThan(20);
   });
 });
 

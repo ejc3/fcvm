@@ -24,6 +24,7 @@ import { MockWindows, type MockWindowsOptions } from "./windows.ts";
 import { MockMinecraft, type MockMinecraftOptions } from "./minecraft.ts";
 import { MockRenders, type MockRendersOptions } from "./renders.ts";
 import { MockStarts } from "./starts.ts";
+import { mockMachines } from "./machine.ts";
 
 export interface CoordinatorOptions {
   port: number;
@@ -53,6 +54,8 @@ export interface CoordinatorOptions {
   turnstileSitekey: string | null;
   /** The GPU memory scrub has shipped: every GPU moving to the next VM is scrubbed and counted. */
   gpuScrub?: boolean;
+  /** How often the machines report (5 s by default, the coordinator's). */
+  machineMs?: number;
   /** With no visible viewer for this long the fleet sleeps (0: never by itself). */
   sleepAfterSecs?: number;
   /**
@@ -306,7 +309,9 @@ export class MockCoordinator {
   private server: http.Server;
   private wss: WebSocketServer;
   /** The hosts of the Starts board the state lists (`/mock/starts-hosts`); none: the state has no `starts`. */
-  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null }[] = [];
+  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null; rate?: number; key?: string }[] = [];
+  /** The Starts machine as `/mock/starts-hosts` last said: the class, its boot, its rate, a shortage. */
+  private startsMachine: Record<string, unknown> = { starts_class: false };
   private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
   private camera: CameraKey[] = [{ t: 0, x: 0, y: 0, zoom: 1 }];
   private timeOfDay = 0.42;
@@ -378,6 +383,10 @@ export class MockCoordinator {
   private recorded = new WeakSet<Race>();
   private phones: MockPhones | null = null;
   private potato: MockPotato | null = null;
+  private machineStep = 0;
+  /** `/mock/machines`: no host reports, as while an agent reconnects. */
+  private machinesGone = false;
+  private machineTimer: NodeJS.Timeout | null = null;
   private windows: MockWindows | null = null;
   private minecraft: MockMinecraft | null = null;
   private renders: MockRenders | null = null;
@@ -482,6 +491,11 @@ export class MockCoordinator {
         this.tickTimer = setInterval(() => this.tick(), 250);
         this.gpuTimer = setInterval(() => this.gpuTick(), 2000);
         this.starts.start();
+        this.machineTimer = setInterval(() => {
+          this.machineStep++;
+          const msg = this.machinesMsg();
+          for (const c of this.clients) if (c.visible) this.sendTo(c, msg);
+        }, this.opts.machineMs ?? 5000);
         resolve();
       });
     });
@@ -577,7 +591,7 @@ export class MockCoordinator {
         standby: [],
         // The mock does not run the hour without a new viewer by itself (tests put it to sleep).
         power: { ...this.power, last_arrival_at: this.lastArrivalAt, sleep_without_arrival_at: this.noArrivalDeadline() },
-        starts_class: false,
+        ...(this.startsMachine as { starts_class: boolean }),
       },
       borrow: {
         cap: this.opts.borrowCap,
@@ -668,6 +682,7 @@ export class MockCoordinator {
     this.dirty = true;
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flush();
+    this.sendTo(client, this.machinesMsg());
     ws.on("message", (data, isBinary) => {
       if (isBinary) return;
       let parsed: unknown;
@@ -685,9 +700,11 @@ export class MockCoordinator {
       if (m["type"] === "ping") {
         this.sendTo(client, { type: "clock", server_unix_ms: this.now(), client_unix_ms: m["client_unix_ms"] });
       } else if (m["type"] === "visibility") {
+        const shown = !client.visible && m["visible"] === true;
         client.visible = m["visible"] === true;
         client.minecraft = m["minecraft"] === true;
         client.starts = typeof m["starts"] === "boolean" ? m["starts"] : undefined;
+        if (shown) this.sendTo(client, this.machinesMsg());
         this.markDirty();
         if (this.seats !== null) {
           // The mock gives a hidden page's seat back at once; the coordinator holds it for 60 s.
@@ -767,6 +784,25 @@ export class MockCoordinator {
   }
 
   /** The coordinator's `take_seat`: a free seat, or the one the same browser has held longest. */
+  private machinesMsg() {
+    if (this.machinesGone) return { type: "machines" as const, at: this.now(), hosts: [] };
+    return mockMachines({
+      now: this.now(),
+      step: this.machineStep,
+      gpuHosts: new Set(this.fcvmSlots.map((k) => this.hostOf(k))).size,
+      gpusPerHost: this.opts.gpusPerHost,
+      phones: this.opts.phones?.count ?? 0,
+      startsKeys: this.startsHosts.flatMap((h) => (h.key === undefined ? [] : [h.key])),
+      cpuModes: [
+        ...(this.opts.potato ? [{ mode: "potato", vms: this.opts.potato.players }] : []),
+        ...(this.opts.windows ? [{ mode: "windows", vms: this.opts.windows.count }] : []),
+        ...(this.opts.minecraft ? [{ mode: "minecraft", vms: this.opts.minecraft.count }] : []),
+        ...(this.opts.renders ? [{ mode: "pages", vms: null }] : []),
+        { mode: "starts", vms: null },
+      ],
+    });
+  }
+
   private takeSeat(c: Client): void {
     if (c.seat === null && this.seated().length >= this.seats!) {
       const own = this.seated().filter((x) => x.browser !== null && x.browser === c.browser).sort((a, b) => a.seat!.since - b.seat!.since)[0];
@@ -1842,7 +1878,7 @@ export class MockCoordinator {
       return;
     }
     if (req.method === "GET" && url.pathname === "/mock/minecraft-record") {
-      json(200, { intents: this.minecraft?.intents ?? [], drives: this.minecraft?.drives ?? [], held: this.minecraft?.held ?? [] });
+      json(200, { intents: this.minecraft?.intents ?? [], drives: this.minecraft?.drives ?? [], held: this.minecraft?.held ?? [], firsts: this.minecraft?.firsts ?? [] });
       return;
     }
     if (req.method === "GET" && url.pathname === "/mock/windows-actions") {
@@ -1882,6 +1918,8 @@ export class MockCoordinator {
           if (typeof b["servers"] === "number") this.minecraft.resize(b["servers"], typeof b["per_host"] === "number" ? b["per_host"] : undefined);
           if (typeof b["status_off"] === "boolean") this.minecraft.statusOff = b["status_off"];
           if (typeof b["out_of_reach"] === "boolean") this.minecraft.outOfReach = b["out_of_reach"];
+          // `blocks_off`: servers from before blocks were sent, for the sockets opened from now on.
+          if (typeof b["blocks_off"] === "boolean") this.minecraft.blocksOff = b["blocks_off"];
           // `failed`: these servers' numbers, as failed in the hosts' status rows.
           if (Array.isArray(b["failed"])) this.minecraft.failed = new Set(b["failed"].map(Number));
           return { ok: true };
@@ -2015,8 +2053,19 @@ export class MockCoordinator {
             kind: h["kind"] === "starts" ? ("starts" as const) : ("gpu" as const),
             url: typeof h["url"] === "string" ? h["url"] : null,
             v4_url: typeof h["v4_url"] === "string" ? h["v4_url"] : null,
+            ...(typeof h["rate"] === "number" ? { rate: h["rate"] } : {}),
+            ...(typeof h["key"] === "string" ? { key: h["key"] } : {}),
           }));
+          this.startsMachine = { starts_class: false, ...(typeof b["fleet"] === "object" && b["fleet"] !== null ? (b["fleet"] as Record<string, unknown>) : {}) };
           this.markDirty();
+          return { ok: true };
+        });
+        return;
+      case "/mock/machines":
+        body((b) => {
+          this.machinesGone = b["gone"] === true;
+          const msg = this.machinesMsg();
+          for (const c of this.clients) if (c.visible) this.sendTo(c, msg);
           return { ok: true };
         });
         return;
@@ -2105,6 +2154,7 @@ export class MockCoordinator {
   async close(): Promise<void> {
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.gpuTimer) clearInterval(this.gpuTimer);
+    if (this.machineTimer) clearInterval(this.machineTimer);
     if (this.flushTimer) clearTimeout(this.flushTimer);
     for (const t of this.timers) clearTimeout(t);
     for (const r of this.tiles) if (r.timer) clearTimeout(r.timer);

@@ -148,6 +148,12 @@ pub struct FleetView {
     /// While EC2 has no Starts host to give (`crate::state::StartsShortage`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starts_shortage: Option<crate::state::StartsShortage>,
+    /// While the Starts host is on its way (`crate::state::StartsBoot`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts_boot: Option<crate::state::StartsBoot>,
+    /// The starts a second the last Starts host was set to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts_machine_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -536,11 +542,16 @@ pub struct StartsView {
 #[derive(Debug, Clone, Serialize)]
 pub struct StartsHostView {
     pub host: String,
+    /// `minecraft::host_key` of `host`: the host's `key` in a `machines` message.
+    pub key: String,
     pub kind: StartsHostKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v4_url: Option<String>,
+    /// The verified starts a second its demo is set to; absent from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u32>,
 }
 
 /// What a host that serves the Starts board is: one that runs only that demo, or one of the
@@ -888,6 +899,8 @@ pub fn view(state: &State) -> View {
             power: power_view(&f.power, &state.config),
             starts_class: state.config.starts_class,
             starts_shortage: f.starts_shortage.clone(),
+            starts_boot: state.fleet.starts_boot.clone(),
+            starts_machine_rate: state.fleet.starts_machine_rate,
             spend: spend_view(&f.spend, &state.config),
             agents: AgentsView {
                 since: f.registrations.since,
@@ -967,16 +980,18 @@ pub fn view(state: &State) -> View {
 /// The hosts that serve the Starts board, in the order a page tries them: the hosts that run
 /// only the demo, then the wall's GPU hosts. A Starts-only host with one of its two names
 /// missing goes last, so a fault in one family leaves every viewer on a GPU host.
-fn starts_view(state: &State) -> Option<StartsView> {
+pub(crate) fn starts_view(state: &State) -> Option<StartsView> {
     let f = &state.fleet;
     let listed = |h: &Host, kind| {
         let (url, v4_url) = host_starts_urls(state, h);
         let serves = !h.draining && (url.is_some() || v4_url.is_some());
         serves.then(|| StartsHostView {
             host: h.name.clone(),
+            key: crate::minecraft::host_key(&h.name),
             kind,
             url,
             v4_url,
+            rate: h.starts_rate,
         })
     };
     // Without published names a host has only the URL it reported.

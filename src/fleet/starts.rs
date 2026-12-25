@@ -28,13 +28,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
-    diff_board_frames, remember_tile_index, render_scene_frame, REMEMBER_COUNT,
+    diff_board_frames, remember_tile_index, render_scene_frame, wave_order, FULL_BOARD_SCENE,
+    REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
-    BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
-    REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
-    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET, STREAM_FLAG_SIMULATED,
+    BOARD_COLS, BOARD_ROWS, BOARD_TILES, LINEAGE_FLAG_VIEWER_COLOR, REC_FLAG_BEAT_ARMED,
+    REC_FLAG_DISK_VERIFIED, REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD,
+    REC_FLAG_VERIFIED_MAC, STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_RESET,
+    STREAM_FLAG_SIMULATED,
 };
 use fleet_starts::{
     chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
@@ -427,7 +429,7 @@ impl BoardState {
 
     /// Switch scene and advance `rev` only when `scene_id` actually changes.
     fn set_scene(&mut self, scene_id: u16) -> bool {
-        if self.scene_id == scene_id {
+        if scene_id >= SCENE_COUNT || self.scene_id == scene_id {
             return false;
         }
         self.scene_id = scene_id;
@@ -505,7 +507,9 @@ struct SharedEngine {
     paint_outcomes: Mutex<VecDeque<PaintOutcome>>,
     /// Per-lineage pending viewer colors stored outside each lineage's async mutex so clicks
     /// arriving while a lineage is mid-restore or mid-snapshot are retained instead of dropped.
-    remember_injected: Mutex<Vec<Option<(u8, u8, u8)>>>,
+    /// Per lineage, the colour a viewer gave its card and when. Kept apart from the lineage, whose
+    /// own lock a running step holds.
+    remember_held: Mutex<Vec<Option<HeldColor>>>,
     active_teardowns: Mutex<BTreeMap<u64, usize>>,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
     active_hosts: u16,
@@ -555,7 +559,7 @@ impl SharedEngine {
             audit_by_sec: Mutex::new(BTreeMap::new()),
             injected_tiles: Mutex::new(VecDeque::new()),
             paint_outcomes: Mutex::new(VecDeque::new()),
-            remember_injected: Mutex::new(vec![None; REMEMBER_COUNT]),
+            remember_held: Mutex::new(vec![None; REMEMBER_COUNT]),
             active_teardowns: Mutex::new(BTreeMap::new()),
             tx,
             active_hosts,
@@ -602,27 +606,22 @@ impl SharedEngine {
         self.board_state.lock().unwrap().board.clone()
     }
 
-    fn queue_remember_color(&self, tile: u16, fallback_idx: usize, rgb: (u8, u8, u8)) {
-        let idx = (0..REMEMBER_COUNT)
-            .find(|&i| remember_tile_index(i) == tile)
-            .unwrap_or(fallback_idx % REMEMBER_COUNT);
-        let mut slots = self.remember_injected.lock().unwrap();
-        slots[idx] = Some(rgb);
-    }
-
-    fn take_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
-        let mut slots = self.remember_injected.lock().unwrap();
-        slots.get_mut(idx).and_then(Option::take)
-    }
-
-    /// Requeue a viewer color after a failed Remember attempt only if no newer click replaced it.
-    fn restore_remember_color_if_empty(&self, idx: usize, rgb: (u8, u8, u8)) {
-        let mut slots = self.remember_injected.lock().unwrap();
-        if let Some(slot) = slots.get_mut(idx) {
-            if slot.is_none() {
-                *slot = Some(rgb);
-            }
+    /// Give the card at `tile` a viewer's colour, in place of any it has. A tile that is no
+    /// lineage's card takes none.
+    fn hold_remember_color(&self, tile: u16, rgb: (u8, u8, u8)) {
+        if let Some(idx) = (0..REMEMBER_COUNT).find(|&i| remember_tile_index(i) == tile) {
+            self.remember_held.lock().unwrap()[idx] = Some(HeldColor {
+                rgb,
+                at: tokio::time::Instant::now(),
+            });
         }
+    }
+
+    /// The viewer's colour lineage `idx` sets at its next step, while it has one.
+    fn held_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
+        let held = self.remember_held.lock().unwrap()[idx];
+        held.filter(|h| h.at.elapsed() < REMEMBER_COLOR_HOLD)
+            .map(|h| h.rgb)
     }
 
     fn begin_teardown(self: &Arc<Self>, pong_sec: u64) -> TeardownGuard {
@@ -696,6 +695,11 @@ impl SharedEngine {
             self.audio_sync.store(false, Ordering::Relaxed);
             // Clicks the launcher has not taken yet belong to the last viewer's board.
             self.injected_tiles.lock().unwrap().clear();
+            // So does the colour a card was keeping.
+            self.remember_held.lock().unwrap().fill(None);
+            for l in &mut st.lineages {
+                l.flags &= !LINEAGE_FLAG_VIEWER_COLOR;
+            }
         }
         let reset = if alone { STREAM_FLAG_RESET } else { 0 };
         // Subscribed before it is counted, so a panic here leaves nobody to give back. The seat
@@ -768,6 +772,12 @@ struct WorkerConfig {
     reaping: Arc<Semaphore>,
     remember_store: PathBuf,
     remember_sem: Arc<Semaphore>,
+    /// How long a simulated Remember guest takes over a step.
+    #[cfg(test)]
+    sim_remember_hold: Duration,
+    /// A simulated lineage whose every step fails.
+    #[cfg(test)]
+    sim_remember_fail: Option<usize>,
     remember_memory_dir: Option<PathBuf>,
     /// Long-lived reclaim owner for run-owned Remember checkpoints. Its exclusive flock is held
     /// for the process lifetime and released by the kernel on SIGKILL/exit so the next sweep
@@ -854,6 +864,90 @@ async fn acquire_store_permit_until(
             permit.ok().map(|p| (slot, p))
         }
         _ = tokio::time::sleep_until(deadline) => None,
+    }
+}
+
+/// Remember steps in flight at once: one for each 12.5 starts a second of `--rate`, no more than
+/// the lineages or the stores' admission slots together. That is 12 at the 150 of a host that shares Starts
+/// with the GPU demos, and every lineage from 450 up.
+fn remember_slots(rate: u32, admission_slots: usize) -> usize {
+    let by_rate = usize::try_from(u64::from(rate) * 2 / 25).unwrap_or(usize::MAX);
+    by_rate.min(admission_slots).clamp(1, REMEMBER_COUNT)
+}
+
+/// How long a lineage whose step failed waits before its next one.
+const REMEMBER_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// A lineage's turn in a step. Dropping it puts the lineage back in the launcher's queue, at the
+/// back. It counts as failed until the step says otherwise, so a task that panics waits too.
+struct RememberTurn {
+    idx: usize,
+    failed: bool,
+    back: mpsc::UnboundedSender<(usize, bool)>,
+}
+
+impl Drop for RememberTurn {
+    fn drop(&mut self) {
+        let _ = self.back.send((self.idx, self.failed));
+    }
+}
+
+/// The idle lineages, the one that has waited longest first.
+struct RememberQueue {
+    idle: VecDeque<(usize, tokio::time::Instant)>,
+    back: mpsc::UnboundedSender<(usize, bool)>,
+    returns: mpsc::UnboundedReceiver<(usize, bool)>,
+}
+
+impl RememberQueue {
+    fn new() -> Self {
+        let (back, returns) = mpsc::unbounded_channel();
+        let now = tokio::time::Instant::now();
+        RememberQueue {
+            idle: (0..REMEMBER_COUNT).map(|idx| (idx, now)).collect(),
+            back,
+            returns,
+        }
+    }
+
+    fn put_back(&mut self, (idx, failed): (usize, bool)) {
+        let wait = if failed {
+            REMEMBER_RETRY_AFTER
+        } else {
+            Duration::ZERO
+        };
+        self.idle
+            .push_back((idx, tokio::time::Instant::now() + wait));
+    }
+
+    /// The longest-waiting lineage that may run, waiting for one until `deadline`.
+    async fn next(&mut self, deadline: tokio::time::Instant) -> Option<RememberTurn> {
+        loop {
+            while let Ok(back) = self.returns.try_recv() {
+                self.put_back(back);
+            }
+            let now = tokio::time::Instant::now();
+            if let Some(at) = self.idle.iter().position(|&(_, from)| from <= now) {
+                let (idx, _) = self.idle.remove(at)?;
+                return Some(RememberTurn {
+                    idx,
+                    failed: true,
+                    back: self.back.clone(),
+                });
+            }
+            if now >= deadline {
+                return None;
+            }
+            let until = self
+                .idle
+                .iter()
+                .map(|&(_, from)| from)
+                .fold(deadline, std::cmp::min);
+            tokio::select! {
+                Some(back) = self.returns.recv() => self.put_back(back),
+                _ = tokio::time::sleep_until(until) => {}
+            }
+        }
     }
 }
 
@@ -1480,6 +1574,15 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
     }
 }
 
+/// A flap whose start has not come back.
+struct InFlight(Arc<Vec<AtomicBool>>, usize);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0[self.1].store(false, Ordering::Relaxed);
+    }
+}
+
 /// Per-session Show delta tracker so returning to Show (including Paint `scene_id == 4`) after
 /// visiting another mode discards stale queued deltas and recomputes fresh deltas against the
 /// current board, and unmet Paint deltas remain retryable (bounded to `MAX_PAINT_RETRIES`).
@@ -1489,8 +1592,14 @@ struct ShowSessionState {
     show_step: u32,
     last_advance: Instant,
     pending: VecDeque<TileTarget>,
+    /// Full board: viewers' colors waiting, apart from the wave, and whether the last start took
+    /// one.
+    dabs: VecDeque<TileTarget>,
+    dabbed_last: bool,
     paint_desired: HashMap<u16, (TileTarget, u8)>,
     paint_in_flight: HashSet<u16>,
+    /// Full board: the flaps in flight.
+    flying: Arc<Vec<AtomicBool>>,
 }
 
 impl ShowSessionState {
@@ -1501,8 +1610,11 @@ impl ShowSessionState {
             show_step: 0,
             last_advance: Instant::now(),
             pending: VecDeque::new(),
+            dabs: VecDeque::new(),
+            dabbed_last: false,
             paint_desired: HashMap::new(),
             paint_in_flight: HashSet::new(),
+            flying: Arc::new((0..BOARD_TILES).map(|_| AtomicBool::new(false)).collect()),
         }
     }
 
@@ -1572,14 +1684,79 @@ impl ShowSessionState {
         None
     }
 
+    /// Full board: queue viewers' colors, up to a board of them; the rest are dropped.
+    fn dab(&mut self, dabs: impl IntoIterator<Item = TileTarget>) {
+        for dab in dabs {
+            let waiting = self.dabs.iter().position(|queued| queued.tile == dab.tile);
+            match waiting {
+                Some(at) => self.dabs[at] = dab,
+                None if self.dabs.len() < BOARD_TILES => self.dabs.push_back(dab),
+                None => {}
+            }
+        }
+    }
+
+    /// Full board's flaps waiting for a start.
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.pending.len() + self.dabs.len()
+    }
+
+    /// Full board's next flap: a viewer's color or the wave's, by turns while both wait, so that
+    /// dabs cannot stop the wave however fast they come. The flap is busy until the returned
+    /// guard is dropped. A busy one is passed over rather than waited for, so that an older start
+    /// cannot answer after a newer one and leave the older colour.
+    fn pop_wave(&mut self) -> Option<(TileTarget, InFlight)> {
+        let ready = |q: &VecDeque<TileTarget>| q.iter().position(|p| !self.is_flying(p.tile));
+        let target = match (ready(&self.dabs), ready(&self.pending)) {
+            (Some(dab), wave) if wave.is_none() || !self.dabbed_last => {
+                self.dabbed_last = true;
+                self.dabs.remove(dab)?
+            }
+            (_, Some(wave)) => {
+                self.dabbed_last = false;
+                self.pending.remove(wave)?
+            }
+            _ => return None,
+        };
+        let tile = usize::from(target.tile);
+        self.flying[tile].store(true, Ordering::Relaxed);
+        Some((target, InFlight(Arc::clone(&self.flying), tile)))
+    }
+
+    fn is_flying(&self, tile: u16) -> bool {
+        self.flying[usize::from(tile)].load(Ordering::Relaxed)
+    }
+
+    /// Queue Full board's frame for `show_step`, all its flaps in the order the wave crosses the
+    /// board. The diff of the other scenes would not do: the board lags what is in flight.
+    fn push_wave(&mut self) {
+        let frame = render_scene_frame(FULL_BOARD_SCENE, self.show_step);
+        for tile in wave_order() {
+            let o = usize::from(tile) * 4;
+            self.pending.push_back(TileTarget {
+                tile,
+                r: frame[o],
+                g: frame[o + 1],
+                b: frame[o + 2],
+                glyph: frame[o + 3],
+            });
+        }
+    }
+
     fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
             self.last_scene_id = scene_id;
             self.show_step = 0;
             self.pending.clear();
+            self.dabs.clear();
             self.paint_desired.clear();
             self.paint_in_flight.clear();
+            if scene_id == FULL_BOARD_SCENE {
+                self.push_wave();
+                return;
+            }
             let target_buf = render_scene_frame(scene_id, 0);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
@@ -1599,6 +1776,17 @@ impl ShowSessionState {
                 }
             }
             self.last_advance = Instant::now();
+        } else if scene_id == FULL_BOARD_SCENE {
+            // The next frame is queued before this one runs out, with no pause between frames.
+            let ready = self.pending.iter().filter(|p| !self.is_flying(p.tile));
+            if ready.count() < min_pending.max(1) {
+                // What is left of this frame is for busy flaps, and the next one has them.
+                let flying = Arc::clone(&self.flying);
+                self.pending
+                    .retain(|p| !flying[usize::from(p.tile)].load(Ordering::Relaxed));
+                self.show_step = self.show_step.wrapping_add(1);
+                self.push_wave();
+            }
         } else if scene_id != 4
             && self.pending.len() < min_pending
             && self.last_advance.elapsed() >= Duration::from_millis(200)
@@ -1659,6 +1847,7 @@ async fn run_launcher(
                 g,
                 b,
                 disk_persisted: false,
+                chosen: false,
                 chain: CHAIN_ZERO,
                 last_pid: 0,
                 prev_pid: 0,
@@ -1670,6 +1859,7 @@ async fn run_launcher(
         .collect();
 
     let mut tile_counts = vec![0u16; BOARD_TILES];
+    let mut remember_queue = RememberQueue::new();
 
     loop {
         tick.tick().await;
@@ -1729,6 +1919,7 @@ async fn run_launcher(
             }
             StartsMode::Show => {
                 let is_paint = scene_id == 4;
+                let full_board = scene_id == FULL_BOARD_SCENE;
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && MUSIC_SCENES.contains(&scene_id);
                 let cur = engine.board_copy();
@@ -1741,6 +1932,9 @@ async fn run_launcher(
                 }
                 {
                     let mut q = engine.injected_tiles.lock().unwrap();
+                    if full_board {
+                        show_state.dab(q.drain(..));
+                    }
                     while let Some(t) = q.pop_front() {
                         if is_paint {
                             show_state.enqueue_paint(t);
@@ -1752,15 +1946,30 @@ async fn run_launcher(
                         }
                     }
                 }
-                let dispatch = show_state.pending.len().min(count as usize);
+                // Full board has a next flap whenever it has a slot, as Ping does.
+                let dispatch = if full_board {
+                    count as usize
+                } else {
+                    show_state.pending.len().min(count as usize)
+                };
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
                 for _ in 0..dispatch {
                     // Acquire credit BEFORE popping from `show_state.pending` so overloaded ticks
                     // leave remaining scene deltas queued instead of spawning waiting tasks.
-                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
-                    else {
+                    let slot = if full_board {
+                        acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await
+                    } else {
+                        try_acquire_store_permit(&cfg, &mut store_rr)
+                    };
+                    let Some((store_slot, permit)) = slot else {
                         break;
                     };
-                    let Some(target) = show_state.pop_next(is_paint) else {
+                    let next = if full_board {
+                        show_state.pop_wave().map(|(t, flying)| (t, Some(flying)))
+                    } else {
+                        show_state.pop_next(is_paint).map(|t| (t, None))
+                    };
+                    let Some((target, flying)) = next else {
                         drop(permit);
                         break;
                     };
@@ -1775,6 +1984,7 @@ async fn run_launcher(
                             nonce, armed,
                         )
                         .await;
+                        drop(flying);
                         if is_paint {
                             let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
                                 && (done.rec.flags & REC_FLAG_FAILED) == 0;
@@ -1791,30 +2001,26 @@ async fn run_launcher(
             }
             StartsMode::Remember => {
                 let persist_disk = engine.ram_disk.load(Ordering::Relaxed);
-                // Any viewer color injected via `injected_tiles` before switching into Remember
-                // is routed into `engine.remember_injected` (which is never blocked by an active
-                // lineage's VM cycle mutex).
-                {
-                    let mut q = engine.injected_tiles.lock().unwrap();
-                    while let Some(inj) = q.pop_front() {
-                        engine.queue_remember_color(inj.tile, store_rr, (inj.r, inj.g, inj.b));
-                    }
-                }
-                let mut launched = 0usize;
-                for _ in 0..REMEMBER_COUNT {
-                    if launched >= 2 {
-                        break;
-                    }
-                    let Ok(permit) = cfg.remember_sem.clone().try_acquire_owned() else {
+                // Colours still queued were dabbed on Show's flaps, not given to a card.
+                engine.injected_tiles.lock().unwrap().clear();
+                // Every idle lineage starts while there is a slot, and the next one as soon as a
+                // slot or a lineage is free before the tick ends.
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
+                for _ in 0..count {
+                    let permit = tokio::select! {
+                        biased;
+                        permit = cfg.remember_sem.clone().acquire_owned() => permit,
+                        _ = tokio::time::sleep_until(tick_end) => break,
+                    };
+                    let Ok(permit) = permit else {
                         break;
                     };
-                    let idx = store_rr % REMEMBER_COUNT;
-                    store_rr = store_rr.wrapping_add(1);
-                    let Ok(lin_guard) = remember_lineages[idx].clone().try_lock_owned() else {
-                        drop(permit);
+                    let Some(mut turn) = remember_queue.next(tick_end).await else {
+                        break;
+                    };
+                    let Ok(lin_guard) = remember_lineages[turn.idx].clone().try_lock_owned() else {
                         continue;
                     };
-                    launched += 1;
                     let vm_seq = engine.vm_seq.fetch_add(1, Ordering::Relaxed);
                     let nonce_get = engine.next_nonce();
                     let nonce_set = engine.next_nonce();
@@ -1834,6 +2040,8 @@ async fn run_launcher(
                             persist_disk,
                         )
                         .await;
+                        turn.failed = done.rec.flags & REC_FLAG_FAILED != 0;
+                        drop(turn);
                         let _ = tx_c.send(done).await;
                     });
                 }
@@ -1931,27 +2139,13 @@ impl Drop for SimRememberGuest {
     }
 }
 
-/// RAII reservation of a viewer-injected Remember color: consumes the color only when `commit()`
-/// is called; otherwise restores it if no newer click replaced the slot.
-struct RememberColorLease {
-    engine: Arc<SharedEngine>,
-    lin_idx: usize,
-    color: Option<(u8, u8, u8)>,
-}
+/// How long a Remember card keeps the colour a viewer gave it, unless given a newer one.
+const REMEMBER_COLOR_HOLD: Duration = Duration::from_secs(60);
 
-impl RememberColorLease {
-    fn commit(&mut self) {
-        self.color = None;
-    }
-}
-
-impl Drop for RememberColorLease {
-    fn drop(&mut self) {
-        if let Some(rgb) = self.color.take() {
-            self.engine
-                .restore_remember_color_if_empty(self.lin_idx, rgb);
-        }
-    }
+#[derive(Clone, Copy)]
+struct HeldColor {
+    rgb: (u8, u8, u8),
+    at: tokio::time::Instant,
 }
 
 struct RememberLineage {
@@ -1964,12 +2158,22 @@ struct RememberLineage {
     g: u8,
     b: u8,
     disk_persisted: bool,
+    /// Whether the card's committed colour is a viewer's.
+    chosen: bool,
     chain: [u8; 32],
     last_pid: u32,
     prev_pid: u32,
     sim_checkpoint: Option<SimRememberCheckpoint>,
     #[cfg(test)]
     sim_drop_next_set_reply: bool,
+}
+
+fn chosen_flag(chosen: bool) -> u8 {
+    if chosen {
+        LINEAGE_FLAG_VIEWER_COLOR
+    } else {
+        0
+    }
 }
 
 /// Execute one serialized stateful `RESTORE -> GET(verify old state) -> SET(new color) ->
@@ -1992,14 +2196,9 @@ async fn execute_remember_step(
     let tile = lin.tile;
     let lin_idx = lin.idx;
     let next_gen = lin.gen + 1;
-    let taken_color = engine.take_remember_color(lin_idx);
-    let mut color_lease = RememberColorLease {
-        engine: Arc::clone(engine),
-        lin_idx,
-        color: taken_color,
-    };
+    let held = engine.held_remember_color(lin_idx);
     let (next_r, next_g, next_b) =
-        taken_color.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
+        held.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
     let next_glyph = b'0' + (next_gen % 10) as u8;
     let next_color_rgb =
         ((u32::from(next_r)) << 16) | ((u32::from(next_g)) << 8) | u32::from(next_b);
@@ -2020,7 +2219,7 @@ async fn execute_remember_step(
         g: lin.g,
         b: lin.b,
         phase: 1,
-        flags: 0,
+        flags: chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
         gen: lin.gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -2039,6 +2238,8 @@ async fn execute_remember_step(
         let drop_set_reply = std::mem::take(&mut lin.sim_drop_next_set_reply);
         #[cfg(not(test))]
         let drop_set_reply = false;
+        #[cfg(test)]
+        let drop_set_reply = drop_set_reply || cfg.sim_remember_fail == Some(lin_idx);
         let committed = lin
             .sim_checkpoint
             .get_or_insert_with(|| SimRememberCheckpoint {
@@ -2093,6 +2294,10 @@ async fn execute_remember_step(
                 failed_record(target, vm_seq, 0, nonce_set),
             );
         }
+        #[cfg(test)]
+        if !drop_set_reply {
+            tokio::time::sleep(cfg.sim_remember_hold).await;
+        }
         let set_req = GuestReq::set(
             nonce_set,
             lin.gen,
@@ -2134,7 +2339,6 @@ async fn execute_remember_step(
             );
         };
         lin.sim_checkpoint = Some(captured);
-        color_lease.commit();
 
         let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
             || (!check_disk && persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) != 0);
@@ -2146,6 +2350,7 @@ async fn execute_remember_step(
         lin.b = next_b;
         lin.chain = expected_next_chain;
         lin.disk_persisted = persist_disk;
+        lin.chosen = held.is_some();
 
         engine.upsert_lineage_and_broadcast(LineageSummary {
             tile,
@@ -2153,7 +2358,9 @@ async fn execute_remember_step(
             g: next_g,
             b: next_b,
             phase: 2,
-            flags: 1 | if disk_ok { 2 } else { 0 },
+            flags: 1
+                | if disk_ok { 2 } else { 0 }
+                | chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
             gen: next_gen,
             last_pid: lin.last_pid,
             prev_pid: lin.prev_pid,
@@ -2506,7 +2713,6 @@ async fn execute_remember_step(
     // Commit the new checkpoint tag, consume the queued color, and retire the previous
     // generation's checkpoint owned by this run (never the shared base snapshot). The newly
     // committed `next_tag` remains registered on `cfg.remember_owner` for owner-death reclaim.
-    color_lease.commit();
     let prev_tag = std::mem::replace(&mut lin.snapshot_tag, next_tag);
     if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &prev_tag) {
         cfg.retire_remember_checkpoint(&prev_tag).await;
@@ -2520,6 +2726,7 @@ async fn execute_remember_step(
     lin.b = next_b;
     lin.chain = expected_next_chain;
     lin.disk_persisted = persist_disk;
+    lin.chosen = held.is_some();
 
     engine.upsert_lineage_and_broadcast(LineageSummary {
         tile,
@@ -2527,7 +2734,9 @@ async fn execute_remember_step(
         g: next_g,
         b: next_b,
         phase: 2,
-        flags: 1 | if disk_ok { 2 } else { 0 },
+        flags: 1
+            | if disk_ok { 2 } else { 0 }
+            | chosen_flag(lin.chosen && engine.held_remember_color(lin_idx).is_some()),
         gen: next_gen,
         last_pid: lin.last_pid,
         prev_pid: lin.prev_pid,
@@ -2696,6 +2905,8 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                     "t_coord_ms": unix_ms_now(),
                     // This host answers `audit`.
                     "audit": true,
+                    // It draws the scene ids below this.
+                    "scenes": SCENE_COUNT,
                     "beat_scenes": MUSIC_SCENES,
                 });
                 let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
@@ -2722,7 +2933,8 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
             }
             Some("scene") => {
                 if let Some(id) = val.get("scene_id").and_then(|v| v.as_u64()) {
-                    engine.set_scene(id as u16);
+                    // An id this host has no picture for is left alone.
+                    engine.set_scene(u16::try_from(id).unwrap_or(u16::MAX));
                 }
             }
             Some("ram_disk") => {
@@ -2737,15 +2949,21 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                 }
             }
             Some("inject_color") => {
-                let tile = val.get("tile").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                // No tile, no colour: there is no flap or card to assume.
+                let Some(tile) = val
+                    .get("tile")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|t| u16::try_from(t).ok())
+                else {
+                    continue;
+                };
                 let r = val.get("r").and_then(|v| v.as_u64()).unwrap_or(245) as u8;
                 let g = val.get("g").and_then(|v| v.as_u64()).unwrap_or(166) as u8;
                 let b = val.get("b").and_then(|v| v.as_u64()).unwrap_or(35) as u8;
                 let glyph = val.get("glyph").and_then(|v| v.as_u64()).unwrap_or(32) as u8;
                 if (tile as usize) < BOARD_TILES {
                     if engine.current_mode() == StartsMode::Remember {
-                        let fallback = engine.vm_seq.load(Ordering::Relaxed) as usize;
-                        engine.queue_remember_color(tile, fallback, (r, g, b));
+                        engine.hold_remember_color(tile, (r, g, b));
                     } else {
                         let mut q = engine.injected_tiles.lock().unwrap();
                         if q.len() < 1024 {
@@ -3245,7 +3463,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
     // previously stopped or SIGKILLed starts-demo process before starting a new run.
     let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
-    let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
+    let admission_slots = store_slots(args.max_inflight_per_store).saturating_mul(stores.len());
+    let remember_sem = Arc::new(Semaphore::new(remember_slots(args.rate, admission_slots)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine =
         SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
@@ -3311,6 +3530,10 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         stores,
         remember_store,
         remember_sem,
+        #[cfg(test)]
+        sim_remember_hold: Duration::ZERO,
+        #[cfg(test)]
+        sim_remember_fail: None,
         remember_memory_dir: args.remember_memory_dir,
         remember_owner_id,
         remember_owner: Some(remember_owner),
@@ -3391,6 +3614,10 @@ mod tests {
             reaping: Arc::new(Semaphore::new(max_inflight)),
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
+            #[cfg(test)]
+            sim_remember_hold: Duration::ZERO,
+            #[cfg(test)]
+            sim_remember_fail: None,
             remember_memory_dir: None,
             remember_owner_id: owner_id,
             remember_owner: Some(owner),
@@ -4181,21 +4408,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_remember_color_is_retained_while_lineage_mutex_is_held() {
-        let engine = SharedEngine::new(1);
-        let tile = remember_tile_index(3);
-        let lin_mutex = Arc::new(tokio::sync::Mutex::new(()));
-        let _held = lin_mutex.lock().await;
-
-        // Viewer injects color while lineage 3's mutex is held by an in-flight restore/snapshot.
-        engine.queue_remember_color(tile, 0, (12, 34, 56));
-        drop(_held);
-
-        assert_eq!(engine.take_remember_color(3), Some((12, 34, 56)));
-        assert_eq!(engine.take_remember_color(3), None);
-    }
-
-    #[tokio::test]
     async fn teardown_guard_in_completed_vm_blocks_close_until_aggregator_accounts_record() {
         let engine = SharedEngine::new(1);
         let (tx, mut rx) = mpsc::channel(4);
@@ -4397,6 +4609,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4413,6 +4626,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4732,6 +4946,7 @@ mod tests {
             g: 0,
             b: 0,
             disk_persisted: false,
+            chosen: false,
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
@@ -4757,7 +4972,7 @@ mod tests {
         assert_eq!(lin.lock().await.gen, 1);
 
         // Gen 2 attempt: queue a custom viewer color, let guest process SET, then drop SET reply.
-        engine.queue_remember_color(tile, 0, (99, 88, 77));
+        engine.hold_remember_color(tile, (99, 88, 77));
         lin.lock().await.sim_drop_next_set_reply = true;
         let p2 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
         let d2 = execute_remember_step(
@@ -4986,72 +5201,6 @@ mod tests {
             assert_eq!(next.mode, StartsMode::Show);
         }
         agg.abort();
-    }
-
-    #[tokio::test]
-    async fn remember_injected_color_is_preserved_when_step_fails_before_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = SharedEngine::new(1);
-        let cfg = Arc::new(WorkerConfig {
-            fcvm_bin: PathBuf::from("/nonexistent/fcvm-starts-red-test"),
-            run_id: "testrun0".to_string(),
-            snapshot: None,
-            stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
-            clone_cgroups: Vec::new(),
-            reaping: Arc::new(Semaphore::new(4)),
-            remember_store: dir.path().to_path_buf(),
-            remember_sem: Arc::new(Semaphore::new(4)),
-            remember_memory_dir: None,
-            remember_owner_id: "starts-demo-testrun0".to_string(),
-            remember_owner: None,
-            sim_unix_sock: None,
-            lease_ms: 500,
-            guest_key: DEFAULT_GUEST_KEY,
-        });
-
-        let tile = remember_tile_index(0);
-        engine.queue_remember_color(tile, 0, (11, 22, 33));
-        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
-            idx: 0,
-            tile,
-            snapshot_tag: "base".into(),
-            base_tag: "base".into(),
-            gen: 0,
-            r: 0,
-            g: 0,
-            b: 0,
-            disk_persisted: false,
-            chain: CHAIN_ZERO,
-            last_pid: 0,
-            prev_pid: 0,
-            sim_checkpoint: None,
-            sim_drop_next_set_reply: false,
-        }));
-        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
-        let done = execute_remember_step(
-            &engine,
-            &cfg,
-            permit,
-            lin.clone().lock_owned().await,
-            1,
-            1,
-            engine.next_nonce(),
-            engine.next_nonce(),
-            true,
-        )
-        .await;
-        assert_ne!(done.rec.flags & REC_FLAG_FAILED, 0);
-        assert_eq!(
-            engine.take_remember_color(0),
-            Some((11, 22, 33)),
-            "queued Remember color must survive a failed restore attempt"
-        );
-
-        // If a newer click replaced the queued color before the failed attempt rolled back,
-        // restoring must NOT overwrite the newer click.
-        engine.queue_remember_color(tile, 0, (77, 88, 99));
-        engine.restore_remember_color_if_empty(0, (11, 22, 33));
-        assert_eq!(engine.take_remember_color(0), Some((77, 88, 99)));
     }
 
     #[tokio::test]
@@ -6142,5 +6291,572 @@ exit 1
         drop(ok_ws);
         pub_server.abort();
         priv_server.abort();
+    }
+
+    /// A guest that answers each ping after `hold` of the test's clock.
+    async fn serve_slow_guest(listener: UnixListener, hold: Duration) {
+        let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9001)));
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                while stream.read_exact(&mut buf).await.is_ok() {
+                    let Ok(req) = GuestReq::decode(&buf) else {
+                        break;
+                    };
+                    tokio::time::sleep(hold).await;
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    if stream.write_all(&reply.encode()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// The records of `run` of the Full board launcher at `rate`, on 32 admission slots and a
+    /// guest that answers after 20 ms: 640 a second if a slot freed inside a tick waits for the
+    /// next one, 1,600 if it is used at once.
+    async fn full_board_records(rate: u32, run: Duration) -> Vec<CompletedVm> {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("guest.sock");
+        let server = tokio::spawn(serve_slow_guest(
+            UnixListener::bind(&sock).unwrap(),
+            Duration::from_millis(20),
+        ));
+        let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Show);
+        engine.set_scene(FULL_BOARD_SCENE);
+        let cfg = test_cfg(dir.path(), Some(sock), 32, 3_600_000);
+        let (tx, mut rx) = mpsc::channel(4096);
+        let launcher = tokio::spawn(run_launcher(engine, cfg, rate, false, tx));
+        let end = tokio::time::Instant::now() + run;
+        let mut got = Vec::new();
+        loop {
+            tokio::select! {
+                done = rx.recv() => got.push(done.expect("the launcher stays up")),
+                _ = tokio::time::sleep_until(end) => break,
+            }
+        }
+        launcher.abort();
+        server.abort();
+        got
+    }
+
+    async fn the_full_board_runs_at(rate: u32) {
+        let secs = 10u32;
+        let got = full_board_records(rate, Duration::from_secs(secs.into())).await;
+        assert!(got
+            .iter()
+            .all(|d| d.rec.flags & (REC_FLAG_VERIFIED_MAC | REC_FLAG_FAILED)
+                == REC_FLAG_VERIFIED_MAC));
+        let n = got.len() as u32;
+        let asked = rate * secs;
+        eprintln!("Full board at {rate}/s: {n} verified starts in {secs} s of the test's clock");
+        assert!(n >= asked - asked * 3 / 100, "{n} of {asked}");
+        assert!(n <= asked + rate / 20 + 1, "{n} of {asked}");
+        // Dispatch follows the wave, frame after frame.
+        let mut by_dispatch: Vec<(u32, u16)> =
+            got.iter().map(|d| (d.rec.vm_seq, d.rec.tile)).collect();
+        by_dispatch.sort_unstable();
+        let order = wave_order();
+        for (i, (_, tile)) in by_dispatch.iter().take(2 * BOARD_TILES).enumerate() {
+            assert_eq!(*tile, order[i % BOARD_TILES], "dispatch {i}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_full_board_reaches_the_rate_of_a_starts_host() {
+        the_full_board_runs_at(1_050).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_full_board_reaches_the_rate_beside_the_gpu_demos() {
+        the_full_board_runs_at(150).await;
+    }
+
+    /// A flap in flight is passed over, not waited for: a slower start of it would otherwise
+    /// answer after the newer one and leave the older colour on the board.
+    #[test]
+    fn a_flap_is_not_started_again_while_it_is_in_flight() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let order = wave_order();
+        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        let (first, flying) = s.pop_wave().unwrap();
+        assert_eq!(first.tile, order[0]);
+        let mut rest = Vec::new();
+        for _ in 1..BOARD_TILES {
+            let (t, _guard) = s.pop_wave().unwrap();
+            rest.push(t.tile);
+        }
+        assert_eq!(rest, order[1..]);
+        // The next frame is queued before this one runs out, and starts with the busy flap.
+        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        assert_eq!(s.pending.len(), BOARD_TILES);
+        let (next, _guard) = s.pop_wave().unwrap();
+        assert_eq!(next.tile, order[1], "the busy flap is passed over");
+        drop(flying);
+        let (again, _guard) = s.pop_wave().unwrap();
+        assert_eq!(again.tile, order[0]);
+    }
+
+    #[test]
+    fn the_other_scenes_still_step_at_most_every_200_ms() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        s.refresh(2, 1, &dark, 50);
+        s.pending.clear();
+        s.refresh(2, 1, &dark, 50);
+        assert!(s.pending.is_empty(), "stepped inside the floor");
+        s.last_advance = Instant::now() - Duration::from_millis(200);
+        let shown = render_scene_frame(1, 0);
+        s.refresh(2, 1, &shown, 50);
+        let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
+            .iter()
+            .map(|d| d.tile)
+            .collect();
+        assert!(!want.is_empty() && want.len() < BOARD_TILES);
+        assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_scene_is_refused_and_the_host_says_how_many_it_draws() {
+        let engine = SharedEngine::new(1);
+        let addr = serve_router(build_router(Arc::clone(&engine))).await;
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+        assert_eq!(reply["scenes"], 6);
+        for id in [3u64, 6, 65_535, 65_541] {
+            ws.send(WsMsg::Text(
+                serde_json::json!({"type": "scene", "scene_id": id})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        }
+        answer(&mut ws, serde_json::json!({"type": "sync", "id": 2})).await;
+        assert_eq!(engine.mode_scene_rev().1, 3, "only scene 3 was taken");
+    }
+
+    /// The records of `run` of the Remember launcher at `rate` with `slots` steps in flight and a
+    /// simulated guest that takes `CYCLE` over each, with the test's clock at each record.
+    async fn remember_records(
+        rate: u32,
+        slots: usize,
+        fail: Option<usize>,
+        run: Duration,
+    ) -> Vec<(Duration, CompletedVm)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        {
+            let cfg = Arc::get_mut(&mut cfg).expect("the test holds the only handle");
+            cfg.remember_sem = Arc::new(Semaphore::new(slots));
+            cfg.sim_remember_hold = CYCLE;
+            cfg.sim_remember_fail = fail;
+        }
+        let engine = SharedEngine::new(1);
+        engine.set_mode(StartsMode::Remember);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let start = tokio::time::Instant::now();
+        let launcher = tokio::spawn(run_launcher(engine, cfg, rate, false, tx));
+        let end = start + run;
+        let mut got = Vec::new();
+        loop {
+            tokio::select! {
+                done = rx.recv() => got.push((start.elapsed(), done.expect("the launcher stays up"))),
+                _ = tokio::time::sleep_until(end) => break,
+            }
+        }
+        launcher.abort();
+        got
+    }
+
+    /// The median Remember cycle measured on staging.
+    const CYCLE: Duration = Duration::from_millis(236);
+
+    /// Each lineage's verified steps in order: its generations follow each other one by one, a
+    /// cycle apart at least, so none ran twice at once.
+    fn steps_by_lineage(got: &[(Duration, CompletedVm)]) -> Vec<usize> {
+        (0..REMEMBER_COUNT)
+            .map(|i| {
+                let own: Vec<_> = got
+                    .iter()
+                    .filter(|(_, d)| d.rec.tile == remember_tile_index(i))
+                    .filter(|(_, d)| d.rec.flags & REC_FLAG_FAILED == 0)
+                    .collect();
+                for (n, (at, d)) in own.iter().enumerate() {
+                    assert_eq!(d.rec.gen as usize, n + 1, "lineage {i}");
+                    if n > 0 {
+                        assert!(*at - own[n - 1].0 >= CYCLE, "lineage {i} at {at:?}");
+                    }
+                }
+                own.len()
+            })
+            .collect()
+    }
+
+    async fn remember_runs_at(rate: u32, slots: usize, per_sec: f64) {
+        let secs = 10u64;
+        let got = remember_records(rate, slots, None, Duration::from_secs(secs)).await;
+        let steps = steps_by_lineage(&got);
+        let n: usize = steps.iter().sum();
+        eprintln!(
+            "Remember with {slots} slots at {rate}/s: {n} steps in {secs} s of the test's clock"
+        );
+        assert_eq!(n, got.len(), "every step verified");
+        let want = per_sec * secs as f64;
+        assert!(
+            (n as f64) >= want * 0.95 && (n as f64) <= want * 1.02,
+            "{n} of {want}"
+        );
+        let (least, most) = (steps.iter().min().unwrap(), steps.iter().max().unwrap());
+        assert!(
+            most - least <= 1,
+            "no lineage waits while another runs again: {steps:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remember_runs_every_lineage_at_once_on_a_starts_host() {
+        remember_runs_at(1_050, 36, 36.0 / 0.236).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remember_keeps_twelve_slots_busy_beside_the_gpu_demos() {
+        remember_runs_at(150, 12, 12.0 / 0.236).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_remember_lineage_waits_before_it_is_tried_again() {
+        let got = remember_records(1_050, 36, Some(0), Duration::from_secs(10)).await;
+        let tried: Vec<Duration> = got
+            .iter()
+            .filter(|(_, d)| d.rec.tile == remember_tile_index(0))
+            .map(|(at, d)| {
+                assert_ne!(d.rec.flags & REC_FLAG_FAILED, 0);
+                *at
+            })
+            .collect();
+        assert!(
+            tried.len() >= 8 && tried.len() <= 11,
+            "{} tries in 10 s",
+            tried.len()
+        );
+        for pair in tried.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_secs(1), "{pair:?}");
+        }
+        // The others keep their pace.
+        assert!(
+            got.len() - tried.len() >= 1_400,
+            "{}",
+            got.len() - tried.len()
+        );
+    }
+
+    #[test]
+    fn remember_takes_its_slots_from_the_rate_and_the_admission_slots() {
+        // The agent gives four stores of 32.
+        assert_eq!(remember_slots(150, 128), 12, "the GPU host");
+        assert_eq!(remember_slots(1_050, 128), REMEMBER_COUNT, "a Starts host");
+        assert_eq!(remember_slots(449, 128), 35);
+        assert_eq!(remember_slots(450, 128), REMEMBER_COUNT);
+        assert_eq!(remember_slots(1_050, 4), 4);
+        assert_eq!(remember_slots(1, 128), 1);
+    }
+
+    fn lineage_at(idx: usize) -> Arc<tokio::sync::Mutex<RememberLineage>> {
+        Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx,
+            tile: remember_tile_index(idx),
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chosen: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }))
+    }
+
+    async fn step_of(
+        engine: &Arc<SharedEngine>,
+        cfg: &Arc<WorkerConfig>,
+        lin: &Arc<tokio::sync::Mutex<RememberLineage>>,
+    ) -> VmRecord {
+        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        execute_remember_step(
+            engine,
+            cfg,
+            permit,
+            lin.clone().lock_owned().await,
+            1,
+            engine.vm_seq.fetch_add(1, Ordering::Relaxed),
+            engine.next_nonce(),
+            engine.next_nonce(),
+            false,
+        )
+        .await
+        .rec
+    }
+
+    /// Send `messages` over a viewer's socket and wait until the host has read them.
+    async fn viewer_sends(engine: &Arc<SharedEngine>, messages: &[serde_json::Value]) {
+        let addr = serve_router(build_router(Arc::clone(engine))).await;
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        // This viewer arrived alone, to the default board; the messages are Remember's.
+        answer(&mut ws, serde_json::json!({"type": "sync", "id": 0})).await;
+        engine.set_mode(StartsMode::Remember);
+        for m in messages {
+            ws.send(WsMsg::Text(m.to_string().into())).await.unwrap();
+        }
+        answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+    }
+
+    fn colour(tile: Option<u16>, r: u8) -> serde_json::Value {
+        let mut m = serde_json::json!({"type": "inject_color", "r": r, "g": 22, "b": 33});
+        if let Some(tile) = tile {
+            m["tile"] = tile.into();
+        }
+        m
+    }
+
+    /// The colour flag of `tile`'s lineage as the next keyframe would carry it.
+    fn says_chosen(engine: &SharedEngine, tile: u16) -> bool {
+        let st = engine.board_state.lock().unwrap();
+        let l = st.lineages.iter().find(|l| l.tile == tile).unwrap();
+        l.flags & 4 != 0
+    }
+
+    #[tokio::test]
+    async fn a_viewers_colour_stays_on_its_card_for_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let tile = remember_tile_index(2);
+        let lin = lineage_at(2);
+        viewer_sends(&engine, &[colour(Some(tile), 11)]).await;
+        tokio::time::pause();
+
+        for gen in 1..=4 {
+            let rec = step_of(&engine, &cfg, &lin).await;
+            assert_eq!((rec.gen, rec.r, rec.g, rec.b), (gen, 11, 22, 33));
+            assert!(says_chosen(&engine, tile));
+        }
+        // A step that fails leaves the card its colour.
+        lin.lock().await.sim_drop_next_set_reply = true;
+        assert_ne!(
+            step_of(&engine, &cfg, &lin).await.flags & REC_FLAG_FAILED,
+            0
+        );
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let rec = step_of(&engine, &cfg, &lin).await;
+        assert_eq!((rec.gen, rec.r), (5, 11), "59 s after the viewer chose it");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let rec = step_of(&engine, &cfg, &lin).await;
+        let auto = PALETTE[(6 + 2) % PALETTE.len()];
+        assert_eq!(
+            (rec.gen, (rec.r, rec.g, rec.b)),
+            (6, auto),
+            "back to automatic"
+        );
+        assert!(!says_chosen(&engine, tile));
+    }
+
+    #[tokio::test]
+    async fn a_newer_colour_replaces_the_one_a_card_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let tile = remember_tile_index(3);
+        let lin = lineage_at(3);
+        // Taken also while the lineage's own step holds it.
+        let held = lin.clone().lock_owned().await;
+        viewer_sends(&engine, &[colour(Some(tile), 11)]).await;
+        drop(held);
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 11);
+        viewer_sends(&engine, &[colour(Some(tile), 77)]).await;
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 77);
+        assert_eq!(step_of(&engine, &cfg, &lin).await.r, 77);
+    }
+
+    #[tokio::test]
+    async fn a_colour_for_no_card_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        engine.set_mode(StartsMode::Remember);
+        let not_a_card = (0..BOARD_TILES as u16)
+            .find(|t| (0..REMEMBER_COUNT).all(|i| remember_tile_index(i) != *t))
+            .unwrap();
+        viewer_sends(&engine, &[colour(None, 11), colour(Some(not_a_card), 11)]).await;
+        for idx in 0..REMEMBER_COUNT {
+            let rec = step_of(&engine, &cfg, &lineage_at(idx)).await;
+            assert_ne!(rec.r, 11, "card {idx} took a colour sent to no card");
+            assert!(!says_chosen(&engine, remember_tile_index(idx)));
+        }
+    }
+
+    #[test]
+    fn a_flood_of_dabs_neither_grows_full_boards_queue_nor_stops_its_wave() {
+        let board = vec![0u8; BOARD_TILES * 4];
+        let mut show = ShowSessionState::new();
+        let dabs = |n: usize| {
+            (0..n).map(|i| TileTarget {
+                tile: (i % BOARD_TILES) as u16,
+                r: 1,
+                g: 2,
+                b: 3,
+                glyph: 32,
+            })
+        };
+        // 100 ticks of the 53 starts of 1,050/s, with 10,000 dabs before each.
+        let (mut dabbed, mut waved) = (0, 0);
+        for _ in 0..100 {
+            show.refresh(1, FULL_BOARD_SCENE, &board, 53);
+            show.dab(dabs(10_000));
+            assert!(
+                show.queued() <= SHOW_PENDING_CAP + BOARD_TILES,
+                "{} flaps queued",
+                show.queued()
+            );
+            for _ in 0..53 {
+                let (target, flying) = show.pop_wave().expect("a next flap");
+                drop(flying);
+                if (target.r, target.g, target.b) == (1, 2, 3) {
+                    dabbed += 1;
+                } else {
+                    waved += 1;
+                }
+            }
+        }
+        assert!(show.show_step >= 2, "the wave stood at {}", show.show_step);
+        assert!(waved >= 2_600 && dabbed >= 2_600, "{waved} {dabbed}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remember_step_that_panics_waits_before_its_lineage_runs_again() {
+        let mut queue = RememberQueue::new();
+        let now = tokio::time::Instant::now;
+        let mut turns = Vec::new();
+        for _ in 0..REMEMBER_COUNT {
+            turns.push(queue.next(now()).await.expect("an idle lineage"));
+        }
+        let turn = turns.pop().unwrap();
+        let idx = turn.idx;
+        let step = tokio::spawn(async move {
+            let _turn = turn;
+            panic!("a step that panics");
+        });
+        assert!(step.await.unwrap_err().is_panic());
+        let soon = now() + REMEMBER_RETRY_AFTER / 2;
+        assert!(queue.next(soon).await.is_none(), "tried again at once");
+        let later = now() + REMEMBER_RETRY_AFTER;
+        assert_eq!(queue.next(later).await.expect("it runs again").idx, idx);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_who_arrives_alone_finds_no_card_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        let tile = remember_tile_index(2);
+        let first = engine.join(0);
+        engine.hold_remember_color(tile, (11, 22, 33));
+        assert_eq!(step_of(&engine, &cfg, &lineage_at(2)).await.r, 11);
+        let second = engine.join(0);
+        assert_eq!(engine.held_remember_color(2), Some((11, 22, 33)));
+        assert!(says_chosen(&engine, tile), "somebody was watching");
+        drop(first);
+        drop(second);
+        let _alone = engine.join(0);
+        assert_eq!(engine.held_remember_color(2), None);
+        assert!(!says_chosen(&engine, tile));
+    }
+
+    #[test]
+    fn one_flap_dabbed_over_and_over_leaves_room_for_the_others() {
+        let dab = |tile: u16, r: u8| TileTarget {
+            tile,
+            r,
+            g: 2,
+            b: 3,
+            glyph: 32,
+        };
+        let mut show = ShowSessionState::new();
+        show.dab((0..=BOARD_TILES).map(|i| dab(7, (i % 251) as u8)));
+        show.dab([dab(8, 9)]);
+        let mut got = Vec::new();
+        while let Some((target, flying)) = show.pop_wave() {
+            drop(flying);
+            got.push((target.tile, target.r));
+        }
+        assert_eq!(got, [(7, (BOARD_TILES % 251) as u8), (8, 9)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_in_flight_over_a_board_reset_does_not_mark_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let mut cfg = test_cfg(
+            dir.path(),
+            Some(dir.path().join("unused.sock")),
+            4,
+            3_600_000,
+        );
+        Arc::get_mut(&mut cfg).unwrap().sim_remember_hold = Duration::from_secs(1);
+        let tile = remember_tile_index(2);
+        let lin = lineage_at(2);
+        engine.hold_remember_color(tile, (11, 22, 33));
+        let step = tokio::spawn({
+            let (engine, cfg, lin) = (Arc::clone(&engine), Arc::clone(&cfg), Arc::clone(&lin));
+            async move { step_of(&engine, &cfg, &lin).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _alone = engine.join(0);
+        let rec = step.await.unwrap();
+        assert_eq!(rec.r, 11, "the step began with the colour");
+        assert!(!says_chosen(&engine, tile), "no card holds a colour");
+        step_of(&engine, &cfg, &lin).await;
+        assert!(!says_chosen(&engine, tile));
     }
 }

@@ -100,6 +100,7 @@ use super::Handle;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use fleet_core::event::ScaleInstance;
+use fleet_core::state::StartsStep;
 use fleet_core::Event;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -828,6 +829,8 @@ pub async fn run_from(
     let mut reported = false;
     // What the state was last told of a shortage of the Starts host.
     let mut told_shortage: Option<Vec<String>> = None;
+    // None until this launcher has said anything: a stored record it did not make is replaced.
+    let mut told_boot: Option<(Option<StartsStep>, Option<String>)> = None;
     // Every host whose agent said hello in this process, with when a list last named it (or
     // the hello, if later): kept while lists name it, so one hello is enough, and dropped once
     // no list has named it for the agent deadline (hellos of other groups' hosts included).
@@ -1361,6 +1364,32 @@ pub async fn run_from(
                     })
                     .await;
                 told_shortage = now_short;
+            }
+            // How far EC2 has got with it, for the page to say while the GPU hosts stand in.
+            // Whatever else went wrong: a host that is gone must not be timed on. Only a
+            // region that was not listed leaves it unknown.
+            let host_in = |state: &str| {
+                let mut hosts = listed.iter().flatten().flatten();
+                hosts.find(|h| h.state == state).map(|h| h.id.clone())
+            };
+            let boot = if want == 0 {
+                Some((None, None))
+            } else if let Some(id) = host_in("running") {
+                Some((Some(StartsStep::Booted), Some(id)))
+            } else if let Some(id) = host_in("pending").or_else(|| recent.keys().next().cloned()) {
+                Some((Some(StartsStep::InstancePending), Some(id)))
+            } else {
+                listed.iter().all(Option::is_some).then_some((None, None))
+            };
+            if boot.is_some() && boot != told_boot {
+                let (step, instance) = boot.clone().unwrap_or_default();
+                let event = Event::StartsBoot {
+                    at: 0,
+                    step,
+                    instance,
+                };
+                handle.send(event).await;
+                told_boot = boot;
             }
         }
         if !errors.is_empty() {
@@ -4208,6 +4237,8 @@ mod tests {
         hello_failures: HelloListingFailures,
         /// The codes of each `Event::StartsShortage` the group sent.
         shortages: Arc<Mutex<Vec<Vec<String>>>>,
+        /// The step of each `Event::StartsBoot` the group sent.
+        boots: Arc<Mutex<Vec<Option<StartsStep>>>>,
         logs: Logs,
         _guard: tracing::subscriber::DefaultGuard,
         start: Instant,
@@ -4248,14 +4279,16 @@ mod tests {
             let (cmds, mut rx) = tokio::sync::mpsc::channel(64);
             let shortages: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
             let told = shortages.clone();
+            let boots: Arc<Mutex<Vec<Option<StartsStep>>>> = Arc::default();
+            let told_boots = boots.clone();
             tokio::spawn(async move {
                 while let Some(cmd) = rx.recv().await {
-                    if let super::super::Cmd::Apply {
-                        event: Event::StartsShortage { codes, .. },
-                        ..
-                    } = cmd
-                    {
-                        told.lock().unwrap().push(codes);
+                    if let super::super::Cmd::Apply { event, .. } = cmd {
+                        match event {
+                            Event::StartsShortage { codes, .. } => told.lock().unwrap().push(codes),
+                            Event::StartsBoot { step, .. } => told_boots.lock().unwrap().push(step),
+                            _ => {}
+                        }
                     }
                 }
             });
@@ -4266,6 +4299,7 @@ mod tests {
                 ec2_layout: watch::channel(None).1,
                 broadcast_layout: watch::channel(None).1,
                 minecraft_status: Default::default(),
+                machines: Default::default(),
             };
             let cfg = HostConfig {
                 class: HostClass::Gpu,
@@ -4299,6 +4333,7 @@ mod tests {
                 hellos,
                 hello_failures,
                 shortages,
+                boots,
                 logs,
                 _guard: guard,
                 start,
@@ -4360,6 +4395,84 @@ mod tests {
             c.on_demand_max = cap;
             c.agent_deadline = None;
         })
+    }
+
+    /// The Starts group says how far EC2 has got with its host, once per step: asked for,
+    /// running, and none once the fleet sleeps. The GPU group says nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_starts_group_says_how_far_ec2_has_got_with_its_host() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        assert_eq!(
+            *r.boots.lock().unwrap(),
+            [Some(StartsStep::InstancePending)]
+        );
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        r._power.send("asleep".into()).unwrap();
+        r.until(200).await;
+        assert_eq!(
+            *r.boots.lock().unwrap(),
+            [
+                Some(StartsStep::InstancePending),
+                Some(StartsStep::Booted),
+                None
+            ]
+        );
+
+        let gpu = DeadlineRun::start(Arc::new(FakeHosts::default()), "awake");
+        gpu.until(30).await;
+        assert!(gpu.boots.lock().unwrap().is_empty());
+    }
+
+    /// The Starts host goes and EC2 gives no other: the boot is over, so a later one is not
+    /// timed from it, though the pass has errors to report.
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_starts_host_ends_the_boot_though_no_other_can_be_launched() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        *fake.fail_launch.lock().unwrap() = Some("no rate for this type".into());
+        fake.hosts.lock().unwrap().get_mut("r").unwrap().clear();
+        r.until(200).await;
+        assert_eq!(r.boots.lock().unwrap().last(), Some(&None));
+    }
+
+    /// Another instance in the host's place is told, though it is as far along as the last.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_starts_host_is_told_as_a_new_one() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake.clone(), "awake", &["r"], true, |c| {
+            c.class = HostClass::Starts;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.state = "running".into();
+        }
+        r.until(90).await;
+        let before = r.boots.lock().unwrap().len();
+        for h in fake.hosts.lock().unwrap().get_mut("r").unwrap() {
+            h.id = "i-another".into();
+        }
+        r.until(150).await;
+        assert_eq!(
+            r.boots.lock().unwrap()[before..],
+            [Some(StartsStep::Booted)]
+        );
     }
 
     fn counts(v: &[(&str, usize)]) -> BTreeMap<String, usize> {

@@ -2,13 +2,14 @@
 // pixel comes from the small seeded generators below, in the pixel style block games share. None
 // is copied, traced or converted from the game or from a texture pack, and there is no image file.
 //
-// A layer is one texture. MATERIAL_FACES names the layers of every material the tile can send
+// A layer is one texture. BLOCK_FACES names the layers of every block the tile can send
 // (its top, its sides, its underside) and the shape it is drawn as; app/_wall/minecraft-gl.ts puts
 // the layers in one texture array with the smaller copies `textureLevels` makes of them.
 
-import { MATERIAL_COLORS, MATERIALS } from "./minecraft.ts";
+import { BLOCKS, MATERIAL_COLORS, MATERIALS } from "./minecraft.ts";
 
 export type Material = (typeof MATERIALS)[number];
+export type Block = (typeof BLOCKS)[number];
 
 /** Pixels along a texture's side. */
 export const TEX = 16;
@@ -118,6 +119,9 @@ const DIRT = shadesOf([134, 96, 67], 0.2);
 const GRASS: readonly Rgb[] = [[106, 159, 62], [96, 147, 55], [116, 170, 70], [84, 133, 48], [127, 181, 80]];
 const LEAF: readonly Rgb[] = [[66, 120, 38], [54, 102, 31], [79, 137, 47], [43, 84, 25], [93, 152, 58]];
 const BARK: readonly Rgb[] = [[104, 80, 48], [88, 67, 40], [119, 93, 57], [72, 54, 32]];
+const BIRCH_LEAF: readonly Rgb[] = [[112, 146, 66], [98, 130, 56], [126, 162, 78], [80, 108, 44], [142, 178, 92]];
+const SPRUCE_LEAF: readonly Rgb[] = [[52, 86, 58], [43, 73, 49], [62, 99, 67], [34, 59, 40], [73, 112, 78]];
+const SPRUCE_BARK: readonly Rgb[] = [[68, 46, 28], [57, 38, 23], [80, 55, 34], [44, 29, 17]];
 const PALE: Rgb = [178, 143, 88];
 const SAND: Rgb = [220, 208, 160];
 const SKIN: Rgb = [226, 180, 144];
@@ -137,8 +141,7 @@ function fringed(t: Tile, shades: readonly Rgb[], min: number, max: number): voi
   }
 }
 
-function planks(t: Tile): void {
-  const base: Rgb = [176, 140, 86];
+function planks(t: Tile, base: Rgb): void {
   const joints = [3, 11, 6, 14];
   t.each((x, y) => {
     const board = y >> 2;
@@ -152,6 +155,66 @@ function planks(t: Tile): void {
     const x = Math.floor(t.r() * TEX);
     for (let i = 0; i < 3 + t.r() * 4; i++) if ((x + i) % TEX !== joints[y >> 2]) t.set(x + i, y, base, 0.86);
   }
+}
+
+const OAK: Rgb = [176, 140, 86];
+const BIRCH: Rgb = [212, 196, 140];
+const SPRUCE: Rgb = [118, 86, 52];
+
+/** Bark in upright strips of `shades`, the last the darkest. */
+function bark(t: Tile, shades: readonly Rgb[]): void {
+  for (let x = 0; x < TEX; x++) {
+    let c = shades[x % 4 === 3 ? 3 : Math.floor(t.r() * 3)]!;
+    for (let y = 0; y < TEX; y++) {
+      if (t.r() < 0.18) c = shades[Math.floor(t.r() * 4)]!;
+      t.set(x, y, c, 0.95 + t.r() * 0.1);
+    }
+  }
+}
+
+/** A trunk cut across: rings of `pale` inside its bark. */
+function rings(t: Tile, shades: readonly Rgb[], pale: Rgb): void {
+  t.each((x, y) => {
+    const ring = Math.max(Math.abs(x - 7.5), Math.abs(y - 7.5)) + 0.5;
+    if (ring > 7) t.set(x, y, shades[Math.floor(t.r() * 3)]!);
+    else t.set(x, y, pale, (Math.round(ring) % 2 === 0 ? 0.82 : 1.02) * (0.95 + t.r() * 0.1));
+  });
+}
+
+function foliage(t: Tile, shades: readonly Rgb[]): void {
+  t.each((x, y) => {
+    if (t.r() < 0.2) return t.set(x, y, shades[3]!, 0.8, 0);
+    t.set(x, y, shades[Math.floor(t.r() ** 1.2 * shades.length)]!);
+  });
+}
+
+/** Dark boards in a frame, for what a carpenter makes. */
+function boxed(t: Tile, base: Rgb): void {
+  planks(t, base);
+  t.each((x, y) => {
+    if (x === 0 || y === 0 || x === 15 || y === 15) t.set(x, y, base, 0.55 + t.r() * 0.08);
+  });
+}
+
+/** Squared stones with a face: the furnace's body. */
+function masonry(t: Tile): void {
+  t.each((x, y) => t.set(x, y, [118, 118, 120], (y === 0 || x === 0 ? 1.14 : y === 15 || x === 15 ? 0.72 : 1) * (0.93 + t.r() * 0.12)));
+}
+
+/** One half of a door in its place: a leaf of three boards with two bands across, and a window in the upper half. */
+function doorHalf(t: Tile, upper: boolean): void {
+  t.each((x, y) => {
+    if (x < 1 || x > 14) return;
+    const edge = x === 1 || x === 14 || (upper ? y === 0 : y === 15);
+    const seam = x === 5 || x === 10;
+    const band = upper ? y === 13 : y === 3 || y === 11;
+    t.set(x, y, [150, 112, 66], (edge ? 0.62 : seam ? 0.74 : band ? 0.84 : 1) * (0.95 + t.r() * 0.08));
+    if (upper && y > 2 && y < 9 && x > 2 && x < 13) {
+      const bar = x === 7 || x === 8 || y === 5 || y === 6;
+      if (!bar) t.set(x, y, [150, 112, 66], 1, 0);
+    }
+  });
+  if (!upper) for (const y of [1, 2]) t.set(12, y, [60, 58, 60]);
 }
 
 /** Woven cloth of colour `c`: soft tufts, no hard edge, so a wall of it reads as blocks only by its own grain. */
@@ -251,30 +314,13 @@ const DRAW: Record<string, (t: Tile) => void> = {
       for (let i = 0; i < 3 + t.r() * 4; i++) t.set(x + i, y - i, [214, 232, 255]);
     }
   },
-  log_side: (t) => {
-    for (let x = 0; x < TEX; x++) {
-      let c = BARK[x % 4 === 3 ? 3 : Math.floor(t.r() * 3)]!;
-      for (let y = 0; y < TEX; y++) {
-        if (t.r() < 0.18) c = BARK[Math.floor(t.r() * 4)]!;
-        t.set(x, y, c, 0.95 + t.r() * 0.1);
-      }
-    }
-  },
-  log_end: (t) =>
-    t.each((x, y) => {
-      const ring = Math.max(Math.abs(x - 7.5), Math.abs(y - 7.5)) + 0.5;
-      if (ring > 7) t.set(x, y, BARK[Math.floor(t.r() * 3)]!);
-      else t.set(x, y, PALE, (Math.round(ring) % 2 === 0 ? 0.82 : 1.02) * (0.95 + t.r() * 0.1));
-    }),
-  leaves: (t) =>
-    t.each((x, y) => {
-      if (t.r() < 0.2) return t.set(x, y, LEAF[3]!, 0.8, 0);
-      t.set(x, y, LEAF[Math.floor(t.r() ** 1.2 * LEAF.length)]!);
-    }),
+  log_side: (t) => bark(t, BARK),
+  log_end: (t) => rings(t, BARK, PALE),
+  leaves: (t) => foliage(t, LEAF),
   lava: (t) => t.speckle([[214, 92, 22], [222, 110, 28], [204, 78, 18]]).blobs(12, [240, 158, 44]).blobs(6, [252, 206, 88]).streaks(5, [170, 52, 14], 2, 5),
   clay: (t) => t.speckle(shadesOf([160, 166, 180], 0.035)).streaks(5, [150, 156, 171], 2, 5),
   tall_grass: (t) => blades(t, 9, [GRASS[0]!, GRASS[1]!, GRASS[2]!], 14, null),
-  planks,
+  planks: (t) => planks(t, OAK),
   brick: (t) =>
     t.each((x, y) => {
       const row = y >> 2;
@@ -315,6 +361,82 @@ const DRAW: Record<string, (t: Tile) => void> = {
   farmland: (t) => t.each((x, y) => t.set(x, y, [104, 72, 46], (x % 4 === 0 ? 0.66 : x % 4 === 2 ? 1.1 : 0.92) * (0.93 + t.r() * 0.14))),
   cobblestone: (t) => t.stones(11, [[132, 132, 134], [116, 116, 118], [146, 146, 147], [124, 124, 126]], [78, 78, 81]),
   ...Object.fromEntries(DYES.map((d) => [`wool_${d}`, (t: Tile) => wool(t, hex(MATERIAL_COLORS[MATERIALS.indexOf(d)]!))])),
+  birch_side: (t) => {
+    t.speckle([[222, 220, 212], [212, 210, 201], [230, 229, 223], [200, 198, 188]], 1.3);
+    for (let k = 0; k < 8; k++) {
+      const x = Math.floor(t.r() * TEX);
+      const y = (k * 2 + Math.floor(t.r() * 2)) % TEX;
+      for (let i = 0; i < 2 + t.r() * 4; i++) t.set(x + i, y, [58, 54, 50], 0.9 + t.r() * 0.3);
+    }
+  },
+  birch_end: (t) => rings(t, [[222, 220, 212], [206, 204, 194], [230, 229, 223]], BIRCH),
+  birch_leaves: (t) => foliage(t, BIRCH_LEAF),
+  birch_planks: (t) => planks(t, BIRCH),
+  spruce_side: (t) => bark(t, SPRUCE_BARK),
+  spruce_end: (t) => rings(t, SPRUCE_BARK, [140, 106, 66]),
+  spruce_leaves: (t) => foliage(t, SPRUCE_LEAF),
+  spruce_planks: (t) => planks(t, SPRUCE),
+  stone_bricks: (t) =>
+    t.each((x, y) => {
+      const row = y >> 3;
+      const across = (x + row * 8) % 16;
+      if ((y & 7) === 7 || across === 15) return t.set(x, y, [84, 84, 87], 0.94 + t.r() * 0.1);
+      const lit = (y & 7) === 0 || across === 0 ? 1.12 : (y & 7) === 6 || across === 14 ? 0.86 : 1;
+      t.set(x, y, [126, 126, 128], lit * (0.95 + t.r() * 0.09));
+    }),
+  bookshelf: (t) => {
+    planks(t, OAK);
+    const spines: readonly Rgb[] = [[148, 52, 44], [54, 88, 140], [66, 112, 62], [170, 134, 60], [104, 64, 116], [70, 60, 56]];
+    for (const top of [2, 9]) {
+      let x = 1;
+      while (x < 15) {
+        const wide = 1 + Math.floor(t.r() * 2);
+        const c = spines[Math.floor(t.r() * spines.length)]!;
+        const low = t.r() < 0.3 ? 1 : 0;
+        for (let i = 0; i < wide && x < 15; i++, x++) for (let y = 0; y < 5; y++) t.set(x, top + y, y < low ? [40, 30, 22] : c, y === low + 1 ? 1.35 : i === 0 ? 1.08 : 0.86);
+      }
+    }
+  },
+  workbench_top: (t) => {
+    boxed(t, [168, 122, 74]);
+    for (const k of [5, 10]) for (let i = 1; i < 15; i++) for (const [x, y] of [[k, i], [i, k]] as const) t.set(x, y, [104, 70, 40]);
+  },
+  workbench_side: (t) => {
+    boxed(t, [150, 108, 64]);
+    // a saw and a hammer hung on it
+    for (let i = 0; i < 6; i++) for (let w = 0; w < 2; w++) t.set(3 + w, 4 + i, i < 2 ? [92, 60, 36] : [196, 198, 200], w === 0 ? 1 : 0.8);
+    for (let i = 0; i < 7; i++) t.set(11, 5 + i, [92, 60, 36]);
+    for (let i = 0; i < 4; i++) for (let w = 0; w < 2; w++) t.set(9 + i, 4 + w, [150, 152, 156], w === 0 ? 1.1 : 0.8);
+  },
+  furnace_top: (t) => masonry(t),
+  furnace_side: (t) => {
+    masonry(t);
+    for (let y = 8; y < 14; y++) for (let x = 4; x < 12; x++) t.set(x, y, y > 11 && t.r() < 0.7 ? [232, 128, 40] : [34, 32, 34]);
+    for (let x = 4; x < 12; x++) for (const y of [3, 5]) t.set(x, y, [52, 52, 55]);
+  },
+  chest_top: (t) => boxed(t, [170, 118, 52]),
+  chest_side: (t) => {
+    boxed(t, [170, 118, 52]);
+    for (let x = 0; x < TEX; x++) t.set(x, 6, [72, 48, 26]);
+    for (let y = 5; y < 9; y++) for (const x of [7, 8]) t.set(x, y, [206, 208, 210], y === 8 ? 0.7 : 1);
+  },
+  fence: (t) =>
+    t.each((x, y) => {
+      const post = x > 5 && x < 10;
+      const rail = (y > 1 && y < 5) || (y > 7 && y < 11);
+      if (post || rail) t.set(x, y, OAK, (post ? (x === 6 ? 1.05 : x === 9 ? 0.72 : 0.92) : y === 4 || y === 10 ? 0.66 : 0.9) * (0.95 + t.r() * 0.08));
+    }),
+  door_top: (t) => doorHalf(t, true),
+  door_bottom: (t) => doorHalf(t, false),
+  pane: (t) =>
+    t.each((x, y) => {
+      if (y === 0 || y === 15 || x === 7 || x === 8) t.set(x, y, [198, 222, 228], x === 8 || y === 15 ? 0.82 : 1);
+      else if (x + y === 9 || x + y === 11 || x + y === 25) t.set(x, y, [232, 246, 250]);
+    }),
+  torch: (t) => {
+    for (let y = 6; y < TEX; y++) for (const x of [7, 8]) t.set(x, y, y < 8 ? (y === 6 ? [255, 244, 180] : [252, 186, 70]) : [128, 94, 54], x === 8 && y > 7 ? 0.78 : 1);
+    for (const [x, y] of [[7, 5], [6, 7], [9, 7]] as const) t.set(x, y, [250, 170, 60]);
+  },
   // Figures: three layers a part (front, side and back, top and bottom), in FIGURE_PARTS' order.
   plain_front: (t) => t.each((x, y) => t.set(x, y, [255, 255, 255], 1, TINT)),
   plain_side: (t) => t.each((x, y) => t.set(x, y, [255, 255, 255], 1, TINT)),
@@ -350,18 +472,20 @@ export function layer(name: string): number {
 /** How bright a layer is by itself (0 to 1): lava and lamps light their own faces. */
 const GLOWS: Readonly<Record<string, number>> = { lava: 0.85, glow: 0.8 };
 /** Layers with holes: drawn or not pixel by pixel. */
-const HOLED = new Set(["leaves", "tall_grass", "flower_red", "flower_yellow", "flower_blue", "crop", "glass"]);
+export const HOLED_LAYERS = ["leaves", "birch_leaves", "spruce_leaves", "tall_grass", "flower_red", "flower_yellow", "flower_blue", "crop", "glass", "fence", "door_top", "door_bottom", "pane", "torch"] as const;
+const HOLED = new Set<string>(HOLED_LAYERS);
 
 /** The parts of a figure, in the order of their layers: each has a front, a side and a top. */
 export const FIGURE_PARTS = ["plain", "head", "body", "arm", "leg"] as const;
 export const FIGURE_LAYER = layer("plain_front");
 
 /**
- * How a material is drawn. `cube` hides what is behind it; `log` is a cube that may be left out
+ * How a block is drawn. `cube` hides what is behind it; `log` is a cube that may be left out
  * near the camera, so what it stands on is drawn too; `leaves` and `glass` have holes; `cross` is
- * two crossed cut-outs standing on the block below; `water` is a surface that shows its bed.
+ * two crossed cut-outs standing on the block below; `panel` is one thin sheet upright through the
+ * middle of its block, along the blocks it joins; `water` is a surface that shows its bed.
  */
-export type Shape = "cube" | "log" | "leaves" | "glass" | "cross" | "water";
+export type Shape = "cube" | "log" | "leaves" | "glass" | "cross" | "panel" | "water";
 
 export interface FaceLayers {
   shape: Shape;
@@ -376,8 +500,8 @@ const all = (name: string, shape: Shape = "cube"): FaceLayers => ({ shape, top: 
 const cross = (...kinds: string[]): FaceLayers => ({ ...all(kinds[0]!, "cross"), kinds });
 const wools = Object.fromEntries(DYES.map((d) => [d, all(`wool_${d}`)])) as Record<Material, FaceLayers>;
 
-/** Every material's faces: a material added to `MATERIALS` without them does not type-check. */
-export const MATERIAL_FACES: Record<Material, FaceLayers> = {
+/** Every block's faces: one added to `BLOCKS` without them does not type-check. A panel's `top` is for the upper of two, its `side` for the rest. */
+export const BLOCK_FACES: Record<Block, FaceLayers> = {
   ...wools,
   unknown: all("unknown"),
   water: all("water", "water"),
@@ -412,6 +536,21 @@ export const MATERIAL_FACES: Record<Material, FaceLayers> = {
   mushroom: { shape: "cube", top: "podzol_top", side: "podzol_side", bottom: "dirt" },
   farmland: { shape: "cube", top: "farmland", side: "dirt", bottom: "dirt" },
   cobblestone: all("cobblestone"),
+  birch_log: { shape: "log", top: "birch_end", side: "birch_side", bottom: "birch_end" },
+  spruce_log: { shape: "log", top: "spruce_end", side: "spruce_side", bottom: "spruce_end" },
+  birch_leaves: all("birch_leaves", "leaves"),
+  spruce_leaves: all("spruce_leaves", "leaves"),
+  birch_planks: all("birch_planks"),
+  spruce_planks: all("spruce_planks"),
+  stone_bricks: all("stone_bricks"),
+  bookshelf: { shape: "cube", top: "planks", side: "bookshelf", bottom: "planks" },
+  workbench: { shape: "cube", top: "workbench_top", side: "workbench_side", bottom: "planks" },
+  furnace: { shape: "cube", top: "furnace_top", side: "furnace_side", bottom: "furnace_top" },
+  chest: { shape: "cube", top: "chest_top", side: "chest_side", bottom: "chest_top" },
+  fence: all("fence", "panel"),
+  door: { shape: "panel", top: "door_top", side: "door_bottom", bottom: "door_bottom" },
+  pane: all("pane", "panel"),
+  torch: cross("torch"),
 };
 
 const toLinear = Array.from({ length: 256 }, (_, v) => (v / 255) ** 2.2);

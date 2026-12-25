@@ -9,6 +9,7 @@ import { placeReadout, potatoColour, potatoView, slotsLayout, makingFits, type B
 import { WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { MachineLine } from "./Machine.tsx";
 import { PageCaption } from "./Landing.tsx";
 import { ChartCard, CpuSlots, DensityCard, LadderBars } from "./PotatoCards.tsx";
 import { WakeCard } from "./Overlays.tsx";
@@ -195,6 +196,7 @@ export function Potato({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
           <ActionButton b={view.faster} name="faster" onClick={() => void client.act("potato_faster")} />
         </div>
       </header>
+      <MachineLine client={client} mode="potato" />
       {view.banner ? (
         <p className="potato-banner" role="status" data-testid="potato-banner">
           {view.banner}

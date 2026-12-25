@@ -12,6 +12,72 @@ pub struct TileDelta {
     pub glyph: u8,
 }
 
+/// The scene in which every flap changes at every step.
+pub const FULL_BOARD_SCENE: u16 = 5;
+/// Scene ids this host draws are `0..SCENE_COUNT`.
+pub const SCENE_COUNT: u16 = 6;
+
+/// The Full board's colours, one every 128 units of phase, all light enough for dark ink.
+const WAVE_STOPS: [[i32; 3]; 8] = [
+    [60, 195, 190],
+    [85, 178, 235],
+    [140, 158, 245],
+    [195, 145, 230],
+    [232, 138, 182],
+    [242, 148, 120],
+    [228, 176, 82],
+    [152, 192, 106],
+];
+/// Its glyphs, by band. Even and odd steps use two sets with nothing in common.
+const WAVE_GLYPHS: [&[u8; 8]; 2] = [b"-=+*#*+=", b"~:x%@%x:"];
+
+/// A sine in integers, so that the page draws the same picture: 1024 units to a turn and to the
+/// amplitude.
+fn wave(phase: i32) -> i32 {
+    let p = phase & 1023;
+    let half = p & 511;
+    let v = (half * (512 - half)) >> 6;
+    if p < 512 {
+        v
+    } else {
+        -v
+    }
+}
+
+/// Diagonal bands of colour travelling right and down, bent by two crossing waves and lit by a
+/// third. The bands move 72 units a step and the two waves shift them by less than 45, so a
+/// flap's colour never stands still.
+fn render_full_board(buf: &mut [u8], step: u32) {
+    // 2^32 is a multiple of a turn, so wrapping does not jump.
+    let t = (step & 1023) as i32;
+    for y in 0..i32::from(BOARD_ROWS) {
+        for x in 0..i32::from(BOARD_COLS) {
+            let phase = x * 32 + y * 16 - t * 72
+                + ((wave(x * 23 - y * 41 + t * 37) * 80) >> 10)
+                + ((wave(x * 9 + y * 47 - t * 53) * 50) >> 10);
+            let p = phase & 1023;
+            let (from, to) = (
+                WAVE_STOPS[(p >> 7) as usize],
+                WAVE_STOPS[(((p >> 7) + 1) & 7) as usize],
+            );
+            let light = 230 + ((wave(x * 29 - y * 31 - t * 29) * 26) >> 10);
+            let mix = |c: usize| {
+                let v = from[c] + (((to[c] - from[c]) * (p & 127)) >> 7);
+                ((v * light) >> 8) as u8
+            };
+            let glyph = WAVE_GLYPHS[(step & 1) as usize][(p >> 7) as usize];
+            set_cell(buf, x, y, mix(0), mix(1), mix(2), glyph);
+        }
+    }
+}
+
+/// Every flap, in the order the Full board's wave crosses the board.
+pub fn wave_order() -> Vec<u16> {
+    let mut order: Vec<u16> = (0..BOARD_TILES as u16).collect();
+    order.sort_by_key(|t| 2 * (t % BOARD_COLS) + t / BOARD_COLS);
+    order
+}
+
 pub const REMEMBER_COLS: usize = 6;
 pub const REMEMBER_ROWS: usize = 6;
 pub const REMEMBER_COUNT: usize = REMEMBER_COLS * REMEMBER_ROWS;
@@ -136,6 +202,7 @@ struct Burst {
 pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
     let mut buf = vec![0u8; BOARD_TILES * 4];
     match scene_id {
+        FULL_BOARD_SCENE => render_full_board(&mut buf, step),
         0 => {
             // Solari Train Departures board (dark physical split-flap cards, aligned columns)
             fill_board(&mut buf, 18, 20, 25, b' ');
@@ -455,4 +522,91 @@ pub fn diff_board_frames(prev: &[u8], next: &[u8]) -> Vec<TileDelta> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: &[u8]) -> f64 {
+        let lin = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+
+    #[test]
+    fn every_flap_of_the_full_board_changes_at_every_step() {
+        for step in 0..1100 {
+            let a = render_scene_frame(FULL_BOARD_SCENE, step);
+            let b = render_scene_frame(FULL_BOARD_SCENE, step + 1);
+            assert_eq!(diff_board_frames(&a, &b).len(), BOARD_TILES, "step {step}");
+            for tile in 0..BOARD_TILES {
+                let o = tile * 4;
+                assert_ne!(a[o..o + 3], b[o..o + 3], "colour, step {step} tile {tile}");
+                assert_ne!(a[o + 3], b[o + 3], "glyph, step {step} tile {tile}");
+            }
+        }
+    }
+
+    /// Under a tenth of relative luminance per step is no flash by WCAG's definition, and a face
+    /// that stays above 0.1791 keeps dark ink, so the glyph never turns light and back.
+    #[test]
+    fn the_full_board_never_flashes_and_neighbours_differ_little() {
+        for step in 0..1100 {
+            let a = render_scene_frame(FULL_BOARD_SCENE, step);
+            let b = render_scene_frame(FULL_BOARD_SCENE, step + 1);
+            for tile in 0..BOARD_TILES {
+                let o = tile * 4;
+                let (was, now) = (luminance(&a[o..]), luminance(&b[o..]));
+                assert!(
+                    (was - now).abs() < 0.1,
+                    "step {step} tile {tile}: {was} {now}"
+                );
+                assert!(was > 0.1791, "step {step} tile {tile}: {was}");
+                let cols = usize::from(BOARD_COLS);
+                for n in [
+                    (tile % cols + 1 < cols).then_some(tile + 1),
+                    (tile + cols < BOARD_TILES).then_some(tile + cols),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for c in 0..3 {
+                        let d = a[o + c].abs_diff(a[n * 4 + c]);
+                        assert!(d <= 70, "step {step} tiles {tile} and {n}: {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same number is in fleet/web/core/test/starts-full.test.ts, over the same frames.
+    #[test]
+    fn the_full_board_is_the_pages_full_board() {
+        let mut h = 0x811c_9dc5u32;
+        for step in (0..200).chain([1023, 1024, u32::MAX]) {
+            for byte in render_scene_frame(FULL_BOARD_SCENE, step) {
+                h = (h ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+        }
+        assert_eq!(h, FULL_BOARD_DIGEST);
+    }
+
+    const FULL_BOARD_DIGEST: u32 = 2_479_421_670;
+
+    #[test]
+    fn the_wave_order_is_every_flap_once_along_the_wave() {
+        let order = wave_order();
+        let mut seen = order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..BOARD_TILES as u16).collect::<Vec<_>>());
+        let along = |t: u16| 2 * (t % BOARD_COLS) + t / BOARD_COLS;
+        assert!(order.windows(2).all(|w| along(w[0]) <= along(w[1])));
+    }
 }

@@ -518,6 +518,22 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             });
             None
         }
+        Event::StartsBoot { step, instance, .. } => {
+            let mut hosts = state.fleet.starts_hosts.values();
+            let serving = hosts
+                .any(|h| h.starts_url.is_some() && instance.as_ref().is_none_or(|i| *i == h.name));
+            let served = instance.is_some() && *instance == state.fleet.starts_served;
+            match step {
+                // The launcher still sees it running once it serves: that boot is over. What it
+                // read before the host went can arrive after it.
+                Some(step) if !serving && !served => {
+                    starts_boot(&mut state.fleet, instance.as_deref(), *step, at)
+                }
+                Some(_) => {}
+                None => state.fleet.starts_boot = None,
+            }
+            None
+        }
         Event::ScaleInstances { instances, .. } => {
             let p = &mut state.fleet.power;
             if wake_open(p) {
@@ -635,6 +651,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                                 .fleet
                                 .starts_hosts
                                 .insert(host.clone(), Host::new(host, arch, Vec::new(), 0, at));
+                            let step = StartsStep::AgentConnected;
+                            starts_boot(&mut state.fleet, Some(host), step, at);
                             return None;
                         }
                         state.fleet.starts_hosts.remove(host);
@@ -739,8 +757,19 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     ipv6,
                     ipv4,
                     v4_port,
+                    rate,
                 } => {
+                    if state.fleet.starts_hosts.contains_key(host) {
+                        state.fleet.starts_served = Some(host.to_string());
+                        if starts_boot_is_of(&state.fleet, host) {
+                            state.fleet.starts_boot = None;
+                        }
+                        if rate.is_some() {
+                            state.fleet.starts_machine_rate = *rate;
+                        }
+                    }
                     if let Some(h) = starts_host(&mut state.fleet, host) {
+                        h.starts_rate = *rate;
                         h.starts_url = Some(stream_url.clone());
                         h.starts_ipv6 = ipv6.clone();
                         h.starts_ipv4 = ipv4.clone();
@@ -804,6 +833,10 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             }
             // Nor was a Starts-only host.
             if state.fleet.starts_hosts.remove(host).is_some() {
+                // Its replacement, if the launcher asks for one, starts over.
+                if starts_boot_is_of(&state.fleet, host) {
+                    state.fleet.starts_boot = None;
+                }
                 return None;
             }
             let cfg = state.config.potato.clone();
@@ -2068,6 +2101,28 @@ fn tick(state: &mut State, at: u64) {
     {
         f.counters.restores_by_minute.pop_front();
     }
+}
+
+/// The Starts host `instance` has got as far as `step`. A step it has passed is not taken back;
+/// another instance in its place starts over.
+fn starts_boot(f: &mut Fleet, instance: Option<&str>, step: StartsStep, at: u64) {
+    if let Some(i) = instance {
+        if f.starts_boot_instance
+            .as_deref()
+            .is_some_and(|was| was != i)
+        {
+            f.starts_boot = None;
+        }
+        f.starts_boot_instance = Some(i.to_string());
+    }
+    let boot = f.starts_boot.get_or_insert(StartsBoot { since: at, step });
+    boot.step = boot.step.max(step);
+}
+
+/// Whether the boot progress is `host`'s to end: its own, or nobody's by name. A replacement's
+/// is not ended by what the host before it still says, nor by its going.
+fn starts_boot_is_of(f: &Fleet, host: &str) -> bool {
+    f.starts_boot_instance.as_deref().is_none_or(|i| i == host)
 }
 
 /// The host a Starts report is about: one that runs only the demo, or one of the wall's.

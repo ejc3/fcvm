@@ -24,8 +24,9 @@ import {
   type StartsSubMode,
   type StreamFrame,
   type VmRecord,
+  LINEAGE_FLAG_VIEWER_COLOR,
 } from "./starts-proto.ts";
-import { BEAT_SCENES_UNSAID, DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
+import { BEAT_SCENES_UNSAID, DEFAULT_BOARD, FLAP_PALETTE, SHOW_SCENES, UNSTATED_SCENE_COUNT } from "./starts-scenes.ts";
 
 /** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
 export const DEFAULT_PLAYOUT_DELAY_MS = 300;
@@ -104,6 +105,8 @@ export interface PendingEvent {
 export interface StartsEngineState {
   mode: StartsSubMode;
   sceneId: number;
+  /** How many scenes the serving host says it draws; a page offers no scene beyond them. */
+  sceneCount: number;
   ramDiskMode: boolean;
   audioSyncActive: boolean;
   simulated: boolean;
@@ -146,6 +149,8 @@ export interface StartsEngineState {
   tiles: TileFlapState[];
   /** Active Mode 2 stateful lineages keyed by tile index. */
   lineages: Map<number, LineageSummary>;
+  /** Per card with a viewer's colour, the generation at which this page first saw that colour. */
+  keptSince: Map<number, { gen: number; rgb: number }>;
   /** Events waiting for their exact playout timestamp `t_pong + D`. */
   pending: PendingEvent[];
   /** Rolling recent verified VMs for the 4-phase waterfall strip. */
@@ -211,6 +216,7 @@ export function createStartsState(): StartsEngineState {
   return {
     mode: DEFAULT_BOARD.mode,
     sceneId: DEFAULT_BOARD.sceneId,
+    sceneCount: UNSTATED_SCENE_COUNT,
     ramDiskMode: false,
     audioSyncActive: false,
     simulated: false,
@@ -237,6 +243,7 @@ export function createStartsState(): StartsEngineState {
     appliedBoardSceneId: null,
     tiles,
     lineages: new Map(),
+    keptSince: new Map(),
     pending: [],
     waterfall: [],
     selectedTile: null,
@@ -318,6 +325,7 @@ export function rebaseStartsClock(state: StartsEngineState): void {
   }
   state.latestCoordMs = 0;
   state.lastSeq = 0;
+  state.keptSince.clear();
   state.accumBySec.clear();
   for (let i = 0; i < state.tiles.length; i++) {
     const tile = state.tiles[i]!;
@@ -430,6 +438,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        noteKept(state, l);
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile) {
@@ -450,6 +459,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        noteKept(state, l);
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile && l.phase === 1 && (l.flags & 1) === 0) {
@@ -653,6 +663,8 @@ export interface StartsHudSnapshot {
   selectedTile: number | null;
   selectedReceipt: InspectedVmReceipt | null;
   selectedLineage: LineageSummary | null;
+  /** Restarts the selected card has kept a viewer's colour, as the card is now; null without one. */
+  selectedKept: number | null;
   /** The receipt shown is of the VM that flipped its tile last. */
   selectedIsLatest: boolean;
   /** The VM that has flipped the tile since the one shown, or null. */
@@ -661,6 +673,23 @@ export interface StartsHudSnapshot {
   lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
+}
+
+function noteKept(state: StartsEngineState, l: LineageSummary): void {
+  if ((l.flags & LINEAGE_FLAG_VIEWER_COLOR) === 0) {
+    state.keptSince.delete(l.tile);
+    return;
+  }
+  const rgb = (l.r << 16) | (l.g << 8) | l.b;
+  const since = state.keptSince.get(l.tile);
+  if (!since || since.rgb !== rgb || l.gen < since.gen) state.keptSince.set(l.tile, { gen: l.gen, rgb });
+}
+
+/** How many restarts `tile`'s card has kept a viewer's colour, or null when it has none. */
+function keptRestarts(state: StartsEngineState, tile: number): number | null {
+  const l = state.lineages.get(tile);
+  const since = state.keptSince.get(tile);
+  return l && since ? l.gen - since.gen : null;
 }
 
 /** A host numbers its own VMs, so a number names a VM only with its host. */
@@ -774,12 +803,13 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedTile: tile,
     selectedReceipt,
     selectedLineage,
+    selectedKept: tile === null ? null : keptRestarts(state, tile),
     selectedIsLatest,
     newerVmSeq: newer ? last.vmSeq : null,
     lastSummarySec: s ? s.secUnix : null,
     lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,
-    scenes: SHOW_SCENES,
+    scenes: SHOW_SCENES.slice(0, state.sceneCount),
   };
 }
 

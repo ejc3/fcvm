@@ -26,6 +26,9 @@ import {
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { boardKey } from "../../core/machine";
+import { MachineLine, MachinePanel } from "./Machine.tsx";
+import { StartsNotice } from "./StartsNotice.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { VerifyCard } from "./Turnstile.tsx";
 import { WallClient } from "./wall-client.ts";
@@ -57,18 +60,25 @@ function fmtUs(v: number | null): string {
   return Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(2)} ms` : `${Math.round(v)} µs`;
 }
 
-function modeHeadline(mode: StartsSubMode, sceneLabel: string): string {
+const REMEMBER_TILES: ReadonlySet<number> = new Set(
+  Array.from({ length: REMEMBER_COUNT }, (_, i) => rememberTileIndex(i)),
+);
+
+function modeHeadline(mode: StartsSubMode, sceneLabel: string, remembered: number): string {
   if (mode === "ping") return "Every flip starts a Firecracker microVM.";
-  if (mode === "remember") return "36 microVMs remember state across restarts.";
+  if (mode === "remember") return `${remembered > 0 ? `${remembered} microVMs` : "MicroVMs"} remember state across restarts.`;
   return `Solari ${sceneLabel}: each changed flap runs a microVM.`;
 }
 
-function modeSummary(mode: StartsSubMode): string {
+function modeSummary(mode: StartsSubMode, everyFlap: boolean): string {
   if (mode === "ping") {
     return "Each flap starts a new microVM. The flap turns once its VM has answered a signed ping, and the VM is then shut down.";
   }
   if (mode === "remember") {
-    return "Each flap has its own saved microVM. A flip restores it, checks that it remembers its last color, changes it and saves it again.";
+    return "Each card is a microVM that is stopped and started again from its own snapshot, over and over. Give one a color and it is still there after every restart, because it is in the VM's memory.";
+  }
+  if (everyFlap) {
+    return "Every flap changes from one picture to the next, and every change is a microVM that started and answered, so the board runs at the machine's full start rate.";
   }
   return "Only the flaps that change start a microVM, one each. A flap turns once its VM has answered.";
 }
@@ -214,6 +224,11 @@ export function Starts({
     client.setAdmitToken(effectiveAdmitToken);
   }, [client, effectiveAdmitToken]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
+  // How many lineages the host keeps, as its keyframes list them.
+  const remembered = useSyncExternalStore(client.subscribeHud, () => client.state.lineages.size, () => 0);
+  // The machine named is the one the board comes from; before one serves it, the first tried.
+  const streamHost = useSyncExternalStore(client.subscribeHud, client.servingHost, () => null);
+  const serving = boardKey(fleetStarts?.hosts ?? [], streamHost ?? fleetStarts?.host ?? null);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
 
   const fleetVerify = fleetState ? verifyView(fleetState) : null;
@@ -517,9 +532,16 @@ export function Starts({
     }, 1800);
   };
 
-  const onInjectRememberColor = (color: (typeof FLAP_PALETTE)[number], tile?: number) => {
-    client.sendInjectColor(color.r, color.g, color.b, tile, 32);
-    flashQueued(tile !== undefined ? `Queued ${color.name} for card` : `Queued ${color.name}`);
+  // The Remember card a colour would go to.
+  const card =
+    hud.mode === "remember" && hud.selectedTile !== null && REMEMBER_TILES.has(hud.selectedTile)
+      ? hud.selectedTile
+      : null;
+
+  const onInjectRememberColor = (color: (typeof FLAP_PALETTE)[number]) => {
+    if (card === null) return;
+    client.sendInjectColor(color.r, color.g, color.b, card, 32);
+    flashQueued(`Queued ${color.name}`);
   };
 
   const onClearPaintBoard = () => {
@@ -656,6 +678,8 @@ export function Starts({
           </div>
         )}
       </header>
+      <MachineLine client={fleetClient} mode="starts" serving={serving} />
+      <StartsNotice fleet={fleetClient} stream={client} variant="line" />
 
       <main className="starts-main">
         {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
@@ -666,7 +690,7 @@ export function Starts({
         <section className="starts-hero" aria-label="MicroVM throughput overview">
           <div className="starts-hero-copy">
             <div className="starts-hero-title-row">
-              <h1 className="starts-headline">{modeHeadline(hud.mode, activeScene.label)}</h1>
+              <h1 className="starts-headline">{modeHeadline(hud.mode, activeScene.label, remembered)}</h1>
               <span className={`starts-pill ${provenanceClass}`} data-testid="starts-provenance">
                 <span className="starts-pill-dot" aria-hidden="true" />
                 {provenanceText}
@@ -688,6 +712,7 @@ export function Starts({
                 {rateDisplay}
               </span>
               <span className="starts-kpi-label">Verified starts / s</span>
+              <StartsNotice fleet={fleetClient} stream={client} variant="short" />
             </div>
             <div className="starts-kpi">
               <span className="starts-kpi-value" data-testid="starts-latency">
@@ -718,7 +743,7 @@ export function Starts({
                   {hud.mode === "ping"
                     ? "40×25 MICROVM BOARD · 1,000 CARDS"
                     : hud.mode === "remember"
-                      ? "6×6 STATEFUL LINEAGES · 36 CHECKPOINTS"
+                      ? `STATEFUL LINEAGES${remembered > 0 ? ` · ${remembered} CHECKPOINTS` : ""}`
                       : `SHOW · ${activeScene.label.toUpperCase()} · DELTA VM FLIPS`}
                 </span>
                 {noStream ? null : (
@@ -752,7 +777,7 @@ export function Starts({
                     noStream
                       ? "MicroVM split-flap board. No stream is live."
                       : hud.mode === "remember"
-                        ? "6 by 6 stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
+                        ? "Stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
                         : "40 by 25 microVM split-flap board. Use arrow keys and Enter to inspect a card."
                   }
                   className={`starts-canvas${isPaintMode ? " paint-mode" : ""}`}
@@ -840,7 +865,11 @@ export function Starts({
               {hud.mode === "remember" && !noStream ? (
                 <div className="starts-control-row spread">
                   <div className="starts-control-group">
-                    <span className="starts-control-label">Next color</span>
+                    <span className="starts-control-label">
+                      {card === null
+                        ? "Pick a card, then a color for it to remember"
+                        : `Color for card (${card % BOARD_COLS}, ${Math.floor(card / BOARD_COLS)})`}
+                    </span>
                     <div className="starts-palette" role="group" aria-label="Color palette">
                       {FLAP_PALETTE.map((c, idx) => (
                         <button
@@ -850,7 +879,7 @@ export function Starts({
                           style={{ background: c.hex }}
                           title={c.name}
                           aria-label={c.name}
-                          aria-pressed={selectedColorIdx === idx}
+                          disabled={card === null}
                           onClick={() => {
                             setSelectedColorIdx(idx);
                             onInjectRememberColor(c);
@@ -870,7 +899,7 @@ export function Starts({
                     onClick={() => client.sendRamDisk(!hud.ramDiskMode)}
                     data-testid="starts-ram-disk"
                   >
-                    {hud.ramDiskMode ? "Durability: RAM + Disk fsync" : "Durability: RAM only"}
+                    {hud.ramDiskMode ? "Also saved to disk: on" : "Also saved to disk: off"}
                   </button>
                 </div>
               ) : null}
@@ -879,7 +908,7 @@ export function Starts({
                 <div className="starts-show-controls">
                   <div className="starts-control-row spread">
                     <div className="starts-seg wrap" role="group" aria-label="Show scene" data-testid="starts-scenes">
-                      {SHOW_SCENES.map((s) => (
+                      {hud.scenes.map((s) => (
                         <button
                           key={s.key}
                           type="button"
@@ -1011,6 +1040,12 @@ export function Starts({
                   <span className="starts-swatch-mini" style={{ background: `rgb(${rec.r}, ${rec.g}, ${rec.b})` }} />
                 </div>
 
+                {hud.mode === "remember" && hud.selectedKept !== null ? (
+                  <p className="starts-note" data-testid="starts-kept">
+                    Kept through {hud.selectedKept} {hud.selectedKept === 1 ? "restart" : "restarts"}
+                  </p>
+                ) : null}
+
                 <div className="starts-phase-block">
                   <div className="starts-phase-head">
                     <span>Lifecycle</span>
@@ -1069,17 +1104,6 @@ export function Starts({
                   </p>
                 </details>
 
-                {hud.mode === "remember" && hud.selectedLineage ? (
-                  <button
-                    type="button"
-                    className="starts-btn starts-btn-primary"
-                    onClick={() => onInjectRememberColor(activeColor, rec.tile)}
-                    data-testid="starts-inspector-inject"
-                  >
-                    Send {activeColor.name} to this card
-                  </button>
-                ) : null}
-
                 <div className="starts-control-row">
                   <button type="button" className="starts-btn" onClick={() => void onCopyReceipt()}>
                     {copyState === "copied" ? "Copied JSON" : copyState === "failed" ? "Copy failed" : "Copy JSON"}
@@ -1095,7 +1119,7 @@ export function Starts({
               <div className="starts-rail-overview">
                 <div className="starts-rail-section" data-testid="starts-how">
                   <h2 className="starts-rail-heading">How this mode works</h2>
-                  <p className="starts-note">{modeSummary(hud.mode)}</p>
+                  <p className="starts-note">{modeSummary(hud.mode, activeScene.everyFlap === true)}</p>
                   {song !== null ? (
                     <p className="starts-note">
                       {!sceneOnBeat
@@ -1152,6 +1176,7 @@ export function Starts({
                 </div>
               </div>
             )}
+            <MachinePanel client={fleetClient} mode="starts" serving={serving} />
           </aside>
         </div>
       </main>

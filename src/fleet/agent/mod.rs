@@ -6,6 +6,7 @@ pub mod dial;
 pub mod guest_reach;
 pub mod inventory;
 pub mod joinguard;
+pub mod machine;
 pub mod minecraft;
 pub mod ports;
 pub mod potato;
@@ -127,6 +128,8 @@ pub struct Agent {
     pub renders: Option<renders::RendersCfg>,
     /// The IPv4 front on 443 (`sni.rs`): every place's IPv4 path is reported on its port.
     pub ipv4_front: Option<Arc<sni::Front>>,
+    /// The host's facts and load, reported every few seconds; none reports nothing.
+    pub machine: Option<machine::MachineCfg>,
 }
 
 /// The host's aggregator.
@@ -195,6 +198,8 @@ pub struct StartsCfg {
     pub port: u16,
     /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
+    /// The starts a second in `argv`, which the report states.
+    pub rate: u32,
     /// Serving browsers with TLS (same wildcard cert and dual-stack model as the aggregator).
     pub public: Option<AggregatePublic>,
 }
@@ -226,6 +231,7 @@ impl StartsCfg {
             ipv6: p.and_then(|p| p.ipv6).map(|a| a.to_string()),
             v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
             ipv4,
+            rate: Some(self.rate),
         }
     }
 }
@@ -806,24 +812,24 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    // Only a host that reads its instance id from the metadata service is on EC2.
+    let instance_type = if args.host_from_imds {
+        match crate::fleet::coord::aws::imds("instance-type").await {
+            Ok(t) => Some(t.trim().to_string()),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "cannot read the instance type; the hello and the machine report leave it out");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut renders_ipv6 = None;
     let mut renders_harness_cpus: Vec<u32> = Vec::new();
     let mut frames_probe: Vec<std::net::SocketAddr> = Vec::new();
     let renders = if args.renders {
         let mut module = crate::fleet::renders::agent_args(&args.renders_args)?;
         renders_harness_cpus = crate::fleet::renders::harness_cpus(&module)?;
-        // Only a host that reads its instance id from the metadata service is on EC2.
-        let instance_type = if args.host_from_imds {
-            match crate::fleet::coord::aws::imds("instance-type").await {
-                Ok(t) => Some(t.trim().to_string()),
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "cannot read the instance type; pages mode's hello leaves it out");
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let mut host = crate::fleet::renders::this_host(&module, instance_type.as_deref())?;
         // With a certificate the module serves its frame socket to viewers: on the host's side
         // of its IPv6 prefix, port 443, and on the declared IPv4 port behind the front.
@@ -930,6 +936,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 only: args.starts_only,
                 port: args.starts_port,
                 argv,
+                rate,
                 public,
             })
         } else {
@@ -941,6 +948,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     let agent = Agent {
         renders,
         ipv4_front,
+        machine: Some(machine::MachineCfg::host(instance_type)),
         minecraft,
         windows,
         potato,
@@ -1277,6 +1285,15 @@ where
         starts_only: agent.starts.as_ref().is_some_and(|s| s.only),
     })
     .ok();
+    let machine_task = agent.machine.as_ref().map(|cfg| {
+        let gpus: Vec<String> = (agent.gpus.iter().chain(&agent.phones))
+            .map(|g| g.name.clone())
+            .collect();
+        tokio::spawn(machine::report_loop(
+            machine::Sampler::new(cfg, &gpus),
+            out.clone(),
+        ))
+    });
     let (renders_tx, renders_rx) = watch::channel(None);
     let renders = agent.renders.clone();
     let renders_task = renders.clone().map(|cfg| {
@@ -1508,6 +1525,9 @@ where
     }
     if let Some(s) = starts_task {
         s.abort();
+    }
+    if let Some(t) = machine_task {
+        t.abort();
     }
     // The ring is told to stop here and waited for below, with the slots, the sandboxes and
     // the servers. Its own wait (SIGTERM, then SIGKILL: `potato::run`) used to run first, and
@@ -1780,6 +1800,7 @@ mod tests {
                 only: false,
                 port: 20310,
                 argv: vec!["fcvm".into()],
+                rate: 200,
                 public: Some(public.clone()),
             }
             .command(publish_ip);
