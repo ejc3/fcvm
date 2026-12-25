@@ -8269,7 +8269,7 @@ async fn a_coordinator_process_stops_its_agent_commands_on_sigterm() {
         .write(true)
         .open(&gate)
         .unwrap();
-    let agent = format!("sh {} {}", script.display(), dir.path().display());
+    let agent = shell_words::join(["sh", script.to_str().unwrap(), dir.path().to_str().unwrap()]);
     let mut coord =
         coord_process_with(&dir.path().join("fleet.json"), &["--agent-cmd", &agent]).await;
     // A viewer's first snapshot: the coordinator is serving, so its signal handlers are set.
