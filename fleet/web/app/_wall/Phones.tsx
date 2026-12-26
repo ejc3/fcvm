@@ -667,6 +667,13 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
         {view.cards.map((c) => (
           <Bezel key={c.id} card={c} />
         ))}
+        {view.cards.map((c) =>
+          c.note && c.box ? (
+            <p key={c.id} className="phone-dark" style={at(c.box)} data-testid={`phone-note-${c.id}`}>
+              {c.note}
+            </p>
+          ) : null,
+        )}
         {!panelOpen
           ? view.cards.map((c) =>
               c.bezel ? (

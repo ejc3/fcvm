@@ -555,6 +555,9 @@ describe("the draw plan", () => {
     expect(v.plan.direct).toEqual([]);
     expect(v.noVideo?.text).toMatch(/^All 500 places for live video are taken\./);
     expect(v.cards.every((c) => c.link?.text === "No live video in this tab.")).toBe(true);
+    // before the check, the tile says what it waits for
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "admission", seat: null, locked: true, reason: "One check first, then the live video.", direct: null, broadcast: null, seat_free: false, verify: true }), at: EPOCH });
+    expect(windowsView(input(s)).cards.map((c) => c.link?.text)).toEqual(["Starts after the check.", "Starts after the check."]);
   });
 });
 

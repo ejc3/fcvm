@@ -12,7 +12,7 @@ import * as fmt from "./format.ts";
 import { serverNow } from "./clock.ts";
 import { ProtocolError, sameViewer, type Minecraft, type MinecraftTile } from "./protocol.ts";
 import type { ClientState, Notice } from "./store.ts";
-import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
+import { CHECK_TILE, darkTile, noVideo, type NoVideo } from "./novideo.ts";
 import { streamUrl } from "./net.ts";
 import { openedArea, tenths } from "./phones.ts";
 import { noneListedText, sleepView, verifyView, type SleepView } from "./view.ts";
@@ -1435,8 +1435,9 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     if (live?.open === true) return live.hasMap ? { text: null, short: null, failed: false } : { text: `Loading ${slot}'s world.`, short: "Loading", failed: false };
     // No socket to open: nothing to retry, so never a failure with a Retry.
     if (!wanted) {
+      const dark = darkTile(s);
       if (first === null)
-        return s.admission?.locked === true ? { text: NO_VIDEO_TILE, short: "No video", failed: false } : { text: `Waiting for the fleet to admit this page.`, short: "Waiting", failed: false };
+        return dark !== null ? { text: dark, short: dark === CHECK_TILE ? "After the check" : "No video", failed: false } : { text: `Waiting for the fleet to admit this page.`, short: "Waiting", failed: false };
       if (s.net.family === null) return { text: "Finding the way to the servers.", short: "Waiting", failed: false };
       return { text: `${slot} has no ${s.net.family === "v6" ? "IPv6" : "IPv4"} address yet.`, short: "No IP yet", failed: false };
     }
