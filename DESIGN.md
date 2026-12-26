@@ -1382,7 +1382,7 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ```
 ┌─────────────────────────────────────────────────────────┐
 │ 1. Create CoW overlay disk (btrfs reflink)              │
-│    - cp --reflink=always (~1.5ms)                       │
+│    - cp --reflink=always (~1.7ms)                       │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
@@ -4912,35 +4912,31 @@ A large container VM may have 131 GB of guest memory, but most of it is identica
 (kernel, application code, page cache). Only pages each clone writes to should be unique
 (Private_Dirty).
 
-### The three memory backends (measured 2026-08-07, matched accounting)
+### The three memory backends
 
-An earlier (2026-02-28) version of this table ranked the backends by per-clone RSS of the
-firecracker process alone on a 131 GB guest, and called the File backend "Broken — KVM
-CoW-copies pages into Private_Clean even for reads". Recomputing on a **matched accounting
-basis** — PSS/RSS summed over *every* process belonging to a clone (fcvm + firecracker +
-pasta + the namespace holder, an `unshare` process when this was measured), plus each backend's costs *outside* the clones —
-showed that ranking was inverted: the File backend's big RSS is the same reclaimable page
-cache counted once per clone, not per-clone private waste, and on whole-machine cost it is
-the *cheapest* 4 KiB option, not a broken one. Measured, N=4 concurrent 1 GiB alpine/nginx
-clones (aarch64, details in the next section):
+Counting only the firecracker process's RSS overstates the File backend: its clean pages are
+page cache that every clone maps, one reclaimable copy counted once per clone. The table sums
+over *every* process belonging to a clone (fcvm, firecracker, pasta and the namespace holder)
+and adds each backend's costs *outside* the clones. N=4 concurrent 1 GiB nginx:alpine clones
+(aarch64, details in the next section):
 
-| Backend | Σ clone PSS | Σ clone RSS | Unreclaimable footprint at N=4 (clones + server + backing) | Status |
+| Backend | Σ clone PSS | Σ clone RSS | Unreclaimable at N=4 (clones + server + backing) | Status |
 |---------|------------|------------|------------------------------------------|--------|
-| **File** (`MAP_PRIVATE` on memory.bin) | 306 MiB | 743 MiB (double-counts page cache shared BETWEEN clones) | **≈ 160 MiB** (only Private_Dirty; everything else is reclaimable page cache) | Works; clean pages shared via page cache; rejected by Firecracker for hugetlbfs snapshots |
-| **UFFD MISSING+COPY** | 296 MiB | 344 MiB | ≈ 500 MiB (296 clone anon + the serve process's own faulted copy, 205 PSS) | Works; zero sharing between clones |
-| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | **204 MiB** | 355 MiB | ≈ 590 MiB (204 clone + **383 unevictable shmem memfd** + 3.5 serve) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
+| **File** (`MAP_PRIVATE` on memory.bin) | **290 MiB** | 669 MiB (counts page cache shared between clones once per clone) | **≈ 176 MiB** (only Private_Dirty) | Works; clean pages shared via page cache; rejected by Firecracker for hugetlbfs snapshots |
+| **UFFD MISSING+COPY** | 668 MiB | 784 MiB | ≈ 654 MiB (646 in the clones, 8 in the serve process) | Works; zero sharing between clones |
+| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | 309 MiB | 758 MiB | ≈ 570 MiB (175 in the clones, 391 of shmem memfd, 4 in the serve process) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
 
 **File backend**: Firecracker maps memory.bin with `MAP_PRIVATE | PROT_READ | PROT_WRITE`.
 Faulted-but-clean pages stay page-cache-backed: they show up as Shared_Clean/Private_Clean
 in each mapping process (which is what the old measurement misread as per-clone cost), but
 there is ONE physical, *reclaimable* copy regardless of clone count. Only written pages
-(`Private_Dirty`, ~40 MiB/clone measured) are truly per-clone.
+(`Private_Dirty`, 44 MiB/clone measured) are truly per-clone.
 
 **UFFD MISSING+COPY**: Firecracker creates anonymous memory (`MAP_PRIVATE | MAP_ANONYMOUS`)
 and registers it with UFFD in MISSING mode. On each fault the server `UFFDIO_COPY`s out of
-memory.bin — every faulted page becomes unswappable private anon in that clone (~76
-MiB/clone at idle), and the serve process itself faults the whole snapshot mmap in as it
-copies (205 MiB PSS measured after serving 4 clones). With a balloon, a REMOVE event keeps
+memory.bin — every faulted or replayed page becomes private anon in that clone (161
+MiB/clone at idle, working-set replay on), and the serve process maps the pages it copies
+from memory.bin (255 MiB PSS after serving 4 clones, 244 of it clean page cache). With a balloon, a REMOVE event keeps
 `mmap_changing` raised until the thread inside `madvise` runs again, and `UFFDIO_COPY`
 returns `EAGAIN` with nothing copied until then. The handler parks such a fault and
 retries it, bounded, exactly as the MINOR handler below does for `UFFDIO_CONTINUE`.
@@ -5119,32 +5115,28 @@ query, costs one demand fault. A MINOR fault on a filled hole is recorded like a
 `shmem_file_llseek` takes the inode lock exclusively, so every clone's queries would wait on
 one another, while `mincore` needs only the view and the server's mm read lock.
 
-### Measured (2026-08-07, N=4 concurrent alpine/nginx clones, 1 GiB guest, aarch64)
+### Measured: N=4 concurrent nginx:alpine clones, 1 GiB guest, aarch64
 
-Matched accounting basis: **PSS/RSS summed over every process belonging to a clone** — the
-`fcvm` clone process, its `firecracker` child, the namespace holder (an `unshare --user --net` process when this was measured), and `pasta`
-(4 processes per clone) — plus the serve process measured *after* it had served all 4 clones.
+Same session and host as [PERFORMANCE.md](PERFORMANCE.md#test-environment). **PSS/RSS summed
+over every process belonging to a clone** (the `fcvm` clone process, its `firecracker` child,
+the namespace holder and `pasta`, 4 processes per clone), read 10 s after all 4 clones were
+healthy, working-set replay on, plus the serve process read at the same time.
 
-| Config | Σ clone PSS | Σ clone RSS | 1-clone PSS | Serve-process PSS after N | Unevictable shmem | Marginal PSS per extra clone |
-|--------|------------|------------|-------------|---------------------------|-------------------|------------------|
-| UFFD MISSING+COPY | 296 MiB | 344 MiB | 76 MiB | 205 MiB | 0 | ~74 MiB |
-| File `MAP_PRIVATE` | 306 MiB | 743 MiB | 175 MiB | n/a | 0 | ~44 MiB (concave: page cache PSS spreads over clones) |
-| UFFD MINOR+CONTINUE | **204 MiB** | 355 MiB | 74 MiB | **3.5 MiB** | **383 MiB** | **~43 MiB** |
-
-Restore latency was identical across all three (0.91 s from `snapshot run` exec to healthy
-for the first clone; 3 more concurrently in another 0.93 s).
+| Config | Σ clone PSS | Σ clone RSS | `Private_Dirty` per clone | Serve-process PSS | Shmem |
+|--------|------------|------------|-------------|---------------------------|-------------------|
+| UFFD MISSING+COPY | 668 MiB | 784 MiB | 161 MiB | 255 MiB | 0 |
+| File `MAP_PRIVATE` | **290 MiB** | 669 MiB | **44 MiB** | n/a | 0 |
+| UFFD MINOR+CONTINUE | 309 MiB | 758 MiB | **44 MiB** | **7.6 MiB** | **391 MiB** |
 
 Reading the table:
 
-* MINOR cuts the clones' own PSS by ~31% versus both existing backends and all but eliminates
-  the serve process (3.5 vs 205 MiB PSS — COPY's server faults in every page it ever copied).
-* It pays a fixed **383 MiB of unevictable shmem** for the memfd (63% of this snapshot's pages
-  were all-zero and became holes, so 1024 MiB of guest memory cost 383 MiB resident). On a host
-  with no swap that memory cannot be reclaimed, unlike the page cache the other two backends use.
-* Against UFFD COPY the total-unreclaimable crossover is ≈7 clones (fixed 386 vs 205 MiB,
-  marginal ~43 vs ~74 MiB).
+* COPY holds every replayed and faulted page privately, 117 MiB more per clone than MINOR.
+* MINOR pays a fixed **391 MiB of shmem** for the memfd (all-zero pages stay holes, so 1024 MiB
+  of guest memory cost 391 MiB resident). On a host with no swap that memory cannot be
+  reclaimed, unlike the page cache the other two backends use.
+* From those two numbers MINOR holds less unreclaimable memory than COPY from about 4 clones on.
 * Against the **file backend** MINOR never pays off for 4 KiB guests on this metric: File's
-  unreclaimable footprint is only its Private_Dirty (~40 MiB/clone, no fixed cost) because it
+  unreclaimable footprint is only its Private_Dirty (44 MiB/clone, no fixed cost) because it
   shares clean pages through *reclaimable* page cache for free. Use MINOR when you need
   hugepages, lazy/remote page fetch, or per-page interception — not as a blanket replacement.
 
@@ -5176,8 +5168,7 @@ The capacity contract is therefore explicit: a pool of P pages serves
 memfd, one reserved per clone). What MINOR buys over COPY within that contract is *not* a
 bigger N — COPY needs the same N × guest_size worst case, just unenforced — but:
 
-Measured 2026-08-07, 4 concurrent 512 MiB alpine/nginx clones (aarch64, both runs restore
-to healthy in 0.93 s):
+Measured 2026-08-07, 4 concurrent 512 MiB alpine/nginx clones (aarch64):
 
 | Pool | Mode | Outcome | HugePages actually allocated | Reserved (admission contract) | Serve RSS |
 |------|------|---------|------------------------------|-------------------------------|-----------|

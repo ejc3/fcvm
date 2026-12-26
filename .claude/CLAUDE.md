@@ -2189,16 +2189,9 @@ The env var is automatically passed to the guest via kernel boot parameters (`fu
 
 ### L2 Performance Expectations
 
-Based on FUSE-over-FUSE architecture:
-
-| Operation | Expected L2/L1 Ratio | Notes |
-|-----------|---------------------|-------|
-| `stat`/metadata | ~2x | One extra FUSE layer |
-| Async writes | ~3x | Data transfer overhead |
-| Sync writes (fsync) | ~8-10x | fsync propagates synchronously through layers |
-
-The fsync amplification occurs because each L2 fsync must wait for L1's fsync to complete,
-which itself waits for the host disk sync. This is fundamental to FUSE-over-FUSE durability.
+FUSE in an L2 VM passes through two FUSE layers. Measured L2/L1 ratios are 4 to 6
+([PERFORMANCE.md](../PERFORMANCE.md#l1-vs-l2-benchmark-results)). An L2 fsync waits for L1's
+fsync, which waits for the host's.
 
 ### Related Configuration
 
@@ -3496,8 +3489,7 @@ fuse-pipe/benches/
 2. **Snapshot/Clone Workflow** (2025-11-11, verified 2025-11-12)
    - Pause VM → Create Firecracker snapshot → Resume VM
    - UFFD memory server serves pages on-demand via Unix socket
-   - Clone disk uses btrfs reflink (~3ms instant CoW copy)
-   - Clone memory load time: ~2.3ms
+   - Clone disks are btrfs copy-on-write copies; clone times are in PERFORMANCE.md, "Clone Benchmarks"
    - UFFD clones populate lazily (faulted pages are per-VM copies); File-backend
      clones share clean pages via the page cache (measured in #632)
    - **Memory per clone**: no committed record measures an idle UFFD clone.
@@ -3596,7 +3588,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 
 ### btrfs CoW Reflinks
 
-**Performance: ~1.5ms disk copy (560x faster than standard copy)**
+**Performance: 1.7 ms disk copy, against 344 ms for a full copy of the same 2.7 GiB (PERFORMANCE.md)**
 
 **Architecture:**
 - All data under `/mnt/fcvm-btrfs/` — native btrfs used directly if host is btrfs, otherwise a loopback image is created (size from `paths.btrfs_size` in rootfs-config.toml, default 60G)
@@ -4397,26 +4389,8 @@ Without clone fd, all threads share one fd and contend on both `fiq->lock` and t
 
 ### FUSE Passthrough Performance (fuse-pipe)
 
-**Benchmark**: 256 workers, 1024 files × 4KB
-
-#### Parallel Reads
-
-| Readers | Time (ms) | vs Host | Speedup vs 1 Reader |
-|---------|-----------|---------|---------------------|
-| Host FS | 10.7 | 1.0x | - |
-| 1 | 490.6 | 45.8x slower | 1.0x |
-| 16 | 63.7 | 5.9x slower | 7.70x |
-| **256** | **57.0** | **5.3x slower** | **8.61x** |
-
-#### Parallel Writes (with sync_all)
-
-| Readers | Time (s) | vs Host |
-|---------|----------|---------|
-| Host FS | 0.862 | 1.0x |
-| 16 | 2.435 | 2.8x slower |
-| **256** | **2.765** | **3.2x slower** |
-
-**Recommendation**: Use 256 readers for mixed workloads.
+`make bench`; the numbers are in [PERFORMANCE.md](../PERFORMANCE.md#parallel-io-throughput).
+Parallel 4 KiB reads stop getting faster at 16 readers and fsynced writes at 64, the default.
 
 ## Build Instructions
 

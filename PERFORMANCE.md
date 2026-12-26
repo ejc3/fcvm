@@ -4,16 +4,19 @@ This document covers performance characteristics, benchmarks, and tuning for fcv
 
 ## Test Environment
 
-All benchmarks run on AWS c7g.metal (bare-metal ARM64):
+Every number in this document comes from one session on one AWS c8gd.metal-24xl
+(bare-metal ARM64) with nothing else running, at commit `23959310f`, except the clock
+offset section, which names its own host.
 
 | Component | Specification |
 |-----------|--------------|
-| CPU | 64× Neoverse-V1 (Graviton3) |
+| CPU | 96× Neoverse-V2 (Graviton4) |
 | Architecture | aarch64 |
-| Memory | 128GB |
-| Storage | btrfs on NVMe |
-| Kernel | 6.18+ (nested virtualization enabled for the nested L2 benchmarks; not required for general fcvm use) |
-| Instance | c7g.metal |
+| Memory | 188 GiB |
+| Storage | btrfs on a RAID0 of the local NVMe disks |
+| Kernel | 7.3.8 with fcvm's host patches (`make install-host-kernel`), nested virtualization on |
+
+Times are medians.
 
 ---
 
@@ -38,39 +41,36 @@ make bench-protocol           # Serialization overhead only
 
 | FUSE Readers | Time | vs Host | Speedup vs 1 Reader |
 |--------------|------|---------|---------------------|
-| Host (direct) | 7.9ms | 1.0× | — |
-| 1 reader | 393ms | 49.7× slower | 1.0× |
-| 2 readers | 201ms | 25.5× slower | 2.0× |
-| 4 readers | 109ms | 13.8× slower | 3.6× |
-| 8 readers | 70ms | 8.9× slower | 5.6× |
-| **16 readers** | **61ms** | **7.7× slower** | **6.4×** |
-| 32 readers | 66ms | 8.4× slower | 6.0× |
-| 64 readers | 65ms | 8.2× slower | 6.0× |
-| 128 readers | 66ms | 8.4× slower | 6.0× |
-| 256 readers | 66ms | 8.4× slower | 6.0× |
+| Host (direct) | 6.1 ms | 1.0× | n/a |
+| 1 reader | 339 ms | 55× slower | 1.0× |
+| 2 readers | 174 ms | 28× slower | 1.9× |
+| 4 readers | 97 ms | 16× slower | 3.5× |
+| 8 readers | 66 ms | 11× slower | 5.1× |
+| **16 readers** | **62 ms** | **10× slower** | **5.5×** |
+| 32 readers | 64 ms | 10× slower | 5.3× |
+| 64 readers | 65 ms | 11× slower | 5.2× |
+| 128 readers | 66 ms | 11× slower | 5.1× |
+| 256 readers | 65 ms | 11× slower | 5.2× |
 
-**Optimal for reads**: 16 readers (diminishing returns above)
+Reads stop getting faster at 16 readers.
 
 ### Parallel Writes (with fsync)
 
 | FUSE Readers | Time | vs Host |
 |--------------|------|---------|
-| Host (direct) | 161ms | 1.0× |
-| 1 reader | **3.01s** | **18.7× slower** |
-| 4 readers | 816ms | 5.1× slower |
-| 16 readers | 293ms | 1.8× slower |
-| **64 readers** | **165ms** | **1.02× (matches host!)** |
-| 256 readers | 162ms | 1.01× |
+| Host (direct) | 39 ms | 1.0× |
+| 1 reader | 987 ms | 25× slower |
+| 4 readers | 290 ms | 7.4× slower |
+| 16 readers | 128 ms | 3.3× slower |
+| **64 readers** | **113 ms** | **2.9× slower** |
+| 256 readers | 112 ms | 2.9× slower |
 
-**Optimal for writes**: 64 readers (matches host performance)
+Writes stop getting faster at 64 readers.
 
 ### Key Finding: Serialization Bottleneck
 
-With only 1 FUSE reader, all requests serialize through a single thread:
-- Reads: 49.7× slower
-- Writes: 18.7× slower
-
-**Default is 64 readers** which balances read/write performance with memory usage.
+With one FUSE reader, every request goes through a single thread: reads are 55× slower
+than the host and writes 25×. The default is 64 readers.
 
 ---
 
@@ -80,27 +80,23 @@ Individual FUSE operation overhead (256 readers):
 
 | Operation | Host | FUSE | Overhead |
 |-----------|------|------|----------|
-| getattr, attribute-cache hit | 791ns | 832ns | 1.05× |
-| lookup, dentry-cache hit | 784ns | 832ns | 1.06× |
-| read 4KB | 853ns | 796ns | **0.93× (faster!)** |
-| write 4KB | 1.0µs | 119µs | 119× |
-| open+close | 1.4µs | 98µs | 68× |
-| readdir | 6.0µs | 274µs | 46× |
-| create+unlink | 11.8µs | 300µs | 25× |
+| getattr, attribute-cache hit | 559 ns | 583 ns | 1.04× |
+| getattr, forced round trip | 243 ns | 26.8 µs | 110× |
+| lookup, dentry-cache hit | 535 ns | 585 ns | 1.09× |
+| lookup, miss | 361 ns | 39.6 µs | 110× |
+| read 4KB | 547 ns | 529 ns | 0.97× |
+| write 4KB | 1.3 µs | 40.4 µs | 31× |
+| open+close | 940 ns | 69 µs | 73× |
+| readdir | 4.4 µs | 173 µs | 39× |
+| create+unlink | 14.5 µs | 209 µs | 14× |
 
 **Observations**:
-- **Cached reads are faster** than host due to kernel page cache
-- **The first two rows never reach the server.** A FUSE mount defaults to a 1s
-  attr_timeout and entry_timeout, so restating one path is answered by the
-  kernel's own caches. This table used to call them "getattr" and "lookup" and
-  conclude that metadata operations cost ~5% more than the host, which is a
-  claim about fuse-pipe drawn from a measurement fuse-pipe took no part in. The
-  round trips are two to three orders of magnitude dearer: `make
-  bench-operations` reports them as
-  `single_op/getattr/fuse_256_readers_forced_round_trip` and
-  `single_op/lookup/fuse_256_readers_miss_round_trip`, each of which asserts it
-  reached the server before it measures anything.
-- **Mutating ops** (write, create) have significant overhead due to fsync
+- **Cached reads cost the same as on the host**: the kernel's page cache answers them.
+- **The two cache-hit rows never reach the server.** A FUSE mount defaults to a 1s
+  attr_timeout and entry_timeout, so restating one path is answered by the kernel's own
+  caches. The forced round trip and miss rows are the cost of fuse-pipe itself; each of
+  those benchmarks asserts it reached the server before it measures anything.
+- **Every other operation is a round trip to the server**, 40 µs and up.
 
 ---
 
@@ -110,16 +106,17 @@ Serialization overhead for fuse-pipe protocol:
 
 | Operation | Time | Throughput |
 |-----------|------|------------|
-| Serialize lookup request | 31ns | — |
-| Deserialize lookup request | 100ns | — |
-| Serialize attr response | 35ns | — |
-| Serialize read response (4KB) | 3.2µs | 1.19 GiB/s |
-| Serialize read response (64KB) | 50.6µs | 1.21 GiB/s |
-| Serialize read response (128KB) | 101µs | 1.21 GiB/s |
-| Roundtrip wire request | 105ns | — |
-| Roundtrip wire response (4KB) | 8.1µs | 485 MiB/s |
+| Serialize lookup request | 97 ns | n/a |
+| Deserialize lookup request | 79 ns | n/a |
+| Serialize attr response | 201 ns | n/a |
+| Serialize read response (4KB) | 3.5 µs | 1.1 GiB/s |
+| Serialize read response (64KB) | 48.0 µs | 1.3 GiB/s |
+| Serialize read response (128KB) | 95.0 µs | 1.3 GiB/s |
+| Roundtrip wire request | 233 ns | n/a |
+| Roundtrip wire response (4KB) | 8.0 µs | 488 MiB/s |
 
-**Observation**: Serialization overhead is negligible (~1% of total latency).
+A lookup's request takes 0.23 µs to encode and decode, under 1% of the 39.6 µs round trip.
+A 4 KiB read response takes 8.0 µs.
 
 ---
 
@@ -131,70 +128,41 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. This creates FUSE-ove
 
 ### L1 vs L2 Benchmark Results
 
-**Test**: 10MB I/O operations, 100 metadata operations
+`test_nested_l2_with_benchmarks` (10 MB `dd` reads and writes, then 100 `stat` and 100
+`cat` commands on one small file), median and range of 10 runs:
 
 | Metric | L1 | L2 | L2/L1 Ratio |
 |--------|----|----|-------------|
-| Local Write | 5ms | 7ms | 1.4× |
-| Local Read | 2ms | 5ms | 2.5× |
-| **FUSE Write (sync)** | **81ms** | **568ms** | **7.0×** |
-| **FUSE Write (async)** | **56ms** | **165ms** | **2.9×** |
-| FUSE Read | 46ms | 160ms | 3.5× |
-| FUSE stat | 1.1ms | 2.4ms | 2.2× |
-| FUSE small read | 1.5ms | 7.4ms | 4.9× |
-| Memory Used | 423MB | 221MB | — |
+| Local write, one fsync at the end | 9 ms (9 to 40) | 90 ms (76 to 109) | 9.9× |
+| Local read | 2 ms (2 to 3) | 9 ms (9 to 13) | 4.5× |
+| FUSE write, one fsync at the end | 49 ms (43 to 142) | 191 ms (179 to 212) | 3.9× |
+| FUSE write, no fsync | 42 ms (36 to 67) | 181 ms (167 to 225) | 4.3× |
+| FUSE read | 32 ms (28 to 81) | 119 ms (97 to 128) | 3.8× |
+| FUSE `stat` command | 0.91 ms (0.87 to 1.11) | 4.24 ms (4.21 to 4.34) | 4.7× |
+| FUSE `cat` command | 1.15 ms (1.10 to 1.31) | 7.20 ms (7.00 to 7.27) | 6.3× |
 
-### Why Sync Writes Are 7× Slower
-
-Each L2 `fsync` must propagate synchronously through both FUSE layers:
-
-```
-L2 app calls fsync()
-  ↓
-L2 FUSE kernel → L2 fuse-pipe client → vsock
-  ↓
-L1 VolumeServer receives, calls fsync() on its FUSE mount
-  ↓ (BLOCKS until complete)
-L1 FUSE kernel → L1 fuse-pipe client → vsock
-  ↓
-Host VolumeServer receives, calls fsync() on btrfs
-  ↓ (BLOCKS until disk sync)
-Response propagates back through all layers
-```
-
-**Breakdown**:
-| Component | L1 | L2 |
-|-----------|----|----|
-| Async data write (10MB) | 56ms | 165ms (2.9×) |
-| Fsync overhead (10 ops) | 25ms total | 403ms total |
-| **Per-fsync latency** | **2.5ms** | **40ms (16×)** |
-
-The fsync alone is **16× slower** because it blocks through two FUSE layers.
+The longest L1 times are from the first run, with cold caches. The last two rows include
+starting the command. An L2 `fsync` on FUSE passes through both servers before it returns:
+L2's client, L1's server and FUSE client, then the host's server and btrfs.
 
 ### Network Performance (iperf3)
 
-Egress/ingress throughput (3-second tests, various block sizes and parallelism):
+`test_nested_l2_network_fuse`: `iperf3` between each VM and the host, 1 MiB blocks, one 2-second run
+each:
 
-| Direction | Block Size | Streams | L1 | L2 | Overhead |
-|-----------|------------|---------|----|----|----------|
-| **Egress** (VM→Host) | 128K | 1 | 42.4 Gbps | 11.0 Gbps | 3.9x |
-| | 128K | 4 | 38.0 Gbps | 12.8 Gbps | 3.0x |
-| | 1M | 1 | 43.1 Gbps | 9.0 Gbps | 4.8x |
-| | 1M | 8 | 33.1 Gbps | 12.3 Gbps | 2.7x |
-| **Ingress** (Host→VM) | 128K | 1 | 48.7 Gbps | 8.4 Gbps | 5.8x |
-| | 128K | 4 | 44.3 Gbps | 8.6 Gbps | 5.2x |
-| | 1M | 1 | 53.4 Gbps | 11.7 Gbps | 4.6x |
-| | 1M | 8 | 43.0 Gbps | 10.4 Gbps | 4.1x |
-
-- L1: 40-53 Gbps, L2: 8-13 Gbps (~4-5x overhead from double NAT)
-- Single stream often outperforms parallel (virtio queue contention)
+| Direction | Streams | L1 | L2 | L1/L2 |
+|-----------|---------|----|----|-------|
+| **Egress** (VM→Host) | 1 | 63.8 Gbps | 25.0 Gbps | 2.6× |
+| | 4 | 76.2 Gbps | 26.0 Gbps | 2.9× |
+| **Ingress** (Host→VM) | 1 | 67.2 Gbps | 24.7 Gbps | 2.7× |
+| | 4 | 62.5 Gbps | 15.0 Gbps | 4.2× |
 
 ### Optimizing L2 Workloads
 
-1. **Avoid fsync when possible** - async writes are only 3× slower, not 7×
-2. **Batch operations** - amortize fsync cost across many writes
-3. **Use local storage** - L2's local disk (`/tmp`) is nearly as fast as L1
-4. **Reduce FUSE readers** - saves memory at deeper nesting levels
+1. **Use local storage**: a 10 MB write to L2's own disk took half as long as one over FUSE,
+   and a read a thirteenth
+2. **Batch small operations**: each one is a round trip through two FUSE layers
+3. **Reduce FUSE readers**: saves memory at deeper nesting levels
 
 ```bash
 # L2 with reduced readers (saves ~400MB virtual memory)
@@ -234,29 +202,6 @@ FCVM_FUSE_TRACE_RATE=1 fcvm podman run ...
 
 ## Clone Benchmarks
 
-### 10-Clone Sequential
-
-| Metric | Average | Range |
-|--------|---------|-------|
-| **Snapshot load (UFFD)** | 9.08ms | 8.76-9.56ms |
-| **VM resume** | 0.48ms | 0.44-0.56ms |
-| **Core VM restore** | ~9.5ms | — |
-| **Full clone cycle** | 611ms | 587-631ms |
-
-Individual clone times: 631, 599, 611, 611, 615, 618, 618, 622, 587, 599ms
-
-### 10-Clone Parallel
-
-All 10 clones launched simultaneously:
-
-| Metric | Value |
-|--------|-------|
-| **Wall clock time** | **1.03s** |
-| **Snapshot load (UFFD)** | 9-11ms (consistent under load) |
-| **Individual clone times** | 743-1024ms |
-
-Core restore is ~10ms regardless of sequential or parallel. Single memory server handles 10 concurrent clones. Bottleneck is network teardown and state cleanup under contention.
-
 ### Clone Spawn → Exec-Ready Latency
 
 `bench/clone-latency.sh <label> <N>` boots a minimal alpine VM, snapshots it,
@@ -268,37 +213,41 @@ parsed from the `RUST_LOG=fcvm=debug` timeline; results land in
 
 ```bash
 make build
-bench/clone-latency.sh mylabel 10
+bench/clone-latency.sh mylabel 40
 ```
 
-Measured on Graviton3, alpine, rootless networking, 2 rounds × 10 clones:
+40 clones of one snapshot (alpine, rootless networking, `snapshot serve` in copy
+mode), started one after another and all left running:
 
-| Stage | Before | After |
-|-------|--------|-------|
-| firecracker resolution (`git ls-remote`) | 337 ms | 0.4 ms |
-| netns + pasta setup | 101 ms | 95 ms |
-| snapshot load + resume | 6 ms | 6 ms |
-| resume → exec-server-ready | 222 ms | 221 ms |
-| **total (p50)** | **673 ms** | **331 ms** |
-| `execve()` per clone | 35 | 19 |
+| | p50 | min | p90 | max |
+|---|---|---|---|---|
+| **spawn → exec-ready** | **34 ms** | 29 ms | 35 ms | 41 ms |
 
-Three hot-path costs were removed, all of them work that does not belong in a
-per-launch path:
+| Stage | p50 | min | max |
+|-------|-----|-----|-----|
+| process start, before the first log line | 3.4 ms | n/a | n/a |
+| Firecracker binary resolution | 0.7 ms | 0.7 ms | 2.2 ms |
+| listeners and state file | 0.5 ms | 0.4 ms | 0.5 ms |
+| network namespace and pasta | 14.6 ms | 11.5 ms | 16.1 ms |
+| snapshot load and resume | 2.6 ms | 2.4 ms | 10.2 ms |
+| resume → exec server ready | 11.6 ms | 9.8 ms | 15.5 ms |
 
-1. **`git ls-remote` to GitHub on every launch** (~337 ms, half the total). The
-   fork-branch resolution is now cached under `assets_dir/firecracker/` with a
-   TTL (`FCVM_FIRECRACKER_RESOLVE_TTL_SECS`, default 1h); `fcvm setup` always
-   re-queries and rewrites it, so a rebuilt fork is picked up immediately.
-2. **Repeated `--version` / `ldd --version` probes.** Cached per binary identity
-   (path + mtime + size), in-process and on disk, so a changed binary still
-   re-checks. Removes 3 execs per clone.
-3. **Per-command `ip` execs in the rootless namespace.** Each setup phase now
-   pipes all its `ip` commands through one `ip -batch` process, and the TAP
-   verification is the batch's last step instead of a second `nsenter`. Removes
-   10 execs per clone.
+The first row is the p50 of the wall-clock time minus the p50 of the time inside
+the process, so it has no range.
 
-The remaining `resume → exec-server-ready` (~221 ms) is guest-side work (fc-agent
-restore handshake) and is the next target.
+### Clones Started One at a Time and Ten at a Time
+
+`make bench-start-rate-run` ([bench/start-rate](bench/start-rate/README.md)) times
+each clone from process spawn until fcvm reports it healthy. nginx:alpine, 1 vCPU,
+256 MiB, rootless networking, `snapshot serve`; every clone stays up until the run
+ends, and none failed:
+
+| Clones | Starting at once | spawn → healthy p50 | p90 | max |
+|--------|------------------|---------------------|-----|-----|
+| 30 | 1 | 36.4 ms | 39.8 ms | 49.6 ms |
+| 100 | 10 | 44.5 ms | 55.4 ms | 56.6 ms |
+
+The 100 clones were all healthy 0.48 s after the first was started.
 
 ### Clone Clock Offset After Restore
 
@@ -340,25 +289,36 @@ guest's step, from the ACK's phases) was 0.58 ms median. The integration test
 ### Memory Shared Between Clones
 
 How much memory clones of one snapshot share depends on the restore backend
-(DESIGN.md, "The three memory backends", N=4 concurrent 1 GiB clones):
+([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). Four concurrent
+clones of one nginx:alpine snapshot (1 vCPU, 1024 MiB), 10 s after all were healthy,
+summed over every process of each clone (fcvm, Firecracker, the namespace holder and
+pasta):
 
-- **File backend** (`snapshot run --snapshot`): clean pages stay in the page cache, one
-  reclaimable copy for all clones; only pages a clone writes are its own (about 40 MiB per
-  clone measured).
-- **UFFD copy mode** (the default for `snapshot serve`): every page a clone faults is a
-  private copy in that clone. With working-set replay on, so is every page of the recorded
-  set.
-- **UFFD minor mode** (`--uffd-mode minor`): clean pages map one shared, sealed memfd; a
-  page a clone writes becomes its own.
+| Backend | Written pages per clone (`Private_Dirty`) | PSS, all four clones | Held outside the clones |
+|---------|------|------|------|
+| **File** (`snapshot run --snapshot`) | 44 MiB | 290 MiB | page cache of the memory file, reclaimable |
+| **UFFD copy** (the default for `snapshot serve`) | 161 MiB | 668 MiB | 255 MiB PSS in the serve process, nearly all clean page cache |
+| **UFFD minor** (`--uffd-mode minor`) | 44 MiB | 309 MiB | 391 MiB of shared memory, not reclaimable without swap |
+
+- **File backend**: clean pages stay in the page cache, one reclaimable copy for all
+  clones; only pages a clone writes are its own.
+- **UFFD copy mode**: every page a clone faults is a private copy in that clone. With
+  working-set replay on (the default, as here), so is every page of the recorded set.
+- **UFFD minor mode**: clean pages map one shared, sealed memfd; a page a clone writes
+  becomes its own.
 
 ### btrfs CoW Disk Snapshots
 
-Disk cloning uses btrfs reflinks:
+A 10 GiB rootfs image holding 2.7 GiB of data, already in the page cache:
 
-| Method | Time | Space |
-|--------|------|-------|
-| Regular copy (`cp`) | ~850ms | Full duplicate |
-| Reflink copy | **~1.5ms** | Zero until modified |
+| Method | Time (p50) | Runs | Space |
+|--------|------------|------|-------|
+| Regular copy (`cp --reflink=never`) | 344 ms | 5 | Full duplicate |
+| Reflink copy (`cp --reflink=always`) | **1.7 ms** | 20 | Zero until modified |
+| Subvolume snapshot of the snapshot's `disk/` (what a clone uses on btrfs) | 3.7 ms | 20 | Zero until modified |
+
+Each time includes starting the `cp` or `btrfs` command. A reflink's time grows with the
+number of extents in the image; a subvolume snapshot's does not.
 
 ---
 
@@ -419,9 +379,9 @@ grep "TRACE" trace.log
 |----------|----------------|
 | General workloads | Use default 64 FUSE readers |
 | Read-heavy | 16 readers is optimal |
-| Write-heavy | 64+ readers needed |
+| Write-heavy | 64 readers |
 | Memory constrained | Reduce to 8-16 readers |
-| Nested VMs (L2+) | Avoid fsync, use local disk |
+| Nested VMs (L2+) | Use local disk |
 | Debug latency | Enable FUSE tracing |
 | Many clones | File backend (`snapshot run --snapshot`) or `--uffd-mode minor` |
 | Fast disk copies | Use btrfs reflinks |
