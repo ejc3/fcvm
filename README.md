@@ -6,7 +6,7 @@ fcvm is built around snapshots, so that a VM is restored rather than booted. The
 
 - From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 37.1 ms for an fcvm clone served by `fcvm snapshot serve` and 49.0 ms for one restored from the snapshot's memory file, on a bare-metal host that was already running and sent the requests itself. Over the network from that host, AWS Lambda took 45.9 ms warm and 154.3 ms from a cold start, and an EC2 launch from an AMI took 7,922 ms ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
 - From spawning `fcvm snapshot run` to its guest's exec server being ready, the median of 40 clones was 34 ms and the fastest 29 ms; loading and resuming the snapshot took 2.6 ms at the median (Graviton4, alpine, rootless networking, `snapshot serve`; [PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency))
-- Clones restored from a snapshot's memory file share its clean pages through the host page cache; in one run of four idle 1 GiB nginx:alpine clones, each held 44 MiB of its own on average, fcvm's processes included ([DESIGN.md](DESIGN.md#clone-memory-sharing))
+- Clones restored from a snapshot's memory file share its clean pages through the host page cache; four idle 1 GiB nginx:alpine clones restored with `snapshot run --snapshot` (the File backend) each held 49 MiB of their own (median of 7 runs, 44 to 49), fcvm's processes included ([DESIGN.md](DESIGN.md#clone-memory-sharing))
 - Three network modes: rootless (no root required), bridged, and routed (native IPv6 kernel routing, no userspace proxy)
 - Interactive containers behave like local ones: `-it`, colors, Ctrl+C, vim
 
