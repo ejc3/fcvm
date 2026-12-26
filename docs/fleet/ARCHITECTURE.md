@@ -2178,6 +2178,10 @@ p99, in ms.
   98.0 ms p50 (350.7 and 351.3 for the build this started from).
 - **The disk** costs the same as before. It grows with the extents of a player's disk image: 3.6 to 8.8 ms for images of
   300 to 1,000 extents, in both arms.
+  Each life's writes added extents, so the step grew as a player played (#3049). A sleep now compacts the most
+  fragmented parts of a disk of more than 256 extents after the disk is captured. On a c8gd.metal-24xl with half of 64
+  players on each build for 7 minutes, the step went from 5.6 ms in the first minute to 6.9 ms in the seventh without
+  it (690 extents) and from 5.1 to 3.8 ms with it (210 extents).
 
 ### Measured: 96 players on one host
 

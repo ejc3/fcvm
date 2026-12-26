@@ -539,12 +539,138 @@ fn reflink_source_for_clone(base_rootfs: &Path, vm_id: &str) -> PathBuf {
         .join(format!("{idx}.raw"))
 }
 
+/// A `--memory-dir` snapshot whose disks hold more extents than this has its most crowded
+/// windows compacted ([`compact_crowded_windows`]).
+///
+/// A VM that sleeps and wakes again and again (a potato player) carries its disk from
+/// generation to generation, and each life's scattered 4 KiB writes add extents: 500 in the
+/// first minute of play, 860 after 100 lives. Counting and reflinking the disk while the VM is
+/// paused costs about 1.1 ms per 100 extents, and the next wake's reflink nearly as much (#3049).
+pub const COMMIT_FREE_COMPACT_ABOVE: u64 = 256;
+
+/// How many windows one `--memory-dir` snapshot compacts at most: about 5 ms, after the disk
+/// was captured. A defrag of the whole image took 63 to 80 ms, most of it spent walking the
+/// extents it leaves alone.
+const COMMIT_FREE_COMPACT_WINDOWS: usize = 8;
+
+/// The aligned length [`compact_crowded_windows`] rewrites as one extent.
+const COMPACT_WINDOW: u64 = 256 << 10;
+
+/// Fewer extents than this that touch the one before them do not make a window worth a rewrite.
+const COMPACT_MIN_JOINS: u32 = 3;
+
+/// Rewrite the `most` windows of [`COMPACT_WINDOW`] bytes with the most small extents among the
+/// files of `disk_dir`, each into as few extents as btrfs can, and return how many were
+/// rewritten. Only extents that touch count, since a hole between two keeps them apart. It
+/// syncs nothing itself, so it commits no transaction. A filesystem that refuses (not btrfs)
+/// leaves the files as they are: the contents never change either way.
+fn compact_crowded_windows(
+    disk_dir: &Path,
+    most: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> usize {
+    use std::os::fd::AsRawFd;
+    let Ok(dir_fd) = open_dir_fd(disk_dir) else {
+        return 0;
+    };
+    let mut files = Vec::new();
+    // (joins, file, window)
+    let mut crowded: Vec<(u32, usize, u64)> = Vec::new();
+    for name in names_at(&dir_fd) {
+        let Ok(file) = openat_file(&dir_fd, &name, libc::O_RDWR | libc::O_NONBLOCK, 0) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut joins = std::collections::BTreeMap::<u64, u32>::new();
+        let mut previous_end = None;
+        let read = super::extents::for_each_extent(&file, |extent| {
+            if previous_end == Some(extent.start) && !extent.start.is_multiple_of(COMPACT_WINDOW) {
+                *joins.entry(extent.start / COMPACT_WINDOW).or_default() += 1;
+            }
+            previous_end = Some(extent.start + extent.len);
+            std::ops::ControlFlow::Continue(())
+        });
+        if read.is_err() {
+            continue;
+        }
+        crowded.extend(
+            joins
+                .into_iter()
+                .filter(|(_, joins)| *joins >= COMPACT_MIN_JOINS)
+                .map(|(window, joins)| (joins, files.len(), window)),
+        );
+        files.push(file);
+    }
+    crowded.sort_unstable_by(|a, b| b.cmp(a));
+    let mut rewritten = 0;
+    for (_, file, window) in crowded.into_iter().take(most) {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        let args = BtrfsIoctlDefragRangeArgs {
+            start: window * COMPACT_WINDOW,
+            len: COMPACT_WINDOW,
+            flags: BTRFS_DEFRAG_RANGE_START_IO,
+            extent_thresh: COMPACT_WINDOW as u32,
+            compress_type: 0,
+            unused: [0; 4],
+        };
+        // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
+        let rc =
+            unsafe { libc::ioctl(files[file].as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
+        // Zero, or how many sectors the kernel handled.
+        if rc < 0 {
+            debug!(error = %std::io::Error::last_os_error(), "compacting a disk window refused");
+            break;
+        }
+        rewritten += 1;
+    }
+    rewritten
+}
+
+/// The names in the directory `dir_fd` is open on, without `.` and `..`; none if it cannot be
+/// read.
+fn names_at(dir_fd: &std::fs::File) -> Vec<std::ffi::CString> {
+    use std::os::fd::AsRawFd;
+    let mut names = Vec::new();
+    // SAFETY: `dir_fd` is an open descriptor; the duplicate is owned by the stream below.
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return names;
+    }
+    // SAFETY: `dup_fd` is a descriptor this function owns, closed here or by `closedir`.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        // SAFETY: as above; `fdopendir` did not take it.
+        unsafe { libc::close(dup_fd) };
+        return names;
+    }
+    loop {
+        // SAFETY: `dirp` is the open stream made above.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` of a returned entry is NUL-terminated.
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: `dirp` is open and not used after this.
+    unsafe { libc::closedir(dirp) };
+    names
+}
+
 /// Compact small CoW extents in a newly published snapshot's `disk/` directory when the total
 /// extent count sits in `(CLONE_REFLINK_MAX_EXTENTS, REFLINK_MAX_EXTENTS]` and the clone
 /// reflink path is enabled, materialize `disk-shards/` inside the pinned `snap_dir_fd` when the
 /// resulting extent count fits `<= CLONE_REFLINK_MAX_EXTENTS`, and return the exact extent
 /// count (or `Ok(None)` if the count exceeds the scan limit or cannot be read, so a capped
-/// lower bound is never persisted as an exact count).
+/// lower bound is never persisted as an exact count). A `commit_free` snapshot, which must not
+/// sync, has its most crowded windows compacted instead, above [`COMMIT_FREE_COMPACT_ABOVE`].
 ///
 /// Real I/O errors during compaction (such as `sync_all()` failing) are returned as `Err` so
 /// publication fails loudly instead of publishing an unsynced disk; unsupported defrag on
@@ -571,74 +697,64 @@ pub(crate) fn prepare_snapshot_disk_extents_pinned(
     let Some(before) = exact_dir_extents_within(&disk_dir, scan_limit) else {
         return Ok(None);
     };
-    let result =
-        if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit {
+    let result = if commit_free && before > COMMIT_FREE_COMPACT_ABOVE {
+        let compacted = compact_crowded_windows(&disk_dir, COMMIT_FREE_COMPACT_WINDOWS, cancelled);
+        if compacted == 0 {
             before
         } else {
-            let disk_dir_name =
-                std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
-                    .expect("static subdir name");
-            if let Ok(disk_dir_fd) = openat_file(
-                snap_dir_fd,
-                &disk_dir_name,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            ) {
-                use std::os::fd::AsRawFd;
-                let dup_fd =
-                    unsafe { libc::fcntl(disk_dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-                if dup_fd >= 0 {
-                    let dirp = unsafe { libc::fdopendir(dup_fd) };
-                    if dirp.is_null() {
-                        unsafe { libc::close(dup_fd) };
-                    } else {
-                        let mut names = Vec::new();
-                        loop {
-                            let ent = unsafe { libc::readdir(dirp) };
-                            if ent.is_null() {
-                                break;
-                            }
-                            let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-                            let bytes = cname.to_bytes();
-                            if bytes == b"." || bytes == b".." {
-                                continue;
-                            }
-                            names.push(cname.to_owned());
-                        }
-                        unsafe { libc::closedir(dirp) };
-                        for cname in names {
-                            if cancelled.load(Ordering::Acquire) {
-                                return Ok(None);
-                            }
-                            let ro = match openat_file(&disk_dir_fd, &cname, libc::O_RDONLY, 0) {
-                                Ok(f) => f,
-                                Err(_) => continue,
-                            };
-                            if !ro.metadata().is_ok_and(|m| m.is_file()) {
-                                continue;
-                            }
-                            drop(ro);
-                            let rw = openat_file(&disk_dir_fd, &cname, libc::O_RDWR, 0)?;
-                            if let Some((b, a)) = defrag_snapshot_disk_file(&rw)? {
-                                info!(
-                                    disk = %cname.to_string_lossy(),
-                                    extents_before = b,
-                                    extents_after = a,
-                                    "compacted small extents in snapshot disk"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
-            }
             let Some(after) = exact_dir_extents_within(&disk_dir, scan_limit) else {
                 return Ok(None);
             };
+            debug!(
+                extents_before = before,
+                extents_after = after,
+                windows = compacted,
+                "compacted crowded windows of a commit-free snapshot's disk"
+            );
             after
+        }
+    } else if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit {
+        before
+    } else {
+        let disk_dir_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
+            .expect("static subdir name");
+        if let Ok(disk_dir_fd) = openat_file(
+            snap_dir_fd,
+            &disk_dir_name,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        ) {
+            for cname in names_at(&disk_dir_fd) {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let ro = match openat_file(&disk_dir_fd, &cname, libc::O_RDONLY, 0) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                if !ro.metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                drop(ro);
+                let rw = openat_file(&disk_dir_fd, &cname, libc::O_RDWR, 0)?;
+                if let Some((b, a)) = defrag_snapshot_disk_file(&rw)? {
+                    info!(
+                        disk = %cname.to_string_lossy(),
+                        extents_before = b,
+                        extents_after = a,
+                        "compacted small extents in snapshot disk"
+                    );
+                }
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(after) = exact_dir_extents_within(&disk_dir, scan_limit) else {
+            return Ok(None);
         };
+        after
+    };
     if !cancelled.load(Ordering::Acquire)
         && !commit_free
         && clone_limit > 0
@@ -3507,6 +3623,64 @@ mod snapshot_dir_tests {
         assert!(
             !reflink_is_cheaper(recorded_over, 1_000_000),
             "raising clone limit arbitrarily must not reflink a capped-out disk"
+        );
+    }
+
+    /// A disk carried through many `--memory-dir` snapshots, as a potato player's is, keeps a
+    /// bounded number of extents: without compaction every life's scattered writes stay in it
+    /// as extents of their own, and the paused VM's disk step grows with them (#3049).
+    #[test]
+    fn a_disk_carried_through_commit_free_snapshots_keeps_few_extents() {
+        use std::os::unix::fs::FileExt;
+        const BLOCKS: u64 = 4096; // 16 MiB: 64 windows
+        const LIVES: u64 = 40;
+        const WRITES: u64 = 32;
+        let dir = btrfs_tempdir();
+        let mut expected = vec![0x11u8; (BLOCKS * 4096) as usize];
+        let mut disk = dir.path().join("gold.raw");
+        std::fs::write(&disk, &expected).unwrap();
+        let mut counts = Vec::new();
+        for life in 0..LIVES {
+            let snapshot = dir.path().join(format!("generation-{life}"));
+            std::fs::create_dir_all(snapshot.join("disk")).unwrap();
+            let next = snapshot.join("disk/disk.raw");
+            reflink_file(&disk, &next).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&next).unwrap();
+            for write in 0..WRITES {
+                // Every other block of 8 windows, in another place each life.
+                let block = (write % 8) * 64 + (write / 8 * 2 + life * 14) % 64;
+                let bytes = [(life + 2) as u8; 4096];
+                file.write_all_at(&bytes, block * 4096).unwrap();
+                expected[(block * 4096) as usize..][..4096].copy_from_slice(&bytes);
+                // One extent a write, as the guest's own flushes leave them.
+                file.sync_data().unwrap();
+            }
+            drop(file);
+            let recorded = prepare_snapshot_disk_extents(&snapshot, true)
+                .unwrap()
+                .unwrap();
+            let actual = crate::storage::extents::extents_up_to(
+                &std::fs::File::open(&next).unwrap(),
+                u64::MAX - 1,
+            )
+            .unwrap();
+            assert_eq!(recorded, actual, "life {life} recorded another count");
+            counts.push(actual);
+            disk = next;
+        }
+        assert!(
+            counts.iter().max().unwrap() > &128,
+            "the writes made no extents, so this shows nothing: {counts:?}"
+        );
+        assert!(
+            counts
+                .iter()
+                .all(|count| *count <= COMMIT_FREE_COMPACT_ABOVE),
+            "extents after each life: {counts:?}"
+        );
+        assert!(
+            std::fs::read(&disk).unwrap() == expected,
+            "compaction changed the disk's contents"
         );
     }
 
