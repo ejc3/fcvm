@@ -225,9 +225,9 @@ bench/clone-latency.sh mylabel 40
 40 clones of one snapshot (alpine, rootless networking, `snapshot serve` in copy
 mode), started one after another and all left running:
 
-| | p50 | min | p90 | max |
+| | p50 | p90 | min | max |
 |---|---|---|---|---|
-| **spawn → exec-ready** | **34 ms** | 29 ms | 35 ms | 41 ms |
+| **spawn → exec-ready** | **34 ms** | 35 ms | 29 ms | 41 ms |
 
 | Stage | p50 | min | max |
 |-------|-----|-----|-----|
