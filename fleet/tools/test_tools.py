@@ -4,17 +4,22 @@ No GPU, coordinator or image library: fake servers on loopback ports the kernel 
 
     make -C fleet/tools test
 """
+import asyncio
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "renderer", "tools"))
@@ -997,11 +1002,71 @@ class PathrunLighting(unittest.TestCase):
         self.assertEqual(pathrun.due(tods, i, 14.0), (None, 4))
 
 
+def broadcast_late():
+    spec = importlib.util.spec_from_file_location("broadcast_late", os.path.join(HERE, "broadcast-late.py"))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
 class BroadcastLate(unittest.TestCase):
+    def test_every_tile_can_be_told_to_stop(self):
+        delays, _ = broadcast_late().parse_case("all=70,all=stop@3", 3)
+        self.assertEqual(delays, [(70.0, 0.0, 3.0)] * 3)
+
+    def test_a_kept_tile_is_cut_again_for_other_settings(self):
+        tool, cuts = broadcast_late(), []
+
+        def ffmpeg(argv, **_):
+            cuts.append(argv)
+            with open(argv[-1], "wb") as f:
+                f.write(b"\0\0\0\1\x09\x10frame")
+
+        tool.subprocess = types.SimpleNamespace(run=ffmpeg)
+        with tempfile.TemporaryDirectory() as d:
+            reel = os.path.join(d, "reel")
+            with open(reel, "wb") as f:
+                f.write(b"reel")
+            a = types.SimpleNamespace(reel=reel, rows=1, cols=2, tile_kbps=3000)
+            for kbps, total in [(3000, 2), (3000, 2), (1000, 4)]:
+                a.tile_kbps = kbps
+                tool.cut_tiles(a, Path(d))
+                self.assertEqual(len(cuts), total)
+            with open(reel, "ab") as f:
+                f.write(b" recorded again")
+            tool.cut_tiles(a, Path(d))
+            self.assertEqual(len(cuts), 6)
+
+    def test_percentiles_are_named_as_the_worst_window_and_null_without_frames(self):
+        tool = broadcast_late()
+        names = ("tile_lateness_ms", "decode_ms", "wait_ms", "encode_ms", "out_lateness_ms")
+
+        def window(p50):
+            return {name: {"p50": p50, "p95": p50, "max": p50} for name in names}
+
+        self.assertEqual(tool.worst_window([window(3.0), window(9.0), window(None)])["decode_ms"]["p50"], 9)
+        self.assertIsNone(tool.worst_window([window(None)])["decode_ms"]["p50"])
+
+    def test_fewer_than_two_frames_is_reported_as_no_output(self):
+        tool = broadcast_late()
+        viewer = object.__new__(tool.Viewer)
+        for got in ([], [(5, 100.0)]):
+            viewer.got = got
+            self.assertEqual(viewer.summary(0.0),
+                             {"frames": len(got), "skipped": None, "repeated": None, "longest_ms": None})
+
+    def test_a_failed_layout_post_is_counted(self):
+        tool = broadcast_late()
+        port = server(lambda c: (c.recv(1 << 16), c.sendall(b"HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n")))
+        tally = {"posted": 0, "failed": 0}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            asyncio.run(tool.post_retile(port, {"generation": 1}, tally))
+        self.assertEqual(tally, {"posted": 1, "failed": 1})
+        self.assertIn("posting the layout failed", err.getvalue())
+
     def test_it_runs_the_aggregator_with_the_broadcasts_arguments(self):
-        spec = importlib.util.spec_from_file_location("broadcast_late", os.path.join(HERE, "broadcast-late.py"))
-        tool = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(tool)
+        tool = broadcast_late()
         with open(os.path.join(HERE, "..", "..", "src", "fleet", "coord", "broadcast.rs")) as f:
             source = f.read()
         late = re.search(r'^const LATE_MS: &str = "(\d+)";$', source, re.M).group(1)
