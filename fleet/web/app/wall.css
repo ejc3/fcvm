@@ -69,6 +69,8 @@ h1, h2, h3, p { margin: 0; }
 .hud-top > * { height: 56px; }
 .views { flex: none; display: flex; align-items: center; gap: 14px; }
 .site { font: 600 15px var(--mono); color: var(--fcvm); }
+/* Two quick taps are two presses, never a double tap to zoom. */
+a, button { touch-action: manipulation; }
 .mode-switch { display: flex; }
 .mode-link { position: relative; min-height: 44px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 6px; font: 500 15px var(--sans); color: var(--quiet); text-decoration: none; pointer-events: auto; }
 .mode-link:hover, .mode-link[aria-current="page"] { color: #ffffff; }
@@ -135,7 +137,7 @@ h1, h2, h3, p { margin: 0; }
   .top-bar .actions { min-height: 44px; margin-left: auto; }
   .top-bar .mode-switch { order: 1; flex: 0 0 100%; margin-left: -2px; }
   .phone .views .site { display: none; }
-  .phone > .views { margin: 0 6px; }
+  .phone > .views { margin: -8px 6px -6px; }
 }
 @media (max-width: 460px) {
   .mode-link { padding: 0 3px; font-size: 14px; letter-spacing: -0.025em; }

@@ -2211,7 +2211,10 @@ test("phone: the image full width at the top, the strip under it, one button in 
   const vh = page.viewportSize()!.height;
   const img = await page.evaluate(() => window.__fleet!.view().layout!.image);
   expect(img.w).toBe(vw);
-  expect(img.y).toBeLessThan(80);
+  // Under the title and, over the picture as on every other page, the links to them.
+  expect(img.y).toBeLessThan(108);
+  const nav = (await page.locator("nav.mode-switch").boundingBox())!;
+  expect(nav.y + nav.height).toBeLessThanOrEqual(img.y + 1);
   // The tags sit on the image.
   const tag = await page.getByTestId("side-fcvm").boundingBox();
   expect(tag!.y).toBeGreaterThanOrEqual(img.y);

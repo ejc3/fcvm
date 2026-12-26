@@ -54,6 +54,20 @@ test("one press on Music turns the sound on too", async ({ page }) => {
   await expect(how).toContainText("Turn on Music and the flaps flip on the beat.");
 });
 
+test("turning the sound on turns the music on, after an Off too", async ({ page }) => {
+  await open(page);
+  const sound = page.getByTestId("starts-sound");
+  const music = page.getByTestId("starts-music-sync");
+  await expect(music).toHaveText("Music: off");
+  await sound.click();
+  await expect(music).toHaveText("Music: on");
+  await music.click();
+  await expect(music).toHaveText("Music: off");
+  await sound.click();
+  await sound.click();
+  await expect(music).toHaveText("Music: on");
+});
+
 test("Music off is this viewer's own: nobody else's music stops", async ({ page, context }) => {
   await open(page);
   const other = await context.newPage();

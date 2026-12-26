@@ -180,6 +180,8 @@ export interface StartsEngineState {
    * host's other frames do not change the board or the mode the page shows.
    */
   holdIdentity: { mode: StartsSubMode; sceneId: number } | null;
+  /** The mode and scene this viewer last pressed, until the host's keyframe in them arrives. */
+  asked: { mode: StartsSubMode; sceneId: number } | null;
   receiptsSeen: number;
 }
 
@@ -253,6 +255,7 @@ export function createStartsState(): StartsEngineState {
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
     holdIdentity: null,
+    asked: null,
     receiptsSeen: 0,
   };
 }
@@ -354,6 +357,10 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   const held = state.holdIdentity;
   if (held !== null && frame.kind === "keyframe" && frame.mode === held.mode && frame.sceneId === held.sceneId) {
     state.holdIdentity = null;
+  }
+  const asked = state.asked;
+  if (asked !== null && state.holdIdentity === null && frame.kind === "keyframe" && frame.mode === asked.mode && frame.sceneId === asked.sceneId) {
+    state.asked = null;
   }
   // A new host has been asked for the mode and scene the page shows: until it answers with a
   // keyframe in them, its frames in another mode do not move the page's mode or its board.
@@ -643,6 +650,8 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
 export interface StartsHudSnapshot {
   mode: StartsSubMode;
   sceneId: number;
+  /** What the mode and scene buttons show as pressed (`chosenBoard`); the rest of the page follows the board. */
+  chosen: { mode: StartsSubMode; sceneId: number };
   sceneLabel: string;
   ramDiskMode: boolean;
   audioSyncActive: boolean;
@@ -762,6 +771,11 @@ export function pickContrastInk(r: number, g: number, b: number): "#0d0f14" | "#
   return srgbRelativeLuminance(r, g, b) > 0.1791 ? "#0d0f14" : "#f2f5f0";
 }
 
+/** What the mode and scene buttons show as pressed: the viewer's own press at once, before the host has answered it. */
+export function chosenBoard(state: StartsEngineState): { mode: StartsSubMode; sceneId: number } {
+  return state.asked ?? { mode: state.mode, sceneId: state.sceneId };
+}
+
 export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const s = state.lastSummary;
   const scene = SHOW_SCENES.find((sc) => sc.id === state.sceneId) ?? SHOW_SCENES[0]!;
@@ -784,6 +798,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   return {
     mode: state.mode,
     sceneId: state.sceneId,
+    chosen: chosenBoard(state),
     sceneLabel: scene.label,
     ramDiskMode: state.ramDiskMode,
     audioSyncActive: state.audioSyncActive,

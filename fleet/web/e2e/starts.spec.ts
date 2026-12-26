@@ -347,3 +347,42 @@ for (const width of [390, 1024, 1280, 1728]) {
     await context.close();
   });
 }
+
+test.describe("a finger on the mode buttons", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("counts when it lifts, with no click after it, and once when a click follows", async ({ page }) => {
+    await page.goto("/?mode=starts&debug=1");
+    const mode = (m: string) => page.getByTestId(`starts-mode-${m}`);
+    await expect(mode("show")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("starts-provenance")).toContainText("Simulated feed");
+    // As Safari leaves a quick tap: the finger's own events, and no click.
+    const lift = (m: string, off = 0) =>
+      mode(m).evaluate((b, dx) => {
+        const r = b.getBoundingClientRect();
+        b.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch", clientX: r.right + dx - (dx === 0 ? r.width / 2 : 0), clientY: r.top + r.height / 2 }));
+        return new Promise((done) => requestAnimationFrame(() => done(null)));
+      }, off);
+    await lift("ping");
+    await expect(mode("ping")).toHaveAttribute("aria-pressed", "true");
+    // A finger that slid off the button first presses nothing.
+    await lift("remember", 40);
+    await expect(mode("ping")).toHaveAttribute("aria-pressed", "true");
+    await expect(mode("remember")).toHaveAttribute("aria-pressed", "false");
+    await page.evaluate(() => {
+      const w = window as unknown as { chose: number };
+      const c = window.__starts!.client;
+      const choose = c.choose.bind(c);
+      w.chose = 0;
+      c.choose = (pick) => {
+        w.chose += 1;
+        choose(pick);
+      };
+    });
+    await mode("show").tap();
+    await expect(mode("show")).toHaveAttribute("aria-pressed", "true");
+    await expect(mode("remember")).toHaveAttribute("aria-pressed", "false");
+    await expect.poll(() => page.evaluate(() => window.__starts!.client.state.mode)).toBe("show");
+    expect(await page.evaluate(() => (window as unknown as { chose: number }).chose), "one press").toBe(1);
+  });
+});

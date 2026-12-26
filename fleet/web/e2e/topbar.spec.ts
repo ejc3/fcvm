@@ -45,6 +45,9 @@ for (const size of SIZES) {
       for (const href of hrefs) {
         await page.goto(href);
         await expect(page.locator("nav.mode-switch")).toBeVisible();
+        const top = (await page.locator("nav.mode-switch").boundingBox())!.y;
+        // At most under two rows of the narrowest phone's name and controls, and over the picture.
+        if (top > 110) faults.push(`${href}: the links to the other pages start ${Math.round(top)} px down, not at the top`);
         // The controls that arrive with the fleet's first snapshot are awaited, so the
         // measurement below always includes them.
         if (href === "/") await expect(page.getByTestId(size.touch ? "phone-play" : "play")).toBeVisible();

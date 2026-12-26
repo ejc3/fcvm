@@ -2,6 +2,7 @@
 // prints. React and the frame drawer read these and compute nothing themselves.
 
 import { serverNow } from "./clock.ts";
+import { STARTS_BOOT_STEPS } from "./starts-notice.ts";
 import * as fmt from "./format.ts";
 import {
   DETAIL_TILE_PX,
@@ -598,8 +599,20 @@ export function sleepView(st: FleetState, srvNow: number, online: boolean, wakin
     };
   }
   const start = p.woke_at ?? srvNow;
+  return {
+    state: "waking",
+    title: gpus > 0 ? `WAKING ${fmt.count(gpus, "GPU", "GPUs")}` : "WAKING THE GPUs",
+    line: "The fleet scaled to zero while nobody was watching. Each step is reported by the hosts as it completes.",
+    clock: fmt.raceClock(srvNow - start),
+    steps: wakeSteps(p, start),
+    wake: null,
+  };
+}
+
+/** Each phase of the wake that began at `start`, as far as its hosts have reached it. */
+function wakeSteps(p: FleetState["fleet"]["power"], start: number): WakeStep[] {
   const hosts = p.hosts.length;
-  const steps: WakeStep[] = WAKE_PHASES.map((phase) => {
+  return WAKE_PHASES.map((phase) => {
     const reached = p.hosts.map((h) => h.phases.find((x) => x.phase === phase)?.at ?? null);
     const done = reached.filter((x): x is number => x !== null);
     const all = hosts > 0 && done.length === hosts;
@@ -610,12 +623,39 @@ export function sleepView(st: FleetState, srvNow: number, online: boolean, wakin
       value: all ? fmt.raceClock(Math.max(...done) - start) : done.length > 0 ? `${done.length} of ${fmt.count(hosts, "host", "hosts")}` : "",
     };
   });
+}
+
+/**
+ * How long after a wake the Starts page goes on counting for a board that no host serves yet.
+ * A host makes the board's first VM once its agent runs, so the board comes after the wall.
+ * Past this, and with no Starts machine on its way, nothing says one will come.
+ */
+export const STARTS_BOARD_WAIT_MS = 240_000;
+
+/**
+ * `sleepView` for the Starts page, whose wait ends with a board to show and not with the wall:
+ * one more step, and the same card and clock until a host serves the board. `blocked`: this page
+ * may not stream (the check, or no place), and once the fleet is awake its overlay says that.
+ */
+export function startsSleepView(st: FleetState, srvNow: number, online: boolean, waking: boolean, blocked: boolean): SleepView | null {
+  const base = sleepView(st, srvNow, online, waking);
+  if (base?.state === "asleep" || st.starts !== null) return base;
+  const boot = st.fleet.starts_boot;
+  const board: WakeStep = { phase: "starts_board", label: "board serving", state: "waiting", value: boot === null ? "" : (STARTS_BOOT_STEPS[boot.step] ?? "") };
+  if (base !== null) return { ...base, steps: [...base.steps, board] };
+  if (blocked) return null;
+  const p = st.fleet.power;
+  const awake = Math.max(p.woke_at ?? 0, p.last_wake?.awake_at ?? 0);
+  // A Starts machine that began to start in the wake's time is still that wake's, however long it takes.
+  const woke = p.woke_at !== null && Math.min(srvNow, boot?.since ?? srvNow) - awake < STARTS_BOARD_WAIT_MS ? p.woke_at : null;
+  const since = woke ?? boot?.since ?? null;
+  if (since === null) return null;
   return {
     state: "waking",
-    title: gpus > 0 ? `WAKING ${fmt.count(gpus, "GPU", "GPUs")}` : "WAKING THE GPUs",
-    line: "The fleet scaled to zero while nobody was watching. Each step is reported by the hosts as it completes.",
-    clock: fmt.raceClock(srvNow - start),
-    steps,
+    title: "STARTING THE BOARD",
+    line: "The board starts here by itself as soon as a host serves it.",
+    clock: fmt.raceClock(srvNow - since),
+    steps: woke === null ? [board] : [...wakeSteps(p, woke), board],
     wake: null,
   };
 }

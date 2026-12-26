@@ -24,7 +24,8 @@ export interface StartsNotice {
   short: string;
 }
 
-const STEPS: Record<string, string> = {
+/** How far the Starts machine has got, by the coordinator's `starts_boot.step`. */
+export const STARTS_BOOT_STEPS: Record<string, string> = {
   instance_pending: "waiting for EC2",
   booted: "booting",
   agent_connected: "starting the demo",
@@ -50,7 +51,7 @@ export function startsNotice(i: StartsNoticeInput): StartsNotice | null {
   } else if (i.shortage !== null && i.boot === null) {
     rest = " EC2 has no spot machine for Starts right now; still trying.";
   } else {
-    const step = i.boot === null ? undefined : STEPS[i.boot.step];
+    const step = i.boot === null ? undefined : STARTS_BOOT_STEPS[i.boot.step];
     const so = i.boot === null ? "" : `${step === undefined ? "" : `: ${step}`}, ${elapsed(i.now - i.boot.since)} so far`;
     const then = i.machineRate === null ? "" : ` That one does about ${i.machineRate.toLocaleString("en-US")} a second.`;
     rest = i.boot === null ? ` Its own machine is not up yet.${then}` : ` Its own machine is starting${so}.${then}`;
