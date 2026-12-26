@@ -75,18 +75,19 @@ images() {
     sudo cp "$WORK/ca.crt" /usr/local/share/ca-certificates/fcvm-bench-replay.crt; sudo update-ca-certificates >/dev/null
 }
 
-snapshot() { # ENGINE CPUS PAGES: the browser started and warm, none of the test pages loaded
-    local tag="bb-$1-$2-$3" huge=(); [ -f "$WORK/$tag.json" ] && return; log "snapshot $tag"
+snapshot() { # ENGINE CPUS PAGES STACK: the browser started and warm, none of the test pages loaded. Made on the
+    # stack its clones run on: a clone of a snapshot from the other one rewrites its route to the gateway, over 100 ms.
+    local tag="bb-$1-$2-$3-$4" huge=(); [ -f "$WORK/$tag.json" ] && return; log "snapshot $tag"
     [ "$3" != huge ] || huge=(--hugepages)
     "$FCVM" podman prepare --tag "$tag" --force "${huge[@]}" --name "prep-$tag" --cpu "$2" --mem "$MEM" \
-        --network rootless --dns 10.0.2.2 --publish 9222:9222 "localhost/bb-$1" > "$WORK/$tag.json.tmp" 2> "$WORK/log/$tag.log"
+        --network rootless --rootless-stack "$4" --dns 10.0.2.2 --publish 9222:9222 "localhost/bb-$1" > "$WORK/$tag.json.tmp" 2> "$WORK/log/$tag.log"
     mv "$WORK/$tag.json.tmp" "$WORK/$tag.json"
 }
 
 serves=()
-serve() { # ENGINE CPUS PAGES MODE KEY -> pid. One recorded working set per page set.
-    local tag="bb-$1-$2-$3" l="$WORK/log/serve-$1-$2-$3-$4-$5.log" i
-    FCVM_UFFD_WORKING_SET_KEY="$5" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$4" --uffd-prefetch on > "$l" 2>&1 < /dev/null & pid=$!
+serve() { # ENGINE CPUS PAGES STACK MODE KEY -> pid. One recorded working set per page set.
+    local tag="bb-$1-$2-$3-$4" l="$WORK/log/serve-$1-$2-$3-$4-$5-$6.log" i
+    FCVM_UFFD_WORKING_SET_KEY="$6" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$5" --uffd-prefetch on > "$l" 2>&1 < /dev/null & pid=$!
     serves+=("$pid"); echo "$pid" >> "$WORK/serves"
     for i in $(seq 600); do grep -q 'Waiting for VMs' "$l" && return; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: no memory server for $tag" >&2; tail -5 "$l" >&2; exit 3
@@ -94,7 +95,7 @@ serve() { # ENGINE CPUS PAGES MODE KEY -> pid. One recorded working set per page
 unserve() { local p; for p in "${serves[@]}"; do kill -TERM "$p" 2>/dev/null || true; done; for p in "${serves[@]}"; do wait "$p" 2>/dev/null || true; done; serves=(); }
 
 arm() { # NAME ENGINE CPUS PAGES MODE STACK KEY
-    snapshot "$2" "$3" "$4"; serve "$2" "$3" "$4" "$5" "$7"
+    snapshot "$2" "$3" "$4" "$6"; serve "$2" "$3" "$4" "$6" "$5" "$7"
     jq -nc --arg name "$1" --arg engine "$2" --argjson cpus "$3" --arg pages "$4" --arg mode "$5" --arg stack "$6" --argjson serve "$pid" '{name:$name,kind:"vm",engine:$engine,cpus:$cpus,pages:$pages,mode:$mode,stack:$stack,serve:$serve}'
 }
 harness() { # ARMS-LINES SUITE OUT [more]: with the replay's resolver, in a mount namespace of its own
