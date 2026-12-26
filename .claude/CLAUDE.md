@@ -2189,7 +2189,7 @@ The env var is automatically passed to the guest via kernel boot parameters (`fu
 
 ### L2 Performance Expectations
 
-FUSE in an L2 VM passes through two FUSE layers. Measured L2/L1 ratios are 4 to 6
+FUSE in an L2 VM passes through two FUSE layers. Measured L2/L1 ratios on FUSE are 3.8 to 6.3
 ([PERFORMANCE.md](../PERFORMANCE.md#l1-vs-l2-benchmark-results)). An L2 fsync waits for L1's
 fsync, which waits for the host's.
 
@@ -3588,7 +3588,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 
 ### btrfs CoW Reflinks
 
-**Performance: 1.7 ms disk copy, against 344 ms for a full copy of the same 2.7 GiB (PERFORMANCE.md)**
+**Performance: a clone's disk is a subvolume snapshot (3.7 ms) or, where the store cannot make a subvolume, a reflink (1.7 ms), against 344 ms for a full copy of the same 2.7 GiB (PERFORMANCE.md)**
 
 **Architecture:**
 - All data under `/mnt/fcvm-btrfs/` — native btrfs used directly if host is btrfs, otherwise a loopback image is created (size from `paths.btrfs_size` in rootfs-config.toml, default 60G)

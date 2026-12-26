@@ -16,7 +16,7 @@ offset section, which names its own host.
 | Storage | btrfs on a RAID0 of the local NVMe disks |
 | Kernel | 7.3.8 with fcvm's host patches (`make install-host-kernel`), nested virtualization on |
 
-Times are medians.
+Times are medians unless a table says otherwise.
 
 ---
 
@@ -52,7 +52,7 @@ make bench-protocol           # Serialization overhead only
 | 128 readers | 66 ms | 11× slower | 5.1× |
 | 256 readers | 65 ms | 11× slower | 5.2× |
 
-Reads stop getting faster at 16 readers.
+Reads stop getting faster at 16 readers; 8 are already within 4 ms of that.
 
 ### Parallel Writes (with fsync)
 
@@ -76,7 +76,7 @@ than the host and writes 25×. The default is 64 readers.
 
 ## Single Operation Latency
 
-Individual FUSE operation overhead (256 readers):
+Individual FUSE operation overhead (this benchmark mounts with 256 readers, not the default 64):
 
 | Operation | Host | FUSE | Overhead |
 |-----------|------|------|----------|
@@ -96,7 +96,10 @@ Individual FUSE operation overhead (256 readers):
   attr_timeout and entry_timeout, so restating one path is answered by the kernel's own
   caches. The forced round trip and miss rows are the cost of fuse-pipe itself; each of
   those benchmarks asserts it reached the server before it measures anything.
-- **Every other operation is a round trip to the server**, 40 µs and up.
+- **Each row has its own host baseline**, running the same steps as its FUSE case, so the
+  Host column differs between an operation's cache-hit row and its round-trip row.
+- **Write, open+close, readdir and create+unlink each make at least one round trip to the
+  server** and cost 40 µs or more.
 
 ---
 
@@ -116,7 +119,7 @@ Serialization overhead for fuse-pipe protocol:
 | Roundtrip wire response (4KB) | 8.0 µs | 488 MiB/s |
 
 A lookup's request takes 0.23 µs to encode and decode, under 1% of the 39.6 µs round trip.
-A 4 KiB read response takes 8.0 µs.
+A 4 KiB read response takes 8.0 µs to encode and decode.
 
 ---
 
@@ -133,17 +136,18 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. This creates FUSE-ove
 
 | Metric | L1 | L2 | L2/L1 Ratio |
 |--------|----|----|-------------|
-| Local write, one fsync at the end | 9 ms (9 to 40) | 90 ms (76 to 109) | 9.9× |
+| Local write, one fsync at the end | 9 ms (9 to 40) | 89.5 ms (76 to 109) | 9.9× |
 | Local read | 2 ms (2 to 3) | 9 ms (9 to 13) | 4.5× |
-| FUSE write, one fsync at the end | 49 ms (43 to 142) | 191 ms (179 to 212) | 3.9× |
+| FUSE write, one fsync at the end | 48.5 ms (43 to 142) | 191 ms (179 to 212) | 3.9× |
 | FUSE write, no fsync | 42 ms (36 to 67) | 181 ms (167 to 225) | 4.3× |
-| FUSE read | 32 ms (28 to 81) | 119 ms (97 to 128) | 3.8× |
+| FUSE read | 31.5 ms (28 to 81) | 118.5 ms (97 to 128) | 3.8× |
 | FUSE `stat` command | 0.91 ms (0.87 to 1.11) | 4.24 ms (4.21 to 4.34) | 4.7× |
 | FUSE `cat` command | 1.15 ms (1.10 to 1.31) | 7.20 ms (7.00 to 7.27) | 6.3× |
 
-The longest L1 times are from the first run, with cold caches. The last two rows include
-starting the command. An L2 `fsync` on FUSE passes through both servers before it returns:
-L2's client, L1's server and FUSE client, then the host's server and btrfs.
+The longest L1 and L2 `dd` times are from the first run, with cold caches. The last two rows
+include starting the command. The one fsync adds little to a 10 MB FUSE write (191 ms against
+181 ms in L2). It passes through both servers before it returns: L2's client, L1's server and
+FUSE client, then the host's server and btrfs.
 
 ### Network Performance (iperf3)
 
@@ -165,7 +169,7 @@ each:
 3. **Reduce FUSE readers**: saves memory at deeper nesting levels
 
 ```bash
-# L2 with reduced readers (saves ~400MB virtual memory)
+# L2 with 8 readers instead of 64 (448 MB less virtual memory)
 FCVM_FUSE_READERS=8 fcvm podman run ...
 ```
 
@@ -207,7 +211,7 @@ FCVM_FUSE_TRACE_RATE=1 fcvm podman run ...
 `bench/clone-latency.sh <label> <N>` boots a minimal alpine VM, snapshots it,
 serves it, and times N `fcvm snapshot run` cycles from process spawn until
 fc-agent's exec server is reachable (event-driven: it waits on the debug log's
-readiness marker, no polling). It prints p50/min/max plus a stage breakdown
+readiness marker, no polling). It prints p50, p90, min and max plus a stage breakdown
 parsed from the `RUST_LOG=fcvm=debug` timeline; results land in
 `/tmp/fcvm-clone-latency-<label>/` and are not committed.
 
@@ -292,7 +296,8 @@ How much memory clones of one snapshot share depends on the restore backend
 ([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). Four concurrent
 clones of one nginx:alpine snapshot (1 vCPU, 1024 MiB), 10 s after all were healthy,
 summed over every process of each clone (fcvm, Firecracker, the namespace holder and
-pasta):
+pasta) from `/proc/<pid>/smaps_rollup`; the shared memory figure is the host's `Shmem`
+above its idle value:
 
 | Backend | Written pages per clone (`Private_Dirty`) | PSS, all four clones | Held outside the clones |
 |---------|------|------|------|
@@ -357,11 +362,26 @@ make bench
 # Build nested kernel (first time, ~20 min)
 fcvm setup --kernel-profile nested --build-kernels
 
-# Run L2 test with benchmarks
-make test-root FILTER=nested_l2 STREAM=1
+# Run L2 test with benchmarks (ignored by default)
+make test-root FILTER="--run-ignored all -E 'test(=test_nested_l2_with_benchmarks)'" STREAM=1
+make test-root FILTER=nested_l2_network_fuse STREAM=1
 ```
 
-### 3. FUSE Latency Tracing
+### 3. Clone Benchmarks
+
+```bash
+bench/clone-latency.sh mylabel 40
+
+make bench-start-rate-prep OUT=/mnt/fcvm-btrfs/sr/prep NETWORK=rootless UFFD=1
+make bench-start-rate-run PREP=/mnt/fcvm-btrfs/sr/prep/prep.json \
+    OUT=/mnt/fcvm-btrfs/sr/run-c10 COUNT=100 CONCURRENCY=10
+make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
+```
+
+The memory table is four `fcvm snapshot run` clones of one snapshot, read once per mode. The
+disk table times the three commands it names.
+
+### 4. FUSE Latency Tracing
 
 ```bash
 # Trace L2 operations
@@ -378,7 +398,7 @@ grep "TRACE" trace.log
 | Scenario | Recommendation |
 |----------|----------------|
 | General workloads | Use default 64 FUSE readers |
-| Read-heavy | 16 readers is optimal |
+| Read-heavy | 16 readers are enough; more did not help |
 | Write-heavy | 64 readers |
 | Memory constrained | Reduce to 8-16 readers |
 | Nested VMs (L2+) | Use local disk |

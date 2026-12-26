@@ -1381,8 +1381,8 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 **Step 3: Spawn Clone** (`fcvm snapshot run`)
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ 1. Create CoW overlay disk (btrfs reflink)              │
-│    - cp --reflink=always (~1.7ms)                       │
+│ 1. Create CoW overlay disk (btrfs)                      │
+│    - subvolume snapshot (3.7ms) or reflink (1.7ms)      │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
@@ -4923,20 +4923,21 @@ and adds each backend's costs *outside* the clones. N=4 concurrent 1 GiB nginx:a
 | Backend | Σ clone PSS | Σ clone RSS | Unreclaimable at N=4 (clones + server + backing) | Status |
 |---------|------------|------------|------------------------------------------|--------|
 | **File** (`MAP_PRIVATE` on memory.bin) | **290 MiB** | 669 MiB (counts page cache shared between clones once per clone) | **≈ 176 MiB** (only Private_Dirty) | Works; clean pages shared via page cache; rejected by Firecracker for hugetlbfs snapshots |
-| **UFFD MISSING+COPY** | 668 MiB | 784 MiB | ≈ 654 MiB (646 in the clones, 8 in the serve process) | Works; zero sharing between clones |
-| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | 309 MiB | 758 MiB | ≈ 570 MiB (175 in the clones, 391 of shmem memfd, 4 in the serve process) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
+| **UFFD MISSING+COPY** | 668 MiB | 784 MiB | ≈ 654 MiB (646 in the clones, 8 of `Private_Dirty` in the serve process) | Works; zero sharing between clones |
+| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | 309 MiB | 758 MiB | ≈ 570 MiB (175 in the clones, 391 of shmem memfd, 4 of `Private_Dirty` in the serve process) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
 
 **File backend**: Firecracker maps memory.bin with `MAP_PRIVATE | PROT_READ | PROT_WRITE`.
 Faulted-but-clean pages stay page-cache-backed: they show up as Shared_Clean/Private_Clean
-in each mapping process (which is what the old measurement misread as per-clone cost), but
+in each mapping process (which a count of the firecracker process's RSS reads as per-clone cost), but
 there is ONE physical, *reclaimable* copy regardless of clone count. Only written pages
 (`Private_Dirty`, 44 MiB/clone measured) are truly per-clone.
 
 **UFFD MISSING+COPY**: Firecracker creates anonymous memory (`MAP_PRIVATE | MAP_ANONYMOUS`)
 and registers it with UFFD in MISSING mode. On each fault the server `UFFDIO_COPY`s out of
-memory.bin — every faulted or replayed page becomes private anon in that clone (161
+memory.bin, so every faulted or replayed page becomes private anon in that clone (161
 MiB/clone at idle, working-set replay on), and the serve process maps the pages it copies
-from memory.bin (255 MiB PSS after serving 4 clones, 244 of it clean page cache). With a balloon, a REMOVE event keeps
+from memory.bin (255 MiB PSS after serving 4 clones, 244 of it clean page cache). With a
+balloon, a REMOVE event keeps
 `mmap_changing` raised until the thread inside `madvise` runs again, and `UFFDIO_COPY`
 returns `EAGAIN` with nothing copied until then. The handler parks such a fault and
 retries it, bounded, exactly as the MINOR handler below does for `UFFDIO_CONTINUE`.
@@ -5134,7 +5135,8 @@ Reading the table:
 * MINOR pays a fixed **391 MiB of shmem** for the memfd (all-zero pages stay holes, so 1024 MiB
   of guest memory cost 391 MiB resident). On a host with no swap that memory cannot be
   reclaimed, unlike the page cache the other two backends use.
-* From those two numbers MINOR holds less unreclaimable memory than COPY from about 4 clones on.
+* MINOR's fixed 391 MiB is repaid at 117 MiB per clone, so it holds less unreclaimable memory
+  than COPY from 4 clones on (570 against 654 MiB at N=4).
 * Against the **file backend** MINOR never pays off for 4 KiB guests on this metric: File's
   unreclaimable footprint is only its Private_Dirty (44 MiB/clone, no fixed cost) because it
   shares clean pages through *reclaimable* page cache for free. Use MINOR when you need
