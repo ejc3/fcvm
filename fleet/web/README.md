@@ -589,7 +589,7 @@ that should set `max_tiles` (a laptop and a phone, with GPU compositing, Chrome 
 ARCHITECTURE.md, "Measurements to take") has not been taken.
 
 **Bandwidth.** Each tile asks for the device pixels it covers, rounded up to the next of the
-twelve heights. In Direct mode the page then keeps the streams within 80 Mbit/s at the
+twelve heights. In Direct mode the page then keeps the streams within 90 Mbit/s at the
 renderer's rate: while the sum is over, every tile asks for `q=mid`, then every tile for
 `q=lo`, and then all of them step down one height at a time, so neighbouring tiles never
 differ in quality. `?budget=<Mbit/s>` sets another budget for trying it. The page
@@ -599,7 +599,7 @@ models each quality as bits per pixel and a floor per stream: `std` 0.8 and 0.6 
 streams arriving on time it steps up to 160, then 320 Mbit/s, and when frames queue (the
 median tile's arrival time 150 ms over its own lowest) or a quarter of the tiles fall behind,
 two reports in a row step it back down and hold that rung off for 60 s, doubling to 10
-minutes. A browser that asks to save data keeps 80 Mbit/s. A link that does not carry 80
+minutes. A browser that asks to save data keeps 90 Mbit/s. A link that does not carry 90
 Mbit/s makes the renderers drop the streams' queues and restart them at a keyframe. When more
 than half of the streams restart twice within 10 s the budget steps down to 56, 40, 20 and 10
 Mbit/s, one step at a time, and comes back up the same way. With a tile opened, the tiles
