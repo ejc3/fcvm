@@ -6,7 +6,8 @@ This document covers performance characteristics, benchmarks, and tuning for fcv
 
 The FUSE, nested virtualization, clone, memory and disk numbers come from one session on
 one AWS c8gd.metal-24xl (bare-metal ARM64) with nothing else running, at commit
-`23959310f`. The clock offset section names its own host.
+`23959310f`. The clock offset section names its own host. The readings are in
+[ejc3/fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records/tree/e71f295d01d7abd7f62582f32d053d8e913af895/bench/performance/results/performance-20261226).
 
 | Component | Specification |
 |-----------|--------------|
@@ -101,7 +102,7 @@ Individual FUSE operation overhead (this benchmark mounts with 256 readers, not 
   those benchmarks asserts it reached the server before it measures anything.
 - **Each row has its own host baseline**, running the same steps as its FUSE case, so the
   Host column differs between an operation's cache-hit row and its round-trip row.
-- **Write, open+close, readdir and create+unlink each make at least one round trip to the
+- **Write, open+close, readdir and create+unlink each need at least one round trip to the
   server** and cost 40 µs or more.
 
 ---
