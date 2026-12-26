@@ -2119,6 +2119,56 @@ test("a rendered video is badged pre-rendered, and plays the tier for the pictur
   }
 });
 
+for (const size of [{ width: 1728, height: 996 }, { width: 390, height: 844 }]) {
+  test(`asleep at ${size.width}x${size.height}, the check before a wake covers no Wake card`, async ({ page }, info) => {
+    await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+    await sleepNow();
+    try {
+      await page.addInitScript(() => {
+        (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+      });
+      await page.setViewportSize(size);
+      await page.goto("/");
+      await expect(page.locator(".verify-pop")).toContainText("One check, then the GPUs wake.");
+      const card = page.getByTestId("sleep-card");
+      await expect(card).toBeAttached();
+      await page.screenshot({ path: info.outputPath("check-asleep.png") });
+      await expect(card).toBeHidden();
+    } finally {
+      // The page has no seat, so it keeps the video after the wake: wait for the fleet alone.
+      await admin("/mock/turnstile", { sitekey: null });
+      await admin("/mock/power", { wake: true });
+      await expect.poll(power, { timeout: 20_000 }).toBe("awake");
+    }
+  });
+}
+
+for (const width of [390, 360, 320]) {
+  test(`asleep in a ${width} px window, the pre-rendered badge shows the whole of its date`, async ({ page }, info) => {
+    await page.route("**/media/wall-reel.json", (route) =>
+      route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: {
+          kind: "rendered", recorded_at: Date.UTC(2026, 11, 24, 20, 50), duration_s: 4, measured: null, poster: "wall-reel-poster.jpg",
+          tiers: [{ height: 360, bps: 1_000_000, files: [{ src: "wall-reel.webm", type: 'video/webm; codecs="vp09.00.31.08"' }] }],
+        },
+      }),
+    );
+    await page.setViewportSize({ width, height: 780 });
+    await openWall(page, 15);
+    await sleepNow();
+    try {
+      const mark = page.getByTestId("reel-badge").locator(".mark");
+      await expect(mark).toContainText("PRE-RENDERED", { timeout: 15_000 });
+      expect(await mark.evaluate((el) => Math.ceil(el.getBoundingClientRect().right))).toBeLessThanOrEqual(width - 12);
+      expect(await mark.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(14);
+      await page.screenshot({ path: info.outputPath(`badge-${width}.png`) });
+    } finally {
+      await wakeUp(page);
+    }
+  });
+}
+
 for (const size of [{ width: 390, height: 844 }, { width: 800, height: 600 }]) {
   test(`asleep at ${size.width}x${size.height}, the badge and the FCVM and EC2 tags do not cover each other`, async ({ page }) => {
     await page.setViewportSize(size);

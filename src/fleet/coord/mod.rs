@@ -2966,6 +2966,7 @@ mod store_tests {
             beside: Default::default(),
             next: Default::default(),
             next_since: None,
+            slept: false,
             step,
         };
         let mut state = State::new(Config::default(), 0);

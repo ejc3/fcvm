@@ -36,18 +36,18 @@ inline void edge(const Side& up, const Side& down, bool hold) {
       V3 c = v3(0.0f), a = v3(0.0f);
       const Side* first = nullptr;
       float n = 0.0f;
+      int kinds = 0, motion = 0;
       for (int s = 0; s < 3; s++) {
         const Side& q = j < EDGE ? up : j > EDGE ? down : ((i + s) % 3 ? up : down);
         c += v3(q.albedo * q.light * (0.7f + 0.6f * rng.next())) / 3.0f;
         a += v3(q.albedo) / 3.0f;
         float packed = of_bits(0x1FFFBFFFu | (q.cloud ? CLOUD_BIT : 0u));  // straight up
         if (!first) { first = &q; n = packed; }
-        else if (hold) n = with_mixed(n, mixes_pixel(first->id, n, pixel_kind(q.id, packed)));
-        else n = with_mixed(n, mixes(first->id, cloud_bit(n), q.id, q.cloud));
+        (hold && &q != first ? motion : kinds) |= seen(q.id, q.cloud);
       }
       Px& p = im[j * W + i];
       p.c = c; p.a = a; p.e = dn_demod(c, a);
-      p.g = dn_guide(D0, first->dist, first->id, n);
+      p.g = dn_guide(D0, first->dist, first->id, n, kinds | motion);
     }
   // the relative spread of the light along a row
   auto spread = [&](int j) {
@@ -114,7 +114,39 @@ inline void edge(const Side& up, const Side& down, bool hold) {
   }
 }
 
+// Three samples of a pixel: whether it is marked must not depend on their order, for every kind with
+// and without a cloud. The pixel is marked when two of them have no albedo in common. The set goes
+// through its packed float between two samples, as a hold keeps it from frame to frame.
+struct Seen {
+  float id;
+  bool cloud;
+};
+inline bool marked(const Seen* s, const int* at) {
+  float p = pack_kinds(s[at[0]].id, 0);
+  for (int k = 0; k < 3; k++) p = pack_kinds(first_kind(p), all_kinds(p) | seen(s[at[k]].id, s[at[k]].cloud));
+  return first_kind(p) == s[at[0]].id && mixes(all_kinds(p));
+}
+inline void orders() {
+  auto differ = [](Seen a, Seen b) { return a.id != b.id && !(a.cloud && b.cloud); };
+  const int order[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+  const char* kind[3] = {"sky", "land", "water"};
+  int wrong = 0;
+  for (int c = 0; c < 6 * 6 * 6; c++) {
+    Seen s[3];
+    for (int k = 0, r = c; k < 3; k++, r /= 6) s[k] = {(float)(r % 3), r % 6 >= 3};
+    const bool want = differ(s[0], s[1]) || differ(s[0], s[2]) || differ(s[1], s[2]);
+    for (auto& o : order) {
+      if (marked(s, o) == want) continue;
+      if (wrong++ >= 4) continue;
+      for (int k = 0; k < 3; k++) fprintf(stderr, "%s%s %s", k ? ", " : "", s[o[k]].cloud ? "clouded" : "clear", kind[(int)s[o[k]].id]);
+      fprintf(stderr, ": %s\n", want ? "not marked" : "marked");
+    }
+  }
+  CHECK(wrong == 0, "a pixel's mark does not depend on the order of its samples: %d of 1296 orders wrong", wrong);
+}
+
 inline void check() {
+  orders();
   const Side forest{"forest", 1, false, 3.0f, 0.05f, 1.2f}, snow{"snow", 1, false, 3.0f, 0.85f, 1.2f},
       water{"water", 2, false, 3.0f, 1.0f, 0.05f}, bright{"bright water", 2, false, 3.0f, 1.0f, 0.4f},
       sky{"sky", 0, false, 1e9f, 1.0f, 0.3f}, dusk{"dusk sky", 0, false, 1e9f, 1.0f, 0.04f};
@@ -127,12 +159,9 @@ inline void check() {
       for (const Side& p : {sky, dusk, cloud, veiled}) edge(p, o, hold);
     edge(cloud, veiled, hold);
   }
-  CHECK(!mixes(1, false, 1, true) && !mixes(0, true, 1, true) && mixes(1, false, 2, false) && mixes(0, false, 1, false) && mixes(0, true, 2, false),
-        "which samples share an albedo");
   // -1 is no sample: it mixes with nothing, and a pixel without one says so
-  const float up = of_bits(0x1FFFBFFFu), none = pixel_kind(-1, up);
-  CHECK(!mixes(-1, false, 1, false) && !mixes(2, false, -1, false), "no sample mixes with no kind");
-  CHECK(none < 0.0f && !mixes_pixel(1, up, none) && !mixes_pixel(-1, up, pixel_kind(2, up)), "a pixel without a sample is not mixed (kind %.0f)", none);
-  CHECK(mixes_pixel(-1, up, pixel_kind(1, with_mixed(up, true))), "a mixed pixel's mark outlives a hold frame without a sample");
+  const float none = pack_kinds(-1, seen(-1, false));
+  CHECK(none == -1.0f && first_kind(none) == -1.0f && all_kinds(none) == 0 && !mixes(all_kinds(none) | seen(1, false)),
+        "a pixel without a sample is not mixed (%.0f)", none);
 }
 }  // namespace denoise
