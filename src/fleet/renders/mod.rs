@@ -2561,6 +2561,8 @@ async fn start(
             .args(["--cpu", &args.vcpus.to_string()])
             .args(["--mem", &args.mem_mib.to_string()])
             .args(["--network", "rootless", "--publish", "9222:9222"])
+            // The clones' stack: from a snapshot of the other one, every restore rewrites a route.
+            .args(["--rootless-stack", "tun"])
             .arg(&args.image)
             .env("RUST_LOG", "fcvm=info")
             // Its VM stays in this cgroup, so it ends with the module like everything else.
@@ -4500,6 +4502,10 @@ mod tests {
         assert!(at("spawn_in(&fcvm_join, netpool_command") < at("wait_for_full_netpool("));
         assert!(at("wait_for_full_netpool(") < at("status.set(\"serve-starting\")"));
         assert!(at("\"tun, pooled namespaces\"") < at("wall.setup(side, values)"));
+        // The snapshot is made on the clones' stack: a clone of one made on pasta rewrites its
+        // route to the gateway at every restore, 115 ms in the guest before its port answers.
+        let golden = &start[at("[\"podman\", \"prepare\"")..at("making the snapshot ended")];
+        assert!(golden.contains(".args([\"--rootless-stack\", \"tun\"])"));
     }
 
     fn env_of(cmd: &std::process::Command, name: &str) -> Option<String> {
