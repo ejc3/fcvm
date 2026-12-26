@@ -10,7 +10,7 @@
 //
 // - Restarts. The renderer empties a stream's queue once a frame has waited 200 ms in it and
 //   starts the stream again at a keyframe (stream.ts, RestartCounter). This is the evidence at
-//   and below BANDWIDTH_BUDGET_BPS, and for the phones on every rung. Two 720 x 1280 phones at
+//   and below the policy's fixed budget, and for the phones on every rung. Two 720 x 1280 phones at
 //   std over a link of 28 Mbit/s restarted 161 times in 60 s, and four at lo over the same link
 //   never did, while the streams' median lateness, 136 and 175 ms, sat on both sides of LATE_MS.
 // - Lateness. Each tile's arrival time (local time minus scene time, lag.ts) grows over the
@@ -34,13 +34,17 @@ export const LINK_RUNGS_BPS = [BANDWIDTH_BUDGET_BPS, 160_000_000, 320_000_000] a
  */
 export const LOW_RUNGS_BPS = [10_000_000, 20_000_000, 40_000_000, 56_000_000] as const;
 const WALL_RUNGS_BPS: readonly number[] = [...LOW_RUNGS_BPS, ...LINK_RUNGS_BPS];
+/** The phones' fixed budget: four streams at std, 20 Mbit/s each. */
+const PHONES_FIXED_BPS = 80_000_000;
 /** Without the wall's step between lo and mid: every count of phones asks the same at 56 as at 40 Mbit/s. */
-const PHONES_RUNGS_BPS = WALL_RUNGS_BPS.filter((bps) => bps !== LOW_RUNGS_BPS.at(-1));
+const PHONES_RUNGS_BPS: readonly number[] = [...LOW_RUNGS_BPS.slice(0, -1), PHONES_FIXED_BPS, ...LINK_RUNGS_BPS.slice(1)];
 
 export interface LinkPolicy {
   /** What the budget steps through, ascending. */
   rungs: readonly number[];
   startBps: number;
+  /** The rung at and below which only restarts step the budget down. */
+  fixedBps: number;
   /** On time this long before trying the next rung. */
   upAfterMs: number;
   /**
@@ -57,8 +61,8 @@ export const UP_AFTER_MS = 10_000;
  * reach std, so they climb faster; a step the link does not carry costs the same either way.
  */
 export const PHONES_UP_AFTER_MS = 5_000;
-export const WALL_LINK: LinkPolicy = { rungs: WALL_RUNGS_BPS, startBps: BANDWIDTH_BUDGET_BPS, upAfterMs: UP_AFTER_MS, apart: false };
-export const PHONES_LINK: LinkPolicy = { rungs: PHONES_RUNGS_BPS, startBps: LOW_RUNGS_BPS[0], upAfterMs: PHONES_UP_AFTER_MS, apart: true };
+export const WALL_LINK: LinkPolicy = { rungs: WALL_RUNGS_BPS, startBps: BANDWIDTH_BUDGET_BPS, fixedBps: BANDWIDTH_BUDGET_BPS, upAfterMs: UP_AFTER_MS, apart: false };
+export const PHONES_LINK: LinkPolicy = { rungs: PHONES_RUNGS_BPS, startBps: LOW_RUNGS_BPS[0], fixedBps: PHONES_FIXED_BPS, upAfterMs: PHONES_UP_AFTER_MS, apart: true };
 /**
  * A stream restarted twice within this long is one the link does not carry. For the first
  * RESTART_WINDOW_MS on a new rung one restart is enough: a step that fails must end in a
@@ -112,7 +116,7 @@ export interface LinkReport {
 
 export class LinkBudget {
   private readonly policy: LinkPolicy;
-  /** The rung of the wall's fixed budget. */
+  /** The rung of the policy's fixed budget. */
   private readonly fixed: number;
   /** Lateness steps the budget down above this rung, the one it started at. */
   private readonly start: number;
@@ -129,8 +133,8 @@ export class LinkBudget {
 
   constructor(policy: LinkPolicy = WALL_LINK) {
     this.policy = policy;
-    this.fixed = policy.rungs.indexOf(BANDWIDTH_BUDGET_BPS);
-    if (this.fixed < 0) throw new Error(`no rung of ${BANDWIDTH_BUDGET_BPS} bits per second`);
+    this.fixed = policy.rungs.indexOf(policy.fixedBps);
+    if (this.fixed < 0) throw new Error(`no rung of ${policy.fixedBps} bits per second`);
     this.start = policy.rungs.indexOf(policy.startBps);
     if (this.start < 0) throw new Error(`no rung of ${policy.startBps} bits per second`);
     this.rung = this.start;

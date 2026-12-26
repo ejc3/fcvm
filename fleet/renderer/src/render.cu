@@ -1303,7 +1303,7 @@ __global__ void k_march(float* th) {
 
 // Draw this frame's samples over the drawn region (tile plus guard band) into
 // the ring entry for the frame: the mean of `spp` samples seeded by (pixel,
-// frame seed, s), the first sample's hit distance and kind. On a checkerboard
+// frame seed, s), the first sample's hit distance and the kinds hit. On a checkerboard
 // frame a thread runs only for each drawn pixel (checker_pixel); k_moving_skip
 // writes the rest. The first sample starts from k_march's distance. Eight
 // blocks of 64 threads per SM keep it at 128 registers (out-of-line calls
@@ -1319,6 +1319,7 @@ __global__ void __launch_bounds__(64, 8) k_moving(float4* ring, float2* ring_aux
   float pix = 2.0f * cam.tan_half / cP.full_h;
   V3 sum = v3(0.0f), asum = v3(0.0f);
   float depth = 1e9f, id = 0.0f, nrm = 0.0f;
+  int kinds = 0;
   for (int s = 0; s < cP.spp; s++) {
     Rng rng{hash4(X, Y, cP.seed, (uint32_t)s)};
     float jx = rng.next(), jy = rng.next();
@@ -1327,12 +1328,12 @@ __global__ void __launch_bounds__(64, 8) k_moving(float4* ring, float2* ring_aux
     sum += hh.L;
     asum += hh.alb;
     if (s == 0) { depth = hh.dist; id = hh.id; nrm = pack_hit_nrm(hh); }
-    else nrm = with_mixed(nrm, mixes(id, cloud_bit(nrm), hh.id, hh.cloud));
+    kinds |= seen(hh.id, hh.cloud);
   }
   sum = sum / (float)cP.spp;
   asum = asum / (float)cP.spp;
   ring[idx] = make_float4(sum.x, sum.y, sum.z, (float)cP.spp);
-  ring_aux[idx] = make_float2(depth, id);
+  ring_aux[idx] = make_float2(depth, pack_kinds(id, kinds));
   ring_g[idx] = make_float4(asum.x, asum.y, asum.z, nrm);
 }
 
@@ -1363,11 +1364,10 @@ __global__ void k_hold(float4* hold_sum, float2* hold_aux, float4* hold_g, float
     acc.x += hh.L.x; acc.y += hh.L.y; acc.z += hh.L.z; acc.w += 1.0f;
     ga.x += hh.alb.x; ga.y += hh.alb.y; ga.z += hh.alb.z;
     if (k == 0) {
-      aux = make_float2(hh.dist, hh.id);
+      aux = make_float2(hh.dist, pack_kinds(hh.id, 0));
       ga.w = pack_hit_nrm(hh);
-    } else {
-      ga.w = with_mixed(ga.w, mixes(aux.y, cloud_bit(ga.w), hh.id, hh.cloud));
     }
+    aux.y = pack_kinds(first_kind(aux.y), all_kinds(aux.y) | seen(hh.id, hh.cloud));
   }
   hold_sum[idx] = acc;
   hold_aux[idx] = aux;
@@ -1405,6 +1405,7 @@ __global__ void k_fill(const float4* c, const float2* a, const float4* g, float4
   const int dx[8] = {-1, 1, 0, 0, -1, 1, 1, -1}, dy[8] = {0, 0, -1, 1, -1, 1, -1, 1};
   float4 nc[8];
   float2 na[8];
+  int nk[8];
   bool ok[8];
   for (int k = 0; k < 8; k++) {
     int ii = i + dx[k], jj = j + dy[k];
@@ -1413,6 +1414,8 @@ __global__ void k_fill(const float4* c, const float2* a, const float4* g, float4
     int nidx = jj * cP.ew + ii;
     na[k] = a[nidx];
     if (na[k].y < 0.0f) continue;
+    nk[k] = all_kinds(na[k].y);
+    na[k].y = first_kind(na[k].y);
     nc[k] = c[nidx];
     ok[k] = true;
   }
@@ -1429,13 +1432,15 @@ __global__ void k_fill(const float4* c, const float2* a, const float4* g, float4
   }
   float id = -1.0f, n = 0.0f, dsum = 0.0f, wsum = 0.0f, nrm = 0.0f;
   V3 col = v3(0.0f), alb = v3(0.0f);
+  int kinds = 0;
   for (int k = 0; k < 8; k++) {
     if (!ok[k]) continue;
     if (best >= 0 && k / 2 != best) continue;
     if (id < 0.0f) id = na[k].y;
     if (na[k].y != id) continue;
     float4 gk = g[(j + dy[k]) * cP.ew + (i + dx[k])];
-    nrm = n == 0.0f ? gk.w : with_mixed(nrm, mixed_bit(gk.w));
+    if (n == 0.0f) nrm = gk.w;
+    kinds |= nk[k];
     col += v3(nc[k].x, nc[k].y, nc[k].z);
     alb += v3(gk.x, gk.y, gk.z);
     wsum += nc[k].w;
@@ -1451,7 +1456,7 @@ __global__ void k_fill(const float4* c, const float2* a, const float4* g, float4
   col = col / n;
   alb = alb / n;
   co[idx] = make_float4(col.x, col.y, col.z, 0.5f * wsum / n);
-  ao[idx] = make_float2(dsum / n, id);
+  ao[idx] = make_float2(dsum / n, pack_kinds(id, kinds));
   go[idx] = make_float4(alb.x, alb.y, alb.z, nrm);
 }
 
@@ -1484,7 +1489,9 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
   float depth, wtot;
   float4 g0 = cur_g[eidx];
   V3 alb = v3(g0.x, g0.y, g0.z);
-  bool mixed = mixed_bit(g0.w);  // a sample in this pixel hit another kind (denoise.h)
+  float2 a0 = cur_aux[eidx];
+  int kinds = all_kinds(a0.y);  // of every sample put into this pixel (denoise.h)
+  a0.y = first_kind(a0.y);
   if (cP.hold && hold_sum[eidx].w == 0.0f) {
     float4 c0 = cur[eidx];  // no samples here yet (checkerboard): the filled value
     color = v3(c0.x, c0.y, c0.z);
@@ -1496,15 +1503,14 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
     float inv = 1.0f / fmaxf(acc.w + m, 1e-6f);
     color = v3((acc.x + hb.x * m) * inv, (acc.y + hb.y * m) * inv, (acc.z + hb.z * m) * inv);
     wtot = acc.w + m;
-    // the motion's albedo is averaged as its colour is, and its kind may be the other one of an edge
+    // the motion's albedo is averaged as its colour is, and its samples may be of the other kind of an edge
     if (m > 0.0f) {
       float4 hg = hold_blend_g[idx];
       alb = (alb * acc.w + v3(hg.x, hg.y, hg.z) * m) * inv;
-      mixed = mixed || mixes_pixel(cur_aux[eidx].y, g0.w, hg.w);
+      kinds |= (int)hg.w;
     }
   } else {
     float4 c0 = cur[eidx];
-    float2 a0 = cur_aux[eidx];
     depth = a0.x;
     float id = a0.y;
     V3 sum = v3(c0.x, c0.y, c0.z) * c0.w;
@@ -1529,7 +1535,7 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
           int xx = X + dx - cP.ex0, yy = Y + dy - cP.ey0;  // inside the drawn region (it ends at the image's edges)
           if (xx < 0 || yy < 0 || xx >= cP.ew || yy >= cP.eh) continue;
           int e = yy * cP.ew + xx;
-          if (cur_aux[e].y != id) continue;
+          if (first_kind(cur_aux[e].y) != id) continue;
           float4 v = cur[e];
           lo = v3(fminf(lo.x, v.x), fminf(lo.y, v.y), fminf(lo.z, v.z));
           hi = v3(fmaxf(hi.x, v.x), fmaxf(hi.y, v.y), fmaxf(hi.z, v.z));
@@ -1551,14 +1557,15 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
       float fx = qx - ix, fy = qy - iy;
       V3 hc = v3(0.0f), ha = v3(0.0f);
       float ws = 0.0f, wn = 1e9f;
-      bool hc_cloud = false, hc_mixed = false;
+      bool hc_cloud = false;
+      int hc_kinds = 0;
       for (int b = 0; b < 4; b++) {
         int xx = min(ix + (b & 1), cP.full_w - 1), yy = min(iy + (b >> 1), cP.full_h - 1);
         float w = ((b & 1) ? fx : 1.0f - fx) * ((b >> 1) ? fy : 1.0f - fy);
         if (w <= 0.0f) continue;
         int e = (yy - cP.ey0) * cP.ew + (xx - cP.ex0);
         float2 a = hist.a[h][e];
-        if (a.y != id) continue;
+        if (first_kind(a.y) != id) continue;
         // in the sky (clear, or a cloud over it) any texel of the same kind
         // counts: a cloud's edge blends with the sky beside it instead of
         // dropping its history
@@ -1566,7 +1573,7 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
         bool hcloud = cloud_bit(hg.w);
         if (id != 0.0f && depth < 1e8f && !cloudy && !hcloud && fabsf(a.x - expect) > 0.04f * expect + 0.002f) continue;
         hc_cloud = hc_cloud || hcloud;
-        hc_mixed = hc_mixed || mixed_bit(hg.w);
+        hc_kinds |= all_kinds(a.y);
         float4 hv = hist.c[h][e];
         hc += v3(hv.x, hv.y, hv.z) * w;
         ha += v3(hg.x, hg.y, hg.z) * w;
@@ -1582,16 +1589,14 @@ __global__ void k_resolve(float4* resolved, float4* resolved_g, float4* guide, c
       sum += hc * (wf / ws);
       asum += ha * (wf / ws);
       wtot += wf;
-      mixed = mixed || hc_mixed;
+      kinds |= hc_kinds;
     }
     color = sum / wtot;
     alb = asum / wtot;
   }
   resolved[idx] = make_float4(color.x, color.y, color.z, fminf(wtot, (float)HOLD_MAX_SAMPLES));
-  float2 a0 = cur_aux[eidx];
-  float nrm = with_mixed(g0.w, mixed);
-  resolved_g[idx] = make_float4(alb.x, alb.y, alb.z, pixel_kind(a0.y, nrm));
-  V4 g = dn_guide(d0, a0.x, a0.y, nrm);
+  resolved_g[idx] = make_float4(alb.x, alb.y, alb.z, (float)kinds);
+  V4 g = dn_guide(d0, a0.x, a0.y, g0.w, kinds);
   guide[idx] = make_float4(g.x, g.y, g.z, g.w);
 }
 
@@ -1699,7 +1704,7 @@ __global__ void k_finish(uint8_t* rgba, float4* hdr, const float4* resolved, con
   for (int k = 0; k < 9; k++) {
     int xx = min(max(X + k % 3 - 1, 0), cP.full_w - 1), yy = min(max(Y + k / 3 - 1, 0), cP.full_h - 1);
     float2 na = aux[(yy - cP.ey0) * cP.ew + (xx - cP.ex0)];
-    occ.d[k] = na.y == 0.0f ? 1e9f : na.x;
+    occ.d[k] = first_kind(na.y) == 0.0f ? 1e9f : na.x;
   }
   color = overlay(cam.pos, d0, color, pix, occ);
   // sun glare: the sun's disc spread by the eye and lens, scaled by how much

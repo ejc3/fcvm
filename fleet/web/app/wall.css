@@ -310,8 +310,8 @@ a, button { touch-action: manipulation; }
 .verify .error { color: var(--refused); }
 .turnstile { min-height: 65px; }
 .verify-pop { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 6; width: min(380px, 92vw); }
-/* The check wakes a sleeping fleet by itself, and stands where the Wake card is, except on the wall's image. */
-body:has(.verify-pop) .lower-third.asleep:not(.on-image) { visibility: hidden; }
+/* The check wakes a sleeping fleet by itself, and stands where the Wake card is. */
+body:has(.verify-pop) .lower-third.asleep { visibility: hidden; }
 .refusal { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); z-index: 8; width: min(460px, 92vw); display: flex; flex-direction: column; gap: 14px; align-items: flex-start; padding: 18px 20px; border-radius: 12px; background: var(--panel); border: 1px solid var(--refused); font-size: 16px; }
 
 /* ---- one VM opened ------------------------------------------------------------- */
@@ -455,6 +455,8 @@ body:has(.verify-pop) .lower-third.asleep:not(.on-image) { visibility: hidden; }
 .reel-play .note { font-size: 14px; color: var(--muted); }
 .reel-badge { position: absolute; left: 12px; display: flex; flex-direction: column; gap: 2px; max-width: min(520px, calc(100% - 24px)); white-space: nowrap; font-size: 14px; color: var(--text); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); }
 .reel-badge .mark { align-self: flex-start; padding: 2px 8px; border-radius: 4px; background: rgba(6, 8, 11, 0.8); font: 600 14px var(--mono); letter-spacing: 0.06em; color: #ffb3b3; }
+/* A narrow phone: the longest badge, "PRE-RENDERED" and a date, is wider than the window with its letter spacing. */
+@media (max-width: 379px) { .reel-badge .mark { letter-spacing: 0; white-space: normal; } }
 .reel-badge.live .mark { color: #ffd0d0; background: rgba(180, 20, 20, 0.55); }
 .reel-badge .caption-line { color: var(--text); white-space: normal; }
 .lower-third.on-image { position: absolute; transform: translate(-50%, -50%); }
