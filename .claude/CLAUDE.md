@@ -3636,6 +3636,11 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   make one) is reflinked as before. An unprivileged user may delete a subvolume only on a filesystem mounted with
   `user_subvol_rm_allowed`; fcvm's own loopback store is mounted with it, and on a btrfs store mounted without it a
   rootless delete falls back to removing the files one by one.
+- A disk that goes from one `--memory-dir` snapshot to the next (a potato player's) keeps the extents each life's
+  scattered writes made, and counting and reflinking it while the VM is paused costs about 1.1 ms per 100 extents, the
+  next wake's reflink nearly as much (#3049). `prepare_snapshot_disk_extents_pinned` therefore rewrites the 8 most
+  crowded 256 KiB windows of a staged disk of more than 256 extents (`compact_crowded_windows`), with no sync and so no
+  transaction commit. A defrag of the whole image took 63 to 80 ms, the 8 windows 4.7 ms.
 - **A deleted subvolume is dropped when fcvm deletes it, not at the next 30 s tick** (#2266,
   `src/storage/cleaner.rs`). The cleaner thread runs when the transaction kthread wakes it, once a commit interval,
   so every generation a host's snapshot creates deleted in 30 s was dropped in one pass. A dead generation costs the
