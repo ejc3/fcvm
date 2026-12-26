@@ -645,7 +645,9 @@ export function startsSleepView(st: FleetState, srvNow: number, online: boolean,
   if (base !== null) return { ...base, steps: [...base.steps, board] };
   if (blocked) return null;
   const p = st.fleet.power;
-  const woke = p.woke_at !== null && srvNow - Math.max(p.woke_at, p.last_wake?.awake_at ?? 0) < STARTS_BOARD_WAIT_MS ? p.woke_at : null;
+  const awake = Math.max(p.woke_at ?? 0, p.last_wake?.awake_at ?? 0);
+  // A Starts machine that began to start in the wake's time is still that wake's, however long it takes.
+  const woke = p.woke_at !== null && Math.min(srvNow, boot?.since ?? srvNow) - awake < STARTS_BOARD_WAIT_MS ? p.woke_at : null;
   const since = woke ?? boot?.since ?? null;
   if (since === null) return null;
   return {

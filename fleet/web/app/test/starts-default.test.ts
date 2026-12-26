@@ -286,4 +286,21 @@ describe("StartsClient, a viewer's press", () => {
     await until(client, "the pressed mode", () => client.state.mode === "remember");
     expect(client.state.asked).toBeNull();
   });
+
+  it("made while the socket is down is asked again of a host that somebody else kept as it was", async () => {
+    const { host, client } = await open();
+    const other = new StartsClient(client.url, null);
+    clients.push(other);
+    client.start();
+    other.start();
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    await until(other, "the other viewer's board", () => other.state.lastSummary !== null);
+    const gone = until(client, "the socket closes", () => !client.connected);
+    (client as unknown as { serving: { ws: { close(): void } } }).serving.ws.close();
+    await gone;
+    client.choose({ mode: "remember" });
+    expect(host.received.filter((m) => m["type"] === "mode")).toEqual([]);
+    await until(client, "the pressed mode", () => client.state.mode === "remember");
+    expect(client.state.asked).toBeNull();
+  });
 });

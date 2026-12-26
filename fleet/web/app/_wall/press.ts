@@ -21,10 +21,11 @@ export function press(act: () => void) {
       act();
     },
     onClick: (e: MouseEvent<HTMLButtonElement>) => {
-      if (lifted !== null && lifted.button === e.currentTarget && e.timeStamp - lifted.at < SAME_PRESS_MS) {
-        lifted = null;
-        return;
-      }
+      const touch = lifted;
+      lifted = null;
+      // A keyboard's click has no count, and a mouse says it is one: neither is the finger's.
+      const own = e.detail === 0 || (e.nativeEvent as globalThis.PointerEvent).pointerType === "mouse";
+      if (!own && touch !== null && touch.button === e.currentTarget && e.timeStamp - touch.at < SAME_PRESS_MS) return;
       act();
     },
   };

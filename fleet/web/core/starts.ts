@@ -359,7 +359,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     state.holdIdentity = null;
   }
   const asked = state.asked;
-  if (asked !== null && frame.kind === "keyframe" && frame.mode === asked.mode && frame.sceneId === asked.sceneId) {
+  if (asked !== null && state.holdIdentity === null && frame.kind === "keyframe" && frame.mode === asked.mode && frame.sceneId === asked.sceneId) {
     state.asked = null;
   }
   // A new host has been asked for the mode and scene the page shows: until it answers with a

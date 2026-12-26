@@ -367,9 +367,22 @@ test.describe("a finger on the mode buttons", () => {
     await expect(mode("ping")).toHaveAttribute("aria-pressed", "true");
     // A finger that slid off the button first presses nothing.
     await lift("remember", 40);
+    await expect(mode("ping")).toHaveAttribute("aria-pressed", "true");
+    await expect(mode("remember")).toHaveAttribute("aria-pressed", "false");
+    await page.evaluate(() => {
+      const w = window as unknown as { chose: number };
+      const c = window.__starts!.client;
+      const choose = c.choose.bind(c);
+      w.chose = 0;
+      c.choose = (pick) => {
+        w.chose += 1;
+        choose(pick);
+      };
+    });
     await mode("show").tap();
     await expect(mode("show")).toHaveAttribute("aria-pressed", "true");
     await expect(mode("remember")).toHaveAttribute("aria-pressed", "false");
     await expect.poll(() => page.evaluate(() => window.__starts!.client.state.mode)).toBe("show");
+    expect(await page.evaluate(() => (window as unknown as { chose: number }).chose), "one press").toBe(1);
   });
 });

@@ -411,6 +411,8 @@ export class StartsClient {
       this.emitHud();
     }, ASKED_DEADLINE_MS);
     this.state.asked = { mode, sceneId };
+    // A board held for the host's answer waits for this one now.
+    if (this.state.holdIdentity !== null) this.state.holdIdentity = { mode, sceneId };
     if (mode !== now.mode) this.sendMode(mode);
     if (sceneId !== now.sceneId) this.sendScene(sceneId);
     this.emitHud();
@@ -666,6 +668,7 @@ export class StartsClient {
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
           if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(conn, this.choices(), frame);
+          else this.askAgain(frame);
         }
         if (conn.askScene !== null && frame.kind === "keyframe") conn.heldKeyframe = frame;
         this.framesReceived += 1;
@@ -829,6 +832,14 @@ export class StartsClient {
       ram: this.state.ramDiskMode,
       shown: this.state.appliedBoardMode !== null,
     };
+  }
+
+  /** A press the host has not answered may have been lost with the old socket: ask the new one. */
+  private askAgain(first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const asked = this.state.asked;
+    if (asked === null) return;
+    if (asked.mode !== first.mode) this.sendMode(asked.mode);
+    if (asked.sceneId !== first.sceneId) this.sendScene(asked.sceneId);
   }
 
   /**

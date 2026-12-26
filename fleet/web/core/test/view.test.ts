@@ -1534,6 +1534,13 @@ describe("asleep and waking", () => {
       expect(v.steps.map((x) => x.state)).toEqual(["done", "done", "done", "done", "done", "waiting"]);
     });
 
+    it("keeps the wake's clock for a machine that began to start in it, however long it takes", () => {
+      const st = unserved(woke, machine);
+      expect(at(st, EPOCH + 289_900)!.clock).toBe("4:49.9");
+      expect(at(st, EPOCH + 300_000)).toMatchObject({ clock: "5:00.0", steps: { length: 6 } });
+      expect(at(unserved(woke), EPOCH + 300_000), "nothing on its way").toBeNull();
+    });
+
     it("counts for the Starts machine alone when the fleet woke long ago", () => {
       const st = unserved({ ...woke, woke_at: EPOCH - 3_600_000, last_wake: { started_at: EPOCH - 3_600_000, awake_at: EPOCH - 3_500_000, gpus: 8 } });
       expect(at(st, EPOCH), "nothing on its way").toBeNull();
