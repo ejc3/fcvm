@@ -2189,16 +2189,9 @@ The env var is automatically passed to the guest via kernel boot parameters (`fu
 
 ### L2 Performance Expectations
 
-Based on FUSE-over-FUSE architecture:
-
-| Operation | Expected L2/L1 Ratio | Notes |
-|-----------|---------------------|-------|
-| `stat`/metadata | ~2x | One extra FUSE layer |
-| Async writes | ~3x | Data transfer overhead |
-| Sync writes (fsync) | ~8-10x | fsync propagates synchronously through layers |
-
-The fsync amplification occurs because each L2 fsync must wait for L1's fsync to complete,
-which itself waits for the host disk sync. This is fundamental to FUSE-over-FUSE durability.
+FUSE in an L2 VM passes through two FUSE layers. Measured L2/L1 ratios on FUSE are 3.8 to 6.3
+([PERFORMANCE.md](../PERFORMANCE.md#l1-vs-l2-benchmark-results)). An L2 fsync waits for L1's
+fsync, which waits for the host's.
 
 ### Related Configuration
 
@@ -3496,12 +3489,11 @@ fuse-pipe/benches/
 2. **Snapshot/Clone Workflow** (2025-11-11, verified 2025-11-12)
    - Pause VM → Create Firecracker snapshot → Resume VM
    - UFFD memory server serves pages on-demand via Unix socket
-   - Clone disk uses btrfs reflink (~3ms instant CoW copy)
-   - Clone memory load time: ~2.3ms
-   - UFFD clones populate lazily (faulted pages are per-VM copies); File-backend
-     clones share clean pages via the page cache (measured in #632)
-   - **Memory per clone**: no committed record measures an idle UFFD clone.
-     `bench/chromium/results/20260808-corrected` measured 2 GiB Chromium guests, each
+   - Clone disks are btrfs copy-on-write copies; clone times are in PERFORMANCE.md, "Clone Benchmarks"
+   - UFFD copy mode gives each clone its own copy of every faulted and replayed page; minor
+     mode shares clean pages through one memfd, and File-backend clones through the page cache
+   - **Memory per clone**: DESIGN.md, "Clone Memory Sharing", has four idle nginx clones per
+     backend. `bench/chromium/results/20260808-corrected` measured 2 GiB Chromium guests, each
      sampled while it idled after one render, on a binary without working-set replay.
      As the slope of cgroup `memory.current` over 1 to 16 concurrent clones, it found
      257.8 MiB per clone in copy mode, 132.5 MiB in minor mode and 143.5 MiB
@@ -3596,7 +3588,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 
 ### btrfs CoW Reflinks
 
-**Performance: ~1.5ms disk copy (560x faster than standard copy)**
+**Performance: `cp --reflink` 1.7 ms and `btrfs subvolume snapshot` 3.7 ms, against 344 ms for a full copy of 2.7 GiB (PERFORMANCE.md). A clone reflinks a snapshot disk of at most 128 extents and normally snapshots the subvolume of a larger one**
 
 **Architecture:**
 - All data under `/mnt/fcvm-btrfs/` — native btrfs used directly if host is btrfs, otherwise a loopback image is created (size from `paths.btrfs_size` in rootfs-config.toml, default 60G)
@@ -3613,8 +3605,9 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   extent (2.57 s for a 128 GiB memory image of 2,969,599 extents). Where the store cannot make a subvolume (not
   btrfs, or btrfs behind a FUSE map in a nested guest) `disk/` is an ordinary directory and the clone reflinks the
   disk as before, and so does an unprivileged clone of a snapshot another user made (a snapshot keeps every inode's
-  owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
-  disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
+  owner, so it would get a disk it cannot write or remove). A clone of a disk known to
+  have at most `CLONE_REFLINK_MAX_EXTENTS` (128) extents reflinks it into a plain directory. Every other clone takes
+  the subvolume snapshot and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
   create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
   store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
   subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
@@ -4397,26 +4390,8 @@ Without clone fd, all threads share one fd and contend on both `fiq->lock` and t
 
 ### FUSE Passthrough Performance (fuse-pipe)
 
-**Benchmark**: 256 workers, 1024 files × 4KB
-
-#### Parallel Reads
-
-| Readers | Time (ms) | vs Host | Speedup vs 1 Reader |
-|---------|-----------|---------|---------------------|
-| Host FS | 10.7 | 1.0x | - |
-| 1 | 490.6 | 45.8x slower | 1.0x |
-| 16 | 63.7 | 5.9x slower | 7.70x |
-| **256** | **57.0** | **5.3x slower** | **8.61x** |
-
-#### Parallel Writes (with sync_all)
-
-| Readers | Time (s) | vs Host |
-|---------|----------|---------|
-| Host FS | 0.862 | 1.0x |
-| 16 | 2.435 | 2.8x slower |
-| **256** | **2.765** | **3.2x slower** |
-
-**Recommendation**: Use 256 readers for mixed workloads.
+`make bench`; the numbers are in [PERFORMANCE.md](../PERFORMANCE.md#parallel-io-throughput).
+Parallel 4 KiB reads were fastest at 16 readers; fsynced writes gain almost nothing past 64, the default.
 
 ## Build Instructions
 
