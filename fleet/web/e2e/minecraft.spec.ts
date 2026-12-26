@@ -1311,7 +1311,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
           els.flatMap((el) => {
             const r = el.getBoundingClientRect();
             const box = el.closest(".mc-tile")!.getBoundingClientRect();
-            const inside = r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom;
+            const inside = r.width > 0 && r.height > 0 && r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom;
             return inside ? [] : [`${Math.round(r.width)}x${Math.round(r.height)} px in a ${Math.round(box.width)}x${Math.round(box.height)} px tile`];
           }),
         );
