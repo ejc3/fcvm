@@ -2144,7 +2144,7 @@ for (const size of [{ width: 1728, height: 996 }, { width: 390, height: 844 }]) 
 }
 
 for (const width of [390, 360, 320]) {
-  test(`asleep in a ${width} px window, the pre-rendered badge shows the whole of its date`, async ({ page }) => {
+  test(`asleep in a ${width} px window, the pre-rendered badge shows the whole of its date`, async ({ page }, info) => {
     await page.route("**/media/wall-reel.json", (route) =>
       route.fulfill({
         headers: { "access-control-allow-origin": "*" },
@@ -2161,6 +2161,8 @@ for (const width of [390, 360, 320]) {
       const mark = page.getByTestId("reel-badge").locator(".mark");
       await expect(mark).toContainText("PRE-RENDERED", { timeout: 15_000 });
       expect(await mark.evaluate((el) => Math.ceil(el.getBoundingClientRect().right))).toBeLessThanOrEqual(width - 12);
+      expect(await mark.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(14);
+      await page.screenshot({ path: info.outputPath(`badge-${width}.png`) });
     } finally {
       await wakeUp(page);
     }
