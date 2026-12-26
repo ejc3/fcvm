@@ -18,7 +18,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const GUEST_IP: [u8; 4] = [10, 0, 2, 100];
 const NAMESPACE_IP: [u8; 4] = [10, 0, 2, 1];
@@ -1488,18 +1488,20 @@ async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
     fixture.pool.stop().await;
 }
 
-/// The status line of a GET on `address`, or why there was none.
-async fn get(address: &str) -> Result<String, String> {
+/// The status line of a GET on `address` and the connection, which the guest keeps open, or
+/// why there was no answer.
+async fn get(
+    address: std::net::SocketAddrV4,
+) -> Result<(String, tokio::io::BufReader<tokio::net::TcpStream>), String> {
     let ask = async {
-        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let mut stream = tokio::io::BufReader::new(stream);
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .await?;
         let mut line = String::new();
-        tokio::io::BufReader::new(stream)
-            .read_line(&mut line)
-            .await?;
-        Ok::<_, std::io::Error>(line.trim().to_string())
+        stream.read_line(&mut line).await?;
+        Ok::<_, std::io::Error>((line.trim().to_string(), stream))
     };
     match tokio::time::timeout(Duration::from_secs(120), ask).await {
         Ok(answer) => answer.map_err(|error| error.to_string()),
@@ -1517,8 +1519,8 @@ async fn a_tun_clone_with_a_published_tcp_port_runs_in_a_pooled_namespace() {
     let data_dir = fixture.pool.data_dir.clone();
     for (generation, killed) in [(1u64, false), (2, true), (3, false)] {
         let name = format!("published-{generation}");
-        let (_port_held, port) = common::test_ports::reserved_port_number();
-        let (publish, address) = (format!("127.0.0.1:{port}:80"), format!("127.0.0.1:{port}"));
+        let (_port_held, address) = common::test_ports::reserved_port();
+        let publish = format!("{address}:80");
         let (mut clone, pid) = fixture
             .clone(
                 &name,
@@ -1528,21 +1530,26 @@ async fn a_tun_clone_with_a_published_tcp_port_runs_in_a_pooled_namespace() {
             .await;
         let state = healthy(&data_dir, &name, &mut clone).await;
         assert_eq!(state["netpool"]["generation"], generation, "{state}");
-        assert_eq!(
-            get(&address).await.as_deref(),
-            Ok("HTTP/1.1 200 OK"),
-            "{name}"
-        );
-        // Left open across the end of the clone.
-        let _open = tokio::net::TcpStream::connect(&address).await.unwrap();
+        // The guest answered on this connection, so it is relayed, and it stays open.
+        let (status, mut open) = get(address).await.unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK", "{name}");
         if killed {
             clone.start_kill().unwrap();
         } else {
             common::kill_process(pid).await;
         }
         let _ = clone.wait().await;
+        // End of file or a reset: either way the connection is over.
+        let mut left = Vec::new();
+        let rest = open.read_to_end(&mut left);
         assert!(
-            tokio::net::TcpStream::connect(&address).await.is_err(),
+            tokio::time::timeout(Duration::from_secs(120), rest)
+                .await
+                .is_ok(),
+            "{name}'s connection is still open after it ended"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
             "{name}'s port still accepts after it ended"
         );
         let stats = fixture
@@ -1553,8 +1560,8 @@ async fn a_tun_clone_with_a_published_tcp_port_runs_in_a_pooled_namespace() {
             .await;
         assert_eq!(stats.destroys, 0, "{name} left something in the namespace");
     }
-    let (_udp_held, udp) = common::test_ports::reserved_port_number();
-    let publish = format!("127.0.0.1:{udp}:53/udp");
+    let (_udp_held, udp) = common::test_ports::reserved_port();
+    let publish = format!("{udp}:53/udp");
     let (mut clone, pid) = fixture
         .clone(
             "published-udp",
