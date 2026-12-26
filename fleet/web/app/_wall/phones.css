@@ -14,6 +14,9 @@
 .phone-body::before { content: ""; position: absolute; left: 50%; top: calc(var(--pt) * -0.5 - 2px); width: 26%; height: 4px; margin-left: -13%; border-radius: 2px; background: #2c323b; }
 .phone-body::after { content: ""; position: absolute; left: calc(50% + 17%); top: calc(var(--pt) * -0.5 - 3px); width: 6px; height: 6px; border-radius: 50%; background: #1d2128; box-shadow: inset 0 0 0 1px #343b46; }
 
+/* On the dark screen of a phone whose video this page does not get. */
+.phone-dark { display: grid; place-items: center; margin: 0; padding: 0 12px; box-sizing: border-box; font-size: 15px; text-align: center; color: var(--text); pointer-events: none; }
+
 .phone-hit { padding: 0; border: 0; background: transparent; cursor: pointer; pointer-events: auto; border-radius: 4px; }
 .phone-hit:focus-visible { outline: 2px solid var(--fcvm); outline-offset: 2px; }
 

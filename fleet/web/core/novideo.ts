@@ -6,6 +6,15 @@ import type { ClientState } from "./store.ts";
 
 /** What a dark tile says; the card over the stage says why. */
 export const NO_VIDEO_TILE = "No live video in this tab.";
+/** The same while the "One check first" card is up: passing it brings the video. */
+export const CHECK_TILE = "Starts after the check.";
+
+/** What the dark tiles of a page with no live video say; null when it has it or has not heard. */
+export function darkTile(s: ClientState): string | null {
+  const a = s.admission;
+  if (a === null || !a.locked) return null;
+  return a.verify ? CHECK_TILE : NO_VIDEO_TILE;
+}
 
 export interface NoVideo {
   /** Why, in the coordinator's words, and what happens next. */

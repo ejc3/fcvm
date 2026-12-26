@@ -10,7 +10,7 @@ import * as fmt from "./format.ts";
 import { serverNow } from "./clock.ts";
 import { sameViewer, type Tile, type Windows, type WindowTile } from "./protocol.ts";
 import type { ClientState, Notice, TileFrameStats } from "./store.ts";
-import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
+import { darkTile, noVideo, type NoVideo } from "./novideo.ts";
 import { streamUrl, type Family } from "./net.ts";
 import { BLANK_PLAN, directPlan, gridOf, openedArea, tenths } from "./phones.ts";
 import { noneListedText, phaseText, sleepView, verifyView, type DrawPlan, type SleepView } from "./view.ts";
@@ -243,7 +243,7 @@ export interface TileLink {
 const FAMILY_NAME: Record<Family, string> = { v6: "IPv6", v4: "IPv4" };
 
 /** A running tile on a page with no live video. */
-export const UNSEATED_LINK: TileLink = { state: "unseated", text: NO_VIDEO_TILE, detail: null, retry: false };
+const unseatedLink = (text: string): TileLink => ({ state: "unseated", text, detail: null, retry: false });
 
 /**
  * What a running sandbox's tile says while its desktop is not drawn (null once it is), in the
@@ -426,10 +426,11 @@ export function windowsView(inp: WindowsInput): WindowsView {
   const placed = new Map(area === null ? [] : layoutWindows({ area, tiles: w.tiles, imageAspect: w.image_aspect, narrow: inp.narrow, panel: panelOpen, dpr: inp.dpr }).map((b) => [b.id, b]));
   // Streams open only for a seated viewer whose browser decodes them; the banner or the card over the stage says why not.
   const streams = inp.canDecode && s.admission?.locked !== true;
+  const unseated = darkTile(s);
   const cards: WindowCard[] = w.tiles.map((t) => {
     const p = placed.get(t.id);
     // A viewer with no seat gets no stream and there is no broadcast of the desktops: each running tile says so.
-    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : s.admission?.locked === true && t.phase === "running" ? UNSEATED_LINK : null;
+    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : unseated !== null && t.phase === "running" ? unseatedLink(unseated) : null;
     const slot = sandboxName(t);
     const running = t.phase === "running";
     const restoring = isRestoring(t);

@@ -355,6 +355,10 @@ describe("the draw plan", () => {
     expect(phonesView(input(late({ movable: true, reason: "You moved the live video to another tab." }))).noVideo).toEqual({ text: "You moved the live video to another tab.", button: "Watch here instead" });
     // the check's own card says what to do
     expect(phonesView(input(late({ verify: true }))).noVideo).toBeNull();
+    // no screen is plain black: each says what it waits for
+    expect(phonesView(input(late({ verify: true }))).cards.map((c) => c.note)).toEqual(["Starts after the check.", "Starts after the check."]);
+    expect(v.cards.map((c) => c.note)).toEqual(["No live video in this tab.", "No live video in this tab."]);
+    expect(phonesView(input(st)).cards.map((c) => c.note)).toEqual([null, null]);
     expect(phonesView(input(st)).noVideo).toBeNull();
     expect(phonesView(input(st)).banner).toBeNull();
   });

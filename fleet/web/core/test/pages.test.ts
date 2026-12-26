@@ -19,7 +19,7 @@ import {
 } from "../pages.ts";
 import * as T from "../pages-text.ts";
 import { RENDERS_REFERENCE } from "../renders-reference.gen.ts";
-import { NO_VIDEO_TILE } from "../novideo.ts";
+import { CHECK_TILE, NO_VIDEO_TILE } from "../novideo.ts";
 import { noneListedText } from "../view.ts";
 import { parseServerMsg, type FleetState, type Renders, type RendersReport, type RendersSide } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
@@ -334,7 +334,7 @@ describe("every tile says what is happening, with the last report's numbers and 
     expect(tile(moved, "fcvm", "example.com")).toMatchObject({ status: NO_VIDEO_TILE, dim: true });
     // The check's own card says what to do.
     const check = pagesView(input({ state: seat({ verify: true }), ...none }));
-    expect([check.noVideo, states(check)]).toEqual([null, [NO_VIDEO_TILE]]);
+    expect([check.noVideo, states(check), check.centre.status]).toEqual([null, [CHECK_TILE], CHECK_TILE]);
     // Before the coordinator's admission arrives there is nothing to have failed.
     const early = pagesView(input({ state: st, ...none }));
     expect([early.noVideo, states(early), early.centre.status]).toEqual([null, [T.WAITING], T.WAITING]);

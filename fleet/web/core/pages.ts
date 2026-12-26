@@ -7,7 +7,7 @@
 
 import { serverNow } from "./clock.ts";
 import { hostNowOf, IMAGE_FAILURES_SAID, linkReach, SIDES, tileKey, type FramesState, type LinkState, type Mark, type Side, type TileImage } from "./pages-frames.ts";
-import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
+import { darkTile, noVideo, type NoVideo } from "./novideo.ts";
 import * as T from "./pages-text.ts";
 import { sameViewer, type Renders, type RendersSide, type RendersTile } from "./protocol.ts";
 import { RENDERS_REFERENCE } from "./renders-reference.gen.ts";
@@ -501,9 +501,9 @@ export function pagesView(inp: PagesInput): PagesView {
   // No socket is tried without the coordinator's admission: a page it gave no place says that. One
   // that has not heard yet waits, and so does one just seated, whose socket opens after it draws.
   const hosted = current !== null && !asleep;
-  const unseated = hosted && s.admission?.locked === true;
+  const unseated = hosted ? darkTile(s) : null;
   const named = current !== null && (current.frame_url !== null || current.frame_url_v4 !== null);
-  const waiting = hosted && !unseated && reach === "none" && (named || s.admission === null);
+  const waiting = hosted && unseated === null && reach === "none" && (named || s.admission === null);
   // The words a tile and the centre use when the host's socket is not open.
   const cut = current === null || asleep || reach === "unreachable" || reach === "none" || (draining && reach !== "open");
   const sleep = st === null ? null : sleepView(st, srvNow, online, s.pending.some((p) => p.intent.name === "wake"));
@@ -544,7 +544,7 @@ export function pagesView(inp: PagesInput): PagesView {
     let status: string | null = null;
     let tileClock: string | null = null;
     if (side === "kitesurf" && rt?.state === "unsupported" && rt.reason) status = T.unsupported(rt.reason);
-    else if (unseated) status = NO_VIDEO_TILE;
+    else if (unseated !== null) status = unseated;
     else if (cut && !waiting) status = T.UNREACHABLE;
     // a fetch that failed: said at once with no image yet, else after IMAGE_FAILURES_SAID in a row, over the image kept
     else if (img !== undefined && img.failures > 0 && (src === null || img.failures >= IMAGE_FAILURES_SAID)) status = T.UNREACHABLE;
@@ -576,7 +576,7 @@ export function pagesView(inp: PagesInput): PagesView {
       rendering: status === null ? rendering : null,
       age: status !== null && reportAge !== null && rt ? ago(reportAge) : null,
       img: src,
-      dim: (status === T.UNREACHABLE || status === NO_VIDEO_TILE) && src !== null,
+      dim: (status === T.UNREACHABLE || (unseated !== null && status === unseated)) && src !== null,
       marks: fr ? pageMarksOf(fr.marks, hostNowOf(inp.frames, inp.now)) : [],
       zoom: { aria: T.zoomIn(page.id, T.SIDE_NAMES[side]), rows: zoomRows(side, n0(done), drawn, src === null ? lastMs : null, otherMs), note: side === "fcvm" ? T.ZOOM_FCVM : T.ZOOM_KITESURF },
     };
@@ -611,7 +611,7 @@ export function pagesView(inp: PagesInput): PagesView {
   const failedTotal = (x: RendersSide) => [n0(x.failed), n0(x.done + x.failed)] as const;
   const centre: CentreView = {
     live: r !== null && report !== null ? T.live(n0(r.cpus)) : null,
-    status: r === null ? null : unseated ? NO_VIDEO_TILE : waiting ? T.WAITING : cut ? T.UNREACHABLE : report === null ? T.WAITING : null,
+    status: r === null ? null : unseated !== null ? unseated : waiting ? T.WAITING : cut ? T.UNREACHABLE : report === null ? T.WAITING : null,
     // the figures are /live's copy whenever they are not the socket's: say how old
     age: reportAge !== null && report !== null ? ago(reportAge) : null,
     withheld: report?.withheld ? { text: report.withheld, data: true } : null,

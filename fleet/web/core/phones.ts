@@ -21,7 +21,7 @@ import { megabytes, mbits } from "./meter.ts";
 import { sameViewer, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
 import { serverNow } from "./clock.ts";
 import type { ClientState, Notice } from "./store.ts";
-import { noVideo, type NoVideo } from "./novideo.ts";
+import { darkTile, noVideo, type NoVideo } from "./novideo.ts";
 import {
   COLORS,
   noneListedText,
@@ -503,6 +503,8 @@ export interface PhoneCard {
   bezelOpacity: number;
   labelBox: Box | null;
   dark: boolean;
+  /** Said on the dark screen of a running phone whose video this page does not get; null when it does. */
+  note: string | null;
   /** The overview button's name: it opens the phone, wherever on its picture the click lands. */
   ariaLabel: string;
   /** The same in short, for the button's tooltip: "Open Phone 2". */
@@ -962,6 +964,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
       bezelOpacity: p?.bezelOpacity ?? 0,
       labelBox: p?.label ?? null,
       dark: t.phase !== "running",
+      note: inp.canDecode && t.phase === "running" ? darkTile(s) : null,
       ariaLabel: `Open ${phoneName(t)}: ${state}${mine(t) ? ", your phone" : lentToOther ? ", borrowed" : ""}.`,
       title: `Open ${phoneName(t)}`,
       mine: mine(t),

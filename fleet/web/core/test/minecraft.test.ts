@@ -864,6 +864,8 @@ describe("a tile whose view is not coming in", () => {
     expect(locked.socket).toBeNull();
     expect(locked.streamFailed).toBe(false);
     expect(locked.stream).toBe("No live video in this tab.");
+    const check = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "One check first, then the live video.", direct: null, broadcast: null, seat_free: false, verify: true }), { live: {} })).cards[0]!;
+    expect([check.stream, check.streamFailed]).toEqual(["Starts after the check.", false]);
   });
 
   it("cannot be taken over while this page is not connected to it: the turn would run with nothing to drive", () => {
