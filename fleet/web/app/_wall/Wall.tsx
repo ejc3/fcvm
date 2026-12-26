@@ -948,6 +948,8 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
               </button>
             </div>
           </header>
+          {/* Over the image, where every other page has it. Its row has no room for the About icon: the card opens from What is this? (Landing.tsx). */}
+          <ModeSwitch current="wall" showStarts={showStarts} about={false} />
           {stage}
           {view.race && view.race.clocks.length > 0 ? (
             <div className="race-row">
@@ -965,8 +967,6 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           {info}
           <MachineLine client={client} mode="wall" />
           <Landing landing={view.landing} colour="" sheet="top" />
-          {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. Its row has no room for the About icon: the card opens from What is this? (Landing.tsx). */}
-          <ModeSwitch current="wall" showStarts={showStarts} about={false} />
           <p className="rotate-hint" data-testid="rotate-hint">
             {view.rotateHint}
           </p>

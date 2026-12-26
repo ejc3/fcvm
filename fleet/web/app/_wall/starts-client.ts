@@ -7,6 +7,7 @@ import {
   advancePlayout,
   afterLiveFailure,
   buildHudSnapshot,
+  chosenBoard,
   createStartsState,
   decodeStreamFrame,
   FIRST_LIVE_TRY,
@@ -122,6 +123,9 @@ export interface StartsTimings {
   adoptDeadlineMs: number;
 }
 
+/** How long a press shows as chosen without the host's answer; past it the buttons say what the board shows. */
+const ASKED_DEADLINE_MS = 8_000;
+
 /**
  * The page's one Starts stream. It keeps one state for the page's life and one socket serving it.
  * When the ordered list of hosts puts another host first, it opens that host's socket beside the
@@ -148,6 +152,9 @@ export class StartsClient {
   private attempt: Attempt | null = null;
   private switchRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private switchRounds = 0;
+  private askedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What of `asked` the viewer pressed: the rest is the board's as it was then. */
+  private pressed: { mode?: StartsSubMode; sceneId?: number } = {};
   private adoptTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
@@ -323,6 +330,8 @@ export class StartsClient {
 
   stop(): void {
     this.stopped = true;
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = null;
     this.releaseSockets();
   }
 
@@ -389,6 +398,27 @@ export class StartsClient {
 
   sendScene(sceneId: number): void {
     this.sendJson({ type: "scene", scene_id: sceneId });
+  }
+
+  /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
+  choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
+    const now = chosenBoard(this.state);
+    const mode = pick.mode ?? now.mode;
+    const sceneId = pick.sceneId ?? now.sceneId;
+    if (mode === now.mode && sceneId === now.sceneId) return;
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = setTimeout(() => {
+      this.askedTimer = null;
+      this.state.asked = null;
+      this.emitHud();
+    }, ASKED_DEADLINE_MS);
+    this.pressed = { ...(this.state.asked === null ? {} : this.pressed), ...pick };
+    this.state.asked = { mode, sceneId };
+    // A board held for the host's answer waits for this one now.
+    if (this.state.holdIdentity !== null) this.state.holdIdentity = { mode, sceneId };
+    if (mode !== now.mode) this.sendMode(mode);
+    if (sceneId !== now.sceneId) this.sendScene(sceneId);
+    this.emitHud();
   }
 
   sendRamDisk(enabled: boolean): void {
@@ -640,7 +670,8 @@ export class StartsClient {
           this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
-          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(conn, this.choices(), frame);
+          if ((frame.flags & STREAM_FLAG_RESET) !== 0 && this.choices().shown) this.carryChoices(conn, this.choices(), frame);
+          else this.askAgain(frame);
         }
         if (conn.askScene !== null && frame.kind === "keyframe") conn.heldKeyframe = frame;
         this.framesReceived += 1;
@@ -800,11 +831,19 @@ export class StartsClient {
 
   private choices() {
     return {
-      mode: this.state.mode,
-      sceneId: this.state.sceneId,
+      ...chosenBoard(this.state),
       ram: this.state.ramDiskMode,
       shown: this.state.appliedBoardMode !== null,
     };
+  }
+
+  /** A press the host has not answered may have been lost with the old socket: ask the new one. */
+  private askAgain(first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    if (this.state.asked === null) return;
+    const { mode = first.mode, sceneId = first.sceneId } = this.pressed;
+    this.state.asked = { mode, sceneId };
+    if (mode !== first.mode) this.sendMode(mode);
+    if (sceneId !== first.sceneId) this.sendScene(sceneId);
   }
 
   /**

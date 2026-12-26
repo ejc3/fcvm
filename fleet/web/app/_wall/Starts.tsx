@@ -18,7 +18,7 @@ import {
   rememberTileIndex,
   serverNow,
   SHOW_SCENES,
-  sleepView,
+  startsSleepView,
   startsWaitText,
   verifyView,
   type ClientState,
@@ -27,6 +27,7 @@ import {
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { press } from "./press.ts";
 import { boardKey } from "../../core/machine";
 import { MachineLine, MachinePanel } from "./Machine.tsx";
 import { StartsNotice } from "./StartsNotice.tsx";
@@ -234,11 +235,12 @@ export function Starts({
   const fleetVerify = fleetState ? verifyView(fleetState) : null;
   const fleetSleep =
     fleetState?.accepted
-      ? sleepView(
+      ? startsSleepView(
           fleetState.accepted,
           serverNow(fleetState.clock, fleetNow || Date.now()),
           fleetState.connection === "open",
           fleetState.pending.some((p) => p.intent.name === "wake"),
+          fleetState.connection !== "open" || admissionBlocked || noVideo(fleetState) !== null,
         )
       : null;
 
@@ -516,13 +518,13 @@ export function Starts({
   const onModeChange = (m: StartsSubMode) => {
     setPaused(false);
     client.selectTile(null);
-    client.sendMode(m);
+    client.choose({ mode: m });
   };
 
   const onSceneChange = (id: number) => {
     setPaused(false);
     setEraserOn(false);
-    client.sendScene(id);
+    client.choose({ sceneId: id });
   };
 
   const flashQueued = (label: string) => {
@@ -637,24 +639,24 @@ export function Starts({
             <div className="starts-seg" role="group" aria-label="Starts demo mode" data-testid="starts-submodes">
               <button
                 type="button"
-                aria-pressed={hud.mode === "ping"}
-                onClick={() => onModeChange("ping")}
+                aria-pressed={hud.chosen.mode === "ping"}
+                {...press(() => onModeChange("ping"))}
                 data-testid="starts-mode-ping"
               >
                 Ping
               </button>
               <button
                 type="button"
-                aria-pressed={hud.mode === "remember"}
-                onClick={() => onModeChange("remember")}
+                aria-pressed={hud.chosen.mode === "remember"}
+                {...press(() => onModeChange("remember"))}
                 data-testid="starts-mode-remember"
               >
                 Remember
               </button>
               <button
                 type="button"
-                aria-pressed={hud.mode === "show"}
-                onClick={() => onModeChange("show")}
+                aria-pressed={hud.chosen.mode === "show"}
+                {...press(() => onModeChange("show"))}
                 data-testid="starts-mode-show"
               >
                 Show
@@ -666,9 +668,10 @@ export function Starts({
               aria-pressed={soundOn}
               aria-label={soundOn ? "Mute sound" : "Enable split-flap sound"}
               onClick={() => {
+                // Sound on is the music too, in the scenes that have a song. Muted, it holds nobody to the beat.
                 setSoundOn(!soundOn);
-                // Muted music holds nobody to the beat.
-                if (musicWanted) client.sendAudioSync(!soundOn);
+                if (!soundOn) setMusicWanted(true);
+                client.sendAudioSync(!soundOn);
               }}
               data-testid="starts-sound"
             >
@@ -843,7 +846,8 @@ export function Starts({
               </div>
             </section>
 
-            <section className="starts-mode-bar" aria-label="Mode controls">
+            {/* No board, nothing to control: the overlay above says what is coming. */}
+            {noStream ? null : <section className="starts-mode-bar" aria-label="Mode controls">
               {hud.mode === "ping" ? (
                 <div className="starts-control-row spread">
                   <div className="starts-legend">
@@ -853,11 +857,11 @@ export function Starts({
                     <span className="starts-legend-item"><i className="dot gone" />Teardown</span>
                     <span className="starts-legend-item"><i className="dot tail" />Amber flap: p99 tail</span>
                   </div>
-                  {noStream ? null : <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>}
+                  <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>
                 </div>
               ) : null}
 
-              {hud.mode === "remember" && !noStream ? (
+              {hud.mode === "remember" ? (
                 <div className="starts-control-row spread">
                   <div className="starts-control-group">
                     <span className="starts-control-label">
@@ -899,7 +903,7 @@ export function Starts({
                 </div>
               ) : null}
 
-              {hud.mode === "show" && !noStream ? (
+              {hud.mode === "show" ? (
                 <div className="starts-show-controls">
                   <div className="starts-control-row spread">
                     <div className="starts-seg wrap" role="group" aria-label="Show scene" data-testid="starts-scenes">
@@ -907,8 +911,8 @@ export function Starts({
                         <button
                           key={s.key}
                           type="button"
-                          aria-pressed={hud.sceneId === s.id}
-                          onClick={() => onSceneChange(s.id)}
+                          aria-pressed={hud.chosen.sceneId === s.id}
+                          {...press(() => onSceneChange(s.id))}
                           data-testid={`starts-scene-${s.key}`}
                         >
                           {s.label}
@@ -984,7 +988,7 @@ export function Starts({
                   </div>
                 </div>
               ) : null}
-            </section>
+            </section>}
           </div>
 
           <aside className="starts-rail" aria-label="Receipt inspector and live activity">
