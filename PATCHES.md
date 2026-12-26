@@ -1,8 +1,7 @@
 # What we patch in Linux and Firecracker
 
-fcvm starts containers in Firecracker VMs restored from snapshots, hundreds of them a second on
-one machine. This page says what went wrong in Linux and in Firecracker when we did that, and what
-each patch does about it.
+Each entry says what went wrong and what the patch does about it. Most were found while restoring
+hundreds of Firecracker VMs a second from snapshots on one machine.
 
 Pinned versions, as of 2026-12-26: Linux 7.3.8, and Firecracker's main branch of 2026-12-02
 ([`9b58cc993`](https://github.com/firecracker-microvm/firecracker/commit/9b58cc993)).
@@ -79,7 +78,7 @@ guest.
 
 ### VMs inside VMs, on Arm
 
-Three of these make it work:
+Fixes:
 
 - [Show the guest that it can host VMs](kernel/patches-arm64/mmfr4-override.vm.patch). Without this
   setting the guest reads the hardware's answer, not its host's, and the answer is no.
@@ -91,7 +90,7 @@ Three of these make it work:
   the guest again and again, about 950,000 times a second, without ever being resolved. This is a port of a patch by
   Oliver Upton.
 
-Five make it faster:
+Speed:
 
 - [Drop only the mappings that changed](kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch),
   where the host used to drop all of an inner VM's mappings. This is a port of a series by Wei-Lin
@@ -113,8 +112,10 @@ namespace and 0.0016 s outside it.
 
 The first time a restored VM touches a page, it stops while the host finds that page and maps it. These commits remove most of the waiting and the copying:
 
-- **Share memory between clones.** VMs restored from one snapshot can map the same pages, and a page
-  is copied only when a VM writes to it ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
+- **Share memory between clones that use userfaultfd.** Firecracker already shares pages when each
+  clone maps the snapshot file itself. When a userfaultfd server supplies the pages instead, each
+  clone got a private copy of every page it touched. With the new `UffdMinor` backend the server
+  holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
 - **Load what an earlier restore used.** fcvm can record the pages an earlier restore touched. Before the
   next VM runs, Firecracker copies the ones that were written
   ([`f6a205cee`](https://github.com/ejc3/firecracker/commit/f6a205cee),
