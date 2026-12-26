@@ -593,6 +593,8 @@ async fn take_over(
         c.token.cancel();
         if !ended {
             let exited = tokio::select! {
+                // A cancellation that comes with the pipeline's end wins: no turn.
+                biased;
                 _ = cancel.cancelled() => return Handover::Cancelled,
                 r = tokio::time::timeout(EXIT_WAIT, &mut c.exited) => r.is_ok(),
             };
@@ -678,16 +680,17 @@ pub async fn run(
             }
             ok = ready => {
                 let (mut w, _) = warming.take().expect("a warming pipeline");
-                if !ok {
+                let handover = if ok {
+                    take_over(&shared, current.take(), &mut w, &cancel).await
+                } else {
                     // It stopped before it was ready; the old one stays, and composes past
                     // the frame it was to stop at.
-                    w.token.cancel();
                     if let Some(c) = &current {
                         c.until.send_replace(i64::MAX);
                     }
-                    continue;
-                }
-                match take_over(&shared, current.take(), &mut w, &cancel).await {
+                    Handover::Stopped(current.take())
+                };
+                match handover {
                     Handover::Done => {
                         restart = None;
                         current = Some(w);
@@ -2482,6 +2485,27 @@ mod tests {
         assert!(!task.await.unwrap() && *new.publish.borrow() == 0);
     }
 
+    /// A cancellation that arrives together with the cancelled old pipeline's end wins.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancellation_that_comes_with_the_old_pipelines_end_gives_no_turn() {
+        // Either could be seen first by chance.
+        for _ in 0..32 {
+            let shared = Shared::new();
+            let (mut new, _gate, _, _exit) = controls(halves(2, 0, [true; 2]), 0);
+            let (old, _gate, _, exit) = controls(halves(1, 0, [true; 2]), shared.turn());
+            let (token, cancel) = (old.token.clone(), CancellationToken::new());
+            let at = cancel.clone();
+            tokio::spawn(async move {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                at.cancel();
+                exit.send(()).unwrap();
+            });
+            let swapped = take_over(&shared, Some(old), &mut new, &cancel).await;
+            assert!(matches!(swapped, Handover::Cancelled));
+        }
+    }
+
     /// A new pipeline that stops while the old one sends its last slots takes nothing over: the
     /// old one is told to go on as before.
     #[tokio::test(start_paused = true)]
@@ -2504,8 +2528,8 @@ mod tests {
         assert_eq!(*new.publish.borrow(), 0);
     }
 
-    /// [`codec::Raw`], whose first encoder's output waits while `held`, and whose second takes
-    /// one picture and stops. `started` gets each encoder's number.
+    /// [`codec::Raw`], whose first encoder's output waits while `held`, whose second takes one
+    /// picture and stops, and whose third refuses to start. `started` gets each one's number.
     struct DiesOnce {
         calls: std::sync::atomic::AtomicUsize,
         held: watch::Receiver<bool>,
@@ -2521,6 +2545,9 @@ mod tests {
             let n = self.calls.fetch_add(1, SeqCst);
             let (tx, mut rx) = codec::Raw.encoder(w, h, fps, p)?;
             self.started.send(n).unwrap();
+            if n == 2 {
+                anyhow::bail!("encoder {n} refused to start");
+            }
             let (out_tx, out_rx) = mpsc::channel(64);
             let mut held = self.held.clone();
             tokio::spawn(async move {
@@ -2541,9 +2568,9 @@ mod tests {
         }
     }
 
-    /// A new generation's pipeline stops once it is ready, while the old one is still sending:
-    /// the old composite goes on, every slot, and the new generation is tried again and takes
-    /// over.
+    /// A new generation's pipeline stops once it is ready, while the old one is still sending,
+    /// and its first retry does not start: the old composite goes on, every slot, and the new
+    /// generation is tried until it takes over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_new_composite_that_stops_in_the_swap_is_tried_again() {
         let (hold, held) = watch::channel(false);
@@ -2566,38 +2593,43 @@ mod tests {
         ));
         let mut last: Option<i64> = None;
         let (mut headers, mut after) = (0, 0);
-        while after < 10 {
-            tokio::select! {
-                m = next_out(&mut out) => match &*m {
-                    Out::Header(h) => {
-                        headers += 1;
-                        if headers == 2 {
-                            assert!(h.contains(r#""t1""#), "{h}");
+        let swapped = async {
+            while after < 10 {
+                tokio::select! {
+                    m = next_out(&mut out) => match &*m {
+                        Out::Header(h) => {
+                            headers += 1;
+                            if headers == 2 {
+                                assert!(h.contains(r#""t1""#), "{h}");
+                            }
                         }
-                    }
-                    Out::Frame { bytes, .. } => {
-                        let k = slot(Frame::parse(bytes).unwrap().t, 30);
-                        assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
-                        if last.is_none() {
-                            // The old composite cannot end while its output is held.
-                            hold.send_replace(true);
-                            let from = slot((now_ms() - epoch) as f64 / 1000.0, 30) + 15;
-                            let mut next = black(2, epoch, from);
-                            next.tiles[0].id = "t1".into();
-                            shared.set_layout(next);
+                        Out::Frame { bytes, .. } => {
+                            let k = slot(Frame::parse(bytes).unwrap().t, 30);
+                            assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
+                            if last.is_none() {
+                                // The old composite cannot end while its output is held.
+                                hold.send_replace(true);
+                                let from = slot((now_ms() - epoch) as f64 / 1000.0, 30) + 15;
+                                let mut next = black(2, epoch, from);
+                                next.tiles[0].id = "t1".into();
+                                shared.set_layout(next);
+                            }
+                            last = Some(k);
+                            after += (headers == 2) as i32;
                         }
-                        last = Some(k);
-                        after += (headers == 2) as i32;
-                    }
-                },
-                n = starts.recv() => {
-                    // The retry's encoder: the one that stopped has been seen to.
-                    if n == Some(2) {
-                        hold.send_replace(false);
+                    },
+                    n = starts.recv() => {
+                        // The first retry: the encoder that stopped has been seen to.
+                        if n == Some(2) {
+                            hold.send_replace(false);
+                        }
                     }
                 }
             }
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(120), swapped)
+            .await
+            .expect("the new generation to take over");
         cancel.cancel();
     }
 
