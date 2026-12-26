@@ -3490,10 +3490,10 @@ fuse-pipe/benches/
    - Pause VM → Create Firecracker snapshot → Resume VM
    - UFFD memory server serves pages on-demand via Unix socket
    - Clone disks are btrfs copy-on-write copies; clone times are in PERFORMANCE.md, "Clone Benchmarks"
-   - UFFD clones populate lazily (faulted pages are per-VM copies); File-backend
-     clones share clean pages via the page cache (measured in #632)
-   - **Memory per clone**: no committed record measures an idle UFFD clone.
-     `bench/chromium/results/20260808-corrected` measured 2 GiB Chromium guests, each
+   - UFFD copy mode gives each clone its own copy of every faulted and replayed page; minor
+     mode shares clean pages through one memfd, and File-backend clones through the page cache
+   - **Memory per clone**: DESIGN.md, "Clone Memory Sharing", has four idle nginx clones per
+     backend. `bench/chromium/results/20260808-corrected` measured 2 GiB Chromium guests, each
      sampled while it idled after one render, on a binary without working-set replay.
      As the slope of cgroup `memory.current` over 1 to 16 concurrent clones, it found
      257.8 MiB per clone in copy mode, 132.5 MiB in minor mode and 143.5 MiB
@@ -3588,7 +3588,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 
 ### btrfs CoW Reflinks
 
-**Performance: a clone's disk is a subvolume snapshot (3.7 ms) or, where the store cannot make a subvolume, a reflink (1.7 ms), against 344 ms for a full copy of the same 2.7 GiB (PERFORMANCE.md)**
+**Performance: `cp --reflink` 1.7 ms and `btrfs subvolume snapshot` 3.7 ms, against 344 ms for a full copy of 2.7 GiB (PERFORMANCE.md). A clone reflinks a snapshot disk of at most 128 extents and normally snapshots the subvolume of a larger one**
 
 **Architecture:**
 - All data under `/mnt/fcvm-btrfs/` — native btrfs used directly if host is btrfs, otherwise a loopback image is created (size from `paths.btrfs_size` in rootfs-config.toml, default 60G)
@@ -4390,7 +4390,7 @@ Without clone fd, all threads share one fd and contend on both `fiq->lock` and t
 ### FUSE Passthrough Performance (fuse-pipe)
 
 `make bench`; the numbers are in [PERFORMANCE.md](../PERFORMANCE.md#parallel-io-throughput).
-Parallel 4 KiB reads stop getting faster at 16 readers and fsynced writes at 64, the default.
+Parallel 4 KiB reads were fastest at 16 readers; fsynced writes gain almost nothing past 64, the default.
 
 ## Build Instructions
 

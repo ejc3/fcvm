@@ -4,9 +4,9 @@ This document covers performance characteristics, benchmarks, and tuning for fcv
 
 ## Test Environment
 
-Every number in this document comes from one session on one AWS c8gd.metal-24xl
-(bare-metal ARM64) with nothing else running, at commit `23959310f`, except the clock
-offset section, which names its own host.
+The FUSE, nested virtualization, clone, memory and disk numbers come from one session on
+one AWS c8gd.metal-24xl (bare-metal ARM64) with nothing else running, at commit
+`23959310f`. The clock offset section names its own host.
 
 | Component | Specification |
 |-----------|--------------|
@@ -16,7 +16,8 @@ offset section, which names its own host.
 | Storage | btrfs on a RAID0 of the local NVMe disks |
 | Kernel | 7.3.8 with fcvm's host patches (`make install-host-kernel`), nested virtualization on |
 
-Times are medians unless a table says otherwise.
+Times are medians unless a table says otherwise. The clone benchmarks sort the samples and
+take the one at zero-based index `round((n - 1) × q)`, with `q` 0.5 for p50 and 0.9 for p90.
 
 ---
 
@@ -35,7 +36,8 @@ make bench-protocol           # Serialization overhead only
 
 ## Parallel I/O Throughput
 
-**Workload**: 256 parallel workers, 1024 files × 4KB each
+**Workload**: 256 workers, ten 4 KiB operations each, over 1024 files. Each write ends with
+`fsync`.
 
 ### Parallel Reads
 
@@ -52,7 +54,7 @@ make bench-protocol           # Serialization overhead only
 | 128 readers | 66 ms | 11× slower | 5.1× |
 | 256 readers | 65 ms | 11× slower | 5.2× |
 
-Reads stop getting faster at 16 readers; 8 are already within 4 ms of that.
+Reads were fastest at 16 readers; 8 took 4.4 ms longer.
 
 ### Parallel Writes (with fsync)
 
@@ -65,7 +67,7 @@ Reads stop getting faster at 16 readers; 8 are already within 4 ms of that.
 | **64 readers** | **113 ms** | **2.9× slower** |
 | 256 readers | 112 ms | 2.9× slower |
 
-Writes stop getting faster at 64 readers.
+Writes gain almost nothing past 64 readers.
 
 ### Key Finding: Serialization Bottleneck
 
@@ -84,16 +86,17 @@ Individual FUSE operation overhead (this benchmark mounts with 256 readers, not 
 | getattr, forced round trip | 243 ns | 26.8 µs | 110× |
 | lookup, dentry-cache hit | 535 ns | 585 ns | 1.09× |
 | lookup, miss | 361 ns | 39.6 µs | 110× |
-| read 4KB | 547 ns | 529 ns | 0.97× |
-| write 4KB | 1.3 µs | 40.4 µs | 31× |
+| read 4 KiB | 547 ns | 529 ns | 0.97× |
+| write 4 KiB | 1.3 µs | 40.4 µs | 31× |
 | open+close | 940 ns | 69 µs | 73× |
 | readdir | 4.4 µs | 173 µs | 39× |
 | create+unlink | 14.5 µs | 209 µs | 14× |
 
 **Observations**:
-- **Cached reads cost the same as on the host**: the kernel's page cache answers them.
-- **The two cache-hit rows never reach the server.** A FUSE mount defaults to a 1s
-  attr_timeout and entry_timeout, so restating one path is answered by the kernel's own
+- **Cached reads cost about the same as on the host** (529 against 547 ns): the kernel's page
+  cache answers them.
+- **The two cache-hit rows almost never reach the server.** A FUSE mount defaults to a 1s
+  attr_timeout and entry_timeout, so calling `stat` again on one path is answered by the kernel's own
   caches. The forced round trip and miss rows are the cost of fuse-pipe itself; each of
   those benchmarks asserts it reached the server before it measures anything.
 - **Each row has its own host baseline**, running the same steps as its FUSE case, so the
@@ -112,13 +115,13 @@ Serialization overhead for fuse-pipe protocol:
 | Serialize lookup request | 97 ns | n/a |
 | Deserialize lookup request | 79 ns | n/a |
 | Serialize attr response | 201 ns | n/a |
-| Serialize read response (4KB) | 3.5 µs | 1.1 GiB/s |
-| Serialize read response (64KB) | 48.0 µs | 1.3 GiB/s |
-| Serialize read response (128KB) | 95.0 µs | 1.3 GiB/s |
+| Serialize read response (4 KiB) | 3.5 µs | 1.1 GiB/s |
+| Serialize read response (64 KiB) | 48.0 µs | 1.3 GiB/s |
+| Serialize read response (128 KiB) | 95.0 µs | 1.3 GiB/s |
 | Roundtrip wire request | 233 ns | n/a |
-| Roundtrip wire response (4KB) | 8.0 µs | 488 MiB/s |
+| Roundtrip wire response (4 KiB) | 8.0 µs | 488 MiB/s |
 
-A lookup's request takes 0.23 µs to encode and decode, under 1% of the 39.6 µs round trip.
+A lookup request takes 0.18 µs to encode and decode, under 1% of the 39.6 µs lookup miss.
 A 4 KiB read response takes 8.0 µs to encode and decode.
 
 ---
@@ -131,7 +134,7 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. This creates FUSE-ove
 
 ### L1 vs L2 Benchmark Results
 
-`test_nested_l2_with_benchmarks` (10 MB `dd` reads and writes, then 100 `stat` and 100
+`test_nested_l2_with_benchmarks` (10 MiB `dd` reads and writes, then 100 `stat` and 100
 `cat` commands on one small file), median and range of 10 runs:
 
 | Metric | L1 | L2 | L2/L1 Ratio |
@@ -144,9 +147,8 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. This creates FUSE-ove
 | FUSE `stat` command | 0.91 ms (0.87 to 1.11) | 4.24 ms (4.21 to 4.34) | 4.7× |
 | FUSE `cat` command | 1.15 ms (1.10 to 1.31) | 7.20 ms (7.00 to 7.27) | 6.3× |
 
-The longest L1 and L2 `dd` times are from the first run, with cold caches. The last two rows
-include starting the command. The one fsync adds little to a 10 MB FUSE write (191 ms against
-181 ms in L2). It passes through both servers before it returns: L2's client, L1's server and
+The longest writes at both levels are from the first run. The last two rows include starting
+the command. In L2 the median FUSE write took 191 ms with a final `fsync` and 181 ms without. It passes through both servers before it returns: L2's client, L1's server and
 FUSE client, then the host's server and btrfs.
 
 ### Network Performance (iperf3)
@@ -163,13 +165,13 @@ each:
 
 ### Optimizing L2 Workloads
 
-1. **Use local storage**: a 10 MB write to L2's own disk took half as long as one over FUSE,
+1. **Use local storage**: a 10 MiB write to L2's own disk took half as long as one over FUSE,
    and a read a thirteenth
-2. **Batch small operations**: each one is a round trip through two FUSE layers
+2. **Batch small operations**: each one the caches do not answer passes through two FUSE layers
 3. **Reduce FUSE readers**: saves memory at deeper nesting levels
 
 ```bash
-# L2 with 8 readers instead of 64 (448 MB less virtual memory)
+# L2 with 8 readers instead of 64: 56 fewer threads per mount
 FCVM_FUSE_READERS=8 fcvm podman run ...
 ```
 
@@ -229,15 +231,14 @@ mode), started one after another and all left running:
 
 | Stage | p50 | min | max |
 |-------|-----|-----|-----|
-| process start, before the first log line | 3.4 ms | n/a | n/a |
-| Firecracker binary resolution | 0.7 ms | 0.7 ms | 2.2 ms |
-| listeners and state file | 0.5 ms | 0.4 ms | 0.5 ms |
-| network namespace and pasta | 14.6 ms | 11.5 ms | 16.1 ms |
+| outside the in-process time: wall-clock p50 minus in-process p50 | 3.4 ms | n/a | n/a |
+| clone request → connecting to the memory server | 0.7 ms | 0.7 ms | 2.2 ms |
+| → starting the namespace holder | 0.5 ms | 0.4 ms | 0.5 ms |
+| → network ready (namespace and pasta; the disk copy runs beside it) | 14.6 ms | 11.5 ms | 16.1 ms |
 | snapshot load and resume | 2.6 ms | 2.4 ms | 10.2 ms |
 | resume → exec server ready | 11.6 ms | 9.8 ms | 15.5 ms |
 
-The first row is the p50 of the wall-clock time minus the p50 of the time inside
-the process, so it has no range.
+The first row is a difference of two medians, so it has no range.
 
 ### Clones Started One at a Time and Ten at a Time
 
@@ -293,17 +294,18 @@ guest's step, from the ACK's phases) was 0.58 ms median. The integration test
 ### Memory Shared Between Clones
 
 How much memory clones of one snapshot share depends on the restore backend
-([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). Four concurrent
-clones of one nginx:alpine snapshot (1 vCPU, 1024 MiB), 10 s after all were healthy,
+([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). One run per backend: four
+idle clones of one nginx:alpine snapshot (1 vCPU, 1024 MiB), 10 s after all were healthy,
 summed over every process of each clone (fcvm, Firecracker, the namespace holder and
-pasta) from `/proc/<pid>/smaps_rollup`; the shared memory figure is the host's `Shmem`
-above its idle value:
+pasta) from `/proc/<pid>/smaps_rollup`. `Private_Dirty` is memory only that clone holds. PSS
+splits each shared page between the processes that map it. The shared memory figure is the
+host's `Shmem` above the 1.9 MiB it held in the other two runs:
 
-| Backend | Written pages per clone (`Private_Dirty`) | PSS, all four clones | Held outside the clones |
-|---------|------|------|------|
-| **File** (`snapshot run --snapshot`) | 44 MiB | 290 MiB | page cache of the memory file, reclaimable |
-| **UFFD copy** (the default for `snapshot serve`) | 161 MiB | 668 MiB | 255 MiB PSS in the serve process, nearly all clean page cache |
-| **UFFD minor** (`--uffd-mode minor`) | 44 MiB | 309 MiB | 391 MiB of shared memory, not reclaimable without swap |
+| Backend | `Private_Dirty` per clone | PSS, all four clones | Cannot be reclaimed without swap | Behind the clones |
+|---------|------|------|------|------|
+| **File** (`snapshot run --snapshot`) | 44 MiB | 290 MiB | 176 MiB | page cache of the memory file |
+| **UFFD copy** (the default for `snapshot serve`) | 161 MiB | 668 MiB | 654 MiB | 255 MiB PSS in the serve process, nearly all clean page cache |
+| **UFFD minor** (`--uffd-mode minor`) | 44 MiB | 309 MiB | 570 MiB | 391 MiB of shared memory, part of it also in the PSS column; 7.6 MiB PSS in the serve process |
 
 - **File backend**: clean pages stay in the page cache, one reclaimable copy for all
   clones; only pages a clone writes are its own.
@@ -314,16 +316,20 @@ above its idle value:
 
 ### btrfs CoW Disk Snapshots
 
-A 10 GiB rootfs image holding 2.7 GiB of data, already in the page cache:
+The two `cp` rows copy a 10 GiB rootfs image holding 2.7 GiB of data, already in the page
+cache. The subvolume row snapshots a snapshot's `disk/` directory, whose 11.9 GiB image holds
+2.6 GiB:
 
 | Method | Time (p50) | Runs | Space |
 |--------|------------|------|-------|
 | Regular copy (`cp --reflink=never`) | 344 ms | 5 | Full duplicate |
-| Reflink copy (`cp --reflink=always`) | **1.7 ms** | 20 | Zero until modified |
-| Subvolume snapshot of the snapshot's `disk/` (what a clone uses on btrfs) | 3.7 ms | 20 | Zero until modified |
+| Reflink copy (`cp --reflink=always`) | **1.7 ms** | 20 | Data shared until modified |
+| Subvolume snapshot (`btrfs subvolume snapshot`) | 3.7 ms | 20 | Data shared until modified |
 
-Each time includes starting the `cp` or `btrfs` command. A reflink's time grows with the
-number of extents in the image; a subvolume snapshot's does not.
+Each time includes starting the `cp` or `btrfs` command; fcvm makes the same system calls
+itself. A reflink's time grows with the number of extents in the image; a subvolume
+snapshot's does not. So a clone reflinks a disk of at most 128 extents, as in the clone
+times above, and normally takes a subvolume snapshot of a larger one.
 
 ---
 
@@ -404,7 +410,7 @@ grep "TRACE" trace.log
 | Nested VMs (L2+) | Use local disk |
 | Debug latency | Enable FUSE tracing |
 | Many clones | File backend (`snapshot run --snapshot`) or `--uffd-mode minor` |
-| Fast disk copies | Use btrfs reflinks |
+| Fast disk copies | Keep the data directory on btrfs |
 
 ---
 

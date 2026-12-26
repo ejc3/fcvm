@@ -4,9 +4,9 @@ fcvm runs Podman containers inside microVMs on Linux with KVM. It takes the same
 
 fcvm is built around snapshots, so that a VM is restored rather than booted. The first run of an image boots cold and saves a snapshot once the image is loaded, and later runs of the same image restore it. A running VM can be snapshotted and restored as many clones, each with a copy-on-write disk and with memory paged in from the snapshot as the guest touches it. `fcvm serve` offers the same over an HTTP API for programs that create sandboxes on demand. https://fcvm.dev runs live demos built on fcvm (see [Demos](#demos)).
 
-- From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 37.1 ms for an fcvm restore whose memory `fcvm snapshot serve` pages in and 49.0 ms for a restore from the snapshot's memory file, on a bare-metal host that was already running. AWS Lambda took 45.9 ms warm and 154.3 ms from a cold start, and an EC2 launch from an AMI took 7,922 ms ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
-- From spawning `fcvm snapshot run` to the guest accepting `fcvm exec`, the median of 40 clones was 34 ms and the fastest 29 ms; loading and resuming the snapshot took 2.6 ms at the median (Graviton4, alpine, rootless networking; [PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency))
-- Clones restored from a snapshot's memory file share its clean pages through the host page cache; four concurrent 1 GiB nginx:alpine clones each held 44 MiB of written memory of their own, fcvm's processes included ([DESIGN.md](DESIGN.md#clone-memory-sharing))
+- From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 37.1 ms for an fcvm clone served by `fcvm snapshot serve` and 49.0 ms for one restored from the snapshot's memory file, on a bare-metal host that was already running and sent the requests itself. Over the network from that host, AWS Lambda took 45.9 ms warm and 154.3 ms from a cold start, and an EC2 launch from an AMI took 7,922 ms ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
+- From spawning `fcvm snapshot run` to its guest's exec server being ready, the median of 40 clones was 34 ms and the fastest 29 ms; loading and resuming the snapshot took 2.6 ms at the median (Graviton4, alpine, rootless networking, `snapshot serve`; [PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency))
+- Clones restored from a snapshot's memory file share its clean pages through the host page cache; in one run of four idle 1 GiB nginx:alpine clones, each held 44 MiB of its own on average, fcvm's processes included ([DESIGN.md](DESIGN.md#clone-memory-sharing))
 - Three network modes: rootless (no root required), bridged, and routed (native IPv6 kernel routing, no userspace proxy)
 - Interactive containers behave like local ones: `-it`, colors, Ctrl+C, vim
 
@@ -322,7 +322,7 @@ A `--kernel-profile nested` VM started with no `--mem` gets 2048 MiB (the profil
 so the outer VM needs room for it and for what it runs itself. Give the outer VM more for a
 larger inner VM or several.
 
-L1 through L4 work. FUSE at L2 is 2.2x to 7.0x slower than at L1 (PERFORMANCE.md). See [NESTED.md](NESTED.md) for the host kernel build, the measurements per level and the tests.
+L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results](PERFORMANCE.md#l1-vs-l2-benchmark-results)). See [NESTED.md](NESTED.md) for the host kernel build, the measurements per level and the tests.
 
 ---
 

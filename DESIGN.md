@@ -1339,7 +1339,7 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ┌─────────────────────────────────────────────────────────┐
 │ 3. Copy disk via reflink (VM still paused)              │
 │    - Ensures memory/disk consistency                    │
-│    - Reflink is O(1) — no pause time impact             │
+│    - Reflink time grows with the disk's extents         │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
@@ -1382,7 +1382,7 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ```
 ┌─────────────────────────────────────────────────────────┐
 │ 1. Create CoW overlay disk (btrfs)                      │
-│    - subvolume snapshot (3.7ms) or reflink (1.7ms)      │
+│    - reflink up to 128 extents, else subvolume snapshot │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
@@ -3347,13 +3347,8 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 
 **Goal**: <1 second from `fcvm snapshot run` to ready
 
-**Breakdown**:
-- Snapshot load: ~200ms
-- Network setup: ~100ms
-- Identity patching: ~50ms
-- VM resume: ~300ms
-- Container ready: ~300ms
-- **Total**: ~950ms
+**Measured**: 34 ms median to exec-ready, by stage in
+[PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency)
 
 **Optimizations**:
 - Pre-warmed snapshot (container already running)
@@ -3364,14 +3359,8 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 ### Resource Efficiency
 
 **Memory**:
-- Base VM: ~100MB overhead
-- Shared kernel + rootfs: ~200MB (shared across all VMs)
-- Per-VM: Container memory + ~100MB overhead
-
-**Example**: 10 nginx VMs
-- Traditional VMs: 10 × 512MB = 5GB
-- fcvm with cloning: 200MB (shared) + 10 × 150MB = 1.7GB
-- **Savings**: ~66%
+- What a clone holds depends on the restore backend and on what the workload writes;
+  [Clone Memory Sharing](#clone-memory-sharing) has the measurements for four nginx clones
 
 **CPU**:
 - Support vCPU overcommit (e.g., 32 vCPUs on 8 cores)
@@ -4914,8 +4903,8 @@ A large container VM may have 131 GB of guest memory, but most of it is identica
 
 ### The three memory backends
 
-Counting only the firecracker process's RSS overstates the File backend: its clean pages are
-page cache that every clone maps, one reclaimable copy counted once per clone. The table sums
+RSS overstates the File and MINOR backends: every clone maps one copy of the clean pages
+(page cache for File, the memfd for MINOR), and RSS counts it once per clone. The table sums
 over *every* process belonging to a clone (fcvm, firecracker, pasta and the namespace holder)
 and adds each backend's costs *outside* the clones. N=4 concurrent 1 GiB nginx:alpine clones
 (aarch64, details in the next section):
@@ -5118,7 +5107,7 @@ one another, while `mincore` needs only the view and the server's mm read lock.
 
 ### Measured: N=4 concurrent nginx:alpine clones, 1 GiB guest, aarch64
 
-Same session and host as [PERFORMANCE.md](PERFORMANCE.md#test-environment). **PSS/RSS summed
+Same session and host as [PERFORMANCE.md](PERFORMANCE.md#test-environment), one run per backend. **PSS/RSS summed
 over every process belonging to a clone** (the `fcvm` clone process, its `firecracker` child,
 the namespace holder and `pasta`, 4 processes per clone), read 10 s after all 4 clones were
 healthy, working-set replay on, plus the serve process read at the same time.
@@ -5131,16 +5120,16 @@ healthy, working-set replay on, plus the serve process read at the same time.
 
 Reading the table:
 
-* COPY holds every replayed and faulted page privately, 117 MiB more per clone than MINOR.
-* MINOR pays a fixed **391 MiB of shmem** for the memfd (all-zero pages stay holes, so 1024 MiB
+* COPY holds every replayed and faulted page privately, 118 MiB more per clone than MINOR.
+* MINOR paid **391 MiB of shmem** for the memfd (all-zero pages stay holes, so 1024 MiB
   of guest memory cost 391 MiB resident). On a host with no swap that memory cannot be
   reclaimed, unlike the page cache the other two backends use.
-* MINOR's fixed 391 MiB is repaid at 117 MiB per clone, so it holds less unreclaimable memory
-  than COPY from 4 clones on (570 against 654 MiB at N=4).
-* Against the **file backend** MINOR never pays off for 4 KiB guests on this metric: File's
+* At N=4 MINOR held less unreclaimable memory than COPY (570 against 654 MiB). If the costs
+  stay as measured, the two are equal at 3.3 clones.
+* Against the **file backend** MINOR did not pay off for these 4 KiB guests: File's
   unreclaimable footprint is only its Private_Dirty (44 MiB/clone, no fixed cost) because it
   shares clean pages through *reclaimable* page cache for free. Use MINOR when you need
-  hugepages, lazy/remote page fetch, or per-page interception — not as a blanket replacement.
+  hugepages, lazy/remote page fetch, or per-page interception, not as a blanket replacement.
 
 ### Hugepages: the case MINOR actually unlocks
 
