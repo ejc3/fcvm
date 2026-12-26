@@ -5127,7 +5127,7 @@ healthy, working-set replay on, plus the serve process read at the same time.
 |--------|------------|------------|-------------|---------------------------|-------------------|
 | UFFD MISSING+COPY | 668 MiB | 784 MiB | 161 MiB | 255 MiB | 0 |
 | File `MAP_PRIVATE` | **290 MiB** | 669 MiB | **44 MiB** | n/a | 0 |
-| UFFD MINOR+CONTINUE | 309 MiB | 758 MiB | **44 MiB** | **7.6 MiB** | **391 MiB** |
+| UFFD MINOR+CONTINUE | 309 MiB | 758 MiB | **44 MiB** | **7.6 MiB** | 391 MiB |
 
 Reading the table:
 
@@ -5170,7 +5170,7 @@ The capacity contract is therefore explicit: a pool of P pages serves
 memfd, one reserved per clone). What MINOR buys over COPY within that contract is *not* a
 bigger N — COPY needs the same N × guest_size worst case, just unenforced — but:
 
-Measured 2026-08-07, 4 concurrent 512 MiB alpine/nginx clones (aarch64):
+Measured 2026-08-07, 4 concurrent 512 MiB nginx:alpine clones (aarch64):
 
 | Pool | Mode | Outcome | HugePages actually allocated | Reserved (admission contract) | Serve RSS |
 |------|------|---------|------------------------------|-------------------------------|-----------|
