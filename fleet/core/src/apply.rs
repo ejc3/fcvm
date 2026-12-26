@@ -1228,14 +1228,19 @@ pub const MAX_REPLACED_PER_WAKE: usize = 2;
 /// 300 s and runs again 60 s later, so this leaves room for one that fails once.
 pub const REPLACEMENT_WAIT_MS: u64 = 900_000;
 
+/// How long the wait for a replacement goes on, at the least, from when the old host's agent
+/// was last seen away: an agent that restarts is back in seconds, and then reports its GPUs.
+const RETURN_MS: u64 = 60_000;
+
 /// Replace the hosts whose GPU left the PCIe link, one at a time so at most one host runs
-/// beyond the awake ones. A host is admitted to `Fleet::replacing`, and the launcher runs one
-/// more beside it; once that one serves what the host still does ([`takes_over`]) the host
-/// drains as a reclaimed one does. After [`REPLACEMENT_WAIT_MS`] the one of the two with fewer
-/// working GPUs drains.
+/// beyond the awake ones: the next is admitted once the last one that drained has gone. A host
+/// is admitted to `Fleet::replacing`, and the launcher runs one more beside it; once that one
+/// serves what the host still does ([`takes_over`]) the host drains as a reclaimed one does.
+/// After [`REPLACEMENT_WAIT_MS`] the one of the two with fewer working GPUs drains.
 ///
 /// The hosts admitted are forgotten, and with them the bound per wake, once the fleet sleeps
 /// and every host has gone: a wake that finds the hosts of the last one has not begun again.
+/// One of those that goes after all is forgotten too ([`went_with_last_wake`]).
 fn replace_step(state: &mut State, at: u64) {
     let f = &mut state.fleet;
     if f.power.state == "asleep" {
@@ -1245,6 +1250,7 @@ fn replace_step(state: &mut State, at: u64) {
         for r in f.replacing.values_mut() {
             r.next.clear();
             r.next_since = None;
+            r.slept = true;
         }
     } else {
         replacement_step(f, &state.config, at);
@@ -1258,17 +1264,34 @@ fn replace_step(state: &mut State, at: u64) {
     }
 }
 
-/// Take the next host with a gone GPU, unless one waits or the wake's replacements are spent.
+/// Whether `host`, being replaced since before the fleet last slept, has gone. The sleep ended
+/// its instance, so it holds up no other host and is none of this wake's replacements. The
+/// entry stays, for a host that outlived a short sleep and whose agent only restarts.
+fn went_with_last_wake(f: &Fleet, host: &str, r: &Replacing) -> bool {
+    r.slept && !f.hosts.contains_key(host)
+}
+
+/// Take the next host with a gone GPU, unless one waits, one that drains still runs, or the
+/// wake's replacements are spent. Only a host the launcher says it keeps: it launches nothing
+/// beside another (one started by hand).
 fn admit_replaced(f: &mut Fleet, c: &Config, at: u64) {
-    let waits = |r: &Replacing| r.step == ReplaceStep::Waiting;
+    let of_this_wake = |(host, r): &(&String, &Replacing)| !went_with_last_wake(f, host, r);
+    let current: Vec<_> = f.replacing.iter().filter(of_this_wake).collect();
+    let runs = |(host, r): &(&String, &Replacing)| match r.drains(host) {
+        Some(h) => f.hosts.contains_key(h) || lends(f, h),
+        None => true,
+    };
     if !c.replace_dead_gpu_hosts
-        || f.replacing.values().any(waits)
-        || f.replacing.len() >= MAX_REPLACED_PER_WAKE
+        || current.iter().any(runs)
+        || current.len() >= MAX_REPLACED_PER_WAKE
     {
         return;
     }
+    let listed = |h: &String| f.expected_hosts.as_ref().is_some_and(|k| k.contains(h));
     let stays = |q: &Quarantined| {
-        f.hosts.get(&q.host).is_some_and(|h| !h.draining) && !f.replacing.contains_key(&q.host)
+        f.hosts.get(&q.host).is_some_and(|h| !h.draining)
+            && listed(&q.host)
+            && !f.replacing.contains_key(&q.host)
     };
     let gone = f.quarantined.values().filter(|q| q.gone && stays(q));
     let Some(q) = gone.min_by_key(|q| q.since).cloned() else {
@@ -1281,24 +1304,37 @@ fn admit_replaced(f: &mut Fleet, c: &Config, at: u64) {
         beside: f.hosts.keys().chain(kept).cloned().collect(),
         next: Default::default(),
         next_since: None,
+        slept: false,
         step: ReplaceStep::Waiting,
     };
     f.replacing.insert(q.host, entry);
 }
 
+/// The host that waits for its replacement.
+fn waiting_host(f: &Fleet) -> Option<&String> {
+    let waits = |(host, r): &(&String, &Replacing)| {
+        r.step == ReplaceStep::Waiting && !went_with_last_wake(f, host, r)
+    };
+    f.replacing.iter().find(waits).map(|(host, _)| host)
+}
+
 /// Follow the host that waits for its replacement.
 fn replacement_step(f: &mut Fleet, c: &Config, at: u64) {
-    let mut waiting = f.replacing.iter_mut();
-    let Some((host, r)) = waiting.find(|(_, r)| r.step == ReplaceStep::Waiting) else {
+    let Some(host) = waiting_host(f).cloned() else {
         return;
     };
+    let host = &host;
+    let r = f.replacing.get_mut(host).expect("it waits");
     // The launcher names the hosts it keeps only when there are as many as it wants awake.
     // It counts the host itself again when it launches no more for it.
     let Some(kept) = f.expected_hosts.as_ref().filter(|k| !k.contains(host)) else {
         return;
     };
     let mut next: std::collections::BTreeSet<String> = kept - &r.beside;
-    if next.is_empty() {
+    // The launcher has as many as it wants without the host and launched none for it: the
+    // host goes once they serve, and none of them is one too many.
+    let none_new = next.is_empty();
+    if none_new {
         next = kept.clone();
     }
     if next != r.next {
@@ -1309,24 +1345,32 @@ fn replacement_step(f: &mut Fleet, c: &Config, at: u64) {
     if !r.next.iter().all(here) {
         return;
     }
-    let since = *r.next_since.get_or_insert(at);
-    let (host, next) = (host.clone(), r.next.clone());
-    let step = if takes_over(f, c, &host, &next) {
+    let since = r.next_since.get_or_insert(at);
+    // An agent that went away within the last minute may only restart.
+    let away = !f.hosts.contains_key(host);
+    if away && f.reclaimed.contains_key(host) {
+        *since = (*since).max((at + RETURN_MS).saturating_sub(REPLACEMENT_WAIT_MS));
+    }
+    let (since, next) = (*since, r.next.clone());
+    let step = if takes_over(f, c, host, &next) {
         ReplaceStep::Draining
     } else if at < since + REPLACEMENT_WAIT_MS {
         return;
     } else {
         let worst = next.iter().min_by_key(|h| working_gpus(f, h));
-        match worst.filter(|_| f.hosts.contains_key(&host)) {
-            Some(w) if working_gpus(f, w) <= working_gpus(f, &host) => {
+        match worst.filter(|_| !away) {
+            Some(w) if working_gpus(f, w) <= working_gpus(f, host) => {
+                if none_new {
+                    return;
+                }
                 ReplaceStep::Kept { surplus: w.clone() }
             }
             _ => ReplaceStep::Late,
         }
     };
-    if let Some(r) = f.replacing.get_mut(&host) {
+    if let Some(r) = f.replacing.get_mut(host) {
         r.step = step;
-        let goes = r.drains(&host).map(str::to_string);
+        let goes = r.drains(host).map(str::to_string);
         drop_from_races(f, |s| s.host == goes, at);
     }
 }
@@ -2828,8 +2872,7 @@ fn retile(f: &mut Fleet, c: &Config, at: u64) {
         .collect();
     // The replacement of a host with a gone GPU takes places only that host leaves: until it
     // can, its GPUs come after the others whatever their numbers.
-    let waiting = |r: &&Replacing| r.step == ReplaceStep::Waiting;
-    let replacement = f.replacing.values().find(waiting);
+    let replacement = waiting_host(f).map(|h| &f.replacing[h]);
     let next = |n: &u32| {
         let host = f.slots[n].host.as_ref();
         replacement.is_some_and(|r| host.is_some_and(|h| r.next.contains(h)))

@@ -758,7 +758,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   and it stays out (also when its agent reconnects or the coordinator restarts with its state
   file) until an operator releases it with `POST /quarantine/release`.
 - A GPU that left the PCIe link (`gone` in the agent's `quarantine`) does not come back, so a
-  coordinator that launches the GPU hosts replaces its host. `failures` lists the host as
+  coordinator that launches the GPU hosts replaces its host, when that is one its launcher keeps
+  (not one started by hand, for example). `failures` lists the host as
   `host_replacing` while it is connected, with its `step`:
   - `waiting`: its other tiles stay on the wall until its replacement (the host kept that was
     not there when the replacing began; another host's faults do not count) serves what it
@@ -770,13 +771,18 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
     (`fleet.hosts[].draining`), without a `host_reclaimed`, and is terminated once nothing on
     it is lent.
   - `late`: the replacement did not serve all of it within 15 minutes of its hello
-    (`REPLACEMENT_WAIT_MS`) but has more working GPUs, so the host drains.
+    (`REPLACEMENT_WAIT_MS`) but has more working GPUs, so the host drains. The wait does not run
+    out in the first minute after the host's agent disconnects, since an agent that restarts
+    reports its GPUs again within it.
   - `kept`: it did not, and has no more working GPUs. The host stays and is not replaced again
     in this wake; the replacement drains, listed as `host_replacing` too with `step`
     `surplus`.
 
-  Hosts are replaced one at a time, at most two per wake; a wake that begins before every host
-  of the last one has disconnected shares its two. An operator's release of the GPU returns it
+  When the launcher had enough hosts without launching one, all the others together are the
+  replacement, and none of them drains as the surplus. Hosts are replaced one at a time, the
+  next once the one that drained has gone, and at most two per wake. A wake that begins before
+  the last one's hosts have disconnected goes on with those still connected, and they count
+  toward its two until they go. An operator's release of the GPU returns it
   to the tiling and does not withdraw the replacement.
 - `borrow`: at most `cap` wall tiles are lent at once, `lent` are now, and the next comes
   back at `next_return_at`.
