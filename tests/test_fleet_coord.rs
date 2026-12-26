@@ -5534,7 +5534,8 @@ async fn page_url_with(handle: &Handle, gate: Arc<admission::Gate>) -> String {
 }
 
 /// A join with `?unless_asleep` wakes nothing: a sleeping fleet refuses it and closes the
-/// socket with 4000, an awake one takes it. A plain join still wakes the fleet.
+/// socket with 4000, keeping no seat for it; an awake one takes it. A plain join still wakes
+/// the fleet.
 #[tokio::test]
 async fn a_join_that_asks_not_to_wake_is_refused_by_a_sleeping_fleet() {
     let config = Config {
@@ -5544,7 +5545,10 @@ async fn a_join_that_asks_not_to_wake_is_refused_by_a_sleeping_fleet() {
         ..Config::default()
     };
     let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    let url = page_url(&handle).await;
+    let mut gate = admission::Gate::open();
+    gate.seats = admission::Seats::new(Some(500));
+    let gate = Arc::new(gate);
+    let url = page_url_with(&handle, gate.clone()).await;
     let unless_asleep = format!("{url}?unless_asleep=1");
     // Awake: joined like any viewer.
     let mut awake = Viewer::connect(&unless_asleep).await;
@@ -5580,6 +5584,8 @@ async fn a_join_that_asks_not_to_wake_is_refused_by_a_sleeping_fleet() {
     .await
     .expect("the refused connection was not closed");
     assert_eq!(code, Some(4000));
+    // The awake viewer's seat alone: the refused one's is not held for a reconnect.
+    assert_eq!(gate.seats.held(std::time::Instant::now()), 1);
     let s = published(&handle);
     assert_eq!(s["fleet"]["power"]["state"], "asleep", "{s}");
     assert_eq!(s["fleet"]["power"]["last_arrival_at"], arrived);
