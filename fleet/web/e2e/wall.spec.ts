@@ -2119,6 +2119,30 @@ test("a rendered video is badged pre-rendered, and plays the tier for the pictur
   }
 });
 
+for (const size of [{ width: 1728, height: 996 }, { width: 390, height: 844 }]) {
+  test(`asleep at ${size.width}x${size.height}, the check before a wake covers no Wake card`, async ({ page }, info) => {
+    await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+    await sleepNow();
+    try {
+      await page.addInitScript(() => {
+        (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+      });
+      await page.setViewportSize(size);
+      await page.goto("/");
+      await expect(page.locator(".verify-pop")).toContainText("One check, then the GPUs wake.");
+      const card = page.getByTestId("sleep-card");
+      await expect(card).toBeAttached();
+      await page.screenshot({ path: info.outputPath("check-asleep.png") });
+      await expect(card).toBeHidden();
+    } finally {
+      // The page has no seat, so it keeps the video after the wake: wait for the fleet alone.
+      await admin("/mock/turnstile", { sitekey: null });
+      await admin("/mock/power", { wake: true });
+      await expect.poll(power, { timeout: 20_000 }).toBe("awake");
+    }
+  });
+}
+
 for (const width of [390, 360, 320]) {
   test(`asleep in a ${width} px window, the pre-rendered badge shows the whole of its date`, async ({ page }) => {
     await page.route("**/media/wall-reel.json", (route) =>
