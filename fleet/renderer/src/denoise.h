@@ -34,14 +34,11 @@ HD float dn_exp(float x) {
 
 // A packed normal takes bits 0 to 29 (pack_nrm). Beside it, for a hit or a pixel of the ring:
 #define CLOUD_BIT 0x40000000u  // a cloud covers the pixel
-#define MIXED_BIT 0x80000000u  // its samples hit different kinds (mixes)
 // and in the denoiser's guide:
 #define ALONE_BIT 0x40000000u  // a mixed pixel: the filter neither changes it nor reads it
 #define WATER_BIT 0x80000000u
 
 HD bool cloud_bit(float packed) { return (bits_of(packed) & CLOUD_BIT) != 0u; }
-HD bool mixed_bit(float packed) { return (bits_of(packed) & MIXED_BIT) != 0u; }
-HD float with_mixed(float packed, bool mixed) { return mixed ? of_bits(bits_of(packed) | MIXED_BIT) : packed; }
 
 HD V3 unpack_nrm(float f) {
   uint32_t u = bits_of(f);
@@ -54,35 +51,33 @@ HD V3 unpack_nrm(float f) {
   return normalize(v3(x, y, z));
 }
 
-// Whether two samples of one pixel, of hit kinds `ida` and `idb` (Hit::id), have no albedo in
-// common. The filter works on light divided by albedo. Forest is a few hundredths and water and
-// sky are 1, so the mean colour of the two over their mean albedo is the light on neither. Such a
-// pixel took the light of the land beside it times that mean albedo, ten times too bright. Two
-// clouds are one surface whatever lies behind them. A kind below 0 is no sample, which mixes with
-// nothing.
-HD bool mixes(float ida, bool cloud_a, float idb, bool cloud_b) {
-  if (ida < 0.0f || idb < 0.0f) return false;
-  return ida != idb && !(cloud_a && cloud_b);
+// The kinds a pixel's samples hit (Hit::id), as a set: bits 0 to 2 for clear samples, 3 to 5 for
+// samples a cloud covers. Samples are put together by joining their sets (|), in any order; no
+// sample is the empty set.
+HD int seen(float id, bool cloud) { return id < 0.0f ? 0 : (cloud ? 8 : 1) << (int)id; }
+
+// Whether two samples of a set have no albedo in common. The filter works on light divided by
+// albedo. Forest is a few hundredths and water and sky are 1, so the mean colour of the two over
+// their mean albedo is the light on neither. Such a pixel took the light of the land beside it
+// times that mean albedo, ten times too bright. Two clouds are one surface whatever lies behind
+// them, so it takes a clear sample and another kind.
+HD bool mixes(int kinds) {
+  int clear = kinds & 7, any = clear | (kinds >> 3);
+  return clear != 0 && (any & (any - 1)) != 0;
 }
 
-// A resolved pixel's kind beside its albedo, for the hold that starts from it: the hit kind, plus 4
-// for a cloud and 8 for a mixed pixel; -1 for no sample.
-HD float pixel_kind(float id, float packed) {
-  if (id < 0.0f) return -1.0f;
-  return id + (cloud_bit(packed) ? 4.0f : 0.0f) + (mixed_bit(packed) ? 8.0f : 0.0f);
-}
-HD bool mixes_pixel(float id, float packed, float kind) {
-  if (kind < 0.0f) return false;
-  int k = (int)kind;
-  return (k & 8) || mixes(id, cloud_bit(packed), (float)(k & 3), (k & 4) != 0);
-}
+// The first sample's kind and the set, in the one float a ring entry and a hold keep for them; -1
+// for no sample.
+HD float pack_kinds(float id, int kinds) { return id < 0.0f ? -1.0f : id + 4.0f * (float)kinds; }
+HD float first_kind(float packed) { return packed < 0.0f ? -1.0f : (float)((int)packed & 3); }
+HD int all_kinds(float packed) { return packed < 0.0f ? 0 : (int)packed >> 2; }
 
 // The denoiser's guide: the first hit from the eye, 0 for the sky and for any cloud covering the
 // pixel, and the packed normal `nrm` with the guide's bits.
-HD V4 dn_guide(V3 d0, float depth, float id, float nrm) {
+HD V4 dn_guide(V3 d0, float depth, float id, float nrm, int kinds) {
   V3 P = (id != 0.0f && depth < 1e8f && !cloud_bit(nrm)) ? d0 * depth : v3(0.0f);
-  uint32_t n = bits_of(nrm) & ~(CLOUD_BIT | MIXED_BIT);
-  return v4(P.x, P.y, P.z, of_bits(n | (mixed_bit(nrm) ? ALONE_BIT : 0u) | (id == 2.0f ? WATER_BIT : 0u)));
+  uint32_t n = bits_of(nrm) & ~CLOUD_BIT;
+  return v4(P.x, P.y, P.z, of_bits(n | (mixes(kinds) ? ALONE_BIT : 0u) | (id == 2.0f ? WATER_BIT : 0u)));
 }
 
 // The geometric part of a neighbour's weight from two pixels' guides:

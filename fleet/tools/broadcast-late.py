@@ -14,11 +14,14 @@ A case is `<tile>=<ms>[~<ms>]` joined by commas: a delay, and with `~` a random 
 that much per frame (frames stay in order). `all` is every tile; a later entry replaces an
 earlier one for its tile. `<tile>=stop@<s>` stops a tile <s> seconds into the measurement,
 connected and silent. `retile=<s>` posts the layout again every <s> seconds as a new generation
-that takes effect 45 slots later, as the coordinator does. A viewer reads the output: `skipped`
+that takes effect 45 slots later, as the coordinator does; `retiles` counts the posts and those
+that failed. A viewer reads the output: `skipped`
 and `repeated` count its slots left out and sent again (or out of order), `longest_ms` is the
-longest it waited for a frame. A re-tile replaces the ffmpeg children, so `cores` is null then.
+longest it waited for a frame (all three null when it got fewer than two frames). The percentiles
+are under `worst_10s_window`: the highest of each over the measured windows. A re-tile replaces the ffmpeg children, so `cores` is null then.
 Arguments this script does not know go to the aggregator, after the broadcast's
-(src/fleet/coord/broadcast.rs, DEFAULT_ARGS_FULL_HD): `--late-ms 150`.
+(src/fleet/coord/broadcast.rs, DEFAULT_ARGS_FULL_HD), and override them: `--late-ms 150` in place
+of the broadcast's 500.
 """
 import argparse
 import asyncio
@@ -70,14 +73,17 @@ def cut_tiles(a, out):
                 "top": MARGIN * (cy > 0), "bottom": MARGIN * (cy < a.rows - 1)}
         dw, dh = w + crop["left"] + crop["right"], h + crop["top"] + crop["bottom"]
         x, y = cx * w - crop["left"], cy * h - crop["top"]
-        path = out / f"tile-{i}.h264"
+        cut = ["ffmpeg", "-v", "error", "-y", "-i", a.reel, "-t", "20", "-vf",
+               f"fps={FPS},scale={FULL[0]}:{FULL[1]},crop={dw}:{dh}:{x}:{y}", "-c:v", "libx264", "-preset", "medium",
+               "-tune", "zerolatency", "-bf", "0", "-g", "60", "-sc_threshold", "0", "-b:v", f"{a.tile_kbps}k",
+               "-maxrate", f"{a.tile_kbps}k", "-bufsize", f"{a.tile_kbps // 4}k",
+               "-x264-params", "aud=1:repeat-headers=1", "-pix_fmt", "yuv420p", "-f", "h264"]
+        # A --work directory keeps a tile under what made it: the command and the recording.
+        reel = os.stat(a.reel)
+        made = json.dumps([cut, reel.st_size, reel.st_mtime_ns])
+        path = out / f"tile-{hashlib.sha1(made.encode()).hexdigest()[:12]}.h264"
         if not path.exists():
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-y", "-i", a.reel, "-t", "20", "-vf",
-                 f"fps={FPS},scale={FULL[0]}:{FULL[1]},crop={dw}:{dh}:{x}:{y}", "-c:v", "libx264", "-preset", "medium",
-                 "-tune", "zerolatency", "-bf", "0", "-g", "60", "-sc_threshold", "0", "-b:v", f"{a.tile_kbps}k", "-maxrate",
-                 f"{a.tile_kbps}k", "-bufsize", f"{a.tile_kbps // 4}k", "-x264-params", "aud=1:repeat-headers=1",
-                 "-pix_fmt", "yuv420p", "-f", "h264", str(path)], check=True)
+            subprocess.run([*cut, str(path)], check=True)
         header = {"codec": "avc1.640028", "width": dw, "height": dh, "full_width": FULL[0], "full_height": FULL[1],
                   "x0": cx * w, "y0": cy * h, "fps": FPS, "crop": crop}
         rect = {"x": cx / a.cols, "y": cy / a.rows, "w": 1 / a.cols, "h": 1 / a.rows}
@@ -92,14 +98,14 @@ def parse_case(text, n):
         if who == "retile":
             retile = float(what)
             continue
+        which = range(n) if who == "all" else [int(who)]
         if what.startswith("stop@"):
-            old = delays[int(who)]
-            delays[int(who)] = (old[0], old[1], float(what[5:]))
+            for i in which:
+                delays[i] = (delays[i][0], delays[i][1], float(what[5:]))
             continue
         ms, _, extra = what.partition("~")
-        d = (float(ms), float(extra or 0), None)
-        for i in range(n) if who == "all" else [int(who)]:
-            delays[i] = d
+        for i in which:
+            delays[i] = (float(ms), float(extra or 0), None)
     return delays, retile
 
 
@@ -172,8 +178,10 @@ class Viewer:
 
     def summary(self, since):
         got = [g for g in self.got if g[1] >= since]
+        if len(got) < 2:
+            return {"frames": len(got), "skipped": None, "repeated": None, "longest_ms": None}
         steps = [b[0] - a[0] for a, b in zip(got, got[1:])]
-        return {"skipped": sum(s - 1 for s in steps if s > 1), "repeated": sum(s < 1 for s in steps),
+        return {"frames": len(got), "skipped": sum(s - 1 for s in steps if s > 1), "repeated": sum(s < 1 for s in steps),
                 "longest_ms": round(1000 * max(b[1] - a[1] for a, b in zip(got, got[1:])))}
 
 
@@ -181,6 +189,25 @@ def post_layout(port, layout):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/layout", json.dumps(layout).encode(),
                                  {"content-type": "application/json"})
     urllib.request.urlopen(req, timeout=10).read()
+
+
+def worst_window(rows):
+    """The highest of each percentile over the 10 s windows; null when no window had a frame."""
+    def worst(name, q):
+        got = [r[name][q] for r in rows if r[name][q] is not None]
+        return round(max(got)) if got else None
+    names = ("tile_lateness_ms", "decode_ms", "wait_ms", "encode_ms", "out_lateness_ms")
+    return {name: {q: worst(name, q) for q in ("p50", "p95", "max")} for name in names}
+
+
+async def post_retile(port, layout, tally):
+    """Post a re-tile and count it. A post that fails is reported, and the next still sent."""
+    tally["posted"] += 1
+    try:
+        await asyncio.to_thread(post_layout, port, layout)
+    except OSError as e:
+        tally["failed"] += 1
+        print(f"re-tile {layout['generation']}: posting the layout failed: {e}", file=sys.stderr, flush=True)
 
 
 async def run_case(a, text, tiles, extra_args, tmp):
@@ -217,11 +244,13 @@ async def run_case(a, text, tiles, extra_args, tmp):
                 sys.stderr.write(line.decode())
         logging = asyncio.create_task(log())
 
+        retiles = {"posted": 0, "failed": 0}
+
         async def re_tile():
             for generation in range(1, 1 << 30):
                 await asyncio.sleep(retile / 2 if generation == 1 else retile)
                 k = int((time.time() - clock["epoch"]) * FPS) + 45
-                await asyncio.to_thread(post_layout, port, {**spec, "generation": generation, "from_frame": k})
+                await post_retile(port, {**spec, "generation": generation, "from_frame": k}, retiles)
         await asyncio.sleep(a.settle)
         viewer = Viewer(port)
         await asyncio.sleep(1)
@@ -245,14 +274,12 @@ async def run_case(a, text, tiles, extra_args, tmp):
             if line.startswith("VmHWM"):
                 rss = int(line.split()[1]) // 1024
 
-        def worst(name):
-            return {q: round(max(r[name][q] or 0 for r in rows)) for q in ("p50", "p95", "max")}
         print(json.dumps({
             "case": text, "args": extra_args, "cpus": a.cpus, "fps": round((rows[-1]["frames"] - f0) / took, 1),
             "exact_pct": round(100 * exact / total, 2), "held_pct": round(100 * held / total, 2),
             "black_pct": round(100 * black / total, 2), "cores": None if retile else round((cpu1 - cpu0) / took, 2), "peak_rss_mib": rss,
-            **viewer.summary(t0),
-            **{k: worst(k) for k in ("tile_lateness_ms", "decode_ms", "wait_ms", "encode_ms", "out_lateness_ms")},
+            "retiles": retiles if retile else None, **viewer.summary(t0),
+            "worst_10s_window": worst_window(rows),
         }), flush=True)
         logging.cancel()
         if re_tiling:

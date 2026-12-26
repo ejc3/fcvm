@@ -10,8 +10,9 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 /// How long a clone waits for the pool's answer before it builds its own namespace. The
-/// pool answers a claim from memory; this bounds a pool that is stopped or wedged.
-const CLAIM_TIMEOUT: Duration = Duration::from_secs(2);
+/// pool answers a claim within [`super::server::CLAIM_WAIT`]; this bounds a pool that is
+/// stopped or wedged.
+pub(super) const CLAIM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A namespace lent to this process. Dropping it ends the lease, unless another process
 /// was given the connection ([`Lease::fd`]) and still runs.
