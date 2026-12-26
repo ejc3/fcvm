@@ -30,7 +30,7 @@ import { FAMILY_PROBE_ATTEMPTS, FAMILY_PROBE_MS, frameSocketUrl, streamUrl, type
 import { broadcastToggle, watchesBroadcast, type BroadcastToggle } from "./broadcast.ts";
 import { fitBandwidth, type StreamAsk } from "./bandwidth.ts";
 import { suggestMode } from "./mode.ts";
-import { FRAME_RATE, sameViewer, WAKE_PHASES, type Action, type Aggregate, type Backing, type FleetState, type Half, type IntentMsg, type Nudges, type Rect, type Tile } from "./protocol.ts";
+import { FRAME_RATE, sameViewer, WAKE_PHASES, type Action, type Aggregate, type Backing, type FleetState, type Half, type IntentMsg, type Nudges, type RaceRecord, type Rect, type Tile } from "./protocol.ts";
 import { KIND_TAG, NOT_AWAKE_NOTE, raceOnImage, resultLine, runningRace, scoreView, type RaceOnImage, type ScoreView } from "./race.ts";
 import { sceneUnixMs } from "./scene.ts";
 import { reelStill, reelView, type ReelMeta, type ReelView } from "./reel.ts";
@@ -1708,18 +1708,23 @@ export function outOfRotationLine(st: FleetState): string {
 }
 
 /**
- * The last race in one line, so the strip never shows dashes: the scoreboard, else the
- * newest race the coordinator kept (`races`), else each half's newest single restart,
- * else "". Asleep or waking, dated.
+ * The last race in one line, so the strip never shows dashes: the newest kept race that timed
+ * fcvm and an AWS half, else the scoreboard (whose halves can come from different races), else
+ * the newest race with any time, else each half's newest single restart, else "". Asleep or
+ * waking, dated.
  */
 export function lastRaceLine(st: FleetState): string {
   const asleep = st.fleet.power.state !== "awake";
   const line = (f: number | null, e: number | null, l: number | null, at: number | null): string =>
     `Last race: ${resultLine(f, e, l) ?? ""}${asleep && at !== null ? ` · measured ${fmt.utcDate(at)}` : ""}`;
+  const of = (r: RaceRecord): string => line(r.fcvm?.time_ms ?? null, r.ec2?.time_ms ?? null, r.lambda?.time_ms ?? null, r.started_at);
+  const newest = [...st.races].reverse();
+  const both = newest.find((r) => r.fcvm?.time_ms != null && (r.ec2?.time_ms != null || r.lambda?.time_ms != null));
+  if (both) return of(both);
   const { fcvm, ec2, lambda } = st.scoreboard;
   if (fcvm !== null || ec2 !== null || lambda != null) return line(fcvm?.last_ms ?? null, ec2?.last_ms ?? null, lambda?.last_ms ?? null, st.relaunch_all?.started_at ?? null);
-  const race = [...st.races].reverse().find((r) => r.fcvm?.time_ms != null || r.ec2?.time_ms != null || r.lambda?.time_ms != null);
-  if (race) return line(race.fcvm?.time_ms ?? null, race.ec2?.time_ms ?? null, race.lambda?.time_ms ?? null, race.started_at);
+  const race = newest.find((r) => r.fcvm?.time_ms != null || r.ec2?.time_ms != null || r.lambda?.time_ms != null);
+  if (race) return of(race);
   const single = (h: Backing): string | null => {
     let best: Tile | null = null;
     for (const t of st.tiles) {

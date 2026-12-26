@@ -584,7 +584,18 @@ describe("failure states", () => {
       ],
     });
     expect(view(stateWith(st), EPOCH).lastRace).toBe("Last race: fcvm back in 3.1 s · EC2 back in 50 s · 16× faster");
-    expect(view(stateWith(fleet(2, 2, { scoreboard: SCORES, races: st.races })), EPOCH).lastRace).toBe("Last race: fcvm back in 2.9 s · EC2 back in 49 s · 17× faster");
+  });
+
+  it("compares both halves of one race, never each half's newest time", () => {
+    const at = EPOCH - 60_000;
+    const half = (ms: number | null) => ({ done_at: ms === null ? null : at + ms, time_ms: ms, capacity_wait_ms: 0 });
+    // Race 4 ran with no fcvm GPU up, so the scoreboard holds fcvm's time from race 3 and EC2's from race 4.
+    const races = [
+      { id: 3, started_at: at, by: "v-1", fcvm: half(6567), ec2: half(45_481) },
+      { id: 4, started_at: at, by: "v-2", fcvm: half(null), ec2: half(28_520) },
+    ];
+    const scoreboard = { fcvm: { ...SCORES.fcvm, last_ms: 6567 }, ec2: { ...SCORES.ec2, last_ms: 28_520 } };
+    expect(view(stateWith(fleet(2, 2, { scoreboard, races })), EPOCH).lastRace).toBe("Last race: fcvm back in 6.6 s · EC2 back in 45 s · 6.9× faster");
   });
 
   it("shows a place with no GPU behind it plainly, and leaves it out of the race", () => {
