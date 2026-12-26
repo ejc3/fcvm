@@ -788,6 +788,9 @@ pub struct Replacing {
     pub next: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub next_since: Option<u64>,
+    /// The fleet slept since it was admitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slept: bool,
     pub step: ReplaceStep,
 }
 

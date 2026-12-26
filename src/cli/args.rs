@@ -300,9 +300,11 @@ pub struct FleetStartsDemoArgs {
     #[arg(long)]
     pub remember_memory_dir: Option<std::path::PathBuf>,
 
-    /// Max concurrent in-flight clones per store (admission control)
-    #[arg(long, default_value_t = 128)]
-    pub max_inflight_per_store: usize,
+    /// Max concurrent in-flight clones per store (admission control). By default the stores
+    /// share 32 + CPUs / 2 slots on arm64, at most 128 (4 stores of 20 on 96 CPUs, of 32 on
+    /// 192), and 128 on x86_64
+    #[arg(long)]
+    pub max_inflight_per_store: Option<usize>,
 
     /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, so a start takes a
     /// recycled namespace instead of building one. A `--remember-store` of its own gets one of

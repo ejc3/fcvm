@@ -79,6 +79,8 @@ pub struct Table {
     /// Ready namespaces, the one ready longest first.
     ready: VecDeque<SlotId>,
     next_lease: LeaseId,
+    /// Claims waiting for a namespace.
+    waiting: usize,
 }
 
 impl Table {
@@ -93,6 +95,7 @@ impl Table {
                 .collect(),
             ready: VecDeque::new(),
             next_lease: 1,
+            waiting: 0,
         }
     }
 
@@ -133,6 +136,26 @@ impl Table {
             lease,
             generation: entry.generation,
         })
+    }
+
+    /// Count one more claim as waiting, if a namespace is on its way to it: each waiting claim
+    /// has a ready namespace or one being reset of its own. A claim past those is refused,
+    /// since nothing says when a lent namespace comes back.
+    pub fn wait(&mut self) -> bool {
+        let counts = self.counts();
+        let room = self.waiting < counts.ready + counts.resetting;
+        self.waiting += usize::from(room);
+        room
+    }
+
+    /// A waiting claim has its namespace or has given up.
+    pub fn stop_waiting(&mut self) {
+        debug_assert!(self.waiting > 0);
+        self.waiting -= 1;
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting
     }
 
     /// `lease` on `slot` ended. Refused for any other lease: an old lease's end must not
@@ -227,6 +250,24 @@ mod tests {
         assert_ne!(first.lease, second.lease);
         assert_eq!(table.claim(), None, "both namespaces are lent");
         assert_eq!(table.state(first.slot), State::Leased(first.lease));
+    }
+
+    #[test]
+    fn no_more_claims_wait_than_namespaces_are_on_their_way() {
+        let mut table = ready_table(3);
+        let leases: Vec<_> = (0..3).map(|_| table.claim().unwrap()).collect();
+        assert!(!table.wait(), "every namespace is lent");
+        for claimed in &leases[..2] {
+            table.released(claimed.slot, claimed.lease).unwrap();
+        }
+        assert!(table.wait() && table.wait(), "two are being reset");
+        assert!(!table.wait(), "a third claim has none coming");
+        // Reset, and not yet taken by the claim that waits for it.
+        table.reset_done(leases[0].slot).unwrap();
+        assert!(!table.wait());
+        assert!(table.claim().is_some());
+        table.stop_waiting();
+        assert_eq!(table.waiting(), 1);
     }
 
     #[test]
