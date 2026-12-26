@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HOLD_MS, LINK_RUNGS_BPS, LinkBudget, LOW_RUNGS_BPS, PHONES_LINK, PHONES_UP_AFTER_MS, RESTART_WINDOW_MS, UP_AFTER_MS } from "../linkbudget.ts";
+import { mockLayout } from "../../mock/layout.ts";
 import { BANDWIDTH_BUDGET_BPS, fitBandwidth } from "../bandwidth.ts";
 import { streamHeightFor, tileAspectOf } from "../layout.ts";
 import { phoneBitrate, phonesQuality } from "../phones.ts";
@@ -20,9 +21,9 @@ describe("LinkBudget", () => {
     expect(new LinkBudget().budgetBps).toBe(BANDWIDTH_BUDGET_BPS);
   });
 
-  it("refuses a policy whose rungs lack the wall's fixed budget", () => {
+  it("refuses a policy whose rungs lack its fixed budget", () => {
     const rungs = LOW_RUNGS_BPS;
-    expect(() => new LinkBudget({ ...PHONES_LINK, rungs, startBps: rungs[0] })).toThrow(`no rung of ${BANDWIDTH_BUDGET_BPS} bits per second`);
+    expect(() => new LinkBudget({ ...PHONES_LINK, rungs, startBps: rungs[0] })).toThrow(`no rung of ${PHONES_LINK.fixedBps} bits per second`);
   });
 
   it("steps up a rung after UP_AFTER_MS on time, and on to the top", () => {
@@ -108,6 +109,24 @@ describe("LinkBudget", () => {
     expect(asks.map((a) => up.quality.get(a.id))).toEqual(Array(16).fill("std"));
     expect(up.heights.get("t0")).toBe(432);
   });
+
+  it("opens a wall of 12 to 16 tiles at mid in every large window, whatever the tiling", () => {
+    const aspect = 16 / 9;
+    const opened: Record<string, string[]> = {};
+    for (const [w, h] of [[3840, 2160], [3460, 1946], [3456, 1992], [3024, 1700], [2560, 1440]] as const) {
+      for (const [fcvm, ec2] of [[6, 6], [6, 8], [7, 8], [8, 8]] as const) {
+        const m = mockLayout([{ host: "a", gpus: fcvm }], ec2, aspect);
+        const asks = [...m.hosts.flatMap((x) => x.rects), ...m.ec2].map((rect, k) => {
+          const height = streamHeightFor(rect.h * Math.min(h, w / aspect), tileAspectOf(rect, aspect));
+          return { id: `t${k}`, rect, height, keep: false };
+        });
+        const first = fitBandwidth(asks, aspect, new LinkBudget().budgetBps);
+        opened[`${w}x${h} ${fcvm}+${ec2}`] = [...new Set(first.quality.values())];
+        for (const a of asks) expect(first.heights.get(a.id)).toBe(a.height);
+      }
+    }
+    expect(Object.entries(opened).filter(([, q]) => q.join() !== "mid")).toEqual([]);
+  });
 });
 
 describe("LinkBudget on a link that does not carry the fixed budget", () => {
@@ -184,7 +203,7 @@ describe("LinkBudget for the phones", () => {
     const b = new LinkBudget(PHONES_LINK);
     const seen: number[] = [];
     for (let at = 0; at <= 3 * PHONES_UP_AFTER_MS; at += 500) seen.push(b.observe(phones(at, [{}, {}, {}, {}])));
-    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, BANDWIDTH_BUDGET_BPS]);
+    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, PHONES_LINK.fixedBps]);
     expect(phonesQuality(4, b.budgetBps)).toBe("std");
   });
 
@@ -222,7 +241,7 @@ describe("LinkBudget for the phones", () => {
     const seen: number[] = [];
     replay(recorded("lo4"), 0, drawer, (t) => seen.push(b.observe(drawer.report(t, 4 * STD))));
     expect(Object.values(drawer.report(30_000).tiles).map((x) => x.restarts)).toEqual([0, 0, 0, 0]);
-    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, BANDWIDTH_BUDGET_BPS]);
+    expect([...new Set(seen)]).toEqual([10_000_000, 20_000_000, 40_000_000, PHONES_LINK.fixedBps]);
   });
 
   it("over 28 Mbit/s two phones try std, are back at lo within two seconds, and try again ever more rarely", () => {

@@ -951,9 +951,30 @@ impl RememberQueue {
     }
 }
 
-/// Admission slots of one store: `--max-inflight-per-store`, within what a semaphore can hold.
-fn store_slots(asked: usize) -> usize {
-    asked.clamp(1, Semaphore::MAX_PERMITS)
+/// The most admission slots the stores share by default. On 192 cores 4 stores of 32 had the
+/// highest rate; more slots raised only the time to ready (#2958).
+pub const MAX_DEFAULT_SLOTS: usize = 128;
+
+/// The admission slots all stores share when `--max-inflight-per-store` is not given, on a host
+/// of `cpus` CPUs. A line through the two arm64 hosts measured with 4 stores: 80 slots had the
+/// highest rate on 96 cores and 128 on 192 (#2958). It keeps [`MAX_DEFAULT_SLOTS`] past the
+/// larger one, and falls no lower than 32 on a small host. No x86_64 host has been measured, so
+/// one gets [`MAX_DEFAULT_SLOTS`].
+fn default_slots(arch: &str, cpus: usize) -> usize {
+    if arch == "aarch64" {
+        (32 + cpus / 2).min(MAX_DEFAULT_SLOTS)
+    } else {
+        MAX_DEFAULT_SLOTS
+    }
+}
+
+/// Admission slots of each of `stores` stores: `--max-inflight-per-store` if it is given, else
+/// the store's share of `default`, rounded down so that the stores together stay within it. At
+/// least 1, and within what a semaphore can hold.
+fn store_slots(asked: Option<usize>, default: usize, stores: usize) -> usize {
+    asked
+        .unwrap_or_else(|| default / stores.max(1))
+        .clamp(1, Semaphore::MAX_PERMITS)
 }
 
 /// Slots of the reaping pool: as many as the stores' admission slots together, within what a
@@ -3485,14 +3506,21 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     } else {
         args.stores.clone()
     };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let slots = store_slots(
+        args.max_inflight_per_store,
+        default_slots(std::env::consts::ARCH, cpus),
+        stores_raw.len(),
+    );
+    info!(
+        slots,
+        stores = stores_raw.len(),
+        cpus,
+        "admission slots of each store"
+    );
     let stores: Vec<(PathBuf, Arc<Semaphore>)> = stores_raw
         .into_iter()
-        .map(|p| {
-            (
-                p,
-                Arc::new(Semaphore::new(store_slots(args.max_inflight_per_store))),
-            )
-        })
+        .map(|p| (p, Arc::new(Semaphore::new(slots))))
         .collect();
 
     let remember_store = args
@@ -3523,7 +3551,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
     // previously stopped or SIGKILLed starts-demo process before starting a new run.
     let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
-    let admission_slots = store_slots(args.max_inflight_per_store).saturating_mul(stores.len());
+    let admission_slots = slots.saturating_mul(stores.len());
     let remember_sem = Arc::new(Semaphore::new(remember_slots(args.rate, admission_slots)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine =
@@ -3996,14 +4024,32 @@ mod tests {
         assert_eq!(start_store_pools(&fake, &stores, (&alias, 12), 80).len(), 1);
     }
 
+    /// The default admission slots of a store follow the host's CPUs: the best count measured on
+    /// 96 and on 192 cores with the agent's four stores (#2958), and bounded either side of
+    /// them. `--max-inflight-per-store` wins over it.
+    #[test]
+    fn default_admission_slots_follow_the_cpus() {
+        let of_four = |cpus| store_slots(None, default_slots("aarch64", cpus), 4);
+        assert_eq!((of_four(96), of_four(192)), (20, 32));
+        assert_eq!((of_four(1), of_four(16), of_four(64)), (8, 10, 16));
+        assert_eq!((of_four(384), of_four(usize::MAX)), (32, 32));
+        for cpus in [1, 96, 192, 384] {
+            assert_eq!(store_slots(None, default_slots("x86_64", cpus), 4), 32);
+        }
+        assert_eq!(store_slots(None, default_slots("aarch64", 192), 1), 128);
+        // Three stores do not divide 128: 126 together, not 129.
+        assert_eq!(store_slots(None, MAX_DEFAULT_SLOTS, 3), 42);
+        assert_eq!(store_slots(Some(40), default_slots("aarch64", 96), 4), 40);
+    }
+
     /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's
     /// slots nor their sum may pass it.
     #[test]
     fn admission_and_reaping_slots_stay_within_a_semaphore() {
-        assert_eq!(store_slots(0), 1);
-        assert_eq!(store_slots(32), 32);
+        assert_eq!(store_slots(Some(0), 128, 4), 1);
         let stores = |asked| {
-            [(); 9].map(|()| (PathBuf::new(), Arc::new(Semaphore::new(store_slots(asked)))))
+            let slots = store_slots(Some(asked), 128, 9);
+            [(); 9].map(|()| (PathBuf::new(), Arc::new(Semaphore::new(slots))))
         };
         assert_eq!(reaping_slots(&stores(32)), 9 * 32);
         // Nine of these pass usize::MAX together.

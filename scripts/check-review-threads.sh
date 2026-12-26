@@ -742,13 +742,15 @@ TRIGGER_RE='\A[[:space:]]*@(codex[[:space:]]+(security[[:space:]]+)?review|coder
 #   cr_status     <!-- recent_review_status_start --> .. _end      rendered, shape-checked
 #   cr_recent     <!-- recent_review_start --> .. _end             rendered, shape-checked
 #   cr_finishing  <!-- finishing_touch_checkbox_start --> .. _end  rendered, shape-checked
-#   cr_walkthrough, cr_risk, cr_premerge                          FREE regions, see below
+#   cr_walkthrough, cr_risk, cr_architecture, cr_premerge         FREE regions, see below
 #   html_comment  <!-- .. -->                                     removed only where
 #                                                                 CommonMark hides it
 #
-# The three FREE regions are the one place a rendered region is removed without its lines
-# being read: the walkthrough, the Merge Risk text and the pre-merge checks of CodeRabbit's
-# summary comment, which are the bot's prose about the change and cannot be shape-listed.
+# The four FREE regions are the one place a rendered region is removed without its lines
+# being read: the walkthrough, the Merge Risk text, the security architecture review and the
+# pre-merge checks of CodeRabbit's summary comment. The architecture review is one only when it
+# ends in the one count of risks in the comment, that count says no new and no open risk, and its
+# Minimal title stands outside it. They are the bot's prose about the change and cannot be shape-listed.
 # They are removed only inside is_cr_clean_walkthrough, which requires the summarize marker
 # and no other marker, each of the six blocks exactly once, the line "No actionable comments
 # were generated in the recent review." where the comment's layout puts it (cr_no_findings:
@@ -824,9 +826,14 @@ def cr_autopilot_res:
   , "^> Autopilot is currently an internal CodeRabbit preview\\.$"
   ];
 # The "CodeRabbit Verify" billing block CodeRabbit appends to its notice from 2026-12-18
-# (#2716). Its marker comments sit inside the region, so they are listed as shapes too.
+# (#2716), as a heading and since #3037 (2026-12-26) as a fold. Its marker comments sit
+# inside the region, so they are listed as shapes too.
 def cr_verify_res:
   [ "^### CodeRabbit Verify$"
+  , "^</?details>$"
+  , "^</?(dl|dd)>$"
+  , "^<br>$"
+  , "^<summary><strong>CodeRabbit Verify</strong></summary>$"
   , "^<!-- verify-organization-approval -->$"
   , "^<!-- verify-funding-notice:(start|end) -->$"
   , "^Verify needs a billing update\\. Ask a billing admin to review Agent access\\. \\[Open billing\\]\\(<https://app\\.coderabbit\\.ai/settings/billing\\?orgId=[0-9a-f-]+&orgProvider=github>\\)$"
@@ -876,11 +883,17 @@ def cr_finishing_res:
 # What may stand between the accounted regions of a clean walkthrough: the folds that wrap
 # them and the Merge Risk summary line. Only a Minimal risk is listed.
 def cr_risk_summary_re: "^<summary><strong>Merge Risk:</strong> <strong><picture><img src=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-comment-icons-v1/risk-unassessed-16\\.svg\" width=\"16\" height=\"16\" align=\"absmiddle\" alt=\"\"></picture> Minimal</strong> · up to <code>[0-9a-f]{5,40}</code></summary>$";
+# The Merge Risk as #3030 (2026-12-26) holds it: a badge link in place of the summary line.
+def cr_risk_badge_re: "^<a href=\"https://app\\.coderabbit\\.ai/change-stack/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+/commits/[0-9a-f]{40}/runs/[0-9a-f-]+/overview\\?scope=[A-Za-z0-9_]+&amp;cs_focus=merge-risk\"><picture><source media=\"\\(prefers-color-scheme: dark\\)\" srcset=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-finding-badges-v1/risk-link-v1/1-dark\\.svg\"><img src=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-finding-badges-v1/risk-link-v1/1\\.svg\" width=\"300\" alt=\"Minimal merge risk · Level 1 of 5 · Why this level\\? Open details in Change Stack\"></picture></a>$";
+# The fold title of the security architecture review (#3030). Only a Minimal risk is listed.
+def cr_architecture_summary_re: "^<summary><strong>Security architecture risk:</strong> <strong><picture><img src=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-comment-icons-v1/risk-unassessed-16\\.svg\" width=\"16\" height=\"16\" align=\"absmiddle\" alt=\"\"></picture> Minimal</strong> · up to <code>[0-9a-f]{5,40}</code></summary>$";
 def cr_frame_res:
   [ "^</?details>$"
   , "^</?(dl|dd)>$"
   , "^<br>$"
   , cr_risk_summary_re
+  , cr_risk_badge_re
+  , cr_architecture_summary_re
   ];
 def accounted_regions:
   [ { name: "cr_tips", rendered: true, lines: cr_tips_res,
@@ -903,6 +916,8 @@ def accounted_regions:
       re: "<!-- walkthrough_start -->(?<inner>(.|\n)*?)<!-- walkthrough_end -->" }
   , { name: "cr_risk", rendered: true, free: true, lines: null,
       re: "<!-- final_review_risk_start -->(?<inner>(.|\n)*?)<!-- final_review_risk_end -->" }
+  , { name: "cr_architecture", rendered: true, free: true, lines: null,
+      re: "<!-- architecture_review_start -->(?<inner>(.|\n)*?)<!-- security_architecture_risks new=0 open=0 worst=none partial=[0-9]+ -->\n<!-- architecture_review_end -->" }
   , { name: "cr_premerge", rendered: true, free: true, lines: null,
       re: "<!-- pre_merge_checks_walkthrough_start -->(?<inner>(.|\n)*?)<!-- pre_merge_checks_walkthrough_end -->" }
   , { name: "html_comment", rendered: false, lines: null, re: null }
@@ -1035,7 +1050,7 @@ def cr_no_notice_marker: ([scan(cr_marker_re)] - [cr_related_marker]) == [cr_sum
 # The summary comment without its free regions. Their text is the bot own description of
 # the change and is not read, so a block quoted there (a walkthrough of a diff that holds
 # these markers) is neither the status block nor the recent-review block.
-def cr_outside_free: strip_accounted(["cr_walkthrough", "cr_risk", "cr_premerge"]) // "";
+def cr_outside_free: strip_accounted(["cr_walkthrough", "cr_risk", "cr_architecture", "cr_premerge"]) // "";
 # The text inside the first block of an accounted region, read with the pattern the region
 # declares, so that what is shape-checked and what is read cannot drift apart. A name that
 # declares no pattern reads nothing.
@@ -1202,13 +1217,16 @@ def is_cr_clean_walkthrough:
     and all(cr_walkthrough_names[]; . as $n
             | ([$b | scan("<!-- \($n)_start -->")] | length) == 1
               and ([$b | scan("<!-- \($n)_end -->")] | length) == 1)
+    and ([$b | scan("<!-- architecture_review_(?:start|end) -->")] | IN([], ["<!-- architecture_review_start -->", "<!-- architecture_review_end -->"]))
+    and ([$b | scan("security_architecture_risks")] | length) == ([$b | scan("<!-- architecture_review_start -->")] | length)
     and ($b | cr_no_findings)
     and ([$b | cr_recent_block | test(cr_range_re)] | any)
-    and (($b | strip_accounted(["cr_stack", "cr_status", "cr_recent", "cr_finishing", "cr_walkthrough", "cr_risk", "cr_premerge", "cr_tips", "cr_autopilot", "html_comment"])) as $rest
+    and (($b | strip_accounted(["cr_stack", "cr_status", "cr_recent", "cr_finishing", "cr_walkthrough", "cr_risk", "cr_architecture", "cr_premerge", "cr_tips", "cr_autopilot", "cr_verify", "html_comment"])) as $rest
          | $rest != null
            and ($rest | split("\n") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))
                 | all(.[]; . as $line | any(cr_frame_res[]; . as $re | $line | test($re)))
-                  and (map(if test(cr_risk_summary_re) then 1 else 0 end) | add) == 1));
+                  and (map(if test(cr_risk_summary_re) or test(cr_risk_badge_re) then 1 else 0 end) | add) == 1
+                  and (map(if test(cr_architecture_summary_re) then 1 else 0 end) | add) == ([$b | scan("<!-- architecture_review_start -->")] | length)));
 def greptile_status_marker: "<!-- greptile-status -->";
 def greptile_bypass_re: "^Bypass the limit by tagging `@greptile-apps` to review\\.$";
 def greptile_status_shapes:
