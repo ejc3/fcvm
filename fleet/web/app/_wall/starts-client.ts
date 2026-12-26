@@ -153,6 +153,8 @@ export class StartsClient {
   private switchRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private switchRounds = 0;
   private askedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What of `asked` the viewer pressed: the rest is the board's as it was then. */
+  private pressed: { mode?: StartsSubMode; sceneId?: number } = {};
   private adoptTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
@@ -410,6 +412,7 @@ export class StartsClient {
       this.state.asked = null;
       this.emitHud();
     }, ASKED_DEADLINE_MS);
+    this.pressed = { ...(this.state.asked === null ? {} : this.pressed), ...pick };
     this.state.asked = { mode, sceneId };
     // A board held for the host's answer waits for this one now.
     if (this.state.holdIdentity !== null) this.state.holdIdentity = { mode, sceneId };
@@ -667,7 +670,7 @@ export class StartsClient {
           this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
-          if ((frame.flags & STREAM_FLAG_RESET) !== 0) this.carryChoices(conn, this.choices(), frame);
+          if ((frame.flags & STREAM_FLAG_RESET) !== 0 && this.choices().shown) this.carryChoices(conn, this.choices(), frame);
           else this.askAgain(frame);
         }
         if (conn.askScene !== null && frame.kind === "keyframe") conn.heldKeyframe = frame;
@@ -836,10 +839,11 @@ export class StartsClient {
 
   /** A press the host has not answered may have been lost with the old socket: ask the new one. */
   private askAgain(first: Extract<StreamFrame, { kind: "keyframe" }>): void {
-    const asked = this.state.asked;
-    if (asked === null) return;
-    if (asked.mode !== first.mode) this.sendMode(asked.mode);
-    if (asked.sceneId !== first.sceneId) this.sendScene(asked.sceneId);
+    if (this.state.asked === null) return;
+    const { mode = first.mode, sceneId = first.sceneId } = this.pressed;
+    this.state.asked = { mode, sceneId };
+    if (mode !== first.mode) this.sendMode(mode);
+    if (sceneId !== first.sceneId) this.sendScene(sceneId);
   }
 
   /**

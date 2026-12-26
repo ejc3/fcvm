@@ -287,6 +287,15 @@ describe("StartsClient, a viewer's press", () => {
     expect(client.state.asked).toBeNull();
   });
 
+  it("made before the first socket is open is asked of the host once it is", async () => {
+    const { host, client } = await open();
+    client.start();
+    client.choose({ mode: "remember" });
+    expect(host.received.filter((m) => m["type"] === "mode")).toEqual([]);
+    await until(client, "the pressed mode", () => client.state.mode === "remember");
+    expect(client.state.asked).toBeNull();
+  });
+
   it("made while the socket is down is asked again of a host that somebody else kept as it was", async () => {
     const { host, client } = await open();
     const other = new StartsClient(client.url, null);
