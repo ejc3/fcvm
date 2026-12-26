@@ -24,9 +24,43 @@ Two sets of pages, both served from the host's loopback:
 - `blood`: the 40 pages of Blood Browser's own benchmark (`bench/pages.mjs` in its repository).
 - `sites`: the 14 recorded sites in `bench/chromium/corpus-live`, over HTTPS under their own names.
 
+## Results
+
+2026-12-26, one boot of a c8gd.metal-24xl (96 arm64 CPUs, 192 GiB) on fcvm's host kernel, fcvm at `e77ebc30f`, Blood
+Browser v0.1.2, `chrome-headless-shell` 161.0.8219.4. 10 passes, no failed screenshot. Clones: 8 vCPUs, 1 GiB, 2 MiB pages, copy mode, TUN
+stack, pooled namespaces. Median (90th percentile) in ms from starting the process to a complete PNG:
+
+| arm | 40 benchmark pages | 14 recorded sites | VM ready |
+|---|---|---|---|
+| `blood-host` | 14.1 (34.1) | 65.0 (768.4) | |
+| `blood-fcvm` | 42.4 (54.2) | 92.7 (803.6) | 27.6 |
+| `chromium-fcvm` | 91.7 (132.6) | 178.0 (727.5) | 28.0 |
+| `chromium-host` | 119.0 (172.1) | 212.5 (932.8) | |
+
+`VM ready` is the time to an open connection to the browser in the clone, on the 40 pages. Pages whose picture agrees with
+host Chromium's to 0.99 or more:
+
+| picture | 40 benchmark pages | 14 recorded sites |
+|---|---|---|
+| Blood Browser at the load event | 32 | 12 |
+| Blood Browser with its default wait (medians 13.8 and 72.6 ms, one pass) | 39 | 12 |
+| `chromium-fcvm` | 40 | 13 |
+| the same host Chromium again | 40 | 14 |
+
+`chromium-fcvm` misses one: a news site whose video had not drawn yet at the load event.
+
+Memory each added clone takes, from 1 to 16 clones holding en.wikipedia.org:
+
+| clone | settings timed above | 4 KiB pages, memory shared with the snapshot |
+|---|---|---|
+| Chromium | 877 MiB of 2 MiB pages | 211 MiB |
+| Blood Browser | 685 MiB of 2 MiB pages | 146 MiB |
+
+The timed settings copy the recorded working set into each clone's own 2 MiB pages: they are the fast end of that trade.
+
 ## Method
 
-- One page at a time, the arms interleaved, their order rotated. `REPS` passes (default 10) over every page.
+- One page at a time, so these are latencies and not a rate, the arms interleaved, their order rotated. `REPS` passes (default 10) over every page.
 - The clock starts before the process is spawned (`blood-browser`, `chrome-headless-shell` or `fcvm`) and stops when the harness holds a complete PNG of the
   asked size. Ending the browser or the clone is not timed.
 - Every arm takes the picture at the load event. A VM's snapshot holds a started, warm browser and none of the test pages.

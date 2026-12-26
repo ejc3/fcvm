@@ -129,10 +129,10 @@ measure() { local s t; read -r -a t <<< "$TUNED"
 {"name":"chromium-host","kind":"shell-cold"}' >> "$WORK/arms.tmp"
         arm chromium-fcvm shell "${t[@]}" "$s" >> "$WORK/arms.tmp"; arm blood-fcvm blood "${t[@]}" "$s" >> "$WORK/arms.tmp"
         quiet; harness "$(cat "$WORK/arms.tmp")" "$s" "$1/$s" --reps "$REPS" --pictures; unserve; done; rm -f "$WORK/arms.tmp"; }
-memory() { local t; read -r -a t <<< "$TUNED"
+memory() { local t e n; read -r -a t <<< "$TUNED"
     echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' > "$WORK/arms.tmp"
-    for e in shell blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
+    for e in shell blood; do n="${e/shell/chromium}"; arm "$n-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$n-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
 stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
     rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true
