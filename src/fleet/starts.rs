@@ -969,10 +969,11 @@ fn default_slots(arch: &str, cpus: usize) -> usize {
 }
 
 /// Admission slots of each of `stores` stores: `--max-inflight-per-store` if it is given, else
-/// the store's share of `default`, within what a semaphore can hold.
+/// the store's share of `default`, rounded down so that the stores together stay within it. At
+/// least 1, and within what a semaphore can hold.
 fn store_slots(asked: Option<usize>, default: usize, stores: usize) -> usize {
     asked
-        .unwrap_or_else(|| default.div_ceil(stores.max(1)))
+        .unwrap_or_else(|| default / stores.max(1))
         .clamp(1, Semaphore::MAX_PERMITS)
 }
 
@@ -4036,6 +4037,8 @@ mod tests {
             assert_eq!(store_slots(None, default_slots("x86_64", cpus), 4), 32);
         }
         assert_eq!(store_slots(None, default_slots("aarch64", 192), 1), 128);
+        // Three stores do not divide 128: 126 together, not 129.
+        assert_eq!(store_slots(None, MAX_DEFAULT_SLOTS, 3), 42);
         assert_eq!(store_slots(Some(40), default_slots("aarch64", 96), 4), 40);
     }
 

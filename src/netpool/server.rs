@@ -783,7 +783,8 @@ impl Drop for Waiting<'_> {
 /// need too: refusing while many are being reset slowed the resets, which emptied the pool and
 /// refused more claims (#3009). No more claims wait than namespaces are being reset
 /// ([`Table::wait`]), so a pool whose namespaces are all lent refuses at once. Waiting claims
-/// are served in the order they came, and before any that comes later.
+/// are woken in the order they came. One that comes later can still take a ready namespace
+/// before a woken one runs, which then has another on its way.
 async fn next_free(pool: &Pool, connection: &AsyncFd<UnixStream>) -> Result<Claimed, &'static str> {
     const NONE_FREE: &str = "no namespace is free";
     if pool.table.borrow().waiting() == 0 {
