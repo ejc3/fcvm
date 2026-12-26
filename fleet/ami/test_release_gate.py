@@ -1511,7 +1511,8 @@ class SleepingStagingTests(unittest.TestCase):
             if argv[:3] == ["gh", "run", "view"]:
                 return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [self.viewer("queued")]}))
             calls.append(argv[-2:])
-            return mock.Mock(returncode=0, stdout='{"asleep": true}\n', stderr="")
+            # However the line is spaced, and among the smoke's other lines.
+            return mock.Mock(returncode=0, stdout='["x"]\nnot json\n{"asleep":true}\n', stderr="")
 
         with mock.patch.object(release_gate.time, "sleep", lambda s: self.fail("it goes on")), \
                 mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "1"}), redirect_stdout(io.StringIO()) as said:

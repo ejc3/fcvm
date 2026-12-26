@@ -2319,15 +2319,17 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
             with self.assertRaises(self.Joined):
                 self.run_main((200, {}, b'{"power": "asleep"}'), **options)
 
-    def test_a_fleet_that_is_up_or_a_coordinator_without_the_read_is_joined(self):
-        for answer in ((200, {}, b'{"power": "awake"}'), (200, {}, b'{"power": "waking"}'), (404, {}, b"")):
+    def test_a_fleet_that_is_up_is_joined(self):
+        for answer in ((200, {}, b'{"power": "awake"}'), (200, {}, b'{"power": "waking"}')):
             with self.assertRaises(self.Joined):
                 self.run_main(answer, agents=True, unless_asleep=True)
 
     def test_an_answer_that_says_nothing_fails_and_joins_nothing(self):
-        for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b"")):
-            with self.assertRaisesRegex(AssertionError, "did not say whether the fleet sleeps"):
+        for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b""), (404, {}, b"")):
+            with self.assertRaisesRegex(AssertionError, "did not say whether the fleet sleeps") as failed:
                 self.run_main(answer, agents=True, unless_asleep=True)
+            # The log prints it, not null.
+            self.assertEqual(smoke.describe(failed.exception), str(failed.exception))
 
     def test_the_option_goes_with_a_check_that_joins(self):
         self.assertTrue(smoke.arguments(["--agents", "--unless-asleep"])["unless_asleep"])

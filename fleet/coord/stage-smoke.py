@@ -2659,16 +2659,14 @@ def live_target(target="stage"):
 
 def fleet_asleep(api, headers):
     """Whether the fleet sleeps, from the coordinator's GET /power, which is no viewer and wakes nothing.
-    A coordinator built before /power (404) cannot say, and the smoke joins as it did before."""
+    Without an answer it raises: the caller then joins nothing."""
     code, _, body = get(api + "/power", headers)
-    if code == 404:
-        return False
     try:
         power = json.loads(body).get("power") if code == 200 else None
     except (ValueError, AttributeError):
         power = None
     if power not in ("asleep", "waking", "awake"):
-        raise AssertionError(f"the coordinator did not say whether the fleet sleeps: /power answered {code}")
+        raise AssertionError("the coordinator's /power did not say whether the fleet sleeps")
     return power == "asleep"
 
 

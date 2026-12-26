@@ -519,6 +519,18 @@ def ipv6_viewer_started(run):
                for job in jobs)
 
 
+def says_asleep(output):
+    """Whether a smoke with --unless-asleep printed that it left a sleeping fleet asleep."""
+    for line in output.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("asleep") is True:
+            return True
+    return False
+
+
 def keep_awake(run=subprocess.run):
     """Keep the fleet from falling asleep between the placement read and the IPv6 viewer. It fails
     nothing: a fleet that slept all the same costs the check its verdict (decide)."""
@@ -541,7 +553,7 @@ def keep_awake(run=subprocess.run):
             try:
                 done = run([sys.executable, "-B", SMOKE, "--agents", "--unless-asleep"], capture_output=True, text=True,
                            timeout=left)
-                joined, asleep = done.returncode == 0, '{"asleep": true}' in (done.stdout or "").splitlines()
+                joined, asleep = done.returncode == 0, says_asleep(done.stdout)
             except subprocess.TimeoutExpired:
                 joined = asleep = False
             if joined and asleep:

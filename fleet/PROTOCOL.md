@@ -782,7 +782,7 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   replacement, and none of them drains as the surplus. Hosts are replaced one at a time, the
   next once the one that drained has gone, and at most two per wake. A wake that begins before
   the last one's hosts have disconnected goes on with those still connected, and they count
-  toward its two until they go. An operator's release of the GPU returns it
+  toward its two until a minute after they go. An operator's release of the GPU returns it
   to the tiling and does not withdraw the replacement.
 - `borrow`: at most `cap` wall tiles are lent at once, `lent` are now, and the next comes
   back at `next_return_at`.

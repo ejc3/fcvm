@@ -3273,21 +3273,45 @@ fn a_wake_owes_nothing_to_a_host_that_went_with_the_last_one() {
     s = join(s, 80_000, "e", [3, 4]);
     s = apply(s, &expected(80_500, &["d", "e"]));
     s = apply(s, &first_gpu_out(81_000, "d", true));
+    assert_eq!(replaced_hosts(&s), ["a"], "a's agent may only restart");
+    s = apply(s, &Event::Tick { at: 140_000 });
     assert_eq!(replaced_hosts(&s), ["a", "d"], "d waits for a");
-    s = apply(s, &expected(82_000, &["e", "f"]));
-    s = join(s, 83_000, "f", [5, 6]);
+    s = apply(s, &expected(142_000, &["e", "f"]));
+    s = join(s, 143_000, "f", [5, 6]);
     assert_eq!(
         told_draining(&s),
         ["d"],
         "d's own replacement is not followed"
     );
-    s = apply(s, &agent_gone(84_000, "d"));
-    s = apply(s, &first_gpu_out(85_000, "e", true));
+    s = apply(s, &agent_gone(144_000, "d"));
+    s = apply(s, &first_gpu_out(145_000, "e", true));
     assert_eq!(
         replaced_hosts(&s),
         ["a", "d", "e"],
         "the wake has two of its own"
     );
+}
+
+/// A host that outlived a short sleep is still being replaced while its agent restarts: no
+/// second host is admitted beside it.
+#[test]
+fn an_agent_restart_after_a_short_sleep_admits_no_second_host() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(serde_json::json!([
+        {"type": "viewer_left", "at": 3000, "viewer": "v1"},
+        {"type": "tick", "at": 73_000},
+        {"type": "viewer_joined", "at": 74_000, "viewer": "v1", "client": "192.0.2.70"},
+    ])) {
+        s = apply(s, &e);
+    }
+    s = apply(s, &expected(74_500, &["b", "c"]));
+    s = apply(s, &agent_gone(75_000, "a"));
+    s = apply(s, &first_gpu_out(76_000, "b", true));
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    s = apply(s, &hello(80_000, "a", 2));
+    s = apply(s, &Event::Tick { at: 140_000 });
+    assert_eq!(replaced_hosts(&s), ["a"]);
 }
 
 /// With GPUs gone on two hosts the second's replacement is launched only once the first host

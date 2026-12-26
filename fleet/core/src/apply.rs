@@ -1265,10 +1265,10 @@ fn replace_step(state: &mut State, at: u64) {
 }
 
 /// Whether `host`, being replaced since before the fleet last slept, has gone. The sleep ended
-/// its instance, so it holds up no other host and is none of this wake's replacements. The
-/// entry stays, for a host that outlived a short sleep and whose agent only restarts.
+/// its instance, so it holds up no other host and is none of this wake's replacements. One that
+/// outlived a short sleep and went away within the last minute may only restart its agent.
 fn went_with_last_wake(f: &Fleet, host: &str, r: &Replacing) -> bool {
-    r.slept && !f.hosts.contains_key(host)
+    r.slept && !f.hosts.contains_key(host) && !f.reclaimed.contains_key(host)
 }
 
 /// Take the next host with a gone GPU, unless one waits, one that drains still runs, or the
