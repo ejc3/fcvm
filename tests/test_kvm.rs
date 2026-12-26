@@ -2557,14 +2557,13 @@ async fn run_nested_n_levels(
         for level in 1..=n {
             let port = base_port + level as u16;
             println!("Starting iperf3 server on host ({}:{})...", host_ip, port);
-            iperf_servers.push(
-                tokio::process::Command::new("iperf3")
-                    .args(["-s", "-p", &port.to_string()])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .context("starting iperf3 server")?,
-            );
+            let mut server = tokio::process::Command::new("iperf3");
+            server
+                .args(["-s", "-p", &port.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            iperf_servers
+                .push(common::spawn_host_server(server).context("starting iperf3 server")?);
         }
         // Give servers time to start
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -3040,14 +3039,6 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
             mode == BenchmarkMode::WithLargeFiles,
             mode == BenchmarkMode::WithNetwork,
         );
-    }
-
-    // Clean up iperf3 servers if started
-    if !iperf_servers.is_empty() {
-        println!("Stopping iperf3 servers...");
-        for mut server in iperf_servers {
-            server.kill().await.ok();
-        }
     }
 
     Ok(log_content)

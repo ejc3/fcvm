@@ -13,6 +13,40 @@ use anyhow::{Context, Result};
 use std::process::Command;
 use std::time::Duration;
 
+/// A host server started with `common::spawn_host_server` ends when its handle is dropped, as it
+/// is on every early return and panic of the test that holds it (#3051).
+#[tokio::test]
+async fn dropping_a_host_server_handle_ends_the_server() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut cmd = tokio::process::Command::new("sleep");
+    cmd.arg("600");
+    let server = common::spawn_host_server(cmd).context("spawning sleep")?;
+    let pid = server.id().context("the server has no pid")?;
+    // A pidfd taken while the handle still owns the child names this process and no other.
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    anyhow::ensure!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: fd is open and owned by nothing else.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+
+    drop(server);
+
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Readable once the process has exited. The limit is only a guard against a hang.
+    // SAFETY: one valid pollfd.
+    let ready = unsafe { libc::poll(&mut poll, 1, 100_000) };
+    assert_eq!(
+        ready, 1,
+        "server {pid} was still running after its handle was dropped"
+    );
+    Ok(())
+}
+
 /// Check if fcvm ls JSON output indicates a healthy VM (proper JSON parsing, not string matching)
 fn is_vm_healthy(json_str: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json_str)

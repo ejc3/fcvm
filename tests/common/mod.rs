@@ -372,6 +372,17 @@ pub fn set_test_pdeathsig_std(cmd: &mut std::process::Command) {
     }
 }
 
+/// Spawn a server a test runs on the host, such as `iperf3 -s`, so that it cannot outlive the
+/// test. Dropping the returned handle kills it, which covers an early `?` return and a panic.
+/// [`set_test_pdeathsig`] covers a test process that dies without dropping anything.
+pub fn spawn_host_server(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    cmd.kill_on_drop(true);
+    set_test_pdeathsig(&mut cmd);
+    cmd.spawn()
+}
+
 /// The `pre_exec` body shared by both flavours: set `PR_SET_PDEATHSIG(SIGKILL)`, then close
 /// the fork-vs-prctl race.
 ///
