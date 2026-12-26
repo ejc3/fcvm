@@ -119,9 +119,9 @@ class Renderer {
   void* hold_blend_ = nullptr;  // display_ as it was when the current hold began
   // per drawn region (tile plus guard band)
   void* hold_sum_ = nullptr;    // float4 rgb sum + count
-  void* hold_aux_ = nullptr;    // float2 depth + id of the hold's first sample
+  void* hold_aux_ = nullptr;    // float2 depth of the hold's first sample + the kinds of all (pack_kinds, denoise.h)
   void* ring_[TEMPORAL_WINDOW] = {};      // float4: frame's mean color + sample count
-  void* ring_aux_[TEMPORAL_WINDOW] = {};  // float2: first hit distance + kind
+  void* ring_aux_[TEMPORAL_WINDOW] = {};  // float2: first hit distance + the kinds hit (pack_kinds, denoise.h)
   long long ring_slot_[TEMPORAL_WINDOW];  // frame slot held by each ring entry, or LLONG_MIN
   GCam ring_cam_[TEMPORAL_WINDOW];
   uint64_t hold_key_ = 0;
@@ -137,7 +137,7 @@ class Renderer {
   void* th_ = nullptr;     // float over the drawn region: the first sample's eye-ray march (k_march)
   void* ring_g_[TEMPORAL_WINDOW] = {};  // float4: frame's mean albedo guide + packed normal of the first sample and its bits (denoise.h)
   void* hold_g_ = nullptr;     // float4: hold's albedo guide sum + packed normal and its bits (denoise.h)
-  void* display_g_ = nullptr;  // float4 over the resolved region: resolved albedo guide and the pixel's kind (pixel_kind, denoise.h)
+  void* display_g_ = nullptr;  // float4 over the resolved region: resolved albedo guide and the set of kinds its samples hit (denoise.h)
   void* hold_blend_g_ = nullptr;  // display_g_ as it was when the current hold began
   void* dn_[2] = {};           // float4 over the resolved region: the denoiser's ping-pong (E, variance)
   void* dn_gp_ = nullptr;      // float4 over the resolved region: the denoiser's guide (k_resolve)

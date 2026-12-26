@@ -59,7 +59,7 @@
 @container (max-width: 159px) or (max-height: 159px) {
   .mc-tile .stream { gap: 4px; padding: 4px; }
   .mc-tile .stream .text[data-short] { font-size: 0; line-height: 0; }
-  .mc-tile .stream .text[data-short]::after { content: attr(data-short); content: attr(data-short) / ""; font-size: 12px; line-height: 1.2; white-space: nowrap; }
+  .mc-tile .stream .text[data-short]::after { content: attr(data-short); content: attr(data-short) / ""; font-size: 12px; line-height: 1.2; white-space: normal; }
   .mc-tile .stream .btn.mini { min-height: 24px; padding: 0 8px; font-size: 12px; }
 }
 @container (max-width: 79px) or (max-height: 79px) {

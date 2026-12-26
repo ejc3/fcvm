@@ -1295,6 +1295,34 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 
+  test("a small 3D tile says the whole of 'After the check' while the check is up", async ({ page }, info) => {
+    test.skip(!isPhone(info), "a desktop tile has room for the sentence");
+    await admin("/mock/turnstile", { sitekey: "example-sitekey" });
+    try {
+      await page.addInitScript(() => {
+        (window as unknown as { turnstile: unknown }).turnstile = { render: () => "w", remove() {} };
+      });
+      for (const size of [{ width: 390, height: 844 }, { width: 390, height: 664 }, { width: 360, height: 600 }]) {
+        await page.setViewportSize(size);
+        await openField(page, 512);
+        const text = page.locator(".mc-tile .stream .text[data-short='After the check']");
+        await expect(text).toHaveCount(6);
+        const cut = await text.evaluateAll((els) =>
+          els.flatMap((el) => {
+            const r = el.getBoundingClientRect();
+            const box = el.closest(".mc-tile")!.getBoundingClientRect();
+            const inside = r.width > 0 && r.height > 0 && r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom;
+            return inside ? [] : [`${Math.round(r.width)}x${Math.round(r.height)} px in a ${Math.round(box.width)}x${Math.round(box.height)} px tile`];
+          }),
+        );
+        expect(cut, `${size.width}x${size.height}`).toEqual([]);
+        await page.screenshot({ path: info.outputPath(`check-${size.width}x${size.height}.png`) });
+      }
+    } finally {
+      await admin("/mock/turnstile", { sitekey: null });
+    }
+  });
+
   test("a failed server on a tile too narrow for its buttons opens from its tile, and is reset from there", async ({ page }, info) => {
     // A dark tile's picture did not open its server, so a narrow failed tile had no Reset of its own.
     const phone = isPhone(info);

@@ -12,8 +12,8 @@ export const ENC_BPP: Record<Quality, number> = { hi: 4, std: 0.8, mid: 0.45, lo
 export const MIN_STREAM_BPS: Record<Quality, number> = { hi: 2_000_000, std: 600_000, mid: 300_000, lo: 150_000 };
 export const MAX_STREAM_BPS: Record<Quality, number> = { hi: 160_000_000, std: 20_000_000, mid: 20_000_000, lo: 20_000_000 };
 export const STREAM_FPS = 30;
-/** What the page lets its direct streams add up to. */
-export const BANDWIDTH_BUDGET_BPS = 80_000_000;
+/** What the page lets its direct streams add up to at first: a wall of up to 16 tiles at `mid` in any window. */
+export const BANDWIDTH_BUDGET_BPS = 90_000_000;
 
 /** The encoder's bit rate for a picture of this many pixels at quality q. */
 export function pictureBitrate(pixels: number, q: Quality): number {
