@@ -41,7 +41,7 @@ Two sets of pages, both served from the host's loopback:
   from the pool, so arms on 4 KiB pages that share the snapshot's memory (`--uffd-mode minor`) are listed beside them:
   slower to restore, and smaller.
 
-Chromium in the VM is Debian's package and on the host Playwright's build, so their versions differ. Clones on the
+Chromium is the same build on the host and in the VM, Playwright's `chrome-headless-shell`. `tune` also has an arm with Debian's full Chromium in the VM. Clones on the
 TUN stack take their network namespace from a pool built ahead of time (`fcvm netpool serve`), and clones on pasta build their own.
 `run` fails if a TUN clone did not get one.
 

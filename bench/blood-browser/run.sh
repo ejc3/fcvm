@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; ROOT="$(cd "$HERE/../..
 WORK="${WORK:-$HOME/blood-browser-bench}"; FCVM="${FCVM:-$ROOT/target/release/fcvm}"; REPS="${REPS:-10}"
 MEM="${MEM:-1024}"; POOL_PAGES="${POOL_PAGES:-14336}"; FIRST_PORT="${FIRST_PORT:-21000}"
 TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode, rootless stack
-TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun}"
+TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun,chromium 8,huge,copy,tun}"
 BLOOD_VERSION=v0.1.2; BLOOD_COMMIT=a01bcd63f2c8909e2489ef8fb0df81f714053602
 NODE_VERSION=v24.12.0; PLAYWRIGHT_VERSION=1.66.1
 SITES="$(sed -n 's/^URLS="\(https[^"]*\)".*/\1/p' "$ROOT/bench/chromium/corpus_campaign.sh" | head -1)"
@@ -66,12 +66,14 @@ replay() { # guests resolve every name to 10.0.2.2, the host arms to 127.0.0.1; 
     echo "BLOCKED: the replay does not answer; see $WORK/log/replay-*.log" >&2; exit 3
 }
 
+headless_shell() { find "$WORK/pwb" -type f \( -name chrome-headless-shell -o -name headless_shell \) | head -1; }
 images() {
     local d
     cd "$ROOT" && podman build --format docker -q -t localhost/chromium-bench -f Containerfile.chromium-bench .
-    for d in chromium blood; do rm -rf "$WORK/img-$d"; mkdir -p "$WORK/img-$d/fonts"; cp -r /usr/local/share/fonts/bb-lab /usr/share/fonts/truetype/liberation* "$WORK/img-$d/fonts/"; done
+    for d in chromium blood shell; do rm -rf "$WORK/img-$d"; mkdir -p "$WORK/img-$d/fonts"; cp -r /usr/local/share/fonts/bb-lab /usr/share/fonts/truetype/liberation* "$WORK/img-$d/fonts/"; done
     cp "$WORK/ca.crt" "$WORK/blood-browser" "$HERE/blood-start.sh" "$WORK/img-blood/"
-    for d in chromium blood; do podman build --format docker -q -t "localhost/bb-$d" -f "$HERE/Containerfile.$d" "$WORK/img-$d"; done
+    mkdir "$WORK/img-shell/shell"; cp -r "$(dirname "$(headless_shell)")/." "$WORK/img-shell/shell/"
+    for d in chromium blood shell; do podman build --format docker -q -t "localhost/bb-$d" -f "$HERE/Containerfile.$d" "$WORK/img-$d"; done
     sudo cp "$WORK/ca.crt" /usr/local/share/ca-certificates/fcvm-bench-replay.crt; sudo update-ca-certificates >/dev/null
 }
 
@@ -102,7 +104,7 @@ harness() { # ARMS-LINES SUITE OUT [more]: with the replay's resolver, in a moun
     local lines="$1" suite="$2" out="$3"; shift 3; mkdir -p "$out"
     [ ! -e "$out/rows.jsonl" ] || { echo "BLOCKED: $out already holds a run" >&2; exit 2; }
     printf '%s\n' "$lines" | jq -s --arg fcvm "$FCVM" --arg blood "$WORK/blood-browser" --arg repo "$WORK/repo" --arg sites "$SITES" --argjson port "$FIRST_PORT" \
-        --arg shell "$(find "$WORK/pwb" -type f \( -name chrome-headless-shell -o -name headless_shell \) | head -1)" \
+        --arg shell "$(headless_shell)" \
         '{arms:.,fcvm:$fcvm,blood:$blood,repo:$repo,shell:$shell,sites:($sites|split(",")),first_port:$port,lab_port:($port-1)}' > "$out/arms.json"
     echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"
     sudo -E env "PATH=$PATH" "BB_LAB=$BB_LAB" unshare -m bash -c 'mount --bind "$1" /etc/resolv.conf && shift && exec setpriv --reuid "$1" --regid "$2" --init-groups "${@:3}"' _ \
@@ -119,18 +121,18 @@ start() {
     local i; for i in $(seq 300); do [ "$("$FCVM" netpool stats 2>/dev/null | jq -r .ready)" = "${SLOTS:-24}" ] && { log started; return; }; sleep .1; done
     echo "BLOCKED: the namespace pool did not fill; see $WORK/log/netpool.log" >&2; exit 3
 }
-tune() { local t lines="" x; for t in $TUNE; do IFS=, read -r -a x <<< "$t"; arm "$t" chromium "${x[@]}" "tune-$(tr , - <<< "$t")" >> "$WORK/arms.tmp"; done
+tune() { local t lines="" x; for t in $TUNE; do IFS=, read -r -a x <<< "$t"; arm "$t" "${x[4]:-shell}" "${x[@]:0:4}" "tune-$(tr , - <<< "$t")" >> "$WORK/arms.tmp"; done
     lines="$(cat "$WORK/arms.tmp")"; rm "$WORK/arms.tmp"; quiet; harness "$lines" sites "$1/tune" --reps "${TUNE_REPS:-4}"; unserve; }
 measure() { local s t; read -r -a t <<< "$TUNED"
     for s in sites blood; do : > "$WORK/arms.tmp"
         echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' >> "$WORK/arms.tmp"
-        arm chromium-fcvm chromium "${t[@]}" "$s" >> "$WORK/arms.tmp"; arm blood-fcvm blood "${t[@]}" "$s" >> "$WORK/arms.tmp"
+        arm chromium-fcvm shell "${t[@]}" "$s" >> "$WORK/arms.tmp"; arm blood-fcvm blood "${t[@]}" "$s" >> "$WORK/arms.tmp"
         quiet; harness "$(cat "$WORK/arms.tmp")" "$s" "$1/$s" --reps "$REPS" --pictures; unserve; done; rm -f "$WORK/arms.tmp"; }
 memory() { local t; read -r -a t <<< "$TUNED"
     echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' > "$WORK/arms.tmp"
-    for e in chromium blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
+    for e in shell blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
 stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
     rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true
