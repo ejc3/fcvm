@@ -455,6 +455,8 @@ body:has(.verify-pop) .lower-third.asleep:not(.on-image) { visibility: hidden; }
 .reel-play .note { font-size: 14px; color: var(--muted); }
 .reel-badge { position: absolute; left: 12px; display: flex; flex-direction: column; gap: 2px; max-width: min(520px, calc(100% - 24px)); white-space: nowrap; font-size: 14px; color: var(--text); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); }
 .reel-badge .mark { align-self: flex-start; padding: 2px 8px; border-radius: 4px; background: rgba(6, 8, 11, 0.8); font: 600 14px var(--mono); letter-spacing: 0.06em; color: #ffb3b3; }
+/* A narrow phone: the longest badge, "PRE-RENDERED" and a date, is wider than the window at 14 px. */
+@media (max-width: 379px) { .reel-badge .mark { font-size: 12px; letter-spacing: 0; } }
 .reel-badge.live .mark { color: #ffd0d0; background: rgba(180, 20, 20, 0.55); }
 .reel-badge .caption-line { color: var(--text); white-space: normal; }
 .lower-third.on-image { position: absolute; transform: translate(-50%, -50%); }

@@ -2119,6 +2119,30 @@ test("a rendered video is badged pre-rendered, and plays the tier for the pictur
   }
 });
 
+for (const width of [390, 360, 320]) {
+  test(`asleep in a ${width} px window, the pre-rendered badge shows the whole of its date`, async ({ page }) => {
+    await page.route("**/media/wall-reel.json", (route) =>
+      route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: {
+          kind: "rendered", recorded_at: Date.UTC(2026, 11, 24, 20, 50), duration_s: 4, measured: null, poster: "wall-reel-poster.jpg",
+          tiers: [{ height: 360, bps: 1_000_000, files: [{ src: "wall-reel.webm", type: 'video/webm; codecs="vp09.00.31.08"' }] }],
+        },
+      }),
+    );
+    await page.setViewportSize({ width, height: 780 });
+    await openWall(page, 15);
+    await sleepNow();
+    try {
+      const mark = page.getByTestId("reel-badge").locator(".mark");
+      await expect(mark).toContainText("PRE-RENDERED", { timeout: 15_000 });
+      expect(await mark.evaluate((el) => Math.ceil(el.getBoundingClientRect().right))).toBeLessThanOrEqual(width - 12);
+    } finally {
+      await wakeUp(page);
+    }
+  });
+}
+
 for (const size of [{ width: 390, height: 844 }, { width: 800, height: 600 }]) {
   test(`asleep at ${size.width}x${size.height}, the badge and the FCVM and EC2 tags do not cover each other`, async ({ page }) => {
     await page.setViewportSize(size);
