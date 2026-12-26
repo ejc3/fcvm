@@ -101,7 +101,9 @@ Speed:
   [skip register copies that change nothing](kernel/patches-arm64-host/nv-guest-hypervisor-exits-without-calls.patch),
   and [keep small functions inline](kernel/patches-arm64-host/world-switch-helpers-inline.patch).
 
-One more patch, in a test kernel only, [caches a slow search](kernel/patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch)
+### Test kernel only
+
+One patch [caches a slow search](kernel/patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch)
 in `/proc/<pid>/mountinfo`. With 994 mounts, reading that file took 0.51 s in a service's mount
 namespace and 0.0016 s outside it.
 
@@ -111,10 +113,9 @@ namespace and 0.0016 s outside it.
 
 The first time a restored VM touches a page, it stops while the host finds that page and maps it. These commits remove most of the waiting and the copying:
 
-- **Share memory between clones that use userfaultfd.** Firecracker already shares pages when each
-  clone maps the snapshot file itself. When a userfaultfd server supplies the pages instead, each
-  clone got a private copy of every page it touched. With the new `UffdMinor` backend the server
-  holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page
+- **Share memory between clones that use userfaultfd.** Firecracker already shares clean pages when
+  each clone maps the snapshot file itself. With its userfaultfd backend, each clone gets a private
+  copy of every page it touches. With our optional `UffdMinor` backend, the server holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page
   ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
 - **Load what an earlier restore used.** fcvm can record the pages an earlier restore touched. Before the
   next VM runs, Firecracker copies the ones that were written
@@ -122,7 +123,7 @@ The first time a restored VM touches a page, it stops while the host finds that 
   [`a1ac002a9`](https://github.com/ejc3/firecracker/commit/a1ac002a9)) and, on x86, can map all
   of them ([`811bbd7a6`](https://github.com/ejc3/firecracker/commit/811bbd7a6)).
 - **Start before the disk has arrived.** A VM can run while its disk file is still arriving over the
-  network. A read waits only for the piece it needs
+  network. A request waits only for the piece it needs
   ([`d8b3d61f8`](https://github.com/ejc3/firecracker/commit/d8b3d61f8)).
 - **Leave a new VM's memory alone.** On a host with two NUMA nodes, NUMA balancing slowed each
   restore by unmapping and moving pages. It can now be held off for a set number of seconds
@@ -164,11 +165,11 @@ Each of these was a difference between the VM that was saved and the VM that cam
 
 ### Many VMs at once
 
-- **Exited VMs no longer pile up.** Since Linux 6.16, a process with threads gets its own futex
+- **Exited VMs avoid a single-worker queue.** Since Linux 6.16, a process with threads gets its own futex
   table. If Firecracker exits soon after that table was replaced, the kernel tears the VM down on one
   worker thread, one VM at a time. At 200 starts a second on 96 CPUs, 13,242 exited VMs had not been
   torn down after 150 seconds. One `prctl`
-  call at startup keeps Firecracker on the shared table, which avoids this
+  call at startup keeps Firecracker on the shared table, which avoids that path
   ([`12ae9a5c3`](https://github.com/ejc3/firecracker/commit/12ae9a5c3)).
 - **Network devices are reused.** Attaching one takes a lock shared by the whole host. A VM can now
   be handed a device that is already attached
