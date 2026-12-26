@@ -501,6 +501,8 @@ struct Live {
     finish: watch::Sender<bool>,
     /// The layout it composes, to start it again with.
     layout: Layout,
+    /// It warms to try again a layout whose pipeline stopped in the swap.
+    retry: bool,
     started: Instant,
     /// Resolves when the pipeline's task has ended, for any reason.
     exited: oneshot::Receiver<()>,
@@ -528,6 +530,7 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
         until: until_tx,
         finish: finish_tx,
         layout,
+        retry: false,
         started: Instant::now(),
         exited: exit_rx,
     };
@@ -688,6 +691,10 @@ pub async fn run(
                     if let Some(c) = &current {
                         c.until.send_replace(i64::MAX);
                     }
+                    if !w.retry {
+                        w.token.cancel();
+                        continue;
+                    }
                     Handover::Stopped(current.take())
                 };
                 match handover {
@@ -728,7 +735,9 @@ pub async fn run(
                     let ms = now_ms() as f64 - l.epoch_unix_ms as f64;
                     l.from_frame = l.from_frame.max(slot(ms / 1000.0, opts.fps) + opts.fps as i64);
                     c.until.send_replace(l.from_frame);
-                    warming = Some(start(&shared, &codec, &opts, l, 0));
+                    let (mut w, ready) = start(&shared, &codec, &opts, l, 0);
+                    w.retry = true;
+                    warming = Some((w, ready));
                     continue;
                 }
                 let live = start(&shared, &codec, &opts, l, shared.turn()).0;

@@ -3405,8 +3405,9 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   new layout takes over viewers hold the old composite's last frame. No frame mixes the two
   generations. A layout of the same generation (a tile's URL changed) replaces the old one
   at once. If the new layout's pipeline stops before it takes over (its encoder failed),
-  the old layout keeps composing past `from_frame`, and the new layout is tried again after
-  1 s (doubling, as below), to take effect a second after that; a publishing pipeline that stops is
+  the old layout keeps composing past `from_frame`. If it stops while the old composite is
+  sending its last slots, the new layout is tried again after 1 s (doubling, as below, also
+  when a retry does not start), to take effect a second after that; a publishing pipeline that stops is
   started again after 1 s, doubling to 30 s. A viewer that falls behind the stream starts
   again from the newest keyframe.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
