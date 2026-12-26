@@ -1,7 +1,6 @@
 # What we patch in Linux and Firecracker
 
-Each entry says what went wrong and what the patch does about it. Most were found while restoring
-hundreds of Firecracker VMs a second from snapshots on one machine.
+Each entry says what went wrong and what the patch does about it.
 
 Pinned versions, as of 2026-12-26: Linux 7.3.8, and Firecracker's main branch of 2026-12-02
 ([`9b58cc993`](https://github.com/firecracker-microvm/firecracker/commit/9b58cc993)).
@@ -115,7 +114,8 @@ The first time a restored VM touches a page, it stops while the host finds that 
 - **Share memory between clones that use userfaultfd.** Firecracker already shares pages when each
   clone maps the snapshot file itself. When a userfaultfd server supplies the pages instead, each
   clone got a private copy of every page it touched. With the new `UffdMinor` backend the server
-  holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
+  holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page
+  ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
 - **Load what an earlier restore used.** fcvm can record the pages an earlier restore touched. Before the
   next VM runs, Firecracker copies the ones that were written
   ([`f6a205cee`](https://github.com/ejc3/firecracker/commit/f6a205cee),
