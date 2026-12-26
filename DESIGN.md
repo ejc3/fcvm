@@ -1382,7 +1382,8 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ```
 ┌─────────────────────────────────────────────────────────┐
 │ 1. Create CoW overlay disk (btrfs)                      │
-│    - reflink up to 128 extents, else subvolume snapshot │
+│    - reflink up to 128 extents; larger disks normally   │
+│      take a subvolume snapshot                          │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐

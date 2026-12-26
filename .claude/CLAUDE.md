@@ -3605,8 +3605,9 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   extent (2.57 s for a 128 GiB memory image of 2,969,599 extents). Where the store cannot make a subvolume (not
   btrfs, or btrfs behind a FUSE map in a nested guest) `disk/` is an ordinary directory and the clone reflinks the
   disk as before, and so does an unprivileged clone of a snapshot another user made (a snapshot keeps every inode's
-  owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
-  disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
+  owner, so it would get a disk it cannot write or remove). A clone of a disk known to
+  have at most `CLONE_REFLINK_MAX_EXTENTS` (128) extents reflinks it into a plain directory. Every other clone takes
+  the subvolume snapshot and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
   create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
   store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
   subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
