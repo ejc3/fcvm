@@ -545,6 +545,23 @@ fn node_cpus(sysfs: &Path, node: u32) -> Option<nix::sched::CpuSet> {
     Some(set)
 }
 
+/// The CPUs of `node` the calling thread may run on. The copy threads set their own affinity,
+/// which would otherwise put them on CPUs this process was started off (the fleet agent keeps
+/// what it starts off the potato ring's cores). None where that leaves no CPU.
+fn copy_cpus(sysfs: &Path, node: u32) -> Option<nix::sched::CpuSet> {
+    let near = node_cpus(sysfs, node)?;
+    let own = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).ok()?;
+    let mut set = nix::sched::CpuSet::new();
+    let mut any = false;
+    for cpu in 0..nix::sched::CpuSet::count() {
+        if near.is_set(cpu).ok()? && own.is_set(cpu).ok()? {
+            set.set(cpu).ok()?;
+            any = true;
+        }
+    }
+    any.then_some(set)
+}
+
 /// A kernel CPU list (`0-23,48-71`) as CPU numbers; `None` for anything else.
 fn parse_cpulist(list: &str) -> Option<Vec<usize>> {
     let mut cpus = Vec::new();
@@ -581,7 +598,7 @@ pub fn fill_from(
     threads: usize,
     node: Option<u32>,
 ) -> Result<FillStats> {
-    let cpus = node.and_then(|node| node_cpus(Path::new("/sys"), node));
+    let cpus = node.and_then(|node| copy_cpus(Path::new("/sys"), node));
     let started = Instant::now();
     let src = File::open(source).with_context(|| format!("opening {}", source.display()))?;
     let size = src.metadata()?.len();
@@ -696,6 +713,34 @@ mod tests {
         assert!(set.is_set(2).unwrap() && set.is_set(3).unwrap());
         assert!(!set.is_set(0).unwrap());
         assert!(node_cpus(root.path(), 0).is_none());
+    }
+
+    /// The copy threads stay on the CPUs their process was given: on the node, off the potato
+    /// ring's cores.
+    #[test]
+    fn the_copy_threads_keep_to_the_cpus_of_their_process() {
+        std::thread::spawn(|| {
+            let this = nix::unistd::Pid::from_raw(0);
+            let own = nix::sched::sched_getaffinity(this).unwrap();
+            let own: Vec<usize> = (0..nix::sched::CpuSet::count())
+                .filter(|c| own.is_set(*c).unwrap())
+                .collect();
+            assert!(own.len() > 1, "this test needs two CPUs");
+            let (first, second) = (own[0], own[1]);
+            let root = tempfile::tempdir().unwrap();
+            for (node, cpus) in [(0, format!("{first},{second}")), (1, second.to_string())] {
+                let dir = root.path().join(format!("devices/system/node/node{node}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("cpulist"), cpus).unwrap();
+            }
+            let mut one = nix::sched::CpuSet::new();
+            one.set(first).unwrap();
+            nix::sched::sched_setaffinity(this, &one).unwrap();
+            assert_eq!(copy_cpus(root.path(), 0), Some(one));
+            assert_eq!(copy_cpus(root.path(), 1), None);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -1969,11 +1969,11 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
     return probe
 
 
-def probe_all(jobs):
-    """Run every (args) of probe_tile at once; the Probes, in order."""
+def probe_all(jobs, **options):
+    """Run every (args) of probe_tile at once, each with `options`; the Probes, in order."""
     out = [None] * len(jobs)
     def run(i):
-        out[i] = probe_tile(*jobs[i])
+        out[i] = probe_tile(*jobs[i], **options)
     threads = [threading.Thread(target=run, args=(i,), name=f"probe-{i}") for i in range(len(jobs))]
     for t in threads:
         t.start()
@@ -2748,7 +2748,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         path = 900 + QUOTA_HOLD_SECONDS
         deadline = time.monotonic() + 720 + (path if modes else 0) + (hold_seconds + path if hold_seconds else 0) \
             + (settle_seconds + 900 if soak is not None else 0) \
-            + (settle_seconds + STARTS_RATE_HANG_SECONDS + 300 if starts_host else 0)
+            + (2 * (settle_seconds + STARTS_RATE_HANG_SECONDS) + 300 if starts_host else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
@@ -3132,11 +3132,11 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         watchers.append(replacements.see)
     swept = probe_all(jobs)
     # A wall tile is also asked for std, which the page takes where the link carries it. The
-    # renderer keeps one stream a viewer, so this one is opened alone, after the rest. It is the
-    # plain request, the one whose 400 counts against an image, so when no wall tile passed it
-    # goes to one refused with 400.
-    chosen = ({p.tile for p in swept if p.mode == "wall" and p.ok}
-              or {p.tile for p in swept if p.mode == "wall" and p.seen == {"status": 400}})
+    # renderer keeps one stream a viewer, so these are opened after the rest, at once: each is another tile's renderer. It is the
+    # plain request, the one whose 400 counts against an image, so every tile that refused the
+    # page's request with 400 is asked too, and its answer decides for that tile.
+    refused_mid = [p for p in swept if p.mode == "wall" and p.seen == {"status": 400}]
+    chosen = {p.tile for p in refused_mid} or {p.tile for p in swept if p.mode == "wall" and p.ok}
     if chosen:
         # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
         # it is now.
@@ -3146,10 +3146,15 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         walls = [job for job in again if job[0] == "wall"]
         # Never skipped: with the chosen tiles gone it is another one, and with no wall tile
         # running now, a chosen one as the sweep had it.
-        walls = ([job for job in walls if job[2].get("id") in chosen] or walls
-                 or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen])
-        # Preferably one that a single host or instance serves: a failure names it.
-        swept.append(probe_tile(*min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1), std=True))
+        still = [job for job in walls if job[2].get("id") in chosen]
+        walls = still or walls or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen]
+        if not (refused_mid and still):  # Preferably one that a single host or instance serves: a failure names it.
+            walls = [min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1)]
+        for plain in probe_all(walls, std=True):
+            swept.append(plain)
+            for p in refused_mid:
+                same = (p.tile, p.hosts, p.instances) == (plain.tile, plain.hosts, plain.instances)
+                p.image_failure = p.image_failure or (same and plain.image_failure)
     probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
@@ -3219,6 +3224,25 @@ def while_seated(until, probe):
     return result[0]
 
 
+def starts_lists(state, host):
+    """Whether the coordinator's list for Starts names `host`."""
+    hosts = (state.get("starts") or {}).get("hosts") or []
+    return any(isinstance(h, dict) and h.get("host") == host for h in hosts)
+
+
+# The errors, by a probe's `errorType`, of a stream whose other end went away.
+LOST_NAMES = ("WebSocketClosed", "ConnectionResetError", "BrokenPipeError", "SSLEOFError")
+
+
+def starts_host_probe(entry, family, resolvers, until, admission, viewer):
+    """The probe of one Starts host's stream and rate, with the viewer's seat held meanwhile."""
+    tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
+            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
+    step("viewer path")
+    token = (admission.get("direct") or {}).get("value")
+    return while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
+
+
 def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECONDS, required=False,
                      gpu_board_on_shortage=False):
     """The Starts host as a viewer that shows Starts mode gets it: wait up to `settle_seconds` for a
@@ -3267,11 +3291,19 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
         probe.step, probe.error = "coordinator state", ("AssertionError", "the coordinator lists no Starts host with both names")
         probe.cause = fleet_cause(state, mode="starts-host")
     else:
-        tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
-                "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
-        step("viewer path")
-        token = (admission.get("direct") or {}).get("value")
-        probe = while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
+        probe = starts_host_probe(entry, family, resolvers, until, admission, viewer)
+        if not probe.ok and probe.error[0] in LOST_NAMES and probe.step == "starts rate":
+            # The coordinator lets the host go STARTS_LINGER_MS (fleet/core/src/apply.rs) after its
+            # last viewer, and lists it until its agent is gone: this viewer can come just then. It
+            # launches another host for the viewer, and that one must pass, once the first is listed no
+            # more. A host that closes before its keyframe (it refuses the viewer, say) has failed.
+            step("/live: wait for the host that replaces the one that closed the stream")
+            other = lambda s: starts_host_entry(s) is not None and not starts_lists(s, entry["host"])
+            until(other, by=time.monotonic() + settle_seconds)
+            state, admission, viewer = now()
+            if other(state):
+                print(json.dumps({**probe.line(), "ok": None, "replaced": True}), flush=True)
+                probe = starts_host_probe(starts_host_entry(state), family, resolvers, until, admission, viewer)
     print(json.dumps(probe.line()), flush=True)
     failed = int(not probe.ok)
     print(json.dumps({"family": family, "modes": ["starts-host"], "probes": 1, "failed": failed,

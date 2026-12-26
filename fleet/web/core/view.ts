@@ -1708,9 +1708,11 @@ export function wallView(input: WallInput): WallView {
   }
   if (st) {
     // A reclaimed host's tiles leave the tiling at once; `failures` keeps it for a minute.
+    // A host replaced for a dead GPU drains too, and AWS did not take it.
+    const replacing = new Set(st.failures.filter((f) => f.kind === "host_replacing").map((f) => f.host));
     const reclaimed = new Set([
       ...st.failures.filter((f) => f.kind === "host_reclaimed").map((f, i) => f.host ?? `#${i}`),
-      ...st.fleet.hosts.filter((h) => h.draining).map((h) => h.name),
+      ...st.fleet.hosts.filter((h) => h.draining && !replacing.has(h.name)).map((h) => h.name),
     ]);
     if (reclaimed.size > 0) {
       banners.push({

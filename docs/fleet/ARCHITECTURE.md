@@ -733,13 +733,13 @@ slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
 wait).
 
-A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes
-over, and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot
-and the longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every
-tile at its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming
-composite keeps at most 17 decoded frames a tile until it is ready, then composes as any other
-and holds its encoded output, 60 slots at most. The peak resident memory with re-tiles was 353
-to 449 MiB on 4 CPUs and 184 to 187 on 8.
+A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes over,
+and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot and the
+longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every tile at
+its own slot, at most 232 ms after it, with waits of 108 to 138 ms. A warming composite keeps at
+most 17 decoded frames a tile until it is ready, then composes as any other and holds its
+encoded output, at most the 60 slots a swap can take at this wait. The peak resident memory with
+re-tiles was 353 to 449 MiB on 4 CPUs and 184 to 187 on 8.
 
 The aggregator writes FLV itself, so each frame's timestamp is its scene time (a skipped
 slot is a gap, never a drift). It opens the stream with an `onMetaData` tag naming the size,
@@ -2455,11 +2455,24 @@ machines those K serve: N / K machines per CPU.
   is not started). The gold's scope is made under `<unit>/potato` (`FCVM_CGROUP_PARENT`), and
   a player's VM has no scope: its processes stay in `tools`, because moving a process between
   cgroups waits for the kernel, 10 to 20 ms a move. So the players' VMMs, the restores and the `fcvm snapshot create`
-  commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them, and they
-  are not reserved: the wall's and the phones' VMs are not pinned and may run there too. The
-  agent's own task, which reads reports and starts the commands, is outside the cpuset.
+  commands run on those K CPUs. The CPUs are logical ones, as Linux numbers them. The agent's
+  own task, which reads reports and starts the commands, is outside the cpuset.
   A host where any step fails (no delegation, no cpuset controller, fewer than K CPUs)
   keeps the ledger alone and says `confined: false`; the page then says "CPU slots".
+- **The ring's cores are kept free of the host's other work.** A busy hardware thread slows
+  the other one of its core, and on a g4dn.metal the eight highest-numbered CPUs (88 to 95)
+  are the second threads of the cores whose first threads are 40 to 47. So where the ring is
+  confined, the agent takes the K CPUs and every other thread of their cores
+  (`/sys/devices/system/cpu/cpu<n>/topology/thread_siblings_list`) out of its own CPU
+  affinity before it starts anything (`keep_off_the_ring`, `src/fleet/agent/mod.rs`). What
+  it starts afterwards inherits that: the wall's, phones', Minecraft and Starts commands and
+  their VMs, wherever their cgroups are. (A GPU restore's copy threads, which choose the CPUs
+  of their memory's node, choose among the inherited ones.) A ring command joins the ring's cpuset, which
+  allows none of the inherited CPUs, so Linux gives it the K. A g4dn.metal keeps 80 CPUs
+  for everything else. A host with no ring is unchanged, a host that runs only Starts among
+  them. Where the ring is not confined, a core cannot be read, or fewer CPUs than K would be
+  left, nothing moves and the log says why. Processes the agent did not start (systemd's
+  other units) and kernel threads are not moved.
 - **What is measured.** Each catch's report carries the agent's count at that moment:
   machines not asleep, the most there were since the catch before, the ring's players
   asleep, the lead, the slowest wake in the window, which machine holds each CPU and in
@@ -3101,6 +3114,9 @@ All of it is Terraform in ejc3/aws, applied by the jumpbox:
 - **Coordinator:** a dedicated ECS cluster, one Fargate service with the coordinator and a
   `cloudflared` container, its S3 state object, and the Secrets Manager entries (the
   certificate, the Cloudflare DNS token, the Access service token for agents).
+- **Coordinator rollback while a host is replaced:** with `host_replacing` in `failures`, a
+  coordinator built before it does not know which host is being replaced: it is left to it which
+  host is surplus, and it can terminate one that serves.
 - **Coordinator releases:** `.github/workflows/fleet-coordinator-deploy.yml` builds and tests
   the ARM64 image after relevant changes reach main. Its main-only `fleet-stage-deploy`
   environment admits OIDC credentials that can publish that image and invoke one image-only
@@ -3151,7 +3167,8 @@ cleared between customers). DECIDED, all owner-approved:
 
 - **GPU memory is scrubbed twice:** inside each new VM before its workload runs (fails
   closed), and on the host before a GPU returns to the pool. A GPU whose reset or scrub fails
-  is quarantined and the wall re-tiles around it. The residue test and both scrub times are
+  is quarantined and the wall re-tiles around it; when the GPU has left the PCIe link, its
+  host is replaced too (`fleet/PROTOCOL.md`, `host_replacing`). The residue test and both scrub times are
   published.
 - **A standby pool:** GPUs beyond `max_tiles` stay reset, scrubbed and bound, ready for a
   failed or reclaimed tile or a claim.

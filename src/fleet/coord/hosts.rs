@@ -55,6 +55,10 @@
 //! with the rest. With one, the replacement waits for EC2 to take the instance, as a
 //! region's spot quota usually holds one host.
 //!
+//! A host one of whose GPUs left the PCIe link is replaced the same way with any number of
+//! awake hosts, except that it still serves: it is terminated only once the state has it
+//! draining too, which is when its replacement's GPUs render.
+//!
 //! With `--host-spread az` each host is launched on its own, into the subnets of availability
 //! zones no live host of the region is in (a draining host's zone included), so one zone's
 //! spot reclaim or capacity shortage takes at most one host. When every zone holds a host,
@@ -560,6 +564,19 @@ pub struct Recent {
     told: bool,
 }
 
+/// What a launcher is told of a host. The variants are in the order they are sent in: a host
+/// that drains because of a replacement is known to be the one that goes first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HostNotice {
+    /// A GPU of it left the PCIe link: launch a host beside it, and keep it until it drains.
+    Replace(String),
+    /// `host` was to be replaced and stays: it counts again, and `surplus`, the host launched
+    /// beside it, does not, and is kept until it drains.
+    Keep { host: String, surplus: String },
+    /// It drains: its agent reported a spot interruption notice, or its replacement serves.
+    Draining(String),
+}
+
 /// The group's progress through a wake, in all its regions together.
 #[derive(Debug, Default)]
 struct Watch {
@@ -583,6 +600,9 @@ struct Watch {
     /// [`NO_NIC`]: at most `awake_hosts` in a wake, so a fault that every host shows costs
     /// the deadline per host again rather than a launch every console read.
     no_nic_replaced: u32,
+    /// Hosts terminated because their agents never said hello while a host with a dead GPU
+    /// waited for its replacement. At `awake_hosts`, no more is launched for it in this wake.
+    lost_replacements: u32,
 }
 
 /// The hosts of `listed` plus the instances `recent` launched in `region` that this list
@@ -755,7 +775,7 @@ fn unix_ms() -> u64 {
 pub async fn run(
     cfg: HostConfig,
     power: watch::Receiver<String>,
-    draining: tokio::sync::mpsc::UnboundedReceiver<String>,
+    draining: tokio::sync::mpsc::UnboundedReceiver<HostNotice>,
     hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
     owned: watch::Receiver<bool>,
     handle: Handle,
@@ -804,7 +824,7 @@ pub fn launched_before(
 pub async fn run_from(
     cfg: HostConfig,
     mut power: watch::Receiver<String>,
-    mut draining: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut draining: tokio::sync::mpsc::UnboundedReceiver<HostNotice>,
     mut hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
     owned: watch::Receiver<bool>,
     mut recent: HashMap<String, Recent>,
@@ -825,6 +845,20 @@ pub async fn run_from(
     // disconnect before EC2's lists show the instance going, and counted as serving then it
     // would put the region over its capacity and get its replacement terminated.
     let mut drained: BTreeSet<String> = BTreeSet::new();
+    // The hosts to replace because a GPU of theirs left the PCIe link, until they have gone
+    // while the fleet sleeps: awake, one that a list leaves out once and names again must not
+    // count as serving.
+    let mut replacing: BTreeSet<String> = BTreeSet::new();
+    let note = |notice, replacing: &mut BTreeSet<String>, drained: &mut BTreeSet<String>| {
+        match notice {
+            HostNotice::Replace(id) => replacing.insert(id),
+            HostNotice::Keep { host, surplus } => {
+                replacing.remove(&host);
+                replacing.insert(surplus)
+            }
+            HostNotice::Draining(id) => drained.insert(id),
+        };
+    };
     // A degraded `scale` was reported and not cleared yet.
     let mut reported = false;
     // What the state was last told of a shortage of the Starts host.
@@ -848,8 +882,8 @@ pub async fn run_from(
     let noun = cfg.class.noun();
     loop {
         let state = power.borrow_and_update().clone();
-        while let Ok(id) = draining.try_recv() {
-            drained.insert(id);
+        while let Ok(notice) = draining.try_recv() {
+            note(notice, &mut replacing, &mut drained);
         }
         while let Ok(id) = hellos.try_recv() {
             heard.insert(id, Instant::now());
@@ -880,6 +914,7 @@ pub async fn run_from(
                 shortage: None,
                 silent: false,
                 no_nic_replaced: if started_awake { cfg.awake_hosts } else { 0 },
+                lost_replacements: 0,
             };
             last_want = Some(want);
             tracing::info!(power = %state, hosts = want, regions = ?cfg.regions, class = cfg.class.noun(), "hosts set for the power state");
@@ -926,12 +961,21 @@ pub async fn run_from(
             unheard.clear();
         }
         if listed.iter().all(Option::is_some) {
+            // The coordinator tells each notice once, so one stays while its host may still
+            // serve a wake that comes before the host has gone.
+            if want == 0 {
+                replacing.retain(|id| {
+                    let mut hosts = listed.iter().flatten().flatten();
+                    hosts.any(|h| h.id == *id && h.live())
+                });
+            }
             drained.retain(|id| {
-                listed
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .any(|h| h.id == *id && h.live())
+                replacing.contains(id)
+                    || listed
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .any(|h| h.id == *id && h.live())
             });
             for (id, seen) in heard.iter_mut() {
                 if listed
@@ -947,12 +991,17 @@ pub async fn run_from(
         }
         // With one awake host per region a notice changes nothing here: the replacement is
         // launched when EC2 takes the instance, since a region's spot quota usually holds one
-        // host and a launch beside it would fall back to on demand.
-        let leaving = if cfg.awake_hosts > 1 {
+        // host and a launch beside it would fall back to on demand. A host with a dead GPU
+        // still serves, so its replacement is launched beside it there too.
+        let mut leaving = if cfg.awake_hosts > 1 {
             drained.clone()
         } else {
             BTreeSet::new()
         };
+        // Once the wake's replacements are spent, one that does not drain counts again.
+        let spent = watch.lost_replacements >= cfg.awake_hosts;
+        let replaceable = |id: &&String| !spent || drained.contains(*id);
+        leaving.extend(replacing.iter().filter(replaceable).cloned());
         // The fleet's on-demand hosts, when every region could be counted.
         let mut on_demand: Option<u32> = listed.iter().try_fold(0u32, |n, l| {
             l.as_ref().map(|hosts| {
@@ -990,12 +1039,14 @@ pub async fn run_from(
                 last_serving[i] = kept.iter().map(|h| h.id.clone()).collect();
             }
         }
-        // A draining host goes once the listed regions run the awake hosts without it.
-        let replaced = serving_of
+        // A draining host goes once the listed regions run the awake hosts without it. A host
+        // that waits for its own replacement still runs, so it holds up no other's end.
+        let replaced = listed
             .iter()
             .flatten()
             .flatten()
             .filter(|h| h.state == "running")
+            .filter(|h| !leaving.contains(&h.id) || !drained.contains(&h.id))
             .count() as u32
             >= want;
         let mut report = Vec::new();
@@ -1055,7 +1106,8 @@ pub async fn run_from(
             let mut ids: Vec<String> = hosts
                 .iter()
                 .filter(|h| {
-                    h.present() && (want == 0 || !h.live() || (replaced && leaving.contains(&h.id)))
+                    let goes = leaving.contains(&h.id) && drained.contains(&h.id);
+                    h.present() && (want == 0 || !h.live() || (replaced && goes))
                 })
                 .map(|h| h.id.clone())
                 .collect();
@@ -1300,6 +1352,10 @@ pub async fn run_from(
                 .await;
         }
         if let Some(deadline) = cfg.agent_deadline {
+            let ended = |hosts: &HashMap<String, Unheard>| {
+                hosts.values().filter(|u| u.terminated).count() as u32
+            };
+            let ended_before = ended(&unheard);
             watch.no_nic_replaced += terminate_late(
                 &cfg,
                 late_by_region,
@@ -1314,6 +1370,13 @@ pub async fn run_from(
             )
             .await;
             watch.silent |= unheard.values().any(|u| u.given_up);
+            if want > 0 && !spent && !replacing.is_subset(&drained) {
+                watch.lost_replacements += ended(&unheard).saturating_sub(ended_before);
+                if watch.lost_replacements >= cfg.awake_hosts {
+                    tracing::warn!(hosts = ?replacing, lost = watch.lost_replacements,
+                        "no replacement's agent said hello: keeping the host with a dead GPU until the next wake");
+                }
+            }
             let gone = |id: &String| unheard.get(id).is_some_and(|u| u.terminated);
             for cached in &mut last_serving {
                 cached.retain(|id| !gone(id));
@@ -1449,9 +1512,10 @@ pub async fn run_from(
         loop {
             tokio::select! {
                 r = power.changed() => { if r.is_err() { return } break }
-                id = draining.recv() => match id {
-                    Some(id) => { drained.insert(id); break }
-                    None => return,
+                notice = draining.recv() => {
+                    let Some(notice) = notice else { return };
+                    note(notice, &mut replacing, &mut drained);
+                    break
                 },
                 id = hellos.recv() => match id {
                     Some(id) => { heard.insert(id, Instant::now()); }
@@ -4231,7 +4295,7 @@ mod tests {
         fake: Arc<FakeHosts>,
         _power: watch::Sender<String>,
         owned: watch::Sender<bool>,
-        draining: tokio::sync::mpsc::UnboundedSender<String>,
+        draining: tokio::sync::mpsc::UnboundedSender<HostNotice>,
         hellos: tokio::sync::mpsc::UnboundedSender<String>,
         /// Reports a failed listing of a hello check, as `agents::FleetHosts::check` does.
         hello_failures: HelloListingFailures,
@@ -4651,7 +4715,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("a".into(), u32::MAX);
-        r.draining.send(id).unwrap();
+        r.draining.send(HostNotice::Draining(id)).unwrap();
         r.until(20).await;
         assert_eq!(
             r.launches(),
@@ -4659,6 +4723,162 @@ mod tests {
             "{:?}",
             r.fake.calls()
         );
+    }
+
+    /// A host a GPU of which left the PCIe link gets its replacement while it runs, and is
+    /// terminated only once it drains, which the coordinator says when the replacement serves:
+    /// EC2 showing the replacement running is not enough. With one awake host too, where a
+    /// reclaimed host's replacement waits for EC2 to take the instance.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_with_a_dead_gpu_runs_until_its_replacement_serves() {
+        for awake in [1, 2] {
+            let r = ordered(Arc::new(FakeHosts::default()), &["r"], awake, 8);
+            r.until(10).await;
+            let old = r.first_host();
+            r.draining.send(HostNotice::Replace(old.clone())).unwrap();
+            r.until(100).await;
+            assert_eq!(
+                r.launches(),
+                [format!("launch r spot {awake}"), "launch r spot 1".into()]
+            );
+            assert_eq!(r.live(), counts(&[("r", awake as usize + 1)]));
+            assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+            r.draining.send(HostNotice::Draining(old.clone())).unwrap();
+            r.until(200).await;
+            assert_eq!(r.terminates(), [format!("terminate r {old}")]);
+            assert_eq!(r.launches().len(), 2, "{:?}", r.fake.calls());
+        }
+    }
+
+    /// A wake that comes before EC2 has taken the hosts of the last one still replaces the host
+    /// with the dead GPU: the coordinator does not say so again.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_sleep_keeps_the_replacement_of_a_host_with_a_dead_gpu() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["r"], 2, 8);
+        r.until(10).await;
+        let old = r.first_host();
+        r.draining.send(HostNotice::Replace(old.clone())).unwrap();
+        r.until(100).await;
+        assert_eq!(r.live(), counts(&[("r", 3)]));
+        *r.fake.fail_terminate.lock().unwrap() = u32::MAX;
+        r._power.send("asleep".into()).unwrap();
+        r.until(110).await;
+        r._power.send("awake".into()).unwrap();
+        *r.fake.fail_terminate.lock().unwrap() = 0;
+        r.until(200).await;
+        assert_eq!(r.live(), counts(&[("r", 3)]), "{:?}", r.fake.calls());
+        r.draining.send(HostNotice::Draining(old.clone())).unwrap();
+        r.until(300).await;
+        assert_eq!(r.terminates().last(), Some(&format!("terminate r {old}")));
+        assert_eq!(r.live(), counts(&[("r", 2)]));
+    }
+
+    /// With no capacity for the replacement the old host is kept, and the shortfall is asked
+    /// again as any is. Asleep, the old host goes with the others and nothing is launched.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_with_a_dead_gpu_stays_while_nothing_can_replace_it() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["r"], 2, 8);
+        r.until(10).await;
+        fake_capacity(&r.fake, "r", Market::Spot, Some(0));
+        fake_capacity(&r.fake, "r", Market::OnDemand, Some(0));
+        r.draining
+            .send(HostNotice::Replace(r.first_host()))
+            .unwrap();
+        r.until(100).await;
+        assert!(r.launches().len() > 3, "{:?}", r.launches());
+        assert_eq!(r.live(), counts(&[("r", 2)]));
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        fake_capacity(&r.fake, "r", Market::Spot, None);
+        r._power.send("asleep".into()).unwrap();
+        r.until(200).await;
+        let launches = r.launches().len();
+        r.until(300).await;
+        assert!(r.live().is_empty(), "{:?}", r.live());
+        assert_eq!(r.launches().len(), launches);
+    }
+
+    /// Replacements whose agents never say hello are not launched for ever: after one per
+    /// awake host the host with the dead GPU counts again, and no other host is touched.
+    #[tokio::test(start_paused = true)]
+    async fn silent_replacements_of_a_host_with_a_dead_gpu_are_bounded() {
+        let fake = Arc::new(FakeHosts::default());
+        *fake.launch_state.lock().unwrap() = Some("running".into());
+        let r = DeadlineRun::start_cfg(fake, "awake", &["r"], true, |c| c.awake_hosts = 2);
+        r.until(10).await;
+        let first: Vec<String> = r.fake.live_zones("r").into_keys().collect();
+        for id in &first {
+            r.hellos.send(id.clone()).unwrap();
+        }
+        r.draining
+            .send(HostNotice::Replace(first[0].clone()))
+            .unwrap();
+        r.until(5_000).await;
+        assert_eq!(r.launches().len(), 1 + 2, "{:?}", r.launches());
+        assert_eq!(r.terminates().len(), 2, "{:?}", r.terminates());
+        let left: Vec<String> = r.fake.live_zones("r").into_keys().collect();
+        assert_eq!(left, first, "a host that serves was terminated");
+        assert!(
+            r.logs.text().contains("keeping the host with a dead GPU"),
+            "{}",
+            r.logs.text()
+        );
+    }
+
+    /// When the replacement turns out no better, it is the host that goes: the one that was to
+    /// be replaced counts again, no other is terminated for being one too many, and nothing is
+    /// launched.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_does_not_serve_goes_and_the_host_stays() {
+        for awake in [1, 2] {
+            let r = ordered(Arc::new(FakeHosts::default()), &["r"], awake, 8);
+            r.until(10).await;
+            let first: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            let host = r.first_host();
+            r.draining.send(HostNotice::Replace(host.clone())).unwrap();
+            r.until(100).await;
+            let live: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            let surplus = live.difference(&first).next().expect("one more").clone();
+            r.draining
+                .send(HostNotice::Keep {
+                    host,
+                    surplus: surplus.clone(),
+                })
+                .unwrap();
+            r.until(200).await;
+            assert!(r.terminates().is_empty(), "something on it is lent");
+            r.draining
+                .send(HostNotice::Draining(surplus.clone()))
+                .unwrap();
+            r.until(300).await;
+            assert_eq!(r.terminates(), [format!("terminate r {surplus}")]);
+            let live: BTreeSet<String> = r.fake.live_zones("r").into_keys().collect();
+            assert_eq!(live, first);
+            assert_eq!(r.launches().len(), 2, "{:?}", r.fake.calls());
+        }
+    }
+
+    /// A second host's replacement holds up nothing of the first's: the first goes when it
+    /// drains though the second's replacement has no capacity.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_host_goes_while_the_next_ones_replacement_is_pending() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["r"], 2, 8);
+        r.until(10).await;
+        let first: Vec<String> = r.fake.live_zones("r").into_keys().collect();
+        r.draining
+            .send(HostNotice::Replace(first[0].clone()))
+            .unwrap();
+        r.until(50).await;
+        fake_capacity(&r.fake, "r", Market::Spot, Some(0));
+        fake_capacity(&r.fake, "r", Market::OnDemand, Some(0));
+        for n in [
+            HostNotice::Draining(first[0].clone()),
+            HostNotice::Replace(first[1].clone()),
+        ] {
+            r.draining.send(n).unwrap();
+        }
+        r.until(100).await;
+        assert_eq!(r.terminates(), [format!("terminate r {}", first[0])]);
+        assert_eq!(r.live(), counts(&[("r", 2)]));
     }
 
     /// A launch that gets no answer is not a refusal: it may have launched, so its count is
@@ -4816,7 +5036,9 @@ mod tests {
     async fn agent_deadline_leaves_a_draining_host_alone() {
         let r = DeadlineRun::awake();
         r.until(10).await;
-        r.draining.send(r.first_host()).unwrap();
+        r.draining
+            .send(HostNotice::Draining(r.first_host()))
+            .unwrap();
         r.until(700).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         assert!(!r.logs.text().contains("never said hello"));

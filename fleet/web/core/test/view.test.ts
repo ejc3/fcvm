@@ -436,6 +436,19 @@ describe("failure states", () => {
     expect(view(stateWith(fixed), EPOCH).tiles.find((x) => x.id === "fcvm:1")!.phase).toBe("no GPU here yet");
   });
 
+  it("does not call a host that drains because it was replaced reclaimed by AWS", () => {
+    const st = fleet(2, 2);
+    const [first] = st.fleet.hosts;
+    first!.draining = true;
+    const kinds = (failures: typeof st.failures) => view(stateWith({ ...st, failures }), EPOCH).banners.map((b) => b.kind);
+    expect(kinds([])).toContain("reclaimed");
+    const host = first!.name;
+    const replacing = { kind: "host_replacing", host, since: EPOCH, sbdf: "0000:0a:00.0", error: null };
+    expect(kinds([replacing])).not.toContain("reclaimed");
+    // A spot notice for it is a reclaim all the same.
+    expect(kinds([replacing, { ...replacing, kind: "host_reclaimed", sbdf: null }])).toContain("reclaimed");
+  });
+
   it("names each quarantined GPU and why in the strip, and nothing when none is out", () => {
     const st = fleet(2, 2);
     expect(view(stateWith(st), EPOCH).outOfRotation).toBe("");

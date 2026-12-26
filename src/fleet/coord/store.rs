@@ -540,6 +540,7 @@ mod tests {
                 error: "did not reset".into(),
                 since: 900,
                 report: None,
+                gone: true,
             },
         );
         write_atomic(&path, &serde_json::to_vec(&s).unwrap()).unwrap();

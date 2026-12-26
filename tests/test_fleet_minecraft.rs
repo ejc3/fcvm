@@ -198,6 +198,7 @@ fn agent_cfg(fcvm: &Path) -> AgentCfg {
         backoff_min: Duration::from_secs(1),
         backoff_max: Duration::from_secs(30),
         stable_after: Duration::from_secs(60),
+        gone_for: Duration::from_secs(5),
         scrub: false,
         scrub_timeout: Duration::from_secs(10),
         quarantine_after: 3,
@@ -225,6 +226,7 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         up_attempt: fcvm::fleet::agent::minecraft::UP_PROBE_TIMEOUT,
         steady: 2,
         restores: 3,
+        host_cpus: None,
         rootless: true,
         snapshot: None,
     }
