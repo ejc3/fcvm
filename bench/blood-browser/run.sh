@@ -132,8 +132,10 @@ memory() { local t; read -r -a t <<< "$TUNED"
 {"name":"chromium-host","kind":"shell-cold"}' > "$WORK/arms.tmp"
     for e in chromium blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
-stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p"; done < "$WORK/serves" || true
-    rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true; sudo rm -rf "$WORK/certs"
+stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
+    rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true
+    while pgrep -f "corpus_serv[e].py .*$WORK/certs" >/dev/null; do sleep .1; done   # its ports are the next start's
+    sudo rm -rf "$WORK/certs"
     sudo rm -f /usr/local/share/ca-certificates/fcvm-bench-replay.crt; sudo update-ca-certificates >/dev/null 2>&1 || true; }
 
 cmd="${1:-}"; [ $# -gt 0 ] && shift
