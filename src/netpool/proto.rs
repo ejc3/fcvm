@@ -85,6 +85,8 @@ pub struct Stats {
     pub leased: usize,
     pub resetting: usize,
     pub destroying: usize,
+    /// Claims waiting for a namespace that is being reset.
+    pub waiting: usize,
     /// Namespaces built, first builds and replacements.
     pub builds: u64,
     /// Namespaces destroyed.
@@ -93,6 +95,8 @@ pub struct Stats {
     /// or more).
     pub grants: u64,
     pub recycled_grants: u64,
+    /// Of the grants, those whose claim waited for the namespace's reset.
+    pub waited_grants: u64,
     /// Claims answered with no namespace.
     pub misses: u64,
     /// Resets that ended with a matching fingerprint.

@@ -140,6 +140,11 @@ impl Snapshot {
         self.state.is_null()
     }
 
+    /// The fleet's power state (`asleep`, `waking`, `awake`), or null before there is a state.
+    pub fn power(&self) -> &Value {
+        &self.state["fleet"]["power"]["state"]
+    }
+
     /// `state` at `version`, after `prev`; None for the first, which every reader gets whole.
     pub fn new(prev: Option<&Snapshot>, version: u64, state: Value) -> Snapshot {
         let stamp = match prev {

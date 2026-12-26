@@ -852,21 +852,19 @@ async fn frames_left_in_the_queue_do_not_reach_the_next_tenant() {
 /// recycled one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_namespace_whose_reset_has_not_finished_is_not_lent() {
-    let pool = Pool::start_with(1, &[("FCVM_FAILPOINT", "pool.pre_reset:sleep:1500")]).await;
+    let pool = Pool::start_with(1, &[("FCVM_FAILPOINT", "pool.pre_reset:sleep:5000")]).await;
     let lease = pool.claim().await.expect("a free namespace");
     let holder = lease.grant.holder_pid;
     drop(lease);
     pool.wait_for("the reset to begin", |s| s.resetting == 1)
         .await;
-    for _ in 0..10 {
-        assert!(
-            pool.claim().await.is_none(),
-            "a namespace was lent before its reset finished"
-        );
-        let stats = pool.stats().await;
-        assert_eq!((stats.resetting, stats.ready, stats.resets), (1, 0, 0));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The claim waits for the reset, up to the pool's bound, which is a tenth of this one.
+    assert!(
+        pool.claim().await.is_none(),
+        "a namespace was lent before its reset finished"
+    );
+    let stats = pool.stats().await;
+    assert_eq!((stats.resetting, stats.ready, stats.resets), (1, 0, 0));
     pool.wait_for("the namespace back", |s| s.ready == 1 && s.resets == 1)
         .await;
     let next = pool.claim().await.expect("the reset namespace");

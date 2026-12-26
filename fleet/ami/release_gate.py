@@ -519,10 +519,23 @@ def ipv6_viewer_started(run):
                for job in jobs)
 
 
+def says_asleep(output):
+    """Whether a smoke with --unless-asleep printed that it left a sleeping fleet asleep."""
+    for line in output.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("asleep") is True:
+            return True
+    return False
+
+
 def keep_awake(run=subprocess.run):
     """Keep the fleet from falling asleep between the placement read and the IPv6 viewer. It fails
     nothing: a fleet that slept all the same costs the check its verdict (decide)."""
     begun = time.time()
+    # A join wakes a sleeping fleet, so each one looks first and leaves it asleep (--unless-asleep).
     # The fleet was up at the placement read; `seen` is when it last surely had a viewer after that.
     join_at, seen, joins = begun, begun, 0
     while time.time() - begun < KEEP_AWAKE_SECONDS:
@@ -538,10 +551,14 @@ def keep_awake(run=subprocess.run):
         if now >= join_at:
             # The reader of the registered agents joins as a viewer, which restarts the fleet's idle time.
             try:
-                joined = run([sys.executable, "-B", SMOKE, "--agents"], capture_output=True, text=True,
-                             timeout=left).returncode == 0
+                done = run([sys.executable, "-B", SMOKE, "--agents", "--unless-asleep"], capture_output=True, text=True,
+                           timeout=left)
+                joined, asleep = done.returncode == 0, says_asleep(done.stdout)
             except subprocess.TimeoutExpired:
-                joined = False
+                joined = asleep = False
+            if joined and asleep:
+                print("::warning::release_gate: staging fell asleep; this job does not wake it")
+                return 0
             if joined:
                 join_at, seen, joins = time.time() + KEEP_AWAKE_JOIN, now, joins + 1
             else:

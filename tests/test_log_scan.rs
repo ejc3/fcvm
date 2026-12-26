@@ -3077,6 +3077,111 @@ fn review_gate_treats_a_review_limit_notice_with_a_verify_block_and_additions_as
     }
 }
 
+/// CodeRabbit's rate-limit notice as posted on #3037 and its summary comment as posted on #3030
+/// (2026-12-26). The notice holds its Verify block in a fold. The summary comment holds that
+/// fold, a badge link in place of the Merge Risk summary line, and a security architecture
+/// review. Neither reports a finding, and each was counted as an unanswered one.
+#[test]
+fn review_gate_reads_a_verify_fold_a_risk_badge_and_an_architecture_review() {
+    require_jq();
+    let read = |name: &str| {
+        std::fs::read_to_string(repo_root().join("tests/fixtures/review-gate").join(name)).unwrap()
+    };
+    let notice = read("cr-review-limit-notice-verify-fold.md");
+    let walkthrough = read("cr-clean-walkthrough-architecture.md");
+    let finding = "P1: this drops the last row";
+    // (what the body is, the body, the head, whether it is a claim, whether the head is covered)
+    let cases = [
+        ("the notice", notice.clone(), LIMIT_NOTICE_HEAD, false, false),
+        (
+            "the notice with a finding in its Verify fold",
+            notice.replacen("<!-- verify-organization-approval -->", finding, 1),
+            LIMIT_NOTICE_HEAD,
+            true,
+            false,
+        ),
+        (
+            "the walkthrough",
+            walkthrough.clone(),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            false,
+            true,
+        ),
+        (
+            "the walkthrough whose architecture review counts a risk",
+            walkthrough.replacen(
+                "new=0 open=0 worst=none",
+                "new=1 open=1 worst=high",
+                1,
+            ),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+        (
+            "the walkthrough with a second architecture review",
+            walkthrough.replacen(
+                "<!-- architecture_review_start -->",
+                &format!("<!-- architecture_review_start -->\n{finding}\n<!-- architecture_review_end -->\n<!-- architecture_review_start -->"),
+                1,
+            ),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+        (
+            "the walkthrough with a second count of architecture risks",
+            walkthrough.replacen(
+                "<!-- architecture_review_start -->",
+                "<!-- architecture_review_start -->\n<!-- security_architecture_risks new=1 open=1 worst=high partial=0 -->",
+                1,
+            ),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+        (
+            "the walkthrough whose architecture title is inside the review",
+            walkthrough
+                .replacen("<!-- architecture_review_start -->", "", 1)
+                .replacen(
+                    "<summary><strong>Security architecture risk:",
+                    "<!-- architecture_review_start -->\n<summary><strong>Security architecture risk:",
+                    1,
+                ),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+        (
+            "the walkthrough whose architecture risk is not Minimal",
+            walkthrough.replacen("</picture> Minimal</strong>", "</picture> High</strong>", 1),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+        (
+            "the walkthrough whose Merge Risk badge is not Minimal",
+            walkthrough.replacen("Minimal merge risk", "High merge risk", 1),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+            true,
+            true,
+        ),
+    ];
+    for (case, body, head, claim, covered) in cases {
+        let (code, out) = run_gate_on_comment(
+            "cr-verify-fold-architecture",
+            "coderabbitai",
+            "Bot",
+            &serde_json::to_string(&body).unwrap(),
+            head,
+        );
+        assert_eq!(out.contains("carry no disposition"), claim, "{case}\n{out}");
+        assert_eq!(out.contains("HEAD COVERED"), covered, "{case}\n{out}");
+        assert_eq!(code, Some(i32::from(claim || !covered)), "{case}\n{out}");
+    }
+}
+
 /// CodeRabbit's "Review skipped" notice as posted on #1741 (2026-11-07), whose retry box
 /// reads "Trigger review" with no icon in front. It says no review ran: it needs no
 /// disposition and covers no head. With a finding where the box's label was, it is a claim.

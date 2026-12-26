@@ -36,19 +36,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-/// Starts mode's admission slots on a host, over all its stores: at 32 in one store a start
-/// held its slot for 0.73 s on staging and the host verified 41 starts a second.
-pub const STARTS_MAX_INFLIGHT: usize = 128;
-
 /// The stores Starts mode spreads its clones over, each with its own namespace pool. Measured
 /// on a 96-core arm64 host with 32 slots a store: one store without a pool 41.5 verified
 /// starts a second, one with a pool 97.5, four with a pool each 147.9.
 pub const STARTS_STORES: usize = 4;
 
 /// Slots of each store's namespace pool: a store's admission slots plus as many again for the
-/// VMs being torn down (`hand_to_reaping`), and room for the pool's own resets.
+/// VMs being torn down (`hand_to_reaping`), and room for the pool's own resets. The demo sets
+/// the admission slots from the host's CPUs, `MAX_DEFAULT_SLOTS` over all stores at most.
 pub const STARTS_POOL_SLOTS: usize = 80;
-const _: () = assert!(STARTS_POOL_SLOTS >= 2 * STARTS_MAX_INFLIGHT / STARTS_STORES);
+const _: () =
+    assert!(STARTS_POOL_SLOTS >= 2 * crate::fleet::starts::MAX_DEFAULT_SLOTS / STARTS_STORES);
 
 /// The `fcvm fleet starts-demo` command the agent runs (`--listen` and the TLS arguments are
 /// added by the caller).
@@ -86,8 +84,6 @@ fn starts_argv(
         rate.to_string(),
         "--stores".into(),
         stores.join(","),
-        "--max-inflight-per-store".into(),
-        (STARTS_MAX_INFLIGHT / STARTS_STORES).to_string(),
         "--netpool-slots".into(),
         STARTS_POOL_SLOTS.to_string(),
     ];
@@ -1786,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_runs_four_pooled_stores_sharing_128_slots() {
+    fn starts_runs_four_pooled_stores_with_the_hosts_default_slots() {
         use crate::fleet::agent::starts_argv;
         let argv = starts_argv(
             std::path::Path::new("/usr/local/bin/fcvm"),
@@ -1807,7 +1803,8 @@ mod tests {
             value("--stores"),
             "/data/starts/store-0,/data/starts/store-1,/data/starts/store-2,/data/starts/store-3"
         );
-        assert_eq!(value("--max-inflight-per-store"), "32");
+        // Left to the demo, which sets it from the host's CPUs.
+        assert!(!argv.iter().any(|a| a == "--max-inflight-per-store"));
         assert_eq!(value("--netpool-slots"), "80");
         assert_eq!(value("--rate"), "200");
         assert_eq!(value("--remember-memory-dir"), "/dev/shm/fcvm-starts");

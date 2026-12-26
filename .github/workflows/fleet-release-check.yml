@@ -44,6 +44,7 @@ jobs:
       smoke: ${{ steps.gate.outputs.smoke }}
       ready: ${{ steps.gate.outputs.ready }}
       unverified: ${{ steps.gate.outputs.unverified }}
+      asleep: ${{ steps.gate.outputs.asleep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -116,6 +117,9 @@ jobs:
       # No relaunches: an EC2 relaunch replaces the tile's instance and so the placement the
       # verdict is bound to. The viewer path and the take-over replace nothing.
       relaunch: false
+      # Only the smoke of a run started to wake a sleeping fleet does so. One that was up at the
+      # placement read and has fallen asleep since is left asleep, and there is no verdict.
+      wakes: ${{ needs.placement.outputs.asleep == 'true' }}
       # The placement job found every live host up 300 s and every tile instance running, so the
       # tiles' wait is short: in 120 healthy family runs (2026-11-13 to 2026-11-18) the whole
       # smoke, wait included, took at most 290.3 s. A tile still not running after it is an
@@ -156,7 +160,7 @@ jobs:
       # only). A host image whose agent never starts gives the smoke no tile to probe; this is
       # what lets the gate roll it back. A failure here leaves it empty, which decides nothing. The
       # reader joins as a viewer, which wakes a sleeping fleet: it runs only on a placement that
-      # was ready, the only one a verdict can be bound to.
+      # was ready, the only one a verdict can be bound to, and not on a fleet asleep since then.
       - name: Registered agents
         id: agents
         if: needs.placement.outputs.ready == 'true'
@@ -166,7 +170,7 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
-          line=$(python3 -B fleet/coord/stage-smoke.py --agents | jq -cR 'fromjson? | select(type == "object" and has("since") and has("registered"))' | tail -1) || line=
+          line=$(python3 -B fleet/coord/stage-smoke.py --agents --unless-asleep | jq -cR 'fromjson? | select(type == "object" and has("since") and has("registered"))' | tail -1) || line=
           echo "agents=$line" >> "$GITHUB_OUTPUT"
       - id: decide
         env:
