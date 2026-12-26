@@ -17,8 +17,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; ROOT="$(cd "$HERE/../.." && pwd -P)"
 WORK="${WORK:-$HOME/blood-browser-bench}"; FCVM="${FCVM:-$ROOT/target/release/fcvm}"; REPS="${REPS:-10}"
 MEM="${MEM:-1024}"; POOL_PAGES="${POOL_PAGES:-14336}"; FIRST_PORT="${FIRST_PORT:-21000}"
-TUNED="${TUNED:-8 huge minor tun}"     # vCPUs, page size, memory server mode, rootless stack
-TUNE="${TUNE:-4,4k,minor,pasta 4,huge,minor,pasta 8,4k,minor,pasta 8,4k,copy,pasta 8,huge,minor,pasta 8,huge,minor,tun}"
+TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode, rootless stack
+TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun}"
 BLOOD_VERSION=v0.1.2; BLOOD_COMMIT=a01bcd63f2c8909e2489ef8fb0df81f714053602
 NODE_VERSION=v24.12.0; PLAYWRIGHT_VERSION=1.66.1
 SITES="$(sed -n 's/^URLS="\(https[^"]*\)".*/\1/p' "$ROOT/bench/chromium/corpus_campaign.sh" | head -1)"
@@ -130,7 +130,7 @@ measure() { local s t; read -r -a t <<< "$TUNED"
 memory() { local t; read -r -a t <<< "$TUNED"
     echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' > "$WORK/arms.tmp"
-    for e in chromium blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
+    for e in chromium blood; do arm "$e-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$e-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
 stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
     rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true

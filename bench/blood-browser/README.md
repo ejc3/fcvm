@@ -38,7 +38,8 @@ Two sets of pages, both served from the host's loopback:
   command waits for a page to settle by default, so its picture with that default is scored too (`blood-default-wait`).
 - `memory` reports the largest process's peak for the host arms, and for the VM arms what each added clone takes from the host, from
   1 to 16 clones that have all drawn the same page. A clone on 2 MiB pages also reserves its whole guest size
-  from the pool, so the 4 KiB arms are listed beside them.
+  from the pool, so arms on 4 KiB pages that share the snapshot's memory (`--uffd-mode minor`) are listed beside them:
+  slower to restore, and smaller.
 
 Chromium in the VM is Debian's package and on the host Playwright's build, so their versions differ. Clones on the
 TUN stack take their network namespace from a pool built ahead of time (`fcvm netpool serve`), and clones on pasta build their own.
