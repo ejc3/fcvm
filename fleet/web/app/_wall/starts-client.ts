@@ -7,6 +7,7 @@ import {
   advancePlayout,
   afterLiveFailure,
   buildHudSnapshot,
+  chosenBoard,
   createStartsState,
   decodeStreamFrame,
   FIRST_LIVE_TRY,
@@ -122,6 +123,9 @@ export interface StartsTimings {
   adoptDeadlineMs: number;
 }
 
+/** How long a press shows as chosen without the host's answer; past it the buttons say what the board shows. */
+const ASKED_DEADLINE_MS = 8_000;
+
 /**
  * The page's one Starts stream. It keeps one state for the page's life and one socket serving it.
  * When the ordered list of hosts puts another host first, it opens that host's socket beside the
@@ -148,6 +152,7 @@ export class StartsClient {
   private attempt: Attempt | null = null;
   private switchRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private switchRounds = 0;
+  private askedTimer: ReturnType<typeof setTimeout> | null = null;
   private adoptTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
@@ -323,6 +328,8 @@ export class StartsClient {
 
   stop(): void {
     this.stopped = true;
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = null;
     this.releaseSockets();
   }
 
@@ -389,6 +396,24 @@ export class StartsClient {
 
   sendScene(sceneId: number): void {
     this.sendJson({ type: "scene", scene_id: sceneId });
+  }
+
+  /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
+  choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
+    const now = chosenBoard(this.state);
+    const mode = pick.mode ?? now.mode;
+    const sceneId = pick.sceneId ?? now.sceneId;
+    if (mode === now.mode && sceneId === now.sceneId) return;
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = setTimeout(() => {
+      this.askedTimer = null;
+      this.state.asked = null;
+      this.emitHud();
+    }, ASKED_DEADLINE_MS);
+    this.state.asked = { mode, sceneId };
+    if (mode !== now.mode) this.sendMode(mode);
+    if (sceneId !== now.sceneId) this.sendScene(sceneId);
+    this.emitHud();
   }
 
   sendRamDisk(enabled: boolean): void {
@@ -800,8 +825,7 @@ export class StartsClient {
 
   private choices() {
     return {
-      mode: this.state.mode,
-      sceneId: this.state.sceneId,
+      ...chosenBoard(this.state),
       ram: this.state.ramDiskMode,
       shown: this.state.appliedBoardMode !== null,
     };

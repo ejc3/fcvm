@@ -59,10 +59,13 @@
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.starts-seg button:hover,
-.starts-btn:hover {
-  color: #ffffff;
-  background: #1d222b;
+/* A mouse only: on a touch screen the last button tapped would keep it, beside the one that is on. */
+@media (hover: hover) {
+  .starts-seg button:hover,
+  .starts-btn:hover {
+    color: #ffffff;
+    background: #1d222b;
+  }
 }
 
 .starts-seg button[aria-pressed="true"],

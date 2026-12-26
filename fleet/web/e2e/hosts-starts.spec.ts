@@ -549,6 +549,24 @@ test("Starts says it is on the shared host while its machine starts, when EC2 ha
   await expect(machine).toContainText(/^c7g\.metal: /, { timeout: 15_000 });
 });
 
+test("the wait goes on with a clock from the wake to the board", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const set = (list: Entry[], fleet: Record<string, unknown>) =>
+    fetch(`${COORD}/mock/starts-hosts`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hosts: list, fleet }) });
+  await set([], { starts_class: true, starts_boot: { since: Date.now() - 20_000, step: "booted" }, starts_machine_rate: 1050 });
+  await page.goto("/?mode=starts&debug=1");
+  const card = page.getByTestId("sleep-card");
+  await expect(card).toContainText("STARTING THE BOARD");
+  await expect(page.getByTestId("wake-starts_board")).toContainText("booting");
+  await expect(page.getByTestId("starts-fleet-overlay")).not.toContainText("No host runs");
+  await expect(page.getByRole("region", { name: "Mode controls" })).toHaveCount(0);
+  await page.screenshot({ path: "../../.scratch/shots/starts-coming-390.png" });
+  const own = await newHost(1050, "own-one", "starts");
+  await set([own.entry], { starts_class: true, starts_machine_rate: 1050 });
+  await waitServing(page, own.entry.url!);
+  await expect(card).toHaveCount(0);
+});
+
 const scenesOffered = (page: Page) => page.evaluate(() => window.__starts!.hud().scenes.length);
 
 test("Full board is offered only by a host that says it draws it", async ({ page }) => {

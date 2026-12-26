@@ -29,13 +29,13 @@ import {
   wallView,
   type WallInput,
 } from "../view.ts";
-import { wallRateLine } from "../view.ts";
+import { sleepView, startsSleepView, wallRateLine, type SleepView } from "../view.ts";
 import { suggestMode } from "../mode.ts";
 import { END_CARD_MS } from "../race.ts";
 import { boxesMeet, DETAIL_TILE_PX, layoutMosaic, tileAt as tileAtPoint, tileGeometry, zoomTarget } from "../layout.ts";
 import { familyProbeTargets } from "../net.ts";
 import { parseReelMeta, reelView } from "../reel.ts";
-import type { Aggregate, Claim, FleetState, Nudges, Power, RelaunchAll } from "../protocol.ts";
+import { WAKE_PHASES, type Aggregate, type Claim, type FleetState, type Nudges, type Power, type RelaunchAll } from "../protocol.ts";
 import { EPOCH, fleet, fleetSplit, snapshotText } from "./fixtures.ts";
 
 function stateWith(st: FleetState, version = 1): ClientState {
@@ -1507,6 +1507,48 @@ describe("asleep and waking", () => {
     ]);
     // No progress bar: nothing on the card that is not a reported phase.
     expect(Object.keys(v.sleep!)).toEqual(["state", "title", "line", "clock", "steps", "wake"]);
+  });
+
+  describe("on the Starts page, whose wait ends with a board", () => {
+    const woke = { state: "awake" as const, woke_at: EPOCH, hosts: [{ host: "h1", phases: WAKE_PHASES.map((phase, i) => ({ phase, at: EPOCH + 10_000 * (i + 1) })) }], last_wake: { started_at: EPOCH, awake_at: EPOCH + 50_000, gpus: 8 } };
+    const machine = { starts_class: true, starts_boot: { since: EPOCH + 1_000, step: "booted" } };
+    const at = (st: FleetState, now: number, blocked = false) => startsSleepView(st, now, true, false, blocked);
+    // As the coordinator says it while no host serves the board and no Starts machine is starting.
+    const unserved = (p: Partial<Power>, fleet: object = {}) => {
+      const st = sleeping(p, { starts: null });
+      Object.assign(st.fleet, { starts_boot: null, ...fleet });
+      return st;
+    };
+    const board = (v: SleepView | null) => v?.steps.at(-1);
+
+    it("has the board as its last step while the fleet wakes", () => {
+      const st = unserved({ ...woke, state: "waking" });
+      Object.assign(st.fleet, machine);
+      expect(at(st, EPOCH + 20_000)!.steps.map((x) => x.label)).toEqual(["instances requested", "hosts booted", "snapshot store ready", "agents connected", "tiles rendering", "board serving"]);
+      expect(board(at(st, EPOCH + 20_000))).toMatchObject({ state: "waiting", value: "booting" });
+    });
+
+    it("goes on, on the same clock, when the wall is up and no host serves the board yet", () => {
+      const v = at(unserved(woke), EPOCH + 63_400)!;
+      expect(v).toMatchObject({ state: "waking", title: "STARTING THE BOARD", clock: "1:03.4", wake: null });
+      expect(v.steps.map((x) => x.state)).toEqual(["done", "done", "done", "done", "done", "waiting"]);
+    });
+
+    it("counts for the Starts machine alone when the fleet woke long ago", () => {
+      const st = unserved({ ...woke, woke_at: EPOCH - 3_600_000, last_wake: { started_at: EPOCH - 3_600_000, awake_at: EPOCH - 3_500_000, gpus: 8 } });
+      expect(at(st, EPOCH), "nothing on its way").toBeNull();
+      Object.assign(st.fleet, machine);
+      expect(at(st, EPOCH + 31_000)).toMatchObject({ title: "STARTING THE BOARD", clock: "0:30.0", steps: [{ phase: "starts_board", value: "booting" }] });
+    });
+
+    it("gives way to the board, to a page that may not stream, and to the Wake button", () => {
+      const served = unserved(woke);
+      served.starts = { host: "h1", hosts: [] } as unknown as FleetState["starts"];
+      expect(at(served, EPOCH + 63_400)).toBeNull();
+      expect(at(unserved(woke), EPOCH + 63_400, true)).toBeNull();
+      const asleep = unserved({ state: "asleep", asleep_since: EPOCH });
+      expect(at(asleep, EPOCH)).toEqual(sleepView(asleep, EPOCH, true, false));
+    });
   });
 
   it("reads a fleet that does not scale to zero as awake, and shows the last wake once, as measured", () => {

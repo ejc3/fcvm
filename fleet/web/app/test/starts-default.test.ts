@@ -259,3 +259,31 @@ describe("StartsClient, a move to a host that answers before its first keyframe"
     expect(client.getHud().beatScenes).toEqual([1, 2, 3]);
   });
 });
+
+describe("StartsClient, a viewer's press", () => {
+  it("shows as chosen at once, asks the host once, and leaves the board to the host's answer", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    client.choose({ mode: "ping" });
+    client.choose({ mode: "ping" });
+    expect(client.getHud()).toMatchObject({ mode: "show", chosen: { mode: "ping", sceneId: 1 } });
+    await until(client, "the host's answer", () => client.state.mode === "ping");
+    expect(client.state.asked).toBeNull();
+    expect(host.received.filter((m) => m["type"] === "mode")).toEqual([{ type: "mode", mode: "ping" }]);
+    client.choose({ mode: "show" });
+    client.choose({ sceneId: 3 });
+    expect(client.getHud().chosen).toEqual({ mode: "show", sceneId: 3 });
+    await until(client, "the scene", () => client.state.asked === null);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 3]);
+  });
+
+  it("made while the socket is down is asked of the host once it is back", async () => {
+    const { host, client } = await open();
+    client.start();
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    await blip(host, client, () => client.choose({ mode: "remember" }));
+    await until(client, "the pressed mode", () => client.state.mode === "remember");
+    expect(client.state.asked).toBeNull();
+  });
+});
