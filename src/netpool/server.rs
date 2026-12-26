@@ -42,6 +42,12 @@ const BUILD_CONCURRENCY: usize = 8;
 /// inotify instance, of which a user has 128 by default; past that the wait polls.
 const RESET_CONCURRENCY: usize = 64;
 
+/// How long a claim waits, when no namespace is free, for one that is being reset
+/// ([`next_free`]). On 192 cores with every start going through the pool a reset takes 4 to
+/// 32 ms, and 130 to 520 ms while unpooled builds compete with it for `rtnl_mutex` (#3009).
+pub const CLAIM_WAIT: Duration = Duration::from_millis(500);
+const _: () = assert!(CLAIM_WAIT.as_millis() * 2 <= super::client::CLAIM_TIMEOUT.as_millis());
+
 /// How long a connection has to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -112,6 +118,8 @@ struct Pool {
     table: RefCell<Table>,
     /// For each ready namespace, where to send its next lease.
     offers: RefCell<HashMap<SlotId, oneshot::Sender<Offer>>>,
+    /// Told once for each namespace that becomes ready while claims wait ([`next_free`]).
+    freed: tokio::sync::Notify,
     counters: RefCell<Stats>,
     builds: tokio::sync::Semaphore,
     resets: tokio::sync::Semaphore,
@@ -138,7 +146,16 @@ impl Pool {
             leased: counts.leased,
             resetting: counts.resetting,
             destroying: counts.destroying,
+            waiting: self.table.borrow().waiting(),
             ..*self.counters.borrow()
+        }
+    }
+
+    /// Wake one waiting claim if there is a namespace for it.
+    fn wake_a_claim(&self) {
+        let table = self.table.borrow();
+        if table.waiting() > 0 && table.counts().ready > 0 {
+            self.freed.notify_one();
         }
     }
 
@@ -170,6 +187,7 @@ impl Pool {
             start_pasta,
             table: RefCell::new(Table::new(slots)),
             offers: RefCell::new(HashMap::new()),
+            freed: tokio::sync::Notify::new(),
             counters: RefCell::new(Stats::default()),
             builds: tokio::sync::Semaphore::new(BUILD_CONCURRENCY),
             resets: tokio::sync::Semaphore::new(RESET_CONCURRENCY),
@@ -578,6 +596,7 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
         // between, so a claim that gets this namespace always finds where to send it.
         let (offer, offered) = oneshot::channel();
         pool.offers.borrow_mut().insert(slot, offer);
+        pool.wake_a_claim();
         let offer = tokio::select! {
             // An offer that has arrived is taken, whatever else is ready: it holds a
             // claimer's connection, and dropping it would fail a claim the table already
@@ -746,6 +765,58 @@ fn send_reply(connection: &UnixStream, reply: &Reply) {
     }
 }
 
+/// A claim counted as waiting in the slot table, until it is dropped.
+struct Waiting<'a>(&'a Pool);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.table.borrow_mut().stop_waiting();
+        // A claim that gives up may have been the one woken for a namespace.
+        self.0.wake_a_claim();
+    }
+}
+
+/// Take a free namespace for the claim on `connection`, or say why it gets none.
+///
+/// When none is free the claim waits for one that is being reset, up to [`CLAIM_WAIT`]. A
+/// claimer that is refused builds a namespace of its own under `rtnl_mutex`, which the resets
+/// need too: refusing while many are being reset slowed the resets, which emptied the pool and
+/// refused more claims (#3009). No more claims wait than namespaces are being reset
+/// ([`Table::wait`]), so a pool whose namespaces are all lent refuses at once. Waiting claims
+/// are served in the order they came, and before any that comes later.
+async fn next_free(pool: &Pool, connection: &AsyncFd<UnixStream>) -> Result<Claimed, &'static str> {
+    const NONE_FREE: &str = "no namespace is free";
+    if pool.table.borrow().waiting() == 0 {
+        if let Some(claimed) = pool.table.borrow_mut().claim() {
+            return Ok(claimed);
+        }
+    }
+    if !pool.table.borrow_mut().wait() {
+        return Err(NONE_FREE);
+    }
+    let _waiting = Waiting(pool);
+    let mut stop = pool.stop.subscribe();
+    let mut epoch = pool.epoch.subscribe();
+    let built_for = pool.epoch();
+    let deadline = tokio::time::sleep(CLAIM_WAIT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            // A stop, a rekey or a claimer that left comes before a namespace.
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => return Err("the pool is stopping"),
+            _ = epoch.wait_for(|now| *now != built_for) => return Err("the host changed"),
+            _ = lease_ended(connection) => return Err("the claimer is gone"),
+            _ = pool.freed.notified() => {}
+            _ = &mut deadline => return Err(NONE_FREE),
+        }
+        if let Some(claimed) = pool.table.borrow_mut().claim() {
+            pool.counters.borrow_mut().waited_grants += 1;
+            return Ok(claimed);
+        }
+    }
+}
+
 /// Answer one connection: lend a namespace, or say why not, or report the counters.
 async fn answer(pool: Rc<Pool>, connection: UnixStream) {
     let Ok(connection) = proto::watch(connection) else {
@@ -759,9 +830,10 @@ async fn answer(pool: Rc<Pool>, connection: UnixStream) {
         }
         Err(_) => return,
     };
-    let mut connection = connection.into_inner();
     let key = match request {
-        Request::Stats => return send_reply(&connection, &Reply::Stats(Box::new(pool.stats()))),
+        Request::Stats => {
+            return send_reply(connection.get_ref(), &Reply::Stats(Box::new(pool.stats())))
+        }
         Request::Claim { key } => key,
     };
     let miss = |connection: &UnixStream, reason: &str| {
@@ -776,16 +848,18 @@ async fn answer(pool: Rc<Pool>, connection: UnixStream) {
     if key != pool.host.borrow().key {
         pool.key_missed(&key);
         return miss(
-            &connection,
+            connection.get_ref(),
             "the pool's namespaces are not built as this clone's would be",
         );
     }
     if pool.stopping() {
-        return miss(&connection, "the pool is stopping");
+        return miss(connection.get_ref(), "the pool is stopping");
     }
+    let mut connection = connection;
     loop {
-        let Some(claimed) = pool.table.borrow_mut().claim() else {
-            return miss(&connection, "no namespace is free");
+        let claimed = match next_free(&pool, &connection).await {
+            Ok(claimed) => claimed,
+            Err(reason) => return miss(connection.get_ref(), reason),
         };
         let offer = pool.offers.borrow_mut().remove(&claimed.slot);
         let Some(offer) = offer else {
@@ -798,13 +872,18 @@ async fn answer(pool: Rc<Pool>, connection: UnixStream) {
             continue;
         };
         match offer.send(Offer {
-            connection,
+            connection: connection.into_inner(),
             claimed,
         }) {
             Ok(()) => return,
             // Its task stopped waiting in this instant (a process of the namespace died);
             // the task condemns it. Try the next one.
-            Err(returned) => connection = returned.connection,
+            Err(returned) => {
+                let Ok(watched) = proto::watch(returned.connection) else {
+                    return;
+                };
+                connection = watched;
+            }
         }
     }
 }
@@ -1361,6 +1440,17 @@ mod tests {
         slots: usize,
         host: Rc<RefCell<Host>>,
     ) -> (Rc<Pool>, Rc<RefCell<Host>>) {
+        test_pool_on(RootlessStack::Pasta, dir, slots, host)
+    }
+
+    /// [`test_pool`] on `stack`. Only a TUN namespace passes its reset here: pasta's asks the
+    /// pasta that a test pool does not start.
+    fn test_pool_on(
+        stack: RootlessStack,
+        dir: &Path,
+        slots: usize,
+        host: Rc<RefCell<Host>>,
+    ) -> (Rc<Pool>, Rc<RefCell<Host>>) {
         let probe = {
             let host = host.clone();
             Box::new(move || Some(host.borrow().clone())) as Box<dyn Fn() -> Option<Host>>
@@ -1368,7 +1458,7 @@ mod tests {
         let first = host.borrow().clone();
         let pool = Rc::new(Pool::new(
             dir.to_path_buf(),
-            RootlessStack::Pasta,
+            stack,
             slots,
             first,
             probe,
@@ -1423,6 +1513,122 @@ mod tests {
             client.into_inner(),
             serde_json::from_slice(&message).unwrap(),
         )
+    }
+
+    /// Hold the reset of a pool's one namespace at its start: lend it, take every reset
+    /// permit, end the lease and wait for the namespace to be in reset.
+    async fn hold_a_reset<'a>(pool: &'a Rc<Pool>, key: &str) -> tokio::sync::SemaphorePermit<'a> {
+        wait_until(pool, "a ready namespace", |s| s.ready == 1).await;
+        let (lease, reply) = claim(pool, key).await;
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        let held = pool.resets.acquire_many(RESET_CONCURRENCY as u32).await;
+        drop(lease);
+        wait_until(pool, "a namespace in reset", |s| s.resetting == 1).await;
+        held.unwrap()
+    }
+
+    /// A claim that finds no free namespace and one being reset gets that one when its reset
+    /// is done, and is not told to build its own (#3009). A second claim, with no namespace
+    /// on its way, is refused at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_claim_waits_for_a_namespace_that_is_being_reset() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool_on(RootlessStack::Tun, scratch.path(), 1, fixed_host("wait"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, 1);
+                let held = hold_a_reset(&pool, "wait").await;
+                let waiting = claim(&pool, "wait");
+                tokio::pin!(waiting);
+                tokio::select! {
+                    (_, reply) = &mut waiting => panic!("answered before the reset: {reply:?}"),
+                    _ = wait_until(&pool, "a waiting claim", |s| s.waiting == 1) => {}
+                }
+                let (_, second) = claim(&pool, "wait").await;
+                assert!(matches!(second, Reply::Miss { .. }), "{second:?}");
+                assert_eq!(pool.stats().waiting, 1, "the first claim still waits");
+
+                drop(held);
+                let (_lease, reply) = waiting.await;
+                let Reply::Ok(grant) = reply else {
+                    panic!("the claim was refused: {reply:?}")
+                };
+                assert_eq!(grant.generation, 2, "the namespace that was being reset");
+                let stats = pool.stats();
+                assert_eq!(
+                    (stats.waiting, stats.waited_grants, stats.misses),
+                    (0, 1, 1)
+                );
+                stop(&pool, tasks, Duration::ZERO).await;
+            })
+            .await;
+    }
+
+    /// The wait is bounded: a claim whose namespace is not reset in [`CLAIM_WAIT`] is refused
+    /// and builds its own, and so is one whose pool stops, at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_claim_stops_waiting_at_its_bound_and_when_the_pool_stops() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) =
+            test_pool_on(RootlessStack::Tun, scratch.path(), 1, fixed_host("bound"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, 1);
+                let held = hold_a_reset(&pool, "bound").await;
+                let asked = std::time::Instant::now();
+                let (_, reply) = claim(&pool, "bound").await;
+                assert!(matches!(reply, Reply::Miss { .. }), "{reply:?}");
+                assert!(asked.elapsed() >= CLAIM_WAIT, "{:?}", asked.elapsed());
+                assert_eq!((pool.stats().waiting, pool.stats().resetting), (0, 1));
+
+                let waiting = claim(&pool, "bound");
+                tokio::pin!(waiting);
+                tokio::select! {
+                    (_, reply) = &mut waiting => panic!("answered before the stop: {reply:?}"),
+                    _ = wait_until(&pool, "a waiting claim", |s| s.waiting == 1) => {}
+                }
+                pool.stop.send_replace(true);
+                let (_, Reply::Miss { reason }) = waiting.await else {
+                    panic!("a stopping pool lent a namespace")
+                };
+                assert_eq!(reason, "the pool is stopping");
+                drop(held);
+                stop(&pool, tasks, Duration::ZERO).await;
+            })
+            .await;
+    }
+
+    /// A clone killed while its claim waits leaves the queue: the namespace is reset, stays
+    /// in the pool and goes to the next claim.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_claimer_that_leaves_while_it_waits_costs_no_namespace() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool_on(RootlessStack::Tun, scratch.path(), 1, fixed_host("gone"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, 1);
+                let held = hold_a_reset(&pool, "gone").await;
+                {
+                    let waiting = claim(&pool, "gone");
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        (_, reply) = &mut waiting => panic!("answered: {reply:?}"),
+                        _ = wait_until(&pool, "a waiting claim", |s| s.waiting == 1) => {}
+                    }
+                }
+                wait_until(&pool, "no waiting claim", |s| s.waiting == 0).await;
+                assert_eq!(pool.stats().resetting, 1);
+                drop(held);
+                wait_until(&pool, "the namespace back", |s| s.ready == 1).await;
+                let (_lease, reply) = claim(&pool, "gone").await;
+                assert!(
+                    matches!(&reply, Reply::Ok(grant) if grant.generation == 2),
+                    "{reply:?}"
+                );
+                assert_eq!(pool.stats().destroys, 0);
+                stop(&pool, tasks, Duration::ZERO).await;
+            })
+            .await;
     }
 
     /// A pool whose host changes (its IPv6 address, a resolver file, the invoking user)

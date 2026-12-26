@@ -38,6 +38,11 @@
 //! built. A namespace that differs is destroyed and built again. Its generation counts the
 //! leases it has had; a namespace of generation 2 or more has been recycled.
 //!
+//! A claim that finds no namespace free waits for one that is being reset, half a second at
+//! most ([`server::CLAIM_WAIT`]), and no more claims wait than namespaces are being reset. A
+//! refused clone builds a namespace of its own, under the `rtnl_mutex` the resets need: a pool
+//! that refused while many were in reset slowed its own resets and stayed empty (#3009).
+//!
 //! # Destroying
 //!
 //! The kernel destroys a namespace in a worker after its last process has exited, a batch
@@ -61,7 +66,7 @@
 //! # What is not pooled
 //!
 //! A clone with a published port, an isolated namespace, a cold boot, and any clone when
-//! no pool runs or no namespace is free take the path they always took, through the same
+//! no pool runs or no namespace is free or about to be take the path they always took, through the same
 //! builder. Published ports wait for pasta to report whether it bound a forward added
 //! through its control socket; until then a pooled pasta has no forwards.
 
