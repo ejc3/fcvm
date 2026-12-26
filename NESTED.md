@@ -112,8 +112,8 @@ See [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization) for full benchmarks. 
 
 - FUSE at L2 took 3.8 to 6.3 times as long as at L1, because each request crosses two FUSE layers
 - Local disk at L2 took 4.5 (read) to 9.9 (write with one fsync) times as long as at L1
-- Network: L1 63 to 74 Gbit/s, L2 14 to 27 Gbit/s, 2.8 to 4.6 times slower (medians of the iperf3 table in PERFORMANCE.md)
-- L2 runs at the default 2 vCPUs; at 1 vCPU, L2 egress was 2.9 Gbit/s against 7.4 Gbit/s at 2 (median, one stream, #659)
+- Network: L1 63 to 74 Gbit/s, L2 14 to 27 Gbit/s, 2.8 to 4.6 times slower (medians of 7 runs; iperf3 table in PERFORMANCE.md)
+- L2 runs at the default 2 vCPUs; at 1 vCPU, L2 egress was 2.9 Gbit/s against 7.4 Gbit/s at 2 (median, one stream, #659) on 6.18.60 kernels
 - L3, measured on one c8gd.metal-24xl (host and nested guest kernel 7.3.6, main a9ba4fc0e, #2250), five runs of `test_nested_l3` and one of `test_nested_l3_network_fuse`: L2 cold-boots L3, and L3 reached its container's first output 68.1 to 76.1 s after L2 started it. `test_nested_l3` took 115.6 to 128.9 s with L1 restored from its pre-start snapshot, and 212.2 s on the run that built that snapshot. In the network run, one stream between L2 and L3 moved 164 Mbit/s out of L3 and 1008 Mbit/s into it.
 - On a c8g.metal-24xl (host kernel 7.3.6, guest kernel 7.3.8), the three L3 tests take 97 to 225 s and `test_nested_l4` takes 1227 to 1424 s, most of it L4's guest booting. Graviton4 has no FEAT_FGT, so KVM traps every debug register access a guest hypervisor makes at virtual EL2; `kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` keeps those traps from compounding at each level, and without it L4 had not come up 54 minutes after L3 started it.
 
