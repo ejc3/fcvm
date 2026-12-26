@@ -66,6 +66,12 @@ pub enum Cmd {
         event: Event,
         reply: Option<oneshot::Sender<Option<Receipt>>>,
     },
+    /// Apply a viewer's join unless the fleet sleeps, and reply whether it was applied. The
+    /// actor takes one command at a time, so the fleet cannot fall asleep between the two.
+    JoinAwake {
+        event: Event,
+        reply: oneshot::Sender<bool>,
+    },
     /// Apply an event as `Apply` does, and reply at once with the receipt and a receiver
     /// that says whether a stored state holds the receipt's change. The caller sends a
     /// committed receipt only after that receiver says true.
@@ -762,6 +768,13 @@ impl Actor {
                     self.reply_stored(reply, receipt);
                 }
             }
+            Cmd::JoinAwake { event, reply } => {
+                let awake = self.state.fleet.power.state != "asleep";
+                if awake {
+                    self.apply(event);
+                }
+                let _ = reply.send(awake);
+            }
             Cmd::Submit { event, reply } => {
                 let claims = match &event {
                     Event::Intent { viewer, name, .. }
@@ -1204,6 +1217,14 @@ impl Handle {
             return false;
         }
         done.await.unwrap_or(false)
+    }
+
+    /// Apply a viewer's join unless the fleet sleeps (`Cmd::JoinAwake`); false only when the
+    /// actor refused it for that. A stopped actor applies nothing and refuses nothing.
+    pub async fn join_awake(&self, event: Event) -> bool {
+        let (reply, applied) = oneshot::channel();
+        let cmd = Cmd::JoinAwake { event, reply };
+        self.cmds.send(cmd).await.is_err() || applied.await.unwrap_or(true)
     }
 
     pub async fn send(&self, event: Event) {
