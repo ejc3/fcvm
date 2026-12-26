@@ -10,6 +10,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import renders_teardown_check as check  # noqa: E402
 
 
+class TheModulesProgramsAreCounted(unittest.TestCase):
+    def test_a_namespace_pool_left_running_is_a_process_left(self):
+        cmd = "/opt/fcvm netpool serve --slots 28 --rootless-stack tun"
+        self.assertTrue(any(check.re.search(p, cmd) for p in check.PROGRAMS))
+
+
 class BothVmDirectoriesAreCounted(unittest.TestCase):
     """RED BEFORE THE FIX (#2258): the census listed only vm-disks, so a stage that left a
     VM's runtime directory (its sockets and pid files, apart from its disk directory) was

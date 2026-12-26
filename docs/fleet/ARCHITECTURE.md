@@ -2684,7 +2684,7 @@ them.
 
 | cgroup under the unit | CPUs (defaults, 96-CPU host) | holds |
 |---|---|---|
-| `renders-fcvm` | 0 to 39 | the memory server (`fcvm snapshot serve`) and every clone. One pool: nothing below it is pinned or limited |
+| `renders-fcvm` | 0 to 39 | the namespace pool (`fcvm netpool serve --rootless-stack tun`), the memory server (`fcvm snapshot serve`) and every clone, each on the TUN stack in a namespace from that pool. One pool: nothing below it is pinned or limited |
 | `renders-engines` | 40 to 79 | the Kitesurf engines, one child cgroup each, for its memory. One engine per render in flight: a workerd process runs its isolates on one thread |
 | `renders-harness` | 80 to 95 | `replay-fcvm` and `replay-engines` (each side's replay processes behind one address) and `drivers` (the workers that drive the renders). One pool: the three are cgroups of their own for their counters and share the 16 CPUs |
 
@@ -2768,8 +2768,8 @@ a change to how the reference was measured.
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
 running), `cgroups`, `replays`, `golden` (written before the snapshot is made, and only when it
-is absent: `fcvm podman prepare` of the bench image), `serve-starting`, `serve`,
-`engines-starting`, `engines`, `workers` (every worker said it is ready), `running`,
+is absent: `fcvm podman prepare` of the bench image), `netpool-starting`, `netpool` (the
+namespace pool is full), `serve-starting`, `serve`, `engines-starting`, `engines`, `workers` (every worker said it is ready), `running`,
 `stopping`, then `stopped`, or `stopped-unclean` when the reaper could not remove something.
 
 Nothing the module starts is trusted to end itself. Before anything else it starts a reaper

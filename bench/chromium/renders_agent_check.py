@@ -1672,7 +1672,7 @@ def parse(argv=None):
     p.add_argument("--engines", action="store_true", help="the module runs the kitesurf side")
     p.add_argument("--cases", default="running,held,kill", help="comma separated: running, held, kill")
     p.add_argument("--hold-stages", default="replays,serve,engines-starting")
-    p.add_argument("--stages", default="start,cgroups,replays,serve-starting,serve,engines-starting,"
+    p.add_argument("--stages", default="start,cgroups,replays,netpool-starting,netpool,serve-starting,serve,engines-starting,"
                                        "engines,workers,running,running:TERM")
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
     p.add_argument("--frames", default="", metavar="ADDR:PORT",
