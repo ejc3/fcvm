@@ -665,6 +665,7 @@ fcvm/
 | [Durable remote workloads](docs/durable-workloads.md) | Proposed persistent, cell-based remote execution architecture |
 | [Pooled CI](docs/ci-pool.md) | Pools read from pull request bases, and what CI costs and why it fails |
 | [PERFORMANCE.md](PERFORMANCE.md) | Benchmarks, tuning, tracing |
+| [PATCHES.md](PATCHES.md) | What we patch in Linux and Firecracker, and why |
 | [NESTED.md](NESTED.md) | Nested virtualization setup |
 | [docs/fleet/ARCHITECTURE.md](docs/fleet/ARCHITECTURE.md) | The demo fleet behind https://fcvm.dev, with [Minecraft](docs/fleet/minecraft.md) and [Windows sandboxes](docs/fleet/windows-sandboxes.md) |
 

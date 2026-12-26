@@ -46,6 +46,8 @@ before the clone is published, because the restored memory image still contains 
 
 ## Patches
 
+[PATCHES.md](../PATCHES.md) says in plain words what each patch is for.
+
 A patch file lives in one directory; every other directory that applies it holds a symlink.
 A guest build applies every `*.patch` of its `patches_dir`, `*.vm.patch` included; a host
 build skips `*.vm.patch` (`src/setup/kernel.rs`, the host build script). A table without
