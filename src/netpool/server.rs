@@ -319,10 +319,7 @@ impl Namespace {
             };
             let (user_namespace, net_namespace) = (open("user")?, open("net")?);
             let tap = agent.queue().await.context("getting the TAP's queue")?;
-            let built_as = agent
-                .fingerprint(proto::TAP)
-                .await
-                .context("taking the fingerprint")?;
+            let built_as = settled_fingerprint(|| agent.fingerprint(proto::TAP)).await?;
             Ok::<_, anyhow::Error>((agent, user_namespace, net_namespace, tap, built_as))
         }
         .await;
@@ -461,6 +458,37 @@ impl Namespace {
         let _ = self.holder.kill().await;
         let _ = tokio::fs::remove_dir_all(&self.pid_dir).await;
     }
+}
+
+/// The fingerprint of a namespace just built, read again until every IPv6 address in it has its
+/// local route. The kernel adds that route from a work queue some time after the address is
+/// there (`addrconf_dad_work`, also for an address without duplicate detection). A fingerprint
+/// taken before then never matches again, and the first reset destroys a sound namespace (#3047).
+async fn settled_fingerprint<F: std::future::Future<Output = Result<String>>>(
+    mut read: impl FnMut() -> F,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + VERIFY_BUDGET;
+    loop {
+        let now = read().await.context("taking the fingerprint")?;
+        let Some(address) = address_without_route(&now) else {
+            return Ok(now);
+        };
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{address} had no local route {VERIFY_BUDGET:?} after the build:\n{now}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// An IPv6 address of a fingerprint whose route in the local table (255) is not in it.
+fn address_without_route(fingerprint: &str) -> Option<&str> {
+    fingerprint
+        .lines()
+        .filter_map(|line| line.strip_prefix("addr ")?.split(' ').nth(1))
+        .filter_map(|address| address.split_once('/').map(|(address, _)| address))
+        .filter(|address| address.contains(':'))
+        .find(|address| !fingerprint.contains(&format!("route table=255 {address}/128 ")))
 }
 
 /// The lines of two fingerprints that differ: `-` as built, `+` as found.
@@ -2008,6 +2036,25 @@ mod tests {
             "the reset started a forwarder"
         );
         namespace.destroy().await;
+    }
+
+    /// The kernel adds an IPv6 address's local route after the address: the fingerprint a
+    /// namespace is held to is the one that has both, or its first reset destroys it (#3047).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_build_is_fingerprinted_once_its_ipv6_address_has_its_route() {
+        let early = "addr br0 10.0.2.1/32 scope=0\naddr br0 fd00::1/128 scope=0\n";
+        let settled =
+            format!("{early}route table=255 fd00::1/128 via=- dev=br0 type=2 proto=2 scope=0\n");
+        let mut readings = [early.to_string(), early.to_string(), settled.clone()].into_iter();
+        let built_as =
+            settled_fingerprint(|| std::future::ready(Ok(readings.next().expect("a reading"))))
+                .await
+                .unwrap();
+        assert_eq!(built_as, settled);
+        assert_eq!(
+            address_without_route("addr br0 10.0.2.1/24 scope=0\n"),
+            None
+        );
     }
 
     /// A pooled namespace is built by the code an unpooled clone's is, so the two read the
