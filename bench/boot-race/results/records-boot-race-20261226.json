@@ -1,0 +1,19 @@
+{
+ "campaign": "boot-race-20261226",
+ "fcvm_commit": null,
+ "files": [
+  {
+   "path": "bench/boot-race/results/boot-race-20261226/lambda-reports.json",
+   "sha256": "62bc58c1eefeed77652548e4a20b70bfad5a05e8cc5637945e14dab0bcf95fb7",
+   "size": 11987
+  },
+  {
+   "path": "bench/boot-race/results/boot-race-20261226/samples.jsonl",
+   "sha256": "c8ab9896ccf5321ebbf9cd8aaffc13e07d672bf50a7bedb604c41f21e155d217",
+   "size": 124315
+  }
+ ],
+ "records_commit": "d54050f7c000dd2ca142ca455e302c1603e29ab2",
+ "repository": "ejc3/fcvm-bench-records",
+ "schema": 1
+}

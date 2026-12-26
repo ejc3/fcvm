@@ -4,7 +4,7 @@ fcvm runs Podman containers inside microVMs on Linux with KVM. It takes the same
 
 fcvm is built around snapshots, so that a VM is restored rather than booted. The first run of an image boots cold and saves a snapshot once the image is loaded, and later runs of the same image restore it. A running VM can be snapshotted and restored as many clones, each with a copy-on-write disk and with memory paged in from the snapshot as the guest touches it. `fcvm serve` offers the same over an HTTP API for programs that create sandboxes on demand. https://fcvm.dev runs live demos built on fcvm (see [Demos](#demos)).
 
-- From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 68.0 ms for an fcvm restore through a memory server and 79.7 ms for a restore from the snapshot's memory file. AWS Lambda took 45.9 ms warm and 165.0 ms from a cold start, and an EC2 launch from an AMI took 8,198 ms ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
+- From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 37.1 ms for an fcvm restore through a memory server and 49.0 ms for a restore from the snapshot's memory file, on a bare-metal host that was already running. AWS Lambda took 45.9 ms warm and 154.3 ms from a cold start, and an EC2 launch from an AMI took 7,922 ms ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
 - From spawning `fcvm snapshot run` to the guest accepting `fcvm exec`, a clone took 34 ms at the median of 40 and 29 ms at the fastest, 2.6 ms of it loading and resuming the snapshot (Graviton4, alpine, rootless networking; [PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency))
 - Clones restored from a snapshot's memory file share its clean pages through the host page cache; four concurrent 1 GiB nginx:alpine clones each held 44 MiB of written pages of their own ([DESIGN.md](DESIGN.md#clone-memory-sharing))
 - Three network modes: rootless (no root required), bridged, and routed (native IPv6 kernel routing, no userspace proxy)
@@ -247,18 +247,18 @@ https://fcvm.dev is one page whose view is chosen by `?mode=`; the links at its 
 
 **Pages** (`?mode=pages`, "One VM per page"). The same replayed web pages (the ones Cloudflare published Kitesurf figures for, 14 in the recorded campaign) rendered side by side on one CPU host (an m8gd.metal-24xl), with an equal set of pinned CPUs for each side. On the left, every render restores a new Firecracker VM running unmodified Chromium from one snapshot and discards it afterwards, so the restore is inside every time shown; on the right, Cloudflare's Kitesurf engine renders on workerd, kept warm. Each side raises the renders it has in flight until its CPUs are full or render time spikes, and the page compares renders per second and CPU per render.
 
-<a id="boot-race"></a>**Boot race** (https://fcvm.dev/boot-race). Recorded results, not a live measurement: one campaign of 30 rounds timing each way of getting a small program to answer an HTTP request, from the call that asks for compute until the answer has been read. Both fcvm lanes restore the same snapshot (1 vCPU, 2048 MiB) on one c8gd.metal-24xl.
+<a id="boot-race"></a>**Boot race** (https://fcvm.dev/boot-race). Recorded results, not a live measurement: one campaign of 30 rounds timing each way of getting a small program to answer an HTTP request, from the call that asks for compute until the answer has been read. Both fcvm lanes restore the same snapshot (1 vCPU, 2048 MiB) on one c8gd.metal-24xl. None of the 240 samples failed.
 
-| Lane | Median | p99 |
+| Lane | Median | Slowest of 30 |
 |------|--------|-----|
-| AWS Lambda, warm | 45.9 ms | 56.6 ms |
-| fcvm restore through `snapshot serve` (UFFD) | 68.0 ms | 136.3 ms |
-| fcvm restore from the memory file | 79.7 ms | 153.5 ms |
-| AWS Lambda, cold start | 165.0 ms | 277.2 ms |
-| ECS on EC2, warm host | 1,258.1 ms | 2,565.4 ms |
-| EC2 hibernate resume (6 of 30 failed) | 5,944.1 ms | 14,390.0 ms |
-| EC2 start of a stopped instance | 7,345.1 ms | 7,568.0 ms |
-| EC2 launch from an AMI | 8,198.0 ms | 16,929.1 ms |
+| fcvm restore through `snapshot serve` (UFFD) | 37.1 ms | 49.2 ms |
+| AWS Lambda, warm | 45.9 ms | 52.6 ms |
+| fcvm restore from the memory file | 49.0 ms | 53.0 ms |
+| AWS Lambda, cold start | 154.3 ms | 339.0 ms |
+| ECS on EC2, warm host | 1,240.7 ms | 2,473.7 ms |
+| EC2 hibernate resume | 5,573.0 ms | 6,531.1 ms |
+| EC2 start of a stopped instance | 7,075.9 ms | 7,474.1 ms |
+| EC2 launch from an AMI | 7,922.1 ms | 17,910.6 ms |
 
 The page is built from `fleet/web/app/boot-race/summary.json`; the harness is [bench/boot-race](bench/boot-race/README.md).
 

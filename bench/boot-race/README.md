@@ -18,9 +18,9 @@ snapshot restores and for the AWS ways of starting the same workload, in one int
 
 t1 for every lane: a GET from the campaign host has read a complete `200` answer.
 
-The published campaign, `boot-race-20261114d`, ran eight lanes, every one but `ecs-fargate`, 30 rounds per lane;
-`ec2-hibernate` answered in 24 and failed in 6. Its samples are `samples.jsonl` in ejc3/fcvm-bench-records, listed
-in `results/records-boot-race-20261114d.json`, and the setup it ran in is `results/boot-race-20261114d/setup.json`.
+The published campaign, `boot-race-20261226`, ran eight lanes, every one but `ecs-fargate`, 30 rounds per lane;
+none of the 240 samples failed. Its samples are `samples.jsonl` in ejc3/fcvm-bench-records, listed
+in `results/records-boot-race-20261226.json`, and the setup it ran in is `results/boot-race-20261226/setup.json`.
 The AWS side (ejc3/aws `boot-race.tf`) keeps the Fargate lane off: a task without a public IP pulls its image
 through ECR interface endpoints, which bill by the hour and change ECR DNS for the whole VPC, and they have no
 reviewed teardown yet. boot-race-launcher refuses the lane while its subnet is unset. The page names it as not run,
