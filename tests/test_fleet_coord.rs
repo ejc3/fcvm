@@ -11856,6 +11856,48 @@ async fn a_hello_during_a_wake_gets_its_assignment_at_once() {
     }
 }
 
+/// `GET /power` says that the fleet is asleep and leaves it asleep: it is no viewer and no arrival.
+/// A viewer's join then wakes the fleet, and the answer follows.
+#[tokio::test]
+async fn reading_the_power_state_does_not_wake_a_sleeping_fleet() {
+    let c = coordinator_with(Opts {
+        config: Config {
+            light_interval_ms: 0,
+            power_managed: true,
+            idle_scale_down_secs: 600,
+            sleep_without_new_viewer_secs: 1,
+            ..Config::default()
+        },
+        verifier: turnstile_fake(),
+        site_key: Some("site-key-for-tests".into()),
+        ..Opts::default()
+    })
+    .await;
+    let url = c.url.replace("ws://", "http://").replace("/live", "/power");
+    let power = || async {
+        let r = fcvm::tls_provider::get(&url).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        r.json::<Value>().await.unwrap()
+    };
+    let mut v = Viewer::connect(&c.url).await;
+    let asleep = v.until(|s| s["fleet"]["power"]["state"] == "asleep").await;
+    for _ in 0..3 {
+        assert_eq!(power().await, json!({"power": "asleep"}));
+    }
+    let s = published(&c.handle);
+    assert_eq!(s["fleet"]["power"], asleep["fleet"]["power"]);
+    assert_eq!(s["viewers"]["count"], 0, "{}", s["viewers"]);
+    v.send(json!({"type": "verify", "token": "good"})).await;
+    let s = v.until(|s| s["fleet"]["power"]["state"] != "asleep").await;
+    assert_ne!(
+        power().await,
+        json!({"power": "asleep"}),
+        "{}",
+        s["fleet"]["power"]
+    );
+}
+
 /// The coordinator reports the commit its image was built from (FLEET_COMMIT, baked in at build), so a
 /// smoke can say which commit it tested; a coordinator built without one says so with null.
 #[tokio::test]

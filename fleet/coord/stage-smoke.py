@@ -2657,6 +2657,19 @@ def live_target(target="stage"):
     return (api, origin), api.replace("https://", "wss://", 1) + "/live", headers
 
 
+def fleet_asleep(api, headers):
+    """Whether the fleet sleeps, from the coordinator's GET /power, which is no viewer and wakes nothing.
+    Without an answer it raises: the caller then joins nothing."""
+    code, _, body = get(api + "/power", headers)
+    try:
+        power = json.loads(body).get("power") if code == 200 else None
+    except (ValueError, AttributeError):
+        power = None
+    if power not in ("asleep", "waking", "awake"):
+        raise AssertionError("the coordinator's /power did not say whether the fleet sleeps")
+    return power == "asleep"
+
+
 def plain(host, port):
     """A plain TCP socket to a loopback coordinator (host-image acceptance only)."""
     if not ipaddress.ip_address(host).is_loopback:
@@ -2667,12 +2680,13 @@ def plain(host, port):
 def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, agents=False,
          settle_seconds=SETTLE_SECONDS, target="stage", unverified=False, broadcast=False, hold_seconds=0,
          soak=None, starts_host=False, require_starts_class=False,
-         gpu_board_on_shortage=False):
+         gpu_board_on_shortage=False, unless_asleep=False):
     """The smoke. With no `modes` it is the deploy probe alone (Access, the relaunch and fresh
     names); `modes` adds the viewer path over `family` for every tile of each mode. `soak` (a
     Soak) measures every Minecraft server while the seat is held. `starts_host` is the viewer of
     Starts mode alone: it says so (`starts: true`), which makes the coordinator launch the Starts
-    host, and checks that host's stream and rate over `family`; it withdraws on every exit."""
+    host, and checks that host's stream and rate over `family`; it withdraws on every exit.
+    `unless_asleep`: a sleeping fleet is left asleep. It says so and checks nothing."""
     if unverified:
         step(f"viewer: this runner as a {family} viewer")
         prove_viewer(family, single)
@@ -2727,6 +2741,12 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         if viewing:
             return Socket(live_url, headers, opener=lambda h, p: public(h, p, family))
         return Socket(live_url, headers)
+    if unless_asleep and stage is not None:
+        # The last thing before the join, which is what would wake the fleet.
+        step("power state")
+        if fleet_asleep(stage[0], headers):
+            print(json.dumps({"asleep": True}), flush=True)
+            return 0
     step("/live connect")
     connection = upgraded(live)
     failures = 0
@@ -3435,6 +3455,8 @@ def arguments(argv):
     parser.add_argument("--takeover", action="store_true", help="borrow and drive a Minecraft server")
     parser.add_argument("--agents", action="store_true",
                         help="print the coordinator's record of registered agents (digests), and nothing else")
+    parser.add_argument("--unless-asleep", action="store_true",
+                        help="with --modes or --agents: leave a sleeping fleet asleep, say {\"asleep\": true} and check nothing")
     parser.add_argument("--target", choices=("stage", "prod"), default="stage",
                         help="the fleet: staging, or prod through its Access hostname")
     parser.add_argument("--unverified", action="store_true",
@@ -3479,6 +3501,8 @@ def arguments(argv):
         parser.error("--gpu-board-on-shortage is for prod's Starts host check")
     if args.agents and (modes or args.relaunch or args.takeover):
         parser.error("--agents reads the coordinator's agents and nothing else")
+    if args.unless_asleep and not (modes or args.agents):
+        parser.error("--unless-asleep goes with --modes or --agents")
     if args.unverified and (args.target != "prod" or modes or args.relaunch or args.takeover
                             or args.agents or args.broadcast):
         parser.error("--unverified is prod's unverified-visitor probe, alone")
@@ -3490,6 +3514,7 @@ def arguments(argv):
                 settle_seconds=args.settle_seconds, target=args.target, unverified=args.unverified,
                 broadcast=args.broadcast, hold_seconds=args.hold_seconds, starts_host=args.starts_host,
                 require_starts_class=args.require_starts_class, gpu_board_on_shortage=args.gpu_board_on_shortage,
+                unless_asleep=args.unless_asleep,
                 soak=Soak(args.soak_servers, args.soak_min_tps, args.soak_max_busy, args.soak_max_memory_percent,
                           args.soak_min_fps) if args.soak_servers else None)
 

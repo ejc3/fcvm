@@ -1334,20 +1334,32 @@ class SleepingStagingTests(unittest.TestCase):
         found = re.search(r"(?m)^        if: needs\.placement\.outputs\.(\w+) == '(\w+)'$", step)
         return needs["placement"][found.group(1)] == found.group(2) if found else True
 
-    def play(self, comes_up=True, decides=True, displaced=lambda n, inputs: False, visit=None, waits=(), hours=12, runner=0, setup=0):
+    @staticmethod
+    def may_join_asleep(placement):
+        """Whether the check's viewers join a sleeping fleet, by the input the check gives its smoke."""
+        viewer = (WORKFLOWS / "fleet-viewer-smoke.yml").read_text()
+        smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
+        given = re.search(r"(?m)^      wakes: \$\{\{ needs\.placement\.outputs\.asleep == 'true' \}\}$", smoke)
+        looks = viewer.count('unless=; [ "$WAKES" = false ] && unless=--unless-asleep')
+        return not (given and looks == 2) or placement["placement"]["asleep"] == "true"
+
+    def play(self, comes_up=True, decides=True, displaced=lambda n, inputs: False, visit=None, waits=(), hours=12, runner=0, setup=0,
+             idle=0, unjoined=0):
         """(minute verified or None, minutes of the wakes, (from, to) minutes each check kept the
         fleet up, minutes of the failed runs). `displaced`: whether a scheduled run takes the
         place of the nth run the gate starts. `visit`: the minute somebody opens staging, from which
         on it comes up. `waits`: how many seconds each check waits for the staging queue. `runner`:
         how many seconds each check's IPv6 viewer waits for its self-hosted runner, and `setup`:
-        how many more its checkout and ffmpeg take before it joins staging. Wakes by
-        a run that was not started for one are in self.unbudgeted."""
+        how many more its checkout and ffmpeg take before it joins staging. `idle`: how long the
+        first ready fleet had been without a viewer when its placement was read, and `unjoined`:
+        how many of keep-awake's first joins fail. Wakes by a run that was not started for one are
+        in self.unbudgeted."""
         gate = GateTests()
         gate.setUp()
         self.addCleanup(gate.doCleanups)
         clock, up_until, runner_at, listed, queue = [0], [-1], [0], [], []
         wakes, spans, failed, tick, started, waits = [], [], [], 0, 0, list(waits)
-        self.unbudgeted = []
+        self.unbudgeted, missed = [], [unjoined]
         stamp = lambda t: GateTests.Gh.stamp(self.START + t)
 
         def run(argv, **_):
@@ -1364,8 +1376,13 @@ class SleepingStagingTests(unittest.TestCase):
                                      "setup" if clock[0] < runner_at[0] + setup else "smoke")
                 current = int(argv[3]) == len(listed) - 1
                 return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [viewer] if current else listed[int(argv[3])]["jobs"]}))
-            if argv[-1] == "--agents":
+            if "--agents" in argv:
+                if missed[0]:
+                    missed[0] -= 1
+                    return mock.Mock(returncode=1, stdout="", stderr="")
                 if clock[0] >= up_until[0]:
+                    if "--unless-asleep" in argv:
+                        return mock.Mock(returncode=0, stdout='{"asleep": true}\n', stderr="")
                     self.unbudgeted.append(clock[0] // 60)
                 up_until[0] = clock[0] + self.IDLE
                 return mock.Mock(returncode=0, stdout="", stderr="")
@@ -1405,6 +1422,8 @@ class SleepingStagingTests(unittest.TestCase):
                     given = self.command(CHECK, "status", WAKE=inputs["wake"], GENERATION=inputs["generation"])
                     placement = {"placement": self.Blank(gate.outputs_of(given, run))}
                     begun, bound = clock[0], placement["placement"]["ready"] == "true"
+                    if bound and idle:
+                        up_until[0], idle = clock[0] + self.IDLE - idle, 0
                     # The agent reader joins as a viewer too.
                     viewers = [self.starts(CHECK, "smoke", placement, inputs), self.reads_agents(placement)]
                     if viewers[0]:
@@ -1415,6 +1434,9 @@ class SleepingStagingTests(unittest.TestCase):
                         clock[0] = max(clock[0], runner_at[0] + setup)
                     # A fleet the smoke has to wake serves it from other machines than the placement's.
                     asleep = clock[0] >= up_until[0]
+                    if asleep:
+                        viewers[0] = viewers[0] and self.may_join_asleep(placement)
+                        viewers[1] = viewers[1] and "stage-smoke.py --agents --unless-asleep" not in CHECK
                     if any(viewers) and asleep:
                         wakes.append(clock[0] // 60)
                         if not (viewers[0] and inputs["wake"]):
@@ -1468,6 +1490,45 @@ class SleepingStagingTests(unittest.TestCase):
         self.assertEqual((self.unbudgeted, len(wakes), failed), ([], 1, []))
         smoke = (WORKFLOWS / "fleet-viewer-smoke.yml").read_text().split("\n  ipv6:\n", 1)[1]
         self.assertIn(f"      - name: {release_gate.IPV6_SMOKE_STEP}\n", smoke)
+
+    def test_no_join_of_a_check_wakes_a_fleet_that_fell_asleep_after_its_placement_was_read(self):
+        # #2902: the last viewer left 9 minutes before the placement was read and keep-awake's first
+        # joins fail, so the fleet sleeps before one succeeds. Every later join of the check, which was
+        # not started to wake it, finds it asleep: keep-awake's own, both viewers' and the agent reader's.
+        # 12 failures last until keep-awake gives up, so only the viewers and the reader are left to look.
+        for unjoined in (2, 12):
+            with self.subTest(unjoined=unjoined):
+                verified, wakes, _, failed = self.play(runner=1092, idle=540, unjoined=unjoined, hours=3)
+                self.assertEqual((self.unbudgeted, failed), ([], []))
+                self.assertIsNotNone(verified)
+                # Each wake is a run's that was started for it, within the generation's bounds.
+                self.assertLessEqual(len(wakes), release_gate.WAKE_TRIES)
+
+    def test_keep_awake_stops_at_a_sleeping_fleet(self):
+        calls = []
+
+        def run(argv, **_):
+            if argv[:3] == ["gh", "run", "view"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [self.viewer("queued")]}))
+            calls.append(argv[-2:])
+            # However the line is spaced, and among the smoke's other lines.
+            return mock.Mock(returncode=0, stdout='["x"]\nnot json\n{"asleep":true}\n', stderr="")
+
+        with mock.patch.object(release_gate.time, "sleep", lambda s: self.fail("it goes on")), \
+                mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "1"}), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(release_gate.main(["keep-awake"], run=run), 0)
+        self.assertEqual(calls, [["--agents", "--unless-asleep"]])
+        self.assertIn("::warning::", said.getvalue())
+
+    def test_only_a_check_started_to_wake_the_fleet_sends_viewers_that_do(self):
+        placement = CHECK.split("\n  placement:\n", 1)[1].split("\n  awake:\n", 1)[0]
+        self.assertIn("      asleep: ${{ steps.gate.outputs.asleep }}\n", placement)
+        viewer = (WORKFLOWS / "fleet-viewer-smoke.yml").read_text()
+        # A deploy's and the daily smoke wake it: the input is true or, on the schedule, unset.
+        self.assertIn("      wakes:\n        type: boolean\n        default: true\n", viewer)
+        for job in viewer.split("\n  ipv4:\n", 1)[1].split("\n  report:\n", 1)[0].split("\n  ipv6:\n"):
+            self.assertIn("          WAKES: ${{ inputs.wakes }}\n", job)
+            self.assertRegex(job, r'unless=; \[ "\$WAKES" = false \] && unless=--unless-asleep\n +python3 .*stage-smoke\.py .*\$unless')
 
     def test_a_fleet_that_can_have_fallen_asleep_is_not_joined(self):
         # Only a run started for it wakes the fleet, within may_wake's bounds. Joins that fail for as
@@ -1523,7 +1584,7 @@ class SleepingStagingTests(unittest.TestCase):
         answers, clock = [], [0]
 
         def run(argv, **_):
-            answers.append(argv[-1] == "--agents")
+            answers.append("--agents" in argv)
             if answers.count(True) == 0 or answers.count(True) == 1 and answers[-1]:
                 return mock.Mock(returncode=1, stdout="", stderr="example detail")
             viewer = self.viewer("smoke" if answers.count(True) == 2 else "queued")
