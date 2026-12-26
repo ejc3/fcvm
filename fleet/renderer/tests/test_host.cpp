@@ -2094,15 +2094,15 @@ int main() {
   }
 
   {
-    // Every place that puts samples together says when they are of two kinds (denoise.h): the
-    // samples of a frame and of a hold, a checkerboard's fill, the frames before, and the motion
-    // a hold starts from.
+    // Every place that puts samples together joins the kinds they hit (denoise.h): the samples of
+    // a frame and of a hold, a checkerboard's fill, the frames before, and the motion a hold
+    // starts from.
     int n = 0;
     for (auto& l : source_lines("../src/render.cu"))
-      for (const char* w : {"else nrm = with_mixed(nrm, mixes(id,", "ga.w = with_mixed(ga.w, mixes(aux.y,", "with_mixed(nrm, mixed_bit(gk.w))",
-                            "hc_mixed = hc_mixed || mixed_bit(hg.w)", "mixes_pixel(cur_aux[eidx].y, g0.w, hg.w)"})
+      for (const char* w : {"    kinds |= seen(hh.id, hh.cloud);", "all_kinds(aux.y) | seen(hh.id, hh.cloud)", "kinds |= nk[k];",
+                            "hc_kinds |= all_kinds(a.y);", "kinds |= (int)hg.w;"})
         n += l.find(w) != std::string::npos;
-    CHECK(n == 5, "%d of the 5 places mark a pixel mixed from two kinds", n);
+    CHECK(n == 5, "%d of the 5 places join the kinds of their samples", n);
   }
 
   // The baked ground (relief.h): gullies' spurs, rock and trees stand above surface_h.

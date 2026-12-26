@@ -2601,6 +2601,11 @@ fn two_hosts(overrides: serde_json::Value) -> State {
     s
 }
 
+fn agent_gone(at: u64, host: &str) -> Event {
+    let host = host.to_string();
+    Event::AgentGone { at, host }
+}
+
 fn replaced_hosts(s: &State) -> Vec<&str> {
     s.fleet.replacing.keys().map(String::as_str).collect()
 }
@@ -2704,11 +2709,14 @@ fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
     s = join(s, 4000, "c", [5, 6]);
     assert!(s.fleet.hosts["a"].draining);
     assert!(!s.fleet.hosts["b"].draining);
+    assert_eq!(replaced_hosts(&s), ["a"], "b waits for a to go");
+    s = apply(s, &agent_gone(4500, "a"));
     assert_eq!(replaced_hosts(&s), ["a", "b"]);
     // c's GPU is gone too: the wake's replacements are spent, so c stays with its other GPU.
     s = apply(s, &first_gpu_out(5000, "c", true));
     s = apply(s, &expected(5100, &["c", "d"]));
-    s = join(s, 6000, "d", [7, 8]);
+    // d takes a's slots.
+    s = join(s, 6000, "d", [3, 4]);
     assert!(s.fleet.hosts["b"].draining);
     s = apply(s, &Event::Tick { at: 7000 });
     assert_eq!(replaced_hosts(&s), ["a", "b"]);
@@ -2738,10 +2746,10 @@ fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
     s = sleep(s, 8000);
     s = wake(s, 90_000);
     assert_eq!(replaced_hosts(&s), ["a", "b"]);
-    assert!(s.fleet.hosts["a"].draining && !s.fleet.hosts["c"].draining);
+    assert!(s.fleet.hosts["b"].draining && !s.fleet.hosts["c"].draining);
     // Once they have all gone the next wake counts from none.
     s = sleep(s, 100_000);
-    for host in ["a", "b", "c", "d"] {
+    for host in ["b", "c", "d"] {
         assert_eq!(replaced_hosts(&s), ["a", "b"], "{host} is still there");
         let host = host.to_string();
         s = apply(s, &Event::AgentGone { at: 180_000, host });
@@ -2749,6 +2757,7 @@ fn hosts_with_gone_gpus_are_replaced_one_at_a_time_and_two_per_wake() {
     assert!(replaced_hosts(&s).is_empty());
     s = wake(s, 190_000);
     s = join(s, 200_000, "e", [1, 2]);
+    s = apply(s, &expected(200_500, &["e"]));
     s = apply(s, &first_gpu_out(201_000, "e", true));
     assert_eq!(replaced_hosts(&s), ["e"]);
 }
@@ -3174,4 +3183,161 @@ fn the_wait_for_a_replacement_ends_with_the_host_that_has_more_working_gpus() {
     assert_eq!(steps(&s), [step("a", "late")]);
     assert_eq!(told_draining(&s), ["a"]);
     assert!(on_wall(&s, 5) && on_wall(&s, 6));
+}
+
+/// The wait runs out while the old host's agent restarts: neither host goes until the agent is
+/// back and has had time to report its GPUs. One that does not come back within the minute goes.
+#[test]
+fn the_wait_for_a_replacement_does_not_end_while_the_old_hosts_agent_restarts() {
+    let end = 4000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    let tick = |at| Event::Tick { at };
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = apply(s, &hello(4000, "c", 2));
+    s = apply(s, &agent_gone(end - 1000, "a"));
+    s = apply(s, &tick(end));
+    assert!(told_draining(&s).is_empty(), "c has no working GPU");
+
+    let mut back = apply(s.clone(), &hello(end + 5000, "a", 2));
+    back = apply(back, &tick(end + 6000));
+    assert!(told_draining(&back).is_empty(), "a has reported no GPU yet");
+    let gpu = |x: &&fleet_core::state::Slot| {
+        x.host.as_deref() == Some("a") && x.gpu.as_ref().is_some_and(|g| g.sbdf != "0000:01:00.0")
+    };
+    let a = back.fleet.slots.values().find(gpu).expect("a's other GPU");
+    let a = a.id.clone();
+    back = apply(back, &running(end + 7000, "a", &a));
+    back = apply(back, &tick(end + 70_000));
+    assert_eq!(told_draining(&back), ["c"], "a works and c does not");
+
+    s = apply(s, &tick(end + 58_000));
+    assert!(told_draining(&s).is_empty());
+    s = apply(s, &tick(end + 120_000));
+    assert_eq!(told_draining(&s), ["a"], "its agent did not come back");
+}
+
+/// The launcher starts nothing beside a host it does not keep (one started by hand), so that
+/// host is not replaced, and no host the launcher keeps is judged in its place.
+#[test]
+fn a_host_the_launcher_does_not_keep_is_not_replaced() {
+    let mut s = join(two_hosts(serde_json::json!({})), 1400, "m", [5, 6]);
+    s = apply(s, &slot_phase(1500, "b", "slot-1", "failed"));
+    for hosts in [None, Some(["a", "b"].map(String::from).to_vec())] {
+        s = apply(s, &Event::HostsExpected { at: 1900, hosts });
+        s = apply(s, &first_gpu_out(2000, "m", true));
+        assert!(replaced_hosts(&s).is_empty());
+    }
+    let end = 2000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    s = apply(s, &Event::Tick { at: end });
+    assert!(told_draining(&s).is_empty());
+    // One it does keep still is.
+    s = apply(s, &first_gpu_out(end + 1, "a", true));
+    assert_eq!(replaced_hosts(&s), ["a"]);
+}
+
+/// The launcher has the hosts it wants without the old one, all there before its GPU was lost:
+/// the old one drains once they serve, and none of them is ever the surplus.
+#[test]
+fn a_host_that_was_there_before_is_never_drained_as_the_surplus() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &hello(1400, "c", 2));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    let end = 3000 + fleet_core::apply::REPLACEMENT_WAIT_MS;
+    s = apply(s, &Event::Tick { at: end });
+    assert!(told_draining(&s).is_empty(), "{:?}", replacing_steps(&s));
+    s = apply(s, &running(end + 1, "c", "slot-5"));
+    assert_eq!(told_draining(&s), ["a"]);
+}
+
+/// A wake that begins before the last one's hosts have disconnected: the host that waited for
+/// its replacement then goes, and neither holds up another's nor counts as one of this wake's.
+#[test]
+fn a_wake_owes_nothing_to_a_host_that_went_with_the_last_one() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(serde_json::json!([
+        {"type": "viewer_left", "at": 3000, "viewer": "v1"},
+        {"type": "tick", "at": 73_000},
+        {"type": "viewer_joined", "at": 74_000, "viewer": "v1", "client": "192.0.2.70"},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert_ne!(s.fleet.power.state, "asleep");
+    assert_eq!(replaced_hosts(&s), ["a"], "it may outlive a short sleep");
+    for host in ["a", "b"] {
+        s = apply(s, &agent_gone(75_000, host));
+    }
+    s = join(s, 80_000, "d", [1, 2]);
+    s = join(s, 80_000, "e", [3, 4]);
+    s = apply(s, &expected(80_500, &["d", "e"]));
+    s = apply(s, &first_gpu_out(81_000, "d", true));
+    assert_eq!(replaced_hosts(&s), ["a"], "a's agent may only restart");
+    s = apply(s, &Event::Tick { at: 140_000 });
+    assert_eq!(replaced_hosts(&s), ["a", "d"], "d waits for a");
+    s = apply(s, &expected(142_000, &["e", "f"]));
+    s = join(s, 143_000, "f", [5, 6]);
+    assert_eq!(
+        told_draining(&s),
+        ["d"],
+        "d's own replacement is not followed"
+    );
+    s = apply(s, &agent_gone(144_000, "d"));
+    s = apply(s, &first_gpu_out(145_000, "e", true));
+    assert_eq!(
+        replaced_hosts(&s),
+        ["a", "d", "e"],
+        "the wake has two of its own"
+    );
+}
+
+/// A host that outlived a short sleep is still being replaced while its agent restarts: no
+/// second host is admitted beside it.
+#[test]
+fn an_agent_restart_after_a_short_sleep_admits_no_second_host() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(serde_json::json!([
+        {"type": "viewer_left", "at": 3000, "viewer": "v1"},
+        {"type": "tick", "at": 73_000},
+        {"type": "viewer_joined", "at": 74_000, "viewer": "v1", "client": "192.0.2.70"},
+    ])) {
+        s = apply(s, &e);
+    }
+    s = apply(s, &expected(74_500, &["b", "c"]));
+    s = apply(s, &agent_gone(75_000, "a"));
+    s = apply(s, &first_gpu_out(76_000, "b", true));
+    assert_eq!(replaced_hosts(&s), ["a"]);
+    s = apply(s, &hello(80_000, "a", 2));
+    s = apply(s, &Event::Tick { at: 140_000 });
+    assert_eq!(replaced_hosts(&s), ["a"]);
+}
+
+/// With GPUs gone on two hosts the second's replacement is launched only once the first host
+/// has gone, however long a claim holds it, so no more than one host runs beyond the awake ones.
+#[test]
+fn the_next_host_is_replaced_once_the_last_one_has_gone() {
+    let mut s = two_hosts(serde_json::json!({}));
+    s = apply(s, &first_gpu_out(2000, "a", true));
+    for e in events(
+        serde_json::json!([{"type": "intent", "at": 2500, "viewer": "v1",
+        "client": "192.0.2.70", "id": "c1", "name": "claim_gpu", "args": {}, "secret": "t"}]),
+    ) {
+        s = apply(s, &e);
+    }
+    let claim = s.fleet.slots[&4].claim.clone().expect("a's tile is lent");
+    s = apply(s, &first_gpu_out(2600, "b", true));
+    s = apply(s, &expected(3000, &["b", "c"]));
+    s = join(s, 4000, "c", [5, 6]);
+    assert!(s.fleet.hosts["a"].draining && told_draining(&s).is_empty());
+    assert_eq!(replaced_hosts(&s), ["a"], "a still runs for its claim");
+    let at = claim.expires_at + 1;
+    s = apply(s, &Event::Tick { at });
+    assert_eq!(
+        (told_draining(&s), replaced_hosts(&s)),
+        (vec!["a".into()], vec!["a"])
+    );
+    s = apply(s, &agent_gone(at + 1000, "a"));
+    assert_eq!(replaced_hosts(&s), ["a", "b"]);
 }
