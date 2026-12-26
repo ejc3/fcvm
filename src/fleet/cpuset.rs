@@ -537,7 +537,7 @@ pub(crate) mod tests {
     fn a_cores_threads_are_read_from_the_topology() {
         let root = tempfile::tempdir().unwrap();
         let topology = root.path().join("cpu3/topology");
-        std::fs::create_dir_all(&topology).unwrap();
+        crate::paths::ensure_dir(&topology).unwrap();
         std::fs::write(topology.join("thread_siblings_list"), "3,11\n").unwrap();
         assert_eq!(thread_siblings(root.path(), 3), Some(vec![3, 11]));
         assert_eq!(thread_siblings(root.path(), 4), None);
