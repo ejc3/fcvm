@@ -2286,6 +2286,56 @@ class PartialFrameTests(unittest.TestCase):
             self.assertEqual(connection.message(100.0), (1, b"{}"))
 
 
+class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
+    """--unless-asleep: the release check's joins read GET /power last before /live (#2902)."""
+
+    class Joined(Exception):
+        pass
+
+    def run_main(self, answer, **options):
+        """What main printed and returned, or Joined when it went on to /live."""
+        asked = []
+        def get(url, headers=None):
+            asked.append(url)
+            if not headers:
+                return 302, {"Location": "https://team.cloudflareaccess.com/login"}, b""
+            if url.endswith("/agent"):
+                return 403, {}, b""
+            return answer if url.endswith("/power") else (200, {}, b"{}")
+        env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+               "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+        with patch.dict(os.environ, env), patch.object(smoke, "get", get), patch.object(smoke, "post", _secure_explained), \
+                patch.object(smoke, "prove_viewer"), patch.object(smoke, "upgraded", side_effect=self.Joined), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = smoke.main(relaunch=False, **options)
+        self.assertEqual(asked[-1], "https://api.example.test/power")
+        return code, out.getvalue().splitlines()[-1]
+
+    def test_a_sleeping_fleet_is_not_joined(self):
+        for options in ({"agents": True}, {"modes": ("wall",)}):
+            self.assertEqual(self.run_main((200, {}, b'{"power": "asleep"}'), unless_asleep=True, **options),
+                             (0, '{"asleep": true}'))
+            # Without the option it joins, as a deploy's smoke does.
+            with self.assertRaises(self.Joined):
+                self.run_main((200, {}, b'{"power": "asleep"}'), **options)
+
+    def test_a_fleet_that_is_up_or_a_coordinator_without_the_read_is_joined(self):
+        for answer in ((200, {}, b'{"power": "awake"}'), (200, {}, b'{"power": "waking"}'), (404, {}, b"")):
+            with self.assertRaises(self.Joined):
+                self.run_main(answer, agents=True, unless_asleep=True)
+
+    def test_an_answer_that_says_nothing_fails_and_joins_nothing(self):
+        for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b"")):
+            with self.assertRaisesRegex(AssertionError, "did not say whether the fleet sleeps"):
+                self.run_main(answer, agents=True, unless_asleep=True)
+
+    def test_the_option_goes_with_a_check_that_joins(self):
+        self.assertTrue(smoke.arguments(["--agents", "--unless-asleep"])["unless_asleep"])
+        self.assertFalse(smoke.arguments(["--modes", "wall"])["unless_asleep"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            smoke.arguments(["--relaunch", "--unless-asleep"])
+
+
 class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
     """main posts to /explained on staging and never on prod, whose page is public: the Access id
     and secret go only to the staging origin."""

@@ -1354,6 +1354,10 @@ restores what it can and releases what was bound to the old process:
   applications an `/agent` token must be for (above). The team domain needs at least one of
   the two.
 - `GET /healthz` answers `ok`.
+- `GET /power` answers `{"power": "asleep"}`, `"waking"` or `"awake"` (`null` before the
+  coordinator has a state), never cached. It is not a viewer: it wakes nothing and counts as no
+  arrival. The release check reads it before each join, so that it does not wake a fleet that
+  fell asleep (`stage-smoke.py --unless-asleep`).
 - `/live` refuses a cross-origin browser with `403`: a request whose `Origin` is neither
   the coordinator's own (`Origin` naming the request's `Host`) nor one given with
   `--allowed-origin`. A request without `Origin` (not a browser) is served.
