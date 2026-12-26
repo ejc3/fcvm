@@ -2283,8 +2283,18 @@ esac
 }
 
 /// Network benchmark script using iperf3
-/// Tests egress/ingress throughput at various block sizes and parallelism
+/// Tests egress/ingress throughput at various block sizes and parallelism.
+/// Each transfer lasts `FCVM_NET_BENCH_SECS` seconds, 2 by default: the tests gate on
+/// connectivity, and PERFORMANCE.md's measurement runs set 10.
 fn network_script(server_ip: &str, port: u16) -> String {
+    let secs: u32 = match std::env::var("FCVM_NET_BENCH_SECS") {
+        Ok(v) => v
+            .parse()
+            .ok()
+            .filter(|s| (1..=30).contains(s))
+            .expect("FCVM_NET_BENCH_SECS must be 1 to 30 seconds"),
+        Err(_) => 2,
+    };
     format!(
         r#"#!/bin/bash
 set -e
@@ -2318,7 +2328,8 @@ echo "Server reachable"
 # performance survey (run the manual benchmark test for that).
 BLOCK_SIZES="1M"
 PARALLEL="1 4"
-DURATION=2
+DURATION={secs}
+echo "Transfer length: ${{DURATION}} s"
 
 echo ""
 echo "--- Egress Throughput (VM -> Host) ---"

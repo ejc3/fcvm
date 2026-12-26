@@ -4,10 +4,14 @@ This document covers performance characteristics, benchmarks, and tuning for fcv
 
 ## Test Environment
 
-The FUSE, nested virtualization, clone, memory and disk numbers come from one session on
-one AWS c8gd.metal-24xl (bare-metal ARM64) with nothing else running, at commit
-`23959310f`. The clock offset section names its own host. The readings are in
+The FUSE, nested disk and filesystem, clone timing and disk snapshot numbers come from one session on one AWS
+c8gd.metal-24xl (bare-metal ARM64) with nothing else running, at commit `23959310f`; its
+readings are in
 [ejc3/fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records/tree/e71f295d01d7abd7f62582f32d053d8e913af895/bench/performance/results/performance-20261226).
+The nested network table and the clone memory section come from a second session: the same
+instance type and host kernel, one boot, fcvm `6f36db822` plus the commit that adds
+`FCVM_NET_BENCH_SECS`, which sets the iperf3 transfer length. Their [readings and driver scripts](https://github.com/ejc3/fcvm-bench-records/tree/3b1e512378408d00a1fd5ba37e3013de8a6e0645/bench/performance/results/performance-20261226-memory-network) are in the same repository. The clock
+offset section names its own host.
 
 | Component | Specification |
 |-----------|--------------|
@@ -154,15 +158,17 @@ FUSE client, then the host's server and btrfs.
 
 ### Network Performance (iperf3)
 
-`test_nested_l2_network_fuse`: `iperf3` between each VM and the host, 1 MiB blocks, one 2-second run
-each:
+`test_nested_l2_network_fuse`: `iperf3` between each VM and the host, 1 MiB blocks, 10-second
+transfers, median and range (minimum to maximum) of 7 runs of the test, after one unmeasured run that
+built the image cache and the pre-start snapshot. Each run starts a new L1, restored from that
+snapshot, and cold-boots L2. L1/L2 is the ratio of the medians.
 
-| Direction | Streams | L1 | L2 | L1/L2 |
-|-----------|---------|----|----|-------|
-| **Egress** (VM→Host) | 1 | 63.8 Gbps | 25.0 Gbps | 2.6× |
-| | 4 | 76.2 Gbps | 26.0 Gbps | 2.9× |
-| **Ingress** (Host→VM) | 1 | 67.2 Gbps | 24.7 Gbps | 2.7× |
-| | 4 | 62.5 Gbps | 15.0 Gbps | 4.2× |
+| Direction | Streams | L1 (Gbit/s) | L2 (Gbit/s) | L1/L2 |
+|-----------|---------|-----------|-----------|-------|
+| **Egress** (VM→Host) | 1 | 68.0 (64.4 to 70.8) | 15.9 (9.5 to 19.3) | 4.3× |
+| | 4 | 74.4 (71.7 to 78.2) | 26.6 (23.0 to 29.2) | 2.8× |
+| **Ingress** (Host→VM) | 1 | 62.9 (61.4 to 65.9) | 13.7 (12.7 to 15.3) | 4.6× |
+| | 4 | 64.6 (56.7 to 65.9) | 15.1 (14.5 to 15.3) | 4.3× |
 
 ### Optimizing L2 Workloads
 
@@ -295,25 +301,42 @@ guest's step, from the ACK's phases) was 0.58 ms median. The integration test
 ### Memory Shared Between Clones
 
 How much memory clones of one snapshot share depends on the restore backend
-([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). One run per backend: four
-idle clones of one nginx:alpine snapshot (1 vCPU, 1024 MiB), 10 s after all were healthy,
-summed over every process of each clone (fcvm, Firecracker, the namespace holder and
-pasta) from `/proc/<pid>/smaps_rollup`. `Private_Dirty` is memory only that clone holds. PSS
-splits each shared page between the processes that map it. The shared memory figure is the
-host's `Shmem` above the 1.9 MiB it held in the other two runs:
+([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). Four idle clones of one
+nginx:alpine snapshot (1 vCPU, 1024 MiB), read 10 s after all were healthy, summed over every
+process of each clone (fcvm, Firecracker, the namespace holder and pasta) from
+`/proc/<pid>/smaps_rollup`. Each of 7 runs took a fresh snapshot of a cold-booted VM and
+measured the three backends from it; the figures are medians with ranges (minimum to maximum). `Private_Dirty` is
+memory only that clone holds (the mean of the four). PSS splits each shared page between the
+processes that map it. Memory that cannot be reclaimed without swap is the `Private_Dirty` of the
+clones and the serve process (8.3 MiB in copy mode, 5.0 MiB in minor mode), plus, in minor mode, the
+rise in `Shmem` in `/proc/meminfo` from before the serve process started. Each figure is its own
+median, so products and sums of the cells can differ by a MiB or so. File's PSS includes the
+reclaimable page cache its clones map, so compare backends on that column.
 
 | Backend | `Private_Dirty` per clone | PSS, all four clones | Cannot be reclaimed without swap | Behind the clones |
 |---------|------|------|------|------|
-| **File** (`snapshot run --snapshot`) | 44 MiB | 290 MiB | 176 MiB | page cache of the memory file |
-| **UFFD copy** (the default for `snapshot serve`) | 161 MiB | 668 MiB | 654 MiB | 255 MiB PSS in the serve process, nearly all clean page cache |
-| **UFFD minor** (`--uffd-mode minor`) | 44 MiB | 309 MiB | 570 MiB | 391 MiB of shared memory, part of it also in the PSS column; 7.6 MiB PSS in the serve process |
+| **File** (`snapshot run --snapshot`) | 49 MiB (44 to 49) | 387 MiB (375 to 394) | 195 MiB (177 to 196) | page cache of the memory file |
+| **UFFD copy** (the default for `snapshot serve`) | 84 MiB (83 to 88) | 358 MiB (355 to 376) | 344 MiB (341 to 362) | 267 MiB (262 to 272) PSS in the serve process, nearly all clean page cache |
+| **UFFD minor** (`--uffd-mode minor`) | 44 MiB (38 to 46) | 239 MiB (219 to 249) | 570 MiB (546 to 580) | 390 MiB (386 to 391) of shared memory, part of it also in the PSS column; 8.3 MiB (8.2 to 8.4) PSS in the serve process |
 
 - **File backend**: clean pages stay in the page cache, one reclaimable copy for all
-  clones; only pages a clone writes are its own.
+  clones. A clone's own pages are the ones it writes and the ones Firecracker populates for it
+  from the snapshot's recorded write set.
 - **UFFD copy mode**: every page a clone faults is a private copy in that clone. With
   working-set replay on (the default, as here), so is every page of the recorded set.
 - **UFFD minor mode**: clean pages map one shared, sealed memfd; a page a clone writes
   becomes its own.
+
+Replaying the recorded working set (the pages earlier clones touched, copied into a new clone
+ahead of its faults) added 20 MiB per clone here. In the table above each copy serve started with
+the set `snapshot create` had recorded, 15,260 to 16,214 pages (60 to 63 MiB). Then the same seven
+snapshots were served again with replay on and with `--uffd-prefetch off`, four clones each. The
+set had grown by then: the first table's clones recorded into it.
+
+| Copy-mode `snapshot serve` | Recorded set loaded at server start | `Private_Dirty` per clone |
+|---|---|---|
+| replay on (the default) | 17,855 to 18,695 pages (70 to 73 MiB) | 84 MiB (83 to 89) |
+| `--uffd-prefetch off` | none | 64 MiB (61 to 70) |
 
 ### btrfs CoW Disk Snapshots
 
@@ -371,7 +394,8 @@ fcvm setup --kernel-profile nested --build-kernels
 
 # Run L2 test with benchmarks (ignored by default)
 make test-root FILTER="--run-ignored all -E 'test(=test_nested_l2_with_benchmarks)'" STREAM=1
-make test-root FILTER=nested_l2_network_fuse STREAM=1
+# the published table: one unmeasured run, then 7
+FCVM_NET_BENCH_SECS=10 make test-root FILTER=nested_l2_network_fuse STREAM=1
 ```
 
 ### 3. Clone Benchmarks
@@ -385,8 +409,9 @@ make bench-start-rate-run PREP=/mnt/fcvm-btrfs/sr/prep/prep.json \
 make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
 ```
 
-The memory table is four `fcvm snapshot run` clones of one snapshot, read once per mode. The
-disk table times the three commands it names.
+The memory tables measure four `fcvm snapshot run` clones per backend (served by `fcvm snapshot
+serve` for the two UFFD modes), driven by the scripts linked under
+[Test Environment](#test-environment). The disk table times the three commands it names.
 
 ### 4. FUSE Latency Tracing
 
