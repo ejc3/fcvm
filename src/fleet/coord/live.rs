@@ -1,4 +1,5 @@
-//! The browser side: `GET /live` (WebSocket), `GET /poster.jpg`, `GET /healthz` and `GET /version`.
+//! The browser side: `GET /live` (WebSocket), `GET /poster.jpg`, `GET /healthz`, `GET /version`
+//! and `GET /power`.
 //!
 //! Each socket has a reader (intents, pings, verification) and a writer. The writer sends
 //! the viewer's id, the current snapshot on connect and the latest one whenever the
@@ -206,6 +207,7 @@ pub fn router(handle: Handle, cfg: LiveConfig) -> Router {
         )
         .route("/healthz", get(|| async { "ok" }))
         .route("/version", get(version))
+        .route("/power", get(power))
         .with_state(App {
             handle,
             cfg: Arc::new(cfg),
@@ -250,6 +252,17 @@ pub async fn serve(
 /// `{"commit": "<40 hex>"}`, or `null` for a coordinator built without one.
 async fn version(State(app): State<App>) -> Response {
     axum::Json(serde_json::json!({ "commit": app.cfg.commit })).into_response()
+}
+
+/// `{"power": "asleep" | "waking" | "awake"}`, or `null` before there is a state. It joins
+/// nothing, so a reader learns that the fleet is asleep without waking it, as `/live` would.
+async fn power(State(app): State<App>) -> Response {
+    let power = app.handle.snapshot.borrow().power().clone();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(serde_json::json!({ "power": power })),
+    )
+        .into_response()
 }
 
 /// The latest converged still of the whole image. Cached briefly: it changes at most once

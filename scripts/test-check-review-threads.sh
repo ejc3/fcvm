@@ -2493,5 +2493,34 @@ run_case "the review-limit notice with a Verify block from a human is claimable"
   "$(wrap9 "$(cmt helpful-human User 2026-01-01T00:00:00Z "$CR_VERIFY" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
 
 echo
+echo "== finding 57: CodeRabbit's Verify fold, Merge Risk badge and security architecture review =="
+# The notice CodeRabbit posted on #3037 and the summary comment it posted on #3030
+# (2026-12-26), read from tests/fixtures/review-gate with their ids replaced. The notice holds
+# its Verify block in a fold. The summary comment holds that fold too, a badge link in place of
+# the Merge Risk summary line, and a security architecture review ending in a count of risks.
+CR_FOLD=$(jq -Rs --arg from "$LIMIT_HEAD" --arg to "$HEAD40" 'gsub($from; $to)' < "$FIXDIR/cr-review-limit-notice-verify-fold.md")
+CR_ARCH=$(jq -Rs --arg from "$UT_HEAD" --arg to "$HEAD40" 'gsub($from; $to)' < "$FIXDIR/cr-clean-walkthrough-architecture.md")
+fold_edit() { jq -c "$1" <<<"$CR_FOLD"; }
+arch_edit() { jq -c "$1" <<<"$CR_ARCH"; }
+run_case "the review-limit notice with a Verify fold needs no disposition" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_FOLD" 2026-01-02T01:00:00Z)")" 0 "CLEAR"
+run_case "the review-limit notice with a finding in its Verify fold is claimable" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(fold_edit 'sub("<!-- verify-organization-approval -->"; "P1: this drops the last row")')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+run_case "the walkthrough with a clean architecture review needs no disposition and covers its head" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_ARCH" 2026-01-02T01:00:00Z)]")" 0 "HEAD COVERED" "CLEAR"
+run_case "the walkthrough whose architecture review counts a risk is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("new=0 open=0 worst=none"; "new=1 open=1 worst=high")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+run_case "the walkthrough with a second architecture review is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("<!-- architecture_review_start -->"; "<!-- architecture_review_start -->\nP1: this drops the last row\n<!-- architecture_review_end -->\n<!-- architecture_review_start -->")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+run_case "the walkthrough with a second count of architecture risks is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("<!-- architecture_review_start -->"; "<!-- architecture_review_start -->\n<!-- security_architecture_risks new=1 open=1 worst=high partial=0 -->")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+run_case "the walkthrough whose architecture title is inside the review is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("<!-- architecture_review_start -->"; "") | sub("<summary><strong>Security architecture risk:"; "<!-- architecture_review_start -->\n<summary><strong>Security architecture risk:")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+run_case "the walkthrough whose architecture risk is not Minimal is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("</picture> Minimal</strong>"; "</picture> High</strong>")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+run_case "the walkthrough whose Merge Risk badge is not Minimal is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("Minimal merge risk · Level 1 of 5"; "High merge risk · Level 4 of 5")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
+
+echo
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]
