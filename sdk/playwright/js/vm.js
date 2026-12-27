@@ -12,8 +12,8 @@ const GUEST = fs.readFileSync(path.join(__dirname, 'guest.js'), 'utf8');
 const PORTS = { browser: 61900, control: 61901 };
 // Where a rootless VM reaches the host's loopback.
 const HOST = '10.0.2.2';
-// In the VM, as guest.js has it.
-const TOKEN_FILE = '/opt/fcvm/token';
+// Gives the VM what guest.js waits for.
+const CONFIGURE = 'umask 077; cd /opt/fcvm && printf %s "$FCVM_PLAYWRIGHT" > config.new && mv config.new config';
 const PREPARE_MS = 10 * 60 * 1000;
 
 const fcvm = () => process.env.FCVM_BIN || 'fcvm';
@@ -46,17 +46,18 @@ function start(args) {
     child.stdin.end();
     return ended;
   };
-  const vm = { child, ended, gone: false, stop };
-  ended.then(() => { vm.gone = true; });
+  const over = new AbortController();
+  const vm = { child, ended, gone: false, over: over.signal, stop };
+  ended.then(() => { vm.gone = true; over.abort(); });
   // The VM alone does not keep this process from ending.
   handles.forEach((handle) => handle.unref());
   return vm;
 }
 
-function run(args, umask) {
+function run(args, { umask, env } = {}) {
   return new Promise((resolve, reject) => {
     const command = umask ? ['sh', '-c', `umask ${umask}; exec "$@"`, 'sh', fcvm(), ...args] : [fcvm(), ...args];
-    const child = spawn(command[0], command.slice(1), { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command[0], command.slice(1), { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
     let out = '';
     let said = '';
     child.stdout.on('data', (text) => { out += text; });
@@ -86,26 +87,28 @@ async function freePorts(count) {
   return ports;
 }
 
-const get = (port, where) => new Promise((resolve, reject) => {
-  http.get({ port, host: '127.0.0.1', path: where, agent: false }, (answer) => {
+const get = (port, where, signal) => new Promise((resolve, reject) => {
+  http.get({ port, host: '127.0.0.1', path: where, agent: false, signal }, (answer) => {
     let text = '';
     answer.on('data', (part) => { text += part; });
     answer.on('end', () => (answer.statusCode === 200 ? resolve(text)
-      : reject(Object.assign(new Error(`the VM answered ${answer.statusCode}: ${text}`), { answered: true }))));
+      : reject(Object.assign(new Error(`the VM answered ${answer.statusCode}: ${text}`), { answered: answer.statusCode !== 503 }))));
     answer.on('error', reject);
   }).on('error', reject);
 });
 
-// Ask until the VM answers. Fails when the VM ends or the time is up.
+// Ask until the VM answers; 503 is not yet. Fails when the VM ends or the time is up.
 async function answer(vm, port, where, ms) {
   const deadline = Date.now() + ms;
   for (;;) {
     if (vm.gone) throw new Error(`the VM did not start: ${await vm.ended}`);
     try {
-      return await get(port, where);
+      const left = AbortSignal.timeout(Math.max(1, Math.min(deadline - Date.now(), 0x7fffffff)));
+      return await get(port, where, AbortSignal.any([left, vm.over]));
     } catch (error) {
       if (error.answered) throw error;
-      if (Date.now() > deadline) throw Object.assign(new Error(`the VM did not answer in ${ms} ms`), { late: true });
+      if (vm.gone) continue;
+      if (Date.now() >= deadline) throw Object.assign(new Error(`the VM did not answer in ${ms} ms`), { late: true });
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
   }
@@ -132,33 +135,31 @@ const read = (file) => {
 
 // Boot a VM with the browser and keep its snapshot. Under the snapshot's lock, see `prepared`.
 async function prepare(wanted) {
+  const token = crypto.randomBytes(16).toString('hex');
   const ports = await freePorts(2);
-  const config = { browser: wanted.browser, options: wanted.options, ports: PORTS, host: HOST };
+  const config = { browser: wanted.browser, options: wanted.options, ports: PORTS, host: HOST, token };
   const name = `${wanted.tag}-prepare-${process.pid}`;
   const install = `npm install --silent --no-save --prefix /opt/fcvm playwright-core@${wanted.version}`;
   const vm = start(['podman', 'run', '--name', name, '--rootless-stack', 'tun', '--no-snapshot',
     '--cpu', String(wanted.cpu), '--mem', String(wanted.memory), '--host-loopback-ports', '',
-    '--publish', publish(ports), '--env', `FCVM_PLAYWRIGHT=${JSON.stringify(config)}`,
+    '--publish', publish(ports),
     '--health-check', `http://localhost:${PORTS.control}/ready`,
     wanted.image, 'sh', '-c', `${install} && exec node -e "$0"`, wanted.guest]);
-  let token;
   try {
+    await answer(vm, ports[1], '/up', PREPARE_MS);
+    // Every user of this host can read a command's arguments, and the options may have a password.
+    await run(['exec', '--name', name, '--env', 'FCVM_PLAYWRIGHT', '--', 'sh', '-c', CONFIGURE],
+      { env: { FCVM_PLAYWRIGHT: JSON.stringify(config) } });
     await answer(vm, ports[1], '/ready', PREPARE_MS);
-    const vms = JSON.parse(await run(['ls', '--json']));
-    const pid = vms.find((other) => other.name === name)?.pid;
-    if (!pid) throw new Error(`fcvm ls does not have ${name}`);
-    // The VM made it. Every user of this host can read a command's arguments.
-    token = (await run(['exec', '--pid', String(pid), '--', 'cat', TOKEN_FILE])).trim();
-    if (!/^[0-9a-f]{32}$/.test(token)) throw new Error('the VM has no token');
     // The memory image has the token in it, and whatever the browser had.
-    await run(['snapshot', 'create', '--pid', String(pid), '--tag', wanted.tag], '077');
+    await run(['snapshot', 'create', name, '--tag', wanted.tag], { umask: '077' });
+    // The token lets whoever has it drive the browser.
+    const partial = `${wanted.file}.${process.pid}`;
+    fs.writeFileSync(partial, JSON.stringify({ tag: wanted.tag, token }), { mode: 0o600 });
+    fs.renameSync(partial, wanted.file);
   } finally {
     await vm.stop();
   }
-  // The token lets whoever has it drive the browser.
-  const partial = `${wanted.file}.${process.pid}`;
-  fs.writeFileSync(partial, JSON.stringify({ tag: wanted.tag, token }), { mode: 0o600 });
-  fs.renameSync(partial, wanted.file);
 }
 
 // The snapshot for `wanted`, made now if there is none, or only the one with the token `stale`. One
@@ -213,4 +214,4 @@ async function restore(wanted, { localhost = [], timeout = 30000 } = {}) {
 // Make the snapshot, also if there is one.
 const renew = (wanted) => prepared(wanted, read(wanted.file)?.token);
 
-module.exports = { describe, renew, restore };
+module.exports = { PORTS, answer, describe, renew, restore };

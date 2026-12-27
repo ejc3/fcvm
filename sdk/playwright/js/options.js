@@ -1,6 +1,6 @@
 'use strict';
 // What `launch` is given, as a snapshot to restore and what is this one VM's.
-const { describe } = require('./vm');
+const { PORTS, describe } = require('./vm');
 
 // What `launch` takes and a browser in a VM has no use for, or cannot do.
 const IGNORED = ['handleSIGINT', 'handleSIGTERM', 'handleSIGHUP'];
@@ -11,6 +11,7 @@ function ports(named = process.env.FCVM_PLAYWRIGHT_LOCALHOST || []) {
   const all = (Array.isArray(named) ? named : String(named).split(',')).map(Number);
   for (const port of all) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`fcvm-playwright: \`localhost\` takes ports, not ${port}`);
+    if (Object.values(PORTS).includes(port)) throw new Error(`fcvm-playwright: the VM itself uses port ${port}. Use another on this host`);
   }
   return [...new Set(all)];
 }

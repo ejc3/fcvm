@@ -145,8 +145,9 @@ describe('the end', GUARD, () => {
     assert.deepEqual(vms(name), []);
   });
 
-  test('no other user of this host gets at the token', async () => {
-    const given = { args: ['--disable-extensions'] };
+  test('no other user of this host gets at the token or the options', async () => {
+    const password = 'example-password';
+    const given = { proxy: { server: 'http://127.0.0.1:9', username: 'example', password } };
     const making = fcvm.prepare('chromium', given);
     let done = false;
     making.finally(() => { done = true; }).catch(() => {});
@@ -155,6 +156,7 @@ describe('the end', GUARD, () => {
       for (const pid of fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
         let line = '';
         try { line = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { /* it ended */ }
+        assert.ok(!line.includes(password), 'a password among the arguments');
         if (!line.includes('playwright-chromium') || !line.includes('-prepare-')) continue;
         watched += 1;
         assert.doesNotMatch(line, /"token"/);
@@ -179,6 +181,29 @@ describe('the end', GUARD, () => {
     const browser = await fcvm.chromium.launch(options);
     assert.equal(browser.isConnected(), true);
     await browser.close();
+  });
+
+  test('a VM that takes a connection and says nothing is given up', async () => {
+    const { answer } = require('../vm');
+    const mute = require('node:net').createServer(() => {}).listen(0, '127.0.0.1');
+    await once(mute, 'listening');
+    const guard = new Promise((resolve) => { setTimeout(resolve, 5000, 'still waiting'); });
+    const alive = { gone: false, over: new AbortController().signal };
+    const given = answer(alive, mute.address().port, '/', 200).catch((error) => error.message);
+    assert.match(await Promise.race([given, guard]), /did not answer in 200 ms/);
+    // One that ends meanwhile is not waited for either.
+    const ends = new AbortController();
+    const vm = { gone: false, over: ends.signal, ended: Promise.resolve('it fell over') };
+    setTimeout(() => { vm.gone = true; ends.abort(); }, 100);
+    const said = answer(vm, mute.address().port, '/', 60000).catch((error) => error.message);
+    assert.match(await Promise.race([said, guard]), /it fell over/);
+    mute.close();
+  });
+
+  test('a port that the VM uses itself is refused', async () => {
+    for (const port of [61900, 61901]) {
+      await assert.rejects(fcvm.chromium.launch({ fcvm: { localhost: [port] } }), /uses port/);
+    }
   });
 
   test('what a VM cannot do is refused', async () => {

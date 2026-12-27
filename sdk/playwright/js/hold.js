@@ -1,19 +1,31 @@
 'use strict';
-// For the Python package: a VM for one `launch`, until stdin ends. Says where its browser is.
+// For the Python package: a VM for one `launch`, until stdin ends. Its first line is what to launch,
+// which may have a password. Says where the browser is.
+const readline = require('readline');
 const { split } = require('./options');
 const { renew, restore } = require('./vm');
 
-const { version, browser, options, prepare } = JSON.parse(process.argv[2]);
-(async () => {
+let vm;
+let ended = false;
+async function hold(line) {
+  const { version, browser, options, prepare } = JSON.parse(line);
   const { wanted, localhost, connect } = split(version, browser, options);
   if (prepare) {
     await renew(wanted);
     return console.log('{}');
   }
-  const vm = await restore(wanted, { localhost, timeout: connect.timeout || 0x7fffffff });
+  vm = await restore(wanted, { localhost, timeout: connect.timeout || 0x7fffffff });
+  if (ended) return vm.stop();
   console.log(JSON.stringify({ endpoint: vm.endpoint, connect }));
-  process.stdin.resume().on('end', () => vm.stop());
-})().catch((error) => {
-  console.log(JSON.stringify({ error: String(error.message || error) }));
-  process.exitCode = 1;
-});
+}
+
+readline.createInterface({ input: process.stdin })
+  .once('line', (line) => hold(line).catch((error) => {
+    console.log(JSON.stringify({ error: String(error.message || error) }));
+    process.exitCode = 1;
+    process.stdin.destroy();
+  }))
+  .on('close', () => {
+    ended = true;
+    vm?.stop();
+  });

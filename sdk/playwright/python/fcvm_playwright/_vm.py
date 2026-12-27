@@ -35,8 +35,11 @@ class Vm:
         ask = {"version": version, "browser": browser, "options": given, "prepare": prepare}
         node = compute_driver_executable()[0]
         self._process = subprocess.Popen(
-            [node, str(_hold_js()), json.dumps(ask)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [node, str(_hold_js())], stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
+        # Not an argument, which every user of this host can read.
+        self._process.stdin.write(json.dumps(ask).encode() + b"\n")
+        self._process.stdin.flush()
         said = self._process.stdout.readline()
         answer = json.loads(said) if said else {"error": "the process that starts the VM ended"}
         if "error" in answer:
@@ -46,9 +49,13 @@ class Vm:
         connect = answer.get("connect", {})
         self.connect = {"timeout": connect.get("timeout"), "slow_mo": connect.get("slowMo")}
 
-    def stop(self):
+    def end(self):
+        """Ends the VM and does not wait for that."""
         if not self._process.stdin.closed:
             self._process.stdin.close()
+
+    def stop(self):
+        self.end()
         self._process.wait()
         self._process.stdout.close()
 

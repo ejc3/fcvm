@@ -8,7 +8,7 @@ from playwright.async_api import *  # noqa: F401,F403
 from ._vm import Vm, refuse
 
 
-def _in_vm(browser_type):
+def _in_vm(browser_type, vms):
     async def launch(**options):
         vm = await asyncio.to_thread(Vm, browser_type.name, options)
         try:
@@ -16,12 +16,15 @@ def _in_vm(browser_type):
         except BaseException:
             await asyncio.to_thread(vm.stop)
             raise
+        vms.add(vm)
+        browser.on("disconnected", lambda _: vm.end())
         close = browser.close
 
         async def close_both(**given):
             try:
                 await close(**given)
             finally:
+                vms.discard(vm)
                 await asyncio.to_thread(vm.stop)
 
         browser.close = close_both
@@ -35,9 +38,21 @@ def _in_vm(browser_type):
 
 
 def use_vms(playwright):
-    """Make `playwright.chromium.launch()` and its siblings start VMs. Returns `playwright`."""
+    """Make `playwright.chromium.launch()` and its siblings start VMs. They end with it at the latest.
+    Returns `playwright`."""
+    vms = set()
     for browser_type in (playwright.chromium, playwright.firefox, playwright.webkit):
-        _in_vm(browser_type)
+        _in_vm(browser_type, vms)
+    stop = playwright.stop
+
+    async def stop_all():
+        try:
+            await stop()
+        finally:
+            for vm in list(vms):
+                await asyncio.to_thread(vm.stop)
+
+    playwright.stop = stop_all
     return playwright
 
 
@@ -46,10 +61,11 @@ class _Manager:
         self._manager = _api.async_playwright()
 
     async def __aenter__(self):
-        return use_vms(await self._manager.__aenter__())
+        self._playwright = use_vms(await self._manager.__aenter__())
+        return self._playwright
 
     async def __aexit__(self, *error):
-        return await self._manager.__aexit__(*error)
+        await self._playwright.stop()
 
     start = __aenter__
 

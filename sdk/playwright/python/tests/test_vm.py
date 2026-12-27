@@ -94,3 +94,48 @@ def test_what_a_vm_cannot_do_is_refused():
             p.chromium.launch(executable_path="/bin/true")
         with pytest.raises(Error, match="not supported"):
             p.chromium.launch_persistent_context("/tmp/x")
+
+
+def gone(names, timeout=30):
+    """Waits for the processes of these VMs."""
+    listed = subprocess.run([os.environ.get("FCVM_BIN", "fcvm"), "ls", "--json"], capture_output=True, check=True)
+    pids = [vm["pid"] for vm in json.loads(listed.stdout) if vm["name"] in names]
+    if pids:
+        subprocess.run(["tail", *[f"--pid={pid}" for pid in pids], "-f", "/dev/null"], timeout=timeout, check=True)
+
+
+def test_vms_end_with_playwright():
+    before = vms()
+    with sync_playwright() as p:
+        left = p.chromium.launch()
+        mine = vms() - before
+        assert mine
+    gone(mine)
+    p = sync_playwright().start()
+    left = p.chromium.launch()
+    mine = vms() - before
+    p.stop()
+    gone(mine)
+
+    async def run():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch()
+            return browser, vms() - before
+
+    left, mine = asyncio.run(run())
+    assert mine
+    gone(mine)
+    assert left is not None
+
+
+def test_options_are_not_among_the_arguments():
+    proxy = {"server": "http://127.0.0.1:9", "username": "example", "password": "example-password"}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(proxy=proxy)
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{name}/cmdline", "rb") as line:
+                    assert b"example-password" not in line.read()
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        browser.close()
