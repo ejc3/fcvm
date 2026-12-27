@@ -2774,7 +2774,10 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
 
 - *Order.* First the chunk that a processor or a disk request of the VM waits for, else the next in
   the object. A starting VM therefore finds most of what it touches there already, and what the
-  recording missed jumps the queue.
+  recording missed jumps the queue. When the fetch is for a VM, nothing after the front is asked for
+  until the front is here: on a 300 Gbit/s host with 512 connections the rest took so much of the
+  network and of the processors that the front came 3 times later. The threads that fetch also have a
+  lower priority than those that start and run the VM.
 - *Slow answers.* A store answers a few requests in a thousand many times slower than the rest. A
   chunk that the VM waits for, or one of the last, is asked for again on another connection after
   150 ms, and the first answer counts.

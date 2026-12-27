@@ -132,20 +132,21 @@ impl Fetched {
     }
 }
 
-/// Begin to fetch the snapshot that `from` has the URLs of, and install it.
-pub(crate) async fn fetch(from: &Path, connections: usize) -> Result<Fetched> {
+/// Begin to fetch the snapshot that `from` has the URLs of, and install it. With `starts_vm` what a
+/// starting VM uses comes before the rest.
+pub(crate) async fn fetch(from: &Path, connections: usize, starts_vm: bool) -> Result<Fetched> {
     // What a killed command left has this snapshot's name.
     crate::reclaim::reclaim_abandoned().await;
     let work = Work::new("fetch")?;
-    match fetch_in(&work, from, connections).await {
+    match fetch_in(&work, from, connections, starts_vm).await {
         Ok(fetch) => Ok(Fetched { work, fetch }),
         Err(error) => work.end(Err(error)).await,
     }
 }
 
-async fn fetch_in(work: &Work, from: &Path, connections: usize) -> Result<Fetch> {
+async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool) -> Result<Fetch> {
     let (from, dir) = (from.to_path_buf(), work.path.clone());
-    let begin = move || Fetch::begin(&from, connections, &dir);
+    let begin = move || Fetch::begin(&from, connections, starts_vm, &dir);
     let fetch = tokio::task::spawn_blocking(begin).await??;
     let generation = Uuid::new_v4();
     work.owner.record(Resource::FetchedSnapshot {

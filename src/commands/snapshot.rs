@@ -1601,7 +1601,7 @@ async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()>
         let snapshot = args.snapshot.context("no snapshot")?;
         return hold_snapshot(snapshot, args.memory_from).await;
     };
-    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, false).await?;
     let held = hold_snapshot(fetched.tag(), Some(fetched.socket())).await;
     fetched.end(held).await
 }
@@ -4113,7 +4113,7 @@ pub async fn cmd_snapshot_run(mut args: SnapshotRunArgs) -> Result<()> {
     let Some(from) = args.from.take() else {
         return cmd_snapshot_run_attempt(args).await.result;
     };
-    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, true).await?;
     args.snapshot = Some(fetched.tag());
     args.memory_from = Some(fetched.socket());
     let ran = cmd_snapshot_run_attempt(args).await.result;

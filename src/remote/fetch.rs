@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::buffer::Buffer;
 use super::http::{Connection, Object};
-use super::manifest::{sha256, Manifest, Run, MAX_MANIFEST, PIECE};
+use super::manifest::{sha256, Chunk, Manifest, Run, MAX_MANIFEST, PIECE};
 use crate::storage::arrival::{table_of, PRESENT, WANTED};
 use crate::storage::memory_runs::MEMORY_RUNS_FILE;
 
@@ -78,6 +78,8 @@ impl ArrivingDisk {
 struct Plan {
     manifest: Manifest,
     progress: Vec<Progress>,
+    /// So many chunks come before any other is asked for: the front, when a VM starts that uses it.
+    first: usize,
     /// The bytes of the largest chunk.
     largest: usize,
     disks: Vec<ArrivingDisk>,
@@ -122,6 +124,8 @@ struct Shared {
     failure: Mutex<Option<String>>,
     stop: AtomicBool,
     front_left: AtomicU64,
+    /// Of the plan's `first` chunks, those that have not come over the network yet.
+    front_coming: AtomicU64,
     memory_left: AtomicU64,
     disks_left: AtomicU64,
     bytes: AtomicU64,
@@ -209,6 +213,10 @@ impl Shared {
             }
             while queue.next < plan.progress.len() {
                 let at = queue.next;
+                // The rest would take most of the network and of the processors from the front.
+                if at >= plan.first && self.front_coming.load(SeqCst) > 0 {
+                    break;
+                }
                 queue.next += 1;
                 if self.take(plan, at) {
                     return Some(at);
@@ -222,7 +230,8 @@ impl Shared {
             if late.is_some() {
                 return late;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let ready = lock(&self.ready);
+            drop(self.changed.wait_timeout(ready, Duration::from_millis(5)));
         }
     }
 
@@ -238,6 +247,9 @@ impl Shared {
     }
 
     fn fetch(&self, index: usize, data: &Object) -> Result<()> {
+        // Hundreds of these threads take turns with those that start and run the VM, which go first.
+        // SAFETY: a call that only changes this thread's nice value.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
         // Connected before there is a manifest, so that it costs no time.
         let mut connection = data.connect(index).ok();
         let Some(plan) = self.plan() else {
@@ -271,6 +283,9 @@ impl Shared {
                 continue;
             }
             self.bytes.fetch_add(u64::from(chunk.len), SeqCst);
+            if at < plan.first && self.front_coming.fetch_sub(1, SeqCst) == 1 {
+                self.wake();
+            }
             match chunk.disk {
                 Some(disk) => {
                     self.write(plan, at, disk, bytes.bytes())?;
@@ -521,7 +536,7 @@ pub struct Fetch {
 impl Fetch {
     /// Begin to fetch the snapshot whose URLs are in the file `source`. Its files, without the
     /// data of its memory and its disks, are in `dir` on return.
-    pub fn begin(source: &Path, connections: usize, dir: &Path) -> Result<Self> {
+    pub fn begin(source: &Path, connections: usize, starts_vm: bool, dir: &Path) -> Result<Self> {
         let start = Instant::now();
         ensure!(connections > 0, "a fetch takes a connection");
         let text =
@@ -550,6 +565,7 @@ impl Fetch {
             failure: Mutex::default(),
             stop: AtomicBool::new(false),
             front_left: AtomicU64::new(0),
+            front_coming: AtomicU64::new(0),
             memory_left: AtomicU64::new(u64::MAX),
             disks_left: AtomicU64::new(u64::MAX),
             bytes: AtomicU64::new(0),
@@ -578,12 +594,16 @@ impl Fetch {
         let manifest = Manifest::parse(&bytes).context("the snapshot's manifest")?;
         shared.mark(&shared.times.manifest);
         fetch.tag = manifest.header.tag.clone();
-        let plan = plan(manifest, &fetch.dir.join("archive"))?;
+        let mut plan = plan(manifest, &fetch.dir.join("archive"))?;
         let chunks = &plan.manifest.header.chunks;
-        let count = |kind: &dyn Fn(&&super::manifest::Chunk) -> bool| {
-            chunks.iter().filter(kind).count() as u64
-        };
+        let count = |kind: &dyn Fn(&&Chunk) -> bool| chunks.iter().filter(kind).count() as u64;
         shared.front_left.store(count(&|c| c.front), SeqCst);
+        plan.first = if starts_vm {
+            chunks.iter().take_while(|chunk| chunk.front).count()
+        } else {
+            0
+        };
+        shared.front_coming.store(plan.first as u64, SeqCst);
         shared
             .memory_left
             .store(count(&|c| c.disk.is_none()), SeqCst);
@@ -773,6 +793,7 @@ fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
         wanted: AtomicBool::new(false),
     });
     Ok(Plan {
+        first: 0,
         progress: progress.collect(),
         largest: largest as usize,
         disks,
