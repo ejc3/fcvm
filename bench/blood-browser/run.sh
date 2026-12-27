@@ -19,6 +19,8 @@ WORK="${WORK:-$HOME/blood-browser-bench}"; FCVM="${FCVM:-$ROOT/target/release/fc
 MEM="${MEM:-1024}"; POOL_PAGES="${POOL_PAGES:-14336}"; FIRST_PORT="${FIRST_PORT:-21000}"
 TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode, rootless stack
 TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun,chromium 8,huge,copy,tun}"
+KITESURF="${KITESURF:-}"               # NAME=DIR ...: Kitesurf builds (fleet/ami/renders/kitesurf-dist.sh, bundle in DIR/dist-default) to run beside them
+SUITES="${SUITES:-sites blood}"
 BLOOD_VERSION=v0.1.2; BLOOD_COMMIT=a01bcd63f2c8909e2489ef8fb0df81f714053602
 NODE_VERSION=v24.12.0; PLAYWRIGHT_VERSION=1.66.1
 SITES="$(sed -n 's/^URLS="\(https[^"]*\)".*/\1/p' "$ROOT/bench/chromium/corpus_campaign.sh" | head -1)"
@@ -104,8 +106,8 @@ harness() { # ARMS-LINES SUITE OUT [more]: with the replay's resolver, in a moun
     local lines="$1" suite="$2" out="$3"; shift 3; mkdir -p "$out"
     [ ! -e "$out/rows.jsonl" ] || { echo "BLOCKED: $out already holds a run" >&2; exit 2; }
     printf '%s\n' "$lines" | jq -s --arg fcvm "$FCVM" --arg blood "$WORK/blood-browser" --arg repo "$WORK/repo" --arg sites "$SITES" --argjson port "$FIRST_PORT" \
-        --arg shell "$(headless_shell)" \
-        '{arms:.,fcvm:$fcvm,blood:$blood,repo:$repo,shell:$shell,sites:($sites|split(",")),first_port:$port,lab_port:($port-1)}' > "$out/arms.json"
+        --arg shell "$(headless_shell)" --arg ca "$WORK/ca.crt" \
+        '{arms:.,ca:$ca,fcvm:$fcvm,blood:$blood,repo:$repo,shell:$shell,sites:($sites|split(",")),first_port:$port,lab_port:($port-1)}' > "$out/arms.json"
     echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"
     sudo -E env "PATH=$PATH" "BB_LAB=$BB_LAB" unshare -m bash -c 'mount --bind "$1" /etc/resolv.conf && shift && exec setpriv --reuid "$1" --regid "$2" --init-groups "${@:3}"' _ \
         "$WORK/resolv.conf" "$(id -u)" "$(id -g)" node "$HERE/bench.mjs" --suite "$suite" --arms "$out/arms.json" --out "$out" "$@"
@@ -123,8 +125,9 @@ start() {
 }
 tune() { local t lines="" x; for t in $TUNE; do IFS=, read -r -a x <<< "$t"; arm "$t" "${x[4]:-shell}" "${x[@]:0:4}" "tune-$(tr , - <<< "$t")" >> "$WORK/arms.tmp"; done
     lines="$(cat "$WORK/arms.tmp")"; rm "$WORK/arms.tmp"; quiet; harness "$lines" sites "$1/tune" --reps "${TUNE_REPS:-4}"; unserve; }
-measure() { local s t; read -r -a t <<< "$TUNED"
-    for s in sites blood; do : > "$WORK/arms.tmp"
+measure() { local s t k; read -r -a t <<< "$TUNED"
+    for s in $SUITES; do : > "$WORK/arms.tmp"
+        for k in $KITESURF; do jq -nc --arg name "${k%%=*}" --arg dir "${k#*=}" '{name:$name,kind:"kitesurf",kitesurf:$dir}' >> "$WORK/arms.tmp"; done
         echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' >> "$WORK/arms.tmp"
         arm chromium-fcvm shell "${t[@]}" "$s" >> "$WORK/arms.tmp"; arm blood-fcvm blood "${t[@]}" "$s" >> "$WORK/arms.tmp"

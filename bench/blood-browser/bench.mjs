@@ -44,13 +44,13 @@ const target = async (port) => (await (await fetch(`http://127.0.0.1:${port}/jso
 
 // One screenshot from the page a Chromium has open. The page's id is part of a snapshot, so every
 // clone of one has the same: `id` is looked up once per arm and used directly after that.
-async function chromium(p, url, port, id) {
+async function chromium(p, url, port, id, fonts = true) {
   const c = new Cdp(await first(() => socket(`ws://127.0.0.1:${port}/devtools/page/${id}`), (ws) => ws.close())), ready = now();
   let loader; const loaded = new Set(), done = Promise.withResolvers();
   c.on = (e) => { if (e.method === 'Page.lifecycleEvent' && e.params.name === 'load') { loaded.add(e.params.loaderId); if (e.params.loaderId === loader) done.resolve(); } };
   // sent together: Chromium answers one session's commands in order
   const setup = [c.send('Page.enable'), c.send('Page.setLifecycleEventsEnabled', { enabled: true }), c.send('Emulation.setDeviceMetricsOverride', { width: p.width, height: p.height, deviceScaleFactor: 1, mobile: false }),
-    c.send('Page.setFontFamilies', { fontFamilies: { standard: 'Liberation Serif', serif: 'Liberation Serif', sansSerif: 'Liberation Sans', fixed: 'Liberation Mono' } })];
+    ...(fonts ? [c.send('Page.setFontFamilies', { fontFamilies: { standard: 'Liberation Serif', serif: 'Liberation Serif', sansSerif: 'Liberation Sans', fixed: 'Liberation Mono' } })] : [])];
   const nav = await c.send('Page.navigate', { url }); await Promise.all(setup);
   if (nav.errorText) throw Error(nav.errorText);
   loader = nav.loaderId; if (!loaded.has(loader)) await Promise.race([done.promise, sleep(60000).then(() => { throw Error('no load event'); })]);
@@ -78,6 +78,18 @@ async function draw(a, p, pt) {
 async function vm(a, p) { const c = clone(a);
   try { const r = await draw(a, p, c.pt); return { ms: now() - c.t0, ready: r.ready - c.t0, png: r.png }; } finally { c.proc.kill('SIGTERM'); await c.exit; } }
 
+// Kitesurf: its engine stays up, as it is deployed, and every connection to it is a new page session.
+const engines = new Map();
+async function engine(a) {
+  const pt = ports(), dir = a.kitesurf, bin = fs.readdirSync(dir + '/tools').map((d) => `${dir}/tools/${d}/bin`).find((d) => fs.existsSync(d + '/node')), log = fs.openSync(`${OUT}/${a.name}.log`, 'a');
+  const proc = spawn(bin + '/node', ['scripts/wpt-engine.mjs', 'serve', '--port', String(pt), '--dist', fs.realpathSync(dir + '/dist-default')], { cwd: dir + '/src', detached: true, stdio: ['ignore', log, log],
+    env: { ...env, PATH: `${bin}:/usr/bin:/bin`, NODE_EXTRA_CA_CERTS: cfg.ca, WRANGLER_SEND_METRICS: 'false', WRANGLER_LOG_PATH: `${tmp}/wrangler`, CI: '1' } });
+  fs.closeSync(log); engines.set(a.name, { pt, proc });
+  await first(async () => { const r = await fetch(`http://127.0.0.1:${pt}/health`); if (!r.ok) throw Error('HTTP ' + r.status); return r.text(); }, () => {}, 180000);
+}
+async function kitesurf(a, p) { const t0 = now(), r = await chromium(p, p.host, engines.get(a.name).pt, 'kitesurf', false); return { ms: now() - t0, ready: r.ready - t0, png: r.png }; }
+process.on('exit', () => { for (const e of engines.values()) try { process.kill(-e.proc.pid, 'SIGKILL'); } catch { /* gone */ } });
+
 // A command that writes the picture and exits. The clock stops at the complete PNG, not at the exit.
 async function command(argv, p) {
   const f = `${tmp}/s${ports()}.png`, done = Promise.withResolvers(); let err = '';
@@ -91,7 +103,7 @@ async function command(argv, p) {
 const size = (p) => ['--width', String(p.width), '--height', String(p.height), '--scale', '1'];
 const bloodArgs = (p, wait) => [cfg.blood, 'screenshot', ...size(p), '--timeout', '60000', ...(wait ? ['--wait-until', wait] : []), '-o', '$OUT', p.host];
 const shellArgs = [cfg.shell, ...flags, '--ignore-certificate-errors'], time = opt.memory ? ['/usr/bin/time', '-f', 'RSS %M'] : [];
-const run = (a, p) => a.kind === 'vm' ? vm(a, p) : a.kind === 'blood-cold' ? command([...time, ...bloodArgs(p, 'load')], p)
+const run = (a, p) => a.kind === 'vm' ? vm(a, p) : a.kind === 'kitesurf' ? kitesurf(a, p) : a.kind === 'blood-cold' ? command([...time, ...bloodArgs(p, 'load')], p)
   : command([...time, ...shellArgs, '--incognito', `--user-data-dir=${tmp}/prof`, `--window-size=${p.width},${p.height}`, '--screenshot=$OUT', p.host], p);
 async function reference(p) { const pt = ports(), proc = spawn(cfg.shell, [...shellArgs.slice(1), `--user-data-dir=${tmp}/ref`, `--remote-debugging-port=${pt}`, 'about:blank'], { stdio: 'ignore', env }), exit = once(proc, 'exit');
   try { return (await chromium(p, p.host, pt, await first(() => target(pt), () => {}))).png; } finally { proc.kill('SIGKILL'); await exit; } }
@@ -101,6 +113,7 @@ function host() { const m = Object.fromEntries(fs.readFileSync('/proc/meminfo', 
   return { mib: (m.MemTotal - m.MemAvailable) / 1024, huge: (m.HugePages_Total - m.HugePages_Free) * 2, reserved: m.HugePages_Rsvd * 2 }; }
 
 row({ meta: 1, suite: opt.suite, date: new Date().toISOString(), kernel: os.release(), cpus: os.cpus().length, pages: pages.length, arms: ARMS, load: os.loadavg() });
+for (const a of ARMS) if (a.kind === 'kitesurf') await engine(a);
 if (opt.memory) {
   for (const a of ARMS.filter((x) => x.kind !== 'vm')) for (const p of pages) { const x = await run(a, p).catch((e) => ({ error: e.message })); row({ peak: a.name, page: p.id, rss: x.rss, error: x.error }); }
   // Clones held after one page each. The first draws the page the others draw, so what is left to grow with N is each clone's own.
