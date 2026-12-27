@@ -79,11 +79,6 @@ async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
         .context("running tar")?;
     ensure!(unpacked.success(), "tar cannot unpack the archive");
     std::fs::remove_file(&archive)?;
-    // It is for a serve, and the order of the packed memory says the same.
-    let sidecar = dir.join("memory.bin.working-set");
-    if sidecar.exists() {
-        std::fs::remove_file(&sidecar)?;
-    }
     let (recorded, _) = super::snapshot::open_snapshot_working_set(&snapshot_dir)?;
     let first: Vec<_> = recorded
         .to_prefetch_ordered()

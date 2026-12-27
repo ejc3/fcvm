@@ -10,8 +10,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tracing::{debug, info, warn};
 
-const CONTAINER_NAME: &str = "fcvm-container";
-
 /// Start the exec listener on the vsock Unix socket.
 ///
 /// Returns a JoinHandle that can be aborted on shutdown.
@@ -153,7 +151,7 @@ async fn handle_connection(stream: tokio::net::UnixStream) -> Result<()> {
         let storage_args = crate::container::rootless_storage_args();
         let mut exec_args = storage_args;
         exec_args.push("exec".to_string());
-        exec_args.push(CONTAINER_NAME.to_string());
+        exec_args.push(crate::container::container_name());
         exec_args.extend(request.command.clone());
         ("podman".to_string(), exec_args)
     } else {
