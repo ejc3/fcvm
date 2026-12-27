@@ -2698,9 +2698,12 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     };
 
     // Before the VM's parent is forgotten below, so that a refusal leaves everything as it was.
+    // `Untouched` keeps --stop from stopping a VM that was not saved.
     if args.copy_ahead {
         let client = crate::firecracker::FirecrackerClient::new(socket_path.clone())?;
-        super::common::ensure_can_copy_ahead(&client, vm_state.confinement.is_some()).await?;
+        super::common::ensure_can_copy_ahead(&client, vm_state.confinement.is_some())
+            .await
+            .context(super::snapshot_overlay::Untouched)?;
     }
 
     // --consume-parent: nothing but this VM reads the parent's memory file, and with its

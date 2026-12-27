@@ -330,10 +330,14 @@ async fn one_moment(
     let (child, pid) = clone_of(diff, &format!("{clone}-c"), &["--no-dirty-tracking"]).await?;
     cleanup.vms.push((child, pid));
     verify_writer(pid, "a clone of the source's Diff").await?;
-    let output = create(pid, refused, &["--copy-ahead"])?.output().await?;
-    let log = String::from_utf8_lossy(&output.stderr).to_string();
-    anyhow::ensure!(!output.status.success(), "it was not refused: {log}");
-    assert!(log.contains("does not track dirty pages"), "{log}");
-    assert!(!common::snapshot_exists(refused));
+    // --stop must not end a VM that was not saved.
+    for options in [&["--copy-ahead"][..], &["--copy-ahead", "--stop"]] {
+        let output = create(pid, refused, options)?.output().await?;
+        let log = String::from_utf8_lossy(&output.stderr).to_string();
+        anyhow::ensure!(!output.status.success(), "it was not refused: {log}");
+        assert!(log.contains("does not track dirty pages"), "{log}");
+        assert!(!common::snapshot_exists(refused));
+        verify_writer(pid, "the VM whose snapshot was refused").await?;
+    }
     Ok(())
 }
