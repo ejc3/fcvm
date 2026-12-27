@@ -1196,6 +1196,55 @@ async fn test_exec_matches_podman_exec() -> Result<()> {
             }
         }
 
+        // A plain command runs as `crun exec` with a process fc-agent makes itself. What the
+        // command finds around it is podman's own session of the same container, and the
+        // guest has no podman client or monitor process for it.
+        let around = "env | sort; ulimit -a; id; umask; pwd; cat /proc/self/cgroup; \
+                      grep -E '^(Cap|NoNewPrivs|Seccomp|Groups)' /proc/self/status; \
+                      cat /proc/self/oom_score_adj; ls /proc/self/fd | wc -l";
+        for flags in [&[][..], &["-e", "A=1", "-e", "PATH=/bin:/usr/bin", "-w", "/tmp"][..]] {
+            let output = |prefix: Vec<String>, middle: &[&str]| -> Result<String> {
+                let out = Command::new(&prefix[0])
+                    .args(&prefix[1..])
+                    .args(middle)
+                    .args(["sh", "-c", around])
+                    .stdin(Stdio::null())
+                    .output()?;
+                Ok(format!("{:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stdout)))
+            };
+            let podmans = output(
+                fcvm(true),
+                &[&["--", "podman", "exec"], flags, &["--latest"]].concat(),
+            )?;
+            let ours = output(fcvm(false), &[flags, &["--"]].concat())?;
+            if ours != podmans || !ours.contains("CapEff") {
+                failures.push(format!(
+                    "what_a_command_finds {flags:?}\n  podman {podmans:?}\n  fcvm {ours:?}"
+                ));
+            }
+        }
+        let mut running = Command::new(&fcvm(false)[0])
+            .args(&fcvm(false)[1..])
+            .args(["--", "sh", "-c", "echo up; exec sleep 31.7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("starting a plain command")?;
+        let mut up = [0u8; 3];
+        let started = std::io::Read::read_exact(&mut running.stdout.take().context("no stdout")?, &mut up);
+        let guest = Command::new(&fcvm(true)[0])
+            .args(&fcvm(true)[1..])
+            .args(["--", "ps", "axww", "-o", "args"])
+            .output();
+        let _ = running.kill();
+        let _ = running.wait();
+        started.context("the plain command printed nothing")?;
+        let guest = String::from_utf8_lossy(&guest?.stdout).into_owned();
+        let runs = |client: &str| guest.lines().any(|line| line.starts_with(client));
+        if !runs("crun --log ") || !runs("sleep 31.7") || runs("podman exec ") {
+            failures.push(format!("a_plain_command_skips_podman: the guest runs {guest}"));
+        }
+
         // The tool's own failure, as opposed to the command's: both use 125.
         let own_failure = |argv: &[&str]| -> Result<Option<i32>> {
             let status = Command::new(argv[0])

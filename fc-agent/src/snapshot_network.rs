@@ -4201,8 +4201,8 @@ const SLOWEST_RESTORE_TIME_INSPECT: std::time::Duration = std::time::Duration::f
 /// fails the restore instead of running the hook from half of one.
 const HOOK_CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// Where an OCI process is written for `crun exec --process`, the restore hook's and the
-/// health check's. A directory
+/// Where an OCI process is written for `crun exec --process`: the restore hook's, the
+/// health check's and a plain container exec's. A directory
 /// only root writes, so nothing of the container user's is opened as root; the
 /// file itself is handed to that user, whose crun reads it.
 const EXEC_PROCESS_DIR: &str = "/run/fcvm-exec-process";
@@ -4423,11 +4423,39 @@ pub(crate) async fn write_exec_process(
     args: &[String],
     name: &str,
 ) -> Result<std::path::PathBuf> {
+    write_session_process(runtime, id, args, None, &[], name).await
+}
+
+/// `process` in `workdir`, with `env` (`KEY=VALUE`) after its own environment, where the last
+/// entry of a name wins: what `podman exec -w` and `-e` make of it.
+fn with_workdir_and_env(process: &str, workdir: Option<&str>, env: &[String]) -> Result<String> {
+    let mut process: serde_json::Value = serde_json::from_str(process)?;
+    if let Some(workdir) = workdir {
+        process["cwd"] = serde_json::json!(workdir);
+    }
+    if !env.is_empty() {
+        let mut all = process["env"].as_array().cloned().unwrap_or_default();
+        all.extend(env.iter().map(|entry| serde_json::json!(entry)));
+        process["env"] = serde_json::Value::Array(all);
+    }
+    Ok(process.to_string())
+}
+
+/// [`write_exec_process`] for a session with a working directory or environment of its own.
+pub(crate) async fn write_session_process(
+    runtime: &crate::container::ContainerRuntime,
+    id: &str,
+    args: &[String],
+    workdir: Option<&str>,
+    env: &[String],
+    name: &str,
+) -> Result<std::path::PathBuf> {
     let config_path = runtime.crun_root.join(id).join("config.json");
     let config = read_container_file(&config_path, HOOK_CONFIG_LIMIT)
         .await?
         .with_context(|| format!("{} does not exist", config_path.display()))?;
     let process = exec_process(&config, args, runtime.session)?;
+    let process = with_workdir_and_env(&process, workdir, env)?;
     hand_the_container_cgroup_to_its_user(runtime, id).await?;
     write_process_file(&process, runtime.owner, name)
 }
@@ -9192,6 +9220,27 @@ mod tests {
             None
         );
         assert!(super::users_container_cgroup(b"not json", id).is_err());
+    }
+
+    /// `-w` replaces the directory; `-e` entries come after the container's, so they win.
+    #[test]
+    fn a_sessions_directory_and_environment_go_on_top_of_the_containers() {
+        let process = r#"{"cwd":"/srv","env":["PATH=/bin","A=image"],"args":["env"]}"#;
+        let made = |workdir, env: &[&str]| -> serde_json::Value {
+            let env: Vec<String> = env.iter().map(|entry| entry.to_string()).collect();
+            serde_json::from_str(&with_workdir_and_env(process, workdir, &env).unwrap()).unwrap()
+        };
+        assert_eq!(
+            made(None, &[]),
+            serde_json::from_str::<serde_json::Value>(process).unwrap()
+        );
+        let changed = made(Some("/tmp"), &["A=mine", "B=x=y"]);
+        assert_eq!(changed["cwd"], "/tmp");
+        assert_eq!(
+            changed["env"],
+            serde_json::json!(["PATH=/bin", "A=image", "A=mine", "B=x=y"])
+        );
+        assert_eq!(changed["args"], serde_json::json!(["env"]));
     }
 
     /// The process `crun exec` runs for the hook is the container's own (its
