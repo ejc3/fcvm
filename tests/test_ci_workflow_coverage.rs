@@ -6100,6 +6100,190 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     }
 }
 
+/// `verify/install-lean.sh` in a directory of its own, with a made-up pin and checksum, its own
+/// `ELAN_HOME`, and stand-ins on `PATH`: a `curl` that delivers `served`, a `tar` that unpacks a
+/// toolchain whose `lean` does nothing, and a `flock` that says it was called and runs the real one.
+struct LeanInstaller {
+    dir: tempfile::TempDir,
+    sum: String,
+}
+
+impl LeanInstaller {
+    const NAME: &'static str = "vjeux--slean---v0.0.0-slean.test";
+
+    /// The checksum file pins the bytes `pinned`.
+    fn new(pinned: &str, served: &str) -> Self {
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let at = |name: &str| dir.path().join(name);
+        for sub in ["verify", "bin", "elan"] {
+            std::fs::create_dir(at(sub)).unwrap();
+        }
+        std::fs::write(at("pinned"), pinned).unwrap();
+        std::fs::write(at("served"), served).unwrap();
+        let hashed = std::process::Command::new("sha256sum")
+            .arg(at("pinned"))
+            .output()
+            .expect("sha256sum");
+        let sum = String::from_utf8(hashed.stdout).unwrap()[..64].to_string();
+        std::fs::write(
+            at("verify/lean-toolchain"),
+            "vjeux/slean:v0.0.0-slean.test\n",
+        )
+        .unwrap();
+        let sums: String = ["linux", "linux_aarch64"]
+            .iter()
+            .map(|platform| format!("{sum}  slean-0.0.0-slean.test-{platform}.tar.zst\n"))
+            .collect();
+        std::fs::write(at("verify/slean.sha256sums"), sums).unwrap();
+        std::fs::write(
+            at("verify/install-lean.sh"),
+            read_verify_file("install-lean.sh"),
+        )
+        .unwrap();
+
+        let real_flock = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|p| p.join("flock"))
+                    .find(|p| p.is_file())
+            })
+            .expect("flock on PATH");
+        let stubs = [
+            (
+                "curl",
+                "echo curl >> \"$STUB/curl.calls\"\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp \"$STUB/served\" \"$2\"; shift; done\n"
+                    .to_string(),
+            ),
+            (
+                "tar",
+                "while [ $# -gt 0 ]; do [ \"$1\" = -C ] && to=\"$2\"; shift; done\n\
+                 mkdir \"$to/bin\"\n\
+                 printf '#!/bin/sh\\n# new\\n' > \"$to/bin/lean\"\n\
+                 chmod +x \"$to/bin/lean\"\n"
+                    .to_string(),
+            ),
+            (
+                "flock",
+                format!("echo flock-called\nexec {} \"$@\"\n", real_flock.display()),
+            ),
+        ];
+        for (name, body) in stubs {
+            let stub = at("bin").join(name);
+            std::fs::write(&stub, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        LeanInstaller { dir, sum }
+    }
+
+    fn elan(&self, path: &str) -> PathBuf {
+        self.dir.path().join("elan").join(path)
+    }
+
+    fn toolchain(&self, path: &str) -> PathBuf {
+        self.elan("toolchains").join(Self::NAME).join(path)
+    }
+
+    /// The installer, under a hang guard.
+    fn command(&self) -> std::process::Command {
+        let mut path = self.dir.path().join("bin").into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut command = std::process::Command::new("timeout");
+        command
+            .args(["120", "bash"])
+            .arg(self.dir.path().join("verify/install-lean.sh"))
+            .env("PATH", path)
+            .env("STUB", self.dir.path())
+            .env("ELAN_HOME", self.dir.path().join("elan"))
+            .env_remove("ELAN_TOOLCHAIN")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    fn downloads(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("curl.calls"))
+            .map_or(0, |calls| calls.lines().count())
+    }
+}
+
+#[test]
+fn the_lean_installer_refuses_a_wrong_archive_and_leaves_what_is_there() {
+    let installer = LeanInstaller::new("the release", "something else");
+    std::fs::create_dir_all(installer.toolchain("bin")).unwrap();
+    std::fs::write(installer.toolchain("bin/lean"), "old").unwrap();
+
+    let out = installer.command().output().expect("run install-lean.sh");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a wrong archive was accepted: {out:?}"
+    );
+    assert!(stderr.contains("not installed"), "{stderr}");
+    assert_eq!(installer.downloads(), 1);
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("bin/lean")).unwrap(),
+        "old"
+    );
+    assert!(!installer.toolchain("checked.sha256").exists());
+}
+
+#[test]
+fn the_lean_installer_installs_a_matching_archive_with_its_marker() {
+    let installer = LeanInstaller::new("the release", "the release");
+    let out = installer.command().output().expect("run install-lean.sh");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("checked.sha256")).unwrap(),
+        format!("{}\n", installer.sum)
+    );
+    assert!(installer.toolchain("bin/lean").is_file());
+}
+
+/// Two runs sharing `ELAN_HOME`: the second waits for the first, and then finds its toolchain
+/// instead of replacing it under whatever is now using it.
+#[test]
+fn the_lean_installer_waits_for_another_run_and_keeps_what_it_installed() {
+    use std::io::BufRead;
+
+    let installer = LeanInstaller::new("the release", "the release");
+    let other =
+        std::fs::File::create(installer.elan(&format!("{}.lock", LeanInstaller::NAME))).unwrap();
+    other.lock().unwrap();
+
+    let mut child = installer.command().spawn().expect("run install-lean.sh");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut said = String::new();
+    stdout.read_line(&mut said).unwrap();
+    assert_eq!(
+        said, "flock-called\n",
+        "the installer did not ask for the lock"
+    );
+
+    // What the run holding the lock leaves behind.
+    std::fs::create_dir_all(installer.toolchain("bin")).unwrap();
+    std::fs::write(installer.toolchain("bin/lean"), "the other run's").unwrap();
+    std::fs::write(
+        installer.toolchain("checked.sha256"),
+        format!("{}\n", installer.sum),
+    )
+    .unwrap();
+    other.unlock().unwrap();
+
+    let out = child.wait_with_output().expect("wait for install-lean.sh");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        installer.downloads(),
+        0,
+        "it downloaded over an installation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("bin/lean")).unwrap(),
+        "the other run's"
+    );
+}
+
 fn read_verify_file(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("verify")
