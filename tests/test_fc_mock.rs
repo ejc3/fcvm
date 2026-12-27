@@ -694,13 +694,21 @@ async fn launch_container(
 async fn running_container(launched: &Launched, guard: &HangGuard) -> Result<(String, u32, u32)> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let line = tokio::time::timeout(guard.left(), async {
+    // Where the image is not on the machine yet, podman's own lines about the pull come first.
+    tokio::time::timeout(guard.left(), async {
         let (stream, _) = launched.output.accept().await?;
-        BufReader::new(stream).lines().next_line().await
+        let mut lines = BufReader::new(stream).lines();
+        let mut before = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            if line == "stdout:up" {
+                return Ok(());
+            }
+            before.push(line);
+        }
+        anyhow::bail!("the container's output ended before `up`: {before:?}")
     })
     .await
     .context("waiting for the container's output")??;
-    assert_eq!(line.as_deref(), Some("stdout:up"));
 
     let output = tokio::process::Command::new("podman")
         .args([
@@ -717,24 +725,6 @@ async fn running_container(launched: &Launched, guard: &HangGuard) -> Result<(St
         anyhow::bail!("podman inspect printed {text:?}");
     };
     Ok((id.to_string(), pid.parse()?, conmon.parse()?))
-}
-
-/// Every process under `pid`.
-fn descendants(pid: u32) -> Vec<u32> {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    tasks
-        .flatten()
-        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
-        .flat_map(|children| {
-            children
-                .split_whitespace()
-                .filter_map(|child| child.parse().ok())
-                .collect::<Vec<u32>>()
-        })
-        .flat_map(|child| std::iter::once(child).chain(descendants(child)))
-        .collect()
 }
 
 fn watch(pids: &[u32]) -> Result<Vec<ProcessWatch>> {
@@ -827,7 +817,7 @@ async fn test_fc_mock_leftover_container_ends_with_a_killed_test() -> Result<()>
     };
     let mock: u32 = mock.parse()?;
     let mut pids = vec![mock, container_pid.parse()?, conmon.parse()?];
-    pids.extend(descendants(mock));
+    pids.extend(common::descendants_of(mock));
     let watches = watch(&pids)?;
 
     test.kill().await?;
@@ -864,7 +854,7 @@ async fn test_fc_mock_leftover_stop_before_the_container_exists() -> Result<()> 
     // Silent, as in #3062: output into the pipe fc-mock left broken would end `podman run`.
     let mut launched =
         launch_container(&fc_mock, Some(shim.path()), "exec sleep 300", &guard).await?;
-    let watches = watch(&descendants(launched.pid))?;
+    let watches = watch(&common::descendants_of(launched.pid))?;
     assert!(!watches.is_empty(), "fc-mock has no child to run podman");
 
     // SAFETY: kill on a child this test has not reaped.
@@ -941,7 +931,7 @@ async fn test_fc_mock_leftover_second_fc_mock_keeps_the_first_container() -> Res
         .await?;
     assert_eq!(exists.code(), Some(0), "the first container was removed");
     for mut launched in [first, second] {
-        let watches = watch(&descendants(launched.pid))?;
+        let watches = watch(&common::descendants_of(launched.pid))?;
         launched.fc_mock.kill().await?;
         assert_all_end(watches, &launched.name, &guard).await?;
     }
@@ -1020,7 +1010,7 @@ async fn test_fc_mock_leftover_failing_removal_still_ends() -> Result<()> {
     let mut launched =
         launch_container(&fc_mock, Some(shim.path()), "exec sleep 300", &guard).await?;
     let cidfile = recorded_cidfile(shim.path(), &guard).await?;
-    let watches = watch(&descendants(launched.pid))?;
+    let watches = watch(&common::descendants_of(launched.pid))?;
     launched.fc_mock.kill().await?;
     for mut process in watches {
         let pid = process.pid();
