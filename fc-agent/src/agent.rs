@@ -583,16 +583,14 @@ pub async fn run() -> Result<()> {
     // If the console cannot be proven quiet it returns Failed WITHOUT sending
     // cache-ready — the host never pauses us and the VM continues cold.
     let mut restored = false;
-    // Whether the image defines a HEALTHCHECK, sent to the host with the container's
-    // start. Unknown counts as yes: the host then asks podman, which is what it did for
-    // every container before the start notification carried this.
-    let mut image_healthcheck = true;
+    // The image's HEALTHCHECK, which the agent runs. None until the inspect says.
+    let mut image_healthcheck = None;
     // The image's environment, for the restore hook's process. Unknown when
     // the inspect fails.
     let mut exec_session = container::ExecSession::of(&plan, None);
     match container::get_image_facts(&image_ref, &cmd_prefix).await {
         Ok(facts) => {
-            image_healthcheck = facts.healthcheck;
+            image_healthcheck = Some(facts.healthcheck.clone());
             exec_session = container::ExecSession::of(&plan, Some(&facts));
             let cache_result = container::notify_cache_ready_and_wait(&facts.digest, &restore_flag);
             match cache_result {
@@ -715,6 +713,18 @@ pub async fn run() -> Result<()> {
     // Nothing of the workload starts in the middle of a snapshot boundary.
     crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
 
+    // A check that was not read would leave the container unchecked and reported
+    // healthy, so an inspect that failed above is tried again and must answer.
+    let image_healthcheck = match image_healthcheck {
+        Some(healthcheck) => healthcheck,
+        None => {
+            container::get_image_facts(&image_ref, &cmd_prefix)
+                .await
+                .context("reading the image's HEALTHCHECK")?
+                .healthcheck
+        }
+    };
+
     eprintln!("[fc-agent] launching container: {}", image_ref);
     system::wait_for_cgroup_controllers().await;
 
@@ -773,7 +783,7 @@ pub async fn run() -> Result<()> {
         plan: plan.clone(),
         runtime_dir: user_ref.map(|(_, runtime_dir)| runtime_dir.to_string()),
         session: exec_session,
-        healthcheck: image_healthcheck,
+        healthcheck: image_healthcheck.clone(),
         captured: container::captured_container_id().map(str::to_string),
         mounted: mounted.clone(),
     };
@@ -786,7 +796,7 @@ pub async fn run() -> Result<()> {
             &plan,
             &mounted.fuse,
             start_notify,
-            image_healthcheck,
+            image_healthcheck.clone(),
             record,
         )
         .await;

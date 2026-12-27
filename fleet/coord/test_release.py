@@ -2292,8 +2292,8 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
     class Joined(Exception):
         pass
 
-    def run_main(self, answer, **options):
-        """What main printed and returned, or Joined when it went on to /live."""
+    def run_main(self, answer, upgraded=True, **options):
+        """What main printed and returned, or Joined when it went on to /live (with `upgraded`)."""
         asked = []
         def get(url, headers=None):
             asked.append(url)
@@ -2305,7 +2305,8 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
         env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
                "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
         with patch.dict(os.environ, env), patch.object(smoke, "get", get), patch.object(smoke, "post", _secure_explained), \
-                patch.object(smoke, "prove_viewer"), patch.object(smoke, "upgraded", side_effect=self.Joined), \
+                patch.object(smoke, "prove_viewer"), \
+                (patch.object(smoke, "upgraded", side_effect=self.Joined) if upgraded else contextlib.nullcontext()), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = smoke.main(relaunch=False, **options)
         self.assertEqual(asked[-1], "https://api.example.test/power")
@@ -2323,6 +2324,47 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
         for answer in ((200, {}, b'{"power": "awake"}'), (200, {}, b'{"power": "waking"}')):
             with self.assertRaises(self.Joined):
                 self.run_main(answer, agents=True, unless_asleep=True)
+
+    def test_a_join_refused_for_a_sleeping_fleet_says_asleep(self):
+        urls = []
+        class Refused:
+            def __init__(self, url, headers=None, opener=None):
+                urls.append(url)
+            def send(self, value):
+                pass
+            def message(self, deadline):
+                closed = smoke.WebSocketClosed("WebSocket closed")
+                closed.code = 4000
+                raise closed
+            def close(self):
+                pass
+        with patch.object(smoke, "Socket", Refused):
+            self.assertEqual(self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, agents=True,
+                                           unless_asleep=True), (0, '{"asleep": true}'))
+        # The join asked not to wake, and was not tried again.
+        self.assertEqual(urls, ["wss://api.example.test/live?unless_asleep=1"])
+
+    def test_a_refused_reconnect_fails_and_asks_not_to_wake(self):
+        urls = []
+        class Sleeps:
+            def __init__(self, url, headers=None, opener=None):
+                urls.append(url)
+                # The first connection is admitted and drops; the next is refused.
+                self.messages = [{"type": "admission"}] if len(urls) == 1 else []
+            def send(self, value):
+                pass
+            def message(self, deadline):
+                if self.messages:
+                    return 1, json.dumps(self.messages.pop()).encode()
+                closed = smoke.WebSocketClosed("WebSocket closed")
+                closed.code = None if len(urls) == 1 else 4000
+                raise closed
+            def close(self):
+                pass
+        with patch.object(smoke, "Socket", Sleeps), \
+                self.assertRaisesRegex(AssertionError, "fell asleep during the check"):
+            self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, agents=True, unless_asleep=True)
+        self.assertEqual(urls, ["wss://api.example.test/live?unless_asleep=1"] * 2)
 
     def test_an_answer_that_says_nothing_fails_and_joins_nothing(self):
         for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b""), (404, {}, b"")):

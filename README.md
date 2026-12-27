@@ -201,7 +201,7 @@ A run can snapshot its running container the first time it is healthy, so the ne
 identical run (same image, command, environment and volumes; the name and labels may differ)
 restores the container already running instead of starting it with `podman run`. A run asks
 for this with `--startup-snapshot`, or with `--health-check`, which also decides when it is
-healthy. Otherwise healthy is podman's healthcheck for an image that defines one, and the
+healthy. Otherwise healthy is the image's HEALTHCHECK for an image that defines one, and the
 container's start for one that does not:
 
 ```bash

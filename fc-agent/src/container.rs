@@ -1,3 +1,4 @@
+use crate::healthcheck::HealthCheck;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1229,9 +1230,8 @@ pub async fn pull_image(plan: &Plan) -> Result<String> {
 pub struct ImageFacts {
     /// The image digest, the snapshot cache key the host is told about.
     pub digest: String,
-    /// Whether the image defines a HEALTHCHECK. Sent with the start notification, so
-    /// the host runs `podman healthcheck` only for images that have one.
-    pub healthcheck: bool,
+    /// The image's HEALTHCHECK, which the agent runs ([`crate::healthcheck`]).
+    pub healthcheck: Option<HealthCheck>,
     /// The image's environment, or None when the inspect did not print it. It says
     /// whether podman's exec sessions carry a `HOSTNAME` (see [`ExecSession`]).
     pub env: Option<Vec<String>>,
@@ -1272,7 +1272,6 @@ pub async fn get_image_facts(image: &str, cmd_prefix: &[String]) -> Result<Image
 /// Parse the output of `podman image inspect --format
 /// '{{.Digest}}\n{{json .HealthCheck}}\n{{json .Config.Env}}'`.
 ///
-/// `HEALTHCHECK NONE` is stored as a test of `["NONE"]`, and podman runs no check for it.
 /// An environment line that is missing or does not parse leaves that fact unknown
 /// and fails nothing: the digest and the healthcheck are what a boot needs.
 fn parse_image_facts(stdout: &str) -> Result<ImageFacts> {
@@ -1286,12 +1285,7 @@ fn parse_image_facts(stdout: &str) -> Result<ImageFacts> {
             .with_context(|| format!("parsing the image's HealthCheck: {json:?}"))?,
         _ => anyhow::bail!("podman image inspect printed no HealthCheck: {stdout:?}"),
     };
-    let healthcheck = health
-        .get("Test")
-        .and_then(|test| test.as_array())
-        .and_then(|test| test.first())
-        .and_then(|first| first.as_str())
-        .is_some_and(|first| first != "NONE");
+    let healthcheck = HealthCheck::from_image(&health);
     let env = lines.next().and_then(|json| {
         serde_json::from_str::<Option<Vec<String>>>(json.trim())
             .ok()
@@ -2250,6 +2244,11 @@ pub fn podman_user_ids(user_spec: Option<&str>) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
+/// In podman's environment when it starts the container: it makes no systemd timer for the
+/// image's HEALTHCHECK, whether it creates the container or starts a captured one. The
+/// agent runs the checks ([`crate::healthcheck`]).
+pub const PODMAN_NO_HEALTH_TIMER: (&str, &str) = ("DISABLE_HC_SYSTEMD", "true");
+
 /// Where podman reports that the container is running.
 ///
 /// fc-agent runs podman with `--sdnotify=conmon` and this path in `NOTIFY_SOCKET`, and
@@ -2307,9 +2306,12 @@ impl StartNotify {
     ///
     /// `record`, when given, is written once the container runs, for an agent that
     /// systemd starts after this one dies ([`LaunchRecord`]).
+    ///
+    /// The task then runs the image's HEALTHCHECK until the caller aborts it, which it
+    /// does when the container exits.
     pub fn spawn(
         self,
-        healthcheck: bool,
+        healthcheck: Option<HealthCheck>,
         record: Option<LaunchRecord>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -2320,7 +2322,7 @@ impl StartNotify {
                 );
                 return;
             }
-            let started = if healthcheck {
+            let started = if healthcheck.is_some() {
                 STARTED_WITH_HEALTHCHECK
             } else {
                 STARTED
@@ -2335,7 +2337,10 @@ impl StartNotify {
                     );
                 }
             }
-            send_container_started(healthcheck).await;
+            send_container_started(healthcheck.is_some()).await;
+            if let Some(check) = healthcheck {
+                crate::healthcheck::run(check).await;
+            }
         })
     }
 
@@ -2368,7 +2373,11 @@ async fn send_container_started(healthcheck: bool) {
 pub async fn resend_container_started_after_restore() {
     match CONTAINER_START.load(std::sync::atomic::Ordering::Acquire) {
         NOT_STARTED => {}
-        started => send_container_started(started == STARTED_WITH_HEALTHCHECK).await,
+        started => {
+            // The health first, so the host that reads the start finds it there.
+            crate::healthcheck::resend_after_restore().await;
+            send_container_started(started == STARTED_WITH_HEALTHCHECK).await;
+        }
     }
 }
 
@@ -2413,14 +2422,19 @@ pub async fn run_tty(
     plan: &Plan,
     mounted_fuse_paths: &[String],
     start_notify: StartNotify,
-    healthcheck: bool,
+    healthcheck: Option<HealthCheck>,
     record: LaunchRecord,
 ) -> ! {
     let start_watch = start_notify.spawn(healthcheck, Some(record));
 
     let exit_code = crate::tty::run_with_pty(
         podman_args,
-        vec![("NOTIFY_SOCKET".to_string(), START_NOTIFY_SOCKET.to_string())],
+        [
+            ("NOTIFY_SOCKET", START_NOTIFY_SOCKET),
+            PODMAN_NO_HEALTH_TIMER,
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .to_vec(),
         plan.tty,
         plan.interactive,
         Some(CONTAINER_CGROUP),
@@ -2445,12 +2459,13 @@ pub async fn run_async(
     output: &OutputHandle,
     non_blocking_output: bool,
     start_notify: StartNotify,
-    healthcheck: bool,
+    healthcheck: Option<HealthCheck>,
     record: LaunchRecord,
 ) -> Result<i32> {
     let mut cmd = Command::new(&podman_args[0]);
     cmd.args(&podman_args[1..]);
     cmd.env("NOTIFY_SOCKET", START_NOTIFY_SOCKET);
+    cmd.env(PODMAN_NO_HEALTH_TIMER.0, PODMAN_NO_HEALTH_TIMER.1);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     start_in_cgroup(&mut cmd, CONTAINER_CGROUP)
@@ -2705,8 +2720,8 @@ pub struct LaunchRecord {
     pub runtime_dir: Option<String>,
     /// What the container's exec sessions leave out (`ExecSession`).
     pub session: ExecSession,
-    /// Whether the image defines a HEALTHCHECK, as the start told the host.
-    pub healthcheck: bool,
+    /// The image's HEALTHCHECK, which the agent runs.
+    pub healthcheck: Option<HealthCheck>,
     /// The captured container a disk-only clone's cold boot started, which has no id file.
     pub captured: Option<String>,
     /// What the boot mounted, for the unmounts before the VM powers off.
@@ -2795,7 +2810,7 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
         return Ok(exit_code);
     }
     CONTAINER_START.store(
-        if record.healthcheck {
+        if record.healthcheck.is_some() {
             STARTED_WITH_HEALTHCHECK
         } else {
             STARTED
@@ -2805,7 +2820,11 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
     // The agent that died stored the record before it told the host that the container
     // started, and may have died between the two. The host records the start whenever it
     // hears it, as it does a restored clone's resend.
-    send_container_started(record.healthcheck).await;
+    send_container_started(record.healthcheck.is_some()).await;
+    let checks = record
+        .healthcheck
+        .clone()
+        .map(|check| tokio::spawn(crate::healthcheck::run(check)));
 
     let non_blocking_output = record.plan.non_blocking_output;
     attach_while_running(
@@ -2842,6 +2861,9 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
         .await
         .context("running podman wait")?;
     CONTAINER_EXITED.store(true, Ordering::Release);
+    if let Some(checks) = checks {
+        checks.abort();
+    }
     let exit_code = parse_wait_output(&waited)?;
     eprintln!("[fc-agent] the container taken over exited with code {exit_code}");
     record_exit_code(Path::new(EXIT_RECORD), exit_code);
@@ -2973,7 +2995,7 @@ mod tests {
             plan,
             runtime_dir: Some("/run/user/1000".to_string()),
             session: ExecSession { hostname_set: None },
-            healthcheck: true,
+            healthcheck: None,
             captured: Some("ab".repeat(32)),
             mounted: MountedPaths {
                 fuse: vec![],
@@ -3419,7 +3441,7 @@ mod tests {
         ] {
             let facts = super::parse_image_facts(&format!("{digest}\n{health}\n")).unwrap();
             assert_eq!(facts.digest, digest);
-            assert_eq!(facts.healthcheck, expected, "{health}");
+            assert_eq!(facts.healthcheck.is_some(), expected, "{health}");
         }
         assert!(super::parse_image_facts("\n").is_err());
         assert!(super::parse_image_facts(&format!("{digest}\n")).is_err());
@@ -3446,7 +3468,7 @@ mod tests {
         };
         let image = |env: &[&str]| super::ImageFacts {
             digest: digest.to_string(),
-            healthcheck: false,
+            healthcheck: None,
             env: Some(env.iter().map(|v| v.to_string()).collect()),
         };
         let session = |hostname_set| super::ExecSession { hostname_set };
@@ -4109,7 +4131,7 @@ mod tests {
                 .expect("take_over has no closing brace");
         let function = &body[take_over..end];
         let sent = function
-            .find("send_container_started(record.healthcheck).await;")
+            .find("send_container_started(record.healthcheck.is_some()).await;")
             .expect("take_over never tells the host the container started");
         let attach = function
             .find("\"attach\",")

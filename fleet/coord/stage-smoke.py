@@ -146,6 +146,10 @@ class WebSocketClosed(RuntimeError):
     code = None
 
 
+# The close code of a /live join refused because the fleet sleeps (src/fleet/coord/live.rs).
+ASLEEP_CLOSE = 4000
+
+
 # A /live connection that is gone: closed by its peer, or dropped under TLS (an SSLEOFError
 # from a send onto a connection that closed while the probe was not reading, run 44764745380)
 # or TCP. A malformed message is not one of these and is never retried.
@@ -2734,13 +2738,25 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             tested = commit_attribution(api, headers, run_commit)
             for line in commit_lines(tested, released=os.environ.get("SMOKE_RELEASED") == "true"):
                 print(json.dumps(line), flush=True)
+    # An unless_asleep run's connections, reconnects too, ask the coordinator to refuse their
+    # join while the fleet sleeps (an older one ignores it).
+    admitted = False
+    def refused_asleep(lost):
+        """Raise when the lost connection was refused for a sleeping fleet: that is an answer, and
+        no reconnect follows. Once a connection was admitted the check is unfinished, and fails."""
+        if getattr(lost, "code", None) != ASLEEP_CLOSE:
+            return
+        if admitted:
+            raise AssertionError("the fleet fell asleep during the check")
+        raise lost
     def live():
+        url = live_url + "?unless_asleep=1" if unless_asleep else live_url
         if stage is None:
             parsed = urllib.parse.urlsplit(live_url)
             return Socket("wss" + live_url[2:], headers, opener=lambda h, p: plain(parsed.hostname, parsed.port or 80))
         if viewing:
-            return Socket(live_url, headers, opener=lambda h, p: public(h, p, family))
-        return Socket(live_url, headers)
+            return Socket(url, headers, opener=lambda h, p: public(h, p, family))
+        return Socket(url, headers)
     if unless_asleep and stage is not None:
         # The last thing before the join, which is what would wake the fleet.
         step("power state")
@@ -2779,7 +2795,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         # its `Replacements` while it runs).
         watchers = []
         def take(message):
-            nonlocal state, admission, seat, viewer
+            nonlocal state, admission, seat, viewer, admitted
             if message.get("type") == "snapshot":
                 state = message["state"]
                 for watcher in watchers:
@@ -2791,6 +2807,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             elif message.get("type") == "admission":
                 admission = message
                 seat = message.get("seat")
+                admitted = True
             elif message.get("type") == "hello":
                 viewer = message.get("viewer")
             elif message.get("type") == "error":
@@ -2824,7 +2841,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                     if limit < deadline:
                         break
                     raise
-                except LOST:
+                except LOST as lost:
+                    refused_asleep(lost)
                     if not reopen(limit):
                         raise
                     continue
@@ -2871,7 +2889,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                     if limit < deadline:
                         return False
                     raise
-                except LOST:
+                except LOST as lost:
+                    refused_asleep(lost)
                     if not reopen(limit):
                         raise
                     sent = False
@@ -2980,6 +2999,12 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         # Last: every wait above reads /live too.
         if names is not None:
             failures += names.report(verdict, family)
+    except WebSocketClosed as closed:
+        if closed.code != ASLEEP_CLOSE:
+            raise
+        # The fleet fell asleep after the /power read above.
+        print(json.dumps({"asleep": True}), flush=True)
+        return 0
     except Exception:
         if names is not None:
             names.report(verdict, family)

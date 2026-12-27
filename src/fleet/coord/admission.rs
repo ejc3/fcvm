@@ -417,6 +417,15 @@ impl Seats {
         a
     }
 
+    /// Take a seat back at once, with no grace: its connection was refused before anything
+    /// told it the ticket.
+    pub fn forfeit(&self, ticket: &str, now: Instant) {
+        let mut held = self.held_now(now);
+        if let Some(s) = held.seats.remove(ticket) {
+            held.ring(s.browser.as_deref());
+        }
+    }
+
     /// A seated connection closed, or its page was hidden.
     pub fn release(&self, ticket: &str, now: Instant) {
         let mut held = self.held_now(now);

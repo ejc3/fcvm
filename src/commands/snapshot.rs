@@ -6440,7 +6440,7 @@ async fn cmd_snapshot_run_inner(
 
     // Create the startup snapshot channel when podman run passed startup_snapshot_base_key:
     // it decides whether a run takes one (`run_takes_startup_snapshot`). The trigger is
-    // the clone's first Healthy, whatever decides it (HTTP check, podman healthcheck, or
+    // the clone's first Healthy, whatever decides it (HTTP check, HEALTHCHECK, or
     // the container start notification).
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
@@ -6924,6 +6924,7 @@ async fn cmd_snapshot_run_inner(
                         watchdog_killed = false;
                         let _ = std::fs::remove_file(data_dir.join("container-exit"));
                         let _ = std::fs::remove_file(data_dir.join("container-ready"));
+                        let _ = std::fs::remove_file(data_dir.join(crate::health::CONTAINER_HEALTH_FILE));
                         // The relaunched fc-agent cold-boots and re-sends cache-ready.
                         // Its predecessor's Restored verdict must not answer it —
                         // nothing will publish restore readiness to a rebooted clone,
