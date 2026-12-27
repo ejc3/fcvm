@@ -1,0 +1,201 @@
+//! `snapshot pack`, and what `--from` does for `snapshot run` and `snapshot hold`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::cli::{SnapshotImportArgs, SnapshotPackArgs};
+use crate::paths;
+use crate::reclaim::{Owner, Resource};
+use crate::remote::{pack, Fetch, Pack};
+
+/// A directory on the store for a command that is as large as a snapshot. A launch after a
+/// killed command removes it.
+struct Work {
+    owner: Owner,
+    path: PathBuf,
+}
+
+impl Work {
+    fn new(what: &str) -> Result<Self> {
+        let id = format!("{what}-{}", Uuid::new_v4().simple());
+        let path = paths::data_dir().join(&id);
+        let owner = Owner::begin(&id)?;
+        owner.record(Resource::Temp { path: path.clone() })?;
+        std::fs::create_dir(&path).with_context(|| format!("making {}", path.display()))?;
+        Ok(Self { owner, path })
+    }
+
+    /// Remove what is recorded, and give `result` on.
+    async fn end<T>(self, result: Result<T>) -> Result<T> {
+        let removed = self.owner.complete().await;
+        let value = result?;
+        removed.context("removing what the command made")?;
+        Ok(value)
+    }
+}
+
+pub(crate) async fn cmd_pack(args: SnapshotPackArgs) -> Result<()> {
+    let work = Work::new("pack")?;
+    let packed = pack_in(&work.path, args).await;
+    work.end(packed).await
+}
+
+async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
+    let snapshot_dir = paths::snapshot_dir().join(&args.tag);
+    // The archive, the write set and the working set are of one generation.
+    let _generation = super::common::acquire_snapshot_dir_lock(&snapshot_dir, false).await?;
+    let snapshots = crate::storage::SnapshotManager::new(paths::snapshot_dir());
+    let (config, _) = snapshots.load_snapshot_with_generation(&args.tag).await?;
+    ensure!(
+        config.metadata.pmem_devices.is_empty(),
+        "{} has --pmem images, which cannot arrive while the VM runs",
+        args.tag
+    );
+    let recorded = crate::storage::write_set::Target::at_restore(
+        &snapshot_dir,
+        &config.memory_path,
+        &snapshot_dir.join("config.json"),
+    )?;
+    let written = crate::storage::write_set::parent_set(&recorded)?;
+    let archive = work.join("archive");
+    super::snapshot_export::cmd_snapshot_export(crate::cli::SnapshotExportArgs {
+        tag: args.tag.clone(),
+        output: Some(archive.clone()),
+        without_image_disk: None,
+    })
+    .await?;
+    let dir = work.join("unpacked");
+    std::fs::create_dir(&dir)?;
+    let unpacked = tokio::process::Command::new("tar")
+        .arg("-xSf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&dir)
+        .status()
+        .await
+        .context("running tar")?;
+    ensure!(unpacked.success(), "tar cannot unpack the archive");
+    std::fs::remove_file(&archive)?;
+    // It is for a serve, and the order of the packed memory says the same.
+    let sidecar = dir.join("memory.bin.working-set");
+    if sidecar.exists() {
+        std::fs::remove_file(&sidecar)?;
+    }
+    let (recorded, _) = super::snapshot::open_snapshot_working_set(&snapshot_dir)?;
+    let first: Vec<_> = recorded
+        .to_prefetch_ordered()
+        .iter()
+        .flat_map(|tier| tier.runs().map(|run| (run.offset, run.len)))
+        .collect();
+    if first.is_empty() {
+        warn!(
+            snapshot = %args.tag,
+            "no VM's use of the memory is recorded (snapshot serve), so nothing of it goes first"
+        );
+    }
+    let packed = tokio::task::spawn_blocking(move || {
+        pack(Pack {
+            dir: &dir,
+            tag: &args.tag,
+            first,
+            disk_reads: args.disk_reads.as_deref(),
+            out: &args.out,
+            front_chunk: u64::from(args.front_chunk) << 10,
+            chunk: u64::from(args.chunk) << 10,
+            written,
+        })
+    })
+    .await??;
+    println!("{}", serde_json::to_string(&packed)?);
+    Ok(())
+}
+
+/// A snapshot that is installed while it still arrives, for one command.
+pub(crate) struct Fetched {
+    work: Work,
+    fetch: Fetch,
+}
+
+impl Fetched {
+    pub(crate) fn tag(&self) -> String {
+        self.fetch.tag.clone()
+    }
+
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.fetch.socket.clone()
+    }
+
+    /// The snapshot's write set, if its maker had recorded one.
+    pub(crate) fn written(&self) -> Option<String> {
+        self.fetch.written.clone()
+    }
+
+    /// The command ended with `result`. Remove the snapshot, which nothing else can run without
+    /// its memory. A command that ended because the snapshot did not arrive fails with why.
+    pub(crate) async fn end(self, result: Result<()>) -> Result<()> {
+        let result = result.and_then(|()| match self.fetch.failure() {
+            Some(reason) => bail!("{reason}"),
+            None => Ok(()),
+        });
+        let fetch = self.fetch;
+        tokio::task::spawn_blocking(move || drop(fetch)).await?;
+        self.work.end(result).await
+    }
+}
+
+/// Begin to fetch the snapshot that `from` has the URLs of, and install it. With `starts_vm` what a
+/// starting VM uses comes before the rest.
+pub(crate) async fn fetch(from: &Path, connections: usize, starts_vm: bool) -> Result<Fetched> {
+    // What a killed command left has this snapshot's name.
+    crate::reclaim::reclaim_abandoned().await;
+    let work = Work::new("fetch")?;
+    match fetch_in(&work, from, connections, starts_vm).await {
+        Ok(fetch) => Ok(Fetched { work, fetch }),
+        Err(error) => work.end(Err(error)).await,
+    }
+}
+
+async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool) -> Result<Fetch> {
+    let (from, dir) = (from.to_path_buf(), work.path.clone());
+    let begin = move || Fetch::begin(&from, connections, starts_vm, &dir);
+    let fetch = tokio::task::spawn_blocking(begin).await??;
+    let generation = Uuid::new_v4();
+    work.owner.record(Resource::FetchedSnapshot {
+        path: paths::snapshot_dir().join(&fetch.tag),
+        generation,
+    })?;
+    super::snapshot_import::cmd_snapshot_import(SnapshotImportArgs {
+        input: None,
+        input_socket: None,
+        input_dir: Some(fetch.archive()),
+        memory_arrives: true,
+        overlay: None,
+        on: None,
+        tag: None,
+        link: false,
+        throwaway: false,
+        generation: Some(generation),
+    })
+    .await?;
+    fetch.report();
+    Ok(fetch)
+}
+
+#[cfg(test)]
+mod tests {
+    /// What a pack reads beside the archive, the write set and the working set, is of the
+    /// generation that it exports.
+    #[test]
+    fn a_pack_holds_the_snapshot_from_its_first_read() {
+        let source = include_str!("snapshot_remote.rs");
+        let body = &source[source.find("async fn pack_in(").unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("no {what}"));
+        let locked = at("let _generation = super::common::acquire_snapshot_dir_lock(");
+        assert!(locked < at("load_snapshot_with_generation"));
+        assert!(!body.contains("drop(_generation)"));
+    }
+}

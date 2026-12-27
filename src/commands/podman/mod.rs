@@ -1258,6 +1258,8 @@ fn snapshot_restore_args(
     crate::cli::SnapshotRunArgs {
         pid: None,
         snapshot: Some(snapshot_key.to_string()),
+        from: None,
+        fetch_connections: 64,
         name: Some(args.name.clone()),
         rootless_stack: args.rootless_stack,
         // This run's own: the pre-start key does not hold it, so the snapshot's recorded
