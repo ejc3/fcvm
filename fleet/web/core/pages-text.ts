@@ -5,12 +5,11 @@
 // pins each one; `isPageText` is how the tests check that a string on the page is one of them.
 //
 // Source notes behind the Setup lists (the owner's ruling: notes, not page text). The campaign
-// is renders-20261125: one boot, kernel 7.3.3-fcvm-57abeebe8d9c, summary in
-// bench/chromium/results/renders-20261125-summary.json. Kitesurf's bundle is
+// is renders-20261226: one boot, kernel 7.3.8-fcvm-43c13c1cb444, summary in
+// bench/chromium/results/renders-20261226-summary.json. Kitesurf's bundle is
 // //packages/engine:dist in Bazel's default mode, which is what the repository's deploy builds;
 // against -c opt (regimes bundle-*) it measured the same at its limit and at one in flight.
-// The host's kernel command line carries kvm-arm.mode=nested numa=off arm64.nv2, as
-// `make install-host-kernel` writes it.
+// The host records give its kernel command line as kvm-arm.mode=nested arm64.nv2.
 
 import { CHECK_TILE, NO_VIDEO_TILE } from "./novideo.ts";
 
