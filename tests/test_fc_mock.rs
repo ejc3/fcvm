@@ -695,20 +695,22 @@ async fn running_container(launched: &Launched, guard: &HangGuard) -> Result<(St
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     // Where the image is not on the machine yet, podman's own lines about the pull come first.
-    tokio::time::timeout(guard.left(), async {
+    let mut before = Vec::new();
+    let up = tokio::time::timeout(guard.left(), async {
         let (stream, _) = launched.output.accept().await?;
         let mut lines = BufReader::new(stream).lines();
-        let mut before = Vec::new();
         while let Some(line) = lines.next_line().await? {
             if line == "stdout:up" {
                 return Ok(());
             }
             before.push(line);
         }
-        anyhow::bail!("the container's output ended before `up`: {before:?}")
+        anyhow::bail!("the container's output ended before `up`")
     })
-    .await
-    .context("waiting for the container's output")??;
+    .await;
+    up.context("waiting for the container to print `up`")
+        .and_then(|up| up)
+        .with_context(|| format!("podman and the container had printed {before:?}"))?;
 
     let output = tokio::process::Command::new("podman")
         .args([

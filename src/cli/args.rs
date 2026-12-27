@@ -84,6 +84,12 @@ pub struct NetpoolServeArgs {
     #[arg(long)]
     pub slots: usize,
 
+    /// Keep this many namespaces free, whatever is lent: each one lent is replaced, up to
+    /// --slots in all, and one given back is destroyed when more than twice as many are free.
+    /// Without it all --slots are built at the start and kept.
+    #[arg(long)]
+    pub ready: Option<usize>,
+
     /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
     /// namespace only when it runs on the same stack: under `fcvm snapshot run
     /// --rootless-stack tun`, a pool started with tun.
@@ -1609,6 +1615,12 @@ pub struct ServeArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub create_timeout: u64,
+
+    /// Keep this many network namespaces built and free, so that a create takes one instead
+    /// of building it (`fcvm netpool serve`). By default twice the host's CPUs, at most 128. 0 keeps none, and so does --no-snapshot,
+    /// since only a restored sandbox takes one.
+    #[arg(long)]
+    pub ready_networks: Option<usize>,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -2482,6 +2494,21 @@ pub struct SnapshotCreateArgs {
     /// Cloud Hypervisor snapshots are always whole.
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,
+
+    /// Copy the guest's memory while the VM runs, and pause it only to write what changed since.
+    ///
+    /// Without it the VM is paused while its memory is written: all of it for a first snapshot,
+    /// or what it changed since its parent. With it that is written in up to five rounds, each
+    /// with what changed during the round before, and the pause writes the rest. The create as a
+    /// whole takes longer and writes more. The guest's CPUs stop for a moment at the start of
+    /// each round, and a guest that writes faster than the store takes it gains little.
+    /// The VM has to track dirty pages (one started with `--no-snapshot` or restored with
+    /// `--no-dirty-tracking` does not).
+    /// Refused for a VM that is confined, on huge pages or runs with nested virtualization, for a
+    /// clone that a memory server backs and that has no parent to write a difference over, and
+    /// for a Firecracker that does not say `copy-ahead` in its version. Firecracker VMs only.
+    #[arg(long, conflicts_with_all = ["disk_only", "full", "overlay", "gpu_warm", "memory_dir", "consume_parent"])]
+    pub copy_ahead: bool,
 
     /// Save only what the VM changed in the snapshot it was made from, packed against it: its
     /// memory and its disks. No memory file is written, not even for a moment.
