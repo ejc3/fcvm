@@ -445,4 +445,148 @@ mod tests {
             }
         }
     }
+
+    fn copy(table: &Table) -> Table {
+        Table {
+            slots: table
+                .slots
+                .iter()
+                .map(|slot| Slot {
+                    state: slot.state,
+                    generation: slot.generation,
+                })
+                .collect(),
+            ready: table.ready.clone(),
+            next_lease: table.next_lease,
+            waiting: table.waiting,
+            keep: table.keep,
+        }
+    }
+
+    /// A table as the Lean model writes one: its slots, its ready queue, its waiting claims.
+    fn key(table: &Table) -> String {
+        let letter = |slot: &Slot| match slot.state {
+            State::Idle => 'I',
+            State::Building => 'B',
+            State::Ready => 'R',
+            State::Leased(_) => 'L',
+            State::Resetting => 'S',
+            State::Destroying => 'D',
+        };
+        format!(
+            "{}/{}/{}",
+            table.slots.iter().map(letter).collect::<String>(),
+            table.ready.iter().map(u32::to_string).collect::<String>(),
+            table.waiting
+        )
+    }
+
+    /// Every call on `table`, in the order of `Pool.Table.calls`, each on a copy: the copy
+    /// afterwards, or `None` where the call was refused.
+    fn calls(table: &Table) -> Vec<Option<Table>> {
+        fn on(table: &Table, call: impl FnOnce(&mut Table) -> bool) -> Option<Table> {
+            let mut next = copy(table);
+            let done = call(&mut next);
+            // A refused call changes nothing.
+            if !done {
+                assert_eq!(key(&next), key(table));
+            }
+            done.then_some(next)
+        }
+        let slots = 0..table.slots.len() as SlotId;
+        let lease = |slot: SlotId| match table.state(slot) {
+            State::Leased(lease) => lease,
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        out.extend(slots.clone().map(|s| on(table, |t| t.start_build(s))));
+        out.extend(slots.clone().map(|s| on(table, |t| t.built(s).is_ok())));
+        out.push(on(table, |t| {
+            let claimed = t.claim();
+            if let Some(claimed) = claimed {
+                assert_eq!(t.state(claimed.slot), State::Leased(claimed.lease));
+                let holders = t
+                    .slots
+                    .iter()
+                    .filter(|s| s.state == State::Leased(claimed.lease));
+                assert_eq!(holders.count(), 1);
+            }
+            claimed.is_some()
+        }));
+        out.push(on(table, Table::wait));
+        out.push(on(table, |t| {
+            let waits = t.waiting() > 0;
+            if waits {
+                t.stop_waiting();
+            }
+            waits
+        }));
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.released(s, lease(s)).is_ok())),
+        );
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.released(s, table.next_lease).is_ok())),
+        );
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.reset_done(s).is_ok())),
+        );
+        out.extend(slots.clone().map(|s| on(table, |t| t.condemn(s).is_ok())));
+        out.push(on(table, |t| {
+            t.condemn_ready();
+            true
+        }));
+        out.extend(slots.map(|s| on(table, |t| t.destroyed(s).is_ok())));
+        out
+    }
+
+    /// Conformance with `verify/PoolVerify`, whose theorems are about its own table: from every
+    /// state three slots reach, keeping one free and keeping two, each call does what the
+    /// model's does. `table.fnv` is the model's text of all of them, as lines and FNV-1a, which
+    /// the Lean build holds to the model.
+    #[test]
+    fn the_table_does_what_the_model_does() {
+        let mut text = String::new();
+        for keep in [1, 2] {
+            let first = Table::new(3, keep);
+            let mut seen = std::collections::HashSet::from([key(&first)]);
+            let mut todo = VecDeque::from([first]);
+            while let Some(table) = todo.pop_front() {
+                let after: Vec<String> = calls(&table)
+                    .into_iter()
+                    .map(|next| match next {
+                        Some(next) => {
+                            let after = key(&next);
+                            if seen.insert(after.clone()) {
+                                todo.push_back(next);
+                            }
+                            after
+                        }
+                        None => "-".to_string(),
+                    })
+                    .collect();
+                text += &format!(
+                    "{keep} {} {}{} {}\n",
+                    key(&table),
+                    u8::from(table.wants_a_build()),
+                    u8::from(table.has_too_many()),
+                    after.join(" ")
+                );
+            }
+        }
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            format!("{} {hash}\n", text.lines().count()),
+            include_str!("../../verify/PoolVerify/table.fnv"),
+            "slots::Table and verify/PoolVerify differ. The model's lines: in verify/, \
+             `lake env lean --run PoolVerify/Table.lean`. The table's:\n{text}"
+        );
+    }
 }
