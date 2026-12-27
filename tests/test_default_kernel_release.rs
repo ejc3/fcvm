@@ -3174,3 +3174,37 @@ fn the_runner_image_waits_for_its_own_kernel_not_the_whole_run() {
         "scripts/build-ami.sh no longer takes the nested kernel; check another leg"
     );
 }
+
+/// `fcvm setup` builds a kernel on the spot when its release is absent, and that build needs
+/// pahole for BTF. So every script, image and guide that installs what a kernel build needs
+/// installs dwarves with it.
+#[test]
+fn every_list_of_kernel_build_packages_has_dwarves() {
+    for file in [
+        ".claude/CLAUDE.md",
+        "Containerfile",
+        "NESTED.md",
+        "README.md",
+        "bench/boot-race/box-setup.sh",
+        "fleet/ami/host/build.sh",
+        "fleet/ami/renders/build.sh",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let lists: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| line.contains("libelf-dev") && line.contains("flex"))
+            .collect();
+        assert!(
+            !lists.is_empty(),
+            "{file} has no list of kernel build packages"
+        );
+        for list in lists {
+            assert!(
+                list.contains("dwarves"),
+                "{file} leaves out dwarves: {list}"
+            );
+        }
+    }
+}
