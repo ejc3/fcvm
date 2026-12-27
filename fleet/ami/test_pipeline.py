@@ -3504,44 +3504,12 @@ def host_record(path):
     return dict(line.split(": ", 1) for line in Path(path).read_text().splitlines())
 
 
-BOOT_LINE_AB = HERE.parents[1] / "bench/chromium/results/renders-20261222-bootline-ab"
-
-
-def boot_line_problems(line, recorded, record, instance_type):
-    """Why the image may not boot `line` when the reference figures were measured on `recorded`.
-    One difference is allowed, numa=off left out, and only on the A/B in `record`: cells a* on the
-    recorded line and b* on the image's, each on the reference's type and each boot with one NUMA
-    node. Any other line means the campaign is measured again."""
-    if line == recorded:
-        return []
-    if line.split() != [word for word in recorded.split() if word != "numa=off"]:
-        return [f"{line!r} is not the recorded line {recorded!r}, nor that line without numa=off"]
-    problems = []
-    cells = {path.parent.name: host_record(path) for path in sorted(Path(record).glob("*/host-record.txt"))}
-    for arm, want in (("a", recorded), ("b", line)):
-        runs = {name: fields for name, fields in cells.items() if name.startswith(arm)}
-        if len({name.split("-")[0] for name in runs}) < 2:
-            problems.append(f"the A/B has fewer than two {arm} cells")
-        problems += [f"{name} ran {fields['cmdline']!r}" for name, fields in runs.items() if fields["cmdline"] != want]
-    problems += [f"{name} ran on {fields['host'].split()[0]}" for name, fields in cells.items()
-                 if fields["host"].split()[0] != instance_type]
-    nodes = Path(record, "numa-nodes.txt")
-    boots = re.findall(r"== cell (\w+) boot, (.*) kernel \S+\nparams: (.*?) *\nnodes: (\d+)\n",
-                       nodes.read_text() if nodes.is_file() else "")
-    if {cell for cell, *_ in boots} != {name.split("-")[0] for name in cells}:
-        problems.append("the record does not give every cell's NUMA nodes")
-    problems += [f"cell {cell} booted {params!r} with {count} NUMA nodes" for cell, _, params, count in boots
-                 if count != "1" or params != (recorded if cell.startswith("a") else line)]
-    return problems
-
-
 class RendersRecipeTests(unittest.TestCase):
     def test_the_boot_line_is_the_nested_arm64_profiles_and_the_references(self):
         import tomllib
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
         profile = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())["kernel_profiles"]["nested"]["arm64"]
-        # The host kernel's own line, without numa=off: a Starts host has two NUMA nodes. What lets
-        # it differ from the recorded campaign's is boot_line_problems' A/B record. Prep writes it to
+        # The host kernel's own line, without numa=off: a Starts host has two NUMA nodes. Prep writes it to
         # GRUB after make install-host-kernel all the same, so renders.conf alone names it.
         self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "arm64.nv2"])
         self.assertEqual(conf["RENDERS_BOOT_PARAMS"], profile["host_kernel"]["boot_args"])
@@ -3674,13 +3642,13 @@ class RendersRecipeTests(unittest.TestCase):
                          (conf["RENDERS_MAX_FCVM"], conf["RENDERS_MAX_ENGINES"]))
         launch = re.search(r"\nRENDERS_TYPE=(\S+)\n", (HERE / "build-ami.sh").read_text()).group(1)
         self.assertEqual(launch, summary["instance_type"])
-        # every run booted one line, and the image boots it, but for what the A/B record allows
+        # every run booted one line, and the image boots it
         records = sorted((summaries[0].parent / summary["campaign"]).glob("*/host-record.txt"))
         self.assertTrue(records)
         runs = {record.parent.name: host_record(record) for record in records}
         lines = {fields["cmdline"] for fields in runs.values()}
         self.assertEqual(len(lines), 1, lines)
-        self.assertEqual(boot_line_problems(conf["RENDERS_BOOT_PARAMS"], lines.pop(), BOOT_LINE_AB, launch), [])
+        self.assertEqual(conf["RENDERS_BOOT_PARAMS"], lines.pop())
         for run, fields in runs.items():
             with self.subTest(run=run):
                 self.assertEqual(fields["kitesurf"], conf["RENDERS_KITESURF_REV"])
@@ -3690,37 +3658,6 @@ class RendersRecipeTests(unittest.TestCase):
         host_kernel = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())[
             "kernel_profiles"]["nested"]["arm64"]["host_kernel"]
         self.assertEqual(summary["kernel"].split("-fcvm-")[0], host_kernel["kernel_version"])
-
-    def test_only_numa_off_may_leave_the_recorded_boot_line_and_only_with_the_ab(self):
-        recorded, line, kind = "kvm-arm.mode=nested numa=off arm64.nv2", "kvm-arm.mode=nested arm64.nv2", "m8gd.metal-24xl"
-        self.assertEqual(boot_line_problems(recorded, recorded, "/nonexistent", kind), [])
-        self.assertEqual(boot_line_problems(line, recorded, BOOT_LINE_AB, kind), [])
-        for other in ("kvm-arm.mode=nested", "arm64.nv2 kvm-arm.mode=nested", line + " mitigations=off",
-                      "kvm-arm.mode=nested numa=on arm64.nv2", recorded + " quiet", "kvm-arm.mode=nvhe arm64.nv2", ""):
-            with self.subTest(line=other):
-                self.assertTrue(boot_line_problems(other, recorded, BOOT_LINE_AB, kind))
-        self.assertTrue(boot_line_problems(line, recorded, BOOT_LINE_AB, "c9gd.metal-48xl"))
-        def without(change):
-            with tempfile.TemporaryDirectory() as tmp:
-                copy_of = Path(tmp, "ab")
-                shutil.copytree(BOOT_LINE_AB, copy_of)
-                change(copy_of)
-                return boot_line_problems(line, recorded, copy_of, kind)
-        def edit(name, old, new):
-            def change(root):
-                text = Path(root, name).read_text()
-                self.assertIn(old, text)
-                Path(root, name).write_text(text.replace(old, new))
-            return change
-        self.assertEqual(without(lambda root: None), [])
-        for name, change in (("no record", shutil.rmtree), ("no node counts", lambda root: Path(root, "numa-nodes.txt").unlink()),
-                             ("two nodes", edit("numa-nodes.txt", "nodes: 1", "nodes: 2")),
-                             ("one b cell", lambda root: [shutil.rmtree(p) for p in root.glob("b2-*")]),
-                             ("b on the old line", edit("b1-held/host-record.txt", "nested arm64", "nested numa=off arm64")),
-                             ("a on the new line", edit("a2-held/host-record.txt", " numa=off", "")),
-                             ("another type", edit("b2-held/host-record.txt", "m8gd.metal-24xl", "m8gd.metal-48xl"))):
-            with self.subTest(record=name):
-                self.assertTrue(without(change))
 
     def test_the_build_writes_the_agents_environment_and_runs_the_agent_check(self):
         _, phases = renders_phases()
