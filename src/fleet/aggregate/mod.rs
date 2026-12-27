@@ -16,7 +16,9 @@
 //! of them has delivered a frame at or after `from_frame` (or `swap_wait` has passed); then
 //! the new pipeline takes over at once, from a frame every tile has. Viewers get a new header
 //! and a keyframe at the swap, and never a frame mixing generations. A layout of the same
-//! generation (a renderer URL changed) replaces the pipeline at once.
+//! generation in which only renderer URLs changed (a tile restarted) moves those tiles'
+//! readers within the running pipeline: the stream goes on, the other tiles with it. Any
+//! other layout of the same generation replaces the pipeline at once.
 
 pub mod child;
 pub mod codec;
@@ -501,11 +503,35 @@ struct Live {
     finish: watch::Sender<bool>,
     /// The layout it composes, to start it again with.
     layout: Layout,
+    /// The layout's tiles' URLs, which its tile readers follow.
+    urls: watch::Sender<Vec<Option<String>>>,
     /// It warms to try again a layout whose pipeline stopped in the swap.
     retry: bool,
     started: Instant,
     /// Resolves when the pipeline's task has ended, for any reason.
     exited: oneshot::Receiver<()>,
+}
+
+impl Live {
+    /// Move the pipeline to `l` if only its tiles' URLs differ, and say whether it did. The
+    /// frame it starts at does not count: a retried layout has a later one of its own.
+    fn follow(&mut self, l: &Layout) -> bool {
+        let mut same = l.clone();
+        same.from_frame = self.layout.from_frame;
+        for (tile, own) in same.tiles.iter_mut().zip(&self.layout.tiles) {
+            tile.url.clone_from(&own.url);
+        }
+        if same != self.layout {
+            return false;
+        }
+        self.layout.tiles.clone_from(&l.tiles);
+        self.urls.send_replace(urls(l));
+        true
+    }
+}
+
+fn urls(l: &Layout) -> Vec<Option<String>> {
+    l.tiles.iter().map(|t| t.url.clone()).collect()
 }
 
 /// A pipeline's controls, for `layout`: the swap's end, the pipeline's end, what says the
@@ -529,6 +555,7 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
         publish: publish_tx,
         until: until_tx,
         finish: finish_tx,
+        urls: watch::channel(urls(&layout)).0,
         layout,
         retry: false,
         started: Instant::now(),
@@ -547,8 +574,9 @@ fn start(
     let (live, gate, ready_rx, exit_tx) = controls(layout.clone(), turn);
     let token = live.token.clone();
     let (s, c, o) = (shared.clone(), codec.clone(), opts.clone());
+    let urls = live.urls.subscribe();
     tokio::spawn(async move {
-        if let Err(e) = pipeline(s, c, o, layout, gate, token).await {
+        if let Err(e) = pipeline(s, c, o, layout, urls, gate, token).await {
             tracing::warn!(error = %format!("{e:#}"), "aggregate pipeline stopped");
         }
         // Dropped unsent if the pipeline panicked, which the receiver sees the same way.
@@ -633,6 +661,11 @@ pub async fn run(
         if fresh {
             fresh = false;
             if let Some(l) = layouts.borrow_and_update().clone() {
+                // Only URLs changed in the newest layout: its pipeline goes on.
+                let newest = warming.as_mut().map(|(w, _)| w).or(current.as_mut());
+                if newest.is_some_and(|p| p.follow(&l)) {
+                    continue;
+                }
                 // A newer layout supersedes one still warming.
                 if let Some((w, _)) = warming.take() {
                     w.token.cancel();
@@ -914,6 +947,7 @@ async fn pipeline(
     codec: Arc<dyn Codec>,
     opts: Options,
     layout: Layout,
+    urls: watch::Receiver<Vec<Option<String>>>,
     gate: Gate,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -930,24 +964,22 @@ async fn pipeline(
     };
     let (ev_tx, ev_rx) = mpsc::channel::<TileEvent>(256);
     for (i, t) in layout.tiles.iter().enumerate() {
-        if let Some(url) = &t.url {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            let mut full = format!("{url}{sep}h={}", tile_height(t.rect, g.full_height));
-            if !opts.tile_query.is_empty() {
-                full.push('&');
-                full.push_str(&opts.tile_query);
-            }
-            tokio::spawn(tile::read(
-                i,
-                full,
-                layout.admit_keys.clone(),
-                codec.clone(),
-                opts.fps,
-                g.full_height,
-                ev_tx.clone(),
-                cancel.clone(),
-            ));
+        let mut query = format!("h={}", tile_height(t.rect, g.full_height));
+        if !opts.tile_query.is_empty() {
+            query.push('&');
+            query.push_str(&opts.tile_query);
         }
+        tokio::spawn(tile::follow(
+            i,
+            urls.clone(),
+            query,
+            layout.admit_keys.clone(),
+            codec.clone(),
+            opts.fps,
+            g.full_height,
+            ev_tx.clone(),
+            cancel.clone(),
+        ));
     }
     drop(ev_tx);
     let now = || now_ms() as f64;
@@ -2856,6 +2888,7 @@ mod tests {
             Arc::new(codec::Raw),
             opts,
             layout,
+            watch::channel(vec![None]).1,
             gate,
             cancel.clone(),
         ));
@@ -3038,6 +3071,7 @@ mod tests {
             Arc::new(codec::Narrow::new(vec![])),
             small(),
             black(1, now_ms(), 0),
+            watch::channel(vec![None]).1,
             gate,
             cancel.clone(),
         ));
