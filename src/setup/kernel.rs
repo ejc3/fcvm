@@ -6902,6 +6902,11 @@ cp vmlinux arch/arm64/boot/Image
 "#,
         );
         write_executable(&fake_bin.join("pahole"), "#!/bin/sh\n");
+        // The x86 build strips the kernel with objcopy, which refuses this one: it is text.
+        write_executable(
+            &fake_bin.join("objcopy"),
+            "#!/bin/sh\n[ \"$1\" = --strip-debug ] && cp \"$2\" \"$3\"\n",
+        );
 
         let profile = KernelProfile {
             kernel_version: "1.2.3".to_string(),
