@@ -1681,15 +1681,19 @@ async fn list_written_pages(
     if now.0.generation_id != of {
         return Ok(());
     }
-    let image = dir.join(MEMORY_NAME);
+    let image = &now.0.memory_path;
     let written = match written {
         None if image.exists() => {
-            let own = write_set::Target::at_restore(&dir, &image, &dir.join("config.json"))?;
+            let own = write_set::Target::at_restore(&dir, image, &dir.join("config.json"))?;
             write_set::parent_set(&own)?
         }
         written => written,
     };
     let Some(written) = written else {
+        warn!(
+            snapshot,
+            "no write set of this snapshot is recorded, so VMs copy the pages they write one by one"
+        );
         return Ok(());
     };
     prefault_list::install_written(&dir, memory, &write_set::parse(&written)?)
@@ -11102,6 +11106,46 @@ mod tests {
         drop(replaces);
         lists(config.generation_id).await.unwrap();
         assert!(list.exists());
+    }
+
+    /// A snapshot on this host comes with no write set: the hold reads the one beside its memory.
+    #[tokio::test]
+    async fn a_hold_reads_the_write_set_of_a_snapshot_on_this_host() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let dir = snapshots.join("base");
+        let set = crate::storage::write_set::Target::at_restore(
+            &dir,
+            &config.memory_path,
+            &dir.join("config.json"),
+        )
+        .unwrap();
+        std::fs::write(set.provisional(), "0 65536\n").unwrap();
+        list_written_pages(snapshots, "base", config.generation_id, 1 << 20, None)
+            .await
+            .unwrap();
+        let list = dir.join(crate::storage::prefault_list::FILE);
+        assert!(list.exists(), "the snapshot's write set was not read");
+    }
+
+    #[tokio::test]
+    async fn a_hold_says_when_its_snapshot_has_no_write_set() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let log = snapshots.join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let logged = tracing::subscriber::set_default(subscriber);
+        list_written_pages(snapshots, "base", config.generation_id, 1 << 20, None)
+            .await
+            .unwrap();
+        drop(logged);
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("no write set"), "nothing was said: {said:?}");
     }
 
     /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,

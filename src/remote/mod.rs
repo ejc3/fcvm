@@ -10,5 +10,7 @@ mod http;
 mod manifest;
 mod pack;
 
+#[cfg(test)]
+pub(crate) use fetch::archive_of_pack;
 pub use fetch::Fetch;
 pub use pack::{pack, Pack, Packed};

@@ -161,6 +161,17 @@ impl UnpackedArchive {
     }
 }
 
+/// `trailer.json` without its record of the file `name`, for an archive that leaves it out.
+pub(crate) fn without_entry(trailer: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut parsed: Trailer = serde_json::from_slice(trailer).context("parsing trailer.json")?;
+    let listed = parsed.entries.len();
+    parsed.entries.retain(|entry| entry.name != name);
+    if parsed.entries.len() == listed {
+        return Ok(trailer.to_vec());
+    }
+    Ok(serde_json::to_vec(&parsed)?)
+}
+
 /// The bytes of one unpacked file, as an archive's reader gives them.
 pub struct UnpackedData {
     file: File,
