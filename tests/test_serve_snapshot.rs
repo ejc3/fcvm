@@ -194,6 +194,10 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
         state.config.snapshot_name
     );
     assert!(state.config.snapshot_name.is_some());
+    assert!(
+        state.netpool.is_some(),
+        "a restored sandbox built its own network instead of taking one of the server's"
+    );
     assert_eq!(
         state.config.labels.get("suite").map(String::as_str),
         Some("serve-cache"),
@@ -212,8 +216,29 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
         "destroy returned while the sandbox's fcvm process {child:?} was still running"
     );
 
-    common::kill_process(serve.id().context("serve pid")?).await;
-    let _ = serve.wait().await;
+    // A second server's sandbox takes nothing from the first one's pool: it outlives it.
+    let (mut other, other_base) = start_serve(&[], true).await?;
+    let id = create(&client, &other_base).await?;
+    let pool = common::children_of(serve.id().context("serve pid")?);
+    let tree = descendants(serve.id().context("serve pid")?);
+    anyhow::ensure!(!pool.is_empty(), "the server has no pool process");
+    // SIGTERM, which stops the pool after the sandboxes.
+    // SAFETY: kill takes no pointers, and the server is not reaped yet.
+    unsafe { libc::kill(serve.id().context("serve pid")? as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(120), serve.wait())
+        .await
+        .context("the server did not stop")??;
+    assert!(status.success(), "{status}");
+    let left = wait_gone(&tree, Duration::ZERO).await;
+    assert!(
+        left.is_empty(),
+        "the server left its pool running: {left:?}"
+    );
+    let out = run_command(&client, &other_base, &id, "echo still-here").await?;
+    assert_eq!(out.trim(), "still-here");
+    destroy(&client, &other_base, &id).await?;
+    common::kill_process(other.id().context("serve pid")?).await;
+    let _ = other.wait().await;
     Ok(())
 }
 
@@ -261,14 +286,15 @@ async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut children = Vec::new();
     while Instant::now() < deadline {
+        // The healthy sandbox, the pending one and the server's network pool.
         children = common::children_of(serve_pid);
-        if children.len() >= 2 {
+        if children.len() >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     anyhow::ensure!(
-        children.len() >= 2,
+        children.len() >= 3,
         "the second create never started a process"
     );
     let tree = descendants(serve_pid);
