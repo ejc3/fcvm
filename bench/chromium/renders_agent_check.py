@@ -95,8 +95,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import renders_teardown_check as census_of  # noqa: E402
 
 MODULE_CGROUPS = ("renders-fcvm", "renders-engines", "renders-harness")
-OVERLAY = {"text": "agent check", "transform": "invert", "chromium_only": True, "seq": 1}
-OVERLAY_STYLE = "filter:invert(1)"
+OVERLAY = {"text": "agent check", "transform": "tilt", "chromium_only": True, "seq": 1}
+OVERLAY_STYLE = "transform:perspective(900px) rotateY(20deg)"
 
 
 def order(run, overlay=None):

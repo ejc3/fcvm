@@ -3712,7 +3712,7 @@ mod tests {
         assert!(before.sides["fcvm"].renders_per_s > 0.0);
         assert_eq!(before.overlay_seq, None);
 
-        let o = order(true, Some(("<b>hi</b> & 'you'", "invert", 7)));
+        let o = order(true, Some(("<b>hi</b> & 'you'", "tilt", 7)));
         let applied = apply_order(&mut wall, &mut served, &files, Some(&o), 3_000);
         assert_eq!(applied.unwrap(), Applied::Run);
         let fcvm = std::fs::read_to_string(&files[0]).unwrap();
@@ -3724,7 +3724,7 @@ mod tests {
             "{fcvm}"
         );
         assert!(!fcvm.contains("<b>"), "{fcvm}");
-        assert!(fcvm.contains("invert(1)") && !kite.contains("invert(1)"));
+        assert!(fcvm.contains("rotateY(20deg)") && !kite.contains("rotateY(20deg)"));
         assert!(
             kite.contains("fcvm-overlay"),
             "the text goes to both sides: {kite}"

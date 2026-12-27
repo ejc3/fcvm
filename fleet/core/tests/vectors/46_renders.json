@@ -142,7 +142,7 @@
     },
     {
       "args": {
-        "name": "invert"
+        "name": "tilt"
       },
       "at": 5000,
       "id": "t3",
@@ -152,7 +152,7 @@
     },
     {
       "args": {
-        "name": "invert"
+        "name": "tilt"
       },
       "at": 14000,
       "id": "t4",
@@ -259,9 +259,7 @@
         "/view/renders/pages/1/id": "hn",
         "/view/renders/report": null,
         "/view/renders/transforms/chromium_only": [
-          "invert",
-          "tilt",
-          "blur"
+          "tilt"
         ]
       },
       "note": "a host that runs the mode: its pages and CPUs a side, no report yet, nothing set"
@@ -315,7 +313,7 @@
         "/renders_order/overlay/seq": 2,
         "/view/renders/overlay/chromium_only": true,
         "/view/renders/overlay/text": "hello there",
-        "/view/renders/overlay/transform": "invert",
+        "/view/renders/overlay/transform": "tilt",
         "/view/renders/overlay/until": 134000
       },
       "note": "a transform joins the text; a Chromium-only one is marked for the page and the host"
@@ -342,7 +340,7 @@
       "after": 8,
       "checks": {
         "/receipts/t7/outcome": "refused",
-        "/receipts/t7/reason": "args.name must be one of mirror, flip, rotate, scale, zoom, skew, invert, tilt, blur"
+        "/receipts/t7/reason": "args.name must be one of mirror, flip, rotate, scale, zoom, skew, invert, blur, tilt"
       },
       "note": "a transform is a name from the lists, never CSS"
     },
@@ -436,7 +434,7 @@
       },
       {
         "args": {
-          "name": "invert"
+          "name": "tilt"
         },
         "at": 14000,
         "id": "t4",

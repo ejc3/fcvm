@@ -83,7 +83,7 @@ function renders(over: Partial<Renders> = {}): Renders {
     frame_url_v4: "wss://renders-h1-tok-v4.tiles.example.test/frames",
     draining: false,
     overlay: null,
-    transforms: { both: ["mirror", "flip", "rotate", "scale", "zoom", "skew"], chromium_only: ["invert", "tilt", "blur"] },
+    transforms: { both: ["mirror", "flip", "rotate", "scale", "zoom", "skew", "invert", "blur"], chromium_only: ["tilt"] },
     max_overlay_chars: 40,
     change_interval_s: 30,
     ...over,
@@ -240,7 +240,7 @@ describe("a tile zoomed in on", () => {
   });
 
   it("a Chromium-only transform compares nothing", () => {
-    const overlay = { text: null, transform: "invert", chromium_only: true, until: T0 + 60_000, seq: 1 };
+    const overlay = { text: null, transform: "tilt", chromium_only: true, until: T0 + 60_000, seq: 1 };
     expect(rows(pagesView(input({ state: stateWith(fleetWith(renders({ overlay }))) })), "fcvm")).toEqual([["VMs so far", "40"], ["Total", "100 ms"]]);
   });
 
@@ -445,13 +445,13 @@ describe("the centre", () => {
   });
 
   it("compares nothing while a Chromium-only transform is set, and Kitesurf's half says so", () => {
-    const st = stateWith(fleetWith(renders({ overlay: { text: null, transform: "invert", chromium_only: true, until: T0 + 60_000, seq: 2 } })));
+    const st = stateWith(fleetWith(renders({ overlay: { text: null, transform: "tilt", chromium_only: true, until: T0 + 60_000, seq: 2 } })));
     const v = pagesView(input({ state: st }));
     expect(v.centre.sooner).toBeNull();
     expect(v.centre.rate).toBeNull();
     expect(v.centre.cpu).toBeNull();
     expect(allTiles(v).some((t) => t.filled)).toBe(false);
-    expect(v.halves[1]!.notApplied).toBe("Invert: not applied here.");
+    expect(v.halves[1]!.notApplied).toBe("Tilt: not applied here.");
     expect(v.halves[0]!.notApplied).toBeNull();
     // a transform both sides draw compares as usual
     const both = pagesView(input({ state: stateWith(fleetWith(renders({ overlay: { text: null, transform: "mirror", chromium_only: false, until: T0 + 60_000, seq: 2 } }))) }));
@@ -472,8 +472,8 @@ describe("the overlay and the transforms", () => {
     expect(c.maxChars).toBe(40);
     expect(c.placeholder).toBe("Write on every page");
     expect(c.groups.map((g) => [g.heading, g.buttons.map((b) => b.label)])).toEqual([
-      ["Both", ["Mirror", "Flip", "Rotate", "Scale", "Zoom", "Skew"]],
-      ["Chromium only", ["Invert", "Tilt", "Blur"]],
+      ["Both", ["Mirror", "Flip", "Rotate", "Scale", "Zoom", "Skew", "Invert", "Blur"]],
+      ["Chromium only", ["Tilt"]],
     ]);
     expect(c.groups[1]!.buttons.find((b) => b.name === "tilt")!.pressed).toBe(true);
     expect(c.clear.disabled).toBe(false);
@@ -651,7 +651,7 @@ describe("every string the view holds is one of the mode's", () => {
     ["phone", input({ phone: true })],
     ["unreachable", input({ link: unreachable, frames: framesInit() })],
     ["no host", input({ state: stateWith(fleetWith(null)), link: linkInit(), frames: framesInit() })],
-    ["chromium only", input({ state: stateWith(fleetWith(renders({ overlay: { text: "a b", transform: "blur", chromium_only: true, until: T0 + 9000, seq: 3 } }))) })],
+    ["chromium only", input({ state: stateWith(fleetWith(renders({ overlay: { text: "a b", transform: "tilt", chromium_only: true, until: T0 + 9000, seq: 3 } }))) })],
   ];
   it.each(cases)("%s", (_n, inp) => {
     const out: string[] = [];
@@ -721,7 +721,7 @@ describe("review fixes: the view", () => {
       "Left: each render restores a Firecracker microVM from a snapshot of running, unmodified Chromium. The restore is inside every time shown.",
       "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.",
       "Each side has the same 40 pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for 5 minutes, then tries one more.",
-      "Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.",
+      "Text or a transform you add is put into the pages before they are rendered. Tilt is applied on the left only: Kitesurf doesn't render it.",
     ]);
   });
 

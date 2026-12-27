@@ -136,7 +136,7 @@ export const WHAT_IS_2 = "Left: each render restores a Firecracker microVM from 
 export const WHAT_IS_3 = "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.";
 export const whatIs4 = (k: string, m: string) =>
   `Each side has the same ${k} pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for ${m} minutes, then tries one more.`;
-export const WHAT_IS_OVERLAY = "Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.";
+export const WHAT_IS_OVERLAY = "Text or a transform you add is put into the pages before they are rendered. Tilt is applied on the left only: Kitesurf doesn't render it.";
 
 // ---- under the wall ----------------------------------------------------------------------------
 
