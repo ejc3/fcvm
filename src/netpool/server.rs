@@ -1095,7 +1095,7 @@ fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
 /// slot's pasta cannot bind a control socket longer than `sockaddr_un` holds; it reports
 /// that as a startup failure it retries, the slot never becomes ready, and every claim
 /// waits for a pool that never answers.
-fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
+pub(crate) fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
     let deepest = deepest_socket(dir, slots);
     let length = deepest.as_os_str().len();
     anyhow::ensure!(

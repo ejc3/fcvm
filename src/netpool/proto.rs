@@ -251,8 +251,8 @@ mod tests {
         assert_eq!(dir(None).unwrap(), user.path());
         assert_eq!(dir(Some("")).unwrap(), user.path());
         for _ in 0..2 {
-            let own = dir(Some("serve-8090")).unwrap();
-            assert_eq!(own, user.path().join("serve-8090"));
+            let own = dir(Some("s8090")).unwrap();
+            assert_eq!(own, user.path().join("s8090"));
             assert!(own.is_dir());
         }
         for bad in ["..", "a/b", "slots/0", "a.b", "slots"] {

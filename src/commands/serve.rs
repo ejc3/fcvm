@@ -1649,9 +1649,10 @@ fn pool_size(
 struct NetworkPool(tokio::process::Child);
 
 /// The name of the pool of the server on `port`. A port has one server, so the pool that a new
-/// one finds under this name is the last one's, which is stopping.
+/// one finds under this name is the last one's, which is stopping. The name is short because it
+/// is in the path of the pool's sockets, which Linux limits to 107 bytes.
 fn pool_name(port: u16) -> String {
-    format!("serve-{port}")
+    format!("s{port}")
 }
 
 impl NetworkPool {
@@ -1840,6 +1841,16 @@ mod tests {
     }
 
     /// The create handler waits on the state's timeout, not a constant.
+    /// The runtime directory of a container run is the deepest fcvm makes by itself, and the
+    /// largest pool of the server on any port still binds its sockets there.
+    #[test]
+    fn the_network_pool_fits_the_runtime_directory_of_a_container() {
+        let id = "0".repeat(16);
+        let dir = format!("/mnt/fcvm-btrfs/crt/{id}/boot-{id}/netpool/0-host1000");
+        let dir = std::path::Path::new(&dir).join(pool_name(u16::MAX));
+        crate::netpool::server::check_socket_budget(&dir, 4096).unwrap();
+    }
+
     #[test]
     fn create_handler_waits_on_the_configured_timeout() {
         let src = include_str!("serve.rs");
