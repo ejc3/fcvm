@@ -516,18 +516,26 @@ fn needs_no_podman(request: &ExecRequest) -> bool {
         && request.env.iter().all(|entry| entry.contains('='))
 }
 
-/// The id of the container `podman exec --latest` would pick, when that is known without
-/// asking podman: `id` is the only container its runtime holds.
+/// Whether `id` is the container `podman exec --latest` would pick, when that is known
+/// without asking podman: no other is in podman's storage, which has a directory for each
+/// container, started or not, with its bundle inside.
 fn only_container(crun_root: &std::path::Path, id: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(crun_root) else {
-        return false;
+    let others = || -> Option<bool> {
+        let status = std::fs::read(crun_root.join(id).join("status")).ok()?;
+        let status: serde_json::Value = serde_json::from_slice(&status).ok()?;
+        let own = std::path::Path::new(status["bundle"].as_str()?).parent()?;
+        if own.file_name()? != id {
+            return None;
+        }
+        let mut names = std::fs::read_dir(own.parent()?).ok()?;
+        Some(names.any(|entry| {
+            entry.map_or(true, |entry| {
+                let name = entry.file_name();
+                name != id && name.to_str().is_some_and(crate::container::is_container_id)
+            })
+        }))
     };
-    // crun keeps `.cache` and `.empty-directory` of its own beside the containers.
-    let mut names = entries
-        .filter_map(|entry| entry.ok())
-        .map(|e| e.file_name())
-        .filter(|name| !name.as_encoded_bytes().starts_with(b"."));
-    names.next().is_some_and(|name| name == id) && names.next().is_none()
+    others() == Some(false)
 }
 
 /// Runs `crun exec`: $1 is crun's log, $2 its state root, $3 the process file, $4 the
@@ -854,20 +862,29 @@ mod tests {
         assert!(!with(|r| r.in_container = false));
     }
 
-    /// `--latest` names the newest container, so with a second one podman has to choose.
+    /// `--latest` names the newest container, so with a second one podman has to choose, also
+    /// one that was created and never started, which crun knows nothing of.
     #[test]
     fn a_second_container_keeps_the_command_on_podman() {
-        let root = tempfile::tempdir().unwrap();
-        // crun's own, in the state root of every container it has started.
-        std::fs::create_dir(root.path().join(".cache")).unwrap();
-        std::fs::create_dir(root.path().join(".empty-directory")).unwrap();
-        assert!(!only_container(root.path(), "a"));
-        std::fs::create_dir(root.path().join("a")).unwrap();
-        assert!(only_container(root.path(), "a"));
-        assert!(!only_container(root.path(), "b"));
-        std::fs::create_dir(root.path().join("b")).unwrap();
-        assert!(!only_container(root.path(), "a"));
-        assert!(!only_container(&root.path().join("none"), "a"));
+        let dir = tempfile::tempdir().unwrap();
+        let (crun, storage) = (
+            dir.path().join("crun"),
+            dir.path().join("overlay-containers"),
+        );
+        let (ours, other) = ("a".repeat(64), "b".repeat(64));
+        assert!(!only_container(&crun, &ours));
+        std::fs::create_dir_all(crun.join(&ours)).unwrap();
+        // crun's own, in the state root of every container it has started, and podman's.
+        std::fs::create_dir(crun.join(".cache")).unwrap();
+        std::fs::create_dir_all(storage.join(&ours)).unwrap();
+        std::fs::write(storage.join("containers.json"), "[]").unwrap();
+        assert!(!only_container(&crun, &ours), "without crun's status");
+        let status = serde_json::json!({ "bundle": storage.join(&ours).join("userdata") });
+        std::fs::write(crun.join(&ours).join("status"), status.to_string()).unwrap();
+        assert!(only_container(&crun, &ours));
+        assert!(!only_container(&crun, &other));
+        std::fs::create_dir(storage.join(&other)).unwrap();
+        assert!(!only_container(&crun, &ours), "with one never started");
     }
 
     /// The script with a stand-in crun: the command's own status and output pass through,

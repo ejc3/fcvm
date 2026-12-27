@@ -4389,7 +4389,7 @@ fn write_process_file(
     name: &str,
 ) -> Result<std::path::PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let dir = std::path::Path::new(EXEC_PROCESS_DIR);
     match std::fs::DirBuilder::new().mode(0o755).create(dir) {
         Ok(()) => {}
@@ -4400,19 +4400,31 @@ fn write_process_file(
     // One writer of each name at a time (one restore, one health task); a file here is a
     // killed one's.
     let _ = std::fs::remove_file(&path);
+    new_process_file(&path, |file| {
+        file.write_all(process.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&*file, Some(uid), Some(gid))
+                .with_context(|| format!("handing {} to uid {uid}", path.display()))?;
+        }
+        Ok(())
+    })?;
+    Ok(path)
+}
+
+/// A new file at `path` that `fill` writes.
+fn new_process_file(
+    path: &std::path::Path,
+    fill: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(process.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))?;
-    if let Some((uid, gid)) = owner {
-        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
-            .with_context(|| format!("handing {} to uid {uid}", path.display()))?;
-    }
-    Ok(path)
+    fill(&mut file).inspect_err(|_| drop(std::fs::remove_file(path)))
 }
 
 /// Write the OCI process of an exec session running `args` in the container `id` names, for
@@ -9220,6 +9232,21 @@ mod tests {
             None
         );
         assert!(super::users_container_cgroup(b"not json", id).is_err());
+    }
+
+    /// Every exec has a file name of its own, so one left by each failed write would add up.
+    #[test]
+    fn a_process_file_that_was_not_written_whole_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec-0.json");
+        let made = new_process_file(&path, |file| {
+            io::Write::write_all(file, b"{")?;
+            anyhow::bail!("no space")
+        });
+        assert_eq!(made.unwrap_err().to_string(), "no space");
+        assert!(!path.exists());
+        new_process_file(&path, |file| Ok(io::Write::write_all(file, b"{}")?)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
     }
 
     /// `-w` replaces the directory; `-e` entries come after the container's, so they win.
