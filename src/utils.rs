@@ -12,10 +12,11 @@ use tracing::{info, warn};
 
 /// `text` with the query of every URL cut: a query can be a signature that lets anybody who
 /// reads it read the object, and what fcvm prints ends up in logs. A query is what follows a
-/// `?` up to the next space or quote and holds a letter or a digit, with or without a scheme
-/// before it. It need not be a name and a value.
+/// `?` up to the next space and holds a letter or a digit, with or without a scheme before it.
+/// It need not be a name and a value, and it can hold quotes, so only the punctuation at the
+/// very end of the word stays.
 pub fn without_queries(text: &str) -> Cow<'_, str> {
-    let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'`<>".contains(c);
+    let ends = |c: char| c.is_whitespace() || c.is_control();
     let query = |word: &str| {
         word.find('?')
             .filter(|at| word[at + 1..].contains(char::is_alphanumeric))
@@ -28,11 +29,10 @@ pub fn without_queries(text: &str) -> Cow<'_, str> {
         let word = part.trim_end_matches(ends);
         match query(word) {
             Some(at) => {
+                let kept = word.trim_end_matches(|c| "\"'`<>()[]{},:;.".contains(c));
                 shown += &word[..=at];
                 shown += "...";
-                if word.ends_with(':') {
-                    shown.push(':');
-                }
+                shown += &word[kept.len()..];
             }
             None => shown += word,
         }

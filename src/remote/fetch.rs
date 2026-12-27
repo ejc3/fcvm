@@ -1015,6 +1015,9 @@ mod tests {
             "store.example/manifest?sig=TOKEN",
             // A query need not be a name and a value.
             "http://store.example/manifest?TOKEN",
+            // A query can hold quotes.
+            "http://store.example/manifest?name=O'Reilly&sig=TOKEN",
+            "http://store.example/manifest?token='TOKEN'",
         ] {
             let said = said(Path::new(url));
             assert!(said.contains(r#"{"manifest":URL,"data":URL}"#), "{said}");
