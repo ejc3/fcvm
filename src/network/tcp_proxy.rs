@@ -118,8 +118,8 @@ impl Drop for Relay {
 
 /// How many connections the relays of one call may hold at once: those relaying and
 /// those whose upstream dial is still in progress. Each holds a task and two descriptors,
-/// and up to four more once it moves bulk data: a pipe per direction (`splice_relay`), of
-/// up to 1 MiB each where the kernel allows it. fcvm raises RLIMIT_NOFILE to the hard
+/// and up to four more while it moves bulk data: a pipe per direction (`splice_relay`,
+/// which states the memory they can hold). fcvm raises RLIMIT_NOFILE to the hard
 /// limit, at least 65536, at startup, and a connection that cannot get a pipe copies
 /// instead. At the limit a relay stops accepting, so a new client waits in its listener's accept queue (capped by
 /// net.core.somaxconn), and once that is full the kernel stops answering its SYN and

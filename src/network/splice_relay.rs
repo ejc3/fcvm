@@ -10,9 +10,15 @@
 //! caused the EAGAIN would wait for an event that never comes. Therefore the pipe is
 //! filled only when it is empty and then drained completely: on the way in EAGAIN can
 //! only be the socket, and on the way out, with bytes in the pipe, only the socket.
+//!
+//! Memory: a pipe keeps the default size, 16 pages, and a connection has at most two,
+//! so the relay's connection limit bounds them: 4096 connections x 2 x 64 KiB = 512 MiB
+//! with 4 KiB pages. A direction that has had nothing to read for [`QUIET`] closes its
+//! pipe and copies again.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::time::Duration;
 
 use nix::fcntl::OFlag;
 use nix::sys::socket::{recv, MsgFlags};
@@ -23,33 +29,58 @@ use tracing::debug;
 
 /// The size of `copy_bidirectional`'s buffers.
 const BUFFER: usize = 8 * 1024;
-/// Pipe sizes to ask for, largest first. Refused for all of them (EPERM above
-/// fs.pipe-max-size or the user's pipe page limits), a pipe keeps the size it was made with.
-const PIPE_SIZES: [libc::c_int; 4] = [1 << 20, 1 << 19, 1 << 18, 1 << 17];
+/// How long a direction with an empty pipe waits for its socket before it closes the pipe.
+const QUIET: Duration = Duration::from_secs(10);
 /// The most one splice from a socket asks for; the pipe's size bounds it further.
 const SPLICE_MAX: usize = 1 << 20;
 /// A direction yields to the runtime after moving this much by splice.
 const YIELD_BYTES: usize = 1 << 20;
 
-/// The read and the write end.
-type Pipe = (OwnedFd, OwnedFd);
+struct Pipe {
+    /// The read end.
+    output: OwnedFd,
+    /// The write end.
+    input: OwnedFd,
+    /// Dropped after the two ends, being declared after them.
+    #[cfg(test)]
+    _open: tests::OpenPipe,
+}
 
-/// What tests replace or observe.
+/// The settings of a relay; tests replace some and observe through others.
 #[derive(Clone)]
-struct Hooks {
-    make_pipe: fn() -> io::Result<Pipe>,
+struct Params {
+    make_pipe: fn() -> io::Result<(OwnedFd, OwnedFd)>,
+    quiet: Duration,
     /// Told when a socket is full while the pipe holds bytes for it.
     #[cfg(test)]
     full: std::sync::Arc<tokio::sync::Notify>,
+    /// The pipes that are open.
+    #[cfg(test)]
+    open: std::sync::Arc<tokio::sync::watch::Sender<usize>>,
 }
 
-impl Default for Hooks {
-    fn default() -> Hooks {
-        Hooks {
+impl Default for Params {
+    fn default() -> Params {
+        Params {
             make_pipe,
+            quiet: QUIET,
             #[cfg(test)]
             full: Default::default(),
+            #[cfg(test)]
+            open: Default::default(),
         }
+    }
+}
+
+impl Params {
+    fn pipe(&self) -> io::Result<Pipe> {
+        let (output, input) = (self.make_pipe)()?;
+        Ok(Pipe {
+            output,
+            input,
+            #[cfg(test)]
+            _open: tests::OpenPipe::count(&self.open),
+        })
     }
 }
 
@@ -57,7 +88,8 @@ impl Default for Hooks {
 #[derive(Debug, Default)]
 struct Moved {
     bytes: u64,
-    spliced: bool,
+    /// Pipes it made.
+    pipes: u32,
 }
 
 /// Relay between `a` and `b` until both directions have ended, and return the bytes moved
@@ -70,23 +102,27 @@ pub(crate) async fn copy_bidirectional(
     a: &mut TcpStream,
     b: &mut TcpStream,
 ) -> io::Result<(u64, u64)> {
-    let (ab, ba) = relay(a, b, &Hooks::default()).await?;
+    let (ab, ba) = relay(a, b, &Params::default()).await?;
     Ok((ab.bytes, ba.bytes))
 }
 
-async fn relay(a: &mut TcpStream, b: &mut TcpStream, hooks: &Hooks) -> io::Result<(Moved, Moved)> {
+async fn relay(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    params: &Params,
+) -> io::Result<(Moved, Moved)> {
     let (a_read, a_write) = a.split();
     let (b_read, b_write) = b.split();
     tokio::try_join!(
-        one_way(a_read, b_write, hooks),
-        one_way(b_read, a_write, hooks)
+        one_way(a_read, b_write, params),
+        one_way(b_read, a_write, params)
     )
 }
 
 async fn one_way(
     mut from: ReadHalf<'_>,
     mut to: WriteHalf<'_>,
-    hooks: &Hooks,
+    params: &Params,
 ) -> io::Result<Moved> {
     let mut moved = Moved::default();
     let mut buf = vec![0; BUFFER];
@@ -99,11 +135,21 @@ async fn one_way(
         to.write_all(&buf[..n]).await?;
         moved.bytes += n as u64;
         if n == buf.len() && may_splice {
-            match (hooks.make_pipe)() {
+            match params.pipe() {
                 Ok(pipe) => {
-                    moved.spliced = true;
-                    splice_to_end(&from, &mut to, pipe, &mut buf, &mut moved.bytes, hooks).await?;
-                    break;
+                    moved.pipes += 1;
+                    let end = splice_until_quiet(
+                        &from,
+                        &mut to,
+                        pipe,
+                        &mut buf,
+                        &mut moved.bytes,
+                        params,
+                    )
+                    .await?;
+                    if matches!(end, End::Stream) {
+                        break;
+                    }
                 }
                 Err(e) => {
                     debug!(error = %e, "relay: no pipe, copying");
@@ -124,36 +170,46 @@ enum Taken {
     Read(usize),
 }
 
-/// Move `from` to `to` through `pipe` until end of stream. The pipe is empty at the top of
-/// the loop (see the module comment).
-async fn splice_to_end(
+/// Why splicing stopped.
+enum End {
+    /// End of stream.
+    Stream,
+    /// Nothing to read for the quiet time.
+    Quiet,
+}
+
+/// Move `from` to `to` through `pipe` until end of stream or a quiet spell, and close the
+/// pipe. The pipe is empty at the top of the loop (see the module comment).
+async fn splice_until_quiet(
     from: &ReadHalf<'_>,
     to: &mut WriteHalf<'_>,
-    (pipe_out, pipe_in): Pipe,
+    pipe: Pipe,
     buf: &mut [u8],
     bytes: &mut u64,
-    #[cfg_attr(not(test), allow(unused_variables))] hooks: &Hooks,
-) -> io::Result<()> {
+    params: &Params,
+) -> io::Result<End> {
     let source: &TcpStream = from.as_ref();
     let mut since_yield = 0;
     loop {
-        let taken = source
-            .async_io(Interest::READABLE, || {
-                match splice(source.as_raw_fd(), pipe_in.as_raw_fd(), SPLICE_MAX) {
-                    Ok(n) if n > 0 => Ok(Taken::Spliced(n)),
-                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(e),
-                    // splice stops at TCP urgent data: it reports EAGAIN, or end of
-                    // stream if the FIN is in, with data still queued behind it. recv
-                    // steps over the urgent byte, as the copying loop does, and says
-                    // which of the two the socket really is.
-                    _ => recv(source.as_raw_fd(), buf, MsgFlags::MSG_DONTWAIT)
-                        .map(Taken::Read)
-                        .map_err(io::Error::from),
-                }
-            })
-            .await?;
-        let n = match taken {
-            Taken::Read(0) => return Ok(()),
+        // Cancelling this wait loses nothing: the closure moves bytes only as it returns.
+        let wait = source.async_io(Interest::READABLE, || {
+            match splice(source.as_raw_fd(), pipe.input.as_raw_fd(), SPLICE_MAX) {
+                Ok(n) if n > 0 => Ok(Taken::Spliced(n)),
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(e),
+                // splice stops at TCP urgent data: it reports EAGAIN, or end of
+                // stream if the FIN is in, with data still queued behind it. recv
+                // steps over the urgent byte, as the copying loop does, and says
+                // which of the two the socket really is.
+                _ => recv(source.as_raw_fd(), buf, MsgFlags::MSG_DONTWAIT)
+                    .map(Taken::Read)
+                    .map_err(io::Error::from),
+            }
+        });
+        let Ok(taken) = tokio::time::timeout(params.quiet, wait).await else {
+            return Ok(End::Quiet);
+        };
+        let n = match taken? {
+            Taken::Read(0) => return Ok(End::Stream),
             Taken::Read(n) => {
                 to.write_all(&buf[..n]).await?;
                 *bytes += n as u64;
@@ -165,10 +221,10 @@ async fn splice_to_end(
                 while in_pipe > 0 {
                     let written = sink
                         .async_io(Interest::WRITABLE, || {
-                            let result = splice(pipe_out.as_raw_fd(), sink.as_raw_fd(), in_pipe);
+                            let result = splice(pipe.output.as_raw_fd(), sink.as_raw_fd(), in_pipe);
                             #[cfg(test)]
                             if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
-                                hooks.full.notify_one();
+                                params.full.notify_one();
                             }
                             result
                         })
@@ -214,24 +270,34 @@ fn splice(from: RawFd, to: RawFd, len: usize) -> io::Result<usize> {
     }
 }
 
-fn make_pipe() -> io::Result<Pipe> {
-    let (read, write) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
-    for size in PIPE_SIZES {
-        // SAFETY: F_SETPIPE_SZ takes an int and touches no memory of ours.
-        if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETPIPE_SZ, size) } >= 0 {
-            break;
-        }
-    }
-    Ok((read, write))
+fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    Ok(nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::future::Future;
-    use std::time::Duration;
+    use std::sync::Arc;
     use tokio::net::{TcpListener, TcpSocket};
+    use tokio::sync::watch;
     use tokio::task::JoinHandle;
+
+    /// Counts one open pipe while it lives.
+    pub(super) struct OpenPipe(Arc<watch::Sender<usize>>);
+
+    impl OpenPipe {
+        pub(super) fn count(open: &Arc<watch::Sender<usize>>) -> OpenPipe {
+            open.send_modify(|open| *open += 1);
+            OpenPipe(open.clone())
+        }
+    }
+
+    impl Drop for OpenPipe {
+        fn drop(&mut self) {
+            self.0.send_modify(|open| *open -= 1);
+        }
+    }
 
     async fn guard<T>(what: &str, wait: impl Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(120), wait)
@@ -263,10 +329,10 @@ mod tests {
         relay: JoinHandle<io::Result<(Moved, Moved)>>,
     }
 
-    async fn relayed(hooks: Hooks, small: bool) -> Relayed {
+    async fn relayed(params: Params, small: bool) -> Relayed {
         let (client, mut near) = pair(small).await;
         let (mut far, server) = pair(small).await;
-        let relay = tokio::spawn(async move { relay(&mut near, &mut far, &hooks).await });
+        let relay = tokio::spawn(async move { relay(&mut near, &mut far, &params).await });
         Relayed {
             client,
             server,
@@ -305,12 +371,12 @@ mod tests {
     }
 
     /// Send `len` bytes each way at once and check both arrive.
-    async fn both_ways(hooks: Hooks, len: usize) -> (Moved, Moved) {
+    async fn both_ways(params: Params, len: usize) -> (Moved, Moved) {
         let Relayed {
             mut client,
             mut server,
             relay,
-        } = relayed(hooks, false).await;
+        } = relayed(params, false).await;
         let (up, down) = (pattern(len, 1), pattern(len, 2));
         {
             let (mut client_read, mut client_write) = client.split();
@@ -331,18 +397,18 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_arrives_whole_and_in_order_both_ways() {
-        let (ab, ba) = both_ways(Hooks::default(), 48 << 20).await;
-        assert!(ab.spliced && ba.spliced, "both directions splice");
+        let (ab, ba) = both_ways(Params::default(), 48 << 20).await;
+        assert!(ab.pipes > 0 && ba.pipes > 0, "both directions splice");
     }
 
     #[tokio::test]
     async fn a_refused_pipe_falls_back_to_copying() {
-        let hooks = Hooks {
+        let params = Params {
             make_pipe: || Err(io::Error::from_raw_os_error(libc::EMFILE)),
-            ..Hooks::default()
+            ..Params::default()
         };
-        let (ab, ba) = both_ways(hooks, 8 << 20).await;
-        assert!(!ab.spliced && !ba.spliced);
+        let (ab, ba) = both_ways(params, 8 << 20).await;
+        assert!(ab.pipes == 0 && ba.pipes == 0);
     }
 
     #[tokio::test]
@@ -351,25 +417,25 @@ mod tests {
             mut client,
             mut server,
             relay,
-        } = relayed(Hooks::default(), false).await;
+        } = relayed(Params::default(), false).await;
         send(&mut client, b"request").await;
         assert_eq!(receive(&mut server).await, b"request");
         send(&mut server, b"response").await;
         assert_eq!(receive(&mut client).await, b"response");
         let (ab, ba) = finished(relay).await.unwrap();
-        assert!(!ab.spliced && !ba.spliced);
+        assert!(ab.pipes == 0 && ba.pipes == 0);
         assert_eq!((ab.bytes, ba.bytes), (7, 8));
     }
 
     #[tokio::test]
     async fn a_reader_that_starts_late_gets_everything() {
-        let hooks = Hooks::default();
-        let full = hooks.full.clone();
+        let params = Params::default();
+        let full = params.full.clone();
         let Relayed {
             mut client,
             mut server,
             relay,
-        } = relayed(hooks, true).await;
+        } = relayed(params, true).await;
         // Far more than the small socket buffers and one pipe can hold.
         let sent = pattern(32 << 20, 3);
         let data = sent.clone();
@@ -391,14 +457,14 @@ mod tests {
             mut client,
             mut server,
             relay,
-        } = relayed(Hooks::default(), false).await;
+        } = relayed(Params::default(), false).await;
         let (request, reply) = (pattern(1 << 20, 4), pattern(16 << 20, 5));
         let (_, got) = tokio::join!(send(&mut client, &request), receive(&mut server));
         assert_same(&got, &request);
         let (_, got) = tokio::join!(send(&mut server, &reply), receive(&mut client));
         assert_same(&got, &reply);
         let (ab, ba) = finished(relay).await.unwrap();
-        assert!(ab.spliced && ba.spliced);
+        assert!(ab.pipes > 0 && ba.pipes > 0);
     }
 
     #[tokio::test]
@@ -409,7 +475,7 @@ mod tests {
                 mut client,
                 mut server,
                 relay,
-            } = relayed(Hooks::default(), false).await;
+            } = relayed(Params::default(), false).await;
             let sent = pattern(len, 6);
             let mut got = vec![0; sent.len()];
             let (wrote, read) = guard("the first bytes", async {
@@ -427,13 +493,65 @@ mod tests {
         }
     }
 
+    /// Send `len` bytes from the client and check the server gets them, both left open.
+    async fn pass(client: &mut TcpStream, server: &mut TcpStream, len: usize, seed: u64) {
+        let sent = pattern(len, seed);
+        let mut got = vec![0; sent.len()];
+        let (wrote, read) = guard("a transfer", async {
+            tokio::join!(client.write_all(&sent), server.read_exact(&mut got))
+        })
+        .await;
+        wrote.unwrap();
+        read.unwrap();
+        assert_same(&got, &sent);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_direction_closes_its_pipe_and_makes_another() {
+        let params = Params {
+            quiet: Duration::from_millis(100),
+            ..Params::default()
+        };
+        let mut open = params.open.subscribe();
+        let Relayed {
+            mut client,
+            mut server,
+            relay,
+        } = relayed(params, false).await;
+        pass(&mut client, &mut server, 4 << 20, 8).await;
+        guard("the quiet pipe to close", open.wait_for(|open| *open == 0))
+            .await
+            .unwrap();
+        pass(&mut client, &mut server, 4 << 20, 9).await;
+        drop((client, server));
+        let (ab, _) = finished(relay).await.unwrap();
+        assert!(ab.pipes >= 2, "made {} pipes", ab.pipes);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_relay_closes_its_pipes() {
+        let params = Params::default();
+        let mut open = params.open.subscribe();
+        let Relayed {
+            mut client,
+            mut server,
+            relay,
+        } = relayed(params, false).await;
+        pass(&mut client, &mut server, 1 << 20, 10).await;
+        assert_eq!(*open.borrow(), 1);
+        relay.abort();
+        guard("the pipe to close", open.wait_for(|open| *open == 0))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn urgent_data_does_not_stall_a_spliced_direction() {
         let Relayed {
             mut client,
             mut server,
             relay,
-        } = relayed(Hooks::default(), false).await;
+        } = relayed(Params::default(), false).await;
         let bulk = pattern(1 << 20, 7);
         let mut got = vec![0; bulk.len()];
         let (wrote, read) = guard("the bulk", async {
@@ -450,6 +568,6 @@ mod tests {
         assert_eq!(receive(&mut server).await, b"abcdefgh");
         drop(server);
         let (ab, _) = finished(relay).await.unwrap();
-        assert!(ab.spliced);
+        assert!(ab.pipes > 0);
     }
 }
