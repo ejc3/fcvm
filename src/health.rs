@@ -301,20 +301,29 @@ pub fn spawn_health_monitor_with_state_dir(
     spawn_health_monitor_with_cancel(vm_id, pid, state_dir, None)
 }
 
+static THIS_PROCESS_IS_FCVM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called by fcvm's `main`: the running executable can run `exec`.
+pub fn this_process_is_fcvm() {
+    THIS_PROCESS_IS_FCVM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Find the fcvm binary for exec commands.
 ///
 /// The health monitor runs inside the fcvm process that manages the VM, so the
 /// running executable is the binary that wrote the state files the exec
 /// subcommand reads. Prefer it over install or build locations to avoid
-/// exec'ing a different (possibly stale) fcvm binary.
+/// exec'ing a different (possibly stale) fcvm binary. `main` says that this
+/// process is fcvm ([`this_process_is_fcvm`]); the file may have any name.
 fn find_fcvm_binary() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if exe.file_name().map(|n| n == "fcvm").unwrap_or(false) {
+    if THIS_PROCESS_IS_FCVM.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(exe) = std::env::current_exe() {
             return Some(exe);
         }
     }
 
-    // Fallbacks for callers whose current_exe is not fcvm (e.g. test binaries):
+    // Fallbacks for callers that are not fcvm (test binaries):
     // repo build output first, then install locations.
     let candidates = [
         std::path::PathBuf::from("./target/release/fcvm"),
@@ -382,7 +391,10 @@ async fn check_container_running(
 ) -> bool {
     let exe = match find_fcvm_binary() {
         Some(e) => e,
-        None => return false, // Can't find fcvm binary
+        None => {
+            warn!(target: "health-monitor", "no fcvm binary to ask the guest with, so the container cannot be confirmed running");
+            return false;
+        }
     };
 
     // Build the command to run inside the VM.
