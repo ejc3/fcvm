@@ -1,0 +1,158 @@
+
+== tune (ms from start to a complete PNG)
+arm                              n  failed   median      p90   ready  pages median
+8,huge,copy,pasta               56       0    190.9    765.7    38.1         190.8
+8,4k,copy,tun                   56       0    223.0    854.2    44.4         221.4
+8,huge,minor,tun                56       0    194.8    733.0    41.2         192.5
+4,huge,copy,tun                 56       0    173.0    745.5    31.6         182.0
+16,huge,copy,tun                56       0    170.3    724.6    32.9         174.7
+8,huge,copy,tun,chromium        56       0    235.7    948.8    26.9         221.2
+8,huge,copy,tun                 56       0    171.1    716.6    31.1         170.6
+
+== sites (ms from start to a complete PNG)
+arm                              n  failed   median      p90   ready  pages median
+kitesurf                       140       0    437.4   3347.6     2.2         443.9
+kitesurf-nov                   140       0    505.0   1618.6     2.2         504.7
+blood-host                     140       0     63.1    755.7     0.0          63.3
+chromium-host                  140       0    211.3    929.1     0.0         210.1
+chromium-fcvm                  140       0    172.6    752.6    32.4         173.1
+blood-fcvm                     140       0     90.2    773.3    28.0          90.7
+
+per page: median ms, then agreement with host Chromium's picture (1 = same)
+example.com                                   kitesurf=159 kitesurf-nov=173 blood-host=14 chromium-host=114 chromium-fcvm=72 blood-fcvm=43
+        kitesurf=0.998 kitesurf-nov=0.998 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+news.ycombinator.com                          kitesurf=232 kitesurf-nov=237 blood-host=26 chromium-host=175 chromium-fcvm=135 blood-fcvm=56
+        kitesurf=0.896 kitesurf-nov=0.896 blood-host=0.998 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+developers.cloudflare.com                     kitesurf=549 kitesurf-nov=672 blood-host=109 chromium-host=276 chromium-fcvm=235 blood-fcvm=134
+        kitesurf=0.979 kitesurf-nov=0.974 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+blog.cloudflare.com                           kitesurf=642 kitesurf-nov=672 blood-host=93 chromium-host=236 chromium-fcvm=202 blood-fcvm=119
+        kitesurf=0.996 kitesurf-nov=0.992 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+en.wikipedia.org                              kitesurf=789 kitesurf-nov=949 blood-host=78 chromium-host=298 chromium-fcvm=246 blood-fcvm=104
+        kitesurf=0.821 kitesurf-nov=0.800 blood-host=0.993 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.993 blood-default-wait=0.997 reference again=1.000
+developer.mozilla.org/en-US                   kitesurf=554 kitesurf-nov=700 blood-host=84 chromium-host=249 chromium-fcvm=214 blood-fcvm=112
+        kitesurf=0.935 kitesurf-nov=0.866 blood-host=0.870 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.870 blood-default-wait=0.987 reference again=1.000
+www.elmundo.es                                kitesurf=5808 kitesurf-nov=1038 blood-host=1030 chromium-host=1275 chromium-fcvm=1263 blood-fcvm=1098
+        kitesurf=0.822 kitesurf-nov=0.603 blood-host=0.996 chromium-host=1.000 chromium-fcvm=0.998 blood-fcvm=0.996 blood-default-wait=0.996 reference again=1.000
+www.rtp.pt/noticias                           kitesurf=3346 kitesurf-nov=5486 blood-host=756 chromium-host=927 chromium-fcvm=747 blood-fcvm=773
+        kitesurf=0.909 kitesurf-nov=0.903 blood-host=0.911 chromium-host=0.997 chromium-fcvm=0.925 blood-fcvm=0.911 blood-default-wait=0.911 reference again=0.998
+www.theguardian.com/international             kitesurf=1480 kitesurf-nov=1615 blood-host=283 chromium-host=400 chromium-fcvm=358 blood-fcvm=304
+        kitesurf=0.910 kitesurf-nov=0.907 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/javascript-es6/dist      kitesurf=284 kitesurf-nov=283 blood-host=28 chromium-host=156 chromium-fcvm=126 blood-fcvm=58
+        kitesurf=0.966 kitesurf-nov=0.966 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/react/dist/index.html    kitesurf=332 kitesurf-nov=310 blood-host=37 chromium-host=170 chromium-fcvm=137 blood-fcvm=66
+        kitesurf=0.958 kitesurf-nov=0.958 blood-host=0.998 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+todomvc.com/examples/vue/dist                 kitesurf=282 kitesurf-nov=285 blood-host=31 chromium-host=159 chromium-fcvm=126 blood-fcvm=60
+        kitesurf=0.976 kitesurf-nov=0.976 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/angular/dist/browser     kitesurf=338 kitesurf-nov=337 blood-host=48 chromium-host=184 chromium-fcvm=144 blood-fcvm=77
+        kitesurf=0.964 kitesurf-nov=0.964 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/preact/dist              kitesurf=278 kitesurf-nov=273 blood-host=28 chromium-host=154 chromium-fcvm=126 blood-fcvm=57
+        kitesurf=0.969 kitesurf-nov=0.969 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+pictures at 0.99 or more: kitesurf              2 of 14
+pictures at 0.99 or more: kitesurf-nov          2 of 14
+pictures at 0.99 or more: blood-host            12 of 14
+pictures at 0.99 or more: chromium-host         14 of 14
+pictures at 0.99 or more: chromium-fcvm         13 of 14
+pictures at 0.99 or more: blood-fcvm            12 of 14
+pictures at 0.99 or more: blood-default-wait    12 of 14
+pictures at 0.99 or more: reference again       14 of 14
+blood-default-wait: median 104.9 ms over 14 pages, one pass
+
+== blood (ms from start to a complete PNG)
+arm                              n  failed   median      p90   ready  pages median
+kitesurf                       400       0    194.6    301.8     2.1         193.9
+kitesurf-nov                   400       0    209.0    307.6     2.2         205.5
+blood-host                     400       0     13.1     29.0     0.0          13.1
+chromium-host                  400       0    115.3    166.8     0.0         112.6
+chromium-fcvm                  400       0     85.5    118.9    28.0          84.4
+blood-fcvm                     400       0     39.1     52.9    29.1          38.8
+
+per page: median ms, then agreement with host Chromium's picture (1 = same)
+gen/text/font-liberation-sans-16              kitesurf=195 kitesurf-nov=205 blood-host=15 chromium-host=115 chromium-fcvm=81 blood-fcvm=41
+        kitesurf=0.887 kitesurf-nov=0.887 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/site-article/1-en-1440                    kitesurf=232 kitesurf-nov=244 blood-host=23 chromium-host=145 chromium-fcvm=104 blood-fcvm=48
+        kitesurf=0.977 kitesurf-nov=0.975 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/script/create-elements                    kitesurf=193 kitesurf-nov=203 blood-host=12 chromium-host=111 chromium-fcvm=84 blood-fcvm=37
+        kitesurf=0.986 kitesurf-nov=0.986 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/box/border-solid-5                        kitesurf=171 kitesurf-nov=191 blood-host=10 chromium-host=111 chromium-fcvm=68 blood-fcvm=36
+        kitesurf=0.982 kitesurf-nov=0.982 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/position/fixed-0                          kitesurf=179 kitesurf-nov=198 blood-host=11 chromium-host=108 chromium-fcvm=70 blood-fcvm=38
+        kitesurf=0.942 kitesurf-nov=0.942 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/flex/justify-flex-start-row               kitesurf=174 kitesurf-nov=191 blood-host=10 chromium-host=102 chromium-fcvm=82 blood-fcvm=34
+        kitesurf=0.988 kitesurf-nov=0.987 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/background/gradient-1-auto                kitesurf=159 kitesurf-nov=186 blood-host=10 chromium-host=118 chromium-fcvm=74 blood-fcvm=36
+        kitesurf=0.983 kitesurf-nov=0.983 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/color/rebeccapurple                       kitesurf=170 kitesurf-nov=190 blood-host=9 chromium-host=104 chromium-fcvm=68 blood-fcvm=35
+        kitesurf=0.989 kitesurf-nov=0.988 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/effects/transform-0-center                kitesurf=197 kitesurf-nov=208 blood-host=11 chromium-host=105 chromium-fcvm=85 blood-fcvm=37
+        kitesurf=0.983 kitesurf-nov=0.983 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/table/collapse-auto-auto                  kitesurf=183 kitesurf-nov=199 blood-host=12 chromium-host=113 chromium-fcvm=79 blood-fcvm=38
+        kitesurf=0.912 kitesurf-nov=0.876 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/i18n/en-article                           kitesurf=187 kitesurf-nov=202 blood-host=14 chromium-host=119 chromium-fcvm=87 blood-fcvm=40
+        kitesurf=0.963 kitesurf-nov=0.958 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/encoding/windows-1252                     kitesurf=162 kitesurf-nov=184 blood-host=10 chromium-host=107 chromium-fcvm=66 blood-fcvm=35
+        kitesurf=0.982 kitesurf-nov=0.982 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/form/input-text                           kitesurf=177 kitesurf-nov=193 blood-host=9 chromium-host=104 chromium-fcvm=74 blood-fcvm=35
+        kitesurf=0.968 kitesurf-nov=0.967 blood-host=0.996 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.996 blood-default-wait=0.996 reference again=1.000
+gen/image/format-photo1-jpg                   kitesurf=192 kitesurf-nov=208 blood-host=17 chromium-host=112 chromium-fcvm=89 blood-fcvm=42
+        kitesurf=0.682 kitesurf-nov=0.682 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/selector/p-first-child                    kitesurf=175 kitesurf-nov=195 blood-host=11 chromium-host=111 chromium-fcvm=85 blood-fcvm=37
+        kitesurf=0.966 kitesurf-nov=0.966 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/cascade/rules-0                           kitesurf=171 kitesurf-nov=191 blood-host=11 chromium-host=107 chromium-fcvm=85 blood-fcvm=36
+        kitesurf=0.966 kitesurf-nov=0.966 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/broken/case-1-p-a-div-b-p-c-div           kitesurf=168 kitesurf-nov=185 blood-host=9 chromium-host=107 chromium-fcvm=67 blood-fcvm=34
+        kitesurf=0.987 kitesurf-nov=0.984 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/quirks/layout-none                        kitesurf=186 kitesurf-nov=204 blood-host=10 chromium-host=101 chromium-fcvm=82 blood-fcvm=35
+        kitesurf=0.997 kitesurf-nov=0.744 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/site-news/1-ja-390                        kitesurf=289 kitesurf-nov=292 blood-host=28 chromium-host=125 chromium-fcvm=88 blood-fcvm=49
+        kitesurf=0.972 kitesurf-nov=0.971 blood-host=0.983 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.983 blood-default-wait=0.983 reference again=1.000
+gen/site-docs/0-ar-390                        kitesurf=217 kitesurf-nov=223 blood-host=18 chromium-host=109 chromium-fcvm=95 blood-fcvm=44
+        kitesurf=0.911 kitesurf-nov=0.881 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/site-shop/1-zh-390                        kitesurf=343 kitesurf-nov=344 blood-host=26 chromium-host=129 chromium-fcvm=94 blood-fcvm=48
+        kitesurf=0.818 kitesurf-nov=0.818 blood-host=0.998 chromium-host=1.000 chromium-fcvm=0.999 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+gen/site-dashboard/2-en-768                   kitesurf=214 kitesurf-nov=217 blood-host=16 chromium-host=115 chromium-fcvm=74 blood-fcvm=42
+        kitesurf=0.964 kitesurf-nov=0.965 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/site-gallery/0-en-1280                    kitesurf=207 kitesurf-nov=218 blood-host=18 chromium-host=126 chromium-fcvm=78 blood-fcvm=44
+        kitesurf=0.328 kitesurf-nov=0.327 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/site-login/1-en-1440                      kitesurf=217 kitesurf-nov=216 blood-host=43 chromium-host=302 chromium-fcvm=136 blood-fcvm=70
+        kitesurf=0.974 kitesurf-nov=0.974 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/site-chat/0-en-1280                       kitesurf=301 kitesurf-nov=305 blood-host=23 chromium-host=135 chromium-fcvm=105 blood-fcvm=48
+        kitesurf=0.911 kitesurf-nov=0.913 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/script/events                             kitesurf=194 kitesurf-nov=199 blood-host=12 chromium-host=109 chromium-fcvm=76 blood-fcvm=38
+        kitesurf=0.989 kitesurf-nov=0.989 blood-host=1.000 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+gen/script/fetch-json                         kitesurf=159 kitesurf-nov=202 blood-host=10 chromium-host=108 chromium-fcvm=68 blood-fcvm=35
+        kitesurf=0.987 kitesurf-nov=0.983 blood-host=0.987 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.987 blood-default-wait=1.000 reference again=1.000
+gen/huge/paragraphs-1000                      kitesurf=208 kitesurf-nov=275 blood-host=21 chromium-host=156 chromium-fcvm=114 blood-fcvm=45
+        kitesurf=0.902 kitesurf-nov=0.908 blood-host=0.998 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+gen/huge/table-3000                           kitesurf=609 kitesurf-nov=880 blood-host=69 chromium-host=304 chromium-fcvm=262 blood-fcvm=92
+        kitesurf=0.927 kitesurf-nov=0.894 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+gen/huge/grid-10000                           kitesurf=328 kitesurf-nov=548 blood-host=46 chromium-host=280 chromium-fcvm=228 blood-fcvm=70
+        kitesurf=0.964 kitesurf-nov=0.966 blood-host=0.999 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+apps/react/latest                             kitesurf=204 kitesurf-nov=215 blood-host=17 chromium-host=138 chromium-fcvm=106 blood-fcvm=43
+        kitesurf=0.326 kitesurf-nov=0.326 blood-host=0.332 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.332 blood-default-wait=0.999 reference again=1.000
+apps/vue/latest                               kitesurf=244 kitesurf-nov=261 blood-host=20 chromium-host=137 chromium-fcvm=109 blood-fcvm=46
+        kitesurf=0.327 kitesurf-nov=0.883 blood-host=0.332 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.332 blood-default-wait=0.999 reference again=1.000
+apps/svelte/latest                            kitesurf=200 kitesurf-nov=236 blood-host=14 chromium-host=131 chromium-fcvm=91 blood-fcvm=41
+        kitesurf=0.326 kitesurf-nov=0.882 blood-host=0.332 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.332 blood-default-wait=0.999 reference again=1.000
+apps/angular/latest                           kitesurf=297 kitesurf-nov=300 blood-host=177 chromium-host=227 chromium-fcvm=192 blood-fcvm=197
+        kitesurf=0.325 kitesurf-nov=0.325 blood-host=0.332 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.332 blood-default-wait=0.999 reference again=1.000
+apps/next/latest                              kitesurf=258 kitesurf-nov=265 blood-host=23 chromium-host=148 chromium-fcvm=109 blood-fcvm=49
+        kitesurf=0.393 kitesurf-nov=0.393 blood-host=0.398 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.398 blood-default-wait=0.999 reference again=1.000
+apps/nuxt/latest                              kitesurf=197 kitesurf-nov=209 blood-host=15 chromium-host=145 chromium-fcvm=108 blood-fcvm=42
+        kitesurf=0.326 kitesurf-nov=0.326 blood-host=0.332 chromium-host=1.000 chromium-fcvm=1.000 blood-fcvm=0.332 blood-default-wait=0.999 reference again=1.000
+pictures at 0.99 or more: kitesurf              5 of 40
+pictures at 0.99 or more: kitesurf-nov          4 of 40
+pictures at 0.99 or more: blood-host            32 of 40
+pictures at 0.99 or more: chromium-host         40 of 40
+pictures at 0.99 or more: chromium-fcvm         40 of 40
+pictures at 0.99 or more: blood-fcvm            32 of 40
+pictures at 0.99 or more: blood-default-wait    39 of 40
+pictures at 0.99 or more: reference again       40 of 40
+blood-default-wait: median 13.3 ms over 40 pages, one pass
+
+== memory (MiB)
+blood-host: peak resident of the largest process, median of 14 pages 44, most 231
+chromium-host: peak resident of the largest process, median of 14 pages 101, most 116
+chromium-fcvm: each added clone 844 (873 of it 2 MiB pages), and 0 more reserved; from 1 to 16 clones holding en.wikipedia.org
+chromium-fcvm-4k-shared: each added clone 186 (0 of it 2 MiB pages), and 0 more reserved; from 1 to 16 clones holding en.wikipedia.org
+blood-fcvm: each added clone 670 (663 of it 2 MiB pages), and 0 more reserved; from 1 to 16 clones holding en.wikipedia.org
+blood-fcvm-4k-shared: each added clone 136 (0 of it 2 MiB pages), and 0 more reserved; from 1 to 16 clones holding en.wikipedia.org
