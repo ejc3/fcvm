@@ -30,15 +30,16 @@ const UPSTREAM_ARCHIVE_SHA256: &str =
     "9343080edb28514ab6a89d602ab7e1240c1956ac71f2bcadc82a6cd2f5ae5656";
 /// The archive both builds build: the pin with the patches below applied, as
 /// scripts/publish-passt-archive.sh packs it, uploaded as a release asset.
-const ARCHIVE_SHA256: &str = "7b9825379cc221ec7175a603ade128c1b12c1b2819da3abcf1cd7259f9003976";
+const ARCHIVE_SHA256: &str = "8b2876b0b52db872b53eece1b9d0d6ee1ad1e6aff8fb62331f98b88ae75cecab";
 
 /// Every carried patch, in the order scripts/publish-passt-archive.sh applies them,
-/// pinned by content: a patch that changes needs a new archive. All but the last two serve
+/// pinned by content: a patch that changes needs a new archive. All but the last three serve
 /// the pastas of a namespace pool (`fcvm netpool serve`): an option to run without the
 /// neighbour listener, and four that give the control socket a reset answered with
-/// a status (`src/network/pesto.rs` is the client). Of the last two, one keeps pasta
-/// from taking the bridge's MAC address for the guest's, and one keeps it from going
-/// through its table of connections after every few events.
+/// a status (`src/network/pesto.rs` is the client). Of the last three, one keeps pasta
+/// from taking the bridge's MAC address for the guest's, one keeps it from going through
+/// its table of connections after every few events, and one keeps it from writing all of
+/// its empty packet tables at start.
 const PATCHES: &[(&str, &str)] = &[
     (
         "scripts/passt-no-neigh-notify.patch",
@@ -71,6 +72,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "scripts/passt-flow-table-walks.patch",
         "3734da56a800d2e55599aa79276799274a582dfe30fc8c41a54599470f8b718e",
+    ),
+    (
+        "scripts/passt-pool-init.patch",
+        "c333b2e5f21d0db687f273f6432b87d0a2a3529437c1db484caf112b6346327f",
     ),
 ];
 

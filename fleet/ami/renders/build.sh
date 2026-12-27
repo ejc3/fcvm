@@ -113,7 +113,7 @@ prep)
   systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
   $APT update
   $APT install -y build-essential git jq qemu-utils busybox-static pkg-config libssl-dev clang make \
-    podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex libelf-dev libseccomp-dev \
+    podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex dwarves libelf-dev libseccomp-dev \
     curl zstd xz-utils python3 python3-boto3 rsync sysstat iproute2 util-linux
   step settings
   # The agent's unit names the user by uid (its runtime directory) and runs as it.
