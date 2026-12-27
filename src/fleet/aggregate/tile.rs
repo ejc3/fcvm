@@ -10,16 +10,63 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+
+/// Read the tile at its URL in `urls`, asking for `query`, and move to another when that
+/// changes. The old stream is closed and the tile told down before the new one is opened, so
+/// nothing of the old one reaches the compositor after the new one's header. With no URL the
+/// tile is black.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn follow(
+    tile: usize,
+    mut urls: watch::Receiver<Vec<Option<String>>>,
+    query: String,
+    keys: Vec<String>,
+    codec: Arc<dyn Codec>,
+    fps: u32,
+    full_height: u32,
+    events: mpsc::Sender<TileEvent>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let url = urls.borrow_and_update()[tile].clone();
+        let reading = async {
+            let Some(url) = &url else {
+                return std::future::pending().await;
+            };
+            let sep = if url.contains('?') { '&' } else { '?' };
+            read(
+                tile,
+                format!("{url}{sep}{query}"),
+                keys.clone(),
+                codec.clone(),
+                fps,
+                full_height,
+                events.clone(),
+                cancel.clone(),
+            )
+            .await
+        };
+        let moved = async { urls.wait_for(|u| u[tile] != url).await.is_ok() };
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            () = reading => return,
+            moved = moved => if !moved { return },
+        }
+        if events.send(TileEvent::Down { tile }).await.is_err() {
+            return;
+        }
+    }
+}
 
 /// `keys`: the layout's admission keys; each attempt subscribes with a token made for it (its
 /// first message, fleet/PROTOCOL.md "Access"), so a tile that drops after the first token
 /// expired is not refused. `full_height`: the region's whole image, which each stream's own is
 /// brought to ([`height_to_ask`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn read(
+async fn read(
     tile: usize,
     base: String,
     keys: Vec<String>,

@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::buffer::Buffer;
 use super::http::{Connection, Object};
-use super::manifest::{sha256, Chunk, Manifest, Run, MAX_MANIFEST, PIECE};
+use super::manifest::{packed_file, sha256, Chunk, Manifest, Run, MAX_MANIFEST, PIECE};
 use crate::storage::arrival::{table_of, PRESENT, WANTED};
 use crate::storage::memory_runs::MEMORY_RUNS_FILE;
 
@@ -749,7 +749,9 @@ fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
         Ok(path)
     };
     for (file, bytes) in manifest.header.files.iter().zip(&manifest.files) {
-        std::fs::write(place(&file.name)?, bytes)?;
+        if let Some(bytes) = packed_file(&file.name, bytes)? {
+            std::fs::write(place(&file.name)?, bytes)?;
+        }
     }
     let list = place(&format!("snapshot/{MEMORY_RUNS_FILE}"))?;
     std::fs::write(list, manifest.memory_list())?;
@@ -842,6 +844,32 @@ fn gaps(runs: &[Run]) -> impl Iterator<Item = Run> + '_ {
         let small = to > from && to - from <= GAP as u64;
         (small && (from - 1) / PIECE == to / PIECE).then(|| (from, to - from))
     })
+}
+
+/// What a fetch writes to `dir` of the pack in `pack`. With `kept`, the pack is one from before,
+/// whose manifest held these files too.
+#[cfg(test)]
+pub(crate) fn archive_of_pack(pack: &Path, kept: &[(&str, Vec<u8>)], dir: &Path) -> Result<()> {
+    let mut manifest = Manifest::parse(&std::fs::read(pack.join("manifest"))?)?;
+    for (name, bytes) in kept {
+        let small = super::manifest::SmallFile {
+            name: name.to_string(),
+            len: bytes.len() as u64,
+        };
+        match manifest
+            .header
+            .files
+            .iter()
+            .position(|file| file.name == *name)
+        {
+            Some(at) => (manifest.header.files[at], manifest.files[at]) = (small, bytes.clone()),
+            None => {
+                manifest.header.files.push(small);
+                manifest.files.push(bytes.clone());
+            }
+        }
+    }
+    plan(manifest, dir).map(drop)
 }
 
 #[cfg(test)]

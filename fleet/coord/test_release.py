@@ -2366,6 +2366,22 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
             self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, agents=True, unless_asleep=True)
         self.assertEqual(urls, ["wss://api.example.test/live?unless_asleep=1"] * 2)
 
+    def test_a_pages_run_whose_connection_is_gone_still_reports_the_frame_names(self):
+        class Fake:
+            def __init__(self, url, headers=None, opener=None):
+                pass
+            def send(self, value):
+                pass
+            def close(self):
+                pass
+        def gone(*args, **kwargs):
+            raise smoke.WebSocketClosed("WebSocket closed")
+        with patch.object(smoke, "Socket", Fake), patch.object(smoke, "viewer_path", gone), \
+                patch.object(smoke.RendersNames, "report", return_value=0) as report, \
+                self.assertRaises(smoke.WebSocketClosed):
+            self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, modes=("pages",), unless_asleep=True)
+        report.assert_called_once()
+
     def test_an_answer_that_says_nothing_fails_and_joins_nothing(self):
         for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b""), (404, {}, b"")):
             with self.assertRaisesRegex(AssertionError, "did not say whether the fleet sleeps") as failed:

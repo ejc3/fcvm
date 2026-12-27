@@ -5309,6 +5309,58 @@ mod tests {
         assert_eq!(staging_records(&fake), Vec::<String>::new());
     }
 
+    /// A pack is without the recorded working set, which is for a memory server, and one that
+    /// an older fcvm made with it is read without it. Either way `--from` installs the snapshot
+    /// and warns about nothing.
+    #[tokio::test]
+    async fn a_pack_installs_without_the_working_set_and_so_does_an_older_pack() {
+        let fake = fake_snapshot();
+        record_working_set(&fake, &recorded_set());
+        let archive = export_of(&fake).await;
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let unpacked = fake.root.path().join("unpacked");
+        crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+        let sidecar = format!("snapshot/{SIDECAR}");
+        let as_exported = |name: &str| {
+            (
+                name.to_string(),
+                std::fs::read(unpacked.join(name)).unwrap(),
+            )
+        };
+        let older = [as_exported(&sidecar), as_exported("trailer.json")];
+        let packed = fake.root.path().join("packed");
+        crate::remote::pack(crate::remote::Pack {
+            dir: &unpacked,
+            tag: TAG,
+            first: Vec::new(),
+            disk_reads: None,
+            out: &packed,
+            front_chunk: 1 << 20,
+            chunk: 4 << 20,
+            written: None,
+        })
+        .unwrap();
+        let manifest = std::fs::read(packed.join("manifest")).unwrap();
+        let named = |name: &str| manifest.windows(name.len()).any(|at| at == name.as_bytes());
+        assert!(!named(SIDECAR), "the pack holds the working set");
+
+        let older: Vec<_> = older
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        for kept in [&[][..], &older[..]] {
+            let arrived = fake.root.path().join(format!("arrived-{}", kept.len()));
+            crate::remote::archive_of_pack(&packed, kept, &arrived).unwrap();
+            assert!(!arrived.join(&sidecar).exists());
+            let input = unpacked_input(arrived, true);
+            let imported = super::import_snapshot(&host_of(&fake), input)
+                .await
+                .unwrap();
+            assert_eq!(imported.working_set, ImportedWorkingSet::NotCarried);
+            remove_snapshot_dir(&fake.dir()).await.unwrap();
+        }
+    }
+
     fn unpacked_input(dir: PathBuf, memory_arrives: bool) -> ArchiveInput<std::io::Empty> {
         ArchiveInput::Unpacked {
             dir,
