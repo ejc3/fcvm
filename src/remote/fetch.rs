@@ -64,6 +64,7 @@ struct Progress {
 struct ArrivingDisk {
     file: File,
     table: memmap2::MmapRaw,
+    table_file: File,
 }
 
 impl ArrivingDisk {
@@ -339,18 +340,24 @@ impl Shared {
         for (offset, _) in &plan.manifest.runs[at] {
             arriving.piece(offset / PIECE).store(PRESENT, SeqCst);
         }
-        self.arrived(plan, at, &self.disks_left, &self.times.disks);
+        if self.arrived(plan, at, &self.disks_left) {
+            // A store through the mapping leaves the table's mtime alone once the page is dirty.
+            // A table newer than its disk is how `arrival::digest_of_arrived` knows that the disk
+            // is as it came. Without that the next VM's start reads all of the disk.
+            for disk in &plan.disks {
+                disk.table_file.set_modified(std::time::SystemTime::now())?;
+            }
+            self.mark(&self.times.disks);
+        }
         Ok(())
     }
 
-    /// Count a chunk that is where the VM reads it.
-    fn arrived(&self, plan: &Plan, at: usize, left: &AtomicU64, time: &AtomicU64) {
+    /// Count a chunk that is where the VM reads it. Whether it was the last of its kind.
+    fn arrived(&self, plan: &Plan, at: usize, left: &AtomicU64) -> bool {
         if plan.manifest.header.chunks[at].front && self.front_left.fetch_sub(1, SeqCst) == 1 {
             self.mark(&self.times.front);
         }
-        if left.fetch_sub(1, SeqCst) == 1 {
-            self.mark(time);
-        }
+        left.fetch_sub(1, SeqCst) == 1
     }
 
     fn hand_over(&self, plan: &Plan, at: usize, bytes: Buffer) {
@@ -404,7 +411,9 @@ impl Shared {
             drop(ready);
             write_frame(&mut stream, &plan.manifest.runs[at], bytes.bytes())?;
             lock(&self.spare).push(bytes);
-            self.arrived(plan, at, &self.memory_left, &self.times.memory);
+            if self.arrived(plan, at, &self.memory_left) {
+                self.mark(&self.times.memory);
+            }
             if self.memory_left.load(SeqCst) == 0 {
                 self.wake();
             }
@@ -779,6 +788,7 @@ fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
         disks.push(ArrivingDisk {
             file,
             table: memmap2::MmapRaw::map_raw(&table)?,
+            table_file: table,
         });
     }
     if disks.is_empty() {
@@ -837,5 +847,90 @@ mod tests {
             (PIECE, page),
         ];
         assert_eq!(gaps(&runs).collect::<Vec<_>>(), [(page, 2 * page)]);
+    }
+
+    /// A store on this host with the two objects of the pack in `dir`, and the file that names them.
+    fn store(dir: &Path) -> PathBuf {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let from = dir.to_path_buf();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, from) = (stream.unwrap(), from.clone());
+                std::thread::spawn(move || {
+                    let mut asked = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                    while let Some(Ok(line)) = asked.next() {
+                        let name = line.split(' ').nth(1).unwrap().to_string();
+                        let bytes = std::fs::read(from.join(&name[1..])).unwrap();
+                        let mut answer = ("200 OK", &bytes[..]);
+                        for line in asked.by_ref().map_while(|line| line.ok()) {
+                            if let Some(range) = line.strip_prefix("Range: bytes=") {
+                                let (first, last) = range.split_once('-').unwrap();
+                                let (first, last): (usize, usize) =
+                                    (first.parse().unwrap(), last.parse().unwrap());
+                                answer = ("206 Partial Content", &bytes[first..=last]);
+                            }
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
+                        let (status, body) = answer;
+                        let len = body.len();
+                        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n");
+                        if stream.write_all(&[head.as_bytes(), body].concat()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let urls = dir.join("urls.json");
+        let text = format!(r#"{{"manifest":"http://{at}/manifest","data":"http://{at}/data"}}"#);
+        std::fs::write(&urls, text).unwrap();
+        urls
+    }
+
+    /// The next VM of a snapshot on this host checks the image disk that a fetch left here. It
+    /// takes the digest that came with the disk, and does not read all of it again.
+    #[test]
+    fn the_digest_of_a_fetched_disk_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("in");
+        for made in ["snapshot", "external"] {
+            crate::paths::ensure_dir(&root.join(made)).unwrap();
+        }
+        std::fs::write(root.join("snapshot/memory.bin"), [1; 4096]).unwrap();
+        // Several chunks, so that the table is written more than once.
+        std::fs::write(root.join("external/0"), vec![7; 5 * PIECE as usize]).unwrap();
+        let out = dir.path().join("out");
+        crate::remote::pack::pack(crate::remote::pack::Pack {
+            dir: &root,
+            tag: "t",
+            first: Vec::new(),
+            disk_reads: None,
+            out: &out,
+            front_chunk: 1 << 20,
+            chunk: PIECE,
+        })
+        .unwrap();
+        let work = dir.path().join("work");
+        crate::paths::ensure_dir(&work).unwrap();
+        let fetch = Fetch::begin(&store(&out), 1, false, &work).unwrap();
+        let shared = &fetch.shared;
+        let mut ready = lock(&shared.ready);
+        while shared.times.disks.load(SeqCst) == 0 {
+            assert!(!shared.failed_locked());
+            let waited = shared
+                .changed
+                .wait_timeout(ready, Duration::from_millis(20));
+            ready = waited.unwrap().0;
+        }
+        drop(ready);
+        let disk = fetch.archive().join("external/0");
+        let file = File::open(&disk).unwrap();
+        crate::storage::arrival::declare(&disk, "sha256:its", &file).unwrap();
+        let known = crate::storage::arrival::digest_of_arrived(&disk, &file).unwrap();
+        assert_eq!(known.as_deref(), Some("sha256:its"));
     }
 }
