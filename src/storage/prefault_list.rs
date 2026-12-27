@@ -23,6 +23,9 @@ use super::overlay::{base_id, BaseId};
 use super::snapshot::SNAPSHOT_VMSTATE_FILE;
 
 pub const FILE: &str = "memory.bin.prefault";
+/// The bytes of the list that a hold made of a write set that no VM of the snapshot recorded, kept
+/// beside it: while [`FILE`] still holds them, [`replace_provisional`] may put a better list there.
+const PROVISIONAL: &str = "memory.bin.prefault.provisional";
 const MAGIC: [u8; 8] = *b"FCVMPFL1";
 const HEADER: usize = 48;
 const ENTRY: usize = 16;
@@ -91,23 +94,79 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
 /// `memory` bytes of memory, that a VM wrote. For a snapshot without a list: one that is there, as
 /// [`record`] makes, stays.
 pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    install(
+        dir,
+        memory,
+        written_bytes(pages),
+        &written_entries(pages),
+        |new, list| {
+            link_unless_there(new, list)?;
+            std::fs::remove_file(new)
+        },
+    )
+}
+
+/// [`install_written`] of a set that came with the snapshot or that its create gave it. Such a set
+/// lists more pages than a VM of the snapshot writes, so [`replace_provisional`] can replace it.
+pub fn install_provisional(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    install(
+        dir,
+        memory,
+        written_bytes(pages),
+        &written_entries(pages),
+        |new, list| {
+            let kept = list.with_file_name(PROVISIONAL);
+            std::fs::rename(new, &kept)?;
+            link_unless_there(&kept, list)
+        },
+    )
+}
+
+/// Put a list of `pages`, which a VM of the snapshot wrote, in place of the one that
+/// [`install_provisional`] made. Any other list stays, also one that [`record`] puts there
+/// meanwhile.
+pub fn replace_provisional(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    let list = dir.join(FILE);
+    let kept = dir.join(PROVISIONAL);
+    let Ok(provisional) = std::fs::read(&kept) else {
+        return Ok(());
+    };
+    let is_it = |path: &Path| std::fs::read(path).is_ok_and(|bytes| bytes == provisional);
+    if !is_it(&list) {
+        return Ok(());
+    }
+    let old = dir.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::rename(&list, &old).with_context(|| format!("moving {}", list.display()))?;
+    let replaced = if is_it(&old) {
+        install_written(dir, memory, pages)
+    } else {
+        Ok(())
+    };
+    // What was taken goes back unless a list is there: the new one, or one recorded meanwhile.
+    link_unless_there(&old, &list).with_context(|| format!("restoring {}", list.display()))?;
+    std::fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
+    replaced?;
+    std::fs::remove_file(&kept).with_context(|| format!("removing {}", kept.display()))
+}
+
+fn link_unless_there(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn written_entries(pages: &[(u64, u64)]) -> Vec<Entry> {
     let entry = |&(at, len): &(u64, u64)| Entry {
         at,
         len,
         written: true,
     };
-    let entries: Vec<Entry> = pages.iter().map(entry).collect();
-    let written = entries.iter().map(|entry| entry.len).sum();
-    install(
-        dir,
-        memory,
-        written,
-        &entries,
-        |new, list| match std::fs::hard_link(new, list) {
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
-            _ => std::fs::remove_file(new),
-        },
-    )
+    pages.iter().map(entry).collect()
+}
+
+fn written_bytes(pages: &[(u64, u64)]) -> u64 {
+    pages.iter().map(|(_, len)| len).sum()
 }
 
 /// `publish` gives the written file its name.

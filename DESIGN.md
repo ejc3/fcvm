@@ -2526,7 +2526,11 @@ fcvm at the same time.
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
-  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. `snapshot pack` puts that set into the
+  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. A list made of
+  a set that no VM of this snapshot recorded (the provisional one of a create, or the one that came in a
+  manifest) lists more than its VMs write, so a later hold replaces it once a File-backend VM of the snapshot
+  has recorded one. `memory.bin.prefault.provisional` holds the bytes of such a list; a list that differs
+  from it, as `prefault-list` records, stays. `snapshot pack` puts that set into the
   manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
   the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
