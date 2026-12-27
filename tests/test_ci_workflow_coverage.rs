@@ -5987,39 +5987,335 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
         "the drift check and the searches run the executables `lake build` makes: {script:?}"
     );
 
-    // The toolchain is the one verify/lean-toolchain pins, read from the file, and its cache
-    // is keyed on that file: a toolchain bump cannot be served the old compiler.
-    let install = steps
-        .iter()
-        .filter_map(|s| s.get("run").and_then(Value::as_str))
-        .find(|r| r.contains("elan toolchain install") || r.contains("elan\" toolchain install"))
-        .expect("no step of the `lean` job installs the toolchain");
-    assert!(
-        install.contains("$(cat verify/lean-toolchain)"),
-        "the toolchain install must read verify/lean-toolchain: {install:?}"
-    );
-    let toolchain_caches = steps
-        .iter()
-        .filter(|s| {
-            s.get("with")
-                .and_then(|w| w.get("path"))
+    // The pin is slean, a Lean 4 written anew in Rust, so what lands on main has to pass the
+    // official Lean: the "Which Lean" step is run here for each event that starts the workflow.
+    for name in ["lean", "search"] {
+        let job = workflow_job(&wf, name);
+        let steps = job
+            .get("steps")
+            .and_then(Value::as_sequence)
+            .unwrap_or_else(|| panic!("the `{name}` job has no steps"));
+        let which = steps
+            .iter()
+            .find(|s| s.get("id").and_then(Value::as_str) == Some("lean"))
+            .unwrap_or_else(|| panic!("the `{name}` job has no step with id `lean`"));
+        assert_eq!(
+            which
+                .get("env")
+                .and_then(|e| e.get("EVENT"))
+                .and_then(Value::as_str),
+            Some("${{ github.event_name }}"),
+            "the `{name}` job must choose its Lean by the event"
+        );
+        let script = which.get("run").and_then(Value::as_str).unwrap();
+        let pin = read_verify_file("lean-toolchain");
+        for (event, lean, elan_toolchain) in [
+            ("pull_request", pin.trim(), None),
+            (
+                "push",
+                "leanprover/lean4:v4.35.0",
+                Some("leanprover/lean4:v4.35.0"),
+            ),
+            (
+                "workflow_dispatch",
+                "leanprover/lean4:v4.35.0",
+                Some("leanprover/lean4:v4.35.0"),
+            ),
+        ] {
+            let (chosen, env) = run_which_lean(script, event);
+            assert_eq!(chosen, format!("lean={lean}\n"), "`{name}` job, `{event}`");
+            assert_eq!(
+                env,
+                elan_toolchain.map_or(String::new(), |t| format!("ELAN_TOOLCHAIN={t}\n")),
+                "`{name}` job, `{event}`: elan runs ELAN_TOOLCHAIN over the pin"
+            );
+        }
+
+        // verify/install-lean.sh installs that choice, whether or not a cache was restored,
+        // and nothing else installs a toolchain: elan would fetch slean unchecked.
+        let install = steps
+            .iter()
+            .find(|s| {
+                s.get("run")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.lines().any(|l| l.trim() == "./verify/install-lean.sh"))
+            })
+            .unwrap_or_else(|| panic!("the `{name}` job does not run verify/install-lean.sh"));
+        assert!(
+            install.get("if").is_none() && install.get("continue-on-error").is_none(),
+            "the `{name}` job's install step can be skipped or can fail unseen"
+        );
+        assert!(
+            !steps.iter().any(|s| s
+                .get("run")
                 .and_then(Value::as_str)
-                == Some("~/.elan")
-        })
-        .filter_map(|s| {
-            s.get("with")
-                .and_then(|w| w.get("key"))
-                .and_then(Value::as_str)
-        })
-        .filter(|k| !k.contains("cache-primary-key"))
-        .collect::<Vec<_>>();
-    assert!(
-        !toolchain_caches.is_empty()
-            && toolchain_caches
-                .iter()
-                .all(|k| k.contains("hashFiles('verify/lean-toolchain')")),
-        "the ~/.elan cache must be keyed on verify/lean-toolchain: {toolchain_caches:?}"
+                .is_some_and(|r| r.contains("toolchain install"))),
+            "the `{name}` job installs a toolchain without verify/install-lean.sh"
+        );
+
+        // Every cache is keyed on the chosen Lean, so the official Lean never restores what
+        // slean built.
+        for step in steps {
+            let Some(with) = step.get("with") else {
+                continue;
+            };
+            for field in ["key", "restore-keys"] {
+                let Some(keys) = with.get(field).and_then(Value::as_str) else {
+                    continue;
+                };
+                for key in keys.lines() {
+                    assert!(
+                        key.contains("${{ steps.lean.outputs.lean }}")
+                            || key.contains("cache-primary-key"),
+                        "`{name}` job: cache key not separated by toolchain: {key:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        wf.get("env")
+            .and_then(|e| e.get("SLEAN_CDN"))
+            .and_then(Value::as_str),
+        Some("0"),
+        "without SLEAN_CDN=0 slean may take proofs ready-built from its author's CDN"
     );
+
+    // The slean pin is held to a checksum on both Linux architectures.
+    let pin = read_verify_file("lean-toolchain");
+    let version = pin
+        .trim()
+        .strip_prefix("vjeux/slean:v")
+        .unwrap_or_else(|| panic!("verify/lean-toolchain does not pin slean: {pin:?}"));
+    let sums = read_verify_file("slean.sha256sums");
+    for platform in ["linux", "linux_aarch64"] {
+        let archive = format!("slean-{version}-{platform}.tar.zst");
+        assert!(
+            sums.lines()
+                .any(|l| l.split_once("  ").is_some_and(|(sum, file)| {
+                    file == archive && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())
+                })),
+            "verify/slean.sha256sums has no line for {archive}"
+        );
+    }
+}
+
+/// `verify/install-lean.sh` in a directory of its own, with a made-up pin and checksum, its own
+/// `ELAN_HOME`, and stand-ins on `PATH`: a `curl` that delivers `served`, a `tar` that unpacks a
+/// toolchain whose `lean` does nothing, and a `flock` that says it was called and runs the real one.
+struct LeanInstaller {
+    dir: tempfile::TempDir,
+    sum: String,
+}
+
+impl LeanInstaller {
+    const NAME: &'static str = "vjeux--slean---v0.0.0-slean.test";
+
+    /// The checksum file pins the bytes `pinned`.
+    fn new(pinned: &str, served: &str) -> Self {
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let at = |name: &str| dir.path().join(name);
+        for sub in ["verify", "bin", "elan"] {
+            std::fs::create_dir(at(sub)).unwrap();
+        }
+        std::fs::write(at("pinned"), pinned).unwrap();
+        std::fs::write(at("served"), served).unwrap();
+        let hashed = std::process::Command::new("sha256sum")
+            .arg(at("pinned"))
+            .output()
+            .expect("sha256sum");
+        let sum = String::from_utf8(hashed.stdout).unwrap()[..64].to_string();
+        std::fs::write(
+            at("verify/lean-toolchain"),
+            "vjeux/slean:v0.0.0-slean.test\n",
+        )
+        .unwrap();
+        let sums: String = ["linux", "linux_aarch64"]
+            .iter()
+            .map(|platform| format!("{sum}  slean-0.0.0-slean.test-{platform}.tar.zst\n"))
+            .collect();
+        std::fs::write(at("verify/slean.sha256sums"), sums).unwrap();
+        std::fs::write(
+            at("verify/install-lean.sh"),
+            read_verify_file("install-lean.sh"),
+        )
+        .unwrap();
+
+        let real_flock = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|p| p.join("flock"))
+                    .find(|p| p.is_file())
+            })
+            .expect("flock on PATH");
+        let stubs = [
+            (
+                "curl",
+                "echo curl >> \"$STUB/curl.calls\"\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp \"$STUB/served\" \"$2\"; shift; done\n"
+                    .to_string(),
+            ),
+            (
+                "tar",
+                "while [ $# -gt 0 ]; do [ \"$1\" = -C ] && to=\"$2\"; shift; done\n\
+                 mkdir \"$to/bin\"\n\
+                 printf '#!/bin/sh\\n# new\\n' > \"$to/bin/lean\"\n\
+                 chmod +x \"$to/bin/lean\"\n"
+                    .to_string(),
+            ),
+            (
+                "flock",
+                format!("echo flock-called\nexec {} \"$@\"\n", real_flock.display()),
+            ),
+        ];
+        for (name, body) in stubs {
+            let stub = at("bin").join(name);
+            std::fs::write(&stub, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        LeanInstaller { dir, sum }
+    }
+
+    fn elan(&self, path: &str) -> PathBuf {
+        self.dir.path().join("elan").join(path)
+    }
+
+    fn toolchain(&self, path: &str) -> PathBuf {
+        self.elan("toolchains").join(Self::NAME).join(path)
+    }
+
+    /// The installer, under a hang guard.
+    fn command(&self) -> std::process::Command {
+        let mut path = self.dir.path().join("bin").into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut command = std::process::Command::new("timeout");
+        command
+            .args(["120", "bash"])
+            .arg(self.dir.path().join("verify/install-lean.sh"))
+            .env("PATH", path)
+            .env("STUB", self.dir.path())
+            .env("ELAN_HOME", self.dir.path().join("elan"))
+            .env_remove("ELAN_TOOLCHAIN")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    fn downloads(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("curl.calls"))
+            .map_or(0, |calls| calls.lines().count())
+    }
+}
+
+#[test]
+fn the_lean_installer_refuses_a_wrong_archive_and_leaves_what_is_there() {
+    let installer = LeanInstaller::new("the release", "something else");
+    std::fs::create_dir_all(installer.toolchain("bin")).unwrap();
+    std::fs::write(installer.toolchain("bin/lean"), "old").unwrap();
+
+    let out = installer.command().output().expect("run install-lean.sh");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a wrong archive was accepted: {out:?}"
+    );
+    assert!(stderr.contains("not installed"), "{stderr}");
+    assert_eq!(installer.downloads(), 1);
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("bin/lean")).unwrap(),
+        "old"
+    );
+    assert!(!installer.toolchain("checked.sha256").exists());
+}
+
+#[test]
+fn the_lean_installer_installs_a_matching_archive_with_its_marker() {
+    let installer = LeanInstaller::new("the release", "the release");
+    let out = installer.command().output().expect("run install-lean.sh");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("checked.sha256")).unwrap(),
+        format!("{}\n", installer.sum)
+    );
+    assert!(installer.toolchain("bin/lean").is_file());
+}
+
+/// Two runs sharing `ELAN_HOME`: the second waits for the first, and then finds its toolchain
+/// instead of replacing it under whatever is now using it.
+#[test]
+fn the_lean_installer_waits_for_another_run_and_keeps_what_it_installed() {
+    use std::io::BufRead;
+
+    let installer = LeanInstaller::new("the release", "the release");
+    let other =
+        std::fs::File::create(installer.elan(&format!("{}.lock", LeanInstaller::NAME))).unwrap();
+    other.lock().unwrap();
+
+    let mut child = installer.command().spawn().expect("run install-lean.sh");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut said = String::new();
+    stdout.read_line(&mut said).unwrap();
+    assert_eq!(
+        said, "flock-called\n",
+        "the installer did not ask for the lock"
+    );
+
+    // What the run holding the lock leaves behind.
+    std::fs::create_dir_all(installer.toolchain("bin")).unwrap();
+    std::fs::write(installer.toolchain("bin/lean"), "the other run's").unwrap();
+    std::fs::write(
+        installer.toolchain("checked.sha256"),
+        format!("{}\n", installer.sum),
+    )
+    .unwrap();
+    other.unlock().unwrap();
+
+    let out = child.wait_with_output().expect("wait for install-lean.sh");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        installer.downloads(),
+        0,
+        "it downloaded over an installation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(installer.toolchain("bin/lean")).unwrap(),
+        "the other run's"
+    );
+}
+
+fn read_verify_file(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("verify")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// Runs the workflow's "Which Lean" script as GitHub would for `event`, and returns what it
+/// wrote to `GITHUB_OUTPUT` and to `GITHUB_ENV`.
+fn run_which_lean(script: &str, event: &str) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("fcvm-which-lean-{}-{event}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (output, env) = (dir.join("output"), dir.join("env"));
+    std::fs::write(&output, "").unwrap();
+    std::fs::write(&env, "").unwrap();
+    let status = std::process::Command::new("bash")
+        .args(["-c", script])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("EVENT", event)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GITHUB_ENV", &env)
+        .env_remove("ELAN_TOOLCHAIN")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the `Which Lean` script fails on {event}");
+    let written = (
+        std::fs::read_to_string(&output).unwrap(),
+        std::fs::read_to_string(&env).unwrap(),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    written
 }
 
 /// The cargo tools the `cargo install` lines of `text` install, each with the versions it

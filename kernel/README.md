@@ -44,6 +44,25 @@ The capture runs at snapshot time, before memory is persisted: the guest holds t
 shut, enumerates its sockets, and retires them. The restore destroys the captured sockets again
 before the clone is published, because the restored memory image still contains them.
 
+## BTF
+
+Every kernel fcvm builds sets `CONFIG_DEBUG_INFO_BTF=y`, so `/sys/kernel/btf/vmlinux` exists on
+fcvm hosts and in fcvm guests and CO-RE eBPF programs load without extra files. pahole (package
+`dwarves`) generates BTF from DWARF, so building a kernel needs it: both generated build scripts
+stop before downloading anything when it is missing, and before compiling when the final `.config`
+lacks the option, which Kconfig drops silently for a pahole older than it requires. DWARF does
+not ship: the x86_64 guest `vmlinux` and the NVIDIA modules are stripped of it, the arm64 `Image`
+and the host packages' modules never carry it, and the host build makes no `-dbg` package.
+
+Cost, measured on 7.3.8 (arm64 / x86_64):
+
+- The default guest image grows 4.6 MB / 6.2 MB, and a default guest reports 4.4 MiB / 4.5 MiB
+  less MemTotal. Median boot time to the container differed by 30 ms or less over ten boots,
+  inside the spread of either kernel.
+- The host image package grows 15 MB / 14 MB, the installed modules 83 MB / 79 MB and the host
+  initrd 6 MB / 5 MB.
+- A host kernel build tree grows from 6.5 GB to 33 GB of DWARF before it is removed.
+
 ## Patches
 
 [PATCHES.md](../PATCHES.md) says in plain words what each patch is for.

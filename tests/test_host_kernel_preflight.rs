@@ -392,3 +392,24 @@ fn a_failed_device_lookup_fails_the_check() {
     assert!(stderr.contains("findmnt --target"), "stderr: {stderr}");
     assert!(out.stdout.is_empty(), "no build directory on failure");
 }
+
+/// The host kernel is built with BTF, which needs pahole (package dwarves). Without it
+/// Kconfig drops the option, so the preflight names the package before anything compiles.
+#[test]
+fn a_missing_pahole_package_fails_the_check() {
+    let stubs = tempfile::tempdir().unwrap();
+    stub_dpkg_query(stubs.path(), &["dwarves"]);
+    let build = tempfile::tempdir().unwrap();
+    let out = run(
+        stubs.path(),
+        &[
+            ("FCVM_HOST_KERNEL_BUILD_DIR", build.path().to_str().unwrap()),
+            ("FCVM_HOST_KERNEL_MIN_FREE_GIB", "0"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("dwarves"),
+        "{out:?}"
+    );
+}

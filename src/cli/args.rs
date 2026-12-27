@@ -84,6 +84,12 @@ pub struct NetpoolServeArgs {
     #[arg(long)]
     pub slots: usize,
 
+    /// Keep this many namespaces free, whatever is lent: each one lent is replaced, up to
+    /// --slots in all, and one given back is destroyed when more than twice as many are free.
+    /// Without it all --slots are built at the start and kept.
+    #[arg(long)]
+    pub ready: Option<usize>,
+
     /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
     /// namespace only when it runs on the same stack: under `fcvm snapshot run
     /// --rootless-stack tun`, a pool started with tun.
@@ -1609,6 +1615,12 @@ pub struct ServeArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub create_timeout: u64,
+
+    /// Keep this many network namespaces built and free, so that a create takes one instead
+    /// of building it (`fcvm netpool serve`). By default twice the host's CPUs, at most 128. 0 keeps none, and so does --no-snapshot,
+    /// since only a restored sandbox takes one.
+    #[arg(long)]
+    pub ready_networks: Option<usize>,
 }
 
 /// Default for `fcvm serve --create-timeout`.
