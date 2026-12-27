@@ -1,0 +1,760 @@
+//! Gives a VM its snapshot while it is being fetched.
+//!
+//! Fetchers each have a connection to the store. They take the chunk that the VM waits for, or
+//! else the next in the manifest's order, which has the pages a starting VM uses in front. They
+//! check it, and write it into its disk or hand it to the senders, which have the connections to
+//! fcvm's memory server (DESIGN.md, "Memory that arrives"). They begin before there is a VM.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, IoSlice, Write};
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Context, Result};
+use tracing::{info, warn};
+
+use super::buffer::Buffer;
+use super::http::{Connection, Object};
+use super::manifest::{sha256, Manifest, Run, PIECE};
+use crate::storage::arrival::{table_of, PRESENT, WANTED};
+use crate::storage::memory_runs::MEMORY_RUNS_FILE;
+
+const FAILED: u32 = 2;
+/// Memory chunks that wait for a sender, in bytes: what arrives before the VM is there.
+const AHEAD: usize = 4 << 30;
+/// fcvm takes at most 64 data connections.
+const MAX_SENDERS: usize = 64;
+/// A chunk that the VM waits for, or one of the last, is asked for a second time after this.
+/// A store's slowest answers take many times its usual one.
+const TWICE: Duration = Duration::from_millis(150);
+const TRIES: usize = 6;
+
+/// Where the objects are.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    manifest: String,
+    data: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum State {
+    New,
+    Asked,
+    Here,
+}
+
+/// A chunk on its way.
+struct Progress {
+    state: AtomicU8,
+    /// When it was asked for, in microseconds.
+    asked: AtomicU64,
+    twice: AtomicBool,
+    /// The VM waits for it.
+    wanted: AtomicBool,
+}
+
+struct ArrivingDisk {
+    file: File,
+    table: memmap2::MmapRaw,
+}
+
+impl ArrivingDisk {
+    fn piece(&self, piece: u64) -> &AtomicU32 {
+        let at = 4 * (piece as usize + 1);
+        assert!(at + 4 <= self.table.len());
+        // SAFETY: inside the mapping, aligned, and every process uses the word atomically.
+        unsafe { AtomicU32::from_ptr(self.table.as_mut_ptr().add(at).cast()) }
+    }
+}
+
+struct Plan {
+    manifest: Manifest,
+    progress: Vec<Progress>,
+    /// The bytes of the largest chunk.
+    largest: usize,
+    disks: Vec<ArrivingDisk>,
+    /// The memory's runs with their chunk, in order.
+    memory: Vec<(u64, u64, usize)>,
+    /// Which chunk has each piece of each disk.
+    pieces: Vec<Vec<Option<usize>>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    urgent: VecDeque<usize>,
+    next: usize,
+}
+
+#[derive(Default)]
+struct Ready {
+    front: VecDeque<(usize, Buffer)>,
+    rest: VecDeque<(usize, Buffer)>,
+    bytes: usize,
+}
+
+/// Milliseconds from the start, 0 until it happened.
+#[derive(Default)]
+struct Times {
+    manifest: AtomicU64,
+    socket: AtomicU64,
+    front: AtomicU64,
+    memory: AtomicU64,
+    done: AtomicU64,
+    disks: AtomicU64,
+}
+
+struct Shared {
+    start: Instant,
+    plan: OnceLock<Plan>,
+    queue: Mutex<Queue>,
+    ready: Mutex<Ready>,
+    /// Something changed that a thread may wait for.
+    changed: Condvar,
+    spare: Mutex<Vec<Buffer>>,
+    failure: Mutex<Option<String>>,
+    stop: AtomicBool,
+    front_left: AtomicU64,
+    memory_left: AtomicU64,
+    disks_left: AtomicU64,
+    bytes: AtomicU64,
+    requests: AtomicU64,
+    asked_twice: AtomicU64,
+    wants: AtomicU64,
+    slowest_us: AtomicU64,
+    times: Times,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    fn mark(&self, time: &AtomicU64) {
+        time.store(self.start.elapsed().as_millis().max(1) as u64, SeqCst);
+    }
+
+    fn fail(&self, error: &anyhow::Error) {
+        lock(&self.failure).get_or_insert_with(|| format!("{error:#}"));
+        self.wake();
+    }
+
+    fn failed(&self) -> bool {
+        self.stop.load(SeqCst) || lock(&self.failure).is_some()
+    }
+
+    fn wake(&self) {
+        let _ready = lock(&self.ready);
+        self.changed.notify_all();
+    }
+
+    fn plan(&self) -> Option<&Plan> {
+        while self.plan.get().is_none() {
+            if self.failed() {
+                return None;
+            }
+            let ready = lock(&self.ready);
+            drop(self.changed.wait_timeout(ready, Duration::from_millis(5)));
+        }
+        self.plan.get()
+    }
+
+    /// Take the chunk `at` if nobody has.
+    fn take(&self, plan: &Plan, at: usize) -> bool {
+        let progress = &plan.progress[at];
+        let new =
+            progress
+                .state
+                .compare_exchange(State::New as u8, State::Asked as u8, SeqCst, SeqCst);
+        if new.is_ok() {
+            progress.asked.store(self.now_us(), SeqCst);
+        }
+        new.is_ok()
+    }
+
+    /// Whether to ask for a chunk again that somebody asked for.
+    fn take_twice(&self, plan: &Plan, at: usize) -> bool {
+        let progress = &plan.progress[at];
+        let late = progress.state.load(SeqCst) == State::Asked as u8
+            && self.now_us().saturating_sub(progress.asked.load(SeqCst)) > TWICE.as_micros() as u64
+            && !progress.twice.swap(true, SeqCst);
+        if late {
+            self.asked_twice.fetch_add(1, SeqCst);
+        }
+        late
+    }
+
+    /// The next chunk to fetch, or None when all are here.
+    fn next(&self, plan: &Plan) -> Option<usize> {
+        loop {
+            if self.failed() {
+                return None;
+            }
+            let mut queue = lock(&self.queue);
+            if let Some(at) = queue.urgent.pop_front() {
+                return Some(at);
+            }
+            while queue.next < plan.progress.len() {
+                let at = queue.next;
+                queue.next += 1;
+                if self.take(plan, at) {
+                    return Some(at);
+                }
+            }
+            drop(queue);
+            if self.memory_left.load(SeqCst) == 0 && self.disks_left.load(SeqCst) == 0 {
+                return None;
+            }
+            let late = (0..plan.progress.len()).find(|at| self.take_twice(plan, *at));
+            if late.is_some() {
+                return late;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The VM waits for a page or a piece of this chunk.
+    fn want(&self, plan: &Plan, at: usize) {
+        plan.progress[at].wanted.store(true, SeqCst);
+        if self.take(plan, at) {
+            lock(&self.queue).urgent.push_back(at);
+        }
+    }
+
+    fn fetch(&self, index: usize, data: &Object) -> Result<()> {
+        // Connected before there is a manifest, so that it costs no time.
+        let mut connection = data.connect(index).ok();
+        let Some(plan) = self.plan() else {
+            return Ok(());
+        };
+        while let Some(at) = self.next(plan) {
+            let chunk = &plan.manifest.header.chunks[at];
+            let spare = lock(&self.spare).pop();
+            let mut bytes = match spare {
+                Some(spare) => spare,
+                None => Buffer::new(plan.largest)?,
+            };
+            let asked = Instant::now();
+            self.get(
+                index,
+                data,
+                &mut connection,
+                (chunk.at, chunk.len),
+                &mut bytes,
+            )?;
+            self.slowest_us
+                .fetch_max(asked.elapsed().as_micros() as u64, SeqCst);
+            ensure!(
+                sha256(bytes.bytes()) == chunk.sha256,
+                "the bytes at {} of the data have another SHA-256 than the manifest says",
+                chunk.at
+            );
+            let progress = &plan.progress[at];
+            if progress.state.swap(State::Here as u8, SeqCst) == State::Here as u8 {
+                lock(&self.spare).push(bytes);
+                continue;
+            }
+            self.bytes.fetch_add(u64::from(chunk.len), SeqCst);
+            match chunk.disk {
+                Some(disk) => {
+                    self.write(plan, at, disk, bytes.bytes())?;
+                    lock(&self.spare).push(bytes);
+                }
+                None => self.hand_over(plan, at, bytes),
+            }
+        }
+        Ok(())
+    }
+
+    fn get(
+        &self,
+        index: usize,
+        data: &Object,
+        connection: &mut Option<Connection>,
+        (at, len): (u64, u32),
+        bytes: &mut Buffer,
+    ) -> Result<()> {
+        for try_ in 1.. {
+            self.requests.fetch_add(1, SeqCst);
+            let got = (|| {
+                if connection.is_none() {
+                    *connection = Some(data.connect(index + try_)?);
+                }
+                let connection = connection.as_mut().context("no connection")?;
+                data.get_range(connection, at, bytes.of_len(len as usize))
+            })();
+            let Err(error) = got else { break };
+            *connection = None;
+            if try_ == TRIES || self.failed() {
+                return Err(error.context(format!("fetching the snapshot's data at {at}")));
+            }
+            std::thread::sleep(Duration::from_millis(10 << try_));
+        }
+        Ok(())
+    }
+
+    fn write(&self, plan: &Plan, at: usize, disk: usize, bytes: &[u8]) -> Result<()> {
+        let arriving = &plan.disks[disk];
+        let mut rest = bytes;
+        for (offset, len) in &plan.manifest.runs[at] {
+            let (these, after) = rest.split_at(*len as usize);
+            arriving.file.write_all_at(these, *offset)?;
+            rest = after;
+        }
+        for (offset, _) in &plan.manifest.runs[at] {
+            arriving.piece(offset / PIECE).store(PRESENT, SeqCst);
+        }
+        self.arrived(plan, at, &self.disks_left, &self.times.disks);
+        Ok(())
+    }
+
+    /// Count a chunk that is where the VM reads it.
+    fn arrived(&self, plan: &Plan, at: usize, left: &AtomicU64, time: &AtomicU64) {
+        if plan.manifest.header.chunks[at].front && self.front_left.fetch_sub(1, SeqCst) == 1 {
+            self.mark(&self.times.front);
+        }
+        if left.fetch_sub(1, SeqCst) == 1 {
+            self.mark(time);
+        }
+    }
+
+    fn hand_over(&self, plan: &Plan, at: usize, bytes: Buffer) {
+        let first = plan.manifest.header.chunks[at].front || plan.progress[at].wanted.load(SeqCst);
+        let mut ready = lock(&self.ready);
+        while ready.bytes > AHEAD && !first && !self.failed_locked() {
+            let waited = self.changed.wait_timeout(ready, Duration::from_millis(100));
+            ready = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        ready.bytes += bytes.bytes().len();
+        let queue = if first {
+            &mut ready.front
+        } else {
+            &mut ready.rest
+        };
+        queue.push_back((at, bytes));
+        self.changed.notify_all();
+    }
+
+    /// As [`Self::failed`], for a caller that holds `ready`, which `fail` takes only after it.
+    fn failed_locked(&self) -> bool {
+        self.failed()
+    }
+
+    /// Hand memory to fcvm's server until all of it is there.
+    fn send(&self, socket: &Path) -> Result<()> {
+        let Some(plan) = self.plan() else {
+            return Ok(());
+        };
+        let Some(mut stream) = self.connect(socket, b"D")? else {
+            return Ok(());
+        };
+        loop {
+            let mut ready = lock(&self.ready);
+            let (at, bytes) = loop {
+                let next = ready.front.pop_front();
+                if let Some(next) = next.or_else(|| ready.rest.pop_front()) {
+                    break next;
+                }
+                if self.memory_left.load(SeqCst) == 0 || self.failed_locked() {
+                    return Ok(());
+                }
+                let waited = self.changed.wait_timeout(ready, Duration::from_millis(100));
+                ready = waited.unwrap_or_else(PoisonError::into_inner).0;
+            };
+            ready.bytes -= bytes.bytes().len();
+            if ready.bytes > AHEAD / 2 {
+                self.changed.notify_all();
+            }
+            drop(ready);
+            write_frame(&mut stream, &plan.manifest.runs[at], bytes.bytes())?;
+            lock(&self.spare).push(bytes);
+            self.arrived(plan, at, &self.memory_left, &self.times.memory);
+            if self.memory_left.load(SeqCst) == 0 {
+                self.wake();
+            }
+        }
+    }
+
+    /// A connection to fcvm's server, once it is there.
+    fn connect(&self, socket: &Path, kind: &[u8]) -> Result<Option<UnixStream>> {
+        loop {
+            match UnixStream::connect(socket) {
+                Ok(mut stream) => {
+                    stream.write_all(kind)?;
+                    return Ok(Some(stream));
+                }
+                // A failure is told to the server, so that the VM ends with the reason.
+                Err(_) if self.stop.load(SeqCst) => return Ok(None),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// The control connection: what the VM waits for, and the end.
+    fn control(self: &Arc<Self>, socket: &Path) -> Result<()> {
+        let Some(mut control) = self.connect(socket, b"C")? else {
+            return Ok(());
+        };
+        self.mark(&self.times.socket);
+        control.write_all(b"{\"hello\":1}\n")?;
+        let (shared, mut failing) = (self.clone(), control.try_clone()?);
+        let tell = std::thread::spawn(move || loop {
+            if shared.stop.load(SeqCst) || shared.times.done.load(SeqCst) != 0 {
+                return;
+            }
+            if let Some(reason) = lock(&shared.failure).clone() {
+                let line = serde_json::json!({ "failed": reason });
+                let _ = writeln!(failing, "{line}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let Some(plan) = self.plan() else {
+            let _ = tell.join();
+            return Ok(());
+        };
+        for line in BufReader::new(control).lines() {
+            let Ok(line) = line else { break };
+            let line: serde_json::Value = serde_json::from_str(&line)?;
+            if line["done"] == true {
+                self.mark(&self.times.done);
+                break;
+            }
+            for offset in line["want"].as_array().into_iter().flatten() {
+                self.wants.fetch_add(1, SeqCst);
+                let page = offset.as_u64().context("not an offset")?;
+                let after = plan.memory.partition_point(|run| run.0 <= page);
+                let run = after.checked_sub(1).map(|at| plan.memory[at]);
+                let (_, _, chunk) = run
+                    .filter(|(at, len, _)| page < at + len)
+                    .with_context(|| format!("fcvm wants the page at {page}, which has no data"))?;
+                self.want(plan, chunk);
+            }
+        }
+        let _ = tell.join();
+        Ok(())
+    }
+
+    /// What the VM waits for on its disks, and what it waits for too long.
+    fn watch(&self) -> Result<()> {
+        let Some(plan) = self.plan() else {
+            return Ok(());
+        };
+        while !self.failed()
+            && (self.disks_left.load(SeqCst) > 0 || self.memory_left.load(SeqCst) > 0)
+        {
+            for (disk, pieces) in plan.disks.iter().zip(&plan.pieces) {
+                for (piece, chunk) in pieces.iter().enumerate() {
+                    if let Some(chunk) = chunk {
+                        if disk.piece(piece as u64).load(SeqCst) == WANTED {
+                            self.want(plan, *chunk);
+                        }
+                    }
+                }
+            }
+            for (at, progress) in plan.progress.iter().enumerate() {
+                if progress.wanted.load(SeqCst) && self.take_twice(plan, at) {
+                    lock(&self.queue).urgent.push_front(at);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+}
+
+fn write_frame(stream: &mut UnixStream, runs: &[Run], bytes: &[u8]) -> Result<()> {
+    let mut head = Vec::with_capacity(8 + 16 * runs.len());
+    head.extend((runs.len() as u32).to_le_bytes());
+    head.extend((bytes.len() as u32).to_le_bytes());
+    head.extend(super::manifest::words(runs));
+    let mut parts = [IoSlice::new(&head), IoSlice::new(bytes)];
+    let mut parts = &mut parts[..];
+    while !parts.is_empty() {
+        let written = stream.write_vectored(parts)?;
+        ensure!(written > 0, "fcvm closed the connection");
+        IoSlice::advance_slices(&mut parts, written);
+    }
+    Ok(())
+}
+
+/// A snapshot on its way to this host.
+pub struct Fetch {
+    pub tag: String,
+    /// The unpacked archive, for `snapshot import --input-dir --memory-arrives`.
+    pub dir: tempfile::TempDir,
+    /// Where the memory goes: `--memory-from`.
+    pub socket: PathBuf,
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Fetch {
+    /// Begin to fetch the snapshot whose URLs are in the file `source`. Its files, without the
+    /// data of its memory and its disks, are in `dir` on return.
+    pub fn begin(source: &Path, connections: usize) -> Result<Self> {
+        let start = Instant::now();
+        ensure!(connections > 0, "a fetch takes a connection");
+        let text =
+            std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+        // The parser's error could show a part of a URL.
+        let source: Source = serde_json::from_slice(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not {{\"manifest\":URL,\"data\":URL}} (line {})",
+                source.display(),
+                error.line()
+            )
+        })?;
+        let (manifest, data) = (
+            Object::parse(&source.manifest)?,
+            Object::parse(&source.data)?,
+        );
+        let data_dir = crate::paths::data_dir();
+        let dir = tempfile::Builder::new()
+            .prefix("fetch-")
+            .tempdir_in(&data_dir)
+            .with_context(|| format!("a directory in {}", data_dir.display()))?;
+        let socket = dir.path().join("memory.sock");
+        let shared = Arc::new(Shared {
+            start,
+            plan: OnceLock::new(),
+            queue: Mutex::default(),
+            ready: Mutex::default(),
+            changed: Condvar::new(),
+            spare: Mutex::default(),
+            failure: Mutex::default(),
+            stop: AtomicBool::new(false),
+            front_left: AtomicU64::new(0),
+            memory_left: AtomicU64::new(u64::MAX),
+            disks_left: AtomicU64::new(u64::MAX),
+            bytes: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            asked_twice: AtomicU64::new(0),
+            wants: AtomicU64::new(0),
+            slowest_us: AtomicU64::new(0),
+            times: Times::default(),
+        });
+        let mut fetch = Self {
+            tag: String::new(),
+            dir,
+            socket,
+            shared: shared.clone(),
+            threads: Vec::new(),
+        };
+        let data = Arc::new(data);
+        for index in 0..connections {
+            let data = data.clone();
+            fetch.spawn("fetch", move |shared| shared.fetch(index, &data))?;
+        }
+        let bytes = manifest.get().context("fetching the snapshot's manifest")?;
+        let manifest = Manifest::parse(&bytes).context("the snapshot's manifest")?;
+        shared.mark(&shared.times.manifest);
+        fetch.tag = manifest.header.tag.clone();
+        let plan = plan(manifest, &fetch.dir.path().join("archive"))?;
+        let chunks = &plan.manifest.header.chunks;
+        let count = |kind: &dyn Fn(&&super::manifest::Chunk) -> bool| {
+            chunks.iter().filter(kind).count() as u64
+        };
+        shared.front_left.store(count(&|c| c.front), SeqCst);
+        shared
+            .memory_left
+            .store(count(&|c| c.disk.is_none()), SeqCst);
+        shared
+            .disks_left
+            .store(count(&|c| c.disk.is_some()), SeqCst);
+        ensure!(shared.plan.set(plan).is_ok(), "two plans");
+        shared.wake();
+        let cores = std::thread::available_parallelism()?.get();
+        for _ in 0..cores.clamp(2, MAX_SENDERS) {
+            let socket = fetch.socket.clone();
+            fetch.spawn("send", move |shared| shared.send(&socket))?;
+        }
+        let socket = fetch.socket.clone();
+        fetch.spawn("control", move |shared| shared.control(&socket))?;
+        fetch.spawn("watch", move |shared| shared.watch())?;
+        Ok(fetch)
+    }
+
+    fn spawn(
+        &mut self,
+        what: &str,
+        work: impl FnOnce(&Arc<Shared>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let shared = self.shared.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("fcvm-{what}"))
+            .spawn(move || {
+                if let Err(error) = work(&shared) {
+                    warn!(error = %format!("{error:#}"), "the snapshot does not arrive");
+                    shared.fail(&error);
+                }
+            })?;
+        self.threads.push(thread);
+        Ok(())
+    }
+
+    /// The directory to import.
+    pub fn archive(&self) -> PathBuf {
+        self.dir.path().join("archive")
+    }
+
+    /// Say how it went once everything is here. Runs beside the VM.
+    pub fn report(&self) {
+        let shared = self.shared.clone();
+        let tag = self.tag.clone();
+        std::thread::spawn(move || {
+            while !shared.failed()
+                && (shared.times.done.load(SeqCst) == 0 || shared.disks_left.load(SeqCst) > 0)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if shared.failed() {
+                return;
+            }
+            let ms = |time: &AtomicU64| time.load(SeqCst);
+            let get = |count: &AtomicU64| count.load(SeqCst);
+            info!(
+                snapshot = %tag,
+                manifest_ms = ms(&shared.times.manifest),
+                vmm_ms = ms(&shared.times.socket),
+                front_ms = ms(&shared.times.front),
+                memory_ms = ms(&shared.times.memory),
+                memory_in_vm_ms = ms(&shared.times.done),
+                disks_ms = ms(&shared.times.disks),
+                bytes = get(&shared.bytes),
+                requests = get(&shared.requests),
+                asked_twice = get(&shared.asked_twice),
+                pages_waited_for = get(&shared.wants),
+                slowest_request_ms = get(&shared.slowest_us) / 1000,
+                "fetched snapshot"
+            );
+        });
+    }
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, SeqCst);
+        self.shared.wake();
+        // Pieces that never come are I/O errors for whoever still has the disk.
+        if let Some(plan) = self.shared.plan.get() {
+            for (disk, pieces) in plan.disks.iter().zip(&plan.pieces) {
+                for (piece, chunk) in pieces.iter().enumerate() {
+                    let here = chunk.is_none_or(|chunk| {
+                        plan.progress[chunk].state.load(SeqCst) == State::Here as u8
+                    });
+                    if !here {
+                        disk.piece(piece as u64).store(FAILED, SeqCst);
+                    }
+                }
+            }
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Write the archive without the data that is still to come.
+fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
+    let place = |name: &str| -> Result<PathBuf> {
+        let relative = Path::new(name);
+        let plain = relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        ensure!(
+            plain && !name.is_empty(),
+            "{name:?} is no file of an archive"
+        );
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().context("no directory")?)?;
+        Ok(path)
+    };
+    for (file, bytes) in manifest.header.files.iter().zip(&manifest.files) {
+        std::fs::write(place(&file.name)?, bytes)?;
+    }
+    let list = place(&format!("snapshot/{MEMORY_RUNS_FILE}"))?;
+    std::fs::write(list, manifest.memory_list())?;
+
+    let mut pieces: Vec<Vec<Option<usize>>> = manifest
+        .header
+        .disks
+        .iter()
+        .map(|disk| vec![None; disk.len.div_ceil(PIECE) as usize])
+        .collect();
+    let mut memory = Vec::new();
+    for (at, (chunk, runs)) in manifest
+        .header
+        .chunks
+        .iter()
+        .zip(&manifest.runs)
+        .enumerate()
+    {
+        match chunk.disk {
+            None => memory.extend(runs.iter().map(|(from, len)| (*from, *len, at))),
+            Some(disk) => {
+                let pieces = pieces.get_mut(disk).context("no such disk")?;
+                for (from, len) in runs {
+                    let piece = pieces
+                        .get_mut((from / PIECE) as usize)
+                        .context("no such piece")?;
+                    ensure!(from % PIECE + len <= PIECE, "a run over two pieces");
+                    ensure!(piece.is_none_or(|of| of == at), "a piece in two chunks");
+                    *piece = Some(at);
+                }
+            }
+        }
+    }
+    memory.sort_unstable();
+    let mut disks = Vec::new();
+    for (disk, pieces) in manifest.header.disks.iter().zip(&pieces) {
+        let path = place(&disk.name)?;
+        let file = File::create_new(&path)?;
+        file.set_len(disk.len)?;
+        // A piece without data is there already.
+        let states = pieces
+            .iter()
+            .map(|chunk| if chunk.is_some() { 0 } else { PRESENT });
+        let table: Vec<u8> = std::iter::once(PIECE as u32)
+            .chain(states)
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let table_path = table_of(&path);
+        std::fs::write(&table_path, table)?;
+        let table = File::options().read(true).write(true).open(&table_path)?;
+        disks.push(ArrivingDisk {
+            file,
+            table: memmap2::MmapRaw::map_raw(&table)?,
+        });
+    }
+    if disks.is_empty() {
+        bail!("a snapshot without a disk");
+    }
+    let largest = manifest.header.chunks.iter().map(|chunk| chunk.len);
+    let largest = largest.max().context("a snapshot without data")?;
+    let progress = manifest.header.chunks.iter().map(|_| Progress {
+        state: AtomicU8::new(State::New as u8),
+        asked: AtomicU64::new(0),
+        twice: AtomicBool::new(false),
+        wanted: AtomicBool::new(false),
+    });
+    Ok(Plan {
+        progress: progress.collect(),
+        largest: largest as usize,
+        disks,
+        memory,
+        pieces,
+        manifest,
+    })
+}

@@ -2736,6 +2736,60 @@ later step failed stay: each is a whole, verified entry of its store.
 - What a restore of the snapshot reads that the archive does not carry (mapped
   directories, NFS shares, firmware) is logged as a warning, one line each.
 
+#### Snapshots in an object store: `fcvm snapshot pack`, `snapshot run --from`
+
+**Purpose**: Start a VM whose snapshot is not on the host, from S3 or any other store that answers
+HTTP range requests, while the snapshot is still being fetched.
+
+```bash
+# Once, on a host that has the snapshot
+fcvm snapshot pack browser --out ./packed --disk-reads reads.jsonl
+aws s3 cp --recursive ./packed s3://BUCKET/browser/
+
+# On any host. urls.json: {"manifest":URL,"data":URL}, for example two presigned URLs
+fcvm snapshot run --from urls.json --fetch-connections 256
+
+# Or fetch it once and start many VMs on the one copy of its memory
+fcvm snapshot hold --from urls.json                 # prints {"memory_base":PATH}
+fcvm snapshot run --snapshot browser --memory-base PATH
+```
+
+`pack` writes two objects. `data` has the bytes of the memory and of the disks, without pages of
+zeros, in this order:
+
+1. the memory pages that VMs of the snapshot used so far, by the time of their first use. `snapshot
+   serve` records them (see "Working-Set Replay"), so run a VM or two from it first;
+2. the 4 MiB disk pieces in the list of `snapshot run --record-disk-reads`, if one is given;
+3. the rest of the memory, then the rest of the disks.
+
+`manifest` cuts that into chunks, 1 MiB each in front and 8 MiB after that, and says for each one its
+SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
+snapshot's archive. The format is in `src/remote/manifest.rs`.
+
+`--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
+`snapshot import --memory-arrives` and `--memory-from` would: it writes the archive without the data,
+imports it, and starts the VM. Meanwhile each connection fetches chunks, one request each:
+
+- *Order.* First the chunk that a processor or a disk request of the VM waits for, else the next in
+  the object. A starting VM therefore finds most of what it touches there already, and what the
+  recording missed jumps the queue.
+- *Slow answers.* A store answers a few requests in a thousand many times slower than the rest. A
+  chunk that the VM waits for, or one of the last, is asked for again on another connection after
+  150 ms, and the first answer counts.
+- *Checks.* A chunk is checked before the VM gets any byte of it. A chunk with another SHA-256, or
+  one that fails six times, ends the VM with the reason.
+- *Before the VM is there* up to 4 GiB of memory chunks wait in buffers. A forked child does not get
+  them (`MADV_DONTFORK`): fcvm forks to start Firecracker.
+
+The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
+is removed when the VM ends. A host that already has a snapshot of that name refuses it. A URL can
+carry a signature that lets anybody read the object, so the URLs come from a file and no message
+shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
+maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+
+With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
+and the disks were there, in milliseconds from the start, and how many requests that took.
+
 #### `fcvm ls`
 
 **Purpose**: List running VMs.

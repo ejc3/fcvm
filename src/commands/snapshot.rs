@@ -304,6 +304,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
+        SnapshotCommands::Pack(args) => super::snapshot_remote::cmd_pack(args).await,
         SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
         SnapshotCommands::Ls => cmd_snapshot_ls().await,
         SnapshotCommands::Export(export_args) => {
@@ -1595,7 +1596,17 @@ async fn disk_to_copy(name: &str, of: uuid::Uuid) -> Result<Option<(PathBuf, std
 }
 
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
-async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
+async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()> {
+    let Some(from) = args.from.take() else {
+        let snapshot = args.snapshot.context("no snapshot")?;
+        return hold_snapshot(snapshot, args.memory_from).await;
+    };
+    let fetch = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    let held = hold_snapshot(fetch.tag.clone(), Some(fetch.socket.clone())).await;
+    held.and(super::snapshot_remote::remove(fetch).await)
+}
+
+async fn hold_snapshot(snapshot: String, memory_from: Option<PathBuf>) -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -1608,7 +1619,7 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
         stop.cancel();
     });
     let mut disk = tokio::task::JoinSet::new();
-    let held = hold_until(&args, &cancel, &mut disk).await;
+    let held = hold_until(&snapshot, memory_from.as_deref(), &cancel, &mut disk).await;
     cancel.cancel();
     // It removes the copy that no VM took.
     disk.join_all().await;
@@ -1616,13 +1627,14 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
 }
 
 async fn hold_until(
-    args: &crate::cli::SnapshotHoldArgs,
+    snapshot: &str,
+    memory_from: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
     disk: &mut tokio::task::JoinSet<()>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut keep_a_disk = |of| {
-        let (name, cancel) = (args.snapshot.clone(), cancel.clone());
+        let (name, cancel) = (snapshot.to_string(), cancel.clone());
         disk.spawn(async move {
             // The memory is what the command is for. Without a ready disk a VM copies it itself.
             if let Err(error) = keep_a_disk_ready(&name, of, &cancel).await {
@@ -1630,11 +1642,7 @@ async fn hold_until(
             }
         });
     };
-    let to_hold = snapshot_to_hold(
-        paths::snapshot_dir(),
-        &args.snapshot,
-        args.memory_from.as_deref(),
-    );
+    let to_hold = snapshot_to_hold(paths::snapshot_dir(), snapshot, memory_from);
     let Some(ToHold { of, memory, disks }) = unless_cancelled(cancel, to_hold).await? else {
         return Ok(());
     };
@@ -4100,9 +4108,16 @@ fn guest_nfs_renew_failed(guest_phases: Option<&str>) -> bool {
 /// - `--snapshot <name>`: Clone directly from snapshot files (simpler, no serve process needed)
 ///
 /// This is public so podman.rs can call it directly for cache hits.
-pub async fn cmd_snapshot_run(args: SnapshotRunArgs) -> Result<()> {
+pub async fn cmd_snapshot_run(mut args: SnapshotRunArgs) -> Result<()> {
     crate::cgroup::require_swap_disabled(args.no_swap)?;
-    cmd_snapshot_run_attempt(args).await.result
+    let Some(from) = args.from.take() else {
+        return cmd_snapshot_run_attempt(args).await.result;
+    };
+    let fetch = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    args.snapshot = Some(fetch.tag.clone());
+    args.memory_from = Some(fetch.socket.clone());
+    let ran = cmd_snapshot_run_attempt(args).await.result;
+    ran.and(super::snapshot_remote::remove(fetch).await)
 }
 
 /// Result of a restore together with the identity of the exact snapshot
@@ -11258,6 +11273,8 @@ mod tests {
         let args = SnapshotRunArgs {
             pid: None,
             snapshot: Some("snap".to_string()),
+            from: None,
+            fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,
@@ -12068,6 +12085,8 @@ mod tests {
         SnapshotRunArgs {
             pid: None,
             snapshot: Some("snap".to_string()),
+            from: None,
+            fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,

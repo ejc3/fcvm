@@ -2179,6 +2179,8 @@ pub enum SnapshotCommands {
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
     Export(SnapshotExportArgs),
+    /// Write a snapshot as two files for an object store, for `snapshot run --from`
+    Pack(SnapshotPackArgs),
     /// Install the snapshot in an archive that `snapshot export` wrote
     ///
     /// Installs the snapshot under the tag it was exported from, and the image disk and the
@@ -2258,6 +2260,31 @@ pub struct SnapshotExportArgs {
     /// the disk whole since it started, with that digest, and the disk is unchanged since.
     #[arg(long, value_name = "DIGEST", conflicts_with = "output")]
     pub without_image_disk: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotPackArgs {
+    /// The snapshot
+    pub tag: String,
+
+    /// Write the files `data` and `manifest` to the directory DIR. Put both into the store as
+    /// they are. The memory pages that VMs of the snapshot used so far
+    /// (`snapshot serve` records them) are in front, in the order of their first use.
+    #[arg(long, value_name = "DIR")]
+    pub out: std::path::PathBuf,
+
+    /// Put the disk pieces in FILE behind those pages. `snapshot run --record-disk-reads` writes it.
+    #[arg(long, value_name = "FILE")]
+    pub disk_reads: Option<std::path::PathBuf>,
+
+    /// The size of a chunk that a starting VM uses, in KiB. A chunk is one request, and is
+    /// checked before the VM gets any of it.
+    #[arg(long, value_name = "KIB", default_value_t = 1024, value_parser = clap::value_parser!(u32).range(4..=16384))]
+    pub front_chunk: u32,
+
+    /// The size of every other chunk, in KiB
+    #[arg(long, value_name = "KIB", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(4096..=65536))]
+    pub chunk: u32,
 }
 
 #[derive(Args, Debug)]
@@ -2364,7 +2391,17 @@ pub struct SnapshotImportArgs {
 #[derive(Args, Debug)]
 pub struct SnapshotHoldArgs {
     /// The snapshot
-    pub snapshot: String,
+    #[arg(required_unless_present = "from")]
+    pub snapshot: Option<String>,
+
+    /// Fetch a snapshot that is not on this host first, as `snapshot run --from` does. It gets
+    /// installed under its tag, and `snapshot run --snapshot TAG --memory-base` starts VMs of it.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["snapshot", "memory_from"])]
+    pub from: Option<std::path::PathBuf>,
+
+    /// How many connections `--from` fetches on
+    #[arg(long, value_name = "N", requires = "from", default_value_t = 64)]
+    pub fetch_connections: usize,
 
     /// Take the memory of a snapshot that was imported with --memory-arrives from whoever connects
     /// to the Unix socket SOCK, which must not exist before. The sender does what it does for
@@ -2673,6 +2710,17 @@ pub struct SnapshotRunArgs {
     /// map the memory file directly.
     #[arg(long, conflicts_with = "pid")]
     pub snapshot: Option<String>,
+
+    /// Start a VM of a snapshot that is not on this host. FILE has the URLs of what `snapshot pack`
+    /// wrote, {"manifest":URL,"data":URL}: any store will do that answers range requests, and a
+    /// URL may carry its own signature. The VM runs while its memory and disks are fetched, what
+    /// it waits for first. The snapshot gets installed under its tag, for this one VM.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["pid", "snapshot", "memory_from", "memory_base", "record_disk_reads"])]
+    pub from: Option<std::path::PathBuf>,
+
+    /// How many connections `--from` fetches on
+    #[arg(long, value_name = "N", requires = "from", default_value_t = 64)]
+    pub fetch_connections: usize,
 
     /// Optional: custom name for cloned VM (auto-generated if not provided)
     #[arg(long)]

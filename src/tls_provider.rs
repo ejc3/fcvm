@@ -46,7 +46,7 @@ pub fn install() {
 /// The rustls config of every reqwest client and WebSocket dial: ring, rustls' default
 /// protocol versions, and the public roots compiled into fcvm. Built once; each client takes a
 /// copy.
-fn client_config() -> rustls::ClientConfig {
+pub(crate) fn client_config() -> rustls::ClientConfig {
     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
