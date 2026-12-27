@@ -1651,7 +1651,7 @@ test-playwright:
 	cd $(PLAYWRIGHT_SDK)/js && npm install --silent --no-package-lock
 	python3 -m venv $(PLAYWRIGHT_SDK)/python/.venv
 	$(PLAYWRIGHT_SDK)/python/.venv/bin/pip install --quiet playwright==1.66.1 pytest
-	cd $(PLAYWRIGHT_SDK)/js && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm node --test test/vm.test.js
+	cd $(PLAYWRIGHT_SDK)/js && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm node --test test/missing.test.js test/vm.test.js
 	cd $(PLAYWRIGHT_SDK)/python && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm .venv/bin/python -m pytest -q tests
 
 test-potatobench:
