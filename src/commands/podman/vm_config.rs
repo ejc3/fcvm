@@ -1076,6 +1076,9 @@ pub(super) fn build_boot_plan_json(
         transparent_hugepage: vm_state.config.guest_thp.clone(),
         guest_mtu: network_config.guest_mtu,
         gateway_through_egress_proxy: network_config.gateway_through_egress_proxy.unwrap_or(false),
+        guest_tcp_direct: network_config
+            .guest_tcp_direct
+            .load(std::sync::atomic::Ordering::Acquire),
     };
 
     launch_config.to_mmds_json(runtime)
@@ -2023,7 +2026,7 @@ pub(crate) async fn configure_and_boot_vm(
     // balloon/boot) returns Err, the guard drops and aborts the listener task instead of
     // leaking it. On success we disarm and hand the handle to the caller.
     let bootplan_guard = AbortOnDrop(Some(
-        super::listeners::spawn_bootplan_listener(&socket, &inner)
+        super::listeners::spawn_bootplan_listener(&socket, &inner, None)
             .context("starting boot-plan vsock listener")?,
     ));
     if !bootplan_over_vsock {

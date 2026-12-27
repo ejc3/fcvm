@@ -3185,8 +3185,8 @@ pub enum RootlessStack {
     /// the host.
     #[default]
     Pasta,
-    /// No pasta. Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta;
-    /// every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
+    /// No pasta. fcvm relays guest TCP from listeners in the VM's namespace (over vsock to
+    /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
 }

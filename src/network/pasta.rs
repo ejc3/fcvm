@@ -927,8 +927,14 @@ pub struct PastaNetwork {
     // No pasta: the namespace's way out is a TUN device fcvm's forwarder reads
     // (`with_tun_stack`, `--rootless-stack tun`).
     tun: bool,
-    // `--host-loopback-ports`, for that forwarder.
+    // `--host-loopback-ports`, for that forwarder and for the guest TCP relays.
     host_loopback_ports: Option<super::HostLoopbackPorts>,
+    // `--allow-host-metadata`, for the guest TCP relays.
+    host_metadata: bool,
+    // The relays of guest TCP taken from the namespace (`start_tcp_forward`), and whether
+    // they stand, which every copy of this network's configuration reads.
+    tcp_relays: Vec<super::tcp_proxy::Relay>,
+    tcp_direct: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // The host's IPv6 address to build with, when the builder probed it itself
     // (`with_host_ipv6`); otherwise this process's first answer (`detect_host_ipv6`).
     host_ipv6_given: Option<Option<String>>,
@@ -1064,6 +1070,9 @@ impl PastaNetwork {
             lease: None,
             tun: false,
             host_loopback_ports: None,
+            host_metadata: false,
+            tcp_relays: Vec::new(),
+            tcp_direct: Default::default(),
             host_ipv6_given: None,
             forwarder: None,
             forwarder_cancel: None,
@@ -1076,8 +1085,8 @@ impl PastaNetwork {
     }
 
     /// Run with no pasta (`--rootless-stack tun`). The namespace's way out is a TUN device
-    /// ([`super::netns_agent::TunShape`]): guest TCP goes over vsock to the egress proxy,
-    /// as it does under pasta, and every other packet the guest sends beyond the namespace
+    /// ([`super::netns_agent::TunShape`]): guest TCP is taken in the namespace and relayed
+    /// by fcvm ([`super::tcp_forward`]), and every other packet the guest sends beyond the namespace
     /// reaches fcvm's forwarder ([`super::tun_forward`]), which sends it from a host
     /// socket. The guest's addresses, gateways and MTU are the ones pasta gives it.
     pub fn with_tun_stack(mut self) -> Self {
@@ -1090,6 +1099,13 @@ impl PastaNetwork {
     /// (`host_access::require_enforceable`).
     pub fn with_host_loopback_ports(mut self, limit: Option<super::HostLoopbackPorts>) -> Self {
         self.host_loopback_ports = limit;
+        self
+    }
+
+    /// The VM's `--allow-host-metadata`, which the TUN stack's guest TCP relays apply as
+    /// the egress proxy does.
+    pub fn with_host_metadata(mut self, allowed: bool) -> Self {
+        self.host_metadata = allowed;
         self
     }
 
@@ -2198,10 +2214,42 @@ impl PastaNetwork {
             self.host_loopback_ports.clone(),
         ));
         self.forwarder_cancel = Some(cancel);
+        match self.start_tcp_forward(&agent).await {
+            Ok(()) => self
+                .tcp_direct
+                .store(true, std::sync::atomic::Ordering::Release),
+            Err(error) => warn!(
+                vm_id = %self.vm_id,
+                error = %format!("{error:#}"),
+                "guest TCP stays on the egress proxy: the namespace cannot take it"
+            ),
+        }
         info!(
             holder_pid = holder_pid,
             "TUN forwarder + bridge setup complete"
         );
+        Ok(())
+    }
+
+    /// Relay the guest's TCP from listeners in the namespace ([`super::tcp_forward`]), so
+    /// the guest redirects none of it.
+    async fn start_tcp_forward(&mut self, agent: &super::netns_agent::Client) -> Result<()> {
+        let listeners = [
+            agent.tcp_forward_listener(false).await?,
+            agent.tcp_forward_listener(true).await?,
+        ];
+        // A leased namespace's relays hold the lease, as its forwarder does.
+        let lease = self
+            .lease
+            .as_ref()
+            .map(crate::netpool::client::Lease::try_clone_connection)
+            .transpose()
+            .context("duplicating the lease's descriptor for the relays")?;
+        let reach = super::HostReach {
+            loopback_ports: self.host_loopback_ports.clone(),
+            metadata: self.host_metadata,
+        };
+        self.tcp_relays = super::tcp_forward::start(listeners, reach, lease)?;
         Ok(())
     }
 
@@ -2578,6 +2626,7 @@ impl NetworkManager for PastaNetwork {
             namespace_name: None,
             guest_mtu: self.links_mtu(),
             gateway_through_egress_proxy: Some(self.tun),
+            guest_tcp_direct: self.tcp_direct.clone(),
         })
     }
 
@@ -2697,6 +2746,7 @@ impl NetworkManager for PastaNetwork {
             // packets. The published ports' relays go first, with their connections into
             // the namespace.
             super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            super::tcp_proxy::stop_relays(self.tcp_relays.drain(..)).await;
             self.port_listeners = Default::default();
             let stopped = self.stop_forwarder().await;
             // Giving the namespace back is closing the lease. The pool resets it once the
@@ -2708,6 +2758,7 @@ impl NetworkManager for PastaNetwork {
         }
         if self.tun {
             super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            super::tcp_proxy::stop_relays(self.tcp_relays.drain(..)).await;
             self.port_listeners = Default::default();
             self.udp_sockets.clear();
             return self.stop_forwarder().await;

@@ -70,6 +70,12 @@ pub struct NetworkConfig {
     /// None in the other modes, whose guests run no egress proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_through_egress_proxy: Option<bool>,
+    /// Whether the guest redirects none of its TCP, because this run takes it from the
+    /// namespace ([`crate::network::tcp_forward`]). The TUN stack sets it once its
+    /// listeners stand, after `setup` and before the guest is told; every copy of this
+    /// configuration shares it. It is this run's alone, so it is not saved.
+    #[serde(skip)]
+    pub guest_tcp_direct: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

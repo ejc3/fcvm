@@ -737,6 +737,7 @@ impl FirecrackerConfig {
                     "transparent_hugepage": runtime.transparent_hugepage,
                     "guest_mtu": runtime.guest_mtu,
                     "gateway_through_egress_proxy": runtime.gateway_through_egress_proxy,
+                    "guest_tcp_direct": runtime.guest_tcp_direct,
                 },
             }
         });
@@ -800,6 +801,8 @@ pub struct MmdsRuntime {
     /// Whether fc-agent sends guest TCP to the gateway through the egress proxy
     /// (`NetworkConfig::gateway_through_egress_proxy`).
     pub gateway_through_egress_proxy: bool,
+    /// Whether the guest redirects none of its TCP (`NetworkConfig::guest_tcp_direct`).
+    pub guest_tcp_direct: bool,
 }
 
 #[cfg(test)]
@@ -867,6 +870,7 @@ mod tests {
             transparent_hugepage: None,
             guest_mtu: None,
             gateway_through_egress_proxy: false,
+            guest_tcp_direct: false,
             ntp_servers: vec![],
         }
     }
@@ -1594,6 +1598,7 @@ mod tests {
             transparent_hugepage: None,
             guest_mtu: None,
             gateway_through_egress_proxy: false,
+            guest_tcp_direct: false,
         });
 
         assert_eq!(
@@ -1614,6 +1619,7 @@ mod tests {
         for through_proxy in [true, false] {
             let plan = test_config().to_mmds_json(MmdsRuntime {
                 gateway_through_egress_proxy: through_proxy,
+                guest_tcp_direct: false,
                 ..test_mmds_runtime()
             });
             assert_eq!(
@@ -1666,6 +1672,7 @@ mod tests {
             transparent_hugepage: None,
             guest_mtu: None,
             gateway_through_egress_proxy: false,
+            guest_tcp_direct: false,
         };
         let plan = test_config().to_mmds_json(runtime(Some("/dev/vdc")));
         assert_eq!(

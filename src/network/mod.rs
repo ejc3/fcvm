@@ -15,6 +15,7 @@ mod silent_nameservers;
 pub mod sock_destroy;
 pub mod source_limit;
 mod splice_relay;
+pub mod tcp_forward;
 pub mod tcp_proxy;
 pub mod tun_forward;
 pub mod types;

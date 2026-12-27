@@ -5283,6 +5283,7 @@ async fn cmd_snapshot_run_inner(
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
                 .with_host_loopback_ports(args.host_loopback_ports.clone())
+                .with_host_metadata(args.allow_host_metadata)
                 .with_restore_mode()
                 .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
                 .with_port_listeners(port_listeners.take().unwrap_or_default())
@@ -5996,7 +5997,8 @@ async fn cmd_snapshot_run_inner(
     );
     setup.bootplan_handle = Some(setup_try!(super::podman::spawn_bootplan_listener(
         &bootplan_socket,
-        &restore_latest
+        &restore_latest,
+        Some(network_config.guest_tcp_direct.clone()),
     )
     .context("spawning snapshot restore boot-plan listener")));
 
