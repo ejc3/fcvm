@@ -27,7 +27,38 @@ const _: () = assert!(GRANT_FDS <= crate::network::netns_agent::MAX_PACKET_FDS);
 /// The area of the runtime directory that holds each user's pool directory.
 const AREA: &str = "netpool";
 
-/// This user's pool directory, `<runtime_dir>/netpool/<user>/`, made if it is missing: mode
+/// Names a pool apart from the user's shared one: a pool started with it serves only clones
+/// started with it. `fcvm serve` gives its pool and its sandboxes one, so that the end of one
+/// server's pool never takes another's sandboxes with it.
+pub const NAME_ENV: &str = "FCVM_NETPOOL_NAME";
+
+/// The directory of a pool's namespaces in the pool's own. A starting pool removes it.
+pub const SLOTS_DIR: &str = "slots";
+
+/// `dir`, or the directory in it of the pool `name`, made if it is missing. Nobody else can
+/// make or replace it: `dir` is this user's alone.
+fn named(dir: PathBuf, name: Option<&str>) -> Result<PathBuf> {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return Ok(dir);
+    };
+    anyhow::ensure!(
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "{NAME_ENV}={name:?}: a pool's name is letters, digits and dashes"
+    );
+    anyhow::ensure!(
+        name != SLOTS_DIR,
+        "{NAME_ENV}={name:?}: the shared pool keeps its namespaces in a directory of that name"
+    );
+    let dir = dir.join(name);
+    match std::fs::create_dir(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(error).with_context(|| format!("creating {}", dir.display()))
+        }
+        _ => Ok(dir),
+    }
+}
+
+/// This user's pool directory, `<runtime_dir>/netpool/<user>/` (or [`NAME_ENV`]'s in it), made if it is missing: mode
 /// 0700 and refused when anyone else can write it, like the owner records' directory. Root
 /// and a user share a data directory and never a pool: their namespaces map different ids.
 ///
@@ -35,7 +66,8 @@ const AREA: &str = "netpool";
 /// lock are objects of the pool process, and a clone's claim is a lookup there.
 pub fn dir() -> Result<PathBuf> {
     crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Write)?;
-    crate::reclaim::owner_dir_under(&crate::paths::runtime_dir(), AREA)
+    let dir = crate::reclaim::owner_dir_under(&crate::paths::runtime_dir(), AREA)?;
+    named(dir, std::env::var(NAME_ENV).ok().as_deref())
 }
 
 /// The pool directory if some user's pool has ever run for this data directory since the
@@ -80,6 +112,8 @@ pub enum Request {
 /// The pool's namespaces by state, and its counters since it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Stats {
+    /// Slots with nothing built (`fcvm netpool serve --ready`).
+    pub idle: usize,
     pub building: usize,
     pub ready: usize,
     pub leased: usize,
@@ -209,6 +243,22 @@ pub fn receive(socket: &UnixStream) -> std::io::Result<Option<(Vec<u8>, Vec<Owne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_pool_has_a_directory_of_its_own() {
+        let user = tempfile::tempdir().unwrap();
+        let dir = |name| named(user.path().to_path_buf(), name);
+        assert_eq!(dir(None).unwrap(), user.path());
+        assert_eq!(dir(Some("")).unwrap(), user.path());
+        for _ in 0..2 {
+            let own = dir(Some("s8090")).unwrap();
+            assert_eq!(own, user.path().join("s8090"));
+            assert!(own.is_dir());
+        }
+        for bad in ["..", "a/b", "slots/0", "a.b", "slots"] {
+            assert!(dir(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     /// A packet of no bytes is not the end of the connection: only a peer that hung up
     /// is.

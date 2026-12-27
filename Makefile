@@ -2063,7 +2063,11 @@ kernel-patch-validate:
 	./scripts/kernel-patch.sh validate $(PROFILE)
 
 # ---- Formal models (verify/): the vCPU wake-up path, the snapshot network boundary, arm64 resume ----
-# Lean 4, toolchain pinned in verify/lean-toolchain. elan installs lake under ~/.elan/bin.
+# Lean 4, toolchain pinned in verify/lean-toolchain (slean). elan installs lake under ~/.elan/bin;
+# verify/install-lean.sh installs the toolchain, holding slean to its checksum. To check with the
+# official Lean instead: rm -rf verify/.lake && ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 make verify
+# SLEAN_CDN=0: slean builds every proof here and takes none ready-built from its CDN.
+export SLEAN_CDN := 0
 VERIFY_LAKE ?= $(shell command -v lake 2>/dev/null || echo $(HOME)/.elan/bin/lake)
 
 .PHONY: verify verify-search verify-harness verify-lake verify-gate-search verify-gate-drift verify-resume-search verify-counter-probe
@@ -2071,6 +2075,7 @@ verify-lake:
 	@test -x "$(VERIFY_LAKE)" || { \
 		echo "BLOCKED: lake not found. Install elan (https://github.com/leanprover/elan); it reads verify/lean-toolchain." >&2; \
 		exit 2; }
+	@verify/install-lean.sh
 
 # What the CI job (.github/workflows/verify.yml) runs, in the same order. check-imports.sh and
 # check-sweep.sh are what `lake build` cannot check about itself; the two test scripts and the
