@@ -589,3 +589,26 @@ fn snapshot_check_needs_no_rootfs_config() {
         "{stderr}"
     );
 }
+
+/// fcvm prints no URL's query, which can be a signature: not from its own errors, and not from
+/// the parser's refusal of an argument.
+#[test]
+fn no_printed_error_shows_a_urls_query() {
+    let empty = tempfile::tempdir().unwrap();
+    let url = "http://store.example/manifest?sig=TOKEN";
+    for args in [
+        &["snapshot", "run", url][..],
+        &["snapshot", "hold", url][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fcvm"))
+            .args(args)
+            .current_dir(empty.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{said}");
+        assert!(said.contains("store.example/manifest?"), "{args:?}: {said}");
+        assert!(!said.contains("TOKEN"), "{args:?}: {said}");
+    }
+}

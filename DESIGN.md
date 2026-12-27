@@ -2799,9 +2799,10 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
 The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
 is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
 snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
-carry a signature that lets anybody read the object, so the URLs come from a file and no message
-shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
-maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+carry a signature that lets anybody read the object, so the URLs come from a file and no error that
+fcvm prints shows a URL's query (`utils::without_queries`). A snapshot is trusted as an archive is
+(`fcvm snapshot import`): start only those whose maker you would let create snapshots on this host.
+The restrictions of `--memory-from` hold.
 
 With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
 and the disks were there, in milliseconds from the start, and how many requests that took.
