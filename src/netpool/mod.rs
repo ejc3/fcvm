@@ -76,7 +76,27 @@
 //! published UDP port needs a filter on the namespace's TAP until the restore is acknowledged
 //! (`crate::network::udp_gate`), which the reset does not undo.
 
+use std::path::Path;
+
 pub mod client;
 pub mod proto;
 pub mod server;
 pub mod slots;
+
+/// `fcvm netpool serve` as the child of a process whose VMs use the pool. It waits for a pool
+/// that still holds the data directory's lock, which the pool of a parent restarted a moment ago
+/// does while it drains, and says so in the parent's log ([`server::SUPERVISED_LOG`]).
+pub fn command(fcvm_bin: &Path, size: server::Size) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(fcvm_bin);
+    command.args(["netpool", "serve", "--slots", &size.slots.to_string()]);
+    if size != server::Size::fixed(size.slots) {
+        command.args(["--ready", &size.ready.to_string()]);
+    }
+    command
+        .arg("--wait")
+        .env("RUST_LOG", server::SUPERVISED_LOG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    command
+}

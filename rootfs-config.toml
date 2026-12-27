@@ -242,10 +242,13 @@ archives = [
 #   end soon after their start are destroyed by one kernel worker, one at a time, which falls
 #   behind at 200 VM starts/s (tests/test_futex_hash.rs). The gpu and phone profiles'
 #   pin does not have this.
+# - PUT /snapshot/copy-ahead copies guest memory to a snapshot's file while the guest runs,
+#   and the create in the pause writes only what changed since (`snapshot create
+#   --copy-ahead`).
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (106 at this commit, which also reads 6), checked
 # before anything is decoded. A file
@@ -269,8 +272,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/futex-global-hash-811bbd7a"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
+branch = "fcvm/copy-ahead-12ae9a5c"
+commit = "ff51fc62edf91340d04827bab19b2f7d187ef9cb"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
@@ -558,8 +561,8 @@ remove_dirs = [
 description = "Default fcvm guest kernel"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "b1a172d802c7"
-kernel_artifact_sha256 = "15fc20301336d4059640f0cf331f0e9d55f1c4f800080161fc7eed279d3fdbd6"
+kernel_sha = "492c8dd36dc8"
+kernel_artifact_sha256 = "df41edcc24f881c1762f646896136af5f43adb3b1be434cd49581c7404fed5b5"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -577,8 +580,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "94ab6a398d4f"
-kernel_artifact_sha256 = "d0f670a97ebc2d0c4e3fdfb5009dafde0188305aa0f0fc477bcfb1db2037a97c"
+kernel_sha = "38d4c185f907"
+kernel_artifact_sha256 = "e6360e20d609a996458ec0267bd4559c39cd79bae45732887f31e8457b00be79"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
@@ -762,8 +765,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "6be0f383d9de"
-kernel_artifact_sha256 = "d045d6439d4765ae73a2570ccbc57c085be137c174b64a4c587a63cd001ae4cc"
+kernel_sha = "2c190b154f54"
+kernel_artifact_sha256 = "0d5ba59088560808460f2395477ca9c96c7f0367fd2a4b197cbe8b9fd6cf7b44"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -834,8 +837,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "794cfa31f467"
-kernel_artifact_sha256 = "31b0844d397fe00830cb67af6af6ad833ebd22027fc0fa029201857ba1dc0248"
+kernel_sha = "5717231c6c6a"
+kernel_artifact_sha256 = "f2929367749afcc7006249a9b72e1beb6ef0f393f24ade74ea5480ae479f763a"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
@@ -882,8 +885,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "b6439b187d49"
-kernel_artifact_sha256 = "95332c290ee4077b2fbe84fbda140925d37f8febc067403b2a4e2700ef2a4ce3"
+kernel_sha = "e73e702713e2"
+kernel_artifact_sha256 = "3550e1b9493624cdb467e866dbf2fbfca242b737766b1be49d5be67cf0c48afe"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -908,8 +911,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "d0e051b480ac"
-kernel_artifact_sha256 = "845b083c50e5910b9666a0caca7c724dbb69f12f177197fce876006b1595940e"
+kernel_sha = "f3a98bfd4b2b"
+kernel_artifact_sha256 = "1032b94ae7ce69cc99a67abcec973b0015ed7fbabb825c41ab7ac77cae3d76b8"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
