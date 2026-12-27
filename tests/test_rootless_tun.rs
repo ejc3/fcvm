@@ -646,20 +646,31 @@ async fn test_tun_stack_relays_guest_tcp_from_the_namespace() -> Result<()> {
             (format!("http://10.0.2.2:{tcp_port}/"), "direct-ok rc=0"),
             (format!("http://[fd00::2]:{v6_port}/"), "six-6 rc=0"),
             (format!("http://{own}:{elsewhere_port}/"), "own rc=0"),
-            // The guest's handshake ends before the host dials, so the refusal is a reset
-            // (curl's 56), or one that arrives while curl connects (7).
-            (format!("http://10.0.2.2:{closed}/"), "reset"),
-            (format!("http://[fd00::2]:{closed}/"), "reset"),
             // The namespace's own addresses are not relayed, and nothing listens on them.
             (format!("http://10.0.2.1:{}/", tcp_forward::PORT), "rc=7"),
             (format!("http://[fd00::1]:{}/", tcp_forward::PORT), "rc=7"),
         ] {
             let said = guest_curl(pid, &url).await?;
-            let matches = match expected {
-                "reset" => said == "rc=56" || said == "rc=7",
-                _ => said == expected,
-            };
-            anyhow::ensure!(matches, "{url} from the guest: {said:?}, not {expected:?}");
+            anyhow::ensure!(
+                said == expected,
+                "{url} from the guest: {said:?}, not {expected:?}"
+            );
+        }
+        // A closed host port resets the connection. The guest's handshake ends before the
+        // host dials, so the reset arrives at the connect or at the read after it. The
+        // client sends nothing: closing a socket with unread data would reset it anyway.
+        for gateway in ["10.0.2.2", "fd00::2"] {
+            let said = common::exec_in_vm(
+                pid,
+                &[&format!(
+                    "bash -c 'exec 3<>/dev/tcp/{gateway}/{closed} && cat <&3' 2>&1; echo rc=$?"
+                )],
+            )
+            .await?;
+            anyhow::ensure!(
+                said.contains("Connection reset by peer") && said.trim().ends_with("rc=1"),
+                "the closed port {closed} at {gateway}: {said:?}"
+            );
         }
 
         // A connection the guest holds while its VM is snapshotted.
