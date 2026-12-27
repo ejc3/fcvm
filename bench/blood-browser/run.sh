@@ -17,7 +17,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; ROOT="$(cd "$HERE/../.." && pwd -P)"
 WORK="${WORK:-$HOME/blood-browser-bench}"; FCVM="${FCVM:-$ROOT/target/release/fcvm}"; REPS="${REPS:-10}"
 MEM="${MEM:-1024}"; POOL_PAGES="${POOL_PAGES:-14336}"; FIRST_PORT="${FIRST_PORT:-21000}"
-TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode, rootless stack
+TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode (or held: no server, `snapshot hold`), rootless stack
 TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun,chromium 8,huge,copy,tun}"
 KITESURF="${KITESURF:-}"               # NAME=DIR ...: Kitesurf builds (fleet/ami/renders/kitesurf-dist.sh, bundle in DIR/dist-default) to run beside them
 SUITES="${SUITES:-sites blood}"
@@ -96,11 +96,19 @@ serve() { # ENGINE CPUS PAGES STACK MODE KEY -> pid. One recorded working set pe
     for i in $(seq 600); do grep -q 'Waiting for VMs' "$l" && return; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: no memory server for $tag" >&2; tail -5 "$l" >&2; exit 3
 }
+hold() { # ENGINE CPUS PAGES STACK -> pid, base: the snapshot's memory in one shared file, and no list of pages yet
+    local tag="bb-$1-$2-$3-$4" l="$WORK/log/hold-$1-$2-$3-$4" i; rm -f "${SNAPSHOTS:-/mnt/fcvm-btrfs/snapshots}/$tag/memory.bin.prefault"
+    setsid "$FCVM" snapshot hold "$tag" > "$l.out" 2> "$l.log" < /dev/null 9>&- & pid=$!
+    serves+=("$pid"); echo "$pid" >> "$WORK/serves"
+    for i in $(seq 600); do [ -s "$l.out" ] && { base="$(jq -r .memory_base "$l.out")"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    echo "BLOCKED: the memory of $tag is not held" >&2; tail -5 "$l.log" >&2; exit 3
+}
 unserve() { local p; for p in "${serves[@]}"; do kill -TERM "$p" 2>/dev/null || true; done; for p in "${serves[@]}"; do wait "$p" 2>/dev/null || true; done; serves=(); }
 
 arm() { # NAME ENGINE CPUS PAGES MODE STACK KEY
-    snapshot "$2" "$3" "$4" "$6"; serve "$2" "$3" "$4" "$6" "$5" "$7"
-    jq -nc --arg name "$1" --arg engine "$2" --argjson cpus "$3" --arg pages "$4" --arg mode "$5" --arg stack "$6" --argjson serve "$pid" '{name:$name,kind:"vm",engine:$engine,cpus:$cpus,pages:$pages,mode:$mode,stack:$stack,serve:$serve}'
+    local base=""; snapshot "$2" "$3" "$4" "$6"
+    if [ "$5" = held ]; then hold "$2" "$3" "$4" "$6"; else serve "$2" "$3" "$4" "$6" "$5" "$7"; fi
+    jq -nc --arg name "$1" --arg engine "$2" --argjson cpus "$3" --arg pages "$4" --arg mode "$5" --arg stack "$6" --argjson serve "$pid" --arg base "$base" --arg tag "bb-$2-$3-$4-$6" '{name:$name,kind:"vm",engine:$engine,cpus:$cpus,pages:$pages,mode:$mode,stack:$stack,serve:$serve,base:$base,tag:$tag}'
 }
 harness() { # ARMS-LINES SUITE OUT [more]: with the replay's resolver, in a mount namespace of its own
     local lines="$1" suite="$2" out="$3"; shift 3; mkdir -p "$out"
@@ -135,7 +143,8 @@ measure() { local s t k; read -r -a t <<< "$TUNED"
 memory() { local t e n; read -r -a t <<< "$TUNED"
     echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' > "$WORK/arms.tmp"
-    for e in shell blood; do n="${e/shell/chromium}"; arm "$n-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$n-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"; done
+    for e in shell blood; do n="${e/shell/chromium}"; arm "$n-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$n-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"
+        arm "$n-fcvm-4k-held" "$e" "${t[0]}" 4k held "${t[3]}" - >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
 stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
     rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true

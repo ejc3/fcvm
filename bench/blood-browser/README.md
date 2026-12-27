@@ -71,6 +71,29 @@ Memory each added clone takes, from 1 to 16 clones holding en.wikipedia.org:
 
 The timed settings copy the recorded working set into each clone's own 2 MiB pages: they are the fast end of that trade.
 
+### Small pages that start with the pages a clone writes
+
+`held` is `fcvm snapshot hold` with `snapshot run --memory-base`: 4 KiB pages shared with the snapshot, and no memory server. One clone
+draws the pages `LIST` names (default en.wikipedia.org) and `fcvm snapshot prefault-list` writes down which pages of memory it wrote. Every
+later clone has its copies of those before it runs. The 14 recorded sites, 2026-12-27, one boot of a c8g.metal-24xl, fcvm at `2471c2fd1`,
+10 passes, no failed screenshot. Times and memory are measured as above:
+
+| clone | memory | ms | each added clone |
+|---|---|---|---|
+| Chromium | 2 MiB pages, copied | 167.5 (722) | 674 MiB |
+| | 4 KiB pages, shared | 296.5 (1038) | 183 MiB |
+| | 4 KiB pages, `held` | 240.2 (878) | 198 MiB |
+| Blood Browser | 2 MiB pages, copied | 91.2 (779) | 481 MiB |
+| | 4 KiB pages, shared | 160.2 (1082) | 115 MiB |
+| | 4 KiB pages, `held` | 128.2 (925) | 129 MiB |
+
+A list from example.com gave the same times in the run before it, on the same boot (238.9 and 124.6 ms). A list from all 14 sites is
+refused: that clone had written 362 MiB of its 1 GiB, and fcvm lists at most a quarter. The clone still maps the pages it only reads one at
+a time, at first use. `--prefault-map`, which has KVM map them before the VM runs, needs x86.
+
+The rows of these runs, and of the same runs on the commit before (`d21f8ace3`), are in
+[fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records/tree/main/bench/blood-browser/results/held-memory-20261227).
+
 ## Method
 
 - One page at a time, so these are latencies and not a rate, the arms interleaved, their order rotated. `REPS` passes (default 10) over every page.
@@ -79,7 +102,7 @@ The timed settings copy the recorded working set into each clone's own 2 MiB pag
 - Every arm takes the picture at the load event. A VM's snapshot holds a started, warm browser and none of the test pages.
 - `tune` compares fcvm's settings in runs of its own. It chooses nothing: `TUNED` holds the ones both VM arms use, its default
   is the fastest of the recorded comparison, and another machine's is passed in (`TUNED="8 huge copy tun"`). They are vCPUs, 2 MiB or
-  4 KiB guest pages, the memory server's mode, and the network stack. Two passes over the pages before each
+  4 KiB guest pages, the memory server's mode (or `held`), and the network stack. Two passes over the pages before each
   measured run record the pages of memory the clones touch, which later clones get up front.
 - Pictures are compared with host Chromium's by Blood Browser's own scorer (`tests/lab/score.mjs`). `reference again` is a second
   picture by the same Chromium, which is how much a page differs from itself. Blood Browser's

@@ -70,13 +70,18 @@ async function blood(p, url, port) {
 let port = cfg.first_port; const ports = () => { port = port >= cfg.first_port + 5000 ? cfg.first_port : port + 1; return port; };
 const targets = new Map();
 function clone(a) { if (a.stack === 'tun') tuns++; const pt = ports(), t0 = now(), log = fs.openSync(OUT + '/vm.log', 'a');
-  const proc = spawn(cfg.fcvm, ['snapshot', 'run', '--pid', String(a.serve), '--name', `bb-${process.pid}-${pt}`, '--rootless-stack', a.stack, '--publish', `127.0.0.1:${pt}:9222`], { stdio: ['ignore', log, log], env });
+  const proc = spawn(cfg.fcvm, ['snapshot', 'run', ...(a.base ? ['--snapshot', a.tag, '--memory-base', a.base] : ['--pid', String(a.serve)]), '--name', `bb-${process.pid}-${pt}`, '--rootless-stack', a.stack, '--publish', `127.0.0.1:${pt}:9222`], { stdio: ['ignore', log, log], env });
   fs.closeSync(log); return { proc, pt, t0, exit: once(proc, 'exit') }; }
 async function draw(a, p, pt) {
   if (a.engine === 'blood') return blood(p, p.guest, pt);
   if (!targets.has(a.name)) targets.set(a.name, await first(() => target(pt), () => {}));
   return chromium(p, p.guest, pt, targets.get(a.name));
 }
+// Held memory has no server that records: before the runs, one clone draws the pages LIST names, and says which pages of memory it used.
+async function list(a) { const names = (process.env.LIST || 'wikipedia').split(','), chosen = pages.filter((p) => names.some((n) => n === 'all' || p.id.includes(n))), c = clone(a);
+  if (!chosen.length) throw Error(`no page has a name in LIST=${names}`);
+  try { for (const p of chosen) await draw(a, p, c.pt); row({ prefault_list: a.name, pages: chosen.map((p) => p.id), ...JSON.parse(execFileSync(cfg.fcvm, ['snapshot', 'prefault-list', `bb-${process.pid}-${c.pt}`], { encoding: 'utf8' })) }); }
+  finally { c.proc.kill('SIGTERM'); await c.exit; } }
 async function vm(a, p) { const c = clone(a);
   try { const r = await draw(a, p, c.pt); return { ms: now() - c.t0, ready: r.ready - c.t0, png: r.png }; } finally { c.proc.kill('SIGTERM'); await c.exit; } }
 
@@ -117,6 +122,7 @@ function host() { const m = Object.fromEntries(fs.readFileSync('/proc/meminfo', 
 
 row({ meta: 1, suite: opt.suite, date: new Date().toISOString(), kernel: os.release(), cpus: os.cpus().length, pages: pages.length, arms: ARMS, load: os.loadavg() });
 for (const a of ARMS) if (a.kind === 'kitesurf') await engine(a);
+for (const a of ARMS) if (a.base) await list(a);
 if (opt.memory) {
   for (const a of ARMS.filter((x) => x.kind !== 'vm')) for (const p of pages) { const x = await run(a, p).catch((e) => ({ error: e.message })); row({ peak: a.name, page: p.id, rss: x.rss, error: x.error }); }
   // Clones held after one page each. The first draws the page the others draw, so what is left to grow with N is each clone's own.
