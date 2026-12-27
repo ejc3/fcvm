@@ -170,7 +170,7 @@ fn arm_exit_with_parent(value: &std::ffi::OsStr) -> anyhow::Result<()> {
 /// it for writing, and every later `snapshots prune` of the owner failed on it (#2839).
 pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::io::ErrorKind;
-    for _ in lock_open_tries() {
+    for _ in 0..LOCK_OPEN_ATTEMPTS {
         match std::fs::OpenOptions::new().write(true).open(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             opened => return opened,
@@ -194,7 +194,7 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
         }
     }
     Err(std::io::Error::other(format!(
-        "{} was removed under every open for {LOCK_OPEN_PATIENCE:?}",
+        "{} was removed under each of {LOCK_OPEN_ATTEMPTS} opens",
         path.display()
     )))
 }
@@ -319,22 +319,9 @@ fn open_at(
     Ok(nix::fcntl::openat(dir, path, flags, mode)?.into())
 }
 
-/// How long an opener keeps opening a lock that other processes' cleanups remove or replace
-/// under it. Each of those removals is another process getting on, so a busy lock ends the
-/// tries by itself; the limit is for an entry that something replaces without end.
-const LOCK_OPEN_PATIENCE: Duration = Duration::from_secs(10);
-
-/// The tries of one open of a lock: the first 64 follow each other at once, later ones wait a
-/// millisecond first, and there is none after [`LOCK_OPEN_PATIENCE`].
-fn lock_open_tries() -> impl Iterator<Item = usize> {
-    let start = std::time::Instant::now();
-    (0..).take_while(move |&tries: &usize| {
-        if tries >= 64 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        tries == 0 || start.elapsed() < LOCK_OPEN_PATIENCE
-    })
-}
+/// Opens of a lock that may each find it removed or replaced by another process's cleanup
+/// before the opener gives up.
+const LOCK_OPEN_ATTEMPTS: usize = 64;
 
 /// Makes the lock `path` in the open directory `dir`, which does not exist, with mode `mode` (and, with `hand_over`,
 /// the owner of its directory as its owner) from the moment it has its name. A file created at `path` has the creator's umask mode until an fchmod, and a
@@ -441,19 +428,32 @@ fn rename_noreplace(
 /// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
 /// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
 pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    open_lock_file_for_all_users_at(&nix::fcntl::AT_FDCWD, path)
+    let tries = 0..LOCK_OPEN_ATTEMPTS;
+    open_lock_file_for_all_users_in(&nix::fcntl::AT_FDCWD, path, tries)
 }
 
-/// [`open_lock_file_for_all_users`] of `path` in the open directory `dir`.
+/// [`open_lock_file_for_all_users`] of `path` in the open directory `dir`, for a VM's state
+/// lock, opened again however often it is gone. Every claim of a dead VM's name makes and
+/// unlinks that VM's lock, so an entry gone under this open is another claim that got on, and
+/// the opens end with the claims: no count of them says that anything is wrong. A directory's
+/// owner who replaced the entry without end would keep root here, as holding the lock does.
 pub(crate) fn open_lock_file_for_all_users_at(
     dir: &impl std::os::fd::AsFd,
     path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    open_lock_file_for_all_users_in(dir, path, 0..)
+}
+
+fn open_lock_file_for_all_users_in(
+    dir: &impl std::os::fd::AsFd,
+    path: &std::path::Path,
+    tries: impl Iterator<Item = usize>,
 ) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    for _ in lock_open_tries() {
+    for _ in tries {
         let file = match open_at(dir, path, flags, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -479,7 +479,7 @@ pub(crate) fn open_lock_file_for_all_users_at(
         }
     }
     Err(Error::other(format!(
-        "{} was removed or replaced under every open for {LOCK_OPEN_PATIENCE:?}",
+        "{} was removed or replaced under each of {LOCK_OPEN_ATTEMPTS} opens",
         path.display()
     )))
 }
@@ -2136,14 +2136,14 @@ impl TerminalInterrupt {
 
 #[cfg(test)]
 mod lock_file_for_all_users_tests {
-    use super::{lock_open_hook, open_lock_file_for_all_users};
+    use super::{lock_open_hook, open_lock_file_for_all_users, open_lock_file_for_all_users_at};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    /// Openers and cleaners of one lock (16 claims of a dead VM's name) can remove it under an
-    /// opener more than 64 times in a row, each time because another of them got on. RED BEFORE
-    /// THE FIX: the opener gave up after its 64th open.
+    /// Sixteen claims of a dead VM's name each make and unlink its lock, so one of them can find
+    /// it gone more than 64 times in a row, each time because another got on. RED BEFORE THE FIX:
+    /// a state lock's opener gave up after its 64th open.
     #[test]
-    fn a_lock_that_cleaners_keep_removing_is_opened_once_they_are_done() {
+    fn a_state_lock_that_claims_keep_removing_is_opened_once_they_are_done() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("busy.lock");
         let mut left = 200;
@@ -2153,7 +2153,7 @@ mod lock_file_for_all_users_tests {
                 std::fs::remove_file(p).unwrap();
             }
         });
-        let file = open_lock_file_for_all_users(&path).unwrap();
+        let file = open_lock_file_for_all_users_at(&nix::fcntl::AT_FDCWD, &path).unwrap();
         assert_eq!(
             file.metadata().unwrap().ino(),
             std::fs::metadata(&path).unwrap().ino()
