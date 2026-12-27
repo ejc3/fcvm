@@ -1924,6 +1924,35 @@ punches it. A save that fails half way costs the parent, so its memory file is r
 first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
 `src/storage/consume.rs`.
 
+##### Copying memory while the VM runs (`--copy-ahead`)
+
+A create pauses the VM while its memory is written: all of it, or for a diff what changed since the parent.
+`snapshot create --copy-ahead` has Firecracker write that while the VM runs, so that the pause writes only what changed
+since the last round of the copy began:
+
+1. fcvm stages the memory file as for any create, asks Firecracker for the copy (`PUT /snapshot/copy-ahead`) and waits
+   until it is ready. The guest's network is open and its CPUs run.
+2. Each round stops the vCPUs, takes the marks of the pages written or discarded since the round before, lets them run
+   again, and copies those pages on four threads. The first round of a Full copies all memory. There are at most five
+   rounds, and none after one that copied 8 MiB or less, or more than half of what the one before it copied: a guest
+   that writes as fast as it is copied gets a long pause, not an endless copy.
+3. Then the sequence is the ordinary one: gate, pause, save, disks, resume. The save finds the copy, takes the last
+   marks and writes those pages. Every save marks a page after it was written, by a vCPU or by a device, so a page is
+   either in the file as it is at the pause or in those last marks.
+4. The memory file and the state are flushed after the resume and before the snapshot is published.
+
+A copy that fails or is cancelled gives back every mark it took, so the next diff over the older parent is complete. The
+same holds when the create itself fails, or is killed: a create that is not for the same file and type cancels the copy
+first. The log has the bytes and times of each round (`memory copied ahead of the pause`) beside the
+`snapshot boundary timings`.
+
+It is refused, before anything is changed, for a VM that does not track dirty pages (started with
+`--no-snapshot`, or restored with `--no-dirty-tracking`), for a confined VM (its Firecracker
+may start no thread), for Cloud Hypervisor, and for a Firecracker that does not say `copy-ahead` in its version. Firecracker refuses it,
+after the parent was forgotten, for huge pages, nested virtualization, hotpluggable memory, and a Full of a VM that a
+memory server backs. The create as a whole takes longer, and writes a page again for each round it changed in. Of a
+restored VM only pages it has are read, so the copy fetches nothing from the memory server.
+
 ##### Giving the parent's memory back (`--consume-parent`)
 
 `snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file

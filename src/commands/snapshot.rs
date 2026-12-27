@@ -2484,6 +2484,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             "--memory-dir needs a Firecracker VM"
         );
     }
+    if args.copy_ahead {
+        anyhow::ensure!(
+            matches!(
+                vm_state.config.hypervisor,
+                crate::hypervisor::Backend::Firecracker
+            ),
+            "--copy-ahead needs a Firecracker VM"
+        );
+    }
     if args.gpu_warm {
         anyhow::ensure!(
             matches!(
@@ -2688,6 +2697,12 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         );
     };
 
+    // Before the VM's parent is forgotten below, so that a refusal leaves everything as it was.
+    if args.copy_ahead {
+        let client = crate::firecracker::FirecrackerClient::new(socket_path.clone())?;
+        super::common::ensure_can_copy_ahead(&client, vm_state.confinement.is_some()).await?;
+    }
+
     // --consume-parent: nothing but this VM reads the parent's memory file, and with its
     // generation lock held exclusively nothing else can begin to. What the new snapshot
     // inherits is read now, because it is bound to the file as it is.
@@ -2833,6 +2848,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             super::common::SnapshotSourceDisposition::Resume
                         },
                         args.memory_dir.as_deref(),
+                        args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
                     )
@@ -2922,7 +2938,16 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     gpu_recovery_failure = warm.recovery;
                     warm.snapshot
                 } else {
-                    core(None).await?
+                    let created = core(None).await;
+                    // Firecracker takes back what the copy had taken, so that the next snapshot
+                    // is as if this one had never been.
+                    if args.copy_ahead && created.is_err() {
+                        if let Err(error) = client.cancel_copy_ahead().await {
+                            warn!(snapshot = %snapshot_name, error = %format!("{error:#}"),
+                                "could not cancel the copy of the VM's memory; the next create does");
+                        }
+                    }
+                    created?
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
@@ -12211,6 +12236,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             overlay: false,
+            copy_ahead: false,
             inherit_working_set: false,
             no_probe: false,
             full: false,

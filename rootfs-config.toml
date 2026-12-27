@@ -241,10 +241,13 @@ archives = [
 #   end soon after their start are destroyed by one kernel worker, one at a time, which falls
 #   behind at 200 VM starts/s (tests/test_futex_hash.rs). The gpu and phone profiles'
 #   pin does not have this.
+# - PUT /snapshot/copy-ahead copies guest memory to a snapshot's file while the guest runs,
+#   and the create in the pause writes only what changed since (`snapshot create
+#   --copy-ahead`).
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (106 at this commit, which also reads 6), checked
 # before anything is decoded. A file
@@ -268,8 +271,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/futex-global-hash-811bbd7a"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
+branch = "fcvm/copy-ahead-12ae9a5c"
+commit = "ff51fc62edf91340d04827bab19b2f7d187ef9cb"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

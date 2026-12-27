@@ -2483,6 +2483,21 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,
 
+    /// Copy the guest's memory while the VM runs, and pause it only to write what changed since.
+    ///
+    /// Without it the VM is paused while its memory is written: all of it for a first snapshot,
+    /// or what it changed since its parent. With it that is written in up to five rounds, each
+    /// with what changed during the round before, and the pause writes the rest. The create as a
+    /// whole takes longer and writes more. The guest's CPUs stop for a moment at the start of
+    /// each round, and a guest that writes faster than the store takes it gains little.
+    /// The VM has to track dirty pages (one started with `--no-snapshot` or restored with
+    /// `--no-dirty-tracking` does not).
+    /// Refused for a VM that is confined, on huge pages or runs with nested virtualization, for a
+    /// clone that a memory server backs and that has no parent to write a difference over, and
+    /// for a Firecracker that does not say `copy-ahead` in its version. Firecracker VMs only.
+    #[arg(long, conflicts_with_all = ["disk_only", "full", "overlay", "gpu_warm", "memory_dir", "consume_parent"])]
+    pub copy_ahead: bool,
+
     /// Save only what the VM changed in the snapshot it was made from, packed against it: its
     /// memory and its disks. No memory file is written, not even for a moment.
     ///
