@@ -285,16 +285,19 @@ async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     // still pending.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut children = Vec::new();
+    // The healthy sandbox, the pending one and the server's network pool, which it runs only
+    // where sandboxes restore from snapshots.
+    let no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
+    let expected = if no_snapshot { 2 } else { 3 };
     while Instant::now() < deadline {
-        // The healthy sandbox, the pending one and the server's network pool.
         children = common::children_of(serve_pid);
-        if children.len() >= 3 {
+        if children.len() >= expected {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     anyhow::ensure!(
-        children.len() >= 3,
+        children.len() >= expected,
         "the second create never started a process"
     );
     let tree = descendants(serve_pid);
