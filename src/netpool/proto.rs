@@ -32,6 +32,9 @@ const AREA: &str = "netpool";
 /// server's pool never takes another's sandboxes with it.
 pub const NAME_ENV: &str = "FCVM_NETPOOL_NAME";
 
+/// The directory of a pool's namespaces in the pool's own. A starting pool removes it.
+pub const SLOTS_DIR: &str = "slots";
+
 /// `dir`, or the directory in it of the pool `name`, made if it is missing. Nobody else can
 /// make or replace it: `dir` is this user's alone.
 fn named(dir: PathBuf, name: Option<&str>) -> Result<PathBuf> {
@@ -41,6 +44,10 @@ fn named(dir: PathBuf, name: Option<&str>) -> Result<PathBuf> {
     anyhow::ensure!(
         name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "{NAME_ENV}={name:?}: a pool's name is letters, digits and dashes"
+    );
+    anyhow::ensure!(
+        name != SLOTS_DIR,
+        "{NAME_ENV}={name:?}: the shared pool keeps its namespaces in a directory of that name"
     );
     let dir = dir.join(name);
     match std::fs::create_dir(&dir) {
@@ -244,11 +251,11 @@ mod tests {
         assert_eq!(dir(None).unwrap(), user.path());
         assert_eq!(dir(Some("")).unwrap(), user.path());
         for _ in 0..2 {
-            let own = dir(Some("serve-8090")).unwrap();
-            assert_eq!(own, user.path().join("serve-8090"));
+            let own = dir(Some("s8090")).unwrap();
+            assert_eq!(own, user.path().join("s8090"));
             assert!(own.is_dir());
         }
-        for bad in ["..", "a/b", "slots/0", "a.b"] {
+        for bad in ["..", "a/b", "slots/0", "a.b", "slots"] {
             assert!(dir(Some(bad)).is_err(), "{bad}");
         }
     }

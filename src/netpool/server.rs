@@ -788,7 +788,7 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
             }
             let (epoch, ipv6) = (pool.epoch(), pool.host.borrow().ipv6.clone());
             Namespace::build_for(
-                pool.dir.join("slots").join(slot.to_string()),
+                pool.dir.join(proto::SLOTS_DIR).join(slot.to_string()),
                 format!("netpool-{}-{slot}", std::process::id()),
                 pool.stack,
                 pool.start_pasta,
@@ -1086,7 +1086,7 @@ async fn accept(listener: &AsyncFd<UnixStream>) -> std::io::Result<UnixStream> {
 /// The deepest Unix socket a pool of `slots` namespaces binds under its directory: the
 /// control socket of the last slot's pasta.
 fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
-    dir.join("slots")
+    dir.join(proto::SLOTS_DIR)
         .join(slots.saturating_sub(1).to_string())
         .join("pasta.ctl")
 }
@@ -1095,7 +1095,7 @@ fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
 /// slot's pasta cannot bind a control socket longer than `sockaddr_un` holds; it reports
 /// that as a startup failure it retries, the slot never becomes ready, and every claim
 /// waits for a pool that never answers.
-fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
+pub(crate) fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
     let deepest = deepest_socket(dir, slots);
     let length = deepest.as_os_str().len();
     anyhow::ensure!(
@@ -1225,7 +1225,7 @@ pub async fn serve(
     check_socket_budget(&dir, slots)?;
     let _lock = take_lock(&proto::lock_path(&dir), wait)?;
     // What a killed pool left: its PID files. The lock says no other pool uses them.
-    match std::fs::remove_dir_all(dir.join("slots")) {
+    match std::fs::remove_dir_all(dir.join(proto::SLOTS_DIR)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("removing a previous pool's slot directories"),

@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y \
     fuse3 libfuse3-dev autoconf automake libtool perl libclang-dev clang cmake \
     musl-tools iproute2 iptables nftables passt dnsmasq qemu-utils e2fsprogs btrfs-progs \
     parted fdisk podman skopeo git curl sudo procps zstd busybox-static cpio uidmap iputils-ping patch \
-    flex bison bc libelf-dev libssl-dev libseccomp-dev \
+    flex bison bc dwarves libelf-dev libssl-dev libseccomp-dev \
     jq strace \
     && rm -rf /var/lib/apt/lists/*
 

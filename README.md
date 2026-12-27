@@ -178,6 +178,9 @@ preserved, container restarted, identity regenerated.
 `snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file back
 to the store while the new one is written; see [`--consume-parent`](DESIGN.md#giving-the-parents-memory-back---consume-parent).
 
+`snapshot create --copy-ahead` writes the memory while the VM runs and pauses it only to write
+what changed since; see [`--copy-ahead`](DESIGN.md#copying-memory-while-the-vm-runs---copy-ahead).
+
 ### In-Place Reboot
 
 A guest `reboot` does not terminate the VM. The host relaunches the configured hypervisor backend
@@ -489,7 +492,7 @@ sudo apt-get update && sudo apt-get install -y \
     iproute2 iptables qemu-utils e2fsprogs btrfs-progs \
     podman skopeo busybox-static cpio zstd uidmap jq passt slirp4netns \
     libseccomp-dev \
-    flex bison bc libelf-dev libssl-dev   # a local kernel build, when a release is absent
+    flex bison bc dwarves libelf-dev libssl-dev   # a local kernel build, when a release is absent
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

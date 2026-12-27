@@ -1196,6 +1196,95 @@ async fn test_exec_matches_podman_exec() -> Result<()> {
             }
         }
 
+        // A plain command runs as `crun exec` with a process fc-agent makes itself. What the
+        // command finds around it is podman's own session of the same container, and the
+        // guest has no podman client or monitor process for it.
+        let around = "env | sort; ulimit -a; id; umask; pwd; cat /proc/self/cgroup; \
+                      grep -E '^(Cap|NoNewPrivs|Seccomp|Groups)' /proc/self/status; \
+                      cat /proc/self/oom_score_adj; ls /proc/self/fd | wc -l";
+        for flags in [&[][..], &["-e", "A=1", "-e", "PATH=/bin:/usr/bin", "-w", "/tmp"][..]] {
+            let output = |prefix: Vec<String>, middle: &[&str]| -> Result<String> {
+                let out = Command::new("timeout")
+                    .arg("60")
+                    .args(prefix)
+                    .args(middle)
+                    .args(["sh", "-c", around])
+                    .stdin(Stdio::null())
+                    .output()?;
+                Ok(format!("{:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stdout)))
+            };
+            let podmans = output(
+                fcvm(true),
+                &[&["--", "podman", "exec"], flags, &["--latest"]].concat(),
+            )?;
+            let ours = output(fcvm(false), &[flags, &["--"]].concat())?;
+            if ours != podmans || !ours.contains("CapEff") {
+                failures.push(format!(
+                    "what_a_command_finds {flags:?}\n  podman {podmans:?}\n  fcvm {ours:?}"
+                ));
+            }
+        }
+        // Piped input is data. podman takes its detach keys out of it, when they arrive a
+        // byte at a time, ends the session with exit 0 and drops the rest; fcvm turns that
+        // off, with podman (`-u`) and without.
+        for flags in [&["-i"][..], &["-i", "-u", "0"][..]] {
+            let mut cat = Command::new(&fcvm(false)[0]);
+            cat.args(&fcvm(false)[1..])
+                .args(flags)
+                .args(["--", "cat"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            common::set_test_pdeathsig_std(&mut cat);
+            let mut cat = cat.spawn().context("starting cat")?;
+            let mut stdin = cat.stdin.take().context("no stdin")?;
+            let stdout = OwnedFd::from(cat.stdout.take().context("no stdout")?);
+            set_nonblocking(&stdout);
+            let mut echoed = Vec::new();
+            for (sent, byte) in (1..).zip(*b"a\x10\x11b") {
+                let until = Instant::now() + Duration::from_secs(20);
+                let _ = stdin.write_all(&[byte]);
+                while echoed.len() < sent
+                    && read_available(&stdout, &mut echoed)
+                    && Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(stdin);
+            let _ = cat.kill();
+            let _ = cat.wait();
+            if echoed != b"a\x10\x11b" {
+                failures.push(format!("detach_keys_in_piped_input {flags:?}: {echoed:?}"));
+            }
+        }
+        let mut plain = Command::new(&fcvm(false)[0]);
+        plain
+            .args(&fcvm(false)[1..])
+            .args(["--", "sh", "-c", "echo up; exec sleep 31.7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        common::set_test_pdeathsig_std(&mut plain);
+        let mut running = plain.spawn().context("starting a plain command")?;
+        let stdout = OwnedFd::from(running.stdout.take().context("no stdout")?);
+        set_nonblocking(&stdout);
+        let (mut said, until) = (Vec::new(), Instant::now() + Duration::from_secs(60));
+        while read_available(&stdout, &mut said) && said.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let guest = Command::new("timeout")
+            .arg("60")
+            .args(fcvm(true))
+            .args(["--", "ps", "axww", "-o", "args"])
+            .output();
+        let _ = running.kill();
+        let _ = running.wait();
+        anyhow::ensure!(said == b"up\n", "the plain command printed {said:?} in 60 s");
+        let guest = String::from_utf8_lossy(&guest?.stdout).into_owned();
+        let runs = |client: &str| guest.lines().any(|line| line.starts_with(client));
+        if !runs("crun --log ") || !runs("sleep 31.7") || runs("podman exec ") {
+            failures.push(format!("a_plain_command_skips_podman: the guest runs {guest}"));
+        }
+
         // The tool's own failure, as opposed to the command's: both use 125.
         let own_failure = |argv: &[&str]| -> Result<Option<i32>> {
             let status = Command::new(argv[0])
@@ -1213,6 +1302,32 @@ async fn test_exec_matches_podman_exec() -> Result<()> {
         if podman_code != Some(125) || fcvm_code != podman_code {
             failures.push(format!(
                 "own_failure_exit_code: podman {podman_code:?} fcvm {fcvm_code:?}, expected 125 from both"
+            ));
+        }
+
+        // Last, because no later case could reach the first container: `--latest` is now one
+        // that was never started, and podman refuses it.
+        let guest = |command: &[&str]| {
+            Command::new("timeout")
+                .arg("60")
+                .args(fcvm(true))
+                .arg("--")
+                .args(command)
+                .output()
+        };
+        let created = guest(&["podman", "create", common::ALPINE_IMAGE, "true"])?;
+        anyhow::ensure!(created.status.success(), "podman create: {created:?}");
+        let podmans = guest(&["podman", "exec", "--latest", "echo", "ran"])?;
+        let ours = Command::new("timeout")
+            .arg("60")
+            .args(fcvm(false))
+            .args(["--", "echo", "ran"])
+            .output()?;
+        if podmans.status.success()
+            || (ours.status.code(), &ours.stdout) != (podmans.status.code(), &podmans.stdout)
+        {
+            failures.push(format!(
+                "a_newer_container_never_started\n  podman {podmans:?}\n  fcvm {ours:?}"
             ));
         }
 
