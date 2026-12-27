@@ -1272,10 +1272,19 @@ impl PastaNetwork {
     }
 
     /// Whether this VM asks a pool for its namespace: its caller allowed it
-    /// ([`Self::with_pooling`]), and it is a restored VM with no published port, on either
-    /// stack. A pooled namespace has no forwards, and a cold boot keeps its own namespace.
+    /// ([`Self::with_pooling`]), and it is a restored VM whose published ports, if any, are
+    /// TCP on the TUN stack. There this process forwards them itself ([`Self::start_publish`])
+    /// and nothing of them is part of the namespace but connections, which the pool's reset
+    /// destroys. A pooled pasta takes no forwards, a published UDP port needs a gate on the
+    /// namespace's TAP ([`super::udp_gate`]), and a cold boot keeps its own namespace.
     fn poolable(&self) -> bool {
-        self.pooling && self.restore_mode && !self.isolated && self.port_mappings.is_empty()
+        let ports = self.port_mappings.is_empty()
+            || (self.tun
+                && self
+                    .port_mappings
+                    .iter()
+                    .all(|mapping| mapping.proto == Protocol::Tcp));
+        self.pooling && self.restore_mode && !self.isolated && ports
     }
 
     /// A namespace with no way out, for a raw VM (`fcvm vm run`): the holder's user and
@@ -2580,8 +2589,10 @@ impl NetworkManager for PastaNetwork {
             super::netns_agent::register(holder_pid, lease.agent.clone());
             if self.tun {
                 // A TUN namespace's way out is a forwarder, which the clone runs for its
-                // own guest as an unpooled clone does: the pool runs none.
-                return self.start_forwarder(holder_pid).await;
+                // own guest as an unpooled clone does: the pool runs none. So are the
+                // relays of its published ports.
+                self.start_forwarder(holder_pid).await?;
+                return self.start_publish(holder_pid);
             }
             info!(holder_pid = holder_pid, "pasta + bridge setup complete");
             return Ok(());
@@ -2683,7 +2694,10 @@ impl NetworkManager for PastaNetwork {
         if let Some(lease) = self.lease.take() {
             // The forwarder reads the namespace's TUN, so it stops before the namespace is
             // given back: a forwarder that outlived the lease would read the next guest's
-            // packets.
+            // packets. The published ports' relays go first, with their connections into
+            // the namespace.
+            super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            self.port_listeners = Default::default();
             let stopped = self.stop_forwarder().await;
             // Giving the namespace back is closing the lease. The pool resets it once the
             // VMM, which holds the lease too, is gone.
@@ -4027,9 +4041,14 @@ mod tests {
         let source = include_str!("pasta.rs");
         let body = &source[source.find("    async fn cleanup(&mut self)").unwrap()..];
         let leased = &body[..body.find("        if self.tun {").unwrap()];
+        // The published ports' relays make connections in the namespace, so they end first.
+        let relays = leased
+            .find("stop_relays(self.publish_relays.drain(..)).await")
+            .expect("the lease branch leaves the published ports' relays running");
         let stop = leased
             .find("self.stop_forwarder().await")
             .expect("the lease branch stops no forwarder");
+        assert!(relays < stop, "{leased}");
         let forget = leased.find("netns_agent::forget(").unwrap();
         let returned = leased
             .find("drop(lease);")
@@ -4872,10 +4891,11 @@ mod tests {
     }
 
     /// A restored clone with no published port may ask a pool for its namespace under
-    /// either stack; one with a published port, a cold boot and an isolated namespace never
-    /// do.
+    /// either stack, and one that publishes only TCP ports under the TUN stack, where fcvm
+    /// forwards them itself. A published UDP port, a cold boot and an isolated namespace
+    /// never do.
     #[test]
-    fn a_restored_clone_without_published_ports_may_pool_on_either_stack() {
+    fn who_may_pool_on_each_stack() {
         let net = || {
             PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
                 .with_restore_mode()
@@ -4883,15 +4903,31 @@ mod tests {
         };
         assert!(net().poolable());
         assert!(net().with_tun_stack().poolable());
-        let published = PastaNetwork::new(
-            "vm-test123".to_string(),
-            "tap-fc".to_string(),
-            vec![PortMapping::parse("8080:80").unwrap()],
-        )
-        .with_restore_mode()
-        .with_pooling(true)
-        .with_tun_stack();
-        assert!(!published.poolable());
+        let published = |ports: &[&str]| {
+            PastaNetwork::new(
+                "vm-test123".to_string(),
+                "tap-fc".to_string(),
+                ports
+                    .iter()
+                    .map(|port| PortMapping::parse(port).unwrap())
+                    .collect(),
+            )
+            .with_restore_mode()
+            .with_pooling(true)
+        };
+        assert!(published(&["8080:80"]).with_tun_stack().poolable());
+        assert_eq!(
+            published(&["8080:80"]).with_tun_stack().pool_key(),
+            net().with_tun_stack().pool_key(),
+            "a published port is the clone's own forwarder's, not the namespace's"
+        );
+        assert!(
+            !published(&["8080:80"]).poolable(),
+            "pasta takes no late forward"
+        );
+        assert!(!published(&["8080:80", "53:53/udp"])
+            .with_tun_stack()
+            .poolable());
         let cold = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
             .with_pooling(true)
             .with_tun_stack();
