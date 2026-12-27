@@ -5507,6 +5507,10 @@ async fn page_viewer(handle: &Handle) -> Viewer {
 
 /// A `/live` listener on `handle` with the page's settings, by its URL.
 async fn page_url(handle: &Handle) -> String {
+    page_url_with(handle, Arc::new(admission::Gate::open())).await
+}
+
+async fn page_url_with(handle: &Handle, gate: Arc<admission::Gate>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/live", listener.local_addr().unwrap());
     let cfg = live::LiveConfig {
@@ -5518,7 +5522,7 @@ async fn page_url(handle: &Handle) -> String {
         proof: Arc::new(turnstile::NoProof),
         turnstile_site_key: None,
         poster: Arc::new(poster::Poster::default()),
-        gate: Arc::new(admission::Gate::open()),
+        gate,
         sockets: live::SocketCaps::default(),
         access: None,
         agent_identity: None,
@@ -5527,6 +5531,71 @@ async fn page_url(handle: &Handle) -> String {
     let h = handle.clone();
     tokio::spawn(async move { live::serve(listener, h, cfg).await.unwrap() });
     url
+}
+
+/// A join with `?unless_asleep` wakes nothing: a sleeping fleet refuses it and closes the
+/// socket with 4000, keeping no seat for it; an awake one takes it. A plain join still wakes
+/// the fleet.
+#[tokio::test]
+async fn a_join_that_asks_not_to_wake_is_refused_by_a_sleeping_fleet() {
+    let config = Config {
+        power_managed: true,
+        idle_scale_down_secs: 600,
+        sleep_without_new_viewer_secs: 1,
+        ..Config::default()
+    };
+    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
+    let mut gate = admission::Gate::open();
+    gate.seats = admission::Seats::new(Some(500));
+    let gate = Arc::new(gate);
+    let url = page_url_with(&handle, gate.clone()).await;
+    let unless_asleep = format!("{url}?unless_asleep=1");
+    // Awake: joined like any viewer.
+    let mut awake = Viewer::connect(&unless_asleep).await;
+    awake.message("admission").await;
+    awake.until(|s| s["viewers"]["active"] == 1).await;
+    let asleep = awake
+        .until(|s| s["fleet"]["power"]["state"] == "asleep")
+        .await;
+    let arrived = asleep["fleet"]["power"]["last_arrival_at"].clone();
+    // Asleep: refused before any admission, and the refusal wakes nothing.
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(&unless_asleep)
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "seat", "ticket": null}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => {
+                    break frame.map(|f| u16::from(f.code));
+                }
+                Some(Ok(Message::Text(t))) => {
+                    let m: Value = serde_json::from_str(&t).unwrap();
+                    assert_ne!(m["type"], "admission", "a sleeping fleet admitted it");
+                }
+                other => panic!("no close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the refused connection was not closed");
+    assert_eq!(code, Some(4000));
+    // The awake viewer's seat alone: the refused one's is not held for a reconnect.
+    assert_eq!(gate.seats.held(std::time::Instant::now()), 1);
+    let s = published(&handle);
+    assert_eq!(s["fleet"]["power"]["state"], "asleep", "{s}");
+    assert_eq!(s["fleet"]["power"]["last_arrival_at"], arrived);
+    assert_eq!(s["viewers"]["active"], 1, "{}", s["viewers"]);
+    // A plain join is an arrival, and the fleet wakes.
+    let mut plain = Viewer::connect(&url).await;
+    plain.message("admission").await;
+    plain
+        .until(|s| s["fleet"]["power"]["state"] != "asleep")
+        .await;
 }
 
 /// Connected pages alone do not keep the fleet awake: with no new viewer for
