@@ -133,8 +133,18 @@ pub async fn run_with_pty(
 ///
 /// The connection is closed when this returns.
 pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
+    run(conn, spec, None).await
+}
+
+/// [`run_session`] for a command that is already running (`crate::ready`): `spec` says how
+/// the session goes, and its program only names the command.
+pub async fn run_started(conn: OwnedFd, spec: SessionSpec, spawned: Spawned) -> i32 {
+    run(conn, spec, Some(spawned)).await
+}
+
+async fn run(conn: OwnedFd, spec: SessionSpec, started: Option<Spawned>) -> i32 {
     let log_end = spec.log_end && !spec.detach;
-    let end = run_session_counted(conn, spec).await;
+    let end = run_session_counted(conn, spec, started).await;
     if log_end {
         if let Some(forwarded) = end.forwarded {
             eprintln!("{}", end_line(end.exit_code, forwarded));
@@ -161,7 +171,11 @@ fn end_line(exit_code: i32, [stdout, stderr]: [u64; 2]) -> String {
     )
 }
 
-async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
+async fn run_session_counted(
+    conn: OwnedFd,
+    spec: SessionSpec,
+    started: Option<Spawned>,
+) -> SessionEnd {
     let ended = |exit_code: i32| SessionEnd {
         exit_code,
         forwarded: None,
@@ -201,7 +215,7 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
         outputs,
         stdin,
         pty,
-    } = match spawn(&spec) {
+    } = match started.map_or_else(|| spawn(&spec), Ok) {
         Ok(spawned) => spawned,
         Err(e) => {
             if let Some(dir) = spec.record_in {
@@ -426,13 +440,42 @@ struct Output {
     is_pty: bool,
 }
 
-struct Spawned {
+/// A started command and what is attached to it.
+pub struct Spawned {
     child: tokio::process::Child,
     outputs: Vec<Output>,
     /// Where forwarded stdin goes; `None` without -i.
     stdin: Option<StdinSink>,
     /// The PTY master, for applying resizes; `None` without -t.
     pty: Option<AsyncFdStream>,
+}
+
+impl Spawned {
+    /// A command on pipes; `stdin` only with -i.
+    pub fn of_pipes(
+        child: tokio::process::Child,
+        stdin: Option<tokio::process::ChildStdin>,
+        stdout: tokio::process::ChildStdout,
+        stderr: tokio::process::ChildStderr,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            child,
+            outputs: vec![
+                Output {
+                    source: Box::new(stdout),
+                    stream: OutputStream::Data,
+                    is_pty: false,
+                },
+                Output {
+                    source: Box::new(stderr),
+                    stream: OutputStream::Stderr,
+                    is_pty: false,
+                },
+            ],
+            stdin: stdin.map(StdinSink::Pipe),
+            pty: None,
+        })
+    }
 }
 
 enum StdinSink {
@@ -743,24 +786,8 @@ fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        let stdin = child.stdin.take().map(StdinSink::Pipe);
-        Ok(Spawned {
-            child,
-            outputs: vec![
-                Output {
-                    source: Box::new(stdout),
-                    stream: OutputStream::Data,
-                    is_pty: false,
-                },
-                Output {
-                    source: Box::new(stderr),
-                    stream: OutputStream::Stderr,
-                    is_pty: false,
-                },
-            ],
-            stdin,
-            pty: None,
-        })
+        let stdin = child.stdin.take();
+        Spawned::of_pipes(child, stdin, stdout, stderr)
     }
 }
 

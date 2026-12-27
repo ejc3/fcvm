@@ -37,6 +37,9 @@ pub struct Plan {
     pub loopback_client_guest_ports: Vec<String>,
     #[serde(default)]
     pub privileged: bool,
+    /// Keep a `crun exec` waiting in the container for the next command (`ready.rs`).
+    #[serde(default)]
+    pub ready_exec: bool,
     #[serde(default)]
     pub interactive: bool,
     #[serde(default)]
