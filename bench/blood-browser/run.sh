@@ -91,13 +91,14 @@ snapshot() { # ENGINE CPUS PAGES STACK: the browser started and warm, none of th
 serves=()
 serve() { # ENGINE CPUS PAGES STACK MODE KEY -> pid. One recorded working set per page set.
     local tag="bb-$1-$2-$3-$4" l="$WORK/log/serve-$1-$2-$3-$4-$5-$6.log" i
-    FCVM_UFFD_WORKING_SET_KEY="$6" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$5" --uffd-prefetch on > "$l" 2>&1 < /dev/null 9>&- & pid=$!
+    rm -f "$l"; FCVM_UFFD_WORKING_SET_KEY="$6" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$5" --uffd-prefetch on > "$l" 2>&1 < /dev/null 9>&- & pid=$!
     serves+=("$pid"); echo "$pid" >> "$WORK/serves"
     for i in $(seq 600); do grep -q 'Waiting for VMs' "$l" && return; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: no memory server for $tag" >&2; tail -5 "$l" >&2; exit 3
 }
 hold() { # ENGINE CPUS PAGES STACK -> pid, base: the snapshot's memory in one shared file, and no list of pages yet
-    local tag="bb-$1-$2-$3-$4" l="$WORK/log/hold-$1-$2-$3-$4" i; rm -f "${SNAPSHOTS:-/mnt/fcvm-btrfs/snapshots}/$tag/memory.bin.prefault"
+    local tag="bb-$1-$2-$3-$4" l="$WORK/log/hold-$1-$2-$3-$4" i store; store="$("$FCVM" paths --json | jq -er .data_dir)"
+    rm -f "$l.out" "$store/snapshots/$tag/memory.bin.prefault"
     setsid "$FCVM" snapshot hold "$tag" > "$l.out" 2> "$l.log" < /dev/null 9>&- & pid=$!
     serves+=("$pid"); echo "$pid" >> "$WORK/serves"
     for i in $(seq 600); do [ -s "$l.out" ] && { base="$(jq -r .memory_base "$l.out")"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done

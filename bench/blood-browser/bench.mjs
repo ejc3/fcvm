@@ -78,8 +78,9 @@ async function draw(a, p, pt) {
   return chromium(p, p.guest, pt, targets.get(a.name));
 }
 // Held memory has no server that records: before the runs, one clone draws the pages LIST names, and says which pages of memory it used.
-async function list(a) { const names = (process.env.LIST || 'wikipedia').split(','), chosen = pages.filter((p) => names.some((n) => n === 'all' || p.id.includes(n))), c = clone(a);
+async function list(a) { const names = (process.env.LIST || 'wikipedia').split(','), chosen = pages.filter((p) => names.some((n) => n === 'all' || p.id.includes(n)));
   if (!chosen.length) throw Error(`no page has a name in LIST=${names}`);
+  const c = clone(a);
   try { for (const p of chosen) await draw(a, p, c.pt); row({ prefault_list: a.name, pages: chosen.map((p) => p.id), ...JSON.parse(execFileSync(cfg.fcvm, ['snapshot', 'prefault-list', `bb-${process.pid}-${c.pt}`], { encoding: 'utf8' })) }); }
   finally { c.proc.kill('SIGTERM'); await c.exit; } }
 async function vm(a, p) { const c = clone(a);
