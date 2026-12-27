@@ -1,0 +1,72 @@
+From 67839c0e55b9cbba715b6a3c3d44fc50c1c5f81e Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:51:18 +0000
+Subject: [PATCH] tap, packet: Don't populate the packet pools on
+ initialisation
+
+tap_sock_update_pool() initialises each pool by assigning a compound literal
+to it. That writes the whole structure, all its packet descriptors included,
+so every page of pool_tap4, pool_tap6, tap4_l4 and tap6_l4 is populated as we
+start, though they are in .bss and descriptors are not read before a packet
+is added.
+
+Set the fields one by one instead. An idle pasta has 4.2 MiB of anonymous
+memory (RssAnon) instead of 12.5 MiB, with 4 KiB pages.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ packet.h | 19 ++++++++++---------
+ tap.c    |  8 ++++----
+ 2 files changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/packet.h b/packet.h
+index 03821f6..bd18d6f 100644
+--- a/packet.h
++++ b/packet.h
+@@ -57,15 +57,16 @@ struct _name ## _t {							\
+ 	struct iovec pkt[_size];					\
+ }
+ 
+-#define PACKET_POOL_INIT_NOCAST(_size, _buf, _buf_size)			\
+-{									\
+-	.buf_size = _buf_size,						\
+-	.buf = _buf,							\
+-	.size = _size,							\
+-}
+-
+-#define PACKET_INIT(name, size, buf, buf_size)				\
+-	(struct name ## _t) PACKET_POOL_INIT_NOCAST(size, buf, buf_size)
++/* Set the fields one by one: assigning a whole pool would also write, and so
++ * populate, all its descriptors, which are not used before packets are added.
++ */
++#define PACKET_INIT(pool, _size, _buf, _buf_size)			\
++	do {								\
++		(pool)->buf = (char *)(_buf);				\
++		(pool)->buf_size = (_buf_size);				\
++		(pool)->size = (_size);					\
++		(pool)->count = 0;					\
++	} while (0)
+ 
+ #define PACKET_POOL_NOINIT(name, size)					\
+ 	PACKET_POOL_DECL(name, size) name ## _storage;			\
+diff --git a/tap.c b/tap.c
+index 873b5b2..e3ff240 100644
+--- a/tap.c
++++ b/tap.c
+@@ -1790,12 +1790,12 @@ static void tap_sock_update_pool(void *base, size_t size)
+ {
+ 	int i;
+ 
+-	pool_tap4_storage = PACKET_INIT(pool_tap4, TAP_MSGS_IP4, base, size);
+-	pool_tap6_storage = PACKET_INIT(pool_tap6, TAP_MSGS_IP6, base, size);
++	PACKET_INIT(&pool_tap4_storage, TAP_MSGS_IP4, base, size);
++	PACKET_INIT(&pool_tap6_storage, TAP_MSGS_IP6, base, size);
+ 
+ 	for (i = 0; i < TAP_SEQS; i++) {
+-		tap4_l4[i].p = PACKET_INIT(pool_l4, UIO_MAXIOV, base, size);
+-		tap6_l4[i].p = PACKET_INIT(pool_l4, UIO_MAXIOV, base, size);
++		PACKET_INIT(&tap4_l4[i].p, UIO_MAXIOV, base, size);
++		PACKET_INIT(&tap6_l4[i].p, UIO_MAXIOV, base, size);
+ 	}
+ }
+ 

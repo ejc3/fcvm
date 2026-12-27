@@ -6006,6 +6006,50 @@ mod tests {
             );
         }
 
+        /// Every rootless VM has a pasta of its own. It wrote all of its empty packet tables as
+        /// it started, which gave each of them 8 MiB more memory
+        /// (scripts/passt-pool-init.patch).
+        #[test]
+        fn an_idle_pasta_does_not_populate_its_packet_tables() {
+            const LIMIT_KIB: u64 = 8 * 1024;
+            let pasta_bin = this_trees_pasta();
+            let namespace = Holder::start(&[]);
+            let dir = tempfile::tempdir().expect("creating tempdir");
+            let pid_file = dir.path().join("pasta.pid");
+            let network = PastaNetwork::new("memory".into(), "tap0".into(), vec![]);
+            let mut command = Command::new(&pasta_bin);
+            command
+                .args(network.build_pasta_args(
+                    &pid_file,
+                    namespace.pid,
+                    None,
+                    nix::unistd::geteuid().is_root(),
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            let mut pasta = spawn(&mut command);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !std::fs::metadata(&pid_file).is_ok_and(|file| file.len() > 0) {
+                assert!(
+                    pasta.try_wait().expect("polling pasta").is_none() && Instant::now() < deadline,
+                    "pasta did not start"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let status = std::fs::read_to_string(format!("/proc/{}/status", pasta.id()))
+                .expect("reading pasta's status");
+            let anonymous: u64 = status
+                .lines()
+                .find_map(|line| line.strip_prefix("RssAnon:")?.split_whitespace().next())
+                .expect("RssAnon")
+                .parse()
+                .expect("a number of KiB");
+            assert!(
+                anonymous < LIMIT_KIB,
+                "an idle pasta holds {anonymous} KiB of anonymous memory, {LIMIT_KIB} at most"
+            );
+        }
+
         /// The inode of the TCP socket of this network namespace with local address `addr`.
         /// `None` when no process holds one: its row is gone, or in TIME_WAIT.
         fn held_socket(addr: std::net::SocketAddr) -> Option<u64> {
