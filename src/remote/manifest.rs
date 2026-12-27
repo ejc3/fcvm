@@ -1,13 +1,13 @@
 //! The manifest: what the bytes of the data object are.
 //!
-//! The bytes `S3SNAP01`, the length of the JSON as a little-endian 64-bit number, the JSON
+//! The bytes `FCVMPK01`, the length of the JSON as a little-endian 64-bit number, the JSON
 //! ([`Header`]), the runs of all chunks as pairs of 64-bit numbers (offset in the image or the
 //! disk, and length), the runs of the memory image in the same form, then the small files.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const MAGIC: &[u8; 8] = b"S3SNAP01";
+const MAGIC: &[u8; 8] = b"FCVMPK01";
 /// The unit in which a disk arrives (fcvm's DESIGN.md, "A disk can arrive after the import").
 pub const PIECE: u64 = 4 << 20;
 pub const PAGE: u64 = 4096;

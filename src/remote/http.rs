@@ -16,8 +16,8 @@ const SILENCE: Duration = Duration::from_secs(10);
 /// What one read of the socket takes. rustls by itself asks for 4 KiB at a time.
 const READ: usize = 256 << 10;
 /// Lookups of the host's name at once. The resolver waits 5 s for a lost answer, so with one
-/// lookup the whole fetch now and then waited that long. Each answer of S3 also has other
-/// addresses.
+/// lookup the whole fetch now and then waited that long. A store may also give other addresses
+/// in each answer.
 const LOOKUPS: usize = 8;
 
 /// The addresses of a host, filled by its lookups.
