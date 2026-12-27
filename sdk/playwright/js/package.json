@@ -1,0 +1,52 @@
+{
+  "name": "fcvm-playwright",
+  "version": "0.1.0",
+  "description": "Playwright whose browsers each run in a microVM of their own, restored from a snapshot",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ejc3/fcvm.git",
+    "directory": "sdk/playwright/js"
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "bin": {
+    "fcvm-playwright": "cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./test": {
+      "types": "./test.d.ts",
+      "import": "./test.mjs",
+      "require": "./test.js"
+    }
+  },
+  "files": [
+    "*.js",
+    "*.mjs",
+    "*.d.ts"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "linux"
+  ],
+  "peerDependencies": {
+    "playwright": ">=1.50",
+    "@playwright/test": ">=1.50"
+  },
+  "peerDependenciesMeta": {
+    "@playwright/test": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "playwright": "1.66.1"
+  }
+}

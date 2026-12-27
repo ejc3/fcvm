@@ -327,7 +327,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
 	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu gpu-host setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
-	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench \
+	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench test-playwright \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
 	bench-chromium-request-build bench-webkit-request-build bench-webkit-request-golden bench-webkit-request-verify bench-webkit-request-run test-chromium bench-chromium-request-golden bench-chromium-request-verify \
@@ -440,6 +440,7 @@ help:
 	@echo "  test-chromium          Run ALL bench unit tests (what CI runs)"
 	@echo "  test-gpu-restore       Run bench/gpu-restore/summarize.py's unit tests"
 	@echo "  test-computesdk        Run bench/computesdk/run.sh's output-directory checks"
+	@echo "  test-playwright        Run the Playwright packages' tests on real VMs"
 	@echo "  test-chromium-request  Run the request benchmark's deterministic unit tests"
 	@echo "  build-boot-race-workload  Build bench/boot-race's static workload binary (aarch64 musl)"
 	@echo "  test-boot-race        Run bench/boot-race's workload and page renderer tests"
@@ -1643,6 +1644,15 @@ test-boot-race:
 test-chromium-request:
 	@python3 -m unittest discover -s bench/chromium -p 'test_reqbench.py' \
 		$(if $(FILTER),-k '$(FILTER)',)
+
+# The Playwright packages (sdk/playwright) against real VMs. After `make build setup-fcvm`.
+PLAYWRIGHT_SDK := $(MAKEFILE_DIR)sdk/playwright
+test-playwright:
+	cd $(PLAYWRIGHT_SDK)/js && npm install --silent --no-package-lock
+	python3 -m venv $(PLAYWRIGHT_SDK)/python/.venv
+	$(PLAYWRIGHT_SDK)/python/.venv/bin/pip install --quiet playwright==1.66.1 pytest
+	cd $(PLAYWRIGHT_SDK)/js && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm node --test test/vm.test.js
+	cd $(PLAYWRIGHT_SDK)/python && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm .venv/bin/python -m pytest -q tests
 
 test-potatobench:
 	@python3 -m unittest discover -s fleet/potato/bench -p 'test_*.py' \

@@ -387,6 +387,19 @@ Runtimes: `python` (python:3.12-slim), `node` (node:22-slim), `ruby` (ruby:3.3-s
 
 ---
 
+## Playwright in microVMs
+
+[`fcvm-playwright`](sdk/playwright/README.md) is Playwright with each launched browser in a VM of its own, restored from a snapshot in which the browser already runs. Change the import and keep the rest of the test or agent, in JavaScript, TypeScript or Python. The browser reaches only the `localhost` ports you name:
+
+```js
+import { chromium } from 'fcvm-playwright';
+
+const browser = await chromium.launch({ fcvm: { localhost: [3000] } });
+const page = await browser.newPage();
+await page.goto('http://localhost:3000/');
+await browser.close();
+```
+
 ## Network Details
 
 ### Rootless Architecture
