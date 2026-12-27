@@ -121,7 +121,8 @@ struct Shared {
     ready: Mutex<Ready>,
     /// Something changed that a thread may wait for.
     changed: Condvar,
-    spare: Mutex<Vec<Buffer>>,
+    /// Buffers to use again, until there is nothing left to ask for. A hold lives on long after.
+    spare: Mutex<Option<Vec<Buffer>>>,
     failure: Mutex<Option<String>>,
     stop: AtomicBool,
     front_left: AtomicU64,
@@ -258,7 +259,7 @@ impl Shared {
         };
         while let Some(at) = self.next(plan) {
             let chunk = &plan.manifest.header.chunks[at];
-            let spare = lock(&self.spare).pop();
+            let spare = lock(&self.spare).as_mut().and_then(Vec::pop);
             let mut bytes = match spare {
                 Some(spare) => spare,
                 None => Buffer::new(plan.largest)?,
@@ -270,7 +271,7 @@ impl Shared {
             if let Err(error) = self.get(index, data, &mut connection, wanted, &mut bytes, &came) {
                 // The other request for it can have brought it since.
                 if came() {
-                    lock(&self.spare).push(bytes);
+                    self.done_with(bytes);
                     continue;
                 }
                 return Err(error);
@@ -283,7 +284,7 @@ impl Shared {
                 chunk.at
             );
             if progress.state.swap(State::Here as u8, SeqCst) == State::Here as u8 {
-                lock(&self.spare).push(bytes);
+                self.done_with(bytes);
                 continue;
             }
             self.bytes.fetch_add(u64::from(chunk.len), SeqCst);
@@ -293,12 +294,19 @@ impl Shared {
             match chunk.disk {
                 Some(disk) => {
                     self.write(plan, at, disk, bytes.bytes())?;
-                    lock(&self.spare).push(bytes);
+                    self.done_with(bytes);
                 }
                 None => self.hand_over(plan, at, bytes),
             }
         }
+        *lock(&self.spare) = None;
         Ok(())
+    }
+
+    fn done_with(&self, bytes: Buffer) {
+        if let Some(spare) = &mut *lock(&self.spare) {
+            spare.push(bytes);
+        }
     }
 
     fn get(
@@ -414,7 +422,7 @@ impl Shared {
             }
             drop(ready);
             write_frame(&mut stream, &plan.manifest.runs[at], bytes.bytes())?;
-            lock(&self.spare).push(bytes);
+            self.done_with(bytes);
             if self.arrived(plan, at, &self.memory_left) {
                 self.mark(&self.times.memory);
             }
@@ -576,7 +584,7 @@ impl Fetch {
             queue: Mutex::default(),
             ready: Mutex::default(),
             changed: Condvar::new(),
-            spare: Mutex::default(),
+            spare: Mutex::new(Some(Vec::new())),
             failure: Mutex::default(),
             stop: AtomicBool::new(false),
             front_left: AtomicU64::new(0),
@@ -980,6 +988,9 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(fetch.failure(), None);
+        // A hold lives on, and its fetch had gigabytes of these.
+        let kept = lock(&fetch.shared.spare).as_ref().map(Vec::len);
+        assert_eq!(kept, None, "buffers are kept");
     }
 
     /// Whoever still has the disk of a fetch that ended gets an error for a piece that was fetched

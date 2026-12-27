@@ -77,7 +77,9 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
         these.map(|entry| entry.len).sum()
     };
     let (read, written): (u64, u64) = (bytes(false), bytes(true));
-    install(dir, memory.len(), written, &entries)?;
+    install(dir, memory.len(), written, &entries, |new, list| {
+        std::fs::rename(new, list)
+    })?;
     Ok(Used {
         read,
         written,
@@ -86,7 +88,8 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
 }
 
 /// Write to the snapshot's directory `dir` a list of `pages`, (offset, length) in the order of its
-/// `memory` bytes of memory, that a VM wrote. For a snapshot without a list, as [`record`].
+/// `memory` bytes of memory, that a VM wrote. For a snapshot without a list: one that is there, as
+/// [`record`] makes, stays.
 pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
     let entry = |&(at, len): &(u64, u64)| Entry {
         at,
@@ -95,10 +98,26 @@ pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<
     };
     let entries: Vec<Entry> = pages.iter().map(entry).collect();
     let written = entries.iter().map(|entry| entry.len).sum();
-    install(dir, memory, written, &entries)
+    install(
+        dir,
+        memory,
+        written,
+        &entries,
+        |new, list| match std::fs::hard_link(new, list) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+            _ => std::fs::remove_file(new),
+        },
+    )
 }
 
-fn install(dir: &Path, memory: u64, written: u64, entries: &[Entry]) -> Result<()> {
+/// `publish` gives the written file its name.
+fn install(
+    dir: &Path,
+    memory: u64,
+    written: u64,
+    entries: &[Entry],
+    publish: fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     ensure!(
         written <= memory / MOST_WRITTEN,
         "the VM wrote {written} of its {memory} bytes of memory, more than 1/{MOST_WRITTEN}, and a \
@@ -111,7 +130,7 @@ fn install(dir: &Path, memory: u64, written: u64, entries: &[Entry]) -> Result<(
         crate::storage::handover::hand_new_file(&file, &new);
         file.write_all(&bytes_of(&id, entries))?;
         file.sync_all()?;
-        Ok(std::fs::rename(&new, dir.join(FILE))?)
+        Ok(publish(&new, &dir.join(FILE))?)
     };
     install()
         .inspect_err(|_| drop(std::fs::remove_file(&new)))
@@ -218,6 +237,20 @@ mod tests {
         // SAFETY: nothing else changes the file.
         let memory = unsafe { memmap2::MmapOptions::new().map_copy(&base) };
         (dir, memory.unwrap())
+    }
+
+    /// `snapshot prefault-list` can install a recording after a hold looked for one.
+    #[test]
+    fn a_write_set_does_not_replace_a_recorded_list() {
+        let (dir, _) = a_vm();
+        let list = dir.path().join(FILE);
+        std::fs::write(&list, "recorded").unwrap();
+        install_written(dir.path(), 64 * P, &[(P, P)]).unwrap();
+        assert_eq!(std::fs::read(&list).unwrap(), b"recorded");
+        let left = std::fs::read_dir(dir.path()).unwrap().flatten();
+        let left: Vec<_> = left.map(|entry| entry.file_name()).collect();
+        let staged = |name: &&std::ffi::OsString| name.to_string_lossy().ends_with(".tmp");
+        assert_eq!(left.iter().find(staged), None);
     }
 
     /// The write set of a snapshot becomes a list that the next VM finds. One that would make each VM

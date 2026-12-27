@@ -294,9 +294,12 @@ pub fn pack(args: Pack) -> Result<Packed> {
         let name = line["disk"].as_str().context("no disk")?;
         let disk = disks.iter().position(|disk| disk == name);
         let disk = disk.with_context(|| format!("no disk {name}"))?;
-        let piece = (line["offset"].as_u64().context("no offset")? / PIECE) as usize;
+        let offset = line["offset"].as_u64().context("no offset")?;
+        let piece = (offset / PIECE) as usize;
         if used.insert((disk, piece)) {
-            let runs = open[disk].2[piece].clone();
+            // The recording may be of an earlier snapshot, with a larger disk.
+            let runs = open[disk].2.get(piece).cloned();
+            let runs = runs.with_context(|| format!("{name} has no byte {offset}"))?;
             writer.chunk(&open[disk].0, Some(disk), runs, true)?;
         }
     }
@@ -430,6 +433,34 @@ mod tests {
         assert_eq!(manifest.header.chunks[3].disk, Some(0));
         let data = std::fs::read(dir.path().join("out/data")).unwrap();
         assert_eq!(data[..page as usize], image[4 * page as usize..]);
+    }
+
+    #[test]
+    fn a_recorded_read_past_the_disk_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("in");
+        std::fs::create_dir_all(root.join("snapshot/disk")).unwrap();
+        std::fs::write(root.join("snapshot/memory.bin"), vec![1; PAGE as usize]).unwrap();
+        std::fs::write(root.join("snapshot/disk/disk.raw"), vec![1; PAGE as usize]).unwrap();
+        let reads = dir.path().join("reads");
+        // Of an earlier snapshot with a larger disk.
+        let line = format!(r#"{{"disk":"snapshot/disk/disk.raw","offset":{PIECE}}}"#);
+        std::fs::write(&reads, line).unwrap();
+        let packed = pack(Pack {
+            dir: &root,
+            tag: "t",
+            first: vec![],
+            disk_reads: Some(&reads),
+            out: &dir.path().join("out"),
+            front_chunk: 1 << 20,
+            chunk: PAGE,
+            written: None,
+        });
+        let said = format!("{:#}", packed.err().unwrap());
+        assert!(
+            said.contains(&format!("disk.raw has no byte {PIECE}")),
+            "{said}"
+        );
     }
 
     #[test]

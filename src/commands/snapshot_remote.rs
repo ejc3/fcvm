@@ -45,6 +45,8 @@ pub(crate) async fn cmd_pack(args: SnapshotPackArgs) -> Result<()> {
 
 async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
     let snapshot_dir = paths::snapshot_dir().join(&args.tag);
+    // The archive, the write set and the working set are of one generation.
+    let _generation = super::common::acquire_snapshot_dir_lock(&snapshot_dir, false).await?;
     let snapshots = crate::storage::SnapshotManager::new(paths::snapshot_dir());
     let (config, _) = snapshots.load_snapshot_with_generation(&args.tag).await?;
     ensure!(
@@ -180,4 +182,20 @@ async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool)
     .await?;
     fetch.report();
     Ok(fetch)
+}
+
+#[cfg(test)]
+mod tests {
+    /// What a pack reads beside the archive, the write set and the working set, is of the
+    /// generation that it exports.
+    #[test]
+    fn a_pack_holds_the_snapshot_from_its_first_read() {
+        let source = include_str!("snapshot_remote.rs");
+        let body = &source[source.find("async fn pack_in(").unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("no {what}"));
+        let locked = at("let _generation = super::common::acquire_snapshot_dir_lock(");
+        assert!(locked < at("load_snapshot_with_generation"));
+        assert!(!body.contains("drop(_generation)"));
+    }
 }

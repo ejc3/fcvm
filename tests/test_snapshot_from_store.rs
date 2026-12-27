@@ -167,6 +167,44 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     child.kill().await?;
     store.hold_last.store(false, SeqCst);
 
+    // A hold is for several VMs, so it says where the memory is once each can have the disk.
+    store.hold_last.store(true, SeqCst);
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
+    command.args(["snapshot", "hold", "--from", text(&urls)]);
+    command.stdout(std::process::Stdio::piped());
+    common::set_test_pdeathsig(&mut command);
+    let mut hold = command.spawn()?;
+    let said = hold.stdout.take().context("no stdout")?;
+    let mut said = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(said));
+    let early = tokio::time::timeout(Duration::from_secs(3), said.next_line()).await;
+    assert!(early.is_err(), "a hold without its disk said {early:?}");
+    store.hold_last.store(false, SeqCst);
+    let line = tokio::time::timeout(Duration::from_secs(120), said.next_line())
+        .await
+        .context("the hold did not say where the memory is")??
+        .context("the hold ended")?;
+    let line: serde_json::Value = serde_json::from_str(&line)?;
+    let memory = line["memory_base"].as_str().context("no memory_base")?;
+    for nth in ["a", "b"] {
+        let name = format!("{clone}-{nth}");
+        let run = [
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot,
+            "--memory-base",
+            memory,
+        ];
+        let run = [&run[..], &["--name", &name]].concat();
+        let (_child, pid) = common::spawn_fcvm_with_logs(&run, &name).await?;
+        common::poll_health_by_pid(pid, 180).await?;
+        let after = common::exec_in_vm(pid, &[sums]).await?;
+        assert_eq!(after.lines().collect::<Vec<_>>(), [before.trim(); 2]);
+        common::kill_process(pid).await;
+    }
+    common::kill_process(hold.id().context("the hold ended")?).await;
+    hold.wait().await?;
+
     let (_child, pid) = common::spawn_fcvm_with_logs(&run, &clone).await?;
     common::poll_health_by_pid(pid, 180).await?;
     let after = common::exec_in_vm(pid, &[sums]).await?;

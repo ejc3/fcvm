@@ -1424,6 +1424,8 @@ struct ToHold {
     of: uuid::Uuid,
     memory: MemoryToHold,
     disks: Vec<crate::storage::arrival::ArrivingDisk>,
+    /// Where the snapshot has its disks.
+    disk_dir: PathBuf,
 }
 
 /// Reads what `snapshot hold` needs of the snapshot `name` in `snapshots`: the memory that arrives
@@ -1455,6 +1457,11 @@ async fn snapshot_to_hold(
         of: config.generation_id,
         memory,
         disks: arriving_disks_of(&config),
+        disk_dir: config
+            .disk_path
+            .parent()
+            .context("a disk path has a directory")?
+            .to_path_buf(),
     })
 }
 
@@ -1599,18 +1606,27 @@ async fn disk_to_copy(name: &str, of: uuid::Uuid) -> Result<Option<(PathBuf, std
 async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()> {
     let Some(from) = args.from.take() else {
         let snapshot = args.snapshot.context("no snapshot")?;
-        return hold_snapshot(snapshot, args.memory_from, None).await;
+        return hold_snapshot(snapshot, args.memory_from, None, false).await;
     };
     let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, false).await?;
-    let held = hold_snapshot(fetched.tag(), Some(fetched.socket()), fetched.written()).await;
+    let held = hold_snapshot(
+        fetched.tag(),
+        Some(fetched.socket()),
+        fetched.written(),
+        true,
+    )
+    .await;
     fetched.end(held).await
 }
 
-/// `written` is the write set that the snapshot came with.
+/// `written` is the write set that the snapshot came with. With `whole_disks` the hold says where
+/// the memory is only once the snapshot's disks are whole: the first VM takes one that still
+/// arrives, and there is none for the next.
 async fn hold_snapshot(
     snapshot: String,
     memory_from: Option<PathBuf>,
     written: Option<String>,
+    whole_disks: bool,
 ) -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -1628,6 +1644,7 @@ async fn hold_snapshot(
         &snapshot,
         memory_from.as_deref(),
         written,
+        whole_disks,
         &cancel,
         &mut disk,
     )
@@ -1666,6 +1683,7 @@ async fn hold_until(
     snapshot: &str,
     memory_from: Option<&Path>,
     written: Option<String>,
+    whole_disks: bool,
     cancel: &tokio_util::sync::CancellationToken,
     disk: &mut tokio::task::JoinSet<()>,
 ) -> Result<()> {
@@ -1680,9 +1698,15 @@ async fn hold_until(
         });
     };
     let to_hold = snapshot_to_hold(paths::snapshot_dir(), snapshot, memory_from);
-    let Some(ToHold { of, memory, disks }) = unless_cancelled(cancel, to_hold).await? else {
+    let Some(to_hold) = unless_cancelled(cancel, to_hold).await? else {
         return Ok(());
     };
+    let ToHold {
+        of,
+        memory,
+        disks,
+        disk_dir,
+    } = to_hold;
     // A VM may be asked for long after they are whole, and `snapshot run` drops only those that
     // arrive then.
     crate::storage::arrival::drop_from_cache(disks);
@@ -1706,6 +1730,13 @@ async fn hold_until(
     };
     if let Err(error) = list_written_pages(snapshot, held.metadata()?.len(), written) {
         warn!(error = %format!("{error:#}"), "VMs copy the pages they write one by one");
+    }
+    // A fetch that fails ends the hold, and so the wait.
+    while whole_disks && !crate::storage::arrival::incomplete_in(&disk_dir)?.is_empty() {
+        tokio::select! {
+            () = tokio::time::sleep(DISK_LOOK_EVERY) => {}
+            () = cancel.cancelled() => return Ok(()),
+        }
     }
     let path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
     crate::utils::write_whole_line(
