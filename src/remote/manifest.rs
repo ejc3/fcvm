@@ -4,8 +4,15 @@
 //! ([`Header`]), the runs of all chunks as pairs of 64-bit numbers (offset in the image or the
 //! disk, and length), the runs of the memory image in the same form, then the small files.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
+use crate::storage::snapshot_archive::TRAILER_NAME;
+use crate::storage::unpacked_archive::without_entry;
 
 const MAGIC: &[u8; 8] = b"FCVMPK01";
 /// The unit in which a disk arrives (fcvm's DESIGN.md, "A disk can arrive after the import").
@@ -13,6 +20,22 @@ pub const PIECE: u64 = 4 << 20;
 pub const PAGE: u64 = 4096;
 /// More than this is not read. A snapshot of 10 GB has a manifest of 1.5 MB.
 pub const MAX_MANIFEST: u64 = 256 << 20;
+
+/// What of the file `name` of an archive belongs in a pack, and in what a fetch writes of one:
+/// nothing of the recorded working set, which is for a memory server and whose order the packed
+/// memory already has, and a trailer that does not list it. Packs from before held both.
+pub fn packed_file<'a>(name: &str, bytes: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
+    let sidecar = crate::uffd::WorkingSetStore::path_for(
+        Path::new(SNAPSHOT_MEMORY_FILE),
+        &crate::uffd::WorkingSetKey::UNKEYED,
+    );
+    let sidecar = format!("snapshot/{}", sidecar.display());
+    Ok(match name {
+        _ if name == sidecar => None,
+        TRAILER_NAME => Some(without_entry(bytes, &sidecar)?.into()),
+        _ => Some(bytes.into()),
+    })
+}
 
 /// A run of bytes: offset and length.
 pub type Run = (u64, u64);

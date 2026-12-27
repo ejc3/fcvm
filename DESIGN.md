@@ -2773,7 +2773,7 @@ zeros, in this order:
 
 `manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
 SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
-snapshot's archive, and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
+snapshot's archive, without the recorded working set (the order of `data` says the same, and a fetch\nleaves it out of an older pack that holds it), and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
 and both files are for their owner only, because they hold the VM's memory. The format is in `src/remote/manifest.rs`.
 
 `--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
