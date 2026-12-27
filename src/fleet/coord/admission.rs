@@ -246,6 +246,47 @@ pub fn browser_id(id: Option<String>) -> Option<String> {
     })
 }
 
+/// A seat held by [`Seats::reserve`].
+pub struct Reserved<'a> {
+    seats: &'a Seats,
+    ticket: Option<String>,
+    /// When it was given back, as the reservation found it.
+    closed_at: Option<Instant>,
+}
+
+impl Reserved<'_> {
+    /// The connection takes the seat.
+    pub fn keep(mut self) -> Admitted {
+        match self.ticket.take() {
+            Some(ticket) => Admitted::Seat { ticket },
+            None => unreachable!("a reservation is kept once"),
+        }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let mut held = self.seats.held.lock().unwrap();
+        let Some(s) = held.seats.get_mut(&ticket) else {
+            return;
+        };
+        s.open = s.open.saturating_sub(1);
+        if s.open > 0 {
+            return;
+        }
+        // With no time of its own it was open elsewhere then, and that connection has closed
+        // since: its grace starts now.
+        s.closed_at = self.closed_at.or_else(|| Some(Instant::now()));
+        if self.closed_at.is_none() {
+            let browser = s.browser.clone();
+            held.ring(browser.as_deref());
+        }
+    }
+}
+
 struct Seat {
     /// Open connections holding it (a page has one; two with the same ticket share it).
     open: usize,
@@ -384,10 +425,17 @@ impl Seats {
     }
 
     /// The seat `ticket` names, when this coordinator still holds it (open, or given back within
-    /// the grace); never a new seat. How an unverified connection that kept its ticket gets its
-    /// seat back.
-    pub fn resume(&self, ticket: &str, now: Instant) -> Option<Admitted> {
-        Self::reopen(&mut self.held_now(now), ticket)
+    /// the grace), kept from every other tab while the connection's join is settled. It is the
+    /// connection's once [`Reserved::keep`] is called; dropped before that, it is as it was.
+    pub fn reserve(&self, ticket: &str, now: Instant) -> Option<Reserved<'_>> {
+        let mut held = self.held_now(now);
+        let closed_at = held.seats.get(ticket)?.closed_at;
+        Self::reopen(&mut held, ticket)?;
+        Some(Reserved {
+            seats: self,
+            ticket: Some(ticket.to_string()),
+            closed_at,
+        })
     }
 
     /// The viewer asked for the live video in this tab: a seat as [`Seats::admit`] gives one,
@@ -415,15 +463,6 @@ impl Seats {
         let a = held.seat(who, now);
         held.ring(who.browser);
         a
-    }
-
-    /// Take a seat back at once, with no grace: its connection was refused before anything
-    /// told it the ticket.
-    pub fn forfeit(&self, ticket: &str, now: Instant) {
-        let mut held = self.held_now(now);
-        if let Some(s) = held.seats.remove(ticket) {
-            held.ring(s.browser.as_deref());
-        }
     }
 
     /// A seated connection closed, or its page was hidden.
@@ -886,6 +925,40 @@ fn pem_body(pem: &str, label: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Between finding a kept ticket and the join that decides the connection, another tab
+    /// of the browser must not take the seat, and a refused join must leave it as it was.
+    #[test]
+    fn a_reserved_seat_is_not_taken_and_a_dropped_reservation_leaves_it() {
+        let seats = Seats::new(Some(1));
+        let t0 = Instant::now();
+        let tab = Who {
+            client: "c",
+            browser: Some("browser"),
+        };
+        let Admitted::Seat { ticket } = seats.admit(None, tab, t0) else {
+            panic!("no seat");
+        };
+        seats.release(&ticket, t0);
+
+        let reserved = seats.reserve(&ticket, t0).expect("a held seat");
+        assert!(
+            seats.admit(None, tab, t0).late(),
+            "the reserved seat was taken"
+        );
+        drop(reserved);
+        // Idle again, so another tab of the same browser is given it.
+        assert!(!seats.admit(None, tab, t0).late());
+    }
+
+    /// The reservation is what closes that window, so it comes before the join.
+    #[test]
+    fn a_connection_reserves_its_seat_before_it_joins() {
+        let live = include_str!("live.rs");
+        let reserve = live.find(".seats.reserve(").expect("no reservation");
+        let join = live.find("join(&app.handle").expect("no join");
+        assert!(reserve < join, "the join comes before the reservation");
+    }
+
     #[test]
     fn base64url_matches_rfc4648() {
         assert_eq!(b64url(b""), "");
@@ -968,13 +1041,13 @@ mod tests {
         );
     }
 
-    /// `resume` gives back only a seat the coordinator holds: it never makes one, so a
+    /// `reserve` gives back only a seat the coordinator holds: it never makes one, so a
     /// connection that has not verified gets no seat from a ticket it made up.
     #[test]
-    fn resume_returns_only_a_held_seat() {
+    fn reserve_returns_only_a_held_seat() {
         let s = Seats::new(Some(3)).with_grace(Duration::from_secs(60));
         let t0 = Instant::now();
-        assert_eq!(s.resume("not-a-ticket", t0), None);
+        assert_eq!(s.reserve("not-a-ticket", t0).map(Reserved::keep), None);
         assert_eq!(s.held(t0), 0, "no seat made");
         let Admitted::Seat { ticket } = s.admit(None, "c", t0) else {
             panic!("no seat")
@@ -982,13 +1055,17 @@ mod tests {
         s.release(&ticket, t0);
         let t1 = t0 + Duration::from_secs(30);
         assert_eq!(
-            s.resume(&ticket, t1),
+            s.reserve(&ticket, t1).map(Reserved::keep),
             Some(Admitted::Seat {
                 ticket: ticket.clone()
             })
         );
         s.release(&ticket, t1);
-        assert_eq!(s.resume(&ticket, t1 + Duration::from_secs(61)), None);
+        assert_eq!(
+            s.reserve(&ticket, t1 + Duration::from_secs(61))
+                .map(Reserved::keep),
+            None
+        );
     }
 
     /// An unverified connection is told to verify and gets the broadcast but no seat and no

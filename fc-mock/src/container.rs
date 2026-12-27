@@ -11,7 +11,12 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 /// Container name used by fcvm's health monitor (hardcoded in health.rs)
-const CONTAINER_NAME: &str = "fcvm-container";
+/// The name of the container, `fcvm-container` as fc-agent names it. Each fc-mock
+/// removes a container of this name before it starts one and when it exits, so two
+/// that run at once are given different names through `FC_MOCK_CONTAINER_NAME`.
+pub fn container_name() -> String {
+    std::env::var("FC_MOCK_CONTAINER_NAME").unwrap_or_else(|_| "fcvm-container".to_string())
+}
 
 /// Network config parsed from kernel boot args.
 struct NetworkConfig {
@@ -99,7 +104,7 @@ pub async fn launch_container(
     let mut podman_args = vec![
         "run".to_string(),
         "--name".to_string(),
-        CONTAINER_NAME.to_string(),
+        container_name(),
         "--rm".to_string(),
         // Share the namespace's network stack (mirrors fc-agent's --network=host)
         "--network".to_string(),
@@ -145,9 +150,10 @@ pub async fn launch_container(
 
     info!(args = ?podman_args, "launching container");
 
-    // Spawn podman with piped stdout/stderr
-    let mut cmd = tokio::process::Command::new("podman");
-    cmd.args(&podman_args)
+    // Spawn podman, under its supervisor, with piped stdout/stderr
+    let mut cmd = tokio::process::Command::new("/proc/self/exe");
+    cmd.args(crate::supervise::command_line(&storage_args, &podman_args))
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -156,6 +162,9 @@ pub async fn launch_container(
 
     let mut child = cmd.spawn().context("spawning podman")?;
 
+    // Held, never written: the supervisor removes the container when this closes.
+    // Taken out of `child`, because `wait` closes the stdin it still holds.
+    let _supervisor_stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
@@ -494,14 +503,11 @@ pub fn in_user_namespace() -> bool {
 
 /// Clean up any existing container with our name.
 pub async fn cleanup_container() {
-    debug!("cleaning up container {}", CONTAINER_NAME);
+    let name = container_name();
+    debug!("cleaning up container {}", name);
     let storage_args = rootless_storage_args();
     let mut args = storage_args;
-    args.extend(
-        ["rm", "-f", "-t", "0", CONTAINER_NAME]
-            .iter()
-            .map(|s| s.to_string()),
-    );
+    args.extend(["rm", "-f", "-t", "0", &name].iter().map(|s| s.to_string()));
 
     let mut cmd = tokio::process::Command::new("podman");
     cmd.args(&args)
@@ -513,7 +519,7 @@ pub async fn cleanup_container() {
     let output = cmd.output().await;
     if let Ok(o) = output {
         if o.status.success() {
-            debug!("removed existing container {}", CONTAINER_NAME);
+            debug!("removed existing container {}", name);
         }
     }
 }
