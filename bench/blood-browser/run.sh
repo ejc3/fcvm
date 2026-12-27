@@ -57,10 +57,10 @@ setup() {
 replay() { # guests resolve every name to 10.0.2.2, the host arms to 127.0.0.1; eight processes share the ports
     local c=(sudo setsid python3 "$ROOT/bench/chromium/corpus_serve.py" --root "$ROOT/bench/chromium/corpus-live" --http-addr 127.0.0.1 --http11 --reuse-port --tls-cert-dir "$WORK/certs") i
     mkdir -p "$WORK/log"
-    "${c[@]}" --dns-addr 127.0.0.1 --answer-ip 10.0.2.2 > "$WORK/log/replay-0.log" 2>&1 < /dev/null &
+    "${c[@]}" --dns-addr 127.0.0.1 --answer-ip 10.0.2.2 > "$WORK/log/replay-0.log" 2>&1 < /dev/null 9>&- &
     for i in $(seq 200); do sudo test -s "$WORK/certs/ca.pem" && break; sleep .1; done
-    "${c[@]}" --dns-addr 127.0.0.2 --answer-ip 127.0.0.1 > "$WORK/log/replay-1.log" 2>&1 < /dev/null &
-    for i in 2 3 4 5 6 7; do "${c[@]}" --dns-addr 127.0.0.2 --dns-port 0 > "$WORK/log/replay-$i.log" 2>&1 < /dev/null & done
+    "${c[@]}" --dns-addr 127.0.0.2 --answer-ip 127.0.0.1 > "$WORK/log/replay-1.log" 2>&1 < /dev/null 9>&- &
+    for i in 2 3 4 5 6 7; do "${c[@]}" --dns-addr 127.0.0.2 --dns-port 0 > "$WORK/log/replay-$i.log" 2>&1 < /dev/null 9>&- & done
     sudo install -m 644 "$WORK/certs/ca.pem" "$WORK/ca.crt"
     for i in $(seq 200); do
         [ "$(curl -s --noproxy '*' --cacert "$WORK/ca.crt" --resolve example.com:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://example.com/)" = 200 ] && return; sleep .1
@@ -91,7 +91,7 @@ snapshot() { # ENGINE CPUS PAGES STACK: the browser started and warm, none of th
 serves=()
 serve() { # ENGINE CPUS PAGES STACK MODE KEY -> pid. One recorded working set per page set.
     local tag="bb-$1-$2-$3-$4" l="$WORK/log/serve-$1-$2-$3-$4-$5-$6.log" i
-    FCVM_UFFD_WORKING_SET_KEY="$6" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$5" --uffd-prefetch on > "$l" 2>&1 < /dev/null & pid=$!
+    FCVM_UFFD_WORKING_SET_KEY="$6" setsid "$FCVM" snapshot serve "$tag" --uffd-mode "$5" --uffd-prefetch on > "$l" 2>&1 < /dev/null 9>&- & pid=$!
     serves+=("$pid"); echo "$pid" >> "$WORK/serves"
     for i in $(seq 600); do grep -q 'Waiting for VMs' "$l" && return; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: no memory server for $tag" >&2; tail -5 "$l" >&2; exit 3
@@ -119,7 +119,7 @@ start() {
     [ "$(cat /proc/sys/vm/nr_hugepages)" = "$POOL_PAGES" ] || { echo "BLOCKED: the kernel gave $(cat /proc/sys/vm/nr_hugepages) of $POOL_PAGES 2 MiB pages" >&2; exit 3; }
     replay; images; rm -f "$WORK"/bb-*.json
     # Namespaces built ahead of time. A clone on the TUN stack takes one; one on pasta builds its own.
-    setsid "$FCVM" netpool serve --slots "${SLOTS:-24}" --rootless-stack tun > "$WORK/log/netpool.log" 2>&1 < /dev/null & echo "$!" >> "$WORK/serves"
+    setsid "$FCVM" netpool serve --slots "${SLOTS:-24}" --rootless-stack tun > "$WORK/log/netpool.log" 2>&1 < /dev/null 9>&- & echo "$!" >> "$WORK/serves"
     local i; for i in $(seq 300); do [ "$("$FCVM" netpool stats 2>/dev/null | jq -r .ready)" = "${SLOTS:-24}" ] && { log started; return; }; sleep .1; done
     echo "BLOCKED: the namespace pool did not fill; see $WORK/log/netpool.log" >&2; exit 3
 }
@@ -144,7 +144,9 @@ stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(sn
     sudo rm -f /usr/local/share/ca-certificates/fcvm-bench-replay.crt; sudo update-ca-certificates >/dev/null 2>&1 || true; }
 
 cmd="${1:-}"; [ $# -gt 0 ] && shift
-for t in jq podman sudo curl git python3; do command -v "$t" >/dev/null || { echo "BLOCKED: '$t' missing" >&2; exit 2; }; done
+for t in jq podman sudo curl git python3 flock; do command -v "$t" >/dev/null || { echo "BLOCKED: '$t' missing" >&2; exit 2; }; done
+# One of these at a time: they share the servers, the snapshots and the files under $WORK. The servers do not hold the lock.
+case "$cmd" in setup|start|tune|run|memory|all) mkdir -p "$WORK"; exec 9> "$WORK/lock"; flock -n 9 || { echo "BLOCKED: another run.sh is using $WORK" >&2; exit 3; };; esac
 case "$cmd" in setup|start|stop) "$cmd";; tune|memory) "$cmd" "$(realpath -m "${1:?OUT}")";; run) measure "$(realpath -m "${1:?OUT}")";;
     report) python3 -I "$HERE/report.py" "${1:?OUT}";;
     all) o="$(realpath -m "${1:?OUT}")"; trap stop EXIT; setup; start; tune "$o"; measure "$o"; memory "$o"; python3 -I "$HERE/report.py" "$o" | tee "$o/report.txt";;

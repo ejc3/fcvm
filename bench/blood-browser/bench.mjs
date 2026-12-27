@@ -6,7 +6,7 @@ import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync
 const { values: opt } = parseArgs({ options: { suite: { type: 'string' }, arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
   warm: { type: 'string', default: '2' }, pictures: { type: 'boolean' }, memory: { type: 'boolean' } } });
 const cfg = JSON.parse(fs.readFileSync(opt.arms)), ARMS = cfg.arms, OUT = opt.out, REPO = cfg.repo;
-cfg.misses = JSON.parse(execFileSync(cfg.fcvm, ['netpool', 'stats'])).misses;
+const pool = () => JSON.parse(execFileSync(cfg.fcvm, ['netpool', 'stats'])), before = pool(); let tuns = 0;
 const { visual } = await import(REPO + '/tests/lab/score.mjs'), { flags, pngOK } = await import(REPO + '/bench/browsers.mjs');
 const now = () => performance.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.mkdirSync(OUT + '/png', { recursive: true });
@@ -28,8 +28,10 @@ if (opt.suite === 'blood') {
 
 class Cdp {
   constructor(ws) { this.ws = ws; this.n = 0; this.waiting = new Map(); this.on = () => {}; ws.onmessage = (m) => { const d = JSON.parse(m.data); if (!d.id) return this.on(d); const w = this.waiting.get(d.id); this.waiting.delete(d.id); d.error ? w.reject(Error(d.error.message)) : w.resolve(d.result); };
-    ws.onclose = () => { for (const w of this.waiting.values()) w.reject(Error('connection closed')); }; }
-  send(method, params = {}) { const id = ++this.n, w = Promise.withResolvers(); this.waiting.set(id, w); this.ws.send(JSON.stringify({ id, method, params })); return w.promise; }
+    ws.onclose = () => { for (const w of this.waiting.values()) w.reject(Error(this.late || 'connection closed')); }; }
+  // A browser that stops answering fails its page: the connection is closed, which rejects every request on it.
+  send(method, params = {}) { const id = ++this.n, w = Promise.withResolvers(), late = setTimeout(() => { this.late = `${method}: no answer in 60 s`; this.ws.close(); }, 60000);
+    this.waiting.set(id, w); this.ws.send(JSON.stringify({ id, method, params })); const got = w.promise.finally(() => clearTimeout(late)); got.catch(() => {}); return got; } // sent together, they fail together, and one is awaited
 }
 // The port's forwarder can accept before the guest runs, and a SYN sent then is only sent again a
 // second later. So start another attempt every few ms and keep the first that answers.
@@ -67,7 +69,7 @@ async function blood(p, url, port) {
 
 let port = cfg.first_port; const ports = () => { port = port >= cfg.first_port + 5000 ? cfg.first_port : port + 1; return port; };
 const targets = new Map();
-function clone(a) { const pt = ports(), t0 = now(), log = fs.openSync(OUT + '/vm.log', 'a');
+function clone(a) { if (a.stack === 'tun') tuns++; const pt = ports(), t0 = now(), log = fs.openSync(OUT + '/vm.log', 'a');
   const proc = spawn(cfg.fcvm, ['snapshot', 'run', '--pid', String(a.serve), '--name', `bb-${process.pid}-${pt}`, '--rootless-stack', a.stack, '--publish', `127.0.0.1:${pt}:9222`], { stdio: ['ignore', log, log], env });
   fs.closeSync(log); return { proc, pt, t0, exit: once(proc, 'exit') }; }
 async function draw(a, p, pt) {
@@ -95,10 +97,11 @@ async function command(argv, p) {
   const f = `${tmp}/s${ports()}.png`, done = Promise.withResolvers(); let err = '';
   const look = () => { try { const b = fs.readFileSync(f); if (pngOK(b, p)) done.resolve(b); } catch { /* not whole yet */ } };
   const watch = fs.watch(tmp, (_, n) => { if (f.endsWith(n)) look(); }), t0 = now();
-  const proc = spawn(argv[0], argv.slice(1).map((x) => x.replace('$OUT', f)), { stdio: ['ignore', 'ignore', 'pipe'], env });
+  const proc = spawn(argv[0], argv.slice(1).map((x) => x.replace('$OUT', f)), { stdio: ['ignore', 'ignore', 'pipe'], env, detached: opt.memory }); // under time(1) the browser is its child
+  const late = setTimeout(() => { try { process.kill(opt.memory ? -proc.pid : proc.pid, 'SIGKILL'); } catch { /* gone */ } }, 90000);
   proc.stderr.on('data', (d) => { err = (err + d).slice(-400); });
   const exit = once(proc, 'exit').then(([code]) => { look(); setTimeout(() => done.reject(Error(`no picture, exit ${code}: ${err}`)), 20); });
-  try { const png = await done.promise, ms = now() - t0; await exit; return { ms, png, rss: +/RSS (\d+)/.exec(err)?.[1] / 1024 || undefined }; } finally { watch.close(); fs.rmSync(f, { force: true }); }
+  try { const png = await done.promise, ms = now() - t0; await exit; return { ms, png, rss: +/RSS (\d+)/.exec(err)?.[1] / 1024 || undefined }; } finally { clearTimeout(late); watch.close(); fs.rmSync(f, { force: true }); }
 }
 const size = (p) => ['--width', String(p.width), '--height', String(p.height), '--scale', '1'];
 const bloodArgs = (p, wait) => [cfg.blood, 'screenshot', ...size(p), '--timeout', '60000', ...(wait ? ['--wait-until', wait] : []), '-o', '$OUT', p.host];
@@ -118,8 +121,8 @@ if (opt.memory) {
   for (const a of ARMS.filter((x) => x.kind !== 'vm')) for (const p of pages) { const x = await run(a, p).catch((e) => ({ error: e.message })); row({ peak: a.name, page: p.id, rss: x.rss, error: x.error }); }
   // Clones held after one page each. The first draws the page the others draw, so what is left to grow with N is each clone's own.
   for (const a of ARMS.filter((x) => x.kind === 'vm')) { const held = [], p = pages.find((x) => x.id.includes('wikipedia')) || pages[0]; await vm(a, p); await sleep(3000); const base = host();
-    for (const n of [1, 2, 4, 8, 16]) { while (held.length < n) { const c = clone(a); held.push(c); await draw(a, p, c.pt); } await sleep(4000); const h = host(); row({ held: a.name, page: p.id, n, mib: h.mib - base.mib, huge: h.huge - base.huge, reserved: h.reserved - base.reserved }); }
-    for (const c of held) { c.proc.kill('SIGTERM'); await c.exit; } await sleep(2000); }
+    try { for (const n of [1, 2, 4, 8, 16]) { while (held.length < n) { const c = clone(a); held.push(c); await draw(a, p, c.pt); } await sleep(4000); const h = host(); row({ held: a.name, page: p.id, n, mib: h.mib - base.mib, huge: h.huge - base.huge, reserved: h.reserved - base.reserved }); }
+    } finally { for (const c of held) { c.proc.kill('SIGTERM'); await c.exit; } } await sleep(2000); }
 } else {
   const ref = {};
   if (opt.pictures) for (const p of pages) { // two references: how much a page differs from itself
@@ -133,7 +136,7 @@ if (opt.memory) {
       if (r === 0 && ref[p.id]) { o.visual = visual(ref[p.id], x.png).visual; fs.writeFileSync(file(p, a.name), x.png); } } catch (e) { o.ok = false; o.error = String(e.message).slice(0, 300); }
     row(o); }
 }
-// Every TUN clone was to run in a namespace of the pool: one refused built its own, which is slower.
-const { grants, misses } = JSON.parse(execFileSync(cfg.fcvm, ['netpool', 'stats'])); row({ netpool: { grants, misses } });
-if (misses > cfg.misses) throw Error(`${misses - cfg.misses} clones found no namespace in the pool`);
+// Every TUN clone was to run in a namespace of the pool: one that got none, refused or not, built its own, which is slower.
+const after = pool(), grants = after.grants - before.grants, misses = after.misses - before.misses; row({ netpool: { clones: tuns, grants, misses } });
+if (grants !== tuns || misses) throw Error(`${tuns} TUN clones, ${grants} namespaces granted by the pool, ${misses} refused`);
 row({ end: 1, load: os.loadavg() }); fs.rmSync(tmp, { recursive: true, force: true }); process.exit(0);

@@ -15,8 +15,9 @@ def table(rs):
     for r in rs:
         if "arm" in r:
             arms[r["arm"]].append(r)
+            page = pages[r["page"]]  # listed even when every arm failed on it
             if r["ok"]:
-                pages[r["page"]][r["arm"]].append(r["ms"])
+                page[r["arm"]].append(r["ms"])
     print(f"{'arm':28}{'n':>6}{'failed':>8}{'median':>9}{'p90':>9}{'ready':>8}{'pages median':>14}")
     for a, x in arms.items():
         ms = sorted(r["ms"] for r in x if r["ok"])

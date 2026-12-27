@@ -77,7 +77,8 @@ The timed settings copy the recorded working set into each clone's own 2 MiB pag
 - The clock starts before the process is spawned (`blood-browser`, `chrome-headless-shell` or `fcvm`) and stops when the harness holds a complete PNG of the
   asked size. Ending the browser or the clone is not timed.
 - Every arm takes the picture at the load event. A VM's snapshot holds a started, warm browser and none of the test pages.
-- `tune` picks fcvm's settings in runs of its own, and both VM arms then use the same ones (`TUNED`): vCPUs, 2 MiB or
+- `tune` compares fcvm's settings in runs of its own. It chooses nothing: `TUNED` holds the ones both VM arms use, its default
+  is the fastest of the recorded comparison, and another machine's is passed in (`TUNED="8 huge copy tun"`). They are vCPUs, 2 MiB or
   4 KiB guest pages, the memory server's mode, and the network stack. Two passes over the pages before each
   measured run record the pages of memory the clones touch, which later clones get up front.
 - Pictures are compared with host Chromium's by Blood Browser's own scorer (`tests/lab/score.mjs`). `reference again` is a second
