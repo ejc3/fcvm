@@ -44,8 +44,8 @@ export interface MockRendersHost {
 export const RENDERS_HOST = "mock-renders-1";
 const SIDES = ["fcvm", "kitesurf"] as const;
 type Side = (typeof SIDES)[number];
-export const TRANSFORMS_BOTH = ["mirror", "flip", "rotate", "scale", "zoom", "skew"];
-export const TRANSFORMS_CHROMIUM_ONLY = ["invert", "tilt", "blur"];
+export const TRANSFORMS_BOTH = ["mirror", "flip", "rotate", "scale", "zoom", "skew", "invert", "blur"];
+export const TRANSFORMS_CHROMIUM_ONLY = ["tilt"];
 const MAX_OVERLAY_CHARS = 40;
 /** What the mock's fcvm renders say of their restore, at most half of the render: a made-up figure. */
 const MOCK_RESTORE_MS = 90;

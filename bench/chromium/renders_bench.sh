@@ -195,7 +195,7 @@ case "$mode" in
     run) start_unit wait "$@" ;;
     start) start_unit no-block "$@" ;;
     teardown-check)
-        stages="${1:-start,cgroups,replays,serve-starting,serve,engines-starting,engines,workers,running,running:TERM}"
+        stages="${1:-start,cgroups,replays,netpool-starting,netpool,serve-starting,serve,engines-starting,engines,workers,running,running:TERM}"
         load_fcvm_paths || exit 2
         count=()
         while IFS= read -r -d '' a; do count+=("$a"); done < <(census_args)
@@ -205,7 +205,7 @@ case "$mode" in
             -- "$0" start
         ;;
     agent-check)
-        stages="${1:-start,cgroups,replays,serve-starting,serve,engines-starting,engines,workers,running,running:TERM}"
+        stages="${1:-start,cgroups,replays,netpool-starting,netpool,serve-starting,serve,engines-starting,engines,workers,running,running:TERM}"
         if [ "${FRONT:-0}" = 1 ] && [ -z "${FRONT_IP:-}" ]; then
             FRONT_IP=$(ip -4 -o route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
             [ -n "$FRONT_IP" ] || { echo "BLOCKED: no private IPv4 address for the front (FRONT_IP)" >&2; exit 2; }

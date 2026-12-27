@@ -23,10 +23,12 @@ pub const SIDE_KITESURF: &str = "kitesurf";
 
 /// The transforms both sides draw alike, by name. The style block behind each name is the
 /// host's (a viewer never sends CSS).
-pub const TRANSFORMS_BOTH: [&str; 6] = ["mirror", "flip", "rotate", "scale", "zoom", "skew"];
+pub const TRANSFORMS_BOTH: [&str; 8] = [
+    "mirror", "flip", "rotate", "scale", "zoom", "skew", "invert", "blur",
+];
 /// The transforms only Chromium draws: the replay puts them into the pages the `fcvm` side
 /// fetches and leaves the other side's pages as they are.
-pub const TRANSFORMS_CHROMIUM_ONLY: [&str; 3] = ["invert", "tilt", "blur"];
+pub const TRANSFORMS_CHROMIUM_ONLY: [&str; 1] = ["tilt"];
 
 /// The most characters an overlay's text holds, after whitespace is collapsed.
 pub const MAX_OVERLAY_CHARS: usize = 40;
@@ -831,7 +833,7 @@ mod tests {
     fn a_chromium_only_transform_is_marked_in_the_order_and_the_view() {
         let cfg = RendersConfig::default();
         let mut r = with_host();
-        r.change("v1", "c1", &Change::Transform("invert".into()), 1_000, &cfg)
+        r.change("v1", "c1", &Change::Transform("tilt".into()), 1_000, &cfg)
             .unwrap();
         assert!(r.order(true).overlay.unwrap().chromium_only);
         assert!(r.view(&cfg).unwrap().overlay.unwrap().chromium_only);

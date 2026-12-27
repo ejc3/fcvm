@@ -73,7 +73,7 @@ class Messages(unittest.TestCase):
 
     def test_the_injected_files(self):
         band = '<div id="fcvm-overlay">agent check</div>'
-        style = "<style>html{filter:invert(1)}</style>"
+        style = "<style>html{transform:perspective(900px) rotateY(20deg);transform-origin:50% 0}</style>"
         self.assertEqual(check.inject_problems(style + band, band), [])
         self.assertEqual(check.inject_problems(band, band), ["the fcvm side's file holds no transform"])
         self.assertEqual(check.inject_problems(style + band, style + band),

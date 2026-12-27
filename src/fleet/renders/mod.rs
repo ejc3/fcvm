@@ -4,7 +4,7 @@
 //!
 //! | cgroup under the unit | holds |
 //! |---|---|
-//! | `renders-fcvm` | the memory server and every clone (`fcvm snapshot run`, Firecracker, pasta, the namespace holder). One pool: nothing below it is pinned or limited |
+//! | `renders-fcvm` | the namespace pool (`fcvm netpool serve`, its namespace holders), the memory server and every clone (`fcvm snapshot run` on the TUN stack, its forwarder inside it, and Firecracker). One pool: nothing below it is pinned or limited |
 //! | `renders-engines` | the Kitesurf engines, one child cgroup each (`e<n>`), for its memory |
 //! | `renders-harness` | `replay-fcvm` and `replay-engines` (each side's replay processes) and `drivers` (the workers that drive the renders, and the VM the snapshot is made from). One pool like the sides: the three are cgroups of their own for their counters, on the whole harness set unless `--replay-cpus` confines the replays |
 //!
@@ -16,9 +16,13 @@
 //! figures and the live wall's come from one piece of code.
 //!
 //! Start, in order: sweep what an earlier module left; start the reaper ([`reap`]); make
-//! the cgroups; start the replays; make the snapshot if it is absent; start the memory
-//! server, the engines and the workers; render. Each stage is written to `--status-file`. Whatever
+//! the cgroups; start the replays; make the snapshot if it is absent; start the namespace
+//! pool and wait until it is full, then the memory server, the engines and the workers;
+//! render. Each stage is written to `--status-file`. Whatever
 //! stage the module ends at, and however it ends, the reaper removes all of it.
+//!
+//! Every clone runs on the TUN stack in a namespace from the pool. A module that ends
+//! itself ends the clones first and the pool after them ([`end_clones_then_pool`]).
 //!
 //! A render in flight is one whose answer is not in hand. A clone's teardown follows its
 //! answer and is outside the render's time, so the fcvm side starts the next clone while
@@ -56,6 +60,7 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::FleetRendersBenchArgs;
 use crate::fleet::cpuset::{self, CpuCgroup, Join, Unit};
 use crate::fleet::now_ms;
+use crate::netpool::proto::Stats;
 
 const FCVM: usize = 0;
 const KITE: usize = 1;
@@ -177,6 +182,117 @@ async fn guarded_start<T>(start: impl std::future::Future<Output = Result<T>>) -
 /// because a clone's teardown outlasts its answer and the next clone starts meanwhile.
 fn fcvm_workers(most: u32) -> u32 {
     most + most / 2 + 2
+}
+
+/// Namespaces the fcvm side's pool keeps for `max_fcvm` renders in flight. Each of the
+/// `fcvm_workers(max_fcvm)` workers has at most one clone at a time, its teardown
+/// included, so at most that many namespaces are lent. The pool resets a namespace after
+/// its lease ends, while the same worker's next clone may already be claiming, so as many
+/// again may be in reset.
+fn netpool_slots(max_fcvm: u32) -> usize {
+    2 * fcvm_workers(max_fcvm) as usize
+}
+
+/// How long the pool may take to build its namespaces.
+const NETPOOL_FILLS_WITHIN: Duration = Duration::from_secs(120);
+
+/// How long the pool may take, once the workers are gone, to see the last lease end.
+const LEASES_END_WITHIN: Duration = Duration::from_secs(10);
+
+/// The fcvm side's namespace pool.
+struct NetPool {
+    child: Child,
+    slots: usize,
+    socket: PathBuf,
+    /// Its counters as last read.
+    stats: Option<Stats>,
+}
+
+fn netpool_command(exe: &Path, slots: usize) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+        .args(["--rootless-stack", "tun"])
+        .env("RUST_LOG", crate::netpool::server::SUPERVISED_LOG)
+        .env(crate::cgroup::PARENT_ENV, "none");
+    cmd
+}
+
+/// The counters of the pool on `socket`, or none when it does not answer.
+async fn netpool_stats(socket: &Path) -> Option<Stats> {
+    crate::netpool::client::stats_at(socket)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Wait until the pool has all `slots` namespaces ready. A pool that exits first, or is
+/// not full within `deadline`, is an error that quotes its log's last lines.
+async fn wait_for_full_netpool<F>(
+    log: &Path,
+    child: &mut Child,
+    slots: usize,
+    deadline: Duration,
+    mut stats: impl FnMut() -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Option<Stats>>,
+{
+    let until = Instant::now() + deadline;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!(
+                "the namespace pool exited ({status}) before it was full: {}",
+                tail(log)
+            );
+        }
+        let ready = stats().await.map_or(0, |s| s.ready);
+        if ready >= slots {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            bail!(
+                "the namespace pool had {ready} of {slots} namespaces ready after {deadline:?}: {}",
+                tail(log)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// End the fcvm side's `workers`, and with them their clones (guardexec), wait until the
+/// pool has no namespace lent, then end the pool. Returns the pool's last counters; none
+/// when it no longer answers.
+async fn end_clones_then_pool<F>(
+    workers: &mut [Worker],
+    pool: &mut Child,
+    deadline: Duration,
+    mut stats: impl FnMut() -> F,
+) -> Option<Stats>
+where
+    F: std::future::Future<Output = Option<Stats>>,
+{
+    for worker in workers {
+        if let Err(e) = worker.child.kill().await {
+            tracing::warn!(target: "renders", "ending a worker: {e}");
+        }
+    }
+    let until = Instant::now() + deadline;
+    let last = loop {
+        let now = stats().await;
+        match now {
+            Some(s) if s.leased > 0 && Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            _ => break now,
+        }
+    };
+    if let Some(leased) = last.map(|s| s.leased).filter(|n| *n > 0) {
+        tracing::warn!(target: "renders", leased, "clones still held namespaces after {deadline:?}");
+    }
+    if let Err(e) = pool.kill().await {
+        tracing::warn!(target: "renders", "ending the namespace pool: {e}");
+    }
+    last
 }
 
 /// The most renders in flight a pool of `total` 2 MiB pages carries with no wait: each of
@@ -824,20 +940,8 @@ struct WorkerSpec {
     staging: Option<PathBuf>,
 }
 
-fn spawn_worker(
-    spec: &WorkerSpec,
-    side: usize,
-    index: usize,
-    join: &Join,
-    tx: &mpsc::UnboundedSender<Event>,
-    again: bool,
-) -> Result<Worker> {
+fn worker_command(spec: &WorkerSpec, side: usize, index: usize) -> std::process::Command {
     let name = SIDES[side];
-    let log = worker_log(
-        &spec.logs,
-        &format!("worker-{name}-{index}.log"),
-        again.then_some(WORKER_LOG_LIMIT),
-    )?;
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(spec.bench.join("renders_worker.py"))
         .args(["--side", name, "--index", &index.to_string()])
@@ -860,11 +964,31 @@ fn spawn_worker(
             .arg("--data-root")
             .arg(data_root)
             .arg("--cgroup-procs")
-            .arg(procs);
+            .arg(procs)
+            // Its clones run on the TUN stack, in the pool's namespaces.
+            .env("FCVM_ROOTLESS_STACK", "tun");
     }
     if let Some(scope) = SCOPE.get() {
         cmd.env(crate::reclaim::SCOPE_ENV, scope);
     }
+    cmd
+}
+
+fn spawn_worker(
+    spec: &WorkerSpec,
+    side: usize,
+    index: usize,
+    join: &Join,
+    tx: &mpsc::UnboundedSender<Event>,
+    again: bool,
+) -> Result<Worker> {
+    let name = SIDES[side];
+    let log = worker_log(
+        &spec.logs,
+        &format!("worker-{name}-{index}.log"),
+        again.then_some(WORKER_LOG_LIMIT),
+    )?;
+    let mut cmd = worker_command(spec, side, index);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     join.confine(&mut cmd);
     let mut child = tokio::process::Command::from(cmd)
@@ -918,6 +1042,9 @@ struct Module {
     pages: Vec<RendersPage>,
     wall: Wall,
     sides: Vec<Side>,
+    /// The fcvm side's namespace pool. Declared after `sides`, so dropping a module ends
+    /// the workers, and so their clones, before the pool.
+    netpool: Option<NetPool>,
     engines: Vec<Engine>,
     engine_spec: Option<EngineSpec>,
     /// A pass over the logs ([`Module::bound_logs`]) is running.
@@ -1396,6 +1523,32 @@ impl Module {
         });
     }
 
+    async fn read_netpool(&mut self) {
+        if let Some(pool) = &mut self.netpool {
+            pool.stats = netpool_stats(&pool.socket).await.or(pool.stats);
+        }
+    }
+
+    /// End the fcvm side's clones and then its pool, keeping the pool's last counters for
+    /// the summary.
+    async fn end_netpool(&mut self) {
+        let Some(pool) = &mut self.netpool else {
+            return;
+        };
+        let socket = pool.socket.clone();
+        let last = end_clones_then_pool(
+            &mut self.sides[FCVM].workers,
+            &mut pool.child,
+            LEASES_END_WITHIN,
+            || netpool_stats(&socket),
+        )
+        .await;
+        pool.stats = last.or(pool.stats);
+        if let Some(stats) = pool.stats {
+            tracing::info!(target: "renders", grants = stats.grants, misses = stats.misses, "the namespace pool");
+        }
+    }
+
     /// Once a second: read each side's counters, let the wall decide the levels, and write
     /// a sample.
     async fn tick(&mut self) {
@@ -1585,6 +1738,15 @@ impl Module {
             "respawns": {SIDES[0]: self.sides[0].respawns, SIDES[1]: self.sides[1].respawns},
             "levels": {SIDES[0]: self.sides[0].level, SIDES[1]: self.sides[1].level},
         });
+        if let Some((slots, stats)) = self
+            .netpool
+            .as_ref()
+            .and_then(|p| Some((p.slots, p.stats?)))
+        {
+            // A miss is a clone that built a namespace of its own.
+            doc["module"]["netpool"] =
+                json!({"slots": slots, "grants": stats.grants, "misses": stats.misses});
+        }
         if self.frames.is_some() {
             doc["module"]["frames_restarts"] = json!(self.frames_restarts.load(Ordering::Relaxed));
         }
@@ -2193,6 +2355,9 @@ async fn run(
             _ = every.tick() => {
                 module.tick().await;
                 ticks += 1;
+                if ticks.is_multiple_of(5) {
+                    module.read_netpool().await;
+                }
                 if ticks.is_multiple_of(5) || module.frames_report_due() {
                     module.write_report("report.json");
                 }
@@ -2204,6 +2369,9 @@ async fn run(
                 }
                 if let Some(Ok(Some(exit))) = serve.as_mut().map(|s| s.try_wait()) {
                     bail!("the memory server exited ({exit}): {}", tail(&logs.join("serve.log")));
+                }
+                if let Some(Ok(Some(exit))) = module.netpool.as_mut().map(|p| p.child.try_wait()) {
+                    bail!("the namespace pool exited ({exit}): {}", tail(&logs.join("netpool.log")));
                 }
                 for (i, replay) in replays.iter_mut().enumerate() {
                     if let Ok(Some(exit)) = replay.try_wait() {
@@ -2222,6 +2390,7 @@ async fn run(
         task.abort();
         let _ = task.await;
     }
+    module.end_netpool().await;
     let ended = ended?;
     tracing::info!(target: "renders", "ending at {ended}");
     module.records.flush();
@@ -2392,6 +2561,8 @@ async fn start(
             .args(["--cpu", &args.vcpus.to_string()])
             .args(["--mem", &args.mem_mib.to_string()])
             .args(["--network", "rootless", "--publish", "9222:9222"])
+            // The clones' stack: from a snapshot of the other one, every restore rewrites a route.
+            .args(["--rootless-stack", "tun"])
             .arg(&args.image)
             .env("RUST_LOG", "fcvm=info")
             // Its VM stays in this cgroup, so it ends with the module like everything else.
@@ -2445,6 +2616,30 @@ async fn start(
         fcvm_setup.insert("pool_pages".into(), pool.to_string());
         fcvm_setup.insert("max_in_flight".into(), max_fcvm.to_string());
     }
+
+    // The namespace pool the clones run in, up and full before any of them starts. It is
+    // in the fcvm side's cgroup, so what its resets cost is counted on that side. Declared
+    // before `sides`, so a start that is dropped ends it after the workers.
+    let mut netpool: Option<NetPool> = None;
+    if want_fcvm {
+        status.set("netpool-starting").await;
+        let slots = netpool_slots(max_fcvm);
+        let socket = crate::netpool::proto::socket_path(&crate::netpool::proto::dir()?);
+        let (log_path, log) = log_file(logs, "netpool.log")?;
+        let mut child = spawn_in(&fcvm_join, netpool_command(exe, slots), log)?;
+        wait_for_full_netpool(&log_path, &mut child, slots, NETPOOL_FILLS_WITHIN, || {
+            netpool_stats(&socket)
+        })
+        .await?;
+        fcvm_setup.insert("network".into(), "tun, pooled namespaces".into());
+        netpool = Some(NetPool {
+            child,
+            slots,
+            socket,
+            stats: None,
+        });
+    }
+    status.set("netpool").await;
 
     // The memory server.
     let mut serve: Option<Child> = None;
@@ -2710,6 +2905,7 @@ async fn start(
         pages,
         wall,
         sides,
+        netpool,
         engines,
         engine_spec,
         bounding: Default::default(),
@@ -3516,7 +3712,7 @@ mod tests {
         assert!(before.sides["fcvm"].renders_per_s > 0.0);
         assert_eq!(before.overlay_seq, None);
 
-        let o = order(true, Some(("<b>hi</b> & 'you'", "invert", 7)));
+        let o = order(true, Some(("<b>hi</b> & 'you'", "tilt", 7)));
         let applied = apply_order(&mut wall, &mut served, &files, Some(&o), 3_000);
         assert_eq!(applied.unwrap(), Applied::Run);
         let fcvm = std::fs::read_to_string(&files[0]).unwrap();
@@ -3528,7 +3724,7 @@ mod tests {
             "{fcvm}"
         );
         assert!(!fcvm.contains("<b>"), "{fcvm}");
-        assert!(fcvm.contains("invert(1)") && !kite.contains("invert(1)"));
+        assert!(fcvm.contains("rotateY(20deg)") && !kite.contains("rotateY(20deg)"));
         assert!(
             kite.contains("fcvm-overlay"),
             "the text goes to both sides: {kite}"
@@ -4289,6 +4485,163 @@ mod tests {
         assert_eq!(
             hugepages("HugePages_Total: 10\nHugePages_Free: 2\nHugePages_Rsvd: 5\n"),
             (10, 0)
+        );
+    }
+
+    /// Twice the workers: a namespace for each worker's clone, and one in reset for each.
+    #[test]
+    fn the_namespace_pool_holds_a_lent_and_a_resetting_one_for_each_worker() {
+        for max in [1, 8, 40] {
+            assert_eq!(netpool_slots(max), 2 * fcvm_workers(max) as usize);
+        }
+        let source = include_str!("mod.rs");
+        let start = &source[source.find("\nasync fn start(\n").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        let at = |text| start.find(text).unwrap_or_else(|| panic!("no {text}"));
+        assert!(at("status.set(\"replays\")") < at("netpool_command(exe, slots)"));
+        assert!(at("spawn_in(&fcvm_join, netpool_command") < at("wait_for_full_netpool("));
+        assert!(at("wait_for_full_netpool(") < at("status.set(\"serve-starting\")"));
+        assert!(at("\"tun, pooled namespaces\"") < at("wall.setup(side, values)"));
+        // The snapshot is made on the clones' stack: a clone of one made on pasta rewrites its
+        // route to the gateway at every restore, 115 ms in the guest before its port answers.
+        let golden = &start[at("[\"podman\", \"prepare\"")..at("making the snapshot ended")];
+        assert!(golden.contains(".args([\"--rootless-stack\", \"tun\"])"));
+    }
+
+    fn env_of(cmd: &std::process::Command, name: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| Some(value?.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_pool_serves_the_tun_stack_and_stays_in_the_cgroup_it_is_put_in() {
+        let cmd = netpool_command(Path::new("fcvm"), 28);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args.join(" "),
+            "netpool serve --slots 28 --rootless-stack tun"
+        );
+        assert_eq!(
+            env_of(&cmd, crate::cgroup::PARENT_ENV).as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn the_fcvm_sides_workers_start_clones_on_the_tun_stack() {
+        let mut spec = WorkerSpec {
+            bench: "bench".into(),
+            logs: "logs".into(),
+            timeout_s: 1,
+            viewport: String::new(),
+            fcvm: Some(("fcvm".into(), 1, "data".into(), "procs".into())),
+            run_id: "r".into(),
+            staging: None,
+        };
+        let cmd = worker_command(&spec, FCVM, 0);
+        assert_eq!(env_of(&cmd, "FCVM_ROOTLESS_STACK").as_deref(), Some("tun"));
+        spec.fcvm = None;
+        let cmd = worker_command(&spec, KITE, 0);
+        assert_eq!(env_of(&cmd, "FCVM_ROOTLESS_STACK"), None);
+    }
+
+    fn sleeper() -> Child {
+        tokio::process::Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    fn pool_stats(ready: usize, leased: usize) -> Option<Stats> {
+        Some(Stats {
+            ready,
+            leased,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn the_start_waits_for_a_full_pool_and_quotes_the_log_of_one_that_is_not() {
+        let hang_guard = Duration::from_secs(120);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("netpool.log");
+        std::fs::write(&log, "building a namespace failed\n").unwrap();
+
+        let mut child = sleeper();
+        let mut answers = [None, pool_stats(1, 0), pool_stats(3, 0)].into_iter();
+        wait_for_full_netpool(&log, &mut child, 3, hang_guard, || {
+            std::future::ready(answers.next().expect("asked again after it was full"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(answers.len(), 0, "full only at the third answer");
+
+        let error = wait_for_full_netpool(&log, &mut child, 3, Duration::ZERO, || {
+            std::future::ready(pool_stats(2, 0))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("2 of 3"), "{error}");
+        assert!(error.contains("building a namespace failed"), "{error}");
+
+        child.kill().await.unwrap();
+        let error = wait_for_full_netpool(&log, &mut child, 3, hang_guard, || {
+            std::future::ready(pool_stats(3, 0))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("exited"), "{error}");
+        assert!(error.contains("building a namespace failed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_clones_end_before_the_pool() {
+        let worker = Worker {
+            child: sleeper(),
+            stdin: None,
+            ready: true,
+            job: None,
+            started: Instant::now(),
+            respawn_at: None,
+        };
+        let worker_pid = crate::utils::ChildPidfd::for_child(&worker.child).unwrap();
+        let mut pool = sleeper();
+        let pool_pid = crate::utils::ChildPidfd::for_child(&pool).unwrap();
+        let mut asked = 0;
+        let last = end_clones_then_pool(&mut [worker], &mut pool, Duration::from_secs(120), || {
+            assert!(worker_pid.has_exited(), "asked before the workers ended");
+            assert!(!pool_pid.has_exited(), "the pool ended with a lease out");
+            asked += 1;
+            std::future::ready(pool_stats(0, usize::from(asked < 3)))
+        })
+        .await;
+        assert_eq!(asked, 3, "waited for the last lease");
+        assert_eq!(last.map(|s| s.leased), Some(0));
+        assert!(pool_pid.has_exited());
+    }
+
+    /// The pool is ended with the module on every way out of `run`, and its death ends the
+    /// module as the memory server's does.
+    #[test]
+    fn the_pool_is_watched_and_ended_before_the_reaper_is_let_go() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let run = &source[source.find("\nasync fn run(\n").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let at = |text| run.find(text).unwrap_or_else(|| panic!("no {text}"));
+        assert!(
+            at("module.netpool.as_mut().map(|p| p.child.try_wait())") < at("let ended = ended?;")
+        );
+        assert!(at("module.end_netpool().await;") < at("let ended = ended?;"));
+        assert!(at("module.end_netpool().await;") < at("module.write_report(\"summary.json\");"));
+        let module = &source[source.find("\nstruct Module {").unwrap()..];
+        let module = &module[..module.find("\n}\n").unwrap()];
+        assert!(
+            module.find("    sides: Vec<Side>,").unwrap() < module.find("    netpool:").unwrap()
         );
     }
 

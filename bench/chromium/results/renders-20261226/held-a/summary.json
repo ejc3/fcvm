@@ -1,0 +1,365 @@
+{
+  "at": 1798320883275,
+  "harness": {
+    "cpu_pressure": 0.059748841705276494,
+    "replay_ms": {
+      "fcvm": 0.56502,
+      "kitesurf": 11.154895
+    }
+  },
+  "module": {
+    "engine_restarts": 0,
+    "fixed_levels": [
+      15,
+      37
+    ],
+    "kernel": "7.3.8-fcvm-43c13c1cb444",
+    "levels": {
+      "fcvm": 15,
+      "kitesurf": 37
+    },
+    "netpool": {
+      "grants": 8536,
+      "misses": 0,
+      "slots": 124
+    },
+    "pool_waits": 0,
+    "recycle_ms_median": 1257.17163,
+    "recycles": 27,
+    "respawns": {
+      "fcvm": 0,
+      "kitesurf": 0
+    }
+  },
+  "sides": {
+    "fcvm": {
+      "cpu_ms_per_render": 1426.0196031073447,
+      "cpus_busy": 33.652940868637714,
+      "done": 8521,
+      "failed": 0,
+      "render_ms": 631.0261552856998,
+      "renders_per_s": 23.533333333333335,
+      "search": {
+        "in_flight": 15,
+        "phase": "holding"
+      },
+      "setup": {
+        "kernel": "7.3.8-fcvm-43c13c1cb444",
+        "max_in_flight": "40",
+        "memory_mib": "1024",
+        "network": "tun, pooled namespaces",
+        "page_size": "2 MiB",
+        "pool_pages": "34000",
+        "uffd_mode": "minor",
+        "vcpus": "4",
+        "viewport": "1280x720"
+      },
+      "since": 1798320523171
+    },
+    "kitesurf": {
+      "cpu_ms_per_render": 1590.052546684709,
+      "cpus_busy": 39.16698883370554,
+      "done": 8922,
+      "engines": 48,
+      "failed": 0,
+      "recycles": 27,
+      "render_ms": 1472.9600321785715,
+      "renders_per_s": 24.566666666666666,
+      "search": {
+        "in_flight": 37,
+        "phase": "holding"
+      },
+      "setup": {
+        "bundle_sha256": "f467dcfe671d098136e43a95ba4921706f501145e261db74858c2051d3b5a606",
+        "engine_start_ms_median": "771",
+        "engines": "48",
+        "kernel": "7.3.8-fcvm-43c13c1cb444",
+        "recycle_mib": "4096",
+        "viewport": "1280x720"
+      },
+      "since": 1798320523171
+    }
+  },
+  "tiles": [
+    {
+      "done": 610,
+      "failed": 0,
+      "last_at": 1798320883033,
+      "last_ms": 254.08233000007385,
+      "page": "example.com",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 610,
+      "failed": 0,
+      "last_at": 1798320883082,
+      "last_ms": 263.03029199971206,
+      "page": "news.ycombinator.com",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882704,
+      "last_ms": 461.18111299983866,
+      "page": "developers.cloudflare.com",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882653,
+      "last_ms": 408.5055549999197,
+      "page": "blog.cloudflare.com",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882775,
+      "last_ms": 415.0617079999392,
+      "page": "en.wikipedia.org",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882816,
+      "last_ms": 417.88098799997897,
+      "page": "developer.mozilla.org-en-us",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 605,
+      "failed": 0,
+      "last_at": 1798320882927,
+      "last_ms": 2906.5549900001315,
+      "page": "www.elmundo.es",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 607,
+      "failed": 0,
+      "last_at": 1798320882590,
+      "last_ms": 1361.7089760000454,
+      "page": "www.rtp.pt-noticias",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 608,
+      "failed": 0,
+      "last_at": 1798320882681,
+      "last_ms": 797.6813330001278,
+      "page": "www.theguardian.com-international",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882859,
+      "last_ms": 335.7587099999364,
+      "page": "todomvc.com-examples-javascript-es6-dist",
+      "renders_per_s": 1.6666666666666667,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882907,
+      "last_ms": 314.6200679998401,
+      "page": "todomvc.com-examples-react-dist-index.html",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882950,
+      "last_ms": 293.8237090002076,
+      "page": "todomvc.com-examples-vue-dist",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320883031,
+      "last_ms": 347.665601999779,
+      "page": "todomvc.com-examples-angular-dist-browser",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 609,
+      "failed": 0,
+      "last_at": 1798320882960,
+      "last_ms": 253.4309170000597,
+      "page": "todomvc.com-examples-preact-dist",
+      "renders_per_s": 1.7,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 640,
+      "failed": 0,
+      "last_at": 1798320883129,
+      "last_ms": 377.225484,
+      "page": "example.com",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320882630,
+      "last_ms": 400.581308,
+      "page": "news.ycombinator.com",
+      "renders_per_s": 1.7333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883061,
+      "last_ms": 798.440361,
+      "page": "developers.cloudflare.com",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883075,
+      "last_ms": 803.663618,
+      "page": "blog.cloudflare.com",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 637,
+      "failed": 0,
+      "last_at": 1798320882605,
+      "last_ms": 1230.959268,
+      "page": "en.wikipedia.org",
+      "renders_per_s": 1.7333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 638,
+      "failed": 0,
+      "last_at": 1798320882865,
+      "last_ms": 807.778551,
+      "page": "developer.mozilla.org-en-us",
+      "renders_per_s": 1.7333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 626,
+      "failed": 0,
+      "last_at": 1798320882229,
+      "last_ms": 7086.709199,
+      "page": "www.elmundo.es",
+      "renders_per_s": 1.7,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 633,
+      "failed": 0,
+      "last_at": 1798320883126,
+      "last_ms": 4110.442973,
+      "page": "www.rtp.pt-noticias",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 636,
+      "failed": 0,
+      "last_at": 1798320882917,
+      "last_ms": 2073.069906,
+      "page": "www.theguardian.com-international",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883055,
+      "last_ms": 449.199388,
+      "page": "todomvc.com-examples-javascript-es6-dist",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883149,
+      "last_ms": 542.098759,
+      "page": "todomvc.com-examples-react-dist-index.html",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883100,
+      "last_ms": 485.878796,
+      "page": "todomvc.com-examples-vue-dist",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883155,
+      "last_ms": 524.362456,
+      "page": "todomvc.com-examples-angular-dist-browser",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 639,
+      "failed": 0,
+      "last_at": 1798320883068,
+      "last_ms": 416.05346,
+      "page": "todomvc.com-examples-preact-dist",
+      "renders_per_s": 1.7666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    }
+  ]
+}

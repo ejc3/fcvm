@@ -2,7 +2,7 @@
 """Kill pages mode's module at each stage and count what it left.
 
     renders_teardown_check.py --unit NAME --status FILE --teardown FILE --run-dir DIR \\
-        --stages cgroups,replays,serve,engines,workers,running,running:TERM \\
+        --stages cgroups,replays,netpool,serve,engines,workers,running,running:TERM \\
         [--port ADDR:PORT ...] [--snapshot-tag TAG] -- COMMAND...
 
 COMMAND starts the module (`fcvm fleet renders-bench`) as the systemd unit NAME and
@@ -40,7 +40,7 @@ import time
 
 PROGRAMS = (
     r"corpus_serve\.py", r"renders_worker\.py", r"guardexec\.py", r"wpt-engine\.mjs",
-    r"(^|/)workerd( |$)", r"(^|/)firecracker( |$)", r"fcvm snapshot (run|serve)",
+    r"(^|/)workerd( |$)", r"(^|/)firecracker( |$)", r"fcvm snapshot (run|serve)", r"fcvm netpool serve",
     r"(^|/)pasta( |$)", r"fleet renders-(bench|reap|frames)",
 )
 
