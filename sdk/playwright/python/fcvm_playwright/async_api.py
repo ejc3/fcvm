@@ -10,13 +10,17 @@ from ._vm import Vm, refuse
 
 def _in_vm(browser_type, vms):
     async def launch(**options):
-        vm = await asyncio.to_thread(Vm, browser_type.name, options)
+        vm = Vm(browser_type.name, options)
+        vms.add(vm)
         try:
+            await asyncio.to_thread(vm.wait)
             browser = await browser_type.connect(vm.endpoint, **vm.connect)
         except BaseException:
+            # A cancelled launch leaves its thread in `wait`, which this ends.
+            vm.end()
+            vms.discard(vm)
             await asyncio.to_thread(vm.stop)
             raise
-        vms.add(vm)
         browser.on("disconnected", lambda _: vm.end())
         close = browser.close
 

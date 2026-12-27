@@ -40,7 +40,14 @@ class Vm:
         # Not an argument, which every user of this host can read.
         self._process.stdin.write(json.dumps(ask).encode() + b"\n")
         self._process.stdin.flush()
-        said = self._process.stdout.readline()
+
+    def wait(self):
+        """Waits for the browser. A VM that is ended meanwhile raises here."""
+        try:
+            said = self._process.stdout.readline()
+        except BaseException:
+            self.end()
+            raise
         answer = json.loads(said) if said else {"error": "the process that starts the VM ended"}
         if "error" in answer:
             self.stop()
@@ -62,7 +69,9 @@ class Vm:
 
 def prepare(browser="chromium", **options):
     """Make the snapshot that `launch` with the same options restores, also if there is one."""
-    Vm(browser, options, prepare=True).stop()
+    vm = Vm(browser, options, prepare=True)
+    vm.wait()
+    vm.stop()
 
 
 def refuse(name):

@@ -4,10 +4,12 @@ import asyncio
 import http.server
 import json
 import os
+import pathlib
 import signal
 import subprocess
 import sys
 import threading
+import uuid
 
 import pytest
 
@@ -139,3 +141,26 @@ def test_options_are_not_among_the_arguments():
             except (FileNotFoundError, ProcessLookupError):
                 pass
         browser.close()
+
+
+def test_a_launch_that_is_cancelled_leaves_no_vm():
+    # Options no snapshot has, so that the launch is still making one when it is cancelled.
+    option = f"--example={uuid.uuid4()}"
+
+    async def run():
+        before = await asyncio.to_thread(vms)
+        async with async_playwright() as p:
+            launch = asyncio.create_task(p.chromium.launch(args=[option]))
+            async with asyncio.timeout(120):
+                while not (mine := {name for name in await asyncio.to_thread(vms) - before if "-prepare-" in name}):
+                    assert not launch.done(), launch
+            launch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await launch
+            return mine
+
+    (name,) = asyncio.run(run())
+    gone({name}, timeout=120)
+    cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
+    made = cache / "fcvm-playwright" / f"{name.split('-prepare-')[0]}.json"
+    assert not made.exists(), "the VM ran on until its snapshot was made"

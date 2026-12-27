@@ -6,7 +6,6 @@ const { split } = require('./options');
 const { renew, restore } = require('./vm');
 
 let vm;
-let ended = false;
 async function hold(line) {
   const { version, browser, options, prepare } = JSON.parse(line);
   const { wanted, localhost, connect } = split(version, browser, options);
@@ -15,7 +14,6 @@ async function hold(line) {
     return console.log('{}');
   }
   vm = await restore(wanted, { localhost, timeout: connect.timeout || 0x7fffffff });
-  if (ended) return vm.stop();
   console.log(JSON.stringify({ endpoint: vm.endpoint, connect }));
 }
 
@@ -26,6 +24,7 @@ readline.createInterface({ input: process.stdin })
     process.stdin.destroy();
   }))
   .on('close', () => {
-    ended = true;
-    vm?.stop();
+    if (vm) return vm.stop();
+    // What it started ends with it.
+    process.exit(1);
   });

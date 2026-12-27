@@ -9,12 +9,14 @@ from ._vm import Vm, refuse
 def _in_vm(browser_type, vms):
     def launch(**options):
         vm = Vm(browser_type.name, options)
+        vms.add(vm)
         try:
+            vm.wait()
             browser = browser_type.connect(vm.endpoint, **vm.connect)
         except BaseException:
+            vms.discard(vm)
             vm.stop()
             raise
-        vms.add(vm)
         browser.on("disconnected", lambda _: vm.end())
         close = browser.close
 
