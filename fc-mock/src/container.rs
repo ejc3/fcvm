@@ -145,17 +145,27 @@ pub async fn launch_container(
 
     info!(args = ?podman_args, "launching container");
 
-    // Spawn podman with piped stdout/stderr
-    let mut cmd = tokio::process::Command::new("podman");
-    cmd.args(&podman_args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    // Spawn podman, under its supervisor, with piped stdout/stderr
+    let cidfile = std::path::PathBuf::from(format!("/tmp/fc-mock-{}.cid", std::process::id()));
+    podman_args.insert(1, format!("--cidfile={}", cidfile.display()));
+    let mut cmd = tokio::process::Command::new("/proc/self/exe");
+    cmd.args(crate::supervise::command_line(
+        &cidfile,
+        &storage_args,
+        &podman_args,
+    ))
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
 
     // In user namespaces, HOME and XDG_RUNTIME_DIR may be inaccessible.
     apply_user_ns_env(&mut cmd);
 
     let mut child = cmd.spawn().context("spawning podman")?;
 
+    // Held, never written: the supervisor removes the container when this closes.
+    // Taken out of `child`, because `wait` closes the stdin it still holds.
+    let _supervisor_stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 

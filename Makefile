@@ -969,7 +969,7 @@ test-fc-mock: show-notes check-disk build build-fc-mock setup-fcvm _test-fc-mock
 # fc-mock in container (subset — networking tests excluded)
 # Rootless podman containers can't create nested user namespaces or TAP devices,
 # so only fc-mock unit tests run here. Full fc-mock tests run on bare metal (test-fc-mock).
-FC_MOCK_CONTAINER_FILTER := package(fcvm) & (test(/fc_mock/) | test(/state_manager/) | test(/health_monitor/) | test(/no_sudo/)) & not test(=test_fc_mock_sanity) & not test(=test_fc_mock_container_launch)
+FC_MOCK_CONTAINER_FILTER := package(fcvm) & (test(/fc_mock/) | test(/state_manager/) | test(/health_monitor/) | test(/no_sudo/)) & not test(=test_fc_mock_sanity) & not test(=test_fc_mock_container_launch) & not test(/fc_mock_leftover/)
 container-test-fc-mock: check-disk container-build setup-btrfs
 	@echo "==> Running fc-mock tests in container (unit tests only)..."
 	$(CONTAINER_RUN) $(CONTAINER_TAG) bash -c 'make build build-fc-mock && exec make _test-container-fc-mock "$$@"' -- \
