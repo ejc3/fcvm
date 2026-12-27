@@ -1677,7 +1677,7 @@ async fn fetch_plan() -> Result<Plan> {
 │ Guest (fc-agent)                                          │           │
 │  ┌──────────────────┐     ┌──────────────┐     ┌──────────▼─────────┐ │
 │  │ exec_proto       │────►│ PTY (-t) or  │────►│ Command, or the    │ │
-│  │ frames           │◄────│ three pipes  │◄────│ `podman exec` client│ │
+│  │ frames           │◄────│ three pipes  │◄────│ container runtime  │ │
 │  └──────────────────┘     └──────────────┘     └────────────────────┘ │
 └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -1691,7 +1691,7 @@ async fn fetch_plan() -> Result<Plan> {
 | `-it` | Both | Interactive shell with full terminal support |
 | neither | Plain exec | Pipes for stdout and stderr, `/dev/null` on stdin |
 | `-e`, `--env-file` | Environment | Resolved on the host into `KEY=VALUE`, files first so `-e` wins |
-| `-w`, `-u` | Directory, user | `podman exec` applies them in a container; fc-agent applies them to a guest command |
+| `-w`, `-u` | Directory, user | In a container crun applies the directory and `podman exec` the user; fc-agent applies both to a guest command |
 | `--privileged` | Extended capabilities | Container only; a `--vm` command is already the guest's root |
 | `-d` | Detach | Returns one identifier line and exit 0; the command keeps running. With `-t` it has a terminal of its own and no `TERM`, as under podman |
 
@@ -1733,7 +1733,8 @@ Frames carry raw bytes, so output is exact: no line splitting, no UTF-8 requirem
 One async session per connection:
 
 - Without `-t` the command gets three pipes and its own process group. With `-t` it gets a PTY as controlling terminal in a new session.
-- For a container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
+- A plain container exec (no `-t`, `-d`, `-u` or `--privileged`) is `crun exec`, the last step of `podman exec`, without podman's client, database and monitor process around it: in a 2 vCPU guest `podman exec` of `echo` took 93 ms and `crun exec` 3 ms. fc-agent gives crun the process podman would make for the session (`exec_process` in `fc-agent/src/snapshot_network.rs`, which the restore hook and health checks use too), with `-w` and `-e` applied. podman still runs the command when the container belongs to a guest user, when the guest holds more than one container, and when crun could not start it: nothing has run then, and the error text and exit code are podman's. Such an exec leaves no exec session or event in podman.
+- For any other container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
 - The session ends when the command exits. Whatever it wrote is forwarded first: a pipe is drained of the bytes it held at exit, and a PTY is read until it hangs up, for at most a second. A background process that inherited the output does not hold the session open, and what it writes afterwards is dropped.
 - Frames from the host are read by one task and applied by another. A command that does not read its stdin blocks only the applier. The reader never stops, because the window bounds what the host may send, so it notices the host hanging up at once.
 - STDIN_EOF closes the command's stdin. A PTY has no half-close, so with `-t` it does nothing and Ctrl-D is the way to end input.
@@ -1741,11 +1742,12 @@ One async session per connection:
 
 ### Differences from `podman exec`
 
-- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec the group is the guest's `podman exec` client; the process inside the container outlives it, exactly as it does under podman. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
+- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec under podman the group is the guest's `podman exec` client; the process inside the container outlives it and conmon reads what it writes. A container exec without podman is left running, and fc-agent reads and drops what it writes, so the command outlives its client the same way; only an fc-agent that restarts closes its output. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
 - **Shell auto-detection.** `fcvm exec -- bash` on a terminal behaves as `-it`. `podman exec` requires the flags.
 - **`-t` implies `--quiet`.** fcvm's own log shares stderr with the command, so a terminal session suppresses it.
 - **`-d` on a guest command prints its pid.** podman prints an exec session id. Both print one line and exit 0.
 - **Old agents are refused.** The handshake token names the protocol version. A VM started, or a snapshot taken, by an fcvm from before the framed protocol is refused before GO, with a message that says to restart or re-create it. Nothing runs. The `podman run -it` console has no handshake. The stdin window is the first frame of every session that forwards stdin, so there the host reports an older fc-agent when output arrives before one.
+- **No detach keys in piped input.** Without a terminal, `podman exec -i` ends the session with exit 0 at a Ctrl-P Ctrl-Q that arrives a byte at a time and drops the rest of the input. fcvm passes the bytes on.
 - **Not offered:** `--detach-keys` (a session ends with its command), `--preserve-fd`, `--preserve-fds`, `--cidfile`, `--latest`, `--no-session`.
 
 ### Limitations

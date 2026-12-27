@@ -290,14 +290,9 @@ pub async fn run(check: HealthCheck) {
     }
 }
 
-/// The container the checks run in, and the file crun writes a check's pid to: in the
-/// directory the id file is in, which the user crun runs as can write. The file is there
-/// only while a check runs, or when the agent died in one.
-async fn container() -> Result<(
-    &'static crate::container::ContainerRuntime,
-    String,
-    std::path::PathBuf,
-)> {
+/// The container this agent launched: where its runtime keeps it, and its id.
+pub(crate) async fn container_id() -> Result<(&'static crate::container::ContainerRuntime, String)>
+{
     let runtime = crate::container::container_runtime().context("no container was launched")?;
     let id = match crate::container::captured_container_id() {
         Some(id) => id.to_string(),
@@ -312,6 +307,18 @@ async fn container() -> Result<(
         crate::container::is_container_id(&id),
         "{id:?} is not a container id"
     );
+    Ok((runtime, id))
+}
+
+/// The container the checks run in, and the file crun writes a check's pid to: in the
+/// directory the id file is in, which the user crun runs as can write. The file is there
+/// only while a check runs, or when the agent died in one.
+async fn container() -> Result<(
+    &'static crate::container::ContainerRuntime,
+    String,
+    std::path::PathBuf,
+)> {
+    let (runtime, id) = container_id().await?;
     let pid_file = runtime.id_file.with_file_name("fcvm-healthcheck.pid");
     Ok((runtime, id, pid_file))
 }
