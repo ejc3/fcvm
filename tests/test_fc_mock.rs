@@ -35,9 +35,19 @@ fn find_fc_mock_binary() -> Option<PathBuf> {
 }
 
 /// fc-mock serving `socket_path`, killed by the kernel if this test process dies.
-fn fc_mock_command(fc_mock: &std::path::Path, socket_path: &str) -> tokio::process::Command {
+/// A container name of its own for each fc-mock, so that tests can run at once.
+fn container_name() -> String {
+    common::unique_names("fc-mock-ctr").0
+}
+
+fn fc_mock_command(
+    fc_mock: &std::path::Path,
+    socket_path: &str,
+    container: &str,
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(fc_mock);
     cmd.args(["--api-sock", socket_path])
+        .env("FC_MOCK_CONTAINER_NAME", container)
         .stdout(std::process::Stdio::null());
     common::set_test_pdeathsig(&mut cmd);
     cmd
@@ -110,7 +120,7 @@ async fn test_fc_mock_api_accepts_all_endpoints() -> Result<()> {
     let socket_path = format!("/tmp/fc-mock-api-test-{}.sock", std::process::id());
 
     // Start fc-mock
-    let mut child = fc_mock_command(&fc_mock, &socket_path)
+    let mut child = fc_mock_command(&fc_mock, &socket_path, &container_name())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("spawning fc-mock")?;
@@ -293,7 +303,7 @@ async fn test_fc_mock_exec_connect_protocol() -> Result<()> {
         tokio::net::UnixListener::bind(&status_socket).context("binding status listener")?;
 
     // Start fc-mock
-    let mut child = fc_mock_command(&fc_mock, &socket_path)
+    let mut child = fc_mock_command(&fc_mock, &socket_path, &container_name())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("spawning fc-mock")?;
@@ -600,6 +610,8 @@ const SAYS_UP: &str = "echo up; exec sleep 300";
 
 /// An fc-mock that was told to start a container, and the sockets it reports on.
 struct Launched {
+    /// The container's name, this fc-mock's alone.
+    name: String,
     fc_mock: tokio::process::Child,
     pid: u32,
     _status: tokio::io::BufReader<tokio::net::UnixStream>,
@@ -623,7 +635,8 @@ async fn launch_container(
     let status = tokio::net::UnixListener::bind(format!("{vsock}_4999"))?;
     let output = tokio::net::UnixListener::bind(format!("{vsock}_4997"))?;
 
-    let mut command = fc_mock_command(fc_mock, &api);
+    let name = container_name();
+    let mut command = fc_mock_command(fc_mock, &api, &name);
     if let Some(first) = path_first {
         let rest = std::env::var("PATH").context("reading PATH")?;
         command.env("PATH", format!("{}:{rest}", first.display()));
@@ -667,6 +680,7 @@ async fn launch_container(
     assert_eq!(line.trim(), "ready");
 
     Ok(Launched {
+        name,
         fc_mock: child,
         pid,
         _status: status,
@@ -694,7 +708,7 @@ async fn running_container(launched: &Launched, guard: &HangGuard) -> Result<(St
             "--format",
             "{{.Id}} {{.State.Pid}} {{.State.ConmonPid}}",
         ])
-        .arg("fcvm-container")
+        .arg(&launched.name)
         .output()
         .await?;
     let text = String::from_utf8(output.stdout)?;
@@ -862,7 +876,7 @@ async fn test_fc_mock_leftover_stop_before_the_container_exists() -> Result<()> 
         .await
         .context("waiting for 'podman run' to reach the gate")??;
 
-    assert_all_end(watches, "fcvm-container", &guard).await
+    assert_all_end(watches, &launched.name, &guard).await
 }
 
 /// A test recipe holds a lock on the build directory through a descriptor that
@@ -904,6 +918,118 @@ async fn test_fc_mock_leftover_container_gets_no_inherited_descriptor() -> Resul
         (false, false),
         "(conmon, container) hold the lock"
     );
+    Ok(())
+}
+
+/// Each fc-mock removes the container of its name, so a second one must not take
+/// the first one's.
+#[tokio::test]
+async fn test_fc_mock_leftover_second_fc_mock_keeps_the_first_container() -> Result<()> {
+    let Some(fc_mock) = find_fc_mock_binary() else {
+        println!("SKIP: fc-mock binary not found");
+        return Ok(());
+    };
+    let guard = HangGuard::start();
+    let first = launch_container(&fc_mock, None, SAYS_UP, &guard).await?;
+    let (id, _, _) = running_container(&first, &guard).await?;
+    let second = launch_container(&fc_mock, None, SAYS_UP, &guard).await?;
+    running_container(&second, &guard).await?;
+
+    let exists = tokio::process::Command::new("podman")
+        .args(["container", "exists", &id])
+        .status()
+        .await?;
+    assert_eq!(exists.code(), Some(0), "the first container was removed");
+    for mut launched in [first, second] {
+        let watches = watch(&descendants(launched.pid))?;
+        launched.fc_mock.kill().await?;
+        assert_all_end(watches, &launched.name, &guard).await?;
+    }
+    Ok(())
+}
+
+/// A `podman` whose `run` records its cidfile, names a container there and stays,
+/// and whose other commands, `rm` among them, fail.
+fn podman_that_cannot_remove(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let podman = dir.join("podman");
+    let record = dir.join("cidfile");
+    std::fs::write(
+        &podman,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = run ] || exit 125\n\
+             for arg; do case $arg in --cidfile=*) file=${{arg#*=}};; esac; done\n\
+             echo no-such-id >\"$file\"\n\
+             echo \"$file\" >'{0}.part' && mv '{0}.part' '{0}'\nexec sleep 300\n",
+            record.display()
+        ),
+    )?;
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// The cidfile the `podman` above was given.
+async fn recorded_cidfile(dir: &std::path::Path, guard: &HangGuard) -> Result<std::path::PathBuf> {
+    tokio::time::timeout(guard.left(), async {
+        loop {
+            if let Ok(path) = std::fs::read_to_string(dir.join("cidfile")) {
+                return std::path::PathBuf::from(path.trim_end());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("waiting for 'podman run'")
+}
+
+/// fc-mock passes the id in the cidfile to `podman rm`, so only its own user may
+/// write where that file is.
+#[tokio::test]
+async fn test_fc_mock_leftover_cidfile_is_in_a_private_directory() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(fc_mock) = find_fc_mock_binary() else {
+        println!("SKIP: fc-mock binary not found");
+        return Ok(());
+    };
+    let guard = HangGuard::start();
+    let shim = tempfile::tempdir()?;
+    podman_that_cannot_remove(shim.path())?;
+    let mut launched =
+        launch_container(&fc_mock, Some(shim.path()), "exec sleep 300", &guard).await?;
+    let cidfile = recorded_cidfile(shim.path(), &guard).await?;
+    let parent = cidfile.parent().context("cidfile has no directory")?;
+    let mode = std::fs::metadata(parent)?.permissions().mode() & 0o7777;
+    launched.fc_mock.kill().await?;
+    assert_eq!(mode, 0o700, "{} is open to others", parent.display());
+    Ok(())
+}
+
+/// A `podman rm` that fails must not leave the supervisor and `podman run`
+/// behind: the grace given to a `podman run` with no fc-mock ends them.
+#[tokio::test]
+async fn test_fc_mock_leftover_failing_removal_still_ends() -> Result<()> {
+    let Some(fc_mock) = find_fc_mock_binary() else {
+        println!("SKIP: fc-mock binary not found");
+        return Ok(());
+    };
+    let guard = HangGuard::start();
+    let shim = tempfile::tempdir()?;
+    podman_that_cannot_remove(shim.path())?;
+    let mut launched =
+        launch_container(&fc_mock, Some(shim.path()), "exec sleep 300", &guard).await?;
+    let cidfile = recorded_cidfile(shim.path(), &guard).await?;
+    let watches = watch(&descendants(launched.pid))?;
+    launched.fc_mock.kill().await?;
+    for mut process in watches {
+        let pid = process.pid();
+        tokio::time::timeout(guard.left(), process.exited())
+            .await
+            .with_context(|| format!("process {pid} outlived fc-mock"))?;
+    }
+    let parent = cidfile.parent().context("cidfile has no directory")?;
+    assert!(!parent.exists(), "{} was left behind", parent.display());
     Ok(())
 }
 

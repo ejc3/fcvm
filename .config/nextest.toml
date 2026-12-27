@@ -96,11 +96,6 @@ max-threads = 1
 [test-groups.gym-tests]
 max-threads = 12
 
-# fc-mock names every container `fcvm-container` and removes one of that name
-# before it starts its own and when it exits, so its tests run one at a time.
-[test-groups.fc-mock-container]
-max-threads = 1
-
 # VM tests run at full parallelism (num-cpus)
 [test-groups.vm-tests]
 max-threads = "num-cpus"
@@ -192,10 +187,6 @@ slow-timeout = { period = "1200s", terminate-after = 1 }
 filter = "package(fcvm) & test(/hugepage/)"
 test-group = "hugepage-tests"
 slow-timeout = { period = "600s", terminate-after = 1 }
-
-[[profile.default.overrides]]
-filter = "package(fcvm) & binary(test_fc_mock)"
-test-group = "fc-mock-container"
 
 # Snapshot tests: limited to 8 concurrent (see test-groups.snapshot-tests)
 [[profile.default.overrides]]
