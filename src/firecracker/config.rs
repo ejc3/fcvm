@@ -916,7 +916,7 @@ mod tests {
     /// hash deliberately and document the cache invalidation.
     #[test]
     fn test_snapshot_key_golden() {
-        assert_eq!(test_config().snapshot_key(), "ebc78246c4b5");
+        assert_eq!(test_config().snapshot_key(), "188325b2260e");
         // A guest without SVE keeps its snapshots, and one with it does not restore them.
         let mut sve = test_config();
         sve.machine_config.sve = true;
@@ -1400,7 +1400,7 @@ mod tests {
         // Without a URL the startup snapshot's base is the pre-start key, as it was.
         assert_eq!(plain.startup_snapshot_base_key(), plain.snapshot_key());
         // With one it is the hash of the whole config.
-        assert_eq!(status.startup_snapshot_base_key(), "c75bba19eca0");
+        assert_eq!(status.startup_snapshot_base_key(), "957a828fe336");
     }
 
     #[test]

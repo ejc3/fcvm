@@ -1,14 +1,5 @@
-//! Verifies that podman HEALTHCHECK works in rootless mode (no systemd).
-//!
-//! Root cause of the original bug: rootless podman without a systemd user session
-//! doesn't run the periodic healthcheck timer. The container health stays "starting"
-//! forever. fcvm's health monitor sees "starting" and reports Unhealthy.
-//!
-//! Fix: when fcvm's health monitor sees podman health "starting", it manually
-//! triggers `podman healthcheck run` to kick the check.
-//!
-//! This test builds a container with a HEALTHCHECK that passes immediately,
-//! runs it in rootless mode, and verifies fcvm reports Healthy.
+//! Verifies that an image's HEALTHCHECK, which fc-agent runs, decides a VM's health in
+//! rootless networking mode and in a clone restored from a snapshot.
 
 #![cfg(feature = "integration-fast")]
 
@@ -18,7 +9,7 @@ use anyhow::{Context, Result};
 
 #[tokio::test]
 async fn test_rootless_podman_healthcheck_becomes_healthy() -> Result<()> {
-    println!("\nTest: rootless podman healthcheck trigger");
+    println!("\nTest: rootless healthcheck");
     println!("==========================================");
 
     // Build a container image with a HEALTHCHECK defined.
@@ -58,8 +49,6 @@ async fn test_rootless_podman_healthcheck_becomes_healthy() -> Result<()> {
     println!("  Image built");
 
     // Run the container in rootless mode (no --network bridged, no sudo).
-    // The VM doesn't have a systemd user session, so podman's healthcheck
-    // timer won't run automatically. fcvm's health monitor must trigger it.
     let (vm_name, _, _, _) = common::unique_names("rootless-hc");
     println!("  Starting rootless VM: {}", vm_name);
 
@@ -69,11 +58,8 @@ async fn test_rootless_podman_healthcheck_becomes_healthy() -> Result<()> {
             .context("spawning fcvm")?;
 
     println!("  fcvm PID: {}", fcvm_pid);
-    println!("  Waiting for Healthy (fcvm must trigger podman healthcheck)...");
+    println!("  Waiting for Healthy (fc-agent runs the HEALTHCHECK)...");
 
-    // Without the fix, this would time out because podman health stays "starting".
-    // With the fix, fcvm triggers `podman healthcheck run` when it sees "starting",
-    // podman runs the check (exit 0), marks container healthy, fcvm sees "healthy".
     let health_result = common::poll_health_by_pid(fcvm_pid, 180).await;
 
     // Cleanup
@@ -84,15 +70,120 @@ async fn test_rootless_podman_healthcheck_becomes_healthy() -> Result<()> {
     match health_result {
         Ok(()) => {
             println!("  PASSED: rootless container became Healthy");
-            println!("  (fcvm triggered podman healthcheck in VM without systemd)");
             Ok(())
         }
         Err(e) => {
-            anyhow::bail!(
-                "Container never became Healthy — fcvm failed to trigger \
-                 podman healthcheck in rootless mode: {}",
-                e
-            );
+            anyhow::bail!("Container never became Healthy in rootless mode: {}", e);
         }
     }
+}
+
+/// Run in the guest (not the container): for six seconds, note every `podman` process that
+/// was not there when the script began, and how many lines the container's HEALTHCHECK
+/// appended to its counter file in that time.
+const WATCH_CHECKS_AND_PODMAN: &str = r#"
+count() {
+    for f in /proc/[0-9]*/root/tmp/hc-count; do
+        if [ -f "$f" ]; then wc -l < "$f"; return; fi
+    done
+    echo 0
+}
+podmans() { grep -lx podman /proc/[0-9]*/comm 2>/dev/null; }
+base=" $(podmans | tr '\n' ' ') "
+before=$(count)
+new=""
+end=$(( $(date +%s) + 6 ))
+while [ "$(date +%s)" -lt "$end" ]; do
+    for p in $(podmans); do
+        case "$base" in
+            *" $p "*) ;;
+            *) base="$base$p "; new="$new [$(tr '\0' ' ' < "${p%comm}cmdline" 2>/dev/null)]" ;;
+        esac
+    done
+    sleep 0.02
+done
+echo "before=$before after=$(count)"
+echo "new-podman:$new"
+"#;
+
+/// A clone of a snapshot of a healthy container becomes healthy, its HEALTHCHECK keeps
+/// running, and no podman process is started in it to run or read the check.
+#[tokio::test]
+async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
+    let (base_name, clone_name, tag, _) = common::unique_names("agent-hc");
+    let image_name = format!("localhost/test-agent-hc-{}", std::process::id());
+
+    let tmpdir = tempfile::tempdir()?;
+    let containerfile = tmpdir.path().join("Containerfile");
+    std::fs::write(
+        &containerfile,
+        format!(
+            "FROM {}\nHEALTHCHECK --interval=1s --timeout=10s --retries=3 \
+             CMD echo x >> /tmp/hc-count\nCMD [\"sleep\", \"3600\"]\n",
+            common::ALPINE_IMAGE
+        ),
+    )?;
+    let build = tokio::process::Command::new("podman")
+        .args(["build", "--format=docker", "-t", &image_name, "-f"])
+        .arg(&containerfile)
+        .arg(tmpdir.path())
+        .output()
+        .await
+        .context("building test image")?;
+    anyhow::ensure!(
+        build.status.success(),
+        "image build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let (mut base, base_pid) =
+        common::spawn_fcvm(&["podman", "run", "--name", &base_name, &image_name])
+            .await
+            .context("spawning fcvm")?;
+    let snapshotted = async {
+        common::poll_health_by_pid(base_pid, 300).await?;
+        common::create_snapshot_by_pid(base_pid, &tag).await
+    }
+    .await;
+    common::kill_process(base_pid).await;
+    let _ = base.wait().await;
+    snapshotted?;
+
+    let result = async {
+        let (mut clone, clone_pid) =
+            common::spawn_fcvm(&["snapshot", "run", "--snapshot", &tag, "--name", &clone_name])
+                .await
+                .context("spawning the clone")?;
+        let watched = async {
+            common::poll_health_by_pid(clone_pid, 120).await?;
+            common::exec_in_vm(clone_pid, &[WATCH_CHECKS_AND_PODMAN]).await
+        }
+        .await;
+        common::kill_process(clone_pid).await;
+        let _ = clone.wait().await;
+        watched
+    }
+    .await;
+    common::delete_snapshot(&tag).await?;
+    let watched = result?;
+    println!("{watched}");
+
+    let new_podman = watched
+        .lines()
+        .find_map(|line| line.strip_prefix("new-podman:"))
+        .context("the watch printed no podman line")?;
+    anyhow::ensure!(
+        new_podman.trim().is_empty(),
+        "podman processes were started in the clone:{new_podman}"
+    );
+    let (before, after) = watched
+        .lines()
+        .find_map(|line| line.strip_prefix("before=")?.split_once(" after="))
+        .context("the watch printed no counts")?;
+    let (before, after): (u32, u32) = (before.trim().parse()?, after.trim().parse()?);
+    anyhow::ensure!(
+        after >= before + 2,
+        "the HEALTHCHECK did not keep running in the clone: {before} lines, then {after}"
+    );
+    Ok(())
 }

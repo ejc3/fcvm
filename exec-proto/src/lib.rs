@@ -63,7 +63,7 @@ pub const EXEC_VERSION: u32 = 1;
 
 /// The version of the lines fc-agent and fcvm exchange on the status, output and
 /// restore-complete ports. A snapshot records it (fcvm's `guest_protocols`).
-pub const CONTROL_VERSION: u32 = 1;
+pub const CONTROL_VERSION: u32 = 2;
 /// The token servers sent before the framed protocol covered every mode. Such
 /// a server answers a plain exec with JSON lines, and stops forwarding stdin
 /// at the first frame type it does not know. A client that reads this token
@@ -470,9 +470,17 @@ pub fn parse_rejection(line: &[u8]) -> Option<String> {
 /// The container is running and its image defines no HEALTHCHECK.
 pub const CONTAINER_STARTED: &str = "ready";
 
-/// The container is running and its image defines a HEALTHCHECK, whose result the host
-/// asks podman for.
+/// The container is running and its image defines a HEALTHCHECK, which fc-agent
+/// runs. Its result comes in the `HEALTH_` messages.
 pub const CONTAINER_STARTED_WITH_HEALTHCHECK: &str = "ready:healthcheck";
+
+/// The container's health, which fc-agent sends on the status port at each change and after
+/// a restore, for an image that defines a HEALTHCHECK: no check has decided yet.
+pub const HEALTH_STARTING: &str = "health:starting";
+/// The last check that counts succeeded.
+pub const HEALTH_HEALTHY: &str = "health:healthy";
+/// The checks failed as many times in a row as the image allows.
+pub const HEALTH_UNHEALTHY: &str = "health:unhealthy";
 
 // ---- Restore-completion ACK framing ----
 //

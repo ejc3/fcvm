@@ -782,9 +782,8 @@ touches it only after a full navigate+screenshot and a loader-correlated
 `document.readyState == complete`) AND a live CDP round trip that finds a page
 target. The blank transition is fail-closed: its timeout is not best-effort, and
 entry.sh's `set -e` exits before publishing the marker. Healthy therefore means
-*warm, quiescent, and provably able to screenshot*, not *port is open*. Caveat to
-verify: podman healthchecks need systemd timers in the guest; `src/health.rs`
-notes they can fail to schedule in some rootless setups.
+*warm, quiescent, and provably able to screenshot*, not *port is open*. fc-agent
+runs the check (`fc-agent/src/healthcheck.rs`), so it needs no systemd timer.
 
 ### Fast teardown: one signal, kernel-enforced — scope the guarantee, don't blanket it
 

@@ -854,3 +854,89 @@ async fn a_restored_clones_agent_that_dies_before_the_launch_ends_the_vm() -> Re
         }
     }
 }
+
+/// An agent that dies while the image's HEALTHCHECK runs leaves the check's process behind,
+/// with nothing to end it at its timeout. The next agent ends it before it runs its own, and
+/// takes back the health the dead agent had reported, which it cannot vouch for.
+#[tokio::test]
+async fn the_next_agent_ends_the_health_check_the_dead_one_left() -> Result<()> {
+    let (name, _, _, _) = common::unique_names("agent-hc-death");
+    let image = format!("localhost/test-agent-hc-death-{}", std::process::id());
+    let context = tempfile::tempdir()?;
+    let containerfile = context.path().join("Containerfile");
+    // Healthy until /hang exists, and from then on a check that does not end.
+    std::fs::write(
+        &containerfile,
+        format!(
+            "FROM {}\nHEALTHCHECK --interval=1s --timeout=1h --retries=1 \
+             CMD echo x >> /runs; [ ! -e /hang ] || exec sleep 987654\nCMD [\"sleep\", \"3600\"]\n",
+            common::ALPINE_IMAGE
+        ),
+    )?;
+    let build = tokio::process::Command::new("podman")
+        .args(["build", "--format=docker", "-t", &image, "-f"])
+        .arg(&containerfile)
+        .arg(context.path())
+        .output()
+        .await
+        .context("building the test image")?;
+    anyhow::ensure!(
+        build.status.success(),
+        "image build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let (mut child, vm) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &name,
+        "--network",
+        "rootless",
+        &image,
+    ])
+    .await
+    .context("spawning fcvm")?;
+    let result = async {
+        common::poll_health_by_pid(vm, 300).await?;
+        common::exec_in_container(vm, &["touch /hang"]).await?;
+        // The checks that hang, by PID, once there is one other than `not`.
+        let hanging = |not: String| async move {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let pids = common::exec_in_vm(vm, &[&guest("pgrep -f '^sleep 987654' || true")])
+                    .await
+                    .unwrap_or_default();
+                if pids.split_whitespace().any(|pid| pid != not) {
+                    return Ok(pids
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect::<Vec<_>>());
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "no check hung within 120 s; hanging: {pids:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let left = hanging(String::new()).await?;
+        anyhow::ensure!(left.len() == 1, "one check runs at a time, not {left:?}");
+        let killed = agent_pid(vm).await?;
+        kill_agent(vm).await?;
+        wait_for_new_agent(vm, &killed).await?;
+        let now = hanging(left[0].clone()).await?;
+        anyhow::ensure!(
+            !now.contains(&left[0]),
+            "the dead agent's check {left:?} still runs beside the next one's: {now:?}"
+        );
+        // The new agent's first check has not ended, so it has no result to report.
+        common::poll_health_status_by_pid(vm, fcvm::state::HealthStatus::Unhealthy, 60)
+            .await
+            .context("the host still has the dead agent's healthy")
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    result
+}
