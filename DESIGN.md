@@ -890,7 +890,7 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 `--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted:
 
 - Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta.
-- Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. It drops and counts every other protocol, IPv4 fragments and IPv6 packets with extension headers.
+- Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. Each packet leaves with the TTL it had when fcvm read it, and an ICMP error the host gets for one goes to the guest from the host that sent it, so path MTU discovery and traceroute work in the guest. It drops and counts every other protocol and fragments, as pasta does.
 - The namespace's kernel answers ARP and neighbour solicitations for the gateways with the bridge's pinned MAC, and forwards between the bridge and the TUN. The bridge has a fixed link-local address, `fe80::fc:ff:fe00:201`, added without duplicate detection: a reply from the TUN carries an address the namespace does not have, and the kernel sources its solicitation for the guest from the link-local address, or sends none without one. Nothing outside the VM's user and network namespaces changes: no host netfilter rule, no host sysctl, no root.
 - The gateways stand for the host's loopback, as under pasta: TCP to `10.0.2.2` reaches 127.0.0.1, or ::1 when 127.0.0.1 refuses; `fd00::2` reaches ::1, for UDP as well. Gateway TCP goes through the egress proxy, as all other guest TCP does, so a connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection). Under pasta, pasta carries gateway TCP, and neither applies.
 - The guest's addresses, routes and MTU are the same under both stacks, so a snapshot made under one restores under the other, and the stack is not part of the snapshot key.
@@ -948,6 +948,8 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 - A clone that publishes a port on the pasta stack, or publishes a UDP port, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before. When none is free and one is being reset, the clone first waits for it, half a second at most.
 - `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
+- `--ready N` keeps N namespaces free whatever is lent: one that is lent is replaced, up to `--slots` in all, and one given back is destroyed when more than 2N are free. Without it all `--slots` are built at the start and kept, so clones that stay up use the pool up.
+- `fcvm serve` runs a pool of its own this way (`--ready-networks`, up to 4096 slots), unless it runs with `--no-snapshot`. The pool is named after the server's port (`FCVM_NETPOOL_NAME=s<port>`) and lends to that server's sandboxes only, so a server that stops takes no other's sandboxes with it. If the pool dies, the sandboxes in its namespaces end and later ones build their own. `FCVM_NETPOOL_NAME=s8090 fcvm netpool stats` prints its counters.
 - A second pool in a data directory exits with an error. With `--wait` it waits for the first to stop and then serves, so a service that is restarted while its previous pool still drains gets a pool.
 - A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
 
@@ -957,7 +959,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 
 | | |
 |---|---|
-| Owner | One pool process per data directory and user (`<data_dir>/netpool/<user>/`, `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
+| Owner | One pool process per data directory, user and pool name (`<data_dir>/netpool/<user>/`, and in it the directory of a pool that has a name, `FCVM_NETPOOL_NAME`; `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
 | Claim | `PastaNetwork::setup` of a restored clone (one that publishes no port, or on the TUN stack only TCP ports) connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
 | Wait | A claim that finds no namespace ready waits for one that is being reset, up to 500 ms (`CLAIM_WAIT`). Waiting claims are woken in the order they came. No more claims wait than namespaces are ready or in reset, so a pool whose namespaces are all lent refuses at once; a stop, a change of the host or the claimer's exit ends the wait. A refused clone builds its own namespace under `rtnl_mutex`, which the resets need too: with 40 starts in flight on a pool of 80, on 192 cores, refusals slowed the resets from 4 to 32 ms to 130 to 520 ms and the start rate stayed at half (#3009). `fcvm netpool stats` shows the claims waiting (`waiting`) and the grants that waited (`waited_grants`). |
 | Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both closed it, the VMM by exiting. A process closes its files partway through its exit, so the VMM may not be a zombie yet; it runs no more of its own code and has no descriptor of the TAP. |
@@ -969,7 +971,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 
 **Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is off the TAP is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
 
-The slot table (`src/netpool/slots.rs`) is pure state: Building, Ready, Leased(lease), Resetting, Destroying. A lease's end is refused for any lease but the one the namespace has, so a connection seen closing late cannot take a namespace from its next tenant.
+The slot table (`src/netpool/slots.rs`) is pure state: Idle (nothing built), Building, Ready, Leased(lease), Resetting, Destroying. A lease's end is refused for any lease but the one the namespace has, so a connection seen closing late cannot take a namespace from its next tenant.
 
 ### Egress Proxy (Outbound IPv4 TCP)
 
@@ -1926,6 +1928,35 @@ of it, so data in a chunk of the new file says that the save no longer reads tha
 punches it. A save that fails half way costs the parent, so its memory file is renamed to `memory.consumed` before the
 first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
 `src/storage/consume.rs`.
+
+##### Copying memory while the VM runs (`--copy-ahead`)
+
+A create pauses the VM while its memory is written: all of it, or for a diff what changed since the parent.
+`snapshot create --copy-ahead` has Firecracker write that while the VM runs, so that the pause writes only what changed
+since the last round of the copy began:
+
+1. fcvm stages the memory file as for any create, asks Firecracker for the copy (`PUT /snapshot/copy-ahead`) and waits
+   until it is ready. The guest's network is open and its CPUs run.
+2. Each round stops the vCPUs, takes the marks of the pages written or discarded since the round before, lets them run
+   again, and copies those pages on four threads. The first round of a Full copies all memory. There are at most five
+   rounds, and none after one that copied 8 MiB or less, or more than half of what the one before it copied: a guest
+   that writes as fast as it is copied gets a long pause, not an endless copy.
+3. Then the sequence is the ordinary one: gate, pause, save, disks, resume. The save finds the copy, takes the last
+   marks and writes those pages. Every save marks a page after it was written, by a vCPU or by a device, so a page is
+   either in the file as it is at the pause or in those last marks.
+4. The memory file and the state are flushed after the resume and before the snapshot is published.
+
+A copy that fails or is cancelled gives back every mark it took, so the next diff over the older parent is complete. The
+same holds when the create itself fails, or is killed: a create that is not for the same file and type cancels the copy
+first. The log has the bytes and times of each round (`memory copied ahead of the pause`) beside the
+`snapshot boundary timings`.
+
+It is refused, before anything is changed, for a VM that does not track dirty pages (started with
+`--no-snapshot`, or restored with `--no-dirty-tracking`), for a confined VM (its Firecracker
+may start no thread), for Cloud Hypervisor, and for a Firecracker that does not say `copy-ahead` in its version. Firecracker refuses it,
+after the parent was forgotten, for huge pages, nested virtualization, hotpluggable memory, and a Full of a VM that a
+memory server backs. The create as a whole takes longer, and writes a page again for each round it changed in. Of a
+restored VM only pages it has are read, so the copy fetches nothing from the memory server.
 
 ##### Giving the parent's memory back (`--consume-parent`)
 
@@ -2979,6 +3010,7 @@ prune:
 | `FCVM_FIRECRACKER_BIN` | unset | A Firecracker binary for the setup VM of `fcvm setup`, which tries it first, and for a run or restore whose config, kernel profile and snapshot name no Firecracker. With the stock config every run's profile names one, so the variable is not used there; a clone runs another binary with `snapshot run --firecracker-bin` |
 | `FCVM_KEEP_FIRECRACKER_LOG` | unset | Set to anything but empty or `0`, teardown copies the last 16 MiB of the VM's `firecracker.log` to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix` of `podman run` and `snapshot run`: routed mode's prefix, for a host whose own addresses are not a routable /64 |
+| `FCVM_NETPOOL_NAME` | none | The namespace pool a clone takes its namespace from and `fcvm netpool` runs or reports on. Without it, the user's shared one |
 | `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack` of `podman run`, `snapshot run` and `netpool serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
 | `FCVM_UFFD_MODE` | `copy` | `--uffd-mode` of `snapshot serve`, and the mode of the memory server `snapshot run --snapshot` starts for itself: `copy` or `minor`. An NV2 snapshot is always served in copy mode |
 | `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own instead of the snapshot's memory file (for debugging and tests, and for `--consume-parent`) |

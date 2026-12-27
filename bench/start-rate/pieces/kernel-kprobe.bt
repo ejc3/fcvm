@@ -1,6 +1,5 @@
-// kprobe variant of kernel.bt for kernels without BTF (the host kernels built from
-// kernel/host-arm64.conf and kernel/host-x86.conf set no CONFIG_DEBUG_INFO_BTF, so
-// /sys/kernel/btf/vmlinux is absent and kernel.bt's fentry and fexit probes cannot attach).
+// kprobe variant of kernel.bt for kernels without BTF (where /sys/kernel/btf/vmlinux is
+// absent, kernel.bt's fentry and fexit probes cannot attach).
 // tracer.sh picks this file when the BTF file is missing.
 //
 // Covers the rtnl_mutex part of kernel.bt (hold, wait, holder by work function or comm,

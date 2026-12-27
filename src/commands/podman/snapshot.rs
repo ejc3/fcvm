@@ -473,6 +473,7 @@ pub async fn create_podman_snapshot(
                 Some(&extra_files),
                 source_disposition,
                 None,
+                false,
                 &_vm_lock,
                 None,
             )

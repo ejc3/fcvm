@@ -55,15 +55,14 @@ const ORPHANS: [(&[&str], bool); 6] = [
 const FLOOD_SECS: u64 = 120;
 /// How long trivial execs are timed while the flood runs.
 const WATCH: Duration = Duration::from_secs(15);
-/// Prints how many `yes` processes the container has and the CPU ticks
-/// (USER_HZ, 100 a second) they have used. One script: the exec helper runs
-/// its arguments under `sh -c`.
-const FLOOD_PROBE: &str = "n=0; t=0; for p in $(pidof yes); do n=$((n+1)); \
-     s=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); t=$((t+${s:-0})); done; echo \"$n $t\"";
-/// Four commands flooding conmon on two vCPUs used 1,630 and 1,654 ticks over the 15 s
-/// watch in two runs. Commands that are alive
-/// but blocked on a full pipe use next to nothing.
-const MIN_FLOOD_TICKS: u64 = 300;
+/// Prints the CPU ticks each `yes` process of the container has used, one number each.
+/// One script string: the helper runs its arguments under `sh -c`.
+const FLOOD_PROBE: &str =
+    "for p in $(pidof yes); do awk '{print $14+$15}' /proc/$p/stat 2>/dev/null; done";
+/// What each flooding command uses at least. Four of them on two vCPUs used 1,630 and 1,654
+/// ticks between them over the 15 s watch in two runs. One that is alive but blocked on a
+/// full pipe uses next to nothing, and the others must not hide it.
+const MIN_FLOOD_TICKS: u64 = 40;
 /// A healthy guest answers a trivial exec in 0.2 to 0.4 s here. A starved
 /// guest took 5.6 s at best. nextest runs this test alone, so the ceiling
 /// measures the guest and not the other tests' load.
@@ -152,24 +151,48 @@ async fn test_a_container_flooding_conmon_leaves_the_vm_reachable() -> Result<()
     let flood = flood
         .expect("fast execs are followed by the flood probe")
         .context("probing the flooding commands (needs pidof and awk in the container)")?;
-    let mut fields = flood.split_whitespace().map(str::parse::<u64>);
-    let (Some(Ok(alive)), Some(Ok(cpu_ticks))) = (fields.next(), fields.next()) else {
-        panic!("unreadable flood probe output: {flood:?}");
-    };
-    println!("flooding commands alive: {alive}, CPU they used: {cpu_ticks} ticks");
-    assert_eq!(
-        alive,
-        ORPHANS.len() as u64,
-        "the container commands were not all still running when the watch ended, so this \
-         run says nothing about the guest's scheduler"
+    println!(
+        "CPU ticks of the flooding commands: {}",
+        flood.split_whitespace().collect::<Vec<_>>().join(" ")
     );
-    assert!(
-        cpu_ticks >= MIN_FLOOD_TICKS,
-        "the container commands used {cpu_ticks} ticks of CPU (at least {MIN_FLOOD_TICKS} \
-         expected), so they were not flooding and this run says nothing about the \
-         guest's scheduler"
-    );
+    if let Err(problem) = all_flooded(&flood) {
+        panic!("{problem}, so this run says nothing about the guest's scheduler");
+    }
     Ok(())
+}
+
+/// Whether every command of [`ORPHANS`] was still flooding, from [`FLOOD_PROBE`]'s output.
+fn all_flooded(probe: &str) -> Result<(), String> {
+    let ticks: Vec<u64> = probe
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("unreadable flood probe output {probe:?} ({e})"))?;
+    if ticks.len() != ORPHANS.len() {
+        return Err(format!(
+            "{} of {} flooding commands were alive when the watch ended",
+            ticks.len(),
+            ORPHANS.len()
+        ));
+    }
+    if let Some(idle) = ticks.iter().find(|ticks| **ticks < MIN_FLOOD_TICKS) {
+        return Err(format!(
+            "a command used {idle} ticks of CPU (at least {MIN_FLOOD_TICKS} expected), so it \
+             was not flooding"
+        ));
+    }
+    Ok(())
+}
+
+/// Commands that flood do not make up for one that is blocked or gone.
+#[test]
+fn every_command_must_have_flooded() {
+    assert_eq!(all_flooded("270\n280\n260\n275\n290\n265\n"), Ok(()));
+    let blocked = all_flooded("400\n410\n405\n415\n1\n0\n").unwrap_err();
+    assert!(blocked.contains("was not flooding"), "{blocked}");
+    let gone = all_flooded("400\n410\n405\n415\n400\n").unwrap_err();
+    assert!(gone.contains("5 of 6"), "{gone}");
+    assert!(all_flooded("").is_err());
 }
 
 /// Start `timeout FLOOD_SECS yes` in the container, read its first bytes, and

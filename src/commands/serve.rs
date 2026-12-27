@@ -26,6 +26,7 @@ use axum::{Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +60,9 @@ struct AppState {
     no_snapshot: bool,
     /// How long a create waits for its sandbox to become healthy (`--create-timeout`).
     create_timeout: Duration,
+    /// The name of the server's own namespace pool. Without one, a sandbox looks for the
+    /// user's shared pool, as any clone does.
+    pool: Option<String>,
     ready: Arc<ReadyWatch>,
 }
 
@@ -175,12 +179,17 @@ impl SandboxProcess {
 /// it. tokio spawns from a runtime worker thread, which lives as long as the runtime, so the
 /// signal is not sent early by a thread exiting.
 fn die_with_parent(command: &mut tokio::process::Command) {
+    signal_with_parent(command, libc::SIGKILL);
+}
+
+/// Have the child of `command` get `signal` when this process dies.
+fn signal_with_parent(command: &mut tokio::process::Command, signal: libc::c_int) {
     let parent = std::process::id() as libc::pid_t;
     // SAFETY: the hook runs in the forked child before exec and makes two
     // async-signal-safe calls; `parent` was captured before the fork.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             // The parent died between the fork and the prctl: no signal is coming.
@@ -587,6 +596,9 @@ async fn create_sandbox(
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
     let mut command = tokio::process::Command::new(&state.fcvm_bin);
+    if let Some(pool) = &state.pool {
+        command.env(crate::netpool::proto::NAME_ENV, pool);
+    }
     command
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -1613,6 +1625,66 @@ fn create_timeout(args: &ServeArgs) -> Duration {
     Duration::from_secs(args.create_timeout)
 }
 
+/// Namespaces the server's pool has in all: more sandboxes than this build their own.
+const POOL_SLOTS: usize = 4096;
+
+/// How long the server's pool takes to destroy its namespaces once the sandboxes are gone.
+const POOL_STOP_SECS: u64 = 2;
+
+/// The namespace pool of a server on a host with `cpus`, or none. `env_no_snapshot` is
+/// `FCVM_NO_SNAPSHOT` set non-empty: the sandboxes inherit it, and one that boots takes no
+/// namespace from a pool.
+fn pool_size(
+    args: &ServeArgs,
+    cpus: usize,
+    env_no_snapshot: bool,
+) -> Option<crate::netpool::server::Size> {
+    let ready = args.ready_networks.unwrap_or((2 * cpus).min(128));
+    (ready > 0 && !args.no_snapshot && !env_no_snapshot).then_some(crate::netpool::server::Size {
+        slots: POOL_SLOTS.max(ready),
+        ready,
+    })
+}
+
+/// The server's own namespace pool, which lends to its sandboxes only. They run in its
+/// namespaces, so it is stopped after them. If this process dies it gets SIGTERM.
+struct NetworkPool(tokio::process::Child);
+
+/// The name of the pool of the server on `port`. A port has one server, so the pool that a new
+/// one finds under this name is the last one's, which is stopping. The name is short because it
+/// is in the path of the pool's sockets, which Linux limits to 107 bytes.
+fn pool_name(port: u16) -> String {
+    format!("s{port}")
+}
+
+impl NetworkPool {
+    fn start(
+        fcvm_bin: &std::path::Path,
+        port: u16,
+        size: crate::netpool::server::Size,
+    ) -> Result<Self> {
+        let mut command = crate::netpool::command(fcvm_bin, size);
+        command
+            .args(["--stop-budget-secs", &POOL_STOP_SECS.to_string()])
+            .env(crate::netpool::proto::NAME_ENV, pool_name(port));
+        // Not in this process's group: Ctrl-C reaches the sandboxes first, and a pool that
+        // ended before them would end them with an error.
+        command.process_group(0);
+        signal_with_parent(&mut command, libc::SIGTERM);
+        Ok(Self(
+            command.spawn().context("starting fcvm netpool serve")?,
+        ))
+    }
+
+    async fn stop(mut self) {
+        if let Some(pid) = self.0.id() {
+            // SAFETY: kill takes no pointers. The child is not reaped yet, so the PID is its own.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        let _ = self.0.wait().await;
+    }
+}
+
 pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     info!(
         port = args.port,
@@ -1631,6 +1703,14 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 
     // Every sandbox is a child running this same binary.
     let fcvm_bin = std::env::current_exe().context("resolving the fcvm binary")?;
+    // Nothing waits for it: until a namespace is free, a sandbox builds its own.
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    let env_no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
+    let mut pool = pool_size(&args, cpus, env_no_snapshot).and_then(|size| {
+        NetworkPool::start(&fcvm_bin, bound.port(), size)
+            .inspect_err(|e| warn!(error = %format!("{e:#}"), "sandboxes build their own networks"))
+            .ok()
+    });
     let ready_watch = Arc::new(ReadyWatch::new(crate::paths::state_dir()));
     tokio::spawn(ready_watch.clone().run());
 
@@ -1640,6 +1720,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         fcvm_bin,
         no_snapshot: args.no_snapshot,
         create_timeout: create_timeout(&args),
+        pool: pool.is_some().then(|| pool_name(bound.port())),
         ready: ready_watch,
     });
 
@@ -1670,7 +1751,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 
     // Graceful shutdown on SIGTERM/SIGINT
     let shutdown_state = state.clone();
-    axum::serve(listener, app)
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let ctrl_c = tokio::signal::ctrl_c();
             let mut sigterm =
@@ -1688,8 +1769,26 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             let entries: Vec<_> = shutdown_state.sandboxes.write().await.drain().collect();
             stop_all(entries, "Stopping sandbox").await;
         })
-        .await
-        .context("Server error")?;
+        .into_future();
+    tokio::pin!(server);
+    let pool_exited = async {
+        match pool.as_mut() {
+            Some(NetworkPool(child)) => child.wait().await,
+            None => std::future::pending().await,
+        }
+    };
+    let served = tokio::select! {
+        served = &mut server => served,
+        status = pool_exited => {
+            warn!(?status, "the network pool exited; sandboxes build their own networks");
+            pool = None;
+            server.await
+        }
+    };
+    if let Some(pool) = pool {
+        pool.stop().await;
+    }
+    served.context("Server error")?;
 
     info!("Server stopped");
     Ok(())
@@ -1722,7 +1821,38 @@ mod tests {
         assert!(parse_serve(&["--create-timeout", "soon"]).is_err());
     }
 
+    #[test]
+    fn the_network_pool_is_sized_by_the_host_and_off_when_nothing_would_use_it() {
+        let ready = |extra: &[&str], cpus| {
+            pool_size(&parse_serve(extra).unwrap(), cpus, false).map(|size| size.ready)
+        };
+        assert_eq!(ready(&[], 4), Some(8));
+        assert_eq!(ready(&[], 96), Some(128));
+        assert_eq!(ready(&["--ready-networks", "5"], 96), Some(5));
+        assert_eq!(ready(&["--ready-networks", "0"], 96), None);
+        assert_eq!(ready(&["--no-snapshot"], 96), None);
+        let size = pool_size(
+            &parse_serve(&["--ready-networks", "9000"]).unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+        // FCVM_NO_SNAPSHOT reaches the sandboxes, which then boot and never ask the pool.
+        assert!(pool_size(&parse_serve(&[]).unwrap(), 4, true).is_none());
+        assert_eq!((size.slots, size.ready), (9000, 9000));
+    }
+
     /// The create handler waits on the state's timeout, not a constant.
+    /// The runtime directory of a container run is the deepest fcvm makes by itself, and the
+    /// largest pool of the server on any port still binds its sockets there.
+    #[test]
+    fn the_network_pool_fits_the_runtime_directory_of_a_container() {
+        let id = "0".repeat(16);
+        let dir = format!("/mnt/fcvm-btrfs/crt/{id}/boot-{id}/netpool/0-host1000");
+        let dir = std::path::Path::new(&dir).join(pool_name(u16::MAX));
+        crate::netpool::server::check_socket_budget(&dir, 4096).unwrap();
+    }
+
     #[test]
     fn create_handler_waits_on_the_configured_timeout() {
         let src = include_str!("serve.rs");

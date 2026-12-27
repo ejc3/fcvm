@@ -3238,14 +3238,8 @@ fn base_boot_args(own: Option<String>) -> String {
 /// drains, and says so in this process's log (`SUPERVISED_LOG`). It is killed when the returned
 /// child is dropped, and with SIGTERM if this process dies.
 fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
-    let mut cmd = Command::new(fcvm_bin);
-    cmd.args(["netpool", "serve", "--slots", &slots.to_string(), "--wait"])
-        .env("FCVM_DATA_DIR", store)
-        .env("RUST_LOG", crate::netpool::server::SUPERVISED_LOG)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true);
+    let mut cmd = crate::netpool::command(fcvm_bin, crate::netpool::server::Size::fixed(slots));
+    cmd.env("FCVM_DATA_DIR", store).kill_on_drop(true);
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn().context("spawn fcvm netpool serve")
 }
