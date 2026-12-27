@@ -6023,11 +6023,7 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
             ),
         ] {
             let (chosen, env) = run_which_lean(script, event);
-            assert_eq!(
-                chosen,
-                format!("lean={lean}\n"),
-                "`{name}` job, `{event}`"
-            );
+            assert_eq!(chosen, format!("lean={lean}\n"), "`{name}` job, `{event}`");
             assert_eq!(
                 env,
                 elan_toolchain.map_or(String::new(), |t| format!("ELAN_TOOLCHAIN={t}\n")),
@@ -6095,9 +6091,10 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     for platform in ["linux", "linux_aarch64"] {
         let archive = format!("slean-{version}-{platform}.tar.zst");
         assert!(
-            sums.lines().any(|l| l.split_once("  ").is_some_and(|(sum, file)| {
-                file == archive && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())
-            })),
+            sums.lines()
+                .any(|l| l.split_once("  ").is_some_and(|(sum, file)| {
+                    file == archive && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())
+                })),
             "verify/slean.sha256sums has no line for {archive}"
         );
     }
@@ -6113,10 +6110,7 @@ fn read_verify_file(name: &str) -> String {
 /// Runs the workflow's "Which Lean" script as GitHub would for `event`, and returns what it
 /// wrote to `GITHUB_OUTPUT` and to `GITHUB_ENV`.
 fn run_which_lean(script: &str, event: &str) -> (String, String) {
-    let dir = std::env::temp_dir().join(format!(
-        "fcvm-which-lean-{}-{event}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("fcvm-which-lean-{}-{event}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (output, env) = (dir.join("output"), dir.join("env"));
