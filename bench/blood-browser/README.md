@@ -31,14 +31,14 @@ Two sets of pages, both served from the host's loopback:
 
 ## Results
 
-One boot of a c8gd.metal-24xl (96 arm64 CPUs, 192 GiB) for all three tables, 2026-12-27: fcvm at `af850c07e` on fcvm's
-host kernel (7.3.8), its data on btrfs across the instance's NVMe disks, Blood Browser v0.1.2, `chrome-headless-shell`
-161.0.8219.4. The two latency tables are 10 passes, with no failed screenshot. Clones: 8 vCPUs, 1 GiB, 2 MiB pages, copy
-mode, TUN stack, pooled namespaces. Times are the median (90th percentile) over all pages and passes together, in ms
-from starting the process to a complete PNG. `VM ready` is the median time from starting `fcvm` until the clone's
-browser answers: an open DevTools connection for Chromium, a `/health` response for Blood Browser. The last column
-counts the pages whose first-pass picture agrees to 0.99 or more (1 is identical) with a reference picture, which the
-same Chromium build takes on the host over DevTools.
+One boot of a c8gd.metal-24xl (96 arm64 CPUs, 192 GiB) for the first three tables, 2026-12-27: fcvm at `af850c07e` on
+fcvm's host kernel (7.3.8), its data on btrfs across the instance's NVMe disks, Blood Browser v0.1.2,
+`chrome-headless-shell` 161.0.8219.4. The two latency tables are 10 passes, with no failed screenshot. Clones: 8 vCPUs,
+1 GiB, 2 MiB pages, copy mode, TUN stack, pooled namespaces. Times are the median (90th percentile) over all pages and
+passes together, in ms from starting the process to a complete PNG. `VM ready` is the median time from starting `fcvm`
+until the clone's browser answers: an open DevTools connection for Chromium, a `/health` response for Blood Browser. The
+last column counts the pages whose first-pass picture agrees to 0.99 or more (1 is identical) with a reference picture,
+which the same Chromium build takes on the host over DevTools.
 
 The 14 recorded sites:
 
@@ -89,6 +89,29 @@ The rows and their settings are in
 with their hashes in `results/records-blood-browser-20261227.json`, with the pictures of rtp.pt and elmundo.es.
 `results/blood-browser-20261227/` here holds the versions (`box.txt`) and the tables `report.py` prints from the rows (`report.txt`).
 
+### Small pages that start with the pages a clone writes
+
+`held` is `fcvm snapshot hold` with `snapshot run --memory-base`: 4 KiB pages shared with the snapshot, and no memory server. One clone
+draws the pages `LIST` names (default en.wikipedia.org) and `fcvm snapshot prefault-list` writes down which pages of memory it wrote. Every
+later clone has its copies of those before it runs. The 14 recorded sites, 2026-12-27, one boot of a c8g.metal-24xl, fcvm at `2471c2fd1`,
+10 passes, no failed screenshot. Times and memory are measured as above:
+
+| clone | memory | ms | each added clone |
+|---|---|---|---|
+| Chromium | 2 MiB pages, copied | 167.5 (722) | 674 MiB |
+| | 4 KiB pages, shared | 296.5 (1038) | 183 MiB |
+| | 4 KiB pages, `held` | 240.2 (878) | 198 MiB |
+| Blood Browser | 2 MiB pages, copied | 91.2 (779) | 481 MiB |
+| | 4 KiB pages, shared | 160.2 (1082) | 115 MiB |
+| | 4 KiB pages, `held` | 128.2 (925) | 129 MiB |
+
+A list from example.com gave the same times in the run before it, on the same boot (238.9 and 124.6 ms). A list from all 14 sites is
+refused: that clone had written 362 MiB of its 1 GiB, and fcvm lists at most a quarter. The clone still maps the pages it only reads one at
+a time, at first use. `--prefault-map`, which has KVM map them before the VM runs, needs x86.
+
+The rows of these runs, and of the same runs on the commit before (`d21f8ace3`), are in
+[fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records/tree/main/bench/blood-browser/results/held-memory-20261227).
+
 ## Method
 
 - One page at a time, so these are latencies and not a rate, the arms interleaved, their order rotated. `REPS` passes (default 10) over every page.
@@ -96,7 +119,7 @@ with their hashes in `results/records-blood-browser-20261227.json`, with the pic
   asked size. Ending the browser or the clone is not timed.
 - Every arm takes the picture at the load event. A VM's snapshot holds a started, warm browser and none of the test pages.
 - `tune` compares fcvm's settings in runs of its own, with Chromium over the 14 sites for 4 passes. It chooses nothing: both VM arms use
-  the ones in `TUNED` (vCPUs, `huge` or `4k` guest pages, the memory server's mode, the network stack; pass another machine's as
+  the ones in `TUNED` (vCPUs, `huge` or `4k` guest pages, the memory server's mode (or `held`), the network stack; pass another machine's as
   `TUNED="..."`). Medians in this campaign: 170.3 ms with 16 vCPUs, 171.1 with the default, 173.0 with 4, and 190 ms or more for each
   other setting.
 - Two passes over the pages before each measured run record the pages of memory the clones touch, which later clones get up front.

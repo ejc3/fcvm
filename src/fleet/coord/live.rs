@@ -26,8 +26,8 @@ use super::turnstile::{RequestProof, Verifier, SITEVERIFY_ERROR_MARKER};
 use super::{Handle, Submitted};
 use crate::fleet::now_ms;
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, Request, State, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::{ConnectInfo, Query, Request, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -36,7 +36,9 @@ use axum::Router;
 use fleet_core::protocol::{ClientMsg, ServerMsg};
 use fleet_core::state::{Outcome, TextCheck};
 use fleet_core::Event;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -466,8 +468,13 @@ fn unverified_service_token(headers: &HeaderMap) -> bool {
     named("common_name") && !named("email")
 }
 
+/// The close code of a connection that asked not to wake the fleet (`?unless_asleep`) and
+/// found it asleep.
+const ASLEEP_CLOSE: u16 = 4000;
+
 async fn live(
     ws: WebSocketUpgrade,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(app): State<App>,
@@ -515,6 +522,7 @@ async fn live(
     let page = Page {
         origin: origin.map(|o| o.trim_end_matches('/').to_string()),
         proven,
+        unless_asleep: query.contains_key("unless_asleep"),
     };
     ws.max_message_size(MAX_CLIENT_MESSAGE)
         .on_upgrade(move |socket| async move {
@@ -540,6 +548,34 @@ pub fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[Strin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"));
     matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
+}
+
+/// Close a connection whose join was refused because the fleet sleeps.
+async fn refuse_asleep(
+    mut sink: SplitSink<WebSocket, Message>,
+    mut stream: SplitStream<WebSocket>,
+) {
+    let close = CloseFrame {
+        code: ASLEEP_CLOSE,
+        reason: "asleep".into(),
+    };
+    let _ = sink.send(Message::Close(Some(close))).await;
+    // Read to the peer's end: dropping a socket with unread data resets it, and the close
+    // code is lost.
+    let _ = tokio::time::timeout(SEAT_WAIT, async {
+        while let Some(Ok(_)) = stream.next().await {}
+    })
+    .await;
+}
+
+/// Apply a viewer's join; false when the connection asked not to wake a sleeping fleet and
+/// the fleet sleeps.
+async fn join(handle: &Handle, joined: Event, unless_asleep: bool) -> bool {
+    if unless_asleep {
+        return handle.join_awake(joined).await;
+    }
+    handle.send(joined).await;
+    true
 }
 
 fn text(msg: &ServerMsg) -> String {
@@ -572,6 +608,8 @@ struct Page {
     /// Verified before any Turnstile token: no verifier is configured, or the request proved
     /// itself ([`RequestProof`]).
     proven: bool,
+    /// Its join is refused while the fleet sleeps, rather than waking it.
+    unless_asleep: bool,
 }
 
 /// How long a connection waits for its first message, which may hold a seat ticket, before
@@ -692,14 +730,26 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     // without counting as an arrival (PROTOCOL.md, `fleet.power`). Nothing it sends is
     // applied before this. An unverified connection joins when it verifies.
     if verified.load(Ordering::SeqCst) {
-        app.handle
-            .send(Event::ViewerJoined {
-                at: 0,
-                viewer: viewer.clone(),
-                client: Some(client.clone()),
-                returning,
-            })
-            .await;
+        let joined = Event::ViewerJoined {
+            at: 0,
+            viewer: viewer.clone(),
+            client: Some(client.clone()),
+            returning,
+        };
+        if !join(&app.handle, joined, page.unless_asleep).await {
+            // A seat this connection was just given goes at once; one it brought back keeps
+            // its grace.
+            if let Admitted::Seat { ticket } = &first {
+                let now = std::time::Instant::now();
+                if seat.as_ref() == Some(ticket) {
+                    gate.seats.release(ticket, now);
+                } else {
+                    gate.seats.forfeit(ticket, now);
+                }
+            }
+            refuse_asleep(sink, stream).await;
+            return;
+        }
     }
     let mut first = Place::new(first, waits, std::time::Instant::now());
     let admission = gate.tell(
@@ -1046,14 +1096,15 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                 if ok && !verified.load(Ordering::SeqCst) {
                     // Admitted now: joined (an arrival unless the page said it is returning),
                     // then seated if a seat is free.
-                    app.handle
-                        .send(Event::ViewerJoined {
-                            at: 0,
-                            viewer: viewer.clone(),
-                            client: Some(client.clone()),
-                            returning,
-                        })
-                        .await;
+                    let joined = Event::ViewerJoined {
+                        at: 0,
+                        viewer: viewer.clone(),
+                        client: Some(client.clone()),
+                        returning,
+                    };
+                    if !join(&app.handle, joined, page.unless_asleep).await {
+                        break;
+                    }
                     // A viewer joins visible and on no mode's page.
                     if let Some((visible, starts)) = before_join.filter(|m| *m != (true, false)) {
                         app.handle
