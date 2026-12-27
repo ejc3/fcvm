@@ -2886,7 +2886,7 @@ pub struct SnapshotRunArgs {
     #[arg(
         long,
         requires = "memory_base",
-        conflicts_with_all = ["memory_from", "no_swap", "record_disk_reads"]
+        conflicts_with_all = ["from", "memory_from", "no_swap", "record_disk_reads"]
     )]
     pub prefault_map: bool,
 
@@ -3909,6 +3909,15 @@ mod tests {
         ] {
             assert!(with(refused).is_err(), "{refused:?}");
         }
+        let fetched = [
+            "fcvm",
+            "snapshot",
+            "run",
+            "--from",
+            "/urls",
+            "--prefault-map",
+        ];
+        assert!(Cli::try_parse_from(fetched).is_err());
     }
 
     /// #1079: `snapshot run` takes the prefix a routed clone's address is derived from.

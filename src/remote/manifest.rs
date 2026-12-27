@@ -90,7 +90,8 @@ impl Manifest {
         let (json, mut rest) = rest.split_at_checked(len).context("cut short")?;
         let header: Header = serde_json::from_slice(json)?;
         let mut take = |count: usize| -> Result<Vec<Run>> {
-            let (these, after) = rest.split_at_checked(count * 16).context("cut short")?;
+            let len = count.checked_mul(16).context("too many runs")?;
+            let (these, after) = rest.split_at_checked(len).context("cut short")?;
             rest = after;
             let (words, _) = these.as_chunks::<8>();
             let words: Vec<u64> = words.iter().map(|word| u64::from_le_bytes(*word)).collect();
@@ -143,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_manifest_reads_back_and_one_that_is_cut_does_not() {
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             header: Header {
                 tag: "wiki".into(),
                 image_len: 1 << 30,
@@ -173,5 +174,9 @@ mod tests {
         assert_eq!(read.memory, manifest.memory);
         assert_eq!(read.files, manifest.files);
         assert!(Manifest::parse(&bytes[..bytes.len() - 1]).is_err());
+        // So many runs that their bytes are none in 64 bits.
+        manifest.header.memory_runs = 1 << 60;
+        manifest.memory.clear();
+        assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
     }
 }

@@ -10,6 +10,7 @@ use grew by per VM.
 """
 
 import argparse
+import contextlib
 import json
 import multiprocessing
 import os
@@ -86,7 +87,8 @@ def main():
         }))
     finally:
         for pid in pids:
-            os.kill(pid, 15)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 15)
         # They are the pool's children, so watch for them to be gone rather than wait().
         while any(pathlib.Path(f"/proc/{pid}").exists() for pid in pids):
             time.sleep(0.1)

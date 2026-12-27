@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -226,7 +226,16 @@ fn by_nearness(runs: &[Run], of: &HashSet<u64>, granule: u64) -> (Vec<Run>, Vec<
 pub fn pack(args: Pack) -> Result<Packed> {
     // A directory of its own: beside the files of another pack a manifest could describe data
     // that is not its own.
-    std::fs::create_dir(args.out).with_context(|| format!("making {}", args.out.display()))?;
+    // It holds a VM's memory, which other users of this host must not read.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(args.out)
+        .with_context(|| format!("making {}", args.out.display()))?;
+    let create = |name: &str| {
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0o600);
+        options.open(args.out.join(name))
+    };
     let mut names = Vec::new();
     files_under(args.dir, "", &mut names)?;
     let memory = "snapshot/memory.bin";
@@ -236,7 +245,7 @@ pub fn pack(args: Pack) -> Result<Packed> {
         .partition(|name| name.starts_with("snapshot/disk/") || name.starts_with("external/"));
 
     let mut writer = Writer {
-        out: BufWriter::new(File::create(args.out.join("data"))?),
+        out: BufWriter::new(create("data")?),
         at: 0,
         chunks: Vec::new(),
         runs: Vec::new(),
@@ -353,7 +362,7 @@ pub fn pack(args: Pack) -> Result<Packed> {
         "the manifest would have {} bytes, and a fetch takes up to {MAX_MANIFEST}",
         bytes.len()
     );
-    std::fs::write(args.out.join("manifest"), &bytes)?;
+    create("manifest")?.write_all(&bytes)?;
     let memory: u64 = manifest.memory.iter().map(|run| run.1).sum();
     Ok(Packed {
         memory_bytes: memory,
@@ -395,6 +404,12 @@ mod tests {
         pack(args()).unwrap();
         // It does not write over a pack that is there.
         assert!(pack(args()).is_err());
+        // It is a VM's memory, which is for nobody else on this host.
+        for (name, allowed) in [("out", 0o700), ("out/data", 0o600), ("out/manifest", 0o600)] {
+            let about = std::fs::metadata(dir.path().join(name)).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::mode(&about.permissions());
+            assert_eq!(mode & 0o777, allowed, "{name}");
+        }
         let bytes = std::fs::read(dir.path().join("out/manifest")).unwrap();
         let manifest = Manifest::parse(&bytes).unwrap();
         let page = PAGE;

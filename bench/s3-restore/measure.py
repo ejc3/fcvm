@@ -36,14 +36,13 @@ def get(url, timeout):
     try:
         connection.request("GET", parts._replace(scheme="", netloc="").geturl())
         answer = connection.getresponse()
-        body = answer.read()
+        if answer.status != 200:
+            raise OSError(f"HTTP {answer.status}")
+        return answer.read()
     except http.client.HTTPException as error:
         raise OSError(f"no answer: {error!r}") from error
     finally:
         connection.close()
-    if answer.status != 200:
-        raise OSError(f"HTTP {answer.status}")
-    return body
 
 
 def until(deadline, ask):
@@ -96,6 +95,9 @@ def one(args, at, facts):
         assert sums == facts["sha256"], sums
         word = json.loads(get(f"http://127.0.0.1:{wiki}/count?word=firecracker", 60))
         assert word["articles"] == facts["words"]["firecracker"], word
+        while "fetched snapshot" not in pathlib.Path(log.name).read_text():
+            assert vm.poll() is None and time.monotonic() < deadline, "the fetch did not end"
+            time.sleep(0.02)
     finally:
         vm.terminate()
         vm.wait()

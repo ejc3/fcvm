@@ -264,13 +264,17 @@ impl Shared {
                 None => Buffer::new(plan.largest)?,
             };
             let asked = Instant::now();
-            self.get(
-                index,
-                data,
-                &mut connection,
-                (chunk.at, chunk.len),
-                &mut bytes,
-            )?;
+            let progress = &plan.progress[at];
+            let came = || progress.state.load(SeqCst) == State::Here as u8;
+            let wanted = (chunk.at, chunk.len);
+            if let Err(error) = self.get(index, data, &mut connection, wanted, &mut bytes, &came) {
+                // The other request for it can have brought it since.
+                if came() {
+                    lock(&self.spare).push(bytes);
+                    continue;
+                }
+                return Err(error);
+            }
             self.slowest_us
                 .fetch_max(asked.elapsed().as_micros() as u64, SeqCst);
             ensure!(
@@ -278,7 +282,6 @@ impl Shared {
                 "the bytes at {} of the data have another SHA-256 than the manifest says",
                 chunk.at
             );
-            let progress = &plan.progress[at];
             if progress.state.swap(State::Here as u8, SeqCst) == State::Here as u8 {
                 lock(&self.spare).push(bytes);
                 continue;
@@ -305,6 +308,7 @@ impl Shared {
         connection: &mut Option<Connection>,
         (at, len): (u64, u32),
         bytes: &mut Buffer,
+        came: &dyn Fn() -> bool,
     ) -> Result<()> {
         for try_ in 1.. {
             self.requests.fetch_add(1, SeqCst);
@@ -317,7 +321,7 @@ impl Shared {
             })();
             let Err(error) = got else { break };
             *connection = None;
-            if try_ == TRIES || self.failed() {
+            if try_ == TRIES || self.failed() || came() {
                 return Err(error.context(format!("fetching the snapshot's data at {at}")));
             }
             std::thread::sleep(Duration::from_millis(10 << try_));
@@ -699,15 +703,14 @@ impl Drop for Fetch {
     fn drop(&mut self) {
         self.shared.stop.store(true, SeqCst);
         self.shared.wake();
-        // Pieces that never come are I/O errors for whoever still has the disk.
+        // Pieces that never come are I/O errors for whoever still has the disk. One that a thread
+        // still writes says itself when it is there.
         if let Some(plan) = self.shared.plan.get() {
             for (disk, pieces) in plan.disks.iter().zip(&plan.pieces) {
-                for (piece, chunk) in pieces.iter().enumerate() {
-                    let here = chunk.is_none_or(|chunk| {
-                        plan.progress[chunk].state.load(SeqCst) == State::Here as u8
-                    });
-                    if !here {
-                        disk.piece(piece as u64).store(FAILED, SeqCst);
+                for piece in 0..pieces.len() as u64 {
+                    for missing in [0, WANTED] {
+                        let state = disk.piece(piece);
+                        let _ = state.compare_exchange(missing, FAILED, SeqCst, SeqCst);
                     }
                 }
             }
@@ -850,30 +853,48 @@ mod tests {
     }
 
     /// A store on this host with the two objects of the pack in `dir`, and the file that names them.
-    fn store(dir: &Path) -> PathBuf {
+    /// It gives the range that begins at `once` only to the second who asks: the first waits for that,
+    /// and then gets nothing, like everybody after.
+    fn store(dir: &Path, once: Option<usize>) -> PathBuf {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let from = dir.to_path_buf();
+        let asked_for = Arc::new((Mutex::new(0), Condvar::new()));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let (mut stream, from) = (stream.unwrap(), from.clone());
+                let asked_for = asked_for.clone();
                 std::thread::spawn(move || {
                     let mut asked = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
                     while let Some(Ok(line)) = asked.next() {
                         let name = line.split(' ').nth(1).unwrap().to_string();
                         let bytes = std::fs::read(from.join(&name[1..])).unwrap();
                         let mut answer = ("200 OK", &bytes[..]);
+                        let mut nth = None;
                         for line in asked.by_ref().map_while(|line| line.ok()) {
                             if let Some(range) = line.strip_prefix("Range: bytes=") {
                                 let (first, last) = range.split_once('-').unwrap();
                                 let (first, last): (usize, usize) =
                                     (first.parse().unwrap(), last.parse().unwrap());
                                 answer = ("206 Partial Content", &bytes[first..=last]);
+                                if once == Some(first) {
+                                    let mut count = lock(&asked_for.0);
+                                    *count += 1;
+                                    nth = Some(*count);
+                                    asked_for.1.notify_all();
+                                }
                             }
                             if line.is_empty() {
                                 break;
                             }
+                        }
+                        if nth == Some(1) {
+                            let count = lock(&asked_for.0);
+                            drop(asked_for.1.wait_while(count, |count| *count < 2));
+                        }
+                        if nth.is_some_and(|nth| nth != 2) {
+                            return;
                         }
                         let (status, body) = answer;
                         let len = body.len();
@@ -891,19 +912,16 @@ mod tests {
         urls
     }
 
-    /// The next VM of a snapshot on this host checks the image disk that a fetch left here. It
-    /// takes the digest that came with the disk, and does not read all of it again.
-    #[test]
-    fn the_digest_of_a_fetched_disk_is_known() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("in");
+    /// Begin to fetch a snapshot with one page of memory and a disk of five chunks, which is
+    /// `external/0`, and wait for the disk.
+    fn a_fetched_disk(dir: &Path, connections: usize, once: Option<usize>) -> Fetch {
+        let root = dir.join("in");
         for made in ["snapshot", "external"] {
             crate::paths::ensure_dir(root.join(made)).unwrap();
         }
         std::fs::write(root.join("snapshot/memory.bin"), [1; 4096]).unwrap();
-        // Several chunks, so that the table is written more than once.
         std::fs::write(root.join("external/0"), vec![7; 5 * PIECE as usize]).unwrap();
-        let out = dir.path().join("out");
+        let out = dir.join("out");
         crate::remote::pack::pack(crate::remote::pack::Pack {
             dir: &root,
             tag: "t",
@@ -914,9 +932,9 @@ mod tests {
             chunk: PIECE,
         })
         .unwrap();
-        let work = dir.path().join("work");
+        let work = dir.join("work");
         crate::paths::ensure_dir(&work).unwrap();
-        let fetch = Fetch::begin(&store(&out), 1, false, &work).unwrap();
+        let fetch = Fetch::begin(&store(&out, once), connections, false, &work).unwrap();
         let shared = &fetch.shared;
         let mut ready = lock(&shared.ready);
         while shared.times.disks.load(SeqCst) == 0 {
@@ -927,10 +945,59 @@ mod tests {
             ready = waited.unwrap().0;
         }
         drop(ready);
+        fetch
+    }
+
+    /// The next VM of a snapshot on this host checks the image disk that a fetch left here. It
+    /// takes the digest that came with the disk, and does not read all of it again.
+    #[test]
+    fn the_digest_of_a_fetched_disk_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        // The table of its chunks is written more than once.
+        let fetch = a_fetched_disk(dir.path(), 1, None);
         let disk = fetch.archive().join("external/0");
         let file = File::open(&disk).unwrap();
         crate::storage::arrival::declare(&disk, "sha256:its", &file).unwrap();
         let known = crate::storage::arrival::digest_of_arrived(&disk, &file).unwrap();
         assert_eq!(known.as_deref(), Some("sha256:its"));
+    }
+
+    /// The first request for a chunk gets no answer until the second has brought it, and then
+    /// fails, each time it is tried again.
+    #[test]
+    fn a_request_that_fails_after_its_chunk_came_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // The disk's first chunk is behind the page of memory.
+        let mut fetch = a_fetched_disk(dir.path(), 2, Some(4096));
+        // No VM takes the page of memory, which the fetching threads would wait for.
+        fetch.shared.memory_left.store(0, SeqCst);
+        for thread in fetch.threads.drain(..2) {
+            thread.join().unwrap();
+        }
+        assert_eq!(fetch.failure(), None);
+    }
+
+    /// Whoever still has the disk of a fetch that ended gets an error for a piece that was fetched
+    /// and not written, and does not wait for it.
+    #[test]
+    fn a_piece_that_was_not_written_fails_when_the_fetch_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = a_fetched_disk(dir.path(), 1, None);
+        let table = table_of(&fetch.archive().join("external/0"));
+        let table = File::options().read(true).write(true).open(table).unwrap();
+        // The word before the pieces is their size.
+
+        table.write_all_at(&0_u32.to_ne_bytes(), 3 * 4).unwrap();
+        table.write_all_at(&WANTED.to_ne_bytes(), 4 * 4).unwrap();
+        drop(fetch);
+        let mut states = [0; 6 * 4];
+        table.read_exact_at(&mut states, 0).unwrap();
+        let states = states
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| u32::from_ne_bytes(*s));
+        let expected = [PRESENT, PRESENT, FAILED, FAILED, PRESENT];
+        assert_eq!(states.skip(1).collect::<Vec<_>>(), expected);
     }
 }

@@ -69,7 +69,8 @@ pub struct Object {
     host: String,
     /// The Host header, which a signature covers: with the port if the URL names one.
     header: String,
-    addresses: Arc<Addresses>,
+    port: u16,
+    addresses: Mutex<Arc<Addresses>>,
     target: String,
     tls: Option<Arc<rustls::ClientConfig>>,
 }
@@ -93,20 +94,35 @@ impl Object {
                 url.host_str().unwrap_or_default(),
                 named.unwrap_or_default()
             ),
-            addresses: Addresses::of(&host, port)?,
+            addresses: Mutex::new(Addresses::of(&host, port)?),
+            port,
             host,
             target: format!("{}{}", url.path(), query.unwrap_or_default()),
             tls,
         })
     }
 
+    fn lock_addresses(&self) -> std::sync::MutexGuard<'_, Arc<Addresses>> {
+        let lock = self.addresses.lock();
+        lock.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn addresses(&self) -> Arc<Addresses> {
+        self.lock_addresses().clone()
+    }
+
     /// A connection. `at` spreads them over the addresses that the host's name has.
     pub fn connect(&self, at: usize) -> Result<Connection> {
         let name = &self.host;
-        let address = self
-            .addresses
-            .one(at)
-            .with_context(|| format!("{name} has no address"))?;
+        let addresses = self.addresses();
+        let Some(address) = addresses.one(at) else {
+            // The next connection asks again, once for all threads that found none.
+            let mut current = self.lock_addresses();
+            if Arc::ptr_eq(&current, &addresses) {
+                *current = Addresses::of(name, self.port)?;
+            }
+            bail!("{name} has no address");
+        };
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to {name}"))?;
         stream.set_nodelay(true)?;
@@ -180,14 +196,27 @@ impl Object {
         let length = length.context("an answer without a length")?;
         let wanted = if range.is_some() { "206" } else { "200" };
         if status != wanted {
-            // An error's text can name the bucket and the request, but not the signature.
             let mut text = String::new();
             let _ = (&mut connection.stream)
                 .take(300.min(length))
                 .read_to_string(&mut text);
-            bail!("the store answered {status}: {text}");
+            bail!("the store answered {status} {}", code_in(&text));
         }
         Ok(length)
+    }
+}
+
+/// The code in the text of an S3 error. The rest can repeat the request, whose query is a signature.
+fn code_in(text: &str) -> &str {
+    let code = text
+        .split_once("<Code>")
+        .and_then(|(_, rest)| rest.split_once("</Code>"));
+    let code = code.map_or("", |(code, _)| code);
+    let is_code = code.len() < 64 && code.bytes().all(|byte| byte.is_ascii_alphabetic());
+    if is_code {
+        code
+    } else {
+        ""
     }
 }
 
@@ -228,6 +257,44 @@ mod tests {
             "store.example:9000"
         );
         assert_eq!(header("https://store.example/a"), "store.example");
+    }
+
+    /// A store can repeat the request in its text, and with it the signature.
+    #[test]
+    fn a_refusal_is_told_by_its_code_alone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/data?s=TOKEN", listener.local_addr().unwrap());
+        let store = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let text = "<Error><Code>AccessDenied</Code><Resource>/data?s=TOKEN</Resource></Error>";
+            let head = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n",
+                text.len()
+            );
+            stream.write_all((head + text).as_bytes()).unwrap();
+            stream
+        });
+        let error = Object::parse(&url).unwrap().get(1 << 20).unwrap_err();
+        let said = format!("{error:#}");
+        assert!(
+            said.contains("403") && said.contains("AccessDenied"),
+            "{said}"
+        );
+        assert!(!said.contains("TOKEN"), "{said}");
+        drop(store.join());
+    }
+
+    /// Lookups that found nothing are not the answer for the whole fetch.
+    #[test]
+    fn a_name_without_an_address_is_looked_up_again() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut object = Object::parse(&format!("http://127.0.0.1:{port}/data")).unwrap();
+        let none = Arc::new(Addresses::default());
+        (0..LOOKUPS).for_each(|_| none.add(std::iter::empty()));
+        object.addresses = none.into();
+        assert!(object.connect(0).is_err());
+        object.connect(0).unwrap();
     }
 
     #[test]

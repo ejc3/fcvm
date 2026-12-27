@@ -1231,8 +1231,8 @@ fn undo_result(result: Result<()>) -> Undo {
 }
 
 async fn undo_fetched_snapshot(path: &Path, generation: uuid::Uuid) -> Undo {
-    if !path.join("config.json").exists() {
-        // Never installed.
+    if !path.exists() {
+        // Never installed, or removed.
         return Undo::Done;
     }
     let Some((name, root)) = path.file_name().zip(path.parent()) else {
@@ -1257,6 +1257,11 @@ async fn undo_fetched_snapshot(path: &Path, generation: uuid::Uuid) -> Undo {
         .load_snapshot_with_generation(&name.to_string_lossy())
         .await;
     let removed = match installed {
+        // A snapshot is renamed to its place with its config, so this is the rest of one whose
+        // removal was killed.
+        _ if !path.join("config.json").exists() => crate::storage::disk::remove_snapshot_dir(path)
+            .await
+            .map_err(Into::into),
         Ok((_, installed)) if installed.generation_id() != generation => Ok(()),
         Ok(_) => crate::storage::disk::remove_snapshot_dir(path)
             .await
@@ -4090,6 +4095,13 @@ mod tests {
         let own = undo_fetched_snapshot(&snapshot, config.generation_id).await;
         assert!(matches!(own, Undo::Done));
         assert!(!snapshot.exists());
+
+        // One whose removal was killed when the config was gone already.
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join("vmstate.bin"), "state").unwrap();
+        let rest = undo_fetched_snapshot(&snapshot, config.generation_id).await;
+        assert!(matches!(rest, Undo::Done));
+        assert!(!snapshot.exists(), "no fetch of the tag can install it now");
     }
 
     /// A create that renamed its staging directory into place, or removed it, leaves no
