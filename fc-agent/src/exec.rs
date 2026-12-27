@@ -538,6 +538,34 @@ fn only_container(crun_root: &std::path::Path, id: &str) -> bool {
     others() == Some(false)
 }
 
+/// Whether the container's user is still who it was at its start, which is when crun's config
+/// took the ids and groups a direct exec gives its command. podman looks them up in the
+/// container's own files for each exec, so a file that has changed since keeps podman. The
+/// change time is compared because a process in the container cannot set it.
+fn users_unchanged(crun_root: &std::path::Path, id: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let unchanged = || -> Option<bool> {
+        let path = crun_root.join(id).join("config.json");
+        let started = std::fs::metadata(&path).ok()?;
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        let etc = std::path::Path::new(config["root"]["path"].as_str()?).join("etc");
+        // A link would lead out of the container's files.
+        if !std::fs::symlink_metadata(&etc).ok()?.is_dir() {
+            return None;
+        }
+        for name in ["passwd", "group"] {
+            let file = std::fs::symlink_metadata(etc.join(name)).ok()?;
+            if !file.is_file()
+                || (file.ctime(), file.ctime_nsec()) >= (started.mtime(), started.mtime_nsec())
+            {
+                return None;
+            }
+        }
+        Some(true)
+    };
+    unchanged() == Some(true)
+}
+
 /// Runs `crun exec`: $1 is crun's log, $2 its state root, $3 the process file, $4 the
 /// container, and the rest is the `podman exec` of the same command. When crun cannot start
 /// the command it exits 255 with the reason in its log, and nothing of the command has run,
@@ -583,14 +611,15 @@ impl Drop for DirectExec {
 }
 
 /// `request` as a `crun exec`, or None when podman has to run it: the request needs podman,
-/// the container is another user's or not the only one, or its state cannot be read.
+/// the container is another user's or not the only one, its users have changed, or its state
+/// cannot be read.
 async fn direct_exec(request: &ExecRequest) -> Option<DirectExec> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !needs_no_podman(request) || !crate::container::podman_cmd_prefix().is_empty() {
         return None;
     }
     let (runtime, id) = crate::healthcheck::container_id().await.ok()?;
-    if !only_container(&runtime.crun_root, &id) {
+    if !only_container(&runtime.crun_root, &id) || !users_unchanged(&runtime.crun_root, &id) {
         return None;
     }
     let name = format!("exec-{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -885,6 +914,40 @@ mod tests {
         assert!(!only_container(&crun, &other));
         std::fs::create_dir(storage.join(&other)).unwrap();
         assert!(!only_container(&crun, &ours), "with one never started");
+    }
+
+    /// podman takes the user's ids and groups from the container's files at each exec, and
+    /// crun's config has those of the start.
+    #[test]
+    fn a_change_to_the_users_keeps_the_command_on_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crun, id) = (dir.path().join("crun"), "a".repeat(64));
+        let (etc, config) = (dir.path().join("merged/etc"), crun.join(&id));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let start = |after: Duration| {
+            let root = serde_json::json!({"root": {"path": dir.path().join("merged")}});
+            std::fs::write(config.join("config.json"), root.to_string()).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(config.join("config.json"))
+                .unwrap();
+            let changed = std::fs::metadata(etc.join("group")).unwrap();
+            file.set_modified(changed.modified().unwrap() + after)
+                .unwrap();
+        };
+        std::fs::write(etc.join("passwd"), "app:x:1000:1000::/:/bin/sh\n").unwrap();
+        std::fs::write(etc.join("group"), "app:x:1000:\n").unwrap();
+        start(Duration::from_secs(1));
+        assert!(users_unchanged(&crun, &id));
+        start(Duration::ZERO);
+        assert!(!users_unchanged(&crun, &id), "changed since the start");
+        start(Duration::from_secs(1));
+        std::fs::remove_file(etc.join("passwd")).unwrap();
+        assert!(!users_unchanged(&crun, &id), "without a passwd");
+        std::os::unix::fs::symlink("group", etc.join("passwd")).unwrap();
+        assert!(!users_unchanged(&crun, &id), "a link");
+        assert!(!users_unchanged(&crun, &"b".repeat(64)));
     }
 
     /// The script with a stand-in crun: the command's own status and output pass through,
