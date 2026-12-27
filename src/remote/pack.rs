@@ -9,7 +9,9 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 
-use super::manifest::{sha256, Chunk, Disk, Header, Manifest, Run, SmallFile, PAGE, PIECE};
+use super::manifest::{
+    sha256, Chunk, Disk, Header, Manifest, Run, SmallFile, MAX_MANIFEST, PAGE, PIECE,
+};
 
 /// What a pack is made of.
 pub struct Pack<'a> {
@@ -195,8 +197,36 @@ fn files_under(dir: &Path, prefix: &str, names: &mut Vec<String>) -> Result<()> 
     Ok(())
 }
 
+/// How the memory near the recorded pages follows them: what is in the same granule of this
+/// size, in chunks of that size.
+const NEAR: [(u64, u64); 2] = [(64 << 10, 1 << 20), (2 << 20, 4 << 20)];
+
+/// The parts of `runs` in a granule that has one of the pages in `of`, and the others.
+fn by_nearness(runs: &[Run], of: &HashSet<u64>, granule: u64) -> (Vec<Run>, Vec<Run>) {
+    let granules: HashSet<u64> = of.iter().map(|page| page / granule).collect();
+    let (mut near, mut far): (Vec<Run>, Vec<Run>) = Default::default();
+    for (mut at, len) in runs.iter().copied() {
+        let end = at + len;
+        while at < end {
+            let part = (end - at).min(granule - at % granule);
+            let these = match granules.contains(&(at / granule)) {
+                true => &mut near,
+                false => &mut far,
+            };
+            match these.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 += part,
+                _ => these.push((at, part)),
+            }
+            at += part;
+        }
+    }
+    (near, far)
+}
+
 pub fn pack(args: Pack) -> Result<Packed> {
-    std::fs::create_dir_all(args.out)?;
+    // A directory of its own: beside the files of another pack a manifest could describe data
+    // that is not its own.
+    std::fs::create_dir(args.out).with_context(|| format!("making {}", args.out.display()))?;
     let mut names = Vec::new();
     files_under(args.dir, "", &mut names)?;
     let memory = "snapshot/memory.bin";
@@ -260,7 +290,15 @@ pub fn pack(args: Pack) -> Result<Packed> {
         }
     }
     let front = writer.at;
-    writer.chunks(&image, &minus(&runs, &listed), args.chunk, false)?;
+    // Then what is near those pages. The kernel gives a VM other pages than it gave the
+    // recorded ones, but mostly neighbours of them.
+    let mut rest = minus(&runs, &listed);
+    for (granule, chunk) in NEAR {
+        let (near, far) = by_nearness(&rest, &listed, granule);
+        writer.chunks(&image, &near, chunk.min(args.chunk), false)?;
+        rest = far;
+    }
+    writer.chunks(&image, &rest, args.chunk, false)?;
     for (disk, (file, _, pieces)) in open.iter().enumerate() {
         let mut these: Vec<Run> = Vec::new();
         for (piece, runs) in pieces.iter().enumerate() {
@@ -310,6 +348,11 @@ pub fn pack(args: Pack) -> Result<Packed> {
         files,
     };
     let bytes = manifest.to_bytes()?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST,
+        "the manifest would have {} bytes, and a fetch takes up to {MAX_MANIFEST}",
+        bytes.len()
+    );
     std::fs::write(args.out.join("manifest"), &bytes)?;
     let memory: u64 = manifest.memory.iter().map(|run| run.1).sum();
     Ok(Packed {
@@ -365,5 +408,15 @@ mod tests {
         assert_eq!(manifest.header.chunks[3].disk, Some(0));
         let data = std::fs::read(dir.path().join("out/data")).unwrap();
         assert_eq!(data[..page as usize], image[4 * page as usize..]);
+    }
+
+    #[test]
+    fn what_is_near_a_listed_page_comes_before_the_rest() {
+        let granule = 16 * PAGE;
+        let runs = [(0, 20 * PAGE), (40 * PAGE, PAGE), (100 * PAGE, PAGE)];
+        let of = HashSet::from([17 * PAGE, 47 * PAGE]);
+        let (near, far) = by_nearness(&runs, &of, granule);
+        assert_eq!(near, [(16 * PAGE, 4 * PAGE), (40 * PAGE, PAGE)]);
+        assert_eq!(far, [(0, 16 * PAGE), (100 * PAGE, PAGE)]);
     }
 }

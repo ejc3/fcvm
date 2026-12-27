@@ -1,28 +1,65 @@
 //! `snapshot pack`, and what `--from` does for `snapshot run` and `snapshot hold`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Context, Result};
-use tracing::{info, warn};
+use anyhow::{bail, ensure, Context, Result};
+use tracing::warn;
+use uuid::Uuid;
 
-use crate::cli::{SnapshotImportArgs, SnapshotPackArgs, SnapshotsArgs};
+use crate::cli::{SnapshotImportArgs, SnapshotPackArgs};
 use crate::paths;
+use crate::reclaim::{Owner, Resource};
 use crate::remote::{pack, Fetch, Pack};
 
+/// A directory on the store for a command that is as large as a snapshot. A launch after a
+/// killed command removes it.
+struct Work {
+    owner: Owner,
+    path: PathBuf,
+}
+
+impl Work {
+    fn new(what: &str) -> Result<Self> {
+        let id = format!("{what}-{}", Uuid::new_v4().simple());
+        let path = paths::data_dir().join(&id);
+        let owner = Owner::begin(&id)?;
+        owner.record(Resource::Temp { path: path.clone() })?;
+        std::fs::create_dir(&path).with_context(|| format!("making {}", path.display()))?;
+        Ok(Self { owner, path })
+    }
+
+    /// Remove what is recorded, and give `result` on.
+    async fn end<T>(self, result: Result<T>) -> Result<T> {
+        let removed = self.owner.complete().await;
+        let value = result?;
+        removed.context("removing what the command made")?;
+        Ok(value)
+    }
+}
+
 pub(crate) async fn cmd_pack(args: SnapshotPackArgs) -> Result<()> {
+    let work = Work::new("pack")?;
+    let packed = pack_in(&work.path, args).await;
+    work.end(packed).await
+}
+
+async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
     let snapshot_dir = paths::snapshot_dir().join(&args.tag);
-    // On the store: the archive is as large as the snapshot.
-    let work = tempfile::Builder::new()
-        .prefix("pack-")
-        .tempdir_in(paths::data_dir())?;
-    let archive = work.path().join("archive");
+    let snapshots = crate::storage::SnapshotManager::new(paths::snapshot_dir());
+    let (config, _) = snapshots.load_snapshot_with_generation(&args.tag).await?;
+    ensure!(
+        config.metadata.pmem_devices.is_empty(),
+        "{} has --pmem images, which cannot arrive while the VM runs",
+        args.tag
+    );
+    let archive = work.join("archive");
     super::snapshot_export::cmd_snapshot_export(crate::cli::SnapshotExportArgs {
         tag: args.tag.clone(),
         output: Some(archive.clone()),
         without_image_disk: None,
     })
     .await?;
-    let dir = work.path().join("unpacked");
+    let dir = work.join("unpacked");
     std::fs::create_dir(&dir)?;
     let unpacked = tokio::process::Command::new("tar")
         .arg("-xSf")
@@ -67,10 +104,54 @@ pub(crate) async fn cmd_pack(args: SnapshotPackArgs) -> Result<()> {
     Ok(())
 }
 
+/// A snapshot that is installed while it still arrives, for one command.
+pub(crate) struct Fetched {
+    work: Work,
+    fetch: Fetch,
+}
+
+impl Fetched {
+    pub(crate) fn tag(&self) -> String {
+        self.fetch.tag.clone()
+    }
+
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.fetch.socket.clone()
+    }
+
+    /// The command ended with `result`. Remove the snapshot, which nothing else can run without
+    /// its memory. A command that ended because the snapshot did not arrive fails with why.
+    pub(crate) async fn end(self, result: Result<()>) -> Result<()> {
+        let result = result.and_then(|()| match self.fetch.failure() {
+            Some(reason) => bail!("{reason}"),
+            None => Ok(()),
+        });
+        let fetch = self.fetch;
+        tokio::task::spawn_blocking(move || drop(fetch)).await?;
+        self.work.end(result).await
+    }
+}
+
 /// Begin to fetch the snapshot that `from` has the URLs of, and install it.
-pub(crate) async fn fetch(from: &Path, connections: usize) -> Result<Fetch> {
-    let from = from.to_path_buf();
-    let fetch = tokio::task::spawn_blocking(move || Fetch::begin(&from, connections)).await??;
+pub(crate) async fn fetch(from: &Path, connections: usize) -> Result<Fetched> {
+    // What a killed command left has this snapshot's name.
+    crate::reclaim::reclaim_abandoned().await;
+    let work = Work::new("fetch")?;
+    match fetch_in(&work, from, connections).await {
+        Ok(fetch) => Ok(Fetched { work, fetch }),
+        Err(error) => work.end(Err(error)).await,
+    }
+}
+
+async fn fetch_in(work: &Work, from: &Path, connections: usize) -> Result<Fetch> {
+    let (from, dir) = (from.to_path_buf(), work.path.clone());
+    let begin = move || Fetch::begin(&from, connections, &dir);
+    let fetch = tokio::task::spawn_blocking(begin).await??;
+    let generation = Uuid::new_v4();
+    work.owner.record(Resource::FetchedSnapshot {
+        path: paths::snapshot_dir().join(&fetch.tag),
+        generation,
+    })?;
     super::snapshot_import::cmd_snapshot_import(SnapshotImportArgs {
         input: None,
         input_socket: None,
@@ -81,22 +162,9 @@ pub(crate) async fn fetch(from: &Path, connections: usize) -> Result<Fetch> {
         tag: None,
         link: false,
         throwaway: false,
+        generation: Some(generation),
     })
     .await?;
     fetch.report();
     Ok(fetch)
-}
-
-/// Remove what [`fetch`] installed: without its memory nothing else can run it.
-pub(crate) async fn remove(fetch: Fetch) -> Result<()> {
-    let name = fetch.tag.clone();
-    tokio::task::spawn_blocking(move || drop(fetch)).await?;
-    info!(snapshot = %name, "removing the fetched snapshot");
-    super::snapshots::cmd_snapshots(SnapshotsArgs {
-        cmd: crate::cli::SnapshotsCommands::Delete(crate::cli::SnapshotsDeleteArgs {
-            name,
-            force: true,
-        }),
-    })
-    .await
 }

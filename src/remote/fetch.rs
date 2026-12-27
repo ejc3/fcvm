@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::buffer::Buffer;
 use super::http::{Connection, Object};
-use super::manifest::{sha256, Manifest, Run, PIECE};
+use super::manifest::{sha256, Manifest, Run, MAX_MANIFEST, PIECE};
 use crate::storage::arrival::{table_of, PRESENT, WANTED};
 use crate::storage::memory_runs::MEMORY_RUNS_FILE;
 
@@ -128,6 +128,8 @@ struct Shared {
     requests: AtomicU64,
     asked_twice: AtomicU64,
     wants: AtomicU64,
+    /// Waited for, and not in the front.
+    misses: AtomicU64,
     slowest_us: AtomicU64,
     times: Times,
 }
@@ -226,7 +228,10 @@ impl Shared {
 
     /// The VM waits for a page or a piece of this chunk.
     fn want(&self, plan: &Plan, at: usize) {
-        plan.progress[at].wanted.store(true, SeqCst);
+        let before = plan.progress[at].wanted.swap(true, SeqCst);
+        if !before && !plan.manifest.header.chunks[at].front {
+            self.misses.fetch_add(1, SeqCst);
+        }
         if self.take(plan, at) {
             lock(&self.queue).urgent.push_back(at);
         }
@@ -307,10 +312,14 @@ impl Shared {
     fn write(&self, plan: &Plan, at: usize, disk: usize, bytes: &[u8]) -> Result<()> {
         let arriving = &plan.disks[disk];
         let mut rest = bytes;
-        for (offset, len) in &plan.manifest.runs[at] {
+        let runs = &plan.manifest.runs[at];
+        for (offset, len) in runs {
             let (these, after) = rest.split_at(*len as usize);
             arriving.file.write_all_at(these, *offset)?;
             rest = after;
+        }
+        for (offset, len) in gaps(runs) {
+            arriving.file.write_all_at(&ZEROS[..len as usize], offset)?;
         }
         for (offset, _) in &plan.manifest.runs[at] {
             arriving.piece(offset / PIECE).store(PRESENT, SeqCst);
@@ -330,9 +339,10 @@ impl Shared {
     }
 
     fn hand_over(&self, plan: &Plan, at: usize, bytes: Buffer) {
-        let first = plan.manifest.header.chunks[at].front || plan.progress[at].wanted.load(SeqCst);
+        let wanted = plan.progress[at].wanted.load(SeqCst);
+        let first = plan.manifest.header.chunks[at].front || wanted;
         let mut ready = lock(&self.ready);
-        while ready.bytes > AHEAD && !first && !self.failed_locked() {
+        while ready.bytes > AHEAD && !wanted && !self.failed_locked() {
             let waited = self.changed.wait_timeout(ready, Duration::from_millis(100));
             ready = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -410,12 +420,20 @@ impl Shared {
         control.write_all(b"{\"hello\":1}\n")?;
         let (shared, mut failing) = (self.clone(), control.try_clone()?);
         let tell = std::thread::spawn(move || loop {
-            if shared.stop.load(SeqCst) || shared.times.done.load(SeqCst) != 0 {
+            let memory = shared.times.done.load(SeqCst) != 0;
+            if shared.stop.load(SeqCst) || (memory && shared.disks_left.load(SeqCst) == 0) {
                 return;
             }
             if let Some(reason) = lock(&shared.failure).clone() {
-                let line = serde_json::json!({ "failed": reason });
-                let _ = writeln!(failing, "{line}");
+                if memory {
+                    // Only a disk is not whole, and nobody listens to this connection any
+                    // more. End the VM or the hold as its user would. The command then
+                    // fails with the reason (`Fetch::failure`).
+                    let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM);
+                } else {
+                    let line = serde_json::json!({ "failed": reason });
+                    let _ = writeln!(failing, "{line}");
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -493,7 +511,7 @@ fn write_frame(stream: &mut UnixStream, runs: &[Run], bytes: &[u8]) -> Result<()
 pub struct Fetch {
     pub tag: String,
     /// The unpacked archive, for `snapshot import --input-dir --memory-arrives`.
-    pub dir: tempfile::TempDir,
+    dir: PathBuf,
     /// Where the memory goes: `--memory-from`.
     pub socket: PathBuf,
     shared: Arc<Shared>,
@@ -503,7 +521,7 @@ pub struct Fetch {
 impl Fetch {
     /// Begin to fetch the snapshot whose URLs are in the file `source`. Its files, without the
     /// data of its memory and its disks, are in `dir` on return.
-    pub fn begin(source: &Path, connections: usize) -> Result<Self> {
+    pub fn begin(source: &Path, connections: usize, dir: &Path) -> Result<Self> {
         let start = Instant::now();
         ensure!(connections > 0, "a fetch takes a connection");
         let text =
@@ -520,12 +538,8 @@ impl Fetch {
             Object::parse(&source.manifest)?,
             Object::parse(&source.data)?,
         );
-        let data_dir = crate::paths::data_dir();
-        let dir = tempfile::Builder::new()
-            .prefix("fetch-")
-            .tempdir_in(&data_dir)
-            .with_context(|| format!("a directory in {}", data_dir.display()))?;
-        let socket = dir.path().join("memory.sock");
+        let dir = dir.to_path_buf();
+        let socket = dir.join("memory.sock");
         let shared = Arc::new(Shared {
             start,
             plan: OnceLock::new(),
@@ -542,6 +556,7 @@ impl Fetch {
             requests: AtomicU64::new(0),
             asked_twice: AtomicU64::new(0),
             wants: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             slowest_us: AtomicU64::new(0),
             times: Times::default(),
         });
@@ -557,11 +572,13 @@ impl Fetch {
             let data = data.clone();
             fetch.spawn("fetch", move |shared| shared.fetch(index, &data))?;
         }
-        let bytes = manifest.get().context("fetching the snapshot's manifest")?;
+        let bytes = manifest
+            .get(MAX_MANIFEST)
+            .context("fetching the snapshot's manifest")?;
         let manifest = Manifest::parse(&bytes).context("the snapshot's manifest")?;
         shared.mark(&shared.times.manifest);
         fetch.tag = manifest.header.tag.clone();
-        let plan = plan(manifest, &fetch.dir.path().join("archive"))?;
+        let plan = plan(manifest, &fetch.dir.join("archive"))?;
         let chunks = &plan.manifest.header.chunks;
         let count = |kind: &dyn Fn(&&super::manifest::Chunk) -> bool| {
             chunks.iter().filter(kind).count() as u64
@@ -606,7 +623,12 @@ impl Fetch {
 
     /// The directory to import.
     pub fn archive(&self) -> PathBuf {
-        self.dir.path().join("archive")
+        self.dir.join("archive")
+    }
+
+    /// Why the snapshot did not arrive, if it did not.
+    pub fn failure(&self) -> Option<String> {
+        lock(&self.shared.failure).clone()
     }
 
     /// Say how it went once everything is here. Runs beside the VM.
@@ -636,6 +658,7 @@ impl Fetch {
                 requests = get(&shared.requests),
                 asked_twice = get(&shared.asked_twice),
                 pages_waited_for = get(&shared.wants),
+                chunks_not_in_front = get(&shared.misses),
                 slowest_request_ms = get(&shared.slowest_us) / 1000,
                 "fetched snapshot"
             );
@@ -678,7 +701,7 @@ fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
             "{name:?} is no file of an archive"
         );
         let path = dir.join(relative);
-        std::fs::create_dir_all(path.parent().context("no directory")?)?;
+        crate::paths::ensure_dir(path.parent().context("no directory")?)?;
         Ok(path)
     };
     for (file, bytes) in manifest.header.files.iter().zip(&manifest.files) {
@@ -757,4 +780,41 @@ fn plan(manifest: Manifest, dir: &Path) -> Result<Plan> {
         pieces,
         manifest,
     })
+}
+
+/// The largest hole in a disk that is filled with zeros.
+const GAP: usize = 256 << 10;
+static ZEROS: [u8; GAP] = [0; GAP];
+
+/// The small holes between a chunk's `runs` of a disk. Every VM gets its own copy of the disk,
+/// which shares the blocks but takes time for each run of them: 10 ms for a disk of 3,036 runs,
+/// one VM after the other. Only holes inside a piece count, because a piece is never in two
+/// chunks and the bytes between two pieces' runs can be another chunk's.
+fn gaps(runs: &[Run]) -> impl Iterator<Item = Run> + '_ {
+    runs.windows(2).filter_map(|pair| {
+        let (from, to) = (pair[0].0 + pair[0].1, pair[1].0);
+        let small = to > from && to - from <= GAP as u64;
+        (small && (from - 1) / PIECE == to / PIECE).then(|| (from, to - from))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_holes_inside_a_piece_are_filled() {
+        let page = 4096;
+        let runs = [
+            (0, page),
+            (3 * page, page),
+            (4 * page, page),
+            // Too large a hole.
+            (GAP as u64 + 6 * page, page),
+            // The next piece, right after a hole at the end of the first.
+            (PIECE - 2 * page, page),
+            (PIECE, page),
+        ];
+        assert_eq!(gaps(&runs).collect::<Vec<_>>(), [(page, 2 * page)]);
+    }
 }

@@ -2760,9 +2760,11 @@ zeros, in this order:
 1. the memory pages that VMs of the snapshot used so far, by the time of their first use. `snapshot
    serve` records them (see "Working-Set Replay"), so run a VM or two from it first;
 2. the 4 MiB disk pieces in the list of `snapshot run --record-disk-reads`, if one is given;
-3. the rest of the memory, then the rest of the disks.
+3. the memory in the same 64 KiB as one of the first pages, then what is in the same 2 MiB. The
+   guest's kernel hands out other pages in each VM, but mostly near the recorded ones;
+4. the rest of the memory, then the rest of the disks.
 
-`manifest` cuts that into chunks, 1 MiB each in front and 8 MiB after that, and says for each one its
+`manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
 SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
 snapshot's archive. The format is in `src/remote/manifest.rs`.
 
@@ -2780,9 +2782,12 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
   one that fails six times, ends the VM with the reason.
 - *Before the VM is there* up to 4 GiB of memory chunks wait in buffers. A forked child does not get
   them (`MADV_DONTFORK`): fcvm forks to start Firecracker.
+- *Holes in a disk.* Holes of up to 256 KiB inside a piece are written as zeros. Each VM of a hold gets
+  its own reflink copy of the disk, and the time that takes grows with the runs in it.
 
 The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
-is removed when the VM ends. A host that already has a snapshot of that name refuses it. A URL can
+is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
+snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
 carry a signature that lets anybody read the object, so the URLs come from a file and no message
 shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
 maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.

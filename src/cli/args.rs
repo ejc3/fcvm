@@ -2382,6 +2382,10 @@ pub struct SnapshotImportArgs {
         conflicts_with_all = ["input", "input_socket", "input_dir"]
     )]
     pub throwaway: bool,
+
+    /// The id of the installed generation, for a caller that has recorded it.
+    #[arg(skip)]
+    pub generation: Option<uuid::Uuid>,
 }
 
 /// Keep the memory of a snapshot until this command is ended. No VM runs for it. It is read from the

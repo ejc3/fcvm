@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,8 @@ use anyhow::{ensure, Context, Result};
 struct Store {
     dir: PathBuf,
     wrong_from: AtomicU64,
+    /// Whether the answer about the last bytes waits.
+    hold_last: AtomicBool,
 }
 
 impl Store {
@@ -59,6 +61,10 @@ impl Store {
             let file = std::fs::File::open(self.dir.join(&target))?;
             let status = if range.is_some() { "206" } else { "200" };
             let (first, last) = range.unwrap_or((0, file.metadata()?.len() - 1));
+            let is_last = target == "data" && last + 1 == file.metadata()?.len();
+            while is_last && self.hold_last.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let mut body = vec![0; (last + 1 - first) as usize];
             file.read_exact_at(&mut body, first)?;
             if target == "data" && last >= self.wrong_from.load(SeqCst) {
@@ -87,7 +93,8 @@ fn text(path: &Path) -> &str {
 
 /// The VM has the bytes it had when the snapshot was taken, no matter that nothing of the
 /// snapshot was on this host. When the store sends other bytes than the manifest says, the VM
-/// is ended and the reason given. Neither leaves the snapshot behind.
+/// is ended and the reason given, also when only the end of a disk is missing. None of them
+/// leaves the snapshot behind, and what a killed one leaves is in nobody's way.
 #[tokio::test]
 async fn test_a_vm_starts_from_a_store() -> Result<()> {
     let (baseline, clone, snapshot, _) = common::unique_names("from-store");
@@ -115,6 +122,7 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     let store = Arc::new(Store {
         dir: packed.clone(),
         wrong_from: AtomicU64::new(u64::MAX),
+        hold_last: AtomicBool::new(false),
     });
     let port = store.start()?;
     let urls = work.path().join("urls.json");
@@ -132,7 +140,32 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("another SHA-256"), "{said}");
     assert!(!said.contains("signature="), "the URL was shown: {said}");
+
+    // Only the last chunk, once the VM runs.
+    let end = std::fs::metadata(packed.join("data"))?.len();
+    store.wrong_from.store(end - 1, SeqCst);
+    store.hold_last.store(true, SeqCst);
+    let log = work.path().join("late.log");
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
+    command.args(run).stderr(std::fs::File::create(&log)?);
+    common::set_test_pdeathsig(&mut command);
+    let mut late = command.spawn()?;
+    common::poll_health_by_pid(late.id().context("it ended")?, 180).await?;
+    store.hold_last.store(false, SeqCst);
+    let status = tokio::time::timeout(Duration::from_secs(120), late.wait())
+        .await
+        .context("the VM went on without the end of its disk")??;
+    let said = std::fs::read_to_string(&log)?;
+    assert!(!status.success(), "{said}");
+    assert!(said.contains("another SHA-256"), "{said}");
     store.wrong_from.store(u64::MAX, SeqCst);
+
+    // Killed while it fetches: the next one has the same snapshot to install.
+    store.hold_last.store(true, SeqCst);
+    let (mut child, pid) = common::spawn_fcvm_with_logs(&run, &clone).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+    child.kill().await?;
+    store.hold_last.store(false, SeqCst);
 
     let (_child, pid) = common::spawn_fcvm_with_logs(&run, &clone).await?;
     common::poll_health_by_pid(pid, 180).await?;
@@ -143,5 +176,14 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     let left = fcvm(&["snapshots", "ls"]).await?;
     let left = String::from_utf8_lossy(&left.stdout).into_owned();
     assert!(!left.contains(&snapshot), "the snapshot was left: {left}");
+    let fetches = std::fs::read_dir(fcvm::paths::data_dir())?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("fetch-"))
+        .filter_map(|entry| {
+            std::fs::read_to_string(entry.path().join("archive/manifest.json")).ok()
+        })
+        .filter(|manifest| manifest.contains(&snapshot))
+        .count();
+    assert_eq!(fetches, 0, "a fetch's directory was left");
     Ok(())
 }

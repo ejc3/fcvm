@@ -242,6 +242,9 @@ pub(crate) struct ImportHost {
     pub image_cache_dir: PathBuf,
     /// Whether the kernel profile of this name is configured for this architecture.
     pub kernel_profile_configured: fn(&str) -> Result<bool>,
+    /// The id of the installed generation. A caller that removes the snapshot again records
+    /// it before the import.
+    pub generation: uuid::Uuid,
 }
 
 impl ImportHost {
@@ -251,6 +254,7 @@ impl ImportHost {
             data_dir: paths::data_dir(),
             image_cache_dir: paths::image_cache_dir(),
             kernel_profile_configured: |name| Ok(crate::setup::get_kernel_profile(name)?.is_some()),
+            generation: uuid::Uuid::new_v4(),
         }
     }
 }
@@ -299,7 +303,10 @@ pub async fn cmd_snapshot_import(args: SnapshotImportArgs) -> Result<()> {
     // A killed import's staging directory is as large as its snapshot, and this import
     // needs the room.
     crate::reclaim::reclaim_abandoned().await;
-    let host = ImportHost::configured();
+    let mut host = ImportHost::configured();
+    if let Some(generation) = args.generation {
+        host.generation = generation;
+    }
     let started = Instant::now();
     let input: ArchiveInput<Box<dyn Read + Send>> = match (&args.input, args.input_socket) {
         _ if args.input_dir.is_some() => ArchiveInput::Unpacked {
@@ -1717,7 +1724,12 @@ fn stage_files<R: Read + Send>(
         archive.config.disk_extents.is_some(),
     );
     let config_path = staging.join(CONFIG_FILE);
-    let config_json = imported_config_json(&archive.config_json, &pmem_identities, disk_extents)?;
+    let config_json = imported_config_json(
+        &archive.config_json,
+        host.generation,
+        &pmem_identities,
+        disk_extents,
+    )?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1934,6 +1946,7 @@ fn install_working_set(
 /// export wrote it, also one this build does not know.
 fn imported_config_json(
     archived: &[u8],
+    generation: uuid::Uuid,
     pmem_identities: &[(String, String)],
     disk_extents: Option<u64>,
 ) -> Result<Vec<u8>> {
@@ -1947,7 +1960,7 @@ fn imported_config_json(
     // (`delete_snapshot_if_generation`).
     fields.insert(
         "generation_id".to_string(),
-        serde_json::to_value(uuid::Uuid::new_v4()).context("serializing a generation id")?,
+        serde_json::to_value(generation).context("serializing a generation id")?,
     );
     // The parent is a tag on the exporting host. Here it is absent, or names another
     // snapshot. The memory image is whole without it.
@@ -2019,6 +2032,7 @@ mod tests {
             data_dir: fake.host.data_dir.clone(),
             image_cache_dir: fake.image_cache(),
             kernel_profile_configured: |_| Ok(true),
+            generation: uuid::Uuid::new_v4(),
         }
     }
 

@@ -19,6 +19,8 @@ const READ: usize = 256 << 10;
 /// An object. Its query can be a signature that lets anybody read it, so it is never shown.
 pub struct Object {
     host: String,
+    /// The Host header, which a signature covers: with the port if the URL names one.
+    header: String,
     port: u16,
     target: String,
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -33,8 +35,11 @@ impl Object {
             other => bail!("a snapshot is fetched over https or http, not {other}"),
         };
         let query = url.query().map(|query| format!("?{query}"));
+        let host = url.host_str().context("a URL without a host")?.to_string();
+        let named = url.port().map(|port| format!(":{port}"));
         Ok(Self {
-            host: url.host_str().context("a URL without a host")?.to_string(),
+            header: format!("{host}{}", named.unwrap_or_default()),
+            host,
             port: url.port_or_known_default().context("no port")?,
             target: format!("{}{}", url.path(), query.unwrap_or_default()),
             tls,
@@ -73,10 +78,11 @@ impl Object {
         })
     }
 
-    /// The whole object.
-    pub fn get(&self) -> Result<Vec<u8>> {
+    /// The whole object, which has up to `most` bytes.
+    pub fn get(&self, most: u64) -> Result<Vec<u8>> {
         let mut connection = self.connect(0)?;
         let length = self.ask(&mut connection, None)?;
+        ensure!(length <= most, "{length} bytes, more than {most}");
         let mut body = vec![0; length as usize];
         connection.stream.read_exact(&mut body)?;
         Ok(body)
@@ -95,7 +101,7 @@ impl Object {
 
     /// Ask, and read the answer up to its body. How long that is.
     fn ask(&self, connection: &mut Connection, range: Option<(u64, u64)>) -> Result<u64> {
-        let mut request = format!("GET {} HTTP/1.1\r\nHost: {}\r\n", self.target, self.host);
+        let mut request = format!("GET {} HTTP/1.1\r\nHost: {}\r\n", self.target, self.header);
         if let Some((at, len)) = range {
             request += &format!("Range: bytes={at}-{}\r\n", at + len - 1);
         }
@@ -155,5 +161,35 @@ impl Write for Tcp {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.get_mut().flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_header_has_the_port_that_the_url_names() {
+        let header = |url| Object::parse(url).unwrap().header;
+        assert_eq!(
+            header("http://store.example:9000/a?b=c"),
+            "store.example:9000"
+        );
+        assert_eq!(header("https://store.example/a"), "store.example");
+    }
+
+    #[test]
+    fn an_object_larger_than_asked_for_is_not_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest", listener.local_addr().unwrap());
+        let store = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 9000000000000000000\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+        });
+        let error = Object::parse(&url).unwrap().get(1 << 20).unwrap_err();
+        assert!(error.to_string().contains("more than"), "{error:#}");
+        drop(store.join());
     }
 }

@@ -79,8 +79,9 @@ def main():
         first, last = min(d[2] for d in done), max(d[3] for d in done)
         print(json.dumps({
             "hold_ms": round((held - begin) * 1000), "vms": args.vms, "at_once": args.at_once,
-            "failed": args.vms - len(took), "median_ms": round(took[len(took) // 2], 1),
-            "p95_ms": round(took[int(len(took) * 0.95)], 1), "per_second": round(len(took) / (last - first), 1),
+            "failed": args.vms - len(took),
+            "median_ms": round(took[len(took) // 2], 1) if took else None,
+            "p95_ms": round(took[int(len(took) * 0.95)], 1) if took else None, "per_second": round(len(took) / (last - first), 1),
             "shared_mib": round((after - before) / args.vms, 1),
         }))
     finally:

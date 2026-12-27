@@ -1601,9 +1601,9 @@ async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()>
         let snapshot = args.snapshot.context("no snapshot")?;
         return hold_snapshot(snapshot, args.memory_from).await;
     };
-    let fetch = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
-    let held = hold_snapshot(fetch.tag.clone(), Some(fetch.socket.clone())).await;
-    held.and(super::snapshot_remote::remove(fetch).await)
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    let held = hold_snapshot(fetched.tag(), Some(fetched.socket())).await;
+    fetched.end(held).await
 }
 
 async fn hold_snapshot(snapshot: String, memory_from: Option<PathBuf>) -> Result<()> {
@@ -4113,11 +4113,11 @@ pub async fn cmd_snapshot_run(mut args: SnapshotRunArgs) -> Result<()> {
     let Some(from) = args.from.take() else {
         return cmd_snapshot_run_attempt(args).await.result;
     };
-    let fetch = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
-    args.snapshot = Some(fetch.tag.clone());
-    args.memory_from = Some(fetch.socket.clone());
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections).await?;
+    args.snapshot = Some(fetched.tag());
+    args.memory_from = Some(fetched.socket());
     let ran = cmd_snapshot_run_attempt(args).await.result;
-    ran.and(super::snapshot_remote::remove(fetch).await)
+    fetched.end(ran).await
 }
 
 /// Result of a restore together with the identity of the exact snapshot

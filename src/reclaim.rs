@@ -150,6 +150,13 @@ pub enum Resource {
     /// A temporary file or directory that is renamed into place or removed when its
     /// operation finishes.
     Temp { path: PathBuf },
+    /// A snapshot that `snapshot run --from` or `snapshot hold --from` installed for itself.
+    /// Removed while it is still the generation with this id, so never one that a create
+    /// made under the same tag since.
+    FetchedSnapshot {
+        path: PathBuf,
+        generation: uuid::Uuid,
+    },
     /// A memory file `snapshot create --memory-dir` wrote outside its snapshot directory.
     /// Removed unless `link`, the published snapshot's `memory.bin`, names it: a create killed
     /// before it published leaves the file to be removed, one killed after keeps it.
@@ -192,6 +199,7 @@ impl Resource {
             Resource::RuntimeDir { .. }
                 | Resource::SnapshotStaging { .. }
                 | Resource::Temp { .. }
+                | Resource::FetchedSnapshot { .. }
                 | Resource::LinkedMemory { .. }
                 | Resource::Socket { .. }
                 | Resource::Unknown
@@ -213,6 +221,9 @@ impl std::fmt::Display for Resource {
             }
             Resource::Unknown => write!(f, "a resource of a kind this build does not know"),
             Resource::Temp { path } => write!(f, "temporary {}", path.display()),
+            Resource::FetchedSnapshot { path, .. } => {
+                write!(f, "fetched snapshot {}", path.display())
+            }
             Resource::LinkedMemory { path, .. } => write!(f, "memory file {}", path.display()),
             Resource::Socket { path, .. } => write!(f, "socket {}", path.display()),
             Resource::Netns { name } => write!(f, "network namespace {name}"),
@@ -1185,6 +1196,9 @@ async fn undo(resource: &Resource) -> Undo {
         Resource::SnapshotStaging { path, lock } => undo_snapshot_staging(path, lock).await,
         Resource::Unknown => Undo::Done,
         Resource::Temp { path } => undo_temp(path).await,
+        Resource::FetchedSnapshot { path, generation } => {
+            undo_fetched_snapshot(path, *generation).await
+        }
         Resource::LinkedMemory { path, link } => undo_linked_memory(path, link),
         Resource::Socket { path, inode } => match tokio::fs::symlink_metadata(path).await {
             Ok(found) if std::os::unix::fs::MetadataExt::ino(&found) != *inode => Undo::Done,
@@ -1214,6 +1228,43 @@ fn undo_result(result: Result<()>) -> Undo {
         Ok(()) => Undo::Done,
         Err(error) => Undo::Kept(format!("{error:#}")),
     }
+}
+
+async fn undo_fetched_snapshot(path: &Path, generation: uuid::Uuid) -> Undo {
+    if !path.join("config.json").exists() {
+        // Never installed.
+        return Undo::Done;
+    }
+    let Some((name, root)) = path.file_name().zip(path.parent()) else {
+        return Undo::Kept(format!("{} is no snapshot's path", path.display()));
+    };
+    // The tag's lock, which a create of it takes and every VM of it shares.
+    let mut lock = name.to_os_string();
+    lock.push(".lock");
+    let held = match crate::utils::open_shared_lock_file(&root.join(lock)) {
+        Ok(file) => file,
+        Err(error) => return Undo::Kept(format!("cannot open the snapshot's lock: {error}")),
+    };
+    match held.try_lock().map_err(std::io::Error::from) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Undo::InUse(format!("a VM or a command uses {}", path.display()))
+        }
+        Err(error) => return Undo::Kept(format!("cannot lock the snapshot: {error}")),
+    }
+    let snapshots = crate::storage::SnapshotManager::new(root.to_path_buf());
+    let installed = snapshots
+        .load_snapshot_with_generation(&name.to_string_lossy())
+        .await;
+    let removed = match installed {
+        Ok((_, installed)) if installed.generation_id() != generation => Ok(()),
+        Ok(_) => crate::storage::disk::remove_snapshot_dir(path)
+            .await
+            .map_err(Into::into),
+        Err(error) => Err(error),
+    };
+    drop(held);
+    undo_result(removed)
 }
 
 /// Delete a rule recorded by the arguments that appended it.

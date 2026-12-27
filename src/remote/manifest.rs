@@ -11,6 +11,8 @@ const MAGIC: &[u8; 8] = b"S3SNAP01";
 /// The unit in which a disk arrives (fcvm's DESIGN.md, "A disk can arrive after the import").
 pub const PIECE: u64 = 4 << 20;
 pub const PAGE: u64 = 4096;
+/// More than this is not read. A snapshot of 10 GB has a manifest of 1.5 MB.
+pub const MAX_MANIFEST: u64 = 256 << 20;
 
 /// A run of bytes: offset and length.
 pub type Run = (u64, u64);
@@ -90,9 +92,9 @@ impl Manifest {
         let mut take = |count: usize| -> Result<Vec<Run>> {
             let (these, after) = rest.split_at_checked(count * 16).context("cut short")?;
             rest = after;
-            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
-            let runs = these.chunks_exact(16);
-            Ok(runs.map(|r| (word(&r[..8]), word(&r[8..]))).collect())
+            let (words, _) = these.as_chunks::<8>();
+            let words: Vec<u64> = words.iter().map(|word| u64::from_le_bytes(*word)).collect();
+            Ok(words.chunks(2).map(|run| (run[0], run[1])).collect())
         };
         let counts = header.chunks.iter().map(|chunk| chunk.runs);
         let runs = counts.map(&mut take).collect::<Result<Vec<_>>>()?;
