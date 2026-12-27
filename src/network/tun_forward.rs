@@ -6,16 +6,20 @@
 //!
 //! - UDP: a flow, keyed by the guest's source and the destination, carried on a host UDP
 //!   socket connected to the destination. Replies come back as IP packets from the original
-//!   destination. A datagram the destination refuses gets an ICMP port unreachable, as the
-//!   guest's kernel would have received from a real network.
+//!   destination.
 //! - ICMP echo: a flow on a host ping socket (`SOCK_DGRAM` with `IPPROTO_ICMP` or
 //!   `IPPROTO_ICMPV6`). The kernel picks the echo identifier on the host, so a reply gets the
 //!   guest's identifier back before it is written to the TUN.
 //! - TCP: never expected, because guest TCP leaves through the vsock egress proxy. A segment
 //!   that arrives anyway gets a reset, so the guest fails at once instead of retransmitting
 //!   into nothing.
-//! - Anything else (other protocols, IPv4 fragments, IPv6 extension headers): dropped and
-//!   counted.
+//! - Anything else (other protocols, fragments): dropped and counted, as pasta does. IPv6
+//!   extension headers other than the fragment header are stepped over.
+//!
+//! A flow's packets leave the host with the TTL they had here, and an ICMP error the host
+//! gets for one (a refused port, a hop that let the TTL run out, a path with a smaller MTU)
+//! goes to the guest as if from the host that sent it, so path MTU discovery and traceroute
+//! work in the guest.
 //!
 //! The gateway addresses stand for host loopback, as pasta's `--map-host-loopback` does:
 //! a datagram to 10.0.2.2 goes to 127.0.0.1 and one to fd00::2 to ::1, and the replies come
@@ -33,9 +37,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -59,6 +63,8 @@ const ICMPV6_DEST_UNREACH: u8 = 1;
 const ICMPV6_PORT_UNREACH: u8 = 4;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
+const ICMP_FRAG_NEEDED: u8 = 4;
+const ICMPV6_PACKET_TOO_BIG: u8 = 2;
 
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -140,7 +146,7 @@ pub struct Counters {
     pub udp_to_guest: AtomicU64,
     pub echo_requests: AtomicU64,
     pub echo_replies: AtomicU64,
-    pub port_unreachable_sent: AtomicU64,
+    pub icmp_errors_sent: AtomicU64,
     pub tcp_resets: AtomicU64,
     pub dropped_malformed: AtomicU64,
     pub dropped_unsupported: AtomicU64,
@@ -168,7 +174,7 @@ impl Counters {
             ("udp_to_guest", read(&self.udp_to_guest)),
             ("echo_requests", read(&self.echo_requests)),
             ("echo_replies", read(&self.echo_replies)),
-            ("port_unreachable_sent", read(&self.port_unreachable_sent)),
+            ("icmp_errors_sent", read(&self.icmp_errors_sent)),
             ("tcp_resets", read(&self.tcp_resets)),
             ("dropped_malformed", read(&self.dropped_malformed)),
             ("dropped_unsupported", read(&self.dropped_unsupported)),
@@ -381,9 +387,30 @@ struct Flow {
     stream_idle: Duration,
     replied: Arc<AtomicBool>,
     guest_sends: u32,
+    /// The TTL the host socket sends with, 0 while it is the host's default.
+    ttl: u8,
 }
 
 impl Flow {
+    /// Have the flow's socket send with the TTL of the guest's packet.
+    fn use_ttl(&mut self, dest: IpAddr, ttl: u8) {
+        if self.ttl == ttl || ttl == 0 {
+            return;
+        }
+        let fd = match &self.send {
+            FlowSender::Udp { socket } => socket.as_raw_fd(),
+            FlowSender::Echo { socket } => socket.get_ref().as_raw_fd(),
+        };
+        let (level, option) = match dest {
+            IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_TTL),
+            IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+        };
+        match set_int_option(fd, level, option, ttl.into()) {
+            Ok(()) => self.ttl = ttl,
+            Err(error) => debug!(%dest, ttl, %error, "could not set a flow's TTL"),
+        }
+    }
+
     fn idle_limit(&self) -> Duration {
         if self.guest_sends > 1 && self.replied.load(Ordering::Relaxed) {
             self.stream_idle
@@ -399,9 +426,6 @@ enum FlowSender {
         /// consults readiness tokio has not observed yet on a new socket and would refuse the
         /// first datagram with `WouldBlock`; the socket is non-blocking either way.
         socket: std::net::UdpSocket,
-        /// The guest's latest datagram on this flow, as an IP packet, which an ICMP error
-        /// quotes.
-        last_packet: Arc<Mutex<Vec<u8>>>,
     },
     Echo {
         socket: Arc<AsyncFd<OwnedFd>>,
@@ -440,9 +464,226 @@ const FOREIGN_LOG_LIMIT: u32 = 8;
 fn send_port_unreachable(out_tx: &mpsc::Sender<Vec<u8>>, counters: &Counters, packet: &[u8]) {
     if let Some(error_packet) = build_port_unreachable(packet) {
         if out_tx.try_send(error_packet).is_ok() {
-            Counters::bump(&counters.port_unreachable_sent);
+            Counters::bump(&counters.icmp_errors_sent);
         }
     }
+}
+
+fn set_int_option(fd: RawFd, level: i32, option: i32, value: i32) -> io::Result<()> {
+    // SAFETY: setsockopt reads the integer it is given, which outlives the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&raw const value).cast(),
+            size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Have the kernel queue the ICMP errors it gets for `fd`'s packets, for [`read_icmp_error`].
+fn queue_icmp_errors(fd: RawFd, dest: IpAddr) -> io::Result<()> {
+    match dest {
+        IpAddr::V4(_) => set_int_option(fd, libc::IPPROTO_IP, libc::IP_RECVERR, 1),
+        IpAddr::V6(_) => set_int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVERR, 1),
+    }
+}
+
+/// An ICMP error the host received for a packet a flow sent.
+#[derive(Debug, PartialEq, Eq)]
+struct IcmpError {
+    kind: u8,
+    code: u8,
+    /// The path's MTU, where the error reports one.
+    info: u32,
+    /// Who sent it.
+    from: Option<IpAddr>,
+    /// What the error quoted of the flow's packet, after the UDP header for a datagram and
+    /// from the ICMP header for an echo request.
+    quoted: Vec<u8>,
+}
+
+/// The next entry of a socket's error queue: `None` when it is empty, and `Some(None)` for an
+/// error this host made itself, for which there is no ICMP message.
+fn read_icmp_error(fd: RawFd) -> Option<Option<IcmpError>> {
+    #[repr(C)]
+    union Control {
+        _align: libc::cmsghdr,
+        bytes: [u8; 512],
+    }
+    let mut quoted = vec![0u8; ICMPV6_QUOTE_MAX];
+    let mut control = Control { bytes: [0; 512] };
+    let mut iov = libc::iovec {
+        iov_base: quoted.as_mut_ptr().cast(),
+        iov_len: quoted.len(),
+    };
+    // SAFETY: all zeroes is a valid msghdr.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &raw mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = (&raw mut control).cast();
+    message.msg_controllen = size_of::<Control>() as _;
+    // SAFETY: every pointer in `message` is to a live local of the length given beside it.
+    let n = unsafe {
+        libc::recvmsg(
+            fd,
+            &raw mut message,
+            libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT,
+        )
+    };
+    if n < 0 {
+        return None;
+    }
+    quoted.truncate(n as usize);
+    // SAFETY: the CMSG macros walk the control buffer recvmsg filled, within the length it set.
+    let mut header = unsafe { libc::CMSG_FIRSTHDR(&raw const message) };
+    while !header.is_null() {
+        // SAFETY: `header` is not null, so it points at a whole header in the buffer.
+        let (level, kind, len) = unsafe {
+            (
+                (*header).cmsg_level,
+                (*header).cmsg_type,
+                (*header).cmsg_len,
+            )
+        };
+        // SAFETY: arithmetic on a constant.
+        let data_len = len - unsafe { libc::CMSG_LEN(0) } as usize;
+        let ours = matches!(
+            (level, kind),
+            (libc::IPPROTO_IP, libc::IP_RECVERR) | (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+        );
+        if ours && data_len >= size_of::<libc::sock_extended_err>() {
+            // SAFETY: the length was just checked; the read does not need the alignment.
+            let data = unsafe { libc::CMSG_DATA(header) };
+            let error: libc::sock_extended_err = unsafe { std::ptr::read_unaligned(data.cast()) };
+            if !matches!(
+                error.ee_origin,
+                libc::SO_EE_ORIGIN_ICMP | libc::SO_EE_ORIGIN_ICMP6
+            ) {
+                return Some(None);
+            }
+            // The sender's address follows the error: a sockaddr_in or a sockaddr_in6.
+            // SAFETY: `data_len` bytes of the buffer start at `data`.
+            let sender = unsafe {
+                std::slice::from_raw_parts(
+                    data.add(size_of::<libc::sock_extended_err>()),
+                    data_len - size_of::<libc::sock_extended_err>(),
+                )
+            };
+            let family = sender
+                .first_chunk::<2>()
+                .map(|b| i32::from(u16::from_ne_bytes(*b)));
+            let from = match family {
+                Some(libc::AF_INET) => sender
+                    .get(4..8)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map(IpAddr::from),
+                Some(libc::AF_INET6) => sender
+                    .get(8..24)
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                    .map(IpAddr::from),
+                _ => None,
+            };
+            return Some(Some(IcmpError {
+                kind: error.ee_type,
+                code: error.ee_code,
+                info: error.ee_info,
+                from,
+                quoted,
+            }));
+        }
+        // SAFETY: as for CMSG_FIRSTHDR.
+        header = unsafe { libc::CMSG_NXTHDR(&raw const message, header) };
+    }
+    Some(None)
+}
+
+/// What a flow's ICMP errors quote: the packet as the guest sent it.
+#[derive(Clone, Copy)]
+enum Quote {
+    Udp {
+        guest: SocketAddr,
+        dest: SocketAddr,
+    },
+    Echo {
+        guest: IpAddr,
+        dest: IpAddr,
+        id: u16,
+    },
+}
+
+impl Quote {
+    fn addresses(&self) -> (IpAddr, IpAddr) {
+        match self {
+            Quote::Udp { guest, dest } => (guest.ip(), dest.ip()),
+            Quote::Echo { guest, dest, .. } => (*guest, *dest),
+        }
+    }
+
+    fn packet(&self, quoted: &[u8]) -> Option<Vec<u8>> {
+        match *self {
+            Quote::Udp { guest, dest } => build_udp_packet(guest, dest, quoted),
+            Quote::Echo { guest, dest, id } => {
+                let mut request = quoted.to_vec();
+                request.get_mut(4..6)?.copy_from_slice(&id.to_be_bytes());
+                let protocol = match dest {
+                    IpAddr::V4(_) => PROTO_ICMP,
+                    IpAddr::V6(_) => PROTO_ICMPV6,
+                };
+                build_ip(guest, dest, protocol, &request)
+            }
+        }
+    }
+}
+
+/// The packet that tells the guest of `error`. The sender is the host that sent the error,
+/// except that host loopback is the gateway to the guest, which is the flow's destination.
+fn build_reported_error(quote: &Quote, error: &IcmpError) -> Option<Vec<u8>> {
+    let (guest, dest) = quote.addresses();
+    let from = match error.from {
+        Some(from) if from.is_ipv4() == dest.is_ipv4() && !from.is_loopback() => from,
+        _ => dest,
+    };
+    let rest = match (dest, error.kind, error.code) {
+        (IpAddr::V4(_), ICMP_DEST_UNREACH, ICMP_FRAG_NEEDED) => {
+            u32::from(u16::try_from(error.info).unwrap_or(u16::MAX))
+        }
+        (IpAddr::V6(_), ICMPV6_PACKET_TOO_BIG, _) => error.info,
+        _ => 0,
+    };
+    build_icmp_error(
+        from,
+        guest,
+        (error.kind, error.code, rest),
+        &quote.packet(&error.quoted)?,
+    )
+}
+
+/// Empty a flow's error queue, giving the guest each ICMP error in it. Returns how many
+/// entries it held. Whoever sees the socket fail calls this, the flow's receiver or a send:
+/// the kernel hands each entry to one of them.
+fn report_icmp_errors(
+    fd: RawFd,
+    quote: &Quote,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    counters: &Counters,
+) -> usize {
+    let mut entries = 0;
+    while let Some(entry) = read_icmp_error(fd) {
+        entries += 1;
+        let packet = entry.and_then(|error| build_reported_error(quote, &error));
+        // Not worth a wait: a router limits the rate of its ICMP errors too.
+        if packet.is_some_and(|packet| out_tx.try_send(packet).is_ok()) {
+            Counters::bump(&counters.icmp_errors_sent);
+        }
+    }
+    entries
 }
 
 fn millis_since(start: Instant) -> u64 {
@@ -484,11 +725,11 @@ impl State {
         }
         match (ip.protocol, ip.src) {
             (PROTO_UDP, _) => {
-                self.handle_udp(&ip, packet).await;
+                self.handle_udp(&ip, packet);
                 None
             }
             (PROTO_ICMP, IpAddr::V4(_)) | (PROTO_ICMPV6, IpAddr::V6(_)) => {
-                self.handle_echo(&ip).await;
+                self.handle_echo(&ip);
                 None
             }
             (PROTO_TCP, _) => {
@@ -572,7 +813,7 @@ impl State {
         false
     }
 
-    async fn handle_udp(&mut self, ip: &IpPacket<'_>, packet: &[u8]) {
+    fn handle_udp(&mut self, ip: &IpPacket<'_>, packet: &[u8]) {
         let Some(udp) = parse_udp(ip.payload) else {
             Counters::bump(&self.counters.dropped_malformed);
             return;
@@ -608,24 +849,20 @@ impl State {
         flow.last_used
             .store(millis_since(self.start), Ordering::Relaxed);
         flow.guest_sends = flow.guest_sends.saturating_add(1);
-        let FlowSender::Udp {
-            socket,
-            last_packet,
-        } = &flow.send
-        else {
+        flow.use_ttl(ip.dst, ip.ttl);
+        let FlowSender::Udp { socket } = &flow.send else {
             return;
         };
-        {
-            let mut last = last_packet.lock().expect("last packet lock");
-            last.clear();
-            last.extend_from_slice(packet);
+        let mut sent = socket.send(udp.data);
+        if sent.is_err() {
+            // The report of an earlier datagram's ICMP error, which this send was given in
+            // place of being sent. A send that failed for itself fails again.
+            let quote = Quote::Udp { guest, dest };
+            report_icmp_errors(socket.as_raw_fd(), &quote, &self.out_tx, &self.counters);
+            sent = socket.send(udp.data);
         }
-        match socket.send(udp.data) {
+        match sent {
             Ok(_) => Counters::bump(&self.counters.udp_to_host),
-            Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {
-                // A refusal from an earlier datagram, reported on this send.
-                send_port_unreachable(&self.out_tx, &self.counters, packet);
-            }
             Err(error) => {
                 debug!(%dest, error = %error, "a UDP send to the host failed");
                 Counters::bump(&self.counters.dropped_host_errors);
@@ -641,17 +878,16 @@ impl State {
         };
         let std_socket = std::net::UdpSocket::bind(bind)?;
         std_socket.set_nonblocking(true)?;
+        queue_icmp_errors(std_socket.as_raw_fd(), host_dest.ip())?;
         std_socket.connect(host_dest)?;
         let sender = std_socket.try_clone()?;
         let socket = Arc::new(tokio::net::UdpSocket::from_std(std_socket)?);
         let last_used = Arc::new(AtomicU64::new(millis_since(self.start)));
-        let last_packet = Arc::new(Mutex::new(Vec::new()));
         let replied = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(udp_flow_receiver(
             socket.clone(),
             guest,
             dest,
-            last_packet.clone(),
             FlowActivity {
                 last_used: last_used.clone(),
                 replied: replied.clone(),
@@ -663,18 +899,16 @@ impl State {
         Ok(Flow {
             last_used,
             task,
-            send: FlowSender::Udp {
-                socket: sender,
-                last_packet,
-            },
+            send: FlowSender::Udp { socket: sender },
             idle: self.config.udp_idle,
             stream_idle: self.config.udp_stream_idle,
             replied,
             guest_sends: 0,
+            ttl: 0,
         })
     }
 
-    async fn handle_echo(&mut self, ip: &IpPacket<'_>) {
+    fn handle_echo(&mut self, ip: &IpPacket<'_>) {
         let Some(echo) = parse_echo_request(ip) else {
             // An ICMP message other than an echo request, or a short one.
             Counters::bump(&self.counters.dropped_unsupported);
@@ -715,9 +949,10 @@ impl State {
                 }
             }
         }
-        let flow = self.flows.get(&key).expect("the flow was just made");
+        let flow = self.flows.get_mut(&key).expect("the flow was just made");
         flow.last_used
             .store(millis_since(self.start), Ordering::Relaxed);
+        flow.use_ttl(ip.dst, ip.ttl);
         let FlowSender::Echo { socket } = &flow.send else {
             return;
         };
@@ -768,6 +1003,7 @@ impl State {
             stream_idle: self.config.icmp_idle,
             replied: Arc::new(AtomicBool::new(false)),
             guest_sends: 0,
+            ttl: 0,
         })
     }
 
@@ -837,14 +1073,11 @@ impl FlowActivity {
 
 /// Carry a UDP flow's replies to the guest. The receive buffer is allocated once a datagram
 /// is ready, so an idle flow holds none. A host socket error is the report of an ICMP error
-/// for an earlier datagram, which the kernel hands to one receive and clears: a refusal
-/// becomes a port unreachable quoting the guest's last datagram, and any other error is
-/// counted and the flow goes on.
+/// for an earlier datagram, which the guest gets from the error queue; the flow goes on.
 async fn udp_flow_receiver(
     socket: Arc<tokio::net::UdpSocket>,
     guest: SocketAddr,
     dest: SocketAddr,
-    last_packet: Arc<Mutex<Vec<u8>>>,
     activity: FlowActivity,
     out_tx: mpsc::Sender<Vec<u8>>,
     counters: Arc<Counters>,
@@ -877,19 +1110,12 @@ async fn udp_flow_receiver(
                     }
                 }
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {
-                let quoted = last_packet.lock().expect("last packet lock").clone();
-                match build_port_unreachable(&quoted) {
-                    Some(packet) => {
-                        Counters::bump(&counters.port_unreachable_sent);
-                        packet
-                    }
-                    None => continue,
-                }
-            }
             Err(error) => {
-                debug!(%dest, error = %error, "a UDP flow's host socket reported an error");
-                Counters::bump(&counters.dropped_host_errors);
+                let quote = Quote::Udp { guest, dest };
+                if report_icmp_errors(socket.as_raw_fd(), &quote, &out_tx, &counters) == 0 {
+                    debug!(%dest, error = %error, "a UDP flow's host socket reported an error");
+                    Counters::bump(&counters.dropped_host_errors);
+                }
                 continue;
             }
         };
@@ -934,9 +1160,16 @@ async fn echo_flow_receiver(
         let (n, source) = match read {
             Ok(read) => read,
             Err(error) => {
-                // The report of an ICMP error for an earlier request, handed to one receive.
-                debug!(%dest, error = %error, "an echo flow's ping socket reported an error");
-                Counters::bump(&counters.dropped_host_errors);
+                // The report of an ICMP error for an earlier request.
+                let quote = Quote::Echo {
+                    guest,
+                    dest,
+                    id: guest_id,
+                };
+                if report_icmp_errors(socket.as_raw_fd(), &quote, &out_tx, &counters) == 0 {
+                    debug!(%dest, error = %error, "an echo flow's ping socket reported an error");
+                    Counters::bump(&counters.dropped_host_errors);
+                }
                 continue;
             }
         };
@@ -980,6 +1213,7 @@ fn open_ping_socket(dest: IpAddr) -> io::Result<OwnedFd> {
     }
     // SAFETY: `raw` is a descriptor this function just made.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    queue_icmp_errors(raw, dest)?;
     let addr = nix::sys::socket::SockaddrStorage::from(SocketAddr::new(dest, 0));
     nix::sys::socket::connect(fd.as_raw_fd(), &addr).map_err(io::Error::from)?;
     Ok(fd)
@@ -999,6 +1233,8 @@ struct IpPacket<'a> {
     src: IpAddr,
     dst: IpAddr,
     protocol: u8,
+    /// The TTL, or IPv6's hop limit.
+    ttl: u8,
     /// The transport header and data, cut to the length the IP header gives.
     payload: &'a [u8],
 }
@@ -1027,6 +1263,7 @@ fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
                 src: IpAddr::V4(src),
                 dst: IpAddr::V4(dst),
                 protocol: packet[9],
+                ttl: packet[8],
                 payload: &packet[header_len..total_len],
             })
         }
@@ -1038,11 +1275,7 @@ fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
             if 40 + payload_len > packet.len() {
                 return Err(ParseError::Malformed);
             }
-            let next = packet[6];
-            if !matches!(next, PROTO_UDP | PROTO_TCP | PROTO_ICMPV6) {
-                // An extension header, or a protocol this forwarder does not carry.
-                return Err(ParseError::Unsupported);
-            }
+            let (protocol, payload) = skip_ipv6_options(packet[6], &packet[40..40 + payload_len])?;
             let mut src = [0u8; 16];
             src.copy_from_slice(&packet[8..24]);
             let mut dst = [0u8; 16];
@@ -1050,11 +1283,38 @@ fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
             Ok(IpPacket {
                 src: IpAddr::V6(Ipv6Addr::from(src)),
                 dst: IpAddr::V6(Ipv6Addr::from(dst)),
-                protocol: next,
-                payload: &packet[40..40 + payload_len],
+                protocol,
+                ttl: packet[7],
+                payload,
             })
         }
         _ => Err(ParseError::Malformed),
+    }
+}
+
+/// The transport protocol of an IPv6 packet and its segment: what follows the hop-by-hop,
+/// routing and destination options headers, the first of which is of type `next`.
+fn skip_ipv6_options(
+    mut next: u8,
+    mut data: &[u8],
+) -> std::result::Result<(u8, &[u8]), ParseError> {
+    const HOP_BY_HOP: u8 = 0;
+    const ROUTING: u8 = 43;
+    const DESTINATION: u8 = 60;
+    loop {
+        match next {
+            PROTO_UDP | PROTO_TCP | PROTO_ICMPV6 => return Ok((next, data)),
+            HOP_BY_HOP | ROUTING | DESTINATION => {
+                let [following, length, ..] = *data else {
+                    return Err(ParseError::Malformed);
+                };
+                // In units of 8 bytes, the first not counted.
+                let length = (usize::from(length) + 1) * 8;
+                data = data.get(length..).ok_or(ParseError::Malformed)?;
+                next = following;
+            }
+            _ => return Err(ParseError::Unsupported),
+        }
     }
 }
 
@@ -1202,30 +1462,35 @@ fn build_udp_packet(src: SocketAddr, dst: SocketAddr, data: &[u8]) -> Option<Vec
 /// guest sent: from the packet's destination back to its source, quoting the packet.
 fn build_port_unreachable(offending: &[u8]) -> Option<Vec<u8>> {
     let ip = parse_ip(offending).ok()?;
-    let (kind, code, protocol, quote_max) = match ip.src {
-        IpAddr::V4(_) => (
-            ICMP_DEST_UNREACH,
-            ICMP_PORT_UNREACH,
-            PROTO_ICMP,
-            ICMPV4_QUOTE_MAX,
-        ),
-        IpAddr::V6(_) => (
-            ICMPV6_DEST_UNREACH,
-            ICMPV6_PORT_UNREACH,
-            PROTO_ICMPV6,
-            ICMPV6_QUOTE_MAX,
-        ),
+    let (kind, code) = match ip.src {
+        IpAddr::V4(_) => (ICMP_DEST_UNREACH, ICMP_PORT_UNREACH),
+        IpAddr::V6(_) => (ICMPV6_DEST_UNREACH, ICMPV6_PORT_UNREACH),
+    };
+    build_icmp_error(ip.dst, ip.src, (kind, code, 0), offending)
+}
+
+/// The ICMP error `(type, code, rest of header)` from `from` to `to`, quoting `offending`.
+fn build_icmp_error(
+    from: IpAddr,
+    to: IpAddr,
+    (kind, code, rest): (u8, u8, u32),
+    offending: &[u8],
+) -> Option<Vec<u8>> {
+    let (protocol, quote_max) = match to {
+        IpAddr::V4(_) => (PROTO_ICMP, ICMPV4_QUOTE_MAX),
+        IpAddr::V6(_) => (PROTO_ICMPV6, ICMPV6_QUOTE_MAX),
     };
     let quote = &offending[..offending.len().min(quote_max)];
     let mut message = Vec::with_capacity(8 + quote.len());
-    message.extend_from_slice(&[kind, code, 0, 0, 0, 0, 0, 0]);
+    message.extend_from_slice(&[kind, code, 0, 0]);
+    message.extend_from_slice(&rest.to_be_bytes());
     message.extend_from_slice(quote);
-    let sum = match ip.src {
+    let sum = match to {
         IpAddr::V4(_) => checksum(&message),
-        IpAddr::V6(_) => transport_checksum(ip.dst, ip.src, PROTO_ICMPV6, &message),
+        IpAddr::V6(_) => transport_checksum(from, to, PROTO_ICMPV6, &message),
     };
     message[2..4].copy_from_slice(&sum.to_be_bytes());
-    build_ip(ip.dst, ip.src, protocol, &message)
+    build_ip(from, to, protocol, &message)
 }
 
 /// An echo reply from `src` to `dst` with the guest's identifier, from the reply the host's
@@ -1551,6 +1816,196 @@ mod tests {
         assert_eq!(checksum(ip.payload), 0, "ICMP checksum");
         assert_eq!(&ip.payload[8..], &sent[..], "the error quotes the datagram");
         h.stop().await;
+    }
+
+    /// An IPv6 datagram behind option headers reaches its server; one behind a fragment
+    /// header, or cut short inside an option, does not.
+    #[tokio::test]
+    async fn tun_forward_steps_over_ipv6_option_headers() {
+        let (server, _task) = echo_server("[::1]:0").await;
+        let mut h = Harness::start(ForwarderConfig::default());
+        let plain = udp6(40010, gateway6(), server.port(), b"opt");
+        // Hop-by-hop (8 bytes), then destination options (16 bytes), each PadN.
+        let mut options = vec![60, 0, 1, 4, 0, 0, 0, 0];
+        options.extend_from_slice(&[PROTO_UDP, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let with = |first: u8, headers: &[u8]| {
+            let mut packet = plain[..40].to_vec();
+            packet[6] = first;
+            let length = (headers.len() + plain.len() - 40) as u16;
+            packet[4..6].copy_from_slice(&length.to_be_bytes());
+            packet.extend_from_slice(headers);
+            packet.extend_from_slice(&plain[40..]);
+            packet
+        };
+        h.send(with(44, &[PROTO_UDP, 0, 0, 0, 0, 0, 0, 1])).await;
+        h.send(with(0, &[PROTO_UDP, 200, 0, 0, 0, 0, 0, 0])).await;
+        h.send(with(0, &options)).await;
+        let reply = h.next().await;
+        assert_eq!(
+            parse_udp(parse_ip(&reply).unwrap().payload).unwrap().data,
+            b"echo:opt"
+        );
+        assert_eq!(read(&h.counters.udp_to_host), 1);
+        assert_eq!(read(&h.counters.dropped_unsupported), 1);
+        assert_eq!(read(&h.counters.dropped_malformed), 1);
+        h.stop().await;
+    }
+
+    /// A datagram leaves the host with the TTL the guest gave it, and the next one with its own.
+    #[tokio::test]
+    async fn tun_forward_datagrams_keep_the_guests_ttl() {
+        for v6 in [false, true] {
+            let server = std::net::UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" });
+            let server = server.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let on = nix::sys::socket::sockopt::Ipv4RecvTtl;
+            let on6 = nix::sys::socket::sockopt::Ipv6RecvHopLimit;
+            if v6 {
+                nix::sys::socket::setsockopt(&server, on6, &true).unwrap();
+            } else {
+                nix::sys::socket::setsockopt(&server, on, &true).unwrap();
+            }
+            let h = Harness::start(ForwarderConfig::default());
+            for ttl in [7u8, 9] {
+                let packet = if v6 {
+                    let mut packet = udp6(40011, gateway6(), port, b"ttl");
+                    packet[7] = ttl;
+                    packet
+                } else {
+                    let mut packet = udp4(40011, GATEWAY4, port, b"ttl");
+                    packet[8] = ttl;
+                    packet
+                };
+                h.send(packet).await;
+                let raw = server.as_raw_fd();
+                let received = tokio::task::spawn_blocking(move || {
+                    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
+                    let mut data = [0u8; 16];
+                    let mut iov = [io::IoSliceMut::new(&mut data)];
+                    let mut control = nix::cmsg_space!(i32);
+                    let message =
+                        recvmsg::<()>(raw, &mut iov, Some(&mut control), MsgFlags::empty());
+                    let found = message.unwrap().cmsgs().unwrap().find_map(|c| match c {
+                        ControlMessageOwned::Ipv4Ttl(ttl) => Some(ttl),
+                        ControlMessageOwned::Ipv6HopLimit(ttl) => Some(ttl),
+                        _ => None,
+                    });
+                    found
+                });
+                let received = tokio::time::timeout(Duration::from_secs(120), received);
+                assert_eq!(
+                    received.await.expect("a datagram arrived").unwrap(),
+                    Some(i32::from(ttl))
+                );
+            }
+            h.stop().await;
+        }
+    }
+
+    /// Every refused datagram of a burst is answered, each error quoting its own datagram, in
+    /// both families: the report of one never costs the next its send.
+    #[tokio::test]
+    async fn tun_forward_every_refused_datagram_is_answered_with_its_own_quote() {
+        let (_held, refused) = crate::test_ports::reserved_port();
+        let mut h = Harness::start(ForwarderConfig {
+            host_loopback_v4: *refused.ip(),
+            ..Default::default()
+        });
+        let sent: Vec<_> = (0..5u8)
+            .map(|i| udp4(40012, GATEWAY4, refused.port(), &[b'a' + i; 9]))
+            .collect();
+        for packet in &sent {
+            h.send(packet.clone()).await;
+        }
+        for packet in &sent {
+            let error = h.next().await;
+            let ip = parse_ip(&error).unwrap();
+            assert_eq!((ip.src, ip.protocol), (GATEWAY4.into(), PROTO_ICMP));
+            assert_eq!(&ip.payload[8..], &packet[..]);
+        }
+        assert_eq!(read(&h.counters.udp_to_host), 5);
+        h.stop().await;
+
+        // ::1 with a port of an IPv4-only socket is refused.
+        let mut h = Harness::start(ForwarderConfig::default());
+        let v6_only = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let port = v6_only.local_addr().unwrap().port();
+        drop(v6_only);
+        let packet = udp6(40013, gateway6(), port, b"six");
+        h.send(packet.clone()).await;
+        let error = h.next().await;
+        let ip = parse_ip(&error).unwrap();
+        assert_eq!((ip.src, ip.protocol), (gateway6().into(), PROTO_ICMPV6));
+        assert_eq!(
+            (ip.payload[0], ip.payload[1]),
+            (ICMPV6_DEST_UNREACH, ICMPV6_PORT_UNREACH)
+        );
+        assert_eq!(&ip.payload[8..], &packet[..]);
+        h.stop().await;
+    }
+
+    /// What the guest is told of an error from the path: the router that sent it, its type and
+    /// code, the MTU it gave, and the guest's own packet.
+    #[test]
+    fn tun_forward_errors_from_the_path_name_their_sender_and_its_mtu() {
+        let router: IpAddr = "198.51.100.1".parse().unwrap();
+        let router6: IpAddr = "2001:db8:1::1".parse().unwrap();
+        let udp = Quote::Udp {
+            guest: "10.0.2.100:4000".parse().unwrap(),
+            dest: "192.0.2.9:33434".parse().unwrap(),
+        };
+        let udp6 = Quote::Udp {
+            guest: "[fd00::100]:4000".parse().unwrap(),
+            dest: "[2001:db8::9]:33434".parse().unwrap(),
+        };
+        let ping = Quote::Echo {
+            guest: GUEST4.into(),
+            dest: "192.0.2.9".parse().unwrap(),
+            id: 0x1234,
+        };
+        let request = [ICMP_ECHO_REQUEST, 0, 0, 0, 0xab, 0xcd, 0, 3, b'x'];
+        for (quote, from, kind, code, info, rest, quoted) in [
+            (udp, router, 11, 0, 0, 0, &b"probe"[..]),
+            (udp, router, 3, 4, 1400, 1400, &b"probe"[..]),
+            (udp6, router6, 2, 0, 1280, 1280, &b"probe"[..]),
+            (ping, router, 11, 0, 0, 0, &request[..]),
+        ] {
+            let error = IcmpError {
+                kind,
+                code,
+                info,
+                from: Some(from),
+                quoted: quoted.to_vec(),
+            };
+            let packet = build_reported_error(&quote, &error).unwrap();
+            let ip = parse_ip(&packet).unwrap();
+            let (guest, dest) = quote.addresses();
+            assert_eq!((ip.src, ip.dst), (from, guest));
+            assert_eq!((ip.payload[0], ip.payload[1]), (kind, code));
+            assert_eq!(ip.payload[4..8], u32::to_be_bytes(rest));
+            let sum = match guest {
+                IpAddr::V4(_) => checksum(ip.payload),
+                IpAddr::V6(_) => transport_checksum(from, guest, PROTO_ICMPV6, ip.payload),
+            };
+            assert_eq!(sum, 0);
+            let original = parse_ip(&ip.payload[8..]).unwrap();
+            assert_eq!((original.src, original.dst), (guest, dest));
+            if let Quote::Echo { id, .. } = quote {
+                assert_eq!(original.payload[4..6], id.to_be_bytes());
+            } else {
+                assert_eq!(parse_udp(original.payload).unwrap().data, quoted);
+            }
+        }
+        // Host loopback is the gateway to the guest.
+        let refused = IcmpError {
+            kind: 3,
+            code: 3,
+            info: 0,
+            from: Some(Ipv4Addr::LOCALHOST.into()),
+            quoted: b"probe".to_vec(),
+        };
+        let packet = build_reported_error(&udp, &refused).unwrap();
+        assert_eq!(parse_ip(&packet).unwrap().src, udp.addresses().1);
     }
 
     /// With --host-loopback-ports, a datagram reaches a listed port through the gateway. An
@@ -2024,10 +2479,10 @@ mod tests {
         let mut fragment = udp4(1000, Ipv4Addr::new(192, 0, 2, 1), 53, b"x");
         fragment[6] |= 0x20;
         h.send(fragment).await;
-        // An IPv6 hop-by-hop extension header.
-        let mut extension = udp6(1000, "2001:db8::1".parse().unwrap(), 53, b"x");
-        extension[6] = 0;
-        h.send(extension).await;
+        // An IPv6 fragment.
+        let mut fragment = udp6(1000, "2001:db8::1".parse().unwrap(), 53, b"x");
+        fragment[6] = 44;
+        h.send(fragment).await;
         h.nothing_within(Duration::from_millis(200)).await;
         assert_eq!(read(&h.counters.dropped_foreign_source), 1);
         assert_eq!(read(&h.counters.dropped_unsupported), 2);
