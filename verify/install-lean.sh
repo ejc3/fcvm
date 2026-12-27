@@ -10,6 +10,9 @@
 #
 # To take another slean, change lean-toolchain and slean.sha256sums (from the release's SHA256SUMS)
 # together. A release with no line there is refused.
+#
+# Linux only: the lock that keeps two runs sharing ELAN_HOME from replacing each other's toolchain is
+# `flock`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 pin="${ELAN_TOOLCHAIN:-$(tr -d '[:space:]' < "$here/lean-toolchain")}"
@@ -26,7 +29,6 @@ esac
 case "$(uname -sm)" in
   "Linux x86_64") platform=linux ;;
   "Linux aarch64") platform=linux_aarch64 ;;
-  "Darwin arm64") platform=darwin_aarch64 ;;
   *) echo "install-lean.sh: no slean is pinned for $(uname -sm)" >&2; exit 1 ;;
 esac
 
@@ -34,14 +36,18 @@ to="$elan/toolchains/vjeux--slean---$tag" # elan's own name for it
 archive="slean-${tag#v}-$platform.tar.zst"
 want="$(awk -v a="$archive" '$2 == a { print $1 }' "$here/slean.sha256sums")"
 [ -n "$want" ] || { echo "install-lean.sh: slean.sha256sums has no line for $archive" >&2; exit 1; }
+mkdir -p "$elan/toolchains"
+# Held from before the marker is read until the toolchain is in place: a run that waited here finds
+# the marker and leaves the toolchain that another run is now using.
+exec 9> "$elan/vjeux--slean---$tag.lock"
+flock 9
 [ "$(cat "$to/checked.sha256" 2> /dev/null)" = "$want" ] && exit 0
 
-mkdir -p "$elan/toolchains"
 tmp="$(mktemp -d "$elan/slean.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 curl -sSfL --retry 5 --retry-all-errors --retry-max-time 90 -o "$tmp/$archive" \
   "https://github.com/vjeux/slean/releases/download/$tag/$archive"
-if command -v sha256sum > /dev/null; then got="$(sha256sum "$tmp/$archive")"; else got="$(shasum -a 256 "$tmp/$archive")"; fi
+got="$(sha256sum "$tmp/$archive")"
 if [ "${got%% *}" != "$want" ]; then
   echo "install-lean.sh: $archive is ${got%% *}, not the $want of slean.sha256sums: not installed" >&2
   exit 1
