@@ -1629,10 +1629,16 @@ const POOL_SLOTS: usize = 4096;
 /// How long the server's pool takes to destroy its namespaces once the sandboxes are gone.
 const POOL_STOP_SECS: u64 = 2;
 
-/// The namespace pool of a server on a host with `cpus`, or none.
-fn pool_size(args: &ServeArgs, cpus: usize) -> Option<crate::netpool::server::Size> {
+/// The namespace pool of a server on a host with `cpus`, or none. `env_no_snapshot` is
+/// `FCVM_NO_SNAPSHOT` set non-empty: the sandboxes inherit it, and one that boots takes no
+/// namespace from a pool.
+fn pool_size(
+    args: &ServeArgs,
+    cpus: usize,
+    env_no_snapshot: bool,
+) -> Option<crate::netpool::server::Size> {
     let ready = args.ready_networks.unwrap_or((2 * cpus).min(128));
-    (ready > 0 && !args.no_snapshot).then_some(crate::netpool::server::Size {
+    (ready > 0 && !args.no_snapshot && !env_no_snapshot).then_some(crate::netpool::server::Size {
         slots: POOL_SLOTS.max(ready),
         ready,
     })
@@ -1696,7 +1702,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     let fcvm_bin = std::env::current_exe().context("resolving the fcvm binary")?;
     // Nothing waits for it: until a namespace is free, a sandbox builds its own.
     let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
-    let mut pool = pool_size(&args, cpus).and_then(|size| {
+    let env_no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
+    let mut pool = pool_size(&args, cpus, env_no_snapshot).and_then(|size| {
         NetworkPool::start(&fcvm_bin, bound.port(), size)
             .inspect_err(|e| warn!(error = %format!("{e:#}"), "sandboxes build their own networks"))
             .ok()
@@ -1814,14 +1821,21 @@ mod tests {
     #[test]
     fn the_network_pool_is_sized_by_the_host_and_off_when_nothing_would_use_it() {
         let ready = |extra: &[&str], cpus| {
-            pool_size(&parse_serve(extra).unwrap(), cpus).map(|size| size.ready)
+            pool_size(&parse_serve(extra).unwrap(), cpus, false).map(|size| size.ready)
         };
         assert_eq!(ready(&[], 4), Some(8));
         assert_eq!(ready(&[], 96), Some(128));
         assert_eq!(ready(&["--ready-networks", "5"], 96), Some(5));
         assert_eq!(ready(&["--ready-networks", "0"], 96), None);
         assert_eq!(ready(&["--no-snapshot"], 96), None);
-        let size = pool_size(&parse_serve(&["--ready-networks", "9000"]).unwrap(), 1).unwrap();
+        let size = pool_size(
+            &parse_serve(&["--ready-networks", "9000"]).unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+        // FCVM_NO_SNAPSHOT reaches the sandboxes, which then boot and never ask the pool.
+        assert!(pool_size(&parse_serve(&[]).unwrap(), 4, true).is_none());
         assert_eq!((size.slots, size.ready), (9000, 9000));
     }
 
