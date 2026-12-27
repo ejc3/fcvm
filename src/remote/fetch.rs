@@ -898,7 +898,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("in");
         for made in ["snapshot", "external"] {
-            crate::paths::ensure_dir(&root.join(made)).unwrap();
+            crate::paths::ensure_dir(root.join(made)).unwrap();
         }
         std::fs::write(root.join("snapshot/memory.bin"), [1; 4096]).unwrap();
         // Several chunks, so that the table is written more than once.
