@@ -123,7 +123,7 @@ start() {
     local i; for i in $(seq 300); do [ "$("$FCVM" netpool stats 2>/dev/null | jq -r .ready)" = "${SLOTS:-24}" ] && { log started; return; }; sleep .1; done
     echo "BLOCKED: the namespace pool did not fill; see $WORK/log/netpool.log" >&2; exit 3
 }
-tune() { local t lines="" x; for t in $TUNE; do IFS=, read -r -a x <<< "$t"; arm "$t" "${x[4]:-shell}" "${x[@]:0:4}" "tune-$(tr , - <<< "$t")" >> "$WORK/arms.tmp"; done
+tune() { local t lines="" x; : > "$WORK/arms.tmp"; for t in $TUNE; do IFS=, read -r -a x <<< "$t"; arm "$t" "${x[4]:-shell}" "${x[@]:0:4}" "tune-$(tr , - <<< "$t")" >> "$WORK/arms.tmp"; done
     lines="$(cat "$WORK/arms.tmp")"; rm "$WORK/arms.tmp"; quiet; harness "$lines" sites "$1/tune" --reps "${TUNE_REPS:-4}"; unserve; }
 measure() { local s t k; read -r -a t <<< "$TUNED"
     for s in $SUITES; do : > "$WORK/arms.tmp"

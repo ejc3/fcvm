@@ -709,7 +709,7 @@ mod tests {
     fn a_chromium_only_transform_is_no_work_of_the_kitesurf_side() {
         let mut order = overlay(1);
         let o = order.overlay.as_mut().unwrap();
-        (o.text, o.transform, o.chromium_only) = (None, Some("invert".into()), true);
+        (o.text, o.transform, o.chromium_only) = (None, Some("tilt".into()), true);
         assert!(plain(&order, 1));
         assert!(!plain(&order, 0));
     }
