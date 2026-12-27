@@ -323,12 +323,12 @@ describe("the mock's overlay, as the coordinator applies it", () => {
     expect(await r.apply("v1", "renders_overlay", { text: "  hello   there " }, reply)).toEqual({ outcome: "committed", summary: "text" });
     expect(parseRenders(r.state())!.overlay).toMatchObject({ text: "hello there", chromium_only: false });
     expect(await r.apply("v1", "renders_transform", { name: "mirror" }, reply)).toEqual({ outcome: "refused", reason: reason("t2") });
-    expect(await r.apply("v2", "renders_transform", { name: "invert" }, reply)).toEqual({ outcome: "refused", reason: reason("t3") });
+    expect(await r.apply("v2", "renders_transform", { name: "tilt" }, reply)).toEqual({ outcome: "refused", reason: reason("t3") });
     expect(await r.apply("v3", "renders_transform", { name: "css" }, reply)).toEqual({ outcome: "refused", reason: reason("t7") });
     expect(await r.apply("v3", "renders_overlay", { text: "forbidden word" }, reply)).toEqual({ outcome: "refused", reason: reason("t6") });
     now += 11_000;
-    expect(await r.apply("v2", "renders_transform", { name: "invert" }, reply)).toMatchObject({ outcome: "committed" });
-    expect(parseRenders(r.state())!.overlay).toMatchObject({ text: "hello there", transform: "invert", chromium_only: true });
+    expect(await r.apply("v2", "renders_transform", { name: "tilt" }, reply)).toMatchObject({ outcome: "committed" });
+    expect(parseRenders(r.state())!.overlay).toMatchObject({ text: "hello there", transform: "tilt", chromium_only: true });
     now += 31_000;
     expect(await r.apply("v1", "renders_clear", {}, reply)).toMatchObject({ outcome: "committed" });
     now += 31_000;

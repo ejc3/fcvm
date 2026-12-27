@@ -304,6 +304,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
+        SnapshotCommands::Pack(args) => super::snapshot_remote::cmd_pack(args).await,
         SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
         SnapshotCommands::Ls => cmd_snapshot_ls().await,
         SnapshotCommands::Export(export_args) => {
@@ -1423,6 +1424,8 @@ struct ToHold {
     of: uuid::Uuid,
     memory: MemoryToHold,
     disks: Vec<crate::storage::arrival::ArrivingDisk>,
+    /// Where the snapshot has its disks.
+    disk_dir: PathBuf,
 }
 
 /// Reads what `snapshot hold` needs of the snapshot `name` in `snapshots`: the memory that arrives
@@ -1454,6 +1457,11 @@ async fn snapshot_to_hold(
         of: config.generation_id,
         memory,
         disks: arriving_disks_of(&config),
+        disk_dir: config
+            .disk_path
+            .parent()
+            .context("a disk path has a directory")?
+            .to_path_buf(),
     })
 }
 
@@ -1595,7 +1603,31 @@ async fn disk_to_copy(name: &str, of: uuid::Uuid) -> Result<Option<(PathBuf, std
 }
 
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
-async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
+async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()> {
+    let Some(from) = args.from.take() else {
+        let snapshot = args.snapshot.context("no snapshot")?;
+        return hold_snapshot(snapshot, args.memory_from, None, false).await;
+    };
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, false).await?;
+    let held = hold_snapshot(
+        fetched.tag(),
+        Some(fetched.socket()),
+        fetched.written(),
+        true,
+    )
+    .await;
+    fetched.end(held).await
+}
+
+/// `written` is the write set that the snapshot came with. With `whole_disks` the hold says where
+/// the memory is only once the snapshot's disks are whole: the first VM takes one that still
+/// arrives, and there is none for the next.
+async fn hold_snapshot(
+    snapshot: String,
+    memory_from: Option<PathBuf>,
+    written: Option<String>,
+    whole_disks: bool,
+) -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -1608,21 +1640,72 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
         stop.cancel();
     });
     let mut disk = tokio::task::JoinSet::new();
-    let held = hold_until(&args, &cancel, &mut disk).await;
+    let held = hold_until(
+        &snapshot,
+        memory_from.as_deref(),
+        written,
+        whole_disks,
+        &cancel,
+        &mut disk,
+    )
+    .await;
     cancel.cancel();
     // It removes the copy that no VM took.
     disk.join_all().await;
     held
 }
 
+/// Give a held snapshot without a list of the pages that its VMs use (`storage::prefault_list`) one
+/// of those they write, which its write set knows: `written`, that it came with, or its own. Each
+/// VM then has its copies of them before it runs. Without that every copy interrupts all
+/// processors, and on 96 arm64 cores no more than 84 VMs started in a second.
+///
+/// `of` is the generation that is held, of `memory` bytes. A snapshot that replaced it meanwhile gets
+/// no list.
+async fn list_written_pages(
+    snapshots: PathBuf,
+    snapshot: &str,
+    of: uuid::Uuid,
+    memory: u64,
+    written: Option<String>,
+) -> Result<()> {
+    use crate::storage::{prefault_list, write_set};
+    let dir = snapshots.join(snapshot);
+    if dir.join(prefault_list::FILE).exists() {
+        return Ok(());
+    }
+    let _generation = super::common::acquire_snapshot_dir_lock(&dir, false).await?;
+    let now = SnapshotManager::new(snapshots)
+        .load_snapshot_with_generation(snapshot)
+        .await?;
+    if now.0.generation_id != of {
+        return Ok(());
+    }
+    let image = dir.join(MEMORY_NAME);
+    let written = match written {
+        None if image.exists() => {
+            let own = write_set::Target::at_restore(&dir, &image, &dir.join("config.json"))?;
+            write_set::parent_set(&own)?
+        }
+        written => written,
+    };
+    let Some(written) = written else {
+        return Ok(());
+    };
+    prefault_list::install_written(&dir, memory, &write_set::parse(&written)?)
+}
+
 async fn hold_until(
-    args: &crate::cli::SnapshotHoldArgs,
+    snapshot: &str,
+    memory_from: Option<&Path>,
+    written: Option<String>,
+    whole_disks: bool,
     cancel: &tokio_util::sync::CancellationToken,
     disk: &mut tokio::task::JoinSet<()>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut keep_a_disk = |of| {
-        let (name, cancel) = (args.snapshot.clone(), cancel.clone());
+        let (name, cancel) = (snapshot.to_string(), cancel.clone());
         disk.spawn(async move {
             // The memory is what the command is for. Without a ready disk a VM copies it itself.
             if let Err(error) = keep_a_disk_ready(&name, of, &cancel).await {
@@ -1630,14 +1713,16 @@ async fn hold_until(
             }
         });
     };
-    let to_hold = snapshot_to_hold(
-        paths::snapshot_dir(),
-        &args.snapshot,
-        args.memory_from.as_deref(),
-    );
-    let Some(ToHold { of, memory, disks }) = unless_cancelled(cancel, to_hold).await? else {
+    let to_hold = snapshot_to_hold(paths::snapshot_dir(), snapshot, memory_from);
+    let Some(to_hold) = unless_cancelled(cancel, to_hold).await? else {
         return Ok(());
     };
+    let ToHold {
+        of,
+        memory,
+        disks,
+        disk_dir,
+    } = to_hold;
     // A VM may be asked for long after they are whole, and `snapshot run` drops only those that
     // arrive then.
     crate::storage::arrival::drop_from_cache(disks);
@@ -1659,6 +1744,22 @@ async fn hold_until(
     let Some(held) = held else {
         return Ok(());
     };
+    let memory = held.metadata()?.len();
+    let lists = list_written_pages(paths::snapshot_dir(), snapshot, of, memory, written);
+    match unless_cancelled(cancel, lists).await {
+        Ok(Some(())) => {}
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "VMs copy the pages they write one by one")
+        }
+    }
+    // A fetch that fails ends the hold, and so the wait.
+    while whole_disks && !crate::storage::arrival::incomplete_in(&disk_dir)?.is_empty() {
+        tokio::select! {
+            () = tokio::time::sleep(DISK_LOOK_EVERY) => {}
+            () = cancel.cancelled() => return Ok(()),
+        }
+    }
     let path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
     crate::utils::write_whole_line(
         &mut std::io::stdout(),
@@ -4100,9 +4201,16 @@ fn guest_nfs_renew_failed(guest_phases: Option<&str>) -> bool {
 /// - `--snapshot <name>`: Clone directly from snapshot files (simpler, no serve process needed)
 ///
 /// This is public so podman.rs can call it directly for cache hits.
-pub async fn cmd_snapshot_run(args: SnapshotRunArgs) -> Result<()> {
+pub async fn cmd_snapshot_run(mut args: SnapshotRunArgs) -> Result<()> {
     crate::cgroup::require_swap_disabled(args.no_swap)?;
-    cmd_snapshot_run_attempt(args).await.result
+    let Some(from) = args.from.take() else {
+        return cmd_snapshot_run_attempt(args).await.result;
+    };
+    let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, true).await?;
+    args.snapshot = Some(fetched.tag());
+    args.memory_from = Some(fetched.socket());
+    let ran = cmd_snapshot_run_attempt(args).await.result;
+    fetched.end(ran).await
 }
 
 /// Result of a restore together with the identity of the exact snapshot
@@ -10929,14 +11037,8 @@ mod tests {
         assert!(!waits[..end].contains(".await"));
     }
 
-    /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
-    /// as a hold of memory that arrives does, and both drop them from the page cache at one place:
-    /// a VM may be asked for long after they are whole (#2843).
-    #[tokio::test]
-    async fn a_hold_of_either_memory_drops_the_snapshots_arriving_disks() {
-        use crate::storage::arrival::{table_of, WANTED};
-        let root = tempfile::tempdir().unwrap();
-        let snapshots = root.path().to_path_buf();
+    /// A snapshot `base` of 1 MiB of memory, as files that say nothing.
+    fn a_snapshot(snapshots: &Path) -> crate::storage::SnapshotConfig {
         let dir = snapshots.join("base");
         std::fs::create_dir_all(dir.join("disk")).unwrap();
         let config: crate::storage::SnapshotConfig = serde_json::from_value(serde_json::json!({
@@ -10971,6 +11073,45 @@ mod tests {
         std::fs::write(&config.vmstate_path, "state").unwrap();
         std::fs::write(&config.memory_path, vec![1; 1 << 20]).unwrap();
         std::fs::write(&config.disk_path, vec![1; 1 << 20]).unwrap();
+        config
+    }
+
+    /// A tag can be replaced once the hold has its memory. A list with the wrong generation's identity
+    /// is refused by each VM, and keeps every later hold from making one.
+    #[tokio::test]
+    async fn a_hold_lists_no_pages_of_a_snapshot_that_replaced_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let list = snapshots
+            .join("base")
+            .join(crate::storage::prefault_list::FILE);
+        let lists = |of| {
+            let written = Some("0 65536\n".to_string());
+            list_written_pages(snapshots.clone(), "base", of, 1 << 20, written)
+        };
+        lists(uuid::Uuid::new_v4()).await.unwrap();
+        assert!(!list.exists(), "a list in another generation");
+
+        let dir = snapshots.join("base");
+        let replaces = crate::commands::common::acquire_snapshot_dir_lock(&dir, true);
+        let replaces = replaces.await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(500), lists(config.generation_id));
+        assert!(early.await.is_err(), "listed beside the writer");
+        drop(replaces);
+        lists(config.generation_id).await.unwrap();
+        assert!(list.exists());
+    }
+
+    /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
+    /// as a hold of memory that arrives does, and both drop them from the page cache at one place:
+    /// a VM may be asked for long after they are whole (#2843).
+    #[tokio::test]
+    async fn a_hold_of_either_memory_drops_the_snapshots_arriving_disks() {
+        use crate::storage::arrival::{table_of, WANTED};
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
         let table = [(1u32 << 20).to_ne_bytes(), WANTED.to_ne_bytes()].concat();
         std::fs::write(table_of(&config.disk_path), table).unwrap();
 
@@ -11258,6 +11399,8 @@ mod tests {
         let args = SnapshotRunArgs {
             pid: None,
             snapshot: Some("snap".to_string()),
+            from: None,
+            fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,
@@ -12068,6 +12211,8 @@ mod tests {
         SnapshotRunArgs {
             pid: None,
             snapshot: Some("snap".to_string()),
+            from: None,
+            fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,

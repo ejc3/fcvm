@@ -2868,7 +2868,7 @@ is the most a thrower retries for: a player retries for its hold when that is sh
 asks for them with no round too, and an agent built before that reports them during a round only.
 
 ```json
-{"type": "renders", "order": {"run": true, "overlay": {"text": "hello", "transform": "invert", "chromium_only": true, "seq": 3}}}
+{"type": "renders", "order": {"run": true, "overlay": {"text": "hello", "transform": "tilt", "chromium_only": true, "seq": 3}}}
 ```
 
 Pages mode, only to a host whose hello carried `renders` (an agent built before the mode ends

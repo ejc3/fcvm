@@ -7,7 +7,7 @@
 //!
 //! | made by the module | removed by |
 //! |---|---|
-//! | every process (replays, the memory server, clones, engines, workers) | `cgroup.kill` on the module's cgroups, then a wait until they are empty |
+//! | every process (replays, the namespace pool and its holders, the memory server, clones, engines, workers) | `cgroup.kill` on the module's cgroups, then a wait until they are empty |
 //! | the cgroups | rmdir, children first |
 //! | a killed clone's runtime directory | fcvm's owner records (`reclaim::reclaim_abandoned`) |
 //! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep; one that could not run is reported (`state_unswept`) |

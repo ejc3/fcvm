@@ -847,6 +847,7 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
             SnapshotCommands::Run(run) => Some(run.no_swap),
             SnapshotCommands::Hold(_) => Some(false),
             SnapshotCommands::Create(_)
+            | SnapshotCommands::Pack(_)
             | SnapshotCommands::PrefaultList(_)
             | SnapshotCommands::Ls
             | SnapshotCommands::Export(_)

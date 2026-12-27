@@ -1,0 +1,5 @@
+# The Chromium bench image with the fonts and the replay's CA the other arms use.
+FROM localhost/chromium-bench
+COPY fonts/ /usr/local/share/fonts/
+RUN fc-cache -f
+ENV CHROMIUM_EXTRA_FLAGS="--force-color-profile=srgb --disable-lcd-text --font-render-hinting=slight --force-device-scale-factor=1 --lang=en-US"

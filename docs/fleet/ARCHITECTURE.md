@@ -2178,6 +2178,10 @@ p99, in ms.
   98.0 ms p50 (350.7 and 351.3 for the build this started from).
 - **The disk** costs the same as before. It grows with the extents of a player's disk image: 3.6 to 8.8 ms for images of
   300 to 1,000 extents, in both arms.
+  Each life's writes added extents, so the step grew as a player played (#3049). A sleep now compacts the most
+  fragmented parts of a disk of more than 256 extents after the disk is captured. On a c8gd.metal-24xl with half of 64
+  players on each build for 7 minutes, the step went from 5.6 ms in the first minute to 6.9 ms in the seventh without
+  it (690 extents) and from 5.1 to 3.8 ms with it (210 extents).
 
 ### Measured: 96 players on one host
 
@@ -2680,7 +2684,7 @@ them.
 
 | cgroup under the unit | CPUs (defaults, 96-CPU host) | holds |
 |---|---|---|
-| `renders-fcvm` | 0 to 39 | the memory server (`fcvm snapshot serve`) and every clone. One pool: nothing below it is pinned or limited |
+| `renders-fcvm` | 0 to 39 | the namespace pool (`fcvm netpool serve --rootless-stack tun`), the memory server (`fcvm snapshot serve`) and every clone, each on the TUN stack in a namespace from that pool. One pool: nothing below it is pinned or limited |
 | `renders-engines` | 40 to 79 | the Kitesurf engines, one child cgroup each, for its memory. One engine per render in flight: a workerd process runs its isolates on one thread |
 | `renders-harness` | 80 to 95 | `replay-fcvm` and `replay-engines` (each side's replay processes behind one address) and `drivers` (the workers that drive the renders). One pool: the three are cgroups of their own for their counters and share the 16 CPUs |
 
@@ -2764,8 +2768,8 @@ a change to how the reference was measured.
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
 running), `cgroups`, `replays`, `golden` (written before the snapshot is made, and only when it
-is absent: `fcvm podman prepare` of the bench image), `serve-starting`, `serve`,
-`engines-starting`, `engines`, `workers` (every worker said it is ready), `running`,
+is absent: `fcvm podman prepare` of the bench image), `netpool-starting`, `netpool` (the
+namespace pool is full), `serve-starting`, `serve`, `engines-starting`, `engines`, `workers` (every worker said it is ready), `running`,
 `stopping`, then `stopped`, or `stopped-unclean` when the reaper could not remove something.
 
 Nothing the module starts is trusted to end itself. Before anything else it starts a reaper
@@ -2927,7 +2931,8 @@ marker in the campaign's directory, or in the directory of a run the summary cit
 file: the generator and its check stop there, holding the directories' shared locks as
 `campaign_summary.py` does. The page reads it for its one recorded table ("The page" below).
 
-The campaign in the tree, `renders-20261212-2`, has these regimes:
+The campaign in the tree, `renders-20261226`, ran Kitesurf's commit of 2026-12-18 (`8ff319c88`) and fcvm's
+clones on the TUN stack in pooled namespaces. It has these regimes:
 
 | label | what ran |
 |---|---|
@@ -2940,8 +2945,8 @@ The campaign in the tree, `renders-20261212-2`, has these regimes:
 Beside them: `teardown-check.json` (the stage kills, taken in the same session; the file names
 no kernel or commit), `transforms.json` (the mean
 pixel difference of Kitesurf's screenshots with each transform against its plain ones: which
-transforms it draws at that commit; taken in the campaign of 2026-11-25 at the same Kitesurf
-commit and carried over, since it reads nothing of fcvm or the host kernel),
+transforms it draws at that commit; taken on 2026-12-27 on a machine of its own, since it times
+nothing and reads nothing of fcvm or the host kernel),
 `kitesurf-bundles.txt` (the two bundles' digests) and `quiet-before.txt` (for each regime, the
 host's idle share over the 60 s before it started, with the load average, the leftover
 processes and the free huge pages: a regime started only after a minute that was 99% idle or
@@ -2960,8 +2965,7 @@ figures.
 
 The host boots from an arm64 image of its own, built and validated by the image factory
 (`fleet/ami/renders`, `fleet/ami/README.md`, "The renders track") on the type it runs on,
-m8gd.metal-24xl. The image makes a host the configuration the recorded figures were measured on, but
-for `numa=off` on the boot line:
+m8gd.metal-24xl. The image makes a host the configuration the recorded figures were measured on:
 
 - fcvm's arm64 host kernel (`make install-host-kernel`), booted with
   `kvm-arm.mode=nested arm64.nv2`. The two are `RENDERS_BOOT_PARAMS` in
@@ -2970,8 +2974,7 @@ for `numa=off` on the boot line:
   one of the two, or on any parameter other than them and the base image's
   (`RENDERS_BOOT_BASE_KEYS`: the boot loader's and the cloud image's). A test holds every parameter
   the campaign's host record keeps to one of the two or refused, so none can be present without
-  being recorded. The campaign's own line also had `numa=off`; it was left out on an A/B of the two
-  lines, not on a new campaign (`fleet/ami/README.md`, "The boot line").
+  being recorded (`fleet/ami/README.md`, "The boot line").
 - The NIC driver (ENA) stays a module of the arm64 host kernel, the kernel the reference was
   measured on: its config is the running Ubuntu kernel's, which has ENA `=m`, and
   `kernel/host-arm64.conf` does not pin it. The host boots without an initramfs, as Ubuntu's image
@@ -3001,10 +3004,10 @@ for `numa=off` on the boot line:
   `/etc/fcvm-fleet/renders.env`, written at build from `renders.conf`. `RENDERS_FRAME_ARGS` in that
   file is where the frame server's options go.
 
-The image runs the reference's Kitesurf commit and, but for `numa=off`, its boot line, and the image's other settings that
+The image runs the reference's Kitesurf commit and its boot line, and the image's other settings that
 the campaign's summary and host records carry (the most renders in flight per side, the pool, the
 instance type, the host kernel's version) are read from them by `fleet/ami/test_pipeline.py`. When
-either the Kitesurf commit or the boot line changes otherwise, the reference is measured again: a new
+either the Kitesurf commit or the boot line changes, the reference is measured again: a new
 campaign, whose summary the test then reads.
 
 The same image also runs a host of the Starts demo alone, chosen by the file the host's user data

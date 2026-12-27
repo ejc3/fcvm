@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fcvm-playwright"
+version = "0.1.0"
+description = "Playwright whose browsers each run in a microVM of their own, restored from a snapshot"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["playwright>=1.50"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["fcvm_playwright"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../js/vm.js" = "fcvm_playwright/js/vm.js"
+"../js/guest.js" = "fcvm_playwright/js/guest.js"
+"../js/hold.js" = "fcvm_playwright/js/hold.js"
+"../js/options.js" = "fcvm_playwright/js/options.js"

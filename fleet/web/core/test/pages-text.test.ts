@@ -101,7 +101,7 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.WHAT_IS).toBe("What is this?");
     expect(T.whatIs1("14")).toBe("The 14 pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.");
     expect(T.whatIs4("40", "5")).toBe("Each side has the same 40 pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for 5 minutes, then tries one more.");
-    expect(T.WHAT_IS_OVERLAY).toBe("Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.");
+    expect(T.WHAT_IS_OVERLAY).toBe("Text or a transform you add is put into the pages before they are rendered. Tilt is applied on the left only: Kitesurf doesn't render it.");
     expect([T.RECORDED_RUNS, T.NO_RECORDED_RUN]).toEqual(["Recorded runs", "No recorded run of this setup yet."]);
   });
 

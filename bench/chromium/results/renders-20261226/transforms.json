@@ -1,0 +1,70 @@
+{
+ "pages": [
+  "en-wikipedia-org",
+  "example-com",
+  "news-ycombinator-com",
+  "www-theguardian-com-international"
+ ],
+ "mean_abs_pixel_difference_from_plain": {
+  "none2": [
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "mirror": [
+   24.0,
+   1.4,
+   11.2,
+   11.0
+  ],
+  "flip": [
+   27.1,
+   1.6,
+   14.5,
+   159.2
+  ],
+  "rotate": [
+   20.8,
+   1.6,
+   14.9,
+   36.6
+  ],
+  "scale": [
+   22.3,
+   1.2,
+   14.1,
+   94.1
+  ],
+  "zoom": [
+   22.8,
+   2.9,
+   19.9,
+   59.9
+  ],
+  "skew": [
+   13.0,
+   0.7,
+   9.2,
+   75.0
+  ],
+  "invert": [
+   234.2,
+   220.2,
+   185.7,
+   206.3
+  ],
+  "tilt": [
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "blur": [
+   11.7,
+   1.0,
+   7.8,
+   8.1
+  ]
+ }
+}

@@ -133,6 +133,11 @@ async fn test_fc_mock_api_accepts_all_endpoints() -> Result<()> {
         ),
         (
             "PUT",
+            "/cpu-config",
+            r#"{"vcpu_features":[{"index":0,"bitmap":"0b1xxxx"}]}"#,
+        ),
+        (
+            "PUT",
             "/drives/rootfs",
             r#"{"drive_id":"rootfs","path_on_host":"/dev/null","is_root_device":true,"is_read_only":false}"#,
         ),

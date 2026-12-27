@@ -942,9 +942,10 @@ fcvm snapshot run --snapshot my-snapshot --name clone1   # takes a pooled namesp
 fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"recycled_grants":0,...}
 ```
 
-- A restored clone with no published port takes a pooled namespace when a pool runs and one is free, and gives it back when its VMM has exited. The pool has the namespace's pasta drop the VM's flows, removes what the VM left, and checks the namespace against a fingerprint taken when it was built; one that differs is destroyed and built again.
+- A restored clone takes a pooled namespace when a pool runs and one is free, and gives it back when its VMM has exited. The pool has the namespace's pasta drop the VM's flows, removes what the VM left, and checks the namespace against a fingerprint taken when it was built; one that differs is destroyed and built again.
 - A pooled namespace's TAP stays attached by the pool, and the clone's Firecracker uses it through a descriptor it inherits, so a start and a stop change no link. That takes the Firecracker `fcvm setup` builds; a snapshot that restores with an older binary, and a Cloud Hypervisor clone, are not pooled.
-- A clone with `--publish`, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before. When none is free and one is being reset, the clone first waits for it, half a second at most.
+- A clone with published TCP ports is pooled on the TUN stack only, where the clone forwards its ports itself and stops doing so before it gives the namespace back.
+- A clone that publishes a port on the pasta stack, or publishes a UDP port, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before. When none is free and one is being reset, the clone first waits for it, half a second at most.
 - `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
 - A second pool in a data directory exits with an error. With `--wait` it waits for the first to stop and then serves, so a service that is restarted while its previous pool still drains gets a pool.
@@ -957,14 +958,14 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 | | |
 |---|---|
 | Owner | One pool process per data directory and user (`<data_dir>/netpool/<user>/`, `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
-| Claim | `PastaNetwork::setup` of a restored clone with no published port connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
+| Claim | `PastaNetwork::setup` of a restored clone (one that publishes no port, or on the TUN stack only TCP ports) connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
 | Wait | A claim that finds no namespace ready waits for one that is being reset, up to 500 ms (`CLAIM_WAIT`). Waiting claims are woken in the order they came. No more claims wait than namespaces are ready or in reset, so a pool whose namespaces are all lent refuses at once; a stop, a change of the host or the claimer's exit ends the wait. A refused clone builds its own namespace under `rtnl_mutex`, which the resets need too: with 40 starts in flight on a pool of 80, on 192 cores, refusals slowed the resets from 4 to 32 ms to 130 to 520 ms and the start rate stayed at half (#3009). `fcvm netpool stats` shows the claims waiting (`waiting`) and the grants that waited (`waited_grants`). |
 | Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both closed it, the VMM by exiting. A process closes its files partway through its exit, so the VMM may not be a zombie yet; it runs no more of its own code and has no descriptor of the TAP. |
 | TAP | The holder makes the VMM's TAP attached and keeps the queue open (`rtnl::add_attached_tap`): the device has a carrier from its build on. The grant carries a copy of the queue, the VMM inherits it beside the lease, and Firecracker uses the device through it (`host_dev_fd` in the snapshot load's network override and in `PUT /network-interfaces`; ejc3/firecracker builds whose version says `tap-fd`). No VMM attaches or detaches, so a clone's start and stop take no `rtnl_mutex` hold for a link event or a grace period (an attach and detach by name hold it 1.5 ms or more per clone life on a host with 2000 namespaces, `bench/start-rate/pieces/RESULTS.md`). The kernel purges a queue only when it is closed, so the holder empties it before each lessee (`rtnl::drain_queue`, at `adopt`), and a TUN namespace's TUN queue with it. A TUN namespace's forwarder runs in the clone, over the TUN it asks the holder for on its own channel, and holds a descriptor of the lease for as long as it runs, so the pool cannot lend the namespace again while a past clone's forwarder can read the TUN. A clone whose VMM does not take a queue is not pooled (`vmm_takes_a_tap_queue`). |
 | Reset | The lease's end is all that says the VMM is off the TAP: the TAP stays attached by its holder, so its carrier says nothing, and the wait for it that a by-name TAP allowed is not made. The VMM alone is given the queue, with the lease, and both are close-on-exec everywhere else. pasta is told over its control socket to forget the guest (`src/network/pesto.rs`: every flow closed, the guest MAC and addresses it learned put back; a patch fcvm carries on passt, as is `--no-neigh-notify`, which these pastas run with), so pasta is not restarted and its TAP never changes carrier; the holder destroys every TCP socket, deletes every resolved neighbour and every address the bridge learned, and removes and re-adds the namespace's addresses, which makes their routes anew and drops a path MTU or redirect a guest's ICMP left on them (`netns_agent::reset`). No `/proc/sys` path is opened. |
 | Verify | The holder's fingerprint of the namespace (`src/network/fingerprint.rs`: links with their carrier, addresses, routes, policy rules, neighbours, bridge table, extra qdiscs, per-link settings, cached routes, nftables tables, sockets in use by protocol; its module doc lists what it does not read and why) must equal the one taken at build. It is retried for 2 s, for the state that trails a link change. A dump the kernel interrupted or failed is an error, never a shorter listing, and so is a fingerprint too long for one message. A namespace that still differs is destroyed and built again. |
 | Destroy | While serving, one namespace at a time, 50 ms apart. The kernel destroys the namespaces that died since its cleanup worker last ran as one batch under `rtnl_mutex`, and each bridge in a batch costs an `rcu_barrier()` under it on kernels before Linux 25ae123db10b (14 ms on 192 CPUs, measured). A stopping pool starts no build and destroys its namespaces within its stop budget (`--stop-budget-secs`, 30 s by default): one batch every 50 ms, each an even share of what is left over the batches the budget still holds (14 at a time for 8000 namespaces), and the rest at once when the budget has passed. One at a time, a stop took 80 to 130 ms a namespace on a c9gd.metal-48xl, 11 to 18 minutes for 8000, and a supervisor that killed the pool sooner left the rest to the kernel in one batch. |
-| Not pooled | A clone with a published port, an isolated namespace, a cold boot, a clone whose network key is not the pool's, and any clone when no pool runs or no namespace is free in time. They build their own namespace through the same builder. |
+| Not pooled | A clone with a published port on the pasta stack or a published UDP port, an isolated namespace, a cold boot, a clone whose network key is not the pool's, and any clone when no pool runs or no namespace is free in time. They build their own namespace through the same builder. |
 
 **Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is off the TAP is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
 
@@ -2221,6 +2222,9 @@ before it accepts the archive. The memory image is read from where the snapshot'
 says it is, so a snapshot made with `--memory-dir` exports like any other. Lock files and
 temporaries are left out.
 
+On arm64 a guest has SVE where its host does, with the host's vector lengths, and the snapshot of one
+restores only on a host that has them: Graviton2 has no SVE, Graviton3 256 bits, and Graviton4 128.
+
 - Without `--output` the archive goes to stdout, and a terminal is refused. With it, the
   archive is written under a temporary name beside FILE and renamed over FILE once it is
   whole and synced; the file is readable by its owner only, because it holds the guest's
@@ -2521,6 +2525,10 @@ fcvm at the same time.
   list has the written pages of that list too, so they are in its own list. The others are in it if this
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
+- *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
+  set (`src/storage/write_set.rs`), if an earlier VM left one. `snapshot pack` puts that set into the
+  manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
+  the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
   (`/proc/PID/pagemap`) says which pages it wrote: those are its own copies, also the ones that got the
   bytes they had, and a page of zeros that the held memory does not have is the VM's own from its first
@@ -2734,6 +2742,69 @@ later step failed stay: each is a whole, verified entry of its store.
   and record a set.
 - What a restore of the snapshot reads that the archive does not carry (mapped
   directories, NFS shares, firmware) is logged as a warning, one line each.
+
+#### Snapshots in an object store: `fcvm snapshot pack`, `snapshot run --from`
+
+**Purpose**: Start a VM whose snapshot is not on the host, from S3 or any other store that answers
+HTTP range requests, while the snapshot is still being fetched.
+
+```bash
+# Once, on a host that has the snapshot
+fcvm snapshot pack browser --out ./packed --disk-reads reads.jsonl
+aws s3 cp --recursive ./packed s3://BUCKET/browser/
+
+# On any host. urls.json: {"manifest":URL,"data":URL}, for example two presigned URLs
+fcvm snapshot run --from urls.json --fetch-connections 256
+
+# Or fetch it once and start many VMs on the one copy of its memory
+fcvm snapshot hold --from urls.json                 # prints {"memory_base":PATH}
+fcvm snapshot run --snapshot browser --memory-base PATH
+```
+
+`pack` writes two objects. `data` has the bytes of the memory and of the disks, without pages of
+zeros, in this order:
+
+1. the memory pages that VMs of the snapshot used so far, by the time of their first use. `snapshot
+   serve` records them (see "Working-Set Replay"), so run a VM or two from it first;
+2. the 4 MiB disk pieces in the list of `snapshot run --record-disk-reads`, if one is given;
+3. the memory in the same 64 KiB as one of the first pages, then what is in the same 2 MiB. The
+   guest's kernel hands out other pages in each VM, but mostly near the recorded ones;
+4. the rest of the memory, then the rest of the disks.
+
+`manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
+SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
+snapshot's archive, and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
+and both files are for their owner only, because they hold the VM's memory. The format is in `src/remote/manifest.rs`.
+
+`--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
+`snapshot import --memory-arrives` and `--memory-from` would: it writes the archive without the data,
+imports it, and starts the VM. Meanwhile each connection fetches chunks, one request each:
+
+- *Order.* First the chunk that a processor or a disk request of the VM waits for, else the next in
+  the object. A starting VM therefore finds most of what it touches there already, and what the
+  recording missed jumps the queue. When the fetch is for a VM, nothing after the front is asked for
+  until the front is here: on a 300 Gbit/s host with 512 connections the rest took so much of the
+  network and of the processors that the front came 3 times later. The threads that fetch also have a
+  lower priority than those that start and run the VM.
+- *Slow answers.* A store answers a few requests in a thousand many times slower than the rest. A
+  chunk that the VM waits for, or one of the last, is asked for again on another connection after
+  150 ms, and the first answer counts.
+- *Checks.* A chunk is checked before the VM gets any byte of it. A chunk with another SHA-256, or
+  one that fails six times, ends the VM with the reason.
+- *Before the VM is there* up to 4 GiB of memory chunks wait in buffers. A forked child does not get
+  them (`MADV_DONTFORK`): fcvm forks to start Firecracker.
+- *Holes in a disk.* Holes of up to 256 KiB inside a piece are written as zeros. Each VM of a hold gets
+  its own reflink copy of the disk, and the time that takes grows with the runs in it.
+
+The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
+is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
+snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
+carry a signature that lets anybody read the object, so the URLs come from a file and no message
+shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
+maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+
+With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
+and the disks were there, in milliseconds from the start, and how many requests that took.
 
 #### `fcvm ls`
 
@@ -4909,25 +4980,29 @@ RSS overstates the File and MINOR backends: every clone maps one copy of the cle
 (page cache for File, the memfd for MINOR), and RSS counts it once per clone. The table sums
 over *every* process belonging to a clone (fcvm, firecracker, pasta and the namespace holder)
 and adds each backend's costs *outside* the clones. N=4 concurrent 1 GiB nginx:alpine clones
-(aarch64, details in the next section):
+(aarch64, medians of 7 runs, details in the next section):
 
-| Backend | Σ clone PSS | Σ clone RSS | Unreclaimable at N=4 (clones + server + backing) | Status |
+| Backend | PSS, all 4 clones | RSS, all 4 clones | Unreclaimable at N=4 (clones + server + backing) | Status |
 |---------|------------|------------|------------------------------------------|--------|
-| **File** (`MAP_PRIVATE` on memory.bin) | **290 MiB** | 669 MiB (counts page cache shared between clones once per clone) | **≈ 176 MiB** (only Private_Dirty) | Works; clean pages shared via page cache; rejected by Firecracker for hugetlbfs snapshots |
-| **UFFD MISSING+COPY** | 668 MiB | 784 MiB | ≈ 654 MiB (646 in the clones, 8 of `Private_Dirty` in the serve process) | Works; zero sharing between clones |
-| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | 309 MiB | 758 MiB | ≈ 570 MiB (175 in the clones, 391 of shmem memfd, 4 of `Private_Dirty` in the serve process) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
+| **File** (`MAP_PRIVATE` on memory.bin) | 387 MiB | 948 MiB (counts page cache shared between clones once per clone) | ≈ 195 MiB (only Private_Dirty) | Works; clean pages shared via page cache; rejected by Firecracker for hugetlbfs snapshots |
+| **UFFD MISSING+COPY** | 358 MiB | 474 MiB | ≈ 344 MiB (336 in the clones, 8 of `Private_Dirty` in the serve process) | Works; no guest memory shared between clones |
+| **UFFD MINOR+CONTINUE** (`--uffd-mode minor`) | 239 MiB | 475 MiB | ≈ 570 MiB (177 in the clones, 390 of shmem memfd, 5 of `Private_Dirty` in the serve process) | Works; true sharing via a sealed memfd mapped `MAP_PRIVATE` |
+
+Each figure is its own median over the runs, so the parts in parentheses need not add up to the
+total beside them. File's PSS counts the reclaimable page cache its clones map; compare backends
+on the unreclaimable column.
 
 **File backend**: Firecracker maps memory.bin with `MAP_PRIVATE | PROT_READ | PROT_WRITE`.
 Faulted-but-clean pages stay page-cache-backed: they show up as Shared_Clean/Private_Clean
 in each mapping process (which a count of the firecracker process's RSS reads as per-clone cost), but
 there is ONE physical, *reclaimable* copy regardless of clone count. Only written pages
-(`Private_Dirty`, 44 MiB/clone measured) are truly per-clone.
+(`Private_Dirty`, 49 MiB/clone measured) are truly per-clone.
 
 **UFFD MISSING+COPY**: Firecracker creates anonymous memory (`MAP_PRIVATE | MAP_ANONYMOUS`)
 and registers it with UFFD in MISSING mode. On each fault the server `UFFDIO_COPY`s out of
-memory.bin, so every faulted or replayed page becomes private anon in that clone (161
+memory.bin, so every faulted or replayed page becomes private anon in that clone (84
 MiB/clone at idle, working-set replay on), and the serve process maps the pages it copies
-from memory.bin (255 MiB PSS after serving 4 clones, 244 of it clean page cache). With a
+from memory.bin (267 MiB PSS after serving 4 clones, 256 of it clean page cache). With a
 balloon, a REMOVE event keeps
 `mmap_changing` raised until the thread inside `madvise` runs again, and `UFFDIO_COPY`
 returns `EAGAIN` with nothing copied until then. The handler parks such a fault and
@@ -5109,27 +5184,32 @@ one another, while `mincore` needs only the view and the server's mm read lock.
 
 ### Measured: N=4 concurrent nginx:alpine clones, 1 GiB guest, aarch64
 
-Same session and host as [PERFORMANCE.md](PERFORMANCE.md#test-environment), one run per backend. **PSS/RSS summed
-over every process belonging to a clone** (the `fcvm` clone process, its `firecracker` child,
-the namespace holder and `pasta`, 4 processes per clone), read 10 s after all 4 clones were
-healthy, working-set replay on, plus the serve process read at the same time.
+The readings are those of
+[PERFORMANCE.md](PERFORMANCE.md#memory-shared-between-clones): 7 runs, each on a fresh
+snapshot, medians. **PSS/RSS summed over every process belonging to a clone** (the `fcvm` clone
+process, its `firecracker` child, the namespace holder and `pasta`, 4 processes per clone), read
+10 s after all 4 clones were healthy, working-set replay on, plus the serve process read at the
+same time. File's PSS counts the reclaimable page cache its clones map; compare backends on the
+unreclaimable column of the table under [Clone Memory Sharing](#clone-memory-sharing).
 
-| Config | Σ clone PSS | Σ clone RSS | `Private_Dirty` per clone | Serve-process PSS | Shmem |
+| Config | PSS, all 4 clones | RSS, all 4 clones | `Private_Dirty` per clone | Serve-process PSS | Shmem |
 |--------|------------|------------|-------------|---------------------------|-------------------|
-| UFFD MISSING+COPY | 668 MiB | 784 MiB | 161 MiB | 255 MiB | 0 |
-| File `MAP_PRIVATE` | **290 MiB** | 669 MiB | **44 MiB** | n/a | 0 |
-| UFFD MINOR+CONTINUE | 309 MiB | 758 MiB | **44 MiB** | **7.6 MiB** | 391 MiB |
+| UFFD MISSING+COPY | 358 MiB | 474 MiB | 84 MiB | 267 MiB | 0 |
+| File `MAP_PRIVATE` | 387 MiB | 948 MiB | 49 MiB | n/a | 0 |
+| UFFD MINOR+CONTINUE | 239 MiB | 475 MiB | 44 MiB | 8 MiB | 390 MiB |
 
 Reading the table:
 
-* COPY holds every replayed and faulted page privately, 118 MiB more per clone than MINOR.
-* MINOR paid **391 MiB of shmem** for the memfd (all-zero pages stay holes, so 1024 MiB
-  of guest memory cost 391 MiB resident). On a host with no swap that memory cannot be
+* COPY holds the pages it replays and faults as private copies, 40 MiB more per clone than
+  MINOR. In a second pass over the same snapshots, replaying the recorded set (70 to 73 MiB by
+  then) added 20 MiB per clone (84 against 64 with `--uffd-prefetch off`).
+* MINOR paid **390 MiB of shmem** for the memfd (the server leaves all-zero pages as holes, so 1024 MiB
+  of guest memory cost 390 MiB resident). On a host with no swap that memory cannot be
   reclaimed, unlike the page cache the other two backends use.
-* At N=4 MINOR held less unreclaimable memory than COPY (570 against 654 MiB). If the costs
-  stay as measured, the two are equal at 3.3 clones.
+* At N=4 MINOR held more unreclaimable memory than COPY (570 against 344 MiB). If the costs
+  stay as measured, MINOR holds less from about 10 clones.
 * Against the **file backend** MINOR did not pay off for these 4 KiB guests: File's
-  unreclaimable footprint is only its Private_Dirty (44 MiB/clone, no fixed cost) because it
+  unreclaimable footprint is only its Private_Dirty (49 MiB/clone, no fixed cost) because it
   shares clean pages through *reclaimable* page cache for free. Use MINOR when you need
   hugepages, lazy/remote page fetch, or per-page interception, not as a blanket replacement.
 

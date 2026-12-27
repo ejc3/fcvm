@@ -1,0 +1,9 @@
+# Blood Browser's HTTP service, healthy once it has drawn one picture.
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fontconfig fonts-dejavu-core && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/partial
+COPY fonts/ /usr/local/share/fonts/
+COPY ca.crt /usr/local/share/ca-certificates/replay.crt
+RUN fc-cache -f && update-ca-certificates
+COPY blood-browser blood-start.sh /usr/local/bin/
+HEALTHCHECK --interval=1s --timeout=5s --start-period=60s --retries=3 CMD ["/usr/bin/test", "-e", "/tmp/ready"]
+CMD ["/usr/local/bin/blood-start.sh"]
