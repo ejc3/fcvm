@@ -1013,6 +1013,8 @@ mod tests {
         for url in [
             "http://store.example/manifest?sig=TOKEN",
             "store.example/manifest?sig=TOKEN",
+            // A query need not be a name and a value.
+            "http://store.example/manifest?TOKEN",
         ] {
             let said = said(Path::new(url));
             assert!(said.contains(r#"{"manifest":URL,"data":URL}"#), "{said}");

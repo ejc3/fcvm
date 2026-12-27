@@ -599,6 +599,8 @@ fn no_printed_error_shows_a_urls_query() {
     for args in [
         &["snapshot", "run", url][..],
         &["snapshot", "hold", url][..],
+        // A query need not be a name and a value.
+        &["snapshot", "run", "http://store.example/manifest?TOKEN"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_fcvm"))
             .args(args)

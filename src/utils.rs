@@ -12,10 +12,14 @@ use tracing::{info, warn};
 
 /// `text` with the query of every URL cut: a query can be a signature that lets anybody who
 /// reads it read the object, and what fcvm prints ends up in logs. A query is what follows a
-/// `?` and has a `=`, with or without a scheme before it.
+/// `?` up to the next space or quote and holds a letter or a digit, with or without a scheme
+/// before it. It need not be a name and a value.
 pub fn without_queries(text: &str) -> Cow<'_, str> {
     let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'`<>".contains(c);
-    let query = |word: &str| word.find('?').filter(|at| word[at + 1..].contains('='));
+    let query = |word: &str| {
+        word.find('?')
+            .filter(|at| word[at + 1..].contains(char::is_alphanumeric))
+    };
     if !text.split(ends).any(|word| query(word).is_some()) {
         return text.into();
     }
