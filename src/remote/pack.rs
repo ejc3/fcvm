@@ -381,17 +381,20 @@ mod tests {
         let mut disk = vec![0; 2 * PIECE as usize];
         disk[PIECE as usize..][..PAGE as usize].fill(7);
         std::fs::write(root.join("snapshot/disk/disk.raw"), &disk).unwrap();
-        pack(Pack {
+        let out = dir.path().join("out");
+        let args = || Pack {
             dir: &root,
             tag: "t",
             // The third page has no data.
             first: vec![(4 * PAGE, PAGE), (0, PAGE), (2 * PAGE, PAGE)],
             disk_reads: None,
-            out: &dir.path().join("out"),
+            out: &out,
             front_chunk: 1 << 20,
             chunk: PAGE,
-        })
-        .unwrap();
+        };
+        pack(args()).unwrap();
+        // It does not write over a pack that is there.
+        assert!(pack(args()).is_err());
         let bytes = std::fs::read(dir.path().join("out/manifest")).unwrap();
         let manifest = Manifest::parse(&bytes).unwrap();
         let page = PAGE;

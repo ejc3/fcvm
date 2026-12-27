@@ -12,6 +12,7 @@ The clock starts before `fcvm snapshot run --from`. Per run, one line of JSON:
 """
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -20,7 +21,7 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.request
+import urllib.parse
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "chromium"))
 import cdpdrive  # noqa: E402
@@ -29,10 +30,20 @@ ARTICLES = ["Ada Lovelace", "Alan Turing", "Apollo 11", "Amsterdam", "Albert Ein
 
 
 def get(url, timeout):
-    # No proxy: the VM is on this host.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(url, timeout=timeout) as answer:
-        return answer.read()
+    """The body. urllib would read every CA certificate first, 10 ms of CPU for each request."""
+    parts = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    try:
+        connection.request("GET", parts._replace(scheme="", netloc="").geturl())
+        answer = connection.getresponse()
+        body = answer.read()
+    except http.client.HTTPException as error:
+        raise OSError(f"no answer: {error!r}") from error
+    finally:
+        connection.close()
+    if answer.status != 200:
+        raise OSError(f"HTTP {answer.status}")
+    return body
 
 
 def until(deadline, ask):

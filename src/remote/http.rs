@@ -5,8 +5,8 @@
 //! fewer.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -15,13 +15,61 @@ use anyhow::{bail, ensure, Context, Result};
 const SILENCE: Duration = Duration::from_secs(10);
 /// What one read of the socket takes. rustls by itself asks for 4 KiB at a time.
 const READ: usize = 256 << 10;
+/// Lookups of the host's name at once. The resolver waits 5 s for a lost answer, so with one
+/// lookup the whole fetch now and then waited that long. Each answer of S3 also has other
+/// addresses.
+const LOOKUPS: usize = 8;
+
+/// The addresses of a host, filled by its lookups.
+#[derive(Default)]
+struct Addresses {
+    found: Mutex<(Vec<SocketAddr>, usize)>,
+    answered: Condvar,
+}
+
+impl Addresses {
+    /// Look `host` up. Nobody waits for the threads: one can outlive the fetch.
+    fn of(host: &str, port: u16) -> Result<Arc<Self>> {
+        let addresses = Arc::new(Self::default());
+        for _ in 0..LOOKUPS {
+            let (addresses, host) = (addresses.clone(), host.to_string());
+            std::thread::Builder::new()
+                .name("lookup".to_string())
+                .spawn(move || {
+                    let answer = (host.as_str(), port).to_socket_addrs();
+                    addresses.add(answer.into_iter().flatten());
+                })?;
+        }
+        Ok(addresses)
+    }
+
+    fn add(&self, answer: impl Iterator<Item = SocketAddr>) {
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        for address in answer {
+            if !found.0.contains(&address) {
+                found.0.push(address);
+            }
+        }
+        found.1 += 1;
+        self.answered.notify_all();
+    }
+
+    /// One of the addresses, as soon as a lookup has any.
+    fn one(&self, at: usize) -> Option<SocketAddr> {
+        let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let none = |found: &mut (Vec<_>, usize)| found.0.is_empty() && found.1 < LOOKUPS;
+        let found = self.answered.wait_while(found, none);
+        let found = found.unwrap_or_else(PoisonError::into_inner);
+        (!found.0.is_empty()).then(|| found.0[at % found.0.len()])
+    }
+}
 
 /// An object. Its query can be a signature that lets anybody read it, so it is never shown.
 pub struct Object {
     host: String,
     /// The Host header, which a signature covers: with the port if the URL names one.
     header: String,
-    port: u16,
+    addresses: Arc<Addresses>,
     target: String,
     tls: Option<Arc<rustls::ClientConfig>>,
 }
@@ -35,12 +83,18 @@ impl Object {
             other => bail!("a snapshot is fetched over https or http, not {other}"),
         };
         let query = url.query().map(|query| format!("?{query}"));
-        let host = url.host_str().context("a URL without a host")?.to_string();
+        let host = url.host_str().context("a URL without a host")?;
+        let host = host.trim_matches(['[', ']']).to_string();
+        let port = url.port_or_known_default().context("no port")?;
         let named = url.port().map(|port| format!(":{port}"));
         Ok(Self {
-            header: format!("{host}{}", named.unwrap_or_default()),
+            header: format!(
+                "{}{}",
+                url.host_str().unwrap_or_default(),
+                named.unwrap_or_default()
+            ),
+            addresses: Addresses::of(&host, port)?,
             host,
-            port: url.port_or_known_default().context("no port")?,
             target: format!("{}{}", url.path(), query.unwrap_or_default()),
             tls,
         })
@@ -48,13 +102,11 @@ impl Object {
 
     /// A connection. `at` spreads them over the addresses that the host's name has.
     pub fn connect(&self, at: usize) -> Result<Connection> {
-        let name = self.host.trim_matches(['[', ']']);
-        let addresses: Vec<_> = (name, self.port)
-            .to_socket_addrs()
-            .with_context(|| format!("looking up {name}"))?
-            .collect();
-        ensure!(!addresses.is_empty(), "{name} has no address");
-        let address = addresses[at % addresses.len()];
+        let name = &self.host;
+        let address = self
+            .addresses
+            .one(at)
+            .with_context(|| format!("{name} has no address"))?;
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to {name}"))?;
         stream.set_nodelay(true)?;

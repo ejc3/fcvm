@@ -4053,6 +4053,45 @@ mod tests {
         );
     }
 
+    /// What a killed `snapshot run --from` installed goes, but not a snapshot that was made
+    /// under its tag since, nor one that a VM or a command holds.
+    #[tokio::test]
+    async fn only_the_snapshot_that_a_killed_fetch_installed_is_removed() {
+        let (root, _) = test_dir();
+        let (snapshot, _, _) = snapshot_paths(root.path());
+        let mut state = crate::state::VmState::new("vm".to_string(), "image".to_string(), 1, 512);
+        state.config.source_vsock_socket_path = Some("/run/test-vsock/vsock.sock".into());
+        let config = crate::commands::common::build_snapshot_config(
+            &state,
+            "app.v1",
+            crate::storage::SnapshotType::User,
+            &snapshot,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        std::fs::create_dir(&snapshot).unwrap();
+        let json = serde_json::to_vec(&config).unwrap();
+        std::fs::write(snapshot.join("config.json"), json).unwrap();
+
+        let another = undo_fetched_snapshot(&snapshot, uuid::Uuid::new_v4()).await;
+        assert!(matches!(another, Undo::Done));
+        assert!(snapshot.exists(), "a newer snapshot of the tag was removed");
+
+        let held = crate::commands::common::acquire_snapshot_dir_lock(&snapshot, true)
+            .await
+            .unwrap();
+        let in_use = undo_fetched_snapshot(&snapshot, config.generation_id).await;
+        assert!(matches!(in_use, Undo::InUse(_)));
+        assert!(snapshot.exists());
+        drop(held);
+
+        let own = undo_fetched_snapshot(&snapshot, config.generation_id).await;
+        assert!(matches!(own, Undo::Done));
+        assert!(!snapshot.exists());
+    }
+
     /// A create that renamed its staging directory into place, or removed it, leaves no
     /// record. A record whose directory a later create already cleared is dropped without
     /// making a lock file for the tag.
