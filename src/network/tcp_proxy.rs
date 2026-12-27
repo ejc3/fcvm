@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::source_limit::{is_relay_address, Counts, Source};
+use super::splice_relay;
 use super::PortMapping;
 
 /// Port the proxy relay listens on: inside the VM's network namespace in routed mode, on the
@@ -116,9 +117,11 @@ impl Drop for Relay {
 }
 
 /// How many connections the relays of one call may hold at once: those relaying and
-/// those whose upstream dial is still in progress. Each holds two descriptors (fcvm
-/// raises RLIMIT_NOFILE to the hard limit, at least 65536, at startup) and a task. At the limit a relay stops
-/// accepting, so a new client waits in its listener's accept queue (capped by
+/// those whose upstream dial is still in progress. Each holds a task and two descriptors,
+/// and up to four more once it moves bulk data: a pipe per direction (`splice_relay`), of
+/// up to 1 MiB each where the kernel allows it. fcvm raises RLIMIT_NOFILE to the hard
+/// limit, at least 65536, at startup, and a connection that cannot get a pipe copies
+/// instead. At the limit a relay stops accepting, so a new client waits in its listener's accept queue (capped by
 /// net.core.somaxconn), and once that is full the kernel stops answering its SYN and
 /// the client retries. A relay accepts again as soon as one of its connections ends.
 pub const RELAY_CONNECTION_LIMIT: usize = 4096;
@@ -291,7 +294,7 @@ where
                                 format_args!("{label} relay, {side} socket of {peer}"),
                             );
                         }
-                        match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+                        match splice_relay::copy_bidirectional(&mut client, &mut upstream).await {
                             Ok((c2u, u2c)) => {
                                 debug!(
                                     client_to_upstream = c2u,
