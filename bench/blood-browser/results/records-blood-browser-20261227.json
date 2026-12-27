@@ -1,0 +1,49 @@
+{
+ "campaign": "blood-browser-20261227",
+ "fcvm_commit": null,
+ "files": [
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/blood/arms.json",
+   "sha256": "9ce3d2f533f8e0767f8b66568a53540d881b51f85d8a33d0ae0456aadb724982",
+   "size": 1727
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/blood/rows.jsonl",
+   "sha256": "64b313961af407d7cc0e5cbd2f468758f9ce80661337b32ab85e64c8a1236b91",
+   "size": 286497
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/memory/arms.json",
+   "sha256": "660f7b94bbffa6dd009fccc62fbc5b167a2c860afd2b25d58d8be77b5e6875ed",
+   "size": 1912
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/memory/rows.jsonl",
+   "sha256": "086ca885c3dc4c46272f6ed59091db369811b4a3be83839bd4bf068c52bb9536",
+   "size": 5038
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/sites/arms.json",
+   "sha256": "c354c7d40dcb68f24a35c9ae2c0ce59835f4b0a5287a0a3f0ed73f6f513b4e93",
+   "size": 1725
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/sites/rows.jsonl",
+   "sha256": "a66180616155eb6388533dfe3d823fc4bd6c50ec804011d4b92baa9ec1403c82",
+   "size": 103718
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/tune/arms.json",
+   "sha256": "f7cbc4be14aeb19c779a1ef0be7e993d1f8e9ee82c05e55e20b0f178be95f98d",
+   "size": 2369
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261227/tune/rows.jsonl",
+   "sha256": "c32d6837812ddc6bfe04fe559439d8eaebb7b0299028f6bdbffc502c52306e4e",
+   "size": 52728
+  }
+ ],
+ "records_commit": "53db0b1b7e4001fbd3fe56c66b0cec1207aa0716",
+ "repository": "ejc3/fcvm-bench-records",
+ "schema": 1
+}
