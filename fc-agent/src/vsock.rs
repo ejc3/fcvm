@@ -701,7 +701,7 @@ pub fn notify_reboot() -> bool {
 }
 
 /// The status message that tells the host the container is running, saying whether
-/// the image defines a HEALTHCHECK whose result the host still has to ask podman for.
+/// the image defines a HEALTHCHECK whose result the host waits for.
 pub fn container_started_message(healthcheck: bool) -> String {
     let word = if healthcheck {
         exec_proto::CONTAINER_STARTED_WITH_HEALTHCHECK
@@ -714,30 +714,41 @@ pub fn container_started_message(healthcheck: bool) -> String {
 /// Notify the host that the container is running.
 ///
 /// It is the host's only signal that the container started: its health monitor runs no
-/// check of its own until this arrives. Retried like the exit notification, each attempt
-/// on a fresh connection.
+/// check of its own until this arrives.
 pub fn notify_container_started(healthcheck: bool) {
+    if send_status_retrying(&container_started_message(healthcheck), "ready status") {
+        eprintln!("[fc-agent] container started, notified host via vsock");
+    }
+}
+
+/// Tell the host the container's health (one of exec-proto's `HEALTH_*` messages).
+pub fn notify_health(message: &str) {
+    send_status_retrying(&format!("{message}\n"), "container health");
+}
+
+/// Send `msg`, retried like the exit notification, each attempt on a fresh connection.
+/// Whether it was sent.
+fn send_status_retrying(msg: &str, what: &str) -> bool {
     const MAX_ATTEMPTS: u32 = 5;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
-    let msg = container_started_message(healthcheck);
     for attempt in 1..=MAX_ATTEMPTS {
         if send_status(msg.as_bytes()) {
-            eprintln!("[fc-agent] container started, notified host via vsock");
-            return;
+            return true;
         }
         if attempt < MAX_ATTEMPTS {
             eprintln!(
-                "[fc-agent] WARNING: failed to send ready status to host (attempt {}/{}), retrying",
+                "[fc-agent] WARNING: failed to send {what} to host (attempt {}/{}), retrying",
                 attempt, MAX_ATTEMPTS
             );
             std::thread::sleep(RETRY_DELAY);
         }
     }
     eprintln!(
-        "[fc-agent] WARNING: failed to send ready status to host after {} attempts",
+        "[fc-agent] WARNING: failed to send {what} to host after {} attempts",
         MAX_ATTEMPTS
     );
+    false
 }
 
 #[cfg(test)]

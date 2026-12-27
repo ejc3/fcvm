@@ -3916,8 +3916,8 @@ const RESTORE_HOOK_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// What a bounded run leaves behind.
 #[derive(Debug)]
-struct BoundedOutput {
-    status: std::process::ExitStatus,
+pub(crate) struct BoundedOutput {
+    pub(crate) status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -3941,7 +3941,10 @@ const EXITED_OUTPUT_DRAIN: std::time::Duration = std::time::Duration::from_milli
 /// running; the pipes it inherited are closed here, so what it writes to them
 /// later fails (or ends it, by SIGPIPE), as it does to a process a `podman exec`
 /// session left behind once the session has returned.
-async fn run_bounded(argv: &[String], budget: std::time::Duration) -> Result<BoundedOutput> {
+pub(crate) async fn run_bounded(
+    argv: &[String],
+    budget: std::time::Duration,
+) -> Result<BoundedOutput> {
     run_bounded_keeping(argv, budget, RESTORE_HOOK_OUTPUT_LIMIT).await
 }
 
@@ -4198,10 +4201,11 @@ const SLOWEST_RESTORE_TIME_INSPECT: std::time::Duration = std::time::Duration::f
 /// fails the restore instead of running the hook from half of one.
 const HOOK_CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// Where the hook's OCI process is written for `crun exec --process`. A directory
+/// Where an OCI process is written for `crun exec --process`, the restore hook's and the
+/// health check's. A directory
 /// only root writes, so nothing of the container user's is opened as root; the
 /// file itself is handed to that user, whose crun reads it.
-const HOOK_PROCESS_DIR: &str = "/run/fcvm-restore-hook";
+const EXEC_PROCESS_DIR: &str = "/run/fcvm-exec-process";
 
 /// The OCI process `crun exec` runs for the hook, as podman makes one for an exec
 /// session with no user, directory or environment of its own
@@ -4323,7 +4327,10 @@ const FILE_ABSENT_STATUS: i32 = 66;
 /// file itself. A user's podman writes in that user's runtime directory, and
 /// there the read runs as that user, so the agent opens nothing as root at a
 /// path the user controls.
-async fn read_container_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn read_container_file(
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
     read_file_as(crate::container::podman_cmd_prefix(), path, limit).await
 }
 
@@ -4374,20 +4381,24 @@ async fn read_file_as(
     )
 }
 
-/// Write the hook's OCI process where `crun exec` reads it, readable by `owner`
+/// Write an OCI process where `crun exec` reads it, as `name`, readable by `owner`
 /// (the user podman runs as) alone, or by root alone when podman runs as root.
-fn write_hook_process(process: &str, owner: Option<(u32, u32)>) -> Result<std::path::PathBuf> {
+fn write_process_file(
+    process: &str,
+    owner: Option<(u32, u32)>,
+    name: &str,
+) -> Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let dir = std::path::Path::new(HOOK_PROCESS_DIR);
+    let dir = std::path::Path::new(EXEC_PROCESS_DIR);
     match std::fs::DirBuilder::new().mode(0o755).create(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
     }
-    let path = dir.join("process.json");
-    // One restore runs at a time (the boundary lock is held); a file here is a
-    // killed restore's.
+    let path = dir.join(name);
+    // One writer of each name at a time (one restore, one health task); a file here is a
+    // killed one's.
     let _ = std::fs::remove_file(&path);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -4402,6 +4413,45 @@ fn write_hook_process(process: &str, owner: Option<(u32, u32)>) -> Result<std::p
             .with_context(|| format!("handing {} to uid {uid}", path.display()))?;
     }
     Ok(path)
+}
+
+/// Write the OCI process of an exec session running `args` in the container `id` names, for
+/// `crun exec --process`, and give the container user what that exec needs.
+pub(crate) async fn write_exec_process(
+    runtime: &crate::container::ContainerRuntime,
+    id: &str,
+    args: &[String],
+    name: &str,
+) -> Result<std::path::PathBuf> {
+    let config_path = runtime.crun_root.join(id).join("config.json");
+    let config = read_container_file(&config_path, HOOK_CONFIG_LIMIT)
+        .await?
+        .with_context(|| format!("{} does not exist", config_path.display()))?;
+    let process = exec_process(&config, args, runtime.session)?;
+    hand_the_container_cgroup_to_its_user(runtime, id).await?;
+    write_process_file(&process, runtime.owner, name)
+}
+
+/// `crun exec` of the process in `process` in the container `id` names; crun writes the
+/// process's pid to `pid_file` when one is given.
+pub(crate) fn exec_argv(
+    runtime: &crate::container::ContainerRuntime,
+    id: &str,
+    process: &std::path::Path,
+    pid_file: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut argv = ContainerRestoreHook::exec_argv(runtime, id, process);
+    if let Some(pid_file) = pid_file {
+        let at = argv.len() - 1;
+        argv.splice(
+            at..at,
+            [
+                "--pid-file".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+        );
+    }
+    argv
 }
 
 /// The agent unit's cgroup, below the cgroup2 root: the parent of the cgroup podman's client
@@ -4521,13 +4571,8 @@ impl ContainerRestoreHook {
         runtime: &crate::container::ContainerRuntime,
         id: &str,
     ) -> Result<BoundedOutput> {
-        let config_path = runtime.crun_root.join(id).join("config.json");
-        let config = read_container_file(&config_path, HOOK_CONFIG_LIMIT)
-            .await?
-            .with_context(|| format!("{} does not exist", config_path.display()))?;
-        let process = exec_process(&config, &self.args(), runtime.session)?;
-        hand_the_container_cgroup_to_its_user(runtime, id).await?;
-        let process_file = write_hook_process(&process, runtime.owner)?;
+        let process_file =
+            write_exec_process(runtime, id, &self.args(), "restore-hook.json").await?;
         let output = run_bounded(
             &Self::exec_argv(runtime, id, &process_file),
             RESTORE_HOOK_BUDGET,

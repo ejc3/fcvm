@@ -22,6 +22,7 @@ mod flock;
 mod fuse;
 mod gpu;
 mod gpu_park;
+mod healthcheck;
 mod lock_test;
 mod mmds;
 mod mounts;
