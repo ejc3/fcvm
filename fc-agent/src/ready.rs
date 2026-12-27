@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use exec_proto::ExecRequest;
 use tokio::io::unix::AsyncFd;
-use tokio::io::Interest;
+use tokio::io::{AsyncReadExt, Interest};
 
 #[path = "../helper/fcvm_ready.rs"]
 #[allow(clippy::module_inception)]
@@ -319,13 +319,15 @@ async fn start(
     let stdin = interactive.then(pipe).transpose()?;
     let (stdout_ours, stdout_theirs) = pipe()?;
     let (stderr_ours, stderr_theirs) = pipe()?;
+    let (status_ours, status_theirs) = pipe()?;
+    let mut status = tokio::process::ChildStdout::from_std(status_ours.into())?;
     // As `crun exec` does with a command's pipes, so that the command's user may open
     // them again, as /dev/stdout.
     let ends = stdin.as_ref().map(|(theirs, _)| theirs);
     for end in ends.into_iter().chain([&stdout_theirs, &stderr_theirs]) {
         std::os::unix::fs::fchown(end, Some(uid), Some(gid))?;
     }
-    let mut fds = vec![payload.as_raw_fd()];
+    let mut fds = vec![payload.as_raw_fd(), status_theirs.as_raw_fd()];
     fds.extend(stdin.as_ref().map(|(theirs, _)| theirs.as_raw_fd()));
     fds.extend([stdout_theirs.as_raw_fd(), stderr_theirs.as_raw_fd()]);
     let flag = [if interactive {
@@ -343,29 +345,28 @@ async fn start(
     if let Err(e) = sent {
         return Ok(Start::Unsent(e));
     }
+    eprintln!("[fc-agent] exec: sent a command to the ready session");
     // The command's ends are the helper's now.
     let stdin = stdin.map(|(_, ours)| ours);
-    drop((stdout_theirs, stderr_theirs));
+    drop((stdout_theirs, stderr_theirs, status_theirs));
 
-    let mut executing = false;
-    loop {
-        // A read that fails says as little as an end of file.
-        let message = receive(socket).await.unwrap_or_default();
-        match message.as_slice() {
-            [helper::EXECUTING] => executing = true,
-            [helper::FAILED, step, errno @ ..] => {
-                let errno = errno.try_into().map(i32::from_le_bytes).unwrap_or(0);
-                return Ok(Start::Refused { step: *step, errno });
-            }
-            [] if executing => {
-                return Ok(Start::Running {
-                    stdin,
-                    outputs: [stdout_ours, stderr_ours],
-                })
-            }
-            _ => return Ok(Start::Lost),
-        }
+    let mut said = Vec::new();
+    // A read that fails says as little as an end of file with nothing before it.
+    if status.read_to_end(&mut said).await.is_err() {
+        return Ok(Start::Lost);
     }
+    Ok(match said.as_slice() {
+        [helper::EXECUTING] => Start::Running {
+            stdin,
+            outputs: [stdout_ours, stderr_ours],
+        },
+        [helper::FAILED, step, errno @ ..]
+        | [helper::EXECUTING, helper::FAILED, step, errno @ ..] => {
+            let errno = errno.try_into().map(i32::from_le_bytes).unwrap_or(0);
+            Start::Refused { step: *step, errno }
+        }
+        _ => Start::Lost,
+    })
 }
 
 /// The session as `tty::run_session` runs one.
@@ -476,11 +477,13 @@ mod tests {
     async fn waiting() -> (tokio::process::Child, OwnedFd) {
         let (socket, theirs) = socket_pair().unwrap();
         let mut command = tokio::process::Command::new("sh");
-        // SIGHUP and SIGUSR1 ignored, which the command must not inherit.
+        // SIGHUP and SIGUSR1 ignored, which the command must not inherit. The shell stays
+        // the helper's parent and holds the socket's other end, as `crun exec` does with a
+        // preserved descriptor.
         command
             .args([
                 "-c",
-                "trap '' HUP USR1; exec /proc/self/fd/4 3<&0 4<&1 </dev/null >/dev/null",
+                "trap '' HUP USR1; exec 3<&0 4<&1 </dev/null >/dev/null; /proc/self/fd/4; exit $?",
             ])
             .env_clear()
             .envs([("PATH", "/usr/bin:/bin"), ("KEPT", "own"), ("OVER", "own")])
@@ -515,10 +518,11 @@ mod tests {
     ) -> Result<(Option<i32>, String, String), (u8, i32)> {
         let (mut child, socket) = waiting().await;
         let payload = helper::payload(cwd, &strings(argv), &strings(env)).unwrap();
-        match start(&socket, &payload, stdin.is_some(), me())
+        let started = start(&socket, &payload, stdin.is_some(), me());
+        let started = tokio::time::timeout(Duration::from_secs(120), started)
             .await
-            .unwrap()
-        {
+            .expect("the helper's exec was never seen");
+        match started.unwrap() {
             Start::Running {
                 stdin: to,
                 outputs: [stdout, stderr],
@@ -526,12 +530,15 @@ mod tests {
                 if let (Some(to), Some(bytes)) = (to, stdin) {
                     std::fs::File::from(to).write_all(bytes).unwrap();
                 }
-                let read = |fd: OwnedFd| {
+                let read = |fd: OwnedFd| -> String {
                     let mut text = String::new();
                     std::fs::File::from(fd).read_to_string(&mut text).unwrap();
                     text
                 };
-                let (stdout, stderr) = (read(stdout), read(stderr));
+                // Both at once: either may fill its pipe.
+                let stderr = std::thread::spawn(move || read(stderr));
+                let stdout = read(stdout);
+                let stderr = stderr.join().unwrap();
                 let status = child.wait().await.unwrap();
                 Ok((status.code(), stdout, stderr))
             }
@@ -565,6 +572,9 @@ mod tests {
         // Without -i, stdin is at its end.
         let ran = run("/", &["cat"], &[], None).await;
         assert_eq!(ran, Ok((Some(0), String::new(), String::new())));
+        // More output than a pipe holds: the command runs before the agent reads any.
+        let ran = run("/", &["head", "-c", "1048576", "/dev/zero"], &[], None).await;
+        assert_eq!(ran.unwrap().1.len(), 1 << 20);
         // Larger than a datagram.
         let long = "x".repeat(100_000);
         let ran = run("/", &["printf", "%s", &long, &long], &[], None).await;
@@ -609,7 +619,10 @@ mod tests {
     async fn a_waiting_helper_is_closed_to_its_user_and_ends_with_its_socket() {
         use std::os::unix::fs::MetadataExt;
         let (mut child, socket) = waiting().await;
-        let pid = child.id().unwrap();
+        let parent = child.id().unwrap();
+        let children = format!("/proc/{parent}/task/{parent}/children");
+        let pid = std::fs::read_to_string(children).unwrap();
+        let pid = pid.trim();
         let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
         assert_eq!(name, "fcvm-ready\n");
         // A process that is not dumpable has its /proc entries owned by root.
@@ -649,14 +662,27 @@ mod tests {
         let replies: Vec<Vec<u8>> = replies.iter().map(|reply| reply.to_vec()).collect();
         let helper = std::thread::spawn(move || {
             let mut message = [0u8; 8];
-            nix::sys::socket::recv(
+            let mut iov = [std::io::IoSliceMut::new(&mut message)];
+            let mut space = nix::cmsg_space!([RawFd; 5]);
+            let received = nix::sys::socket::recvmsg::<()>(
                 theirs.as_raw_fd(),
-                &mut message,
+                &mut iov,
+                Some(&mut space),
                 nix::sys::socket::MsgFlags::empty(),
             )
             .unwrap();
+            let fds: Vec<OwnedFd> = received
+                .cmsgs()
+                .unwrap()
+                .flat_map(|cmsg| match cmsg {
+                    nix::sys::socket::ControlMessageOwned::ScmRights(fds) => fds,
+                    _ => Vec::new(),
+                })
+                // SAFETY: descriptors the message carried, owned here.
+                .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+                .collect();
             for reply in replies {
-                nix::unistd::write(&theirs, &reply).unwrap();
+                nix::unistd::write(&fds[1], &reply).unwrap();
             }
         });
         let answer = start(&socket, b"", false, me()).await.unwrap();

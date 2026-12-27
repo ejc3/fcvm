@@ -3355,3 +3355,33 @@ pub fn stored_pages(path: &std::path::Path) -> anyhow::Result<StoredPages> {
     }
     Ok(pages)
 }
+
+/// The lines fc-agent logs about its ready exec session (`--ready-exec`), read from an
+/// fcvm log: how many sessions have started to wait, and how many commands one was given.
+pub fn ready_sessions(log: &std::path::Path) -> (usize, usize) {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let count = |needle: &str| text.matches(needle).count();
+    (
+        count("[fc-agent] ready session: waiting for a command"),
+        count("[fc-agent] exec: the ready session runs the command")
+            + count("[fc-agent] exec: the ready session could not start the command"),
+    )
+}
+
+/// Wait until more sessions have started to wait than commands have been given to one.
+/// Blocks the thread.
+pub fn wait_for_ready_session(log: &std::path::Path) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let (waiting, taken) = ready_sessions(log);
+        if waiting > taken {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "no ready session in 120 s ({waiting} waited, {taken} taken): {}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

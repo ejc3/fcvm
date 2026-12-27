@@ -14,11 +14,13 @@
 //! | from | datagram |
 //! |------|----------|
 //! | helper | [`READY`], once it is waiting |
-//! | agent | one byte, [`WITH_STDIN`] or [`NO_STDIN`], with the descriptors of the [`payload`], stdin (only with stdin), stdout and stderr |
-//! | helper | [`EXECUTING`] before the exec, and/or [`FAILED`], a [`Step`] and the errno |
+//! | agent | one byte, [`WITH_STDIN`] or [`NO_STDIN`], with the descriptors of the [`payload`], a status pipe, stdin (only with stdin), stdout and stderr |
 //!
-//! The socket is close-on-exec, so after [`EXECUTING`] the end of file says the command
-//! runs. After [`FAILED`] nothing of the command has run.
+//! The helper answers on the status pipe: [`EXECUTING`] before the exec, and/or
+//! [`FAILED`], a [`Step`] and the errno. Only the helper holds that pipe, close-on-exec,
+//! so after [`EXECUTING`] its end of file says the command runs. After [`FAILED`] nothing
+//! of the command has run. The socket cannot say that: `crun exec` keeps a copy of the
+//! descriptor it preserved for as long as the command runs.
 
 #![allow(dead_code)]
 
@@ -26,6 +28,7 @@ use std::ffi::{CString, OsString};
 use std::io::{Read, Seek};
 use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The socket's descriptor in the helper.
 pub const SOCKET_FD: RawFd = 3;
@@ -129,13 +132,13 @@ pub struct MsgHdr {
     pub flags: i32,
 }
 
-/// A control message of up to four descriptors.
+/// A control message of up to five descriptors.
 #[repr(C)]
 pub struct Rights {
     pub len: usize,
     pub level: i32,
     pub kind: i32,
-    pub fds: [RawFd; 4],
+    pub fds: [RawFd; 5],
 }
 
 pub const SOL_SOCKET: i32 = 1;
@@ -158,6 +161,7 @@ const EINVAL: i32 = 22;
 mod sys {
     extern "C" {
         pub fn recvmsg(fd: i32, message: *mut super::MsgHdr, flags: i32) -> isize;
+        pub fn write(fd: i32, buf: *const std::ffi::c_void, len: usize) -> isize;
         pub fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
         pub fn dup2(from: i32, to: i32) -> i32;
         pub fn close(fd: i32) -> i32;
@@ -176,9 +180,19 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// The status pipe's descriptor, once the message brought it.
+static STATUS_FD: AtomicI32 = AtomicI32::new(-1);
+
 fn say(message: &[u8]) {
-    // SAFETY: the buffer is valid for its length. A peer that is gone is not signalled.
-    unsafe { sys::send(SOCKET_FD, message.as_ptr(), message.len(), MSG_NOSIGNAL) };
+    // SAFETY: the buffer is valid for its length. With no status pipe the write fails,
+    // and an agent that is gone makes it fail too: std has SIGPIPE ignored.
+    unsafe {
+        sys::write(
+            STATUS_FD.load(Ordering::Relaxed),
+            message.as_ptr().cast(),
+            message.len(),
+        )
+    };
 }
 
 fn fail(step: Step, errno: i32) -> ! {
@@ -200,7 +214,7 @@ fn receive() -> (u8, Vec<RawFd>) {
         len: 0,
         level: 0,
         kind: 0,
-        fds: [-1; 4],
+        fds: [-1; 5],
     };
     let mut message = MsgHdr {
         name: std::ptr::null_mut(),
@@ -267,11 +281,13 @@ fn main() {
             std::process::exit(1);
         }
     }
-    say(&[READY]);
+    // SAFETY: the buffer is valid. A peer that is gone is not signalled.
+    unsafe { sys::send(SOCKET_FD, &READY, 1, MSG_NOSIGNAL) };
     let (flag, fds) = receive();
     let mut fds = fds.into_iter();
-    let Some(mut payload) = fds
-        .next()
+    let payload = fds.next();
+    STATUS_FD.store(fds.next().unwrap_or(-1), Ordering::Relaxed);
+    let Some(mut payload) = payload
         // SAFETY: a descriptor the message carried, owned here.
         .map(|fd| unsafe { std::fs::File::from_raw_fd(fd) })
     else {
