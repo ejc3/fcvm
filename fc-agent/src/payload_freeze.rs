@@ -442,12 +442,31 @@ pub(crate) fn watchdog_in(env: &Env, watch: &mut Watch) -> usize {
     thaw_recorded(env, record)
 }
 
+/// Changed by every snapshot prepare, before it freezes anything. On `/run`, so a restored
+/// clone holds what its source's prepare wrote. A health check compares it to tell whether
+/// a boundary happened while it ran.
+const BOUNDARY_GENERATION: &str = "/run/fcvm-boundary-generation";
+
+/// The last prepare's mark; empty before the first.
+pub(crate) fn generation() -> String {
+    std::fs::read_to_string(BOUNDARY_GENERATION).unwrap_or_default()
+}
+
+/// Whether a boundary's freeze has not been thawed yet.
+pub(crate) fn frozen_for_a_boundary() -> bool {
+    Path::new(FROZEN_RECORD).exists()
+}
+
 /// Freeze the container before the snapshot boundary closes.
 ///
 /// Not when the guest's GPUs are parked for a warm GPU snapshot: a clone unparks them during
 /// its restore, before publication, by restoring the checkpointed CUDA processes and running
 /// the container's GPU hook, which must find the container running.
 pub fn freeze() {
+    let mark = format!("{}", new_id(None));
+    if let Err(error) = std::fs::write(BOUNDARY_GENERATION, mark) {
+        eprintln!("[fc-agent] WARNING: writing {BOUNDARY_GENERATION} failed: {error}");
+    }
     if Path::new(crate::gpu_park::PARKED_RECORD).exists() {
         eprintln!("[fc-agent] the GPUs are parked; the container is not frozen for this snapshot");
         return;

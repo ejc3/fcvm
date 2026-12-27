@@ -2089,12 +2089,13 @@ mod directory_consumers {
     use std::path::{Path, PathBuf};
 
     /// What fcvm keeps in a VM's runtime directory and nowhere else.
-    const RUNTIME_FILES: [&str; 7] = [
+    const RUNTIME_FILES: [&str; 8] = [
         "pasta.pid",
         "firecracker.sock",
         "vsock.sock",
         "uffd.sock",
         "container-ready",
+        "container-health",
         "container-exit",
         "rdp.sock",
     ];

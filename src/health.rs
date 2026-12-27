@@ -26,7 +26,7 @@ const HEALTH_POLL_HEALTHY_INTERVAL: Duration = Duration::from_secs(10);
 ///
 /// With a health check URL the task probes it over HTTP, and `check_health_once` says
 /// where each network mode connects. Without one, health is the container's running
-/// state and its podman healthcheck.
+/// state and its HEALTHCHECK, as fc-agent reports them.
 ///
 /// Returns a JoinHandle that can be used to cancel the task.
 /// The task runs until cancelled or until the tokio runtime shuts down.
@@ -104,8 +104,6 @@ pub fn spawn_health_monitor_full(
         // Throttle health check failure logs to once per second (simple local variable)
         let mut last_failure_log: Option<Instant> = None;
         let mut first_check = true;
-        // Track if container has no HEALTHCHECK - skip exec if so
-        let mut skip_podman_healthcheck = false;
         // Track consecutive failures for escalated logging
         let mut consecutive_failures: u32 = 0;
 
@@ -156,7 +154,6 @@ pub fn spawn_health_monitor_full(
                 &vm_id,
                 pid,
                 &mut last_failure_log,
-                &mut skip_podman_healthcheck,
                 startup_tx.is_some(),
             )
             .await;
@@ -487,160 +484,6 @@ fn health_exec_command(exe: &std::path::Path) -> tokio::process::Command {
     command
 }
 
-/// Check podman healthcheck status by exec'ing into VM.
-///
-/// Returns:
-/// - `Some(true)` = healthcheck exists and is healthy
-/// - `Some(false)` = healthcheck exists and is unhealthy/starting
-/// - `None` = no healthcheck defined (caller should skip future calls)
-async fn check_podman_healthcheck(
-    pid: u32,
-    username: Option<&str>,
-    user_spec: Option<&str>,
-) -> Option<bool> {
-    // Use fcvm exec to run podman inspect inside the VM
-    let exe = match find_fcvm_binary() {
-        Some(e) => e,
-        None => return None, // Can't find fcvm binary, can't determine health
-    };
-
-    let mut cmd_args: Vec<String> = vec![
-        "exec".into(),
-        // Quiet: health-monitor subprocess. A benign "stream closed before exit" race
-        // during teardown is downgraded to debug for quiet callers (#607); user-invoked
-        // execs still surface a visible error.
-        "--quiet".into(),
-        "--pid".into(),
-        pid.to_string(),
-        "--vm".into(),
-        "--".into(),
-    ];
-    if let Some(name) = username {
-        cmd_args.extend(user_cmd_prefix(name, user_spec));
-    }
-    cmd_args.extend([
-        "podman".into(),
-        "inspect".into(),
-        "--format".into(),
-        "{{.State.Health.Status}}".into(),
-        "fcvm-container".into(),
-    ]);
-
-    let child = match health_exec_command(&exe)
-        .args(&cmd_args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(target: "health-monitor", error = %e, "podman healthcheck spawn failed");
-            return Some(false);
-        }
-    };
-
-    // kill_on_drop ensures the child is killed if the timeout fires
-    let output = match tokio::time::timeout(HEALTH_CHECK_EXEC_TIMEOUT, child.wait_with_output())
-        .await
-    {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            debug!(target: "health-monitor", error = %e, "podman healthcheck exec failed, will retry");
-            return Some(false);
-        }
-        Err(_) => {
-            debug!(target: "health-monitor", "podman healthcheck exec timed out, will retry");
-            return Some(false);
-        }
-    };
-
-    if !output.status.success() {
-        // Container may not be running yet, don't assume healthy - keep checking
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let code = output.status.code().unwrap_or(-1);
-        if container_not_created_yet(code, &stderr) {
-            debug!(target: "health-monitor", "waiting for container to be created");
-        } else {
-            warn!(target: "health-monitor", stderr = %stderr, code, "podman healthcheck inspect failed");
-        }
-        return Some(false);
-    }
-
-    let status = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    debug!(target: "health-monitor", podman_health = %status, "podman healthcheck status");
-
-    match status.as_str() {
-        "healthy" => Some(true),
-        "" => None, // No healthcheck defined - skip future checks
-        "unhealthy" => Some(false),
-        "starting" => {
-            // Rootless podman without a systemd user session doesn't run the
-            // periodic healthcheck timer. Trigger it manually.
-            debug!(target: "health-monitor", "podman health is 'starting', triggering healthcheck run");
-            run_podman_healthcheck(pid, username, user_spec).await;
-            Some(false)
-        }
-        _ => Some(true), // Unknown status, assume healthy
-    }
-}
-
-/// Trigger `podman healthcheck run` inside the VM.
-/// Rootless podman without systemd doesn't auto-run healthchecks.
-async fn run_podman_healthcheck(pid: u32, username: Option<&str>, user_spec: Option<&str>) {
-    let exe = match find_fcvm_binary() {
-        Some(e) => e,
-        None => return,
-    };
-
-    let mut cmd_args: Vec<String> = vec![
-        "exec".into(),
-        // Quiet: health-monitor subprocess. A benign "stream closed before exit" race
-        // during teardown is downgraded to debug for quiet callers (#607); user-invoked
-        // execs still surface a visible error.
-        "--quiet".into(),
-        "--pid".into(),
-        pid.to_string(),
-        "--vm".into(),
-        "--".into(),
-    ];
-    if let Some(name) = username {
-        cmd_args.extend(user_cmd_prefix(name, user_spec));
-    }
-    cmd_args.extend([
-        "podman".into(),
-        "healthcheck".into(),
-        "run".into(),
-        "fcvm-container".into(),
-    ]);
-
-    let child = match health_exec_command(&exe)
-        .args(&cmd_args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(target: "health-monitor", error = %e, "podman healthcheck run spawn failed");
-            return;
-        }
-    };
-
-    match tokio::time::timeout(HEALTH_CHECK_EXEC_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(o)) => {
-            debug!(target: "health-monitor", exit = %o.status, "podman healthcheck run completed");
-        }
-        Ok(Err(e)) => {
-            debug!(target: "health-monitor", error = %e, "podman healthcheck run exec failed");
-        }
-        Err(_) => {
-            debug!(target: "health-monitor", "podman healthcheck run timed out");
-        }
-    }
-}
-
 /// The file the status listener writes when fc-agent reports the container running.
 pub(crate) const CONTAINER_READY_FILE: &str = "container-ready";
 
@@ -649,7 +492,8 @@ pub(crate) const CONTAINER_READY_FILE: &str = "container-ready";
 pub(crate) enum ContainerStart {
     /// No start notification yet.
     NotYet,
-    /// podman started the container. `healthcheck`: its image defines a HEALTHCHECK.
+    /// podman started the container. `healthcheck`: its image defines a HEALTHCHECK, which
+    /// fc-agent runs.
     Running { healthcheck: bool },
 }
 
@@ -684,14 +528,14 @@ pub(crate) fn write_container_start(
 }
 
 /// Read what the status listener recorded. A file that says something else than a start
-/// notification counts as a start of an image with a HEALTHCHECK: podman is then asked,
-/// as it was for every container before fc-agent sent whether there is one.
+/// notification counts as a start of an image with a HEALTHCHECK: the container is then
+/// healthy only once fc-agent says so.
 pub(crate) fn read_container_start(runtime_dir: &std::path::Path) -> ContainerStart {
     let path = runtime_dir.join(CONTAINER_READY_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => ContainerStart::from_message(text.trim()).unwrap_or_else(|| {
             warn!(target: "health-monitor", path = %path.display(), content = %text.trim(),
-                "unexpected container-ready content; asking podman for the healthcheck");
+                "unexpected container-ready content; waiting for a health report");
             ContainerStart::Running { healthcheck: true }
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ContainerStart::NotYet,
@@ -703,29 +547,41 @@ pub(crate) fn read_container_start(runtime_dir: &std::path::Path) -> ContainerSt
     }
 }
 
-/// The health of a running container whose image defines a HEALTHCHECK, from podman.
-async fn podman_healthcheck_status(
-    pid: u32,
-    username: Option<&str>,
-    user_spec: Option<&str>,
-    skip_podman_healthcheck: &mut bool,
-) -> HealthStatus {
-    if *skip_podman_healthcheck {
-        return HealthStatus::Healthy;
-    }
-    match check_podman_healthcheck(pid, username, user_spec).await {
-        Some(true) => {
-            debug!(target: "health-monitor", "podman healthcheck healthy");
-            HealthStatus::Healthy
-        }
-        Some(false) => {
-            debug!(target: "health-monitor", "podman healthcheck not healthy");
+/// The file fc-agent's pushed health is kept in, beside the container-ready file.
+pub(crate) const CONTAINER_HEALTH_FILE: &str = "container-health";
+
+/// `message` as one of exec-proto's health messages, if it is one.
+pub(crate) fn health_message(message: &str) -> Option<&'static str> {
+    [
+        exec_proto::HEALTH_STARTING,
+        exec_proto::HEALTH_HEALTHY,
+        exec_proto::HEALTH_UNHEALTHY,
+    ]
+    .into_iter()
+    .find(|word| *word == message)
+}
+
+/// Record the health fc-agent sent, whole or not at all.
+pub(crate) fn write_container_health(
+    runtime_dir: &std::path::Path,
+    health: &str,
+) -> std::io::Result<()> {
+    let staged = runtime_dir.join(format!("{CONTAINER_HEALTH_FILE}.tmp"));
+    std::fs::write(&staged, format!("{health}\n"))?;
+    std::fs::rename(&staged, runtime_dir.join(CONTAINER_HEALTH_FILE))
+}
+
+/// The health of a running container whose image defines a HEALTHCHECK. Until fc-agent
+/// says healthy, including when it has said nothing yet, it is not.
+fn pushed_health(runtime_dir: &std::path::Path) -> HealthStatus {
+    match std::fs::read_to_string(runtime_dir.join(CONTAINER_HEALTH_FILE)) {
+        Ok(health) if health.trim() == exec_proto::HEALTH_HEALTHY => HealthStatus::Healthy,
+        Ok(_) => HealthStatus::Unhealthy,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(target: "health-monitor", error = %error, "reading container-health failed");
+            }
             HealthStatus::Unhealthy
-        }
-        None => {
-            debug!(target: "health-monitor", "no podman healthcheck defined, skipping future checks");
-            *skip_podman_healthcheck = true;
-            HealthStatus::Healthy
         }
     }
 }
@@ -739,7 +595,6 @@ async fn check_health_once(
     vm_id: &str,
     pid: Option<u32>,
     last_failure_log: &mut Option<Instant>,
-    skip_podman_healthcheck: &mut bool,
     confirm_running: bool,
 ) -> Result<(HealthStatus, Option<i32>)> {
     let (health_status, exit_code) = if let Some(pid) = pid {
@@ -794,7 +649,7 @@ async fn check_health_once(
             // Two modes:
             // 1. health_check_url = Some(url) -> HTTP check (app responds to HTTP)
             // 2. health_check_url = None -> the container start notification (and the
-            //    podman healthcheck, for an image that defines one)
+            //    HEALTHCHECK result fc-agent sends, for an image that defines one)
             let status = match &state.config.health_check_url {
                 None => {
                     // No HTTP check: the container is running once fc-agent says podman
@@ -828,16 +683,10 @@ async fn check_health_once(
                             HealthStatus::Healthy
                         }
                         ContainerStart::Running { healthcheck: true } => {
-                            // The image defines a HEALTHCHECK: its result is podman's,
-                            // asked over exec.
+                            // The image defines a HEALTHCHECK: fc-agent runs it and
+                            // says how it went.
                             *last_failure_log = None;
-                            podman_healthcheck_status(
-                                pid,
-                                state.config.username.as_deref(),
-                                state.config.user.as_deref(),
-                                skip_podman_healthcheck,
-                            )
-                            .await
+                            pushed_health(&state.vm_runtime_dir())
                         }
                     }
                 }
@@ -1166,16 +1015,8 @@ pub async fn run_health_check_once(
 ) -> Result<HealthStatus> {
     let state_manager = StateManager::new(state_dir);
     let mut last_failure_log = None;
-    let mut skip_podman_healthcheck = false;
-    let (status, exit_code) = check_health_once(
-        &state_manager,
-        vm_id,
-        pid,
-        &mut last_failure_log,
-        &mut skip_podman_healthcheck,
-        false,
-    )
-    .await?;
+    let (status, exit_code) =
+        check_health_once(&state_manager, vm_id, pid, &mut last_failure_log, false).await?;
     // Update state file atomically (lock held across read-modify-write)
     state_manager
         .update_health_status(vm_id, status, exit_code)
@@ -2081,9 +1922,28 @@ mod tests {
         }
     }
 
+    /// A container with a HEALTHCHECK is healthy only once fc-agent has said so, and
+    /// stops being healthy when it says otherwise.
+    #[test]
+    fn the_pushed_health_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(pushed_health(dir.path()), HealthStatus::Unhealthy);
+        for (message, status) in [
+            (exec_proto::HEALTH_STARTING, HealthStatus::Unhealthy),
+            (exec_proto::HEALTH_HEALTHY, HealthStatus::Healthy),
+            (exec_proto::HEALTH_UNHEALTHY, HealthStatus::Unhealthy),
+        ] {
+            let word = health_message(message).unwrap();
+            write_container_health(dir.path(), word).unwrap();
+            assert_eq!(pushed_health(dir.path()), status, "{message}");
+        }
+        assert_eq!(health_message("health:"), None);
+        assert!(!dir.path().join("container-health.tmp").exists());
+    }
+
     /// The container-ready file round-trips both start notifications, a missing file
-    /// is no start yet, and anything else is treated as a start whose healthcheck
-    /// podman has to be asked about.
+    /// is no start yet, and anything else is treated as a start that waits for a health
+    /// report.
     #[test]
     fn container_start_is_read_back_as_written() {
         let dir = tempfile::tempdir().unwrap();

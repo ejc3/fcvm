@@ -199,12 +199,15 @@ mod tests {
     /// them as a literal, or take it from exec-proto.
     #[test]
     fn the_control_words_of_this_version_are_in_both_programs() {
-        assert_eq!(exec_proto::CONTROL_VERSION, 1, "the words are version 1's");
+        assert_eq!(exec_proto::CONTROL_VERSION, 2, "the words are version 2's");
         assert_eq!(exec_proto::CONTAINER_STARTED, "ready");
         assert_eq!(
             exec_proto::CONTAINER_STARTED_WITH_HEALTHCHECK,
             "ready:healthcheck"
         );
+        assert_eq!(exec_proto::HEALTH_STARTING, "health:starting");
+        assert_eq!(exec_proto::HEALTH_HEALTHY, "health:healthy");
+        assert_eq!(exec_proto::HEALTH_UNHEALTHY, "health:unhealthy");
         assert_eq!(
             exec_proto::restore_complete_frame("e", "{}"),
             "restore-complete:e {}\n"

@@ -3557,6 +3557,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                         .store(false, std::sync::atomic::Ordering::Release);
                     let _ = std::fs::remove_file(ctx.data_dir.join("container-exit"));
                     let _ = std::fs::remove_file(ctx.data_dir.join("container-ready"));
+                    let _ = std::fs::remove_file(ctx.data_dir.join(crate::health::CONTAINER_HEALTH_FILE));
                     info!("guest rebooted — relaunching VM in place");
                     watchdog.rearm();
                     // A reboot is a clean cold boot from the already-provisioned disk

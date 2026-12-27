@@ -40,6 +40,9 @@ const RESTORE_COMPLETION_READ_TIMEOUT: std::time::Duration =
 /// - "ready\n" / "ready:healthcheck\n" - podman reports the container running (the
 ///   second: its image defines a HEALTHCHECK). Recorded in the container-ready file the
 ///   health monitor reads, and `container_started` wakes the monitor.
+/// - "health:starting\n" / "health:healthy\n" / "health:unhealthy\n" - what fc-agent's
+///   HEALTHCHECK runs say, at each change and after a restore. Recorded in the
+///   container-health file, and the monitor is woken.
 /// - "exit:{code}\n" - Container exited, write exit code to file
 /// - "cache-ready:{digest}\n" - The guest's (re-sendable) ask: "what am I?".
 ///   Answered from `cache_verdict` with "cache-ack" / "cache-restored" /
@@ -144,6 +147,14 @@ pub(crate) async fn run_status_listener(
                 .await??;
                 container_started.notify_one();
                 info!(vm_id = %vm_id, healthcheck, "Container ready notification received");
+            } else if let Some(health) = crate::health::health_message(msg) {
+                let dir = runtime_dir.to_path_buf();
+                crate::utils::off_thread(move || {
+                    crate::health::write_container_health(&dir, health)
+                })
+                .await??;
+                container_started.notify_one();
+                info!(vm_id = %vm_id, health, "Container health notification received");
             } else if let Some(code_str) = msg.strip_prefix("exit:") {
                 // Write exit code to file
                 // Not a wake-up for the health monitor: an exit can come just before a
