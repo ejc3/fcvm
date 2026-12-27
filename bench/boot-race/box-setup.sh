@@ -15,7 +15,7 @@ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo use
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 update -q
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -q build-essential git jq qemu-utils busybox-static \
     pkg-config libssl-dev clang make podman skopeo uidmap slirp4netns fuse3 passt \
-    btrfs-progs bc bison flex libelf-dev libseccomp-dev python3-boto3 python3-botocore sysstat
+    btrfs-progs bc bison flex dwarves libelf-dev libseccomp-dev python3-boto3 python3-botocore sysstat
 sudo -n python3 -I "$SCRATCH_HELPER" prepare
 [ -e /dev/userfaultfd ] || sudo mknod /dev/userfaultfd c 10 126
 sudo chmod 666 /dev/userfaultfd
