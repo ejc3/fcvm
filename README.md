@@ -489,7 +489,7 @@ sudo apt-get update && sudo apt-get install -y \
     iproute2 iptables qemu-utils e2fsprogs btrfs-progs \
     podman skopeo busybox-static cpio zstd uidmap jq passt slirp4netns \
     libseccomp-dev \
-    flex bison bc libelf-dev libssl-dev   # a local kernel build, when a release is absent
+    flex bison bc dwarves libelf-dev libssl-dev   # a local kernel build, when a release is absent
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

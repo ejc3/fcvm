@@ -1,4 +1,4 @@
-//! Build pasta (passt) from a pinned upstream commit plus eight carried patches.
+//! Build pasta (passt) from a pinned upstream commit plus nine carried patches.
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, the fix that
 //! keeps `-a`, `-g` and `-n` on a host without IPv4, and e055de0, which keeps
@@ -14,7 +14,8 @@
 //! pasta from sending the guest's traffic to the bridge after the bridge sent a
 //! frame of its own. An eighth, also for every rootless VM, has pasta go through
 //! its table of connections only for its timed tasks and to free closed ones,
-//! where it did so after every eight events.
+//! where it did so after every eight events. A ninth keeps pasta from writing all of
+//! its empty packet tables at start, 8 MiB of memory for each VM.
 //! The series is prepared for upstream, as `git format-patch` wrote it. fcvm builds pasta on demand into the
 //! content-addressed shared assets directory, so rootless networking does not
 //! depend on the host's distro pasta version.
