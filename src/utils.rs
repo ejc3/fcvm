@@ -428,19 +428,32 @@ fn rename_noreplace(
 /// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
 /// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
 pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    open_lock_file_for_all_users_at(&nix::fcntl::AT_FDCWD, path)
+    let tries = 0..LOCK_OPEN_ATTEMPTS;
+    open_lock_file_for_all_users_in(&nix::fcntl::AT_FDCWD, path, tries)
 }
 
-/// [`open_lock_file_for_all_users`] of `path` in the open directory `dir`.
+/// [`open_lock_file_for_all_users`] of `path` in the open directory `dir`, for a VM's state
+/// lock, opened again however often it is gone. Every claim of a dead VM's name makes and
+/// unlinks that VM's lock, so an entry gone under this open is another claim that got on, and
+/// the opens end with the claims: no count of them says that anything is wrong. A directory's
+/// owner who replaced the entry without end would keep root here, as holding the lock does.
 pub(crate) fn open_lock_file_for_all_users_at(
     dir: &impl std::os::fd::AsFd,
     path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    open_lock_file_for_all_users_in(dir, path, 0..)
+}
+
+fn open_lock_file_for_all_users_in(
+    dir: &impl std::os::fd::AsFd,
+    path: &std::path::Path,
+    tries: impl Iterator<Item = usize>,
 ) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    for _ in 0..LOCK_OPEN_ATTEMPTS {
+    for _ in tries {
         let file = match open_at(dir, path, flags, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -2123,8 +2136,29 @@ impl TerminalInterrupt {
 
 #[cfg(test)]
 mod lock_file_for_all_users_tests {
-    use super::{lock_open_hook, open_lock_file_for_all_users};
-    use std::os::unix::fs::PermissionsExt;
+    use super::{lock_open_hook, open_lock_file_for_all_users, open_lock_file_for_all_users_at};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// Sixteen claims of a dead VM's name each make and unlink its lock, so one of them can find
+    /// it gone more than 64 times in a row, each time because another got on. RED BEFORE THE FIX:
+    /// a state lock's opener gave up after its 64th open.
+    #[test]
+    fn a_state_lock_that_claims_keep_removing_is_opened_once_they_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.lock");
+        let mut left = 200;
+        let _hook = lock_open_hook::set(move |p: &std::path::Path| {
+            if left > 0 {
+                left -= 1;
+                std::fs::remove_file(p).unwrap();
+            }
+        });
+        let file = open_lock_file_for_all_users_at(&nix::fcntl::AT_FDCWD, &path).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            std::fs::metadata(&path).unwrap().ino()
+        );
+    }
 
     /// Every caller of the opener through a lock's whole life: made when missing, opened by
     /// many at once, removed and replaced by another process's cleanup between the opener's
