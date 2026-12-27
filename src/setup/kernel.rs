@@ -5145,13 +5145,13 @@ mod tests {
         }
     }
 
-    /// Run a host config fragment block the way the build script does, in a directory whose
-    /// `scripts/config` does nothing and whose `make` (the block's `olddefconfig`) leaves
-    /// `after` as the whole .config. `after` is a `printf` format: `\n` separates lines.
     /// The `=y` lines both host fragments carry for BTF, as `run_fragment_block` prints them.
     const BTF_LINES: &str = "CONFIG_BPF_SYSCALL=y\\nCONFIG_DEBUG_KERNEL=y\\n\
                              CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y\\nCONFIG_DEBUG_INFO_BTF=y";
 
+    /// Run a host config fragment block the way the build script does, in a directory whose
+    /// `scripts/config` does nothing and whose `make` (the block's `olddefconfig`) leaves
+    /// `after` as the whole .config. `after` is a `printf` format: `\n` separates lines.
     fn run_fragment_block(block: &str, after: &str) -> std::process::Output {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
