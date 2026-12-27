@@ -1659,10 +1659,26 @@ async fn hold_snapshot(
 /// of those they write, which its write set knows: `written`, that it came with, or its own. Each
 /// VM then has its copies of them before it runs. Without that every copy interrupts all
 /// processors, and on 96 arm64 cores no more than 84 VMs started in a second.
-fn list_written_pages(snapshot: &str, memory: u64, written: Option<String>) -> Result<()> {
+///
+/// `of` is the generation that is held, of `memory` bytes. A snapshot that replaced it meanwhile gets
+/// no list.
+async fn list_written_pages(
+    snapshots: PathBuf,
+    snapshot: &str,
+    of: uuid::Uuid,
+    memory: u64,
+    written: Option<String>,
+) -> Result<()> {
     use crate::storage::{prefault_list, write_set};
-    let dir = paths::snapshot_dir().join(snapshot);
+    let dir = snapshots.join(snapshot);
     if dir.join(prefault_list::FILE).exists() {
+        return Ok(());
+    }
+    let _generation = super::common::acquire_snapshot_dir_lock(&dir, false).await?;
+    let now = SnapshotManager::new(snapshots)
+        .load_snapshot_with_generation(snapshot)
+        .await?;
+    if now.0.generation_id != of {
         return Ok(());
     }
     let image = dir.join(MEMORY_NAME);
@@ -1728,8 +1744,14 @@ async fn hold_until(
     let Some(held) = held else {
         return Ok(());
     };
-    if let Err(error) = list_written_pages(snapshot, held.metadata()?.len(), written) {
-        warn!(error = %format!("{error:#}"), "VMs copy the pages they write one by one");
+    let memory = held.metadata()?.len();
+    let lists = list_written_pages(paths::snapshot_dir(), snapshot, of, memory, written);
+    match unless_cancelled(cancel, lists).await {
+        Ok(Some(())) => {}
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "VMs copy the pages they write one by one")
+        }
     }
     // A fetch that fails ends the hold, and so the wait.
     while whole_disks && !crate::storage::arrival::incomplete_in(&disk_dir)?.is_empty() {
@@ -11015,14 +11037,8 @@ mod tests {
         assert!(!waits[..end].contains(".await"));
     }
 
-    /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
-    /// as a hold of memory that arrives does, and both drop them from the page cache at one place:
-    /// a VM may be asked for long after they are whole (#2843).
-    #[tokio::test]
-    async fn a_hold_of_either_memory_drops_the_snapshots_arriving_disks() {
-        use crate::storage::arrival::{table_of, WANTED};
-        let root = tempfile::tempdir().unwrap();
-        let snapshots = root.path().to_path_buf();
+    /// A snapshot `base` of 1 MiB of memory, as files that say nothing.
+    fn a_snapshot(snapshots: &Path) -> crate::storage::SnapshotConfig {
         let dir = snapshots.join("base");
         std::fs::create_dir_all(dir.join("disk")).unwrap();
         let config: crate::storage::SnapshotConfig = serde_json::from_value(serde_json::json!({
@@ -11057,6 +11073,45 @@ mod tests {
         std::fs::write(&config.vmstate_path, "state").unwrap();
         std::fs::write(&config.memory_path, vec![1; 1 << 20]).unwrap();
         std::fs::write(&config.disk_path, vec![1; 1 << 20]).unwrap();
+        config
+    }
+
+    /// A tag can be replaced once the hold has its memory. A list with the wrong generation's identity
+    /// is refused by each VM, and keeps every later hold from making one.
+    #[tokio::test]
+    async fn a_hold_lists_no_pages_of_a_snapshot_that_replaced_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let list = snapshots
+            .join("base")
+            .join(crate::storage::prefault_list::FILE);
+        let lists = |of| {
+            let written = Some("0 65536\n".to_string());
+            list_written_pages(snapshots.clone(), "base", of, 1 << 20, written)
+        };
+        lists(uuid::Uuid::new_v4()).await.unwrap();
+        assert!(!list.exists(), "a list in another generation");
+
+        let dir = snapshots.join("base");
+        let replaces = crate::commands::common::acquire_snapshot_dir_lock(&dir, true);
+        let replaces = replaces.await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(500), lists(config.generation_id));
+        assert!(early.await.is_err(), "listed beside the writer");
+        drop(replaces);
+        lists(config.generation_id).await.unwrap();
+        assert!(list.exists());
+    }
+
+    /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
+    /// as a hold of memory that arrives does, and both drop them from the page cache at one place:
+    /// a VM may be asked for long after they are whole (#2843).
+    #[tokio::test]
+    async fn a_hold_of_either_memory_drops_the_snapshots_arriving_disks() {
+        use crate::storage::arrival::{table_of, WANTED};
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
         let table = [(1u32 << 20).to_ne_bytes(), WANTED.to_ne_bytes()].concat();
         std::fs::write(table_of(&config.disk_path), table).unwrap();
 
