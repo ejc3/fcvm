@@ -52,6 +52,9 @@ def main(out):
             print(f"{p[:44]:46}" + " ".join(f"{a}={st.median(v[a]):.0f}" if v[a] else f"{a}=FAILED" for a in arms) + "\n" + " " * 8 + " ".join(f"{c}={pic[p][c]:.3f}" if c in pic[p] else f"{c}=none" for c in cols))
         for c in cols:
             print(f"pictures at 0.99 or more: {c:22}{sum(q.get(c, 0) >= .99 for q in pic.values())} of {len(pages)}")
+        waited = [r["ms"] for r in rs if r.get("picture") == "blood-default-wait" and "ms" in r]
+        if waited:
+            print(f"blood-default-wait: median {st.median(waited):.1f} ms over {len(waited)} pages, one pass")
         for a, x in arms.items():
             for e, n in collections.Counter((r["page"], r["error"][:110]) for r in x if not r["ok"]).items():
                 print("failed:", a, *e, f"x{n}")
