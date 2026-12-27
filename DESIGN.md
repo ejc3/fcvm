@@ -2222,6 +2222,9 @@ before it accepts the archive. The memory image is read from where the snapshot'
 says it is, so a snapshot made with `--memory-dir` exports like any other. Lock files and
 temporaries are left out.
 
+On arm64 a guest has SVE where its host does, with the host's vector lengths, and the snapshot of one
+restores only on a host that has them: Graviton2 has no SVE, Graviton3 256 bits, and Graviton4 128.
+
 - Without `--output` the archive goes to stdout, and a terminal is refused. With it, the
   archive is written under a temporary name beside FILE and renamed over FILE once it is
   whole and synced; the file is readable by its owner only, because it holds the guest's

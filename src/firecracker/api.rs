@@ -135,6 +135,14 @@ impl FirecrackerClient {
         self.put("/machine-config", &config).await
     }
 
+    /// Ask KVM for SVE in the vCPUs (arm64), before the start.
+    pub async fn enable_sve(&self) -> Result<()> {
+        // KVM_ARM_VCPU_SVE is bit 4 of the vCPU's features; x leaves a bit as Firecracker has it.
+        let features =
+            serde_json::json!({ "vcpu_features": [{ "index": 0, "bitmap": "0b1xxxx" }] });
+        self.put("/cpu-config", &features).await
+    }
+
     /// Add a drive (rootfs or data disk)
     pub async fn add_drive(&self, drive_id: &str, config: Drive) -> Result<()> {
         self.put(&format!("/drives/{}", drive_id), &config).await
