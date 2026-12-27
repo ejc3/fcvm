@@ -369,6 +369,20 @@ pub struct MachineConfig {
     /// only, never on the one a snapshot key is taken from.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefault_memory: bool,
+    /// Give an arm64 guest the CPU's SVE ([`guest_gets_sve`]). In the snapshot key: a restored
+    /// VM keeps the CPU features it booted with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sve: bool,
+}
+
+/// Whether a guest of this host gets SVE. KVM gives it only to a VM that asks, and software that
+/// goes by the CPU's model instead of its feature list (LLVM, and so Mesa's shader compiler)
+/// ends on an illegal instruction in a guest without it.
+pub fn guest_gets_sve() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("sve");
+    #[cfg(not(target_arch = "aarch64"))]
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +631,10 @@ impl FirecrackerConfig {
                 prefault_memory: self.machine_config.prefault_memory.then_some(true),
             })
             .await?;
+
+        if self.machine_config.sve {
+            client.enable_sve().await?;
+        }
 
         // Add drives
         for drive in &self.drives {
@@ -899,6 +917,10 @@ mod tests {
     #[test]
     fn test_snapshot_key_golden() {
         assert_eq!(test_config().snapshot_key(), "ebc78246c4b5");
+        // A guest without SVE keeps its snapshots, and one with it does not restore them.
+        let mut sve = test_config();
+        sve.machine_config.sve = true;
+        assert_ne!(sve.snapshot_key(), test_config().snapshot_key());
     }
 
     /// A memory snapshot is in its VMM's own format, so a Cloud Hypervisor run and a

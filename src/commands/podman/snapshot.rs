@@ -627,6 +627,7 @@ pub(super) fn build_firecracker_config(
                 None
             },
             prefault_memory: false,
+            sve: crate::firecracker::config::guest_gets_sve(),
         },
         drives: vec![Drive {
             drive_id: "rootfs".to_string(),

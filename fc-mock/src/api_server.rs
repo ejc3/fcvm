@@ -133,6 +133,7 @@ async fn handle_request(
             Ok(())
         }
         (Method::PUT, "/machine-config") => Ok(()),
+        (Method::PUT, "/cpu-config") => Ok(()),
         (Method::PUT, p) if p.starts_with("/drives/") => Ok(()),
         (Method::PUT, p) if p.starts_with("/network-interfaces/") => Ok(()),
         (Method::PUT, "/mmds/config") => Ok(()),

@@ -2222,6 +2222,9 @@ before it accepts the archive. The memory image is read from where the snapshot'
 says it is, so a snapshot made with `--memory-dir` exports like any other. Lock files and
 temporaries are left out.
 
+On arm64 a guest has SVE where its host does, with the host's vector lengths, and the snapshot of one
+restores only on a host that has them: Graviton2 has no SVE, Graviton3 256 bits, and Graviton4 128.
+
 - Without `--output` the archive goes to stdout, and a terminal is refused. With it, the
   archive is written under a temporary name beside FILE and renamed over FILE once it is
   whole and synced; the file is readable by its owner only, because it holds the guest's
@@ -2522,6 +2525,10 @@ fcvm at the same time.
   list has the written pages of that list too, so they are in its own list. The others are in it if this
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
+- *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
+  set (`src/storage/write_set.rs`), if an earlier VM left one. `snapshot pack` puts that set into the
+  manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
+  the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
   (`/proc/PID/pagemap`) says which pages it wrote: those are its own copies, also the ones that got the
   bytes they had, and a page of zeros that the held memory does not have is the VM's own from its first
@@ -2735,6 +2742,69 @@ later step failed stay: each is a whole, verified entry of its store.
   and record a set.
 - What a restore of the snapshot reads that the archive does not carry (mapped
   directories, NFS shares, firmware) is logged as a warning, one line each.
+
+#### Snapshots in an object store: `fcvm snapshot pack`, `snapshot run --from`
+
+**Purpose**: Start a VM whose snapshot is not on the host, from S3 or any other store that answers
+HTTP range requests, while the snapshot is still being fetched.
+
+```bash
+# Once, on a host that has the snapshot
+fcvm snapshot pack browser --out ./packed --disk-reads reads.jsonl
+aws s3 cp --recursive ./packed s3://BUCKET/browser/
+
+# On any host. urls.json: {"manifest":URL,"data":URL}, for example two presigned URLs
+fcvm snapshot run --from urls.json --fetch-connections 256
+
+# Or fetch it once and start many VMs on the one copy of its memory
+fcvm snapshot hold --from urls.json                 # prints {"memory_base":PATH}
+fcvm snapshot run --snapshot browser --memory-base PATH
+```
+
+`pack` writes two objects. `data` has the bytes of the memory and of the disks, without pages of
+zeros, in this order:
+
+1. the memory pages that VMs of the snapshot used so far, by the time of their first use. `snapshot
+   serve` records them (see "Working-Set Replay"), so run a VM or two from it first;
+2. the 4 MiB disk pieces in the list of `snapshot run --record-disk-reads`, if one is given;
+3. the memory in the same 64 KiB as one of the first pages, then what is in the same 2 MiB. The
+   guest's kernel hands out other pages in each VM, but mostly near the recorded ones;
+4. the rest of the memory, then the rest of the disks.
+
+`manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
+SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
+snapshot's archive, and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
+and both files are for their owner only, because they hold the VM's memory. The format is in `src/remote/manifest.rs`.
+
+`--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
+`snapshot import --memory-arrives` and `--memory-from` would: it writes the archive without the data,
+imports it, and starts the VM. Meanwhile each connection fetches chunks, one request each:
+
+- *Order.* First the chunk that a processor or a disk request of the VM waits for, else the next in
+  the object. A starting VM therefore finds most of what it touches there already, and what the
+  recording missed jumps the queue. When the fetch is for a VM, nothing after the front is asked for
+  until the front is here: on a 300 Gbit/s host with 512 connections the rest took so much of the
+  network and of the processors that the front came 3 times later. The threads that fetch also have a
+  lower priority than those that start and run the VM.
+- *Slow answers.* A store answers a few requests in a thousand many times slower than the rest. A
+  chunk that the VM waits for, or one of the last, is asked for again on another connection after
+  150 ms, and the first answer counts.
+- *Checks.* A chunk is checked before the VM gets any byte of it. A chunk with another SHA-256, or
+  one that fails six times, ends the VM with the reason.
+- *Before the VM is there* up to 4 GiB of memory chunks wait in buffers. A forked child does not get
+  them (`MADV_DONTFORK`): fcvm forks to start Firecracker.
+- *Holes in a disk.* Holes of up to 256 KiB inside a piece are written as zeros. Each VM of a hold gets
+  its own reflink copy of the disk, and the time that takes grows with the runs in it.
+
+The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
+is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
+snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
+carry a signature that lets anybody read the object, so the URLs come from a file and no message
+shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
+maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+
+With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
+and the disks were there, in milliseconds from the start, and how many requests that took.
 
 #### `fcvm ls`
 

@@ -387,6 +387,19 @@ Runtimes: `python` (python:3.12-slim), `node` (node:22-slim), `ruby` (ruby:3.3-s
 
 ---
 
+## Playwright in microVMs
+
+[`fcvm-playwright`](sdk/playwright/README.md) is Playwright with each launched browser in a VM of its own, restored from a snapshot in which the browser already runs. Change the import and keep the rest of the test or agent, in JavaScript, TypeScript or Python. The browser reaches only the `localhost` ports you name:
+
+```js
+import { chromium } from 'fcvm-playwright';
+
+const browser = await chromium.launch({ fcvm: { localhost: [3000] } });
+const page = await browser.newPage();
+await page.goto('http://localhost:3000/');
+await browser.close();
+```
+
 ## Network Details
 
 ### Rootless Architecture
@@ -527,6 +540,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot export` | Write a Firecracker snapshot and the disk images it reads as one archive |
 | `fcvm snapshot check` | Say whether this fcvm can restore a snapshot, from its `config.json` alone |
 | `fcvm snapshot import` | Install a snapshot that `snapshot export` or `snapshot create --overlay` wrote |
+| `fcvm snapshot pack` | Write a snapshot as two objects for S3 or another HTTP store. `fcvm snapshot run --from` starts a VM of them while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
 | `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090) |
