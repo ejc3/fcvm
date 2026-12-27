@@ -209,6 +209,52 @@ fn every_guest_kernel_fragment_supports_snapshot_socket_cleanup() {
     );
 }
 
+/// CO-RE eBPF programs relocate against the running kernel's BTF, so every kernel fcvm builds
+/// sets CONFIG_DEBUG_INFO_BTF=y, which pahole generates from DWARF. The fragments come from
+/// rootfs-config.toml: every guest table's `kernel_config` and every host kernel's
+/// `config_fragment`.
+#[test]
+fn every_kernel_config_enables_btf() {
+    let config = rootfs_config();
+    let mut fragments = BTreeMap::new();
+    for (name, arches) in config["kernel_profiles"].as_table().unwrap() {
+        for (arch, table) in arches.as_table().unwrap() {
+            if table.get("kernel_version").is_some() {
+                let fragment = table
+                    .get("kernel_config")
+                    .and_then(|path| path.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("{name}.{arch} builds a kernel with no kernel_config")
+                    });
+                fragments.insert(fragment.to_string(), format!("{name}.{arch}"));
+            }
+            if let Some(host) = table.get("host_kernel") {
+                let fragment = host
+                    .get("config_fragment")
+                    .and_then(|path| path.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("{name}.{arch}.host_kernel has no config_fragment to enable BTF in")
+                    });
+                fragments.insert(fragment.to_string(), format!("{name}.{arch}.host_kernel"));
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    for (fragment, table) in &fragments {
+        let text = std::fs::read_to_string(repo_root().join(fragment)).unwrap();
+        for option in [
+            "CONFIG_BPF_SYSCALL=y",
+            "CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y",
+            "CONFIG_DEBUG_INFO_BTF=y",
+        ] {
+            if !text.lines().any(|line| line.trim() == option) {
+                missing.push(format!("{fragment} ({table}) is missing {option}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
 #[test]
 fn kernel_workflow_builds_and_releases_default_for_both_runner_arches() {
     let path = repo_root().join(".github/workflows/kernels.yml");
@@ -370,6 +416,11 @@ fn every_kernel_workflow_job_installs_what_setup_links() {
             installed.contains("libseccomp-dev"),
             "job `{name}` runs fcvm setup, which builds Firecracker, and no step that runs \
              whenever it does installs libseccomp-dev first; those steps install: {installed:?}"
+        );
+        assert!(
+            installed.contains("dwarves"),
+            "job `{name}` builds a kernel, which needs pahole for BTF, and no step that runs \
+             whenever it does installs dwarves first; those steps install: {installed:?}"
         );
     }
 }

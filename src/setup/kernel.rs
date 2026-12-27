@@ -818,6 +818,19 @@ if ! validate_kernel_tarball "$KERNEL_TARBALL"; then
 fi"#
 }
 
+/// Every kernel fcvm builds carries BTF. Kconfig drops CONFIG_DEBUG_INFO_BTF without a word
+/// when pahole is missing or too old, so both generated build scripts run this before they
+/// download anything, and [`BTF_CONFIG_CHECK_SHELL`] after their last `olddefconfig`.
+const BTF_PAHOLE_PREFLIGHT_SHELL: &str = r#"if ! command -v pahole >/dev/null 2>&1; then
+    echo "ERROR: pahole not found; the kernel's BTF needs it. Install it with: sudo apt-get install dwarves" >&2
+    exit 1
+fi"#;
+
+const BTF_CONFIG_CHECK_SHELL: &str = r#"if ! grep -qx "CONFIG_DEBUG_INFO_BTF=y" .config; then
+    echo "ERROR: CONFIG_DEBUG_INFO_BTF=y is not in the final .config: pahole is older than Kconfig requires (package dwarves), or another option excludes BTF" >&2
+    exit 1
+fi"#;
+
 /// The directory, relative to the repo root, whose `*.patch` files a kernel
 /// build applies, given a table's `patches_dir`.
 ///
@@ -919,6 +932,8 @@ if [[ -f "$KERNEL_PATH" ]]; then
     exit 0
 fi
 
+{btf_preflight}
+
 # Create directories
 mkdir -p "$(dirname "$KERNEL_PATH")" "$BUILD_DIR"
 cd "$BUILD_DIR"
@@ -975,6 +990,8 @@ if [[ -n "${{KERNEL_CONFIG:-}}" ]] && [[ -f "$KERNEL_CONFIG" ]]; then
     done < "$KERNEL_CONFIG"
 fi
 
+{btf_config_check}
+
 # Show enabled options
 echo ""
 echo "Verifying configuration:"
@@ -992,9 +1009,11 @@ make ARCH="$KERNEL_ARCH" -j"$NPROC" "$KERNEL_IMAGE"{modules_target}
 # KERNEL_PATH is a staging path unique to this build; the caller renames it
 # into the store, so an interrupted copy never reaches the content-addressed path.
 echo "Copying kernel to $KERNEL_PATH..."
+# The arm64 Image carries no debug sections. The x86_64 vmlinux is the ELF file itself, so
+# its DWARF, which only pahole needed, is stripped; .BTF stays.
 case "$KERNEL_ARCH" in
     arm64)  cp "arch/arm64/boot/Image" "$KERNEL_PATH" ;;
-    x86_64) cp "vmlinux" "$KERNEL_PATH" ;;
+    x86_64) objcopy --strip-debug vmlinux "$KERNEL_PATH" ;;
 esac
 
 echo ""
@@ -1009,6 +1028,8 @@ echo "Size: $(du -h "$KERNEL_PATH" | cut -f1)"
         kernel_path = dest.display(),
         modules_target = if post_build.is_some() { " modules" } else { "" },
         post_build = post_build.unwrap_or(""),
+        btf_preflight = BTF_PAHOLE_PREFLIGHT_SHELL,
+        btf_config_check = BTF_CONFIG_CHECK_SHELL,
         patches_dir_line = patches_dir
             .as_ref()
             .map(|p| format!("PATCHES_DIR=\"{}\"", p.display()))
@@ -1451,6 +1472,8 @@ if ls "$BUILD_DIR"/${{DEB_NAME}}*.deb 2>/dev/null | head -1; then
     exit 0
 fi
 
+{btf_preflight}
+
 # Create build directory
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
@@ -1514,6 +1537,8 @@ scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
 scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 make ARCH="$KERNEL_ARCH" olddefconfig
 {config_fragment_block}
+{btf_config_check}
+
 # Build deb packages
 echo ""
 echo "Building kernel deb packages with $NPROC parallel jobs..."
@@ -1525,6 +1550,8 @@ echo ""
 # tree's filesystem, which the preflight checked has room, not on a small root disk's /tmp.
 export TMPDIR="$BUILD_DIR/tmp"
 mkdir -p "$TMPDIR"
+# The config has debug info for pahole, and bindeb-pkg would package it as a -dbg deb.
+export DEB_BUILD_PROFILES="pkg.linux-upstream.nokerneldbg"
 make -j"$NPROC" ARCH="$KERNEL_ARCH" LOCALVERSION="$LOCALVERSION" bindeb-pkg
 
 echo ""
@@ -1542,6 +1569,8 @@ echo "  sudo reboot"
         sha = sha,
         kernel_source_cache = kernel_source_cache_shell(),
         config_fragment_block = host_config_fragment_block(config, repo_root)?,
+        btf_preflight = BTF_PAHOLE_PREFLIGHT_SHELL,
+        btf_config_check = BTF_CONFIG_CHECK_SHELL,
         patches_dir_line = patches_dir
             .as_ref()
             .map(|p| format!("PATCHES_DIR=\"{}\"", p.display()))
@@ -5119,6 +5148,10 @@ mod tests {
     /// Run a host config fragment block the way the build script does, in a directory whose
     /// `scripts/config` does nothing and whose `make` (the block's `olddefconfig`) leaves
     /// `after` as the whole .config. `after` is a `printf` format: `\n` separates lines.
+    /// The `=y` lines both host fragments carry for BTF, as `run_fragment_block` prints them.
+    const BTF_LINES: &str = "CONFIG_BPF_SYSCALL=y\\nCONFIG_DEBUG_KERNEL=y\\n\
+                             CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y\\nCONFIG_DEBUG_INFO_BTF=y";
+
     fn run_fragment_block(block: &str, after: &str) -> std::process::Output {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
@@ -5204,10 +5237,9 @@ mod tests {
         assert!(set < build, "the pin must be applied before the build");
 
         // the block, run against a .config: passes when olddefconfig keeps ENA=y, stops when not
-        assert!(run_fragment_block(&block, "CONFIG_ENA_ETHERNET=y")
-            .status
-            .success());
-        let dropped = run_fragment_block(&block, "CONFIG_ENA_ETHERNET=m");
+        let kept = format!("{BTF_LINES}\\nCONFIG_ENA_ETHERNET=y");
+        assert!(run_fragment_block(&block, &kept).status.success());
+        let dropped = run_fragment_block(&block, &format!("{BTF_LINES}\\nCONFIG_ENA_ETHERNET=m"));
         assert!(!dropped.status.success());
         assert!(String::from_utf8_lossy(&dropped.stdout).contains("CONFIG_ENA_ETHERNET is not y"));
     }
@@ -5252,9 +5284,11 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| panic!("{arch} host_kernel"));
             let block = host_config_fragment_block(&host, repo).unwrap();
-            let off = "CONFIG_ENA_ETHERNET=y\\n# CONFIG_CFG80211_WEXT is not set\\n\
-                       # CONFIG_IPW2100 is not set\\n# CONFIG_IPW2200 is not set";
-            let out = run_fragment_block(&block, off);
+            let off = format!(
+                "{BTF_LINES}\\nCONFIG_ENA_ETHERNET=y\\n# CONFIG_CFG80211_WEXT is not set\\n\
+                 # CONFIG_IPW2100 is not set\\n# CONFIG_IPW2200 is not set"
+            );
+            let out = run_fragment_block(&block, &off);
             assert!(out.status.success(), "{arch}: {out:?}");
             for symbol in [
                 "CFG80211_WEXT",
@@ -5276,6 +5310,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Run a generated kernel build script with a PATH holding only the tools it may use and
+    /// stubs for everything that would download or compile. `pahole` says whether the stub
+    /// exists, `config` is the .config `make olddefconfig` leaves. Returns the output and
+    /// the commands the stubs saw.
+    fn run_build_script(
+        script: &str,
+        version: &str,
+        sha: &str,
+        pahole: bool,
+        config: &str,
+    ) -> (std::process::Output, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let build = dir.path().join("build");
+        let source = build.join(format!("linux-{version}"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(source.join("scripts")).unwrap();
+        std::fs::write(source.join(".fcvm-patches-sha"), sha).unwrap();
+        let log = dir.path().join("calls");
+        std::fs::write(&log, "").unwrap();
+        for tool in [
+            "bash", "cat", "dirname", "du", "grep", "head", "ls", "mkdir", "rm",
+        ] {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("no {tool}"));
+            std::os::unix::fs::symlink(real, bin.join(tool)).unwrap();
+        }
+        std::fs::write(dir.path().join("config"), config).unwrap();
+        let after = dir.path().join("config");
+        let stub = |path: PathBuf, body: String| {
+            std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let record = |name: &str| format!("echo \"{name} $*\" >> '{}'", log.display());
+        let write_config = format!("cat '{}' > .config", after.display());
+        stub(bin.join("nproc"), "echo 1".into());
+        stub(
+            bin.join("uname"),
+            "[ \"$1\" = -m ] && echo x86_64 || echo stub".into(),
+        );
+        // The source archive is "complete" and the host's base config "exists".
+        stub(bin.join("tar"), record("tar"));
+        stub(bin.join("cp"), format!("{}\n: > .config", record("cp")));
+        stub(bin.join("curl"), format!("{}\n: > .config", record("curl")));
+        stub(bin.join("objcopy"), record("objcopy"));
+        stub(
+            bin.join("make"),
+            format!(
+                "{}\ncase \"$*\" in *olddefconfig*) {write_config} ;; esac",
+                record("make")
+            ),
+        );
+        stub(source.join("scripts/config"), record("config"));
+        if pahole {
+            stub(bin.join("pahole"), "echo v1.25".into());
+        }
+        // The host script's base config is the running kernel's; give it one of its own.
+        let path = dir.path().join("build.sh");
+        std::fs::write(dir.path().join("base-config"), "").unwrap();
+        let base = dir.path().join("base-config").display().to_string();
+        std::fs::write(
+            &path,
+            script.replace("/boot/config-${CURRENT_VERSION}", &base),
+        )
+        .unwrap();
+        let out = std::process::Command::new(bin.join("bash"))
+            .arg(&path)
+            .env_clear()
+            .env("PATH", &bin)
+            .env("BUILD_DIR", &build)
+            .output()
+            .unwrap();
+        (out, std::fs::read_to_string(&log).unwrap())
+    }
+
+    /// The `make` calls that compile, as opposed to configure.
+    fn compiles(calls: &str) -> bool {
+        calls
+            .lines()
+            .any(|l| l.starts_with("make ") && !l.ends_with("olddefconfig"))
+    }
+
+    /// Kconfig drops CONFIG_DEBUG_INFO_BTF without a word when pahole is missing or too old,
+    /// or another option excludes it. Both generated build scripts, for every table in the
+    /// config, stop before downloading anything when pahole is absent, and before compiling
+    /// when the final .config lacks the option.
+    #[test]
+    fn every_kernel_build_fails_closed_without_btf() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let mut scripts = Vec::new();
+        for (name, arches) in &plan.kernel_profiles {
+            for (arch, profile) in arches {
+                // Only the check every table shares is under test, so no fragment.
+                let mut guest = profile.clone();
+                guest.kernel_config = None;
+                guest.patches_dir = Some(String::new());
+                let script = generate_vm_kernel_build_script(
+                    &guest,
+                    name,
+                    "0123456789ab",
+                    &dest.path().join("vmlinux"),
+                    repo,
+                    None,
+                )
+                .unwrap();
+                scripts.push((format!("{name}.{arch}"), guest.kernel_version, script));
+                if let Some(mut host) = profile.host_kernel.clone() {
+                    host.config_fragment = None;
+                    host.patches_dir = Some(String::new());
+                    let script =
+                        generate_host_kernel_build_script(&host, "0123456789ab", repo).unwrap();
+                    scripts.push((
+                        format!("{name}.{arch}.host_kernel"),
+                        host.kernel_version,
+                        script,
+                    ));
+                }
+            }
+        }
+        assert!(scripts.len() > 2, "no kernel tables");
+        for (table, version, script) in &scripts {
+            let run =
+                |pahole, config| run_build_script(script, version, "0123456789ab", pahole, config);
+
+            let (out, calls) = run(false, "CONFIG_FUSE_FS=y\nCONFIG_DEBUG_INFO_BTF=y\n");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{table}: built without pahole");
+            assert!(
+                err.contains("pahole") && err.contains("dwarves"),
+                "{table}: {err}"
+            );
+            assert!(
+                !calls.contains("curl ") && !calls.contains("make "),
+                "{table}: {calls}"
+            );
+
+            let (out, calls) = run(
+                true,
+                "CONFIG_FUSE_FS=y\n# CONFIG_DEBUG_INFO_BTF is not set\n",
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{table}: built without BTF");
+            assert!(
+                err.contains("CONFIG_DEBUG_INFO_BTF"),
+                "{table}: {err}\n{calls}"
+            );
+            assert!(!compiles(&calls), "{table}: {calls}");
+
+            let (_, calls) = run(true, "CONFIG_FUSE_FS=y\nCONFIG_DEBUG_INFO_BTF=y\n");
+            assert!(compiles(&calls), "{table}: did not build: {calls}");
+        }
+    }
+
+    /// pahole reads DWARF, and none of it may ship: the x86_64 guest vmlinux is stripped of
+    /// debug sections (.BTF is not one), the host build makes no -dbg package, and the NVIDIA
+    /// modules built against a tree with debug info are stripped too.
+    #[test]
+    fn dwarf_does_not_reach_what_a_kernel_build_ships() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        let guest = generate_vm_kernel_build_script(
+            &plan.kernel_profiles["default"]["amd64"],
+            "default",
+            "0123456789ab",
+            Path::new("/nonexistent/vmlinux"),
+            repo,
+            None,
+        )
+        .unwrap();
+        assert!(guest.contains("objcopy --strip-debug vmlinux \"$KERNEL_PATH\""));
+        let host =
+            generate_host_kernel_build_script(&amd64_host_kernel(), "0123456789ab", repo).unwrap();
+        let skip = host
+            .find("export DEB_BUILD_PROFILES=\"pkg.linux-upstream.nokerneldbg\"")
+            .expect("the host build makes a -dbg package");
+        assert!(skip < host.find("\"$LOCALVERSION\" bindeb-pkg").unwrap());
+        assert!(crate::setup::nvidia::DRIVER_IMAGE_STAGE
+            .contains("strip --strip-debug \"$MODDIR/$module.ko\""));
     }
 
     #[test]
@@ -6666,7 +6888,7 @@ if [[ "$url" == *.tar.xz ]]; then
     grep -Fq 'interrupted kernel download' "$FCVM_TEST_CACHED_TARBALL"
     cp "$FCVM_TEST_KERNEL_TARBALL" "$output"
 else
-    printf 'CONFIG_FUSE_FS=y\n' >"$output"
+    printf 'CONFIG_FUSE_FS=y\nCONFIG_DEBUG_INFO_BTF=y\n' >"$output"
 fi
 "#,
         );
@@ -6679,6 +6901,7 @@ printf 'complete kernel image\n' >vmlinux
 cp vmlinux arch/arm64/boot/Image
 "#,
         );
+        write_executable(&fake_bin.join("pahole"), "#!/bin/sh\n");
 
         let profile = KernelProfile {
             kernel_version: "1.2.3".to_string(),

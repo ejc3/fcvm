@@ -557,7 +557,7 @@ remove_dirs = [
 description = "Default fcvm guest kernel"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "b1a172d802c7"
+kernel_sha = "492c8dd36dc8"
 kernel_artifact_sha256 = "15fc20301336d4059640f0cf331f0e9d55f1c4f800080161fc7eed279d3fdbd6"
 build_inputs = [
     "kernel/default-arm64.build.toml",
@@ -576,7 +576,7 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "94ab6a398d4f"
+kernel_sha = "38d4c185f907"
 kernel_artifact_sha256 = "d0f670a97ebc2d0c4e3fdfb5009dafde0188305aa0f0fc477bcfb1db2037a97c"
 build_inputs = [
     "kernel/default-amd64.build.toml",
@@ -761,7 +761,7 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "6be0f383d9de"
+kernel_sha = "2c190b154f54"
 kernel_artifact_sha256 = "d045d6439d4765ae73a2570ccbc57c085be137c174b64a4c587a63cd001ae4cc"
 
 # Build configuration - these files determine when kernel needs rebuilding
@@ -833,7 +833,7 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "794cfa31f467"
+kernel_sha = "5717231c6c6a"
 kernel_artifact_sha256 = "31b0844d397fe00830cb67af6af6ad833ebd22027fc0fa029201857ba1dc0248"
 
 # Build configuration - these files determine when kernel needs rebuilding
@@ -881,7 +881,7 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "b6439b187d49"
+kernel_sha = "e73e702713e2"
 kernel_artifact_sha256 = "95332c290ee4077b2fbe84fbda140925d37f8febc067403b2a4e2700ef2a4ce3"
 
 # The patches are build inputs: the build applies them, so the tag has to
@@ -907,7 +907,7 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "d0e051b480ac"
+kernel_sha = "f3a98bfd4b2b"
 kernel_artifact_sha256 = "845b083c50e5910b9666a0caca7c724dbb69f12f177197fce876006b1595940e"
 
 # The patches are build inputs: the build applies them, so the tag has to

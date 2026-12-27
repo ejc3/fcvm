@@ -34,7 +34,7 @@ sudo apt-get update && sudo apt-get install -y \
     git jq qemu-utils busybox-static pkg-config libssl-dev clang libclang-dev make \
     podman skopeo uidmap slirp4netns fuse3 libfuse3-dev passt btrfs-progs musl-tools \
     iproute2 iptables e2fsprogs libseccomp-dev zstd \
-    build-essential bc bison flex libelf-dev libdw-dev debhelper rsync kmod cpio patch
+    build-essential bc bison flex libelf-dev libdw-dev dwarves debhelper rsync kmod cpio patch
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
 git clone https://github.com/ejc3/fcvm.git && cd fcvm
 make install-host-kernel   # builds fcvm, then the kernel; writes kvm-arm.mode=nested arm64.nv2 to GRUB
