@@ -721,9 +721,10 @@ pub fn notify_container_started(healthcheck: bool) {
     }
 }
 
-/// Tell the host the container's health (one of exec-proto's `HEALTH_*` messages).
-pub fn notify_health(message: &str) {
-    send_status_retrying(&format!("{message}\n"), "container health");
+/// Tell the host the container's health (one of exec-proto's `HEALTH_*` messages). Whether
+/// it was sent.
+pub fn notify_health(message: &str) -> bool {
+    send_status_retrying(&format!("{message}\n"), "container health")
 }
 
 /// Send `msg`, retried like the exit notification, each attempt on a fresh connection.

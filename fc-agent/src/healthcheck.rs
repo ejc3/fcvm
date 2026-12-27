@@ -17,7 +17,7 @@
 //! ([`resend_after_restore`]) and checks again one interval later.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -134,13 +134,14 @@ impl Tracker {
         }
     }
 
-    /// Take one check's result; whether the health changed.
+    /// Take one check's result; whether the health changed. A failure in the start period
+    /// does not count until a check has succeeded.
     fn record(&mut self, success: bool, in_start_period: bool, retries: u32) -> bool {
         let before = self.health;
         if success {
             self.failures = 0;
             self.health = Health::Healthy;
-        } else if !in_start_period {
+        } else if !(in_start_period && self.health == Health::Starting) {
             self.failures = self.failures.saturating_add(1);
             if self.failures >= retries {
                 self.health = Health::Unhealthy;
@@ -164,21 +165,39 @@ fn current() -> Option<Health> {
         .find(|health| *health as u8 + 1 == CURRENT.load(Ordering::Acquire))
 }
 
+/// Whether the host has not been told the current health: the last push of it failed.
+static UNDELIVERED: AtomicBool = AtomicBool::new(false);
+
 /// Woken by a restore: the next check is one interval from now.
 static RESTORED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Tell the host the current state. One at a time, and the state is read under the lock,
 /// so an older state never arrives after a newer one.
 async fn push() {
+    push_by(crate::vsock::notify_health).await;
+}
+
+/// [`push`] by `send`, which says whether it reached the host. What did not is sent again
+/// after the next check ([`report`]).
+async fn push_by(send: fn(&str) -> bool) {
     static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _sending = SENDING.lock().await;
     let Some(health) = current() else {
         return;
     };
-    if let Err(e) =
-        tokio::task::spawn_blocking(move || crate::vsock::notify_health(health.message())).await
-    {
-        eprintln!("[fc-agent] WARNING: the health notification task failed: {e}");
+    let sent = tokio::task::spawn_blocking(move || send(health.message()))
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("[fc-agent] WARNING: the health notification task failed: {e}");
+            false
+        });
+    UNDELIVERED.store(!sent, Ordering::Release);
+}
+
+/// After a check: tell the host the health if it `changed`, or if the host has not heard it.
+async fn report(changed: bool, send: fn(&str) -> bool) {
+    if changed || UNDELIVERED.load(Ordering::Acquire) {
+        push_by(send).await;
     }
 }
 
@@ -232,8 +251,16 @@ async fn until_next_check(wait: Duration, interval: Duration) {
 
 /// Run `check` for as long as the container runs: the caller aborts the task when it
 /// exits.
+///
+/// The agent before this one may have died in a check, which then runs on with nothing to
+/// end it at its timeout, and the host has the health that agent last found. So the first
+/// steps are to end that check and to tell the host that the health is not known yet.
 pub async fn run(check: HealthCheck) {
     set_current(Health::Starting);
+    push().await;
+    if let Err(e) = end_inherited_check().await {
+        eprintln!("[fc-agent] WARNING: ending the last agent's health check failed: {e:#}");
+    }
     let started = Instant::now();
     let mut tracker = Tracker::new();
     let mut process = None;
@@ -253,18 +280,24 @@ pub async fn run(check: HealthCheck) {
             false
         });
         let in_start_period = started.elapsed() < check.start_period;
-        if tracker.record(success, in_start_period, check.retries) {
+        let changed = tracker.record(success, in_start_period, check.retries);
+        if changed {
             eprintln!("[fc-agent] container health: {:?}", tracker.health);
             set_current(tracker.health);
-            push().await;
         }
+        report(changed, crate::vsock::notify_health).await;
         wait = check.wait_after(tracker.health, started.elapsed());
     }
 }
 
-/// One `crun exec` of the check: whether it succeeded. A check still running at its
-/// timeout is killed and failed. `process` keeps the OCI process file between checks.
-async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf>) -> Result<bool> {
+/// The container the checks run in, and the file crun writes a check's pid to: in the
+/// directory the id file is in, which the user crun runs as can write. The file is there
+/// only while a check runs, or when the agent died in one.
+async fn container() -> Result<(
+    &'static crate::container::ContainerRuntime,
+    String,
+    std::path::PathBuf,
+)> {
     let runtime = crate::container::container_runtime().context("no container was launched")?;
     let id = match crate::container::captured_container_id() {
         Some(id) => id.to_string(),
@@ -279,6 +312,25 @@ async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf
         crate::container::is_container_id(&id),
         "{id:?} is not a container id"
     );
+    let pid_file = runtime.id_file.with_file_name("fcvm-healthcheck.pid");
+    Ok((runtime, id, pid_file))
+}
+
+/// Kill the check that an agent which died left running, if there is one.
+async fn end_inherited_check() -> Result<()> {
+    let (_, id, pid_file) = container().await?;
+    if !pid_file.exists() {
+        return Ok(());
+    }
+    let killed = kill_check(&pid_file, &id).await;
+    let _ = std::fs::remove_file(&pid_file);
+    killed
+}
+
+/// One `crun exec` of the check: whether it succeeded. A check still running at its
+/// timeout is killed and failed. `process` keeps the OCI process file between checks.
+async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf>) -> Result<bool> {
+    let (runtime, id, pid_file) = container().await?;
     if process.is_none() {
         *process = Some(
             crate::snapshot_network::write_exec_process(
@@ -290,9 +342,6 @@ async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf
             .await?,
         );
     }
-    // In the directory the id file is in, which the user crun runs as can write.
-    let pid_file = runtime.id_file.with_file_name("fcvm-healthcheck.pid");
-    let _ = std::fs::remove_file(&pid_file);
     let argv = crate::snapshot_network::exec_argv(
         runtime,
         &id,
@@ -301,8 +350,8 @@ async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf
     );
     let run = crate::snapshot_network::run_bounded(&argv, check.timeout + KILL_GRACE);
     tokio::pin!(run);
-    match tokio::time::timeout(check.timeout, &mut run).await {
-        Ok(output) => Ok(output?.status.success()),
+    let result = match tokio::time::timeout(check.timeout, &mut run).await {
+        Ok(output) => output.map(|output| output.status.success()),
         Err(_) => {
             eprintln!(
                 "[fc-agent] health check did not finish within {:?}; killing it",
@@ -314,18 +363,25 @@ async fn check_once(check: &HealthCheck, process: &mut Option<std::path::PathBuf
             let _ = run.await;
             Ok(false)
         }
-    }
+    };
+    let _ = std::fs::remove_file(&pid_file);
+    result
 }
 
 /// Kill the process group of the check `pid_file` names, if it is in container `id`.
 /// Killing the `crun exec` client alone would leave the check running in the container.
+/// A check that has ended is no error.
 async fn kill_check(pid_file: &Path, id: &str) -> Result<()> {
     let pid = crate::snapshot_network::read_container_file(pid_file, 32)
         .await?
         .context("crun wrote no pid file")?;
     let pid: i32 = String::from_utf8_lossy(&pid).trim().parse()?;
     anyhow::ensure!(pid > 1, "crun's pid file says {pid}");
-    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    let cgroup = match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        Ok(cgroup) => cgroup,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
     anyhow::ensure!(cgroup.contains(id), "pid {pid} is not in the container");
     // SAFETY: kill takes no pointers. crun's exec process leads its own session.
     unsafe {
@@ -402,10 +458,33 @@ mod tests {
         assert!(!tracker.record(false, false, 2));
         assert!(tracker.record(false, false, 2));
         assert_eq!(tracker.health, Health::Unhealthy);
-        // A success in the start period is healthy at once.
+        // A success in the start period is healthy at once, and failures count from then on.
         let mut tracker = Tracker::new();
         assert!(tracker.record(true, true, 2));
         assert_eq!(tracker.health, Health::Healthy);
+        assert!(!tracker.record(false, true, 2));
+        assert!(tracker.record(false, true, 2));
+        assert_eq!(tracker.health, Health::Unhealthy);
+    }
+
+    #[tokio::test]
+    async fn a_health_the_host_did_not_get_is_sent_again_after_the_next_check() {
+        static SENT: AtomicU8 = AtomicU8::new(0);
+        fn lost(_: &str) -> bool {
+            false
+        }
+        fn delivered(message: &str) -> bool {
+            assert_eq!(message, exec_proto::HEALTH_HEALTHY);
+            SENT.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        set_current(Health::Healthy);
+        report(true, lost).await;
+        report(false, delivered).await;
+        assert_eq!(SENT.load(Ordering::Relaxed), 1);
+        // The host has it now.
+        report(false, delivered).await;
+        assert_eq!(SENT.load(Ordering::Relaxed), 1);
     }
 
     #[test]
