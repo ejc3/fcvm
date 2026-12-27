@@ -1,0 +1,6 @@
+# Build from the repository's root, after Containerfile.chromium-bench.
+FROM localhost/chromium-bench
+COPY bench/s3-restore/guest/wiki.py bench/s3-restore/guest/entry.sh /opt/
+RUN chmod +x /opt/entry.sh
+EXPOSE 8080
+CMD ["/opt/entry.sh"]
