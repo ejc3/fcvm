@@ -93,5 +93,4 @@ Chromium is the same build on the host and in the VM, Playwright's `chrome-headl
 TUN stack take their network namespace from a pool built ahead of time (`fcvm netpool serve`), and clones on pasta build their own.
 `run` fails if a TUN clone did not get one.
 
-`run.sh setup` pins Blood Browser, Node.js and Playwright by version, and checks the published hashes of the Blood Browser
-and Node.js downloads.
+`run.sh setup` pins Blood Browser, Node.js and Playwright by version and checks the downloads' published hashes.

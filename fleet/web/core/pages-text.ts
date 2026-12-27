@@ -9,7 +9,7 @@
 // bench/chromium/results/renders-20261226-summary.json. Kitesurf's bundle is
 // //packages/engine:dist in Bazel's default mode, which is what the repository's deploy builds;
 // against -c opt (regimes bundle-*) it measured the same at its limit and at one in flight.
-// The host records give its kernel command line as kvm-arm.mode=nested arm64.nv2.
+// The campaign's host records give the kernel command line as kvm-arm.mode=nested arm64.nv2.
 
 import { CHECK_TILE, NO_VIDEO_TILE } from "./novideo.ts";
 
