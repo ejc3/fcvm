@@ -143,24 +143,16 @@ commit, Kitesurf's commit (`RENDERS_KITESURF_REV` in `renders/renders.conf`: the
 campaign's, which `test_pipeline.py` reads from `bench/chromium/results/renders-*-summary.json`
 together with the pool, the most renders in flight, the instance type, the kernel version and every
 run's boot line), the engine bundle's sha256, the kernel release and the boot line. The image runs
-the reference's Kitesurf commit, and its boot line but for `numa=off` ("The boot line", below);
-any other change of either means measuring the reference again. It shares no renderer, slot, candidate or manifest field with the pair, so neither
+the reference's Kitesurf commit and its boot line ("The boot line", below);
+a change of either means measuring the reference again. It shares no renderer, slot, candidate or manifest field with the pair, so neither
 track's failure publishes or holds the other, and a Kitesurf re-pin can publish a renders image
 without new GPU images. Its store goes to `factory/<input>/renders/store/`. It publishes to a
 release pointer of its own; the publisher, the pointer and the dispatcher's slots are
 ejc3/aws's.
 
-**The boot line.** The recorded campaign ran on `kvm-arm.mode=nested numa=off arm64.nv2`. The
-image boots `kvm-arm.mode=nested arm64.nv2`, and the 17-regime campaign was not run again on it.
-The Starts role needs the change: its hosts have two NUMA nodes, and with `numa=off` a start there
-cost 0.398 CPU-s against 0.174 (`d69c3c2bd`). For pages mode the evidence is an A/B of the two
-lines on the campaign's type, one kernel, four boots in the order old, new, old, new
-(`bench/chromium/results/renders-20261222-bootline-ab`, `comparison.txt`): one NUMA node on every
-boot, and all ten fcvm figures inside the repeat spread. Of the seven Kitesurf figures one, the
-held page mean, differs by more than its spread (0.5%, 6.45 ms against 6.10 ms).
-`test_pipeline.py` (`boot_line_problems`) allows this one difference from the campaign's line and
-requires that record: both lines, each on at least two boots of the campaign's type, each boot
-with one node. Any other line fails until a campaign has measured it.
+**The boot line.** The image boots `kvm-arm.mode=nested arm64.nv2`, the line the recorded campaign ran
+on, and `test_pipeline.py` fails when the two differ. `numa=off` stays out for the Starts role: its hosts
+have two NUMA nodes, and with `numa=off` a start there cost 0.398 CPU-s against 0.174 (`d69c3c2bd`).
 
 The NIC driver (ENA) is a module of the arm64 host kernel, whose config is the running Ubuntu
 kernel's (`=m` there; `kernel/host-arm64.conf` does not pin it), and the image boots without an

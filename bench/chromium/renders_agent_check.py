@@ -95,8 +95,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import renders_teardown_check as census_of  # noqa: E402
 
 MODULE_CGROUPS = ("renders-fcvm", "renders-engines", "renders-harness")
-OVERLAY = {"text": "agent check", "transform": "invert", "chromium_only": True, "seq": 1}
-OVERLAY_STYLE = "filter:invert(1)"
+OVERLAY = {"text": "agent check", "transform": "tilt", "chromium_only": True, "seq": 1}
+OVERLAY_STYLE = "transform:perspective(900px) rotateY(20deg)"
 
 
 def order(run, overlay=None):
@@ -1672,7 +1672,7 @@ def parse(argv=None):
     p.add_argument("--engines", action="store_true", help="the module runs the kitesurf side")
     p.add_argument("--cases", default="running,held,kill", help="comma separated: running, held, kill")
     p.add_argument("--hold-stages", default="replays,serve,engines-starting")
-    p.add_argument("--stages", default="start,cgroups,replays,serve-starting,serve,engines-starting,"
+    p.add_argument("--stages", default="start,cgroups,replays,netpool-starting,netpool,serve-starting,serve,engines-starting,"
                                        "engines,workers,running,running:TERM")
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
     p.add_argument("--frames", default="", metavar="ADDR:PORT",

@@ -164,15 +164,15 @@ test("a transform from each group; a Chromium-only one leaves Kitesurf's half un
   await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: Mirror · \d+ s left$/);
   await expect(page.getByTestId("pg-transform-mirror")).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("pg-not-applied")).toHaveCount(0);
-  await expect(page.getByTestId("pg-transform-invert")).toBeEnabled({ timeout: 5000 });
-  await page.getByTestId("pg-transform-invert").click();
-  await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: Invert · \d+ s left$/);
-  await expect(page.getByTestId("pg-not-applied")).toHaveText("Invert: not applied here.");
+  await expect(page.getByTestId("pg-transform-tilt")).toBeEnabled({ timeout: 5000 });
+  await page.getByTestId("pg-transform-tilt").click();
+  await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: Tilt · \d+ s left$/);
+  await expect(page.getByTestId("pg-not-applied")).toHaveText("Tilt: not applied here.");
   await expect(page.getByTestId("pg-half-kitesurf").getByTestId("pg-not-applied")).toBeVisible();
   await expect(page.getByTestId("pg-sooner")).toHaveCount(0);
   await expect(page.getByTestId("pg-rate")).toHaveCount(0);
   await expect(page.locator(".pg-time.filled")).toHaveCount(0);
-  expect((await mockRenders())!.overlay).toMatchObject({ transform: "invert", chromium_only: true });
+  expect((await mockRenders())!.overlay).toMatchObject({ transform: "tilt", chromium_only: true });
 });
 
 test("a refused change says why", async ({ page }) => {

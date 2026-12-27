@@ -83,7 +83,8 @@ no namespace is used twice. `churn` measures a rate a host can hold: each clone 
 clones a burst started together do not stop together for the whole run) and is then stopped, and a new one starts while fewer
 than `ALIVE` are up or starting, at most `CONCURRENCY` starting at once. It runs rootless
 clones in a namespace pool that is already running (`fcvm netpool serve`, in the same
-`FCVM_DATA_DIR`), with `--publish none`, because a clone with a published port is not pooled.
+`FCVM_DATA_DIR`), with `--publish none`, because a clone with a published port is pooled only under
+`--rootless-stack tun`.
 
 ```bash
 fcvm netpool serve --slots 2000 &

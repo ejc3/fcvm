@@ -63,12 +63,18 @@
 //! flows and their host sockets go with it, and the holder empties the TUN's queue when it
 //! adopts the next lessee, so the next tenant inherits nothing of the last.
 //!
+//! A clone's published TCP ports are its own too: it listens on the host and relays each
+//! connection through a socket the holder makes in the namespace. It stops the relays before
+//! it gives the namespace back, and the reset destroys the TCP sockets a killed one left.
+//!
 //! # What is not pooled
 //!
-//! A clone with a published port, an isolated namespace, a cold boot, and any clone when
+//! A clone with a published port on the pasta stack or a published UDP port, an isolated namespace, a cold boot, and any clone when
 //! no pool runs or no namespace is free or about to be take the path they always took, through the same
-//! builder. Published ports wait for pasta to report whether it bound a forward added
-//! through its control socket; until then a pooled pasta has no forwards.
+//! builder. On the pasta stack published ports wait for pasta to report whether it bound a
+//! forward added through its control socket; until then a pooled pasta has no forwards. A
+//! published UDP port needs a filter on the namespace's TAP until the restore is acknowledged
+//! (`crate::network::udp_gate`), which the reset does not undo.
 
 pub mod client;
 pub mod proto;

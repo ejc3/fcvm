@@ -18,7 +18,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const GUEST_IP: [u8; 4] = [10, 0, 2, 100];
 const NAMESPACE_IP: [u8; 4] = [10, 0, 2, 1];
@@ -1488,6 +1488,94 @@ async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
     fixture.pool.stop().await;
 }
 
+/// The status line of a GET on `address` and the connection, which the guest keeps open, or
+/// why there was no answer.
+async fn get(
+    address: std::net::SocketAddrV4,
+) -> Result<(String, tokio::io::BufReader<tokio::net::TcpStream>), String> {
+    let ask = async {
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let mut stream = tokio::io::BufReader::new(stream);
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await?;
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        Ok::<_, std::io::Error>((line.trim().to_string(), stream))
+    };
+    match tokio::time::timeout(Duration::from_secs(120), ask).await {
+        Ok(answer) => answer.map_err(|error| error.to_string()),
+        Err(_) => Err("no answer in 120 s".into()),
+    }
+}
+
+/// A TUN-stack clone that publishes a TCP port runs in a pooled namespace, and its guest
+/// answers on the port. A connection still open when the clone is stopped, or killed, stays
+/// with it: the port is closed, and the next clone gets the same namespace, recycled, and
+/// answers on a port of its own. A clone that publishes a UDP port builds its own namespace.
+#[tokio::test]
+async fn a_tun_clone_with_a_published_tcp_port_runs_in_a_pooled_namespace() {
+    let fixture = Fixture::new_with(1, &[("FCVM_ROOTLESS_STACK", "tun")]).await;
+    let data_dir = fixture.pool.data_dir.clone();
+    for (generation, killed) in [(1u64, false), (2, true), (3, false)] {
+        let name = format!("published-{generation}");
+        let (_port_held, address) = common::test_ports::reserved_port();
+        let publish = format!("{address}:80");
+        let (mut clone, pid) = fixture
+            .clone(
+                &name,
+                &["--rootless-stack", "tun", "--publish", &publish],
+                &[],
+            )
+            .await;
+        let state = healthy(&data_dir, &name, &mut clone).await;
+        assert_eq!(state["netpool"]["generation"], generation, "{state}");
+        // The guest answered on this connection, so it is relayed, and it stays open.
+        let (status, mut open) = get(address).await.unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK", "{name}");
+        if killed {
+            clone.start_kill().unwrap();
+        } else {
+            common::kill_process(pid).await;
+        }
+        let _ = clone.wait().await;
+        // End of file or a reset: either way the connection is over.
+        let mut left = Vec::new();
+        let rest = open.read_to_end(&mut left);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(120), rest)
+                .await
+                .is_ok(),
+            "{name}'s connection is still open after it ended"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
+            "{name}'s port still accepts after it ended"
+        );
+        let stats = fixture
+            .pool
+            .wait_for("the namespace back", |s| {
+                s.ready == 1 && s.resets == generation
+            })
+            .await;
+        assert_eq!(stats.destroys, 0, "{name} left something in the namespace");
+    }
+    let (_udp_held, udp) = common::test_ports::reserved_port();
+    let publish = format!("{udp}:53/udp");
+    let (mut clone, pid) = fixture
+        .clone(
+            "published-udp",
+            &["--rootless-stack", "tun", "--publish", &publish],
+            &[],
+        )
+        .await;
+    let state = healthy(&data_dir, "published-udp", &mut clone).await;
+    assert!(state["netpool"].is_null(), "{state}");
+    common::kill_process(pid).await;
+    let _ = clone.wait().await;
+    fixture.pool.stop().await;
+}
+
 /// Whether process `pid` holds a descriptor attached to the namespace's TUN, `tun0`. The
 /// TAP's queue is a descriptor of the same device node, so the device it is attached to
 /// is read from the kernel's `iff:` line for it.
@@ -1610,8 +1698,8 @@ async fn a_pooled_clone_reboots_in_its_namespace() {
 
 /// A restored clone runs in a pooled namespace and gives it back; the next clone runs in
 /// the recycled one. The clone's VMM holds the lease. A clone finds the pool's one namespace
-/// lent and builds its own. A clone with a published port builds its own namespace without
-/// asking (invariant 6, until a pooled pasta can take forwards).
+/// lent and builds its own. A clone with a published port on the pasta stack builds its own
+/// namespace without asking (invariant 6, until a pooled pasta can take forwards).
 #[tokio::test]
 async fn clones_run_in_recycled_namespaces() {
     let fixture = Fixture::new(1).await;

@@ -136,7 +136,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     ],
     listTitle: TRY,
     list: [
-      "Add text or a transform to every page before it renders. Some transforms apply on the left only.",
+      "Add text or a transform to every page before it renders. Tilt applies on the left only.",
       "Open Setup to see how each side is configured.",
     ],
   },

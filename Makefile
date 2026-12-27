@@ -1914,6 +1914,14 @@ bench-clone-latency: build setup-default
 	@echo "==> Running clone latency benchmark..."
 	bench/clone-latency.sh $(or $(LABEL),run) $(or $(N),10)
 
+# Blood Browser and Chromium, a fresh browser per page, on the host and in fcvm clones
+# (bench/blood-browser/README.md). Has no build dependency: STEP=run would then measure
+# snapshots another binary made.
+#   make build setup-default && make bench-blood-browser OUT=dir [STEP=setup|start|tune|run|memory|report|stop]
+.PHONY: bench-blood-browser
+bench-blood-browser:
+	bench/blood-browser/run.sh $(or $(STEP),all) $(OUT)
+
 # Start rate: snapshot clones reaching healthy per second (bench/start-rate/README.md).
 #   make bench-start-rate-prep OUT=/mnt/fcvm-btrfs/sr/prep-rootless NETWORK=rootless UFFD=1
 #   make bench-start-rate-run PREP=/mnt/fcvm-btrfs/sr/prep-rootless/prep.json OUT=... COUNT=1000 CONCURRENCY=128

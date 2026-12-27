@@ -67,8 +67,9 @@ pub struct NetpoolArgs {
 #[derive(Subcommand, Debug)]
 pub enum NetpoolCommands {
     /// Build SLOTS namespaces and lend them to this user's rootless clones in this data
-    /// directory until SIGTERM or SIGINT. A clone with no published port takes one when
-    /// one is free and builds its own otherwise.
+    /// directory until SIGTERM or SIGINT. A clone takes one when one is free and builds its
+    /// own otherwise. One with a published port takes one only under --rootless-stack tun,
+    /// and only when all its published ports are TCP.
     Serve(NetpoolServeArgs),
     /// Print the running pool's namespaces by state and its counters as one JSON line
     Stats,
