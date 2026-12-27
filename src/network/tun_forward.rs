@@ -509,6 +509,31 @@ struct IcmpError {
     quoted: Vec<u8>,
 }
 
+/// Send a guest's packet on its flow's socket. The kernel gives a send the report of an earlier
+/// packet's ICMP error in place of sending: that error goes to the guest, and the packet is
+/// sent again. A send that failed for itself fails again.
+fn send_to_host(
+    fd: RawFd,
+    data: &[u8],
+    quote: &Quote,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    counters: &Counters,
+) -> io::Result<()> {
+    let send = || {
+        // SAFETY: sending from a buffer this function borrows.
+        let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_DONTWAIT) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    send().or_else(|_| {
+        report_icmp_errors(fd, quote, out_tx, counters);
+        send()
+    })
+}
+
 /// The next entry of a socket's error queue: `None` when it is empty, and `Some(None)` for an
 /// error this host made itself, for which there is no ICMP message.
 fn read_icmp_error(fd: RawFd) -> Option<Option<IcmpError>> {
@@ -853,16 +878,10 @@ impl State {
         let FlowSender::Udp { socket } = &flow.send else {
             return;
         };
-        let mut sent = socket.send(udp.data);
-        if sent.is_err() {
-            // The report of an earlier datagram's ICMP error, which this send was given in
-            // place of being sent. A send that failed for itself fails again.
-            let quote = Quote::Udp { guest, dest };
-            report_icmp_errors(socket.as_raw_fd(), &quote, &self.out_tx, &self.counters);
-            sent = socket.send(udp.data);
-        }
-        match sent {
-            Ok(_) => Counters::bump(&self.counters.udp_to_host),
+        let quote = Quote::Udp { guest, dest };
+        let fd = socket.as_raw_fd();
+        match send_to_host(fd, udp.data, &quote, &self.out_tx, &self.counters) {
+            Ok(()) => Counters::bump(&self.counters.udp_to_host),
             Err(error) => {
                 debug!(%dest, error = %error, "a UDP send to the host failed");
                 Counters::bump(&self.counters.dropped_host_errors);
@@ -958,19 +977,15 @@ impl State {
         };
         // The request goes out as the guest sent it; the kernel sets the identifier and the
         // checksum for the ping socket.
-        let message = ip.payload;
-        let sent = socket.get_ref().as_raw_fd();
-        // SAFETY: sending from a buffer this function borrows, on a socket it owns.
-        let n = unsafe {
-            libc::send(
-                sent,
-                message.as_ptr().cast(),
-                message.len(),
-                libc::MSG_DONTWAIT,
-            )
+        let quote = Quote::Echo {
+            guest: ip.src,
+            dest: ip.dst,
+            id: echo.id,
         };
-        if n < 0 {
-            debug!(error = %io::Error::last_os_error(), "an echo request to the host failed");
+        let fd = socket.get_ref().as_raw_fd();
+        let sent = send_to_host(fd, ip.payload, &quote, &self.out_tx, &self.counters);
+        if let Err(error) = sent {
+            debug!(error = %error, "an echo request to the host failed");
             Counters::bump(&self.counters.dropped_host_errors);
         } else {
             Counters::bump(&self.counters.echo_requests);
@@ -1857,6 +1872,9 @@ mod tests {
         for v6 in [false, true] {
             let server = std::net::UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" });
             let server = server.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
             let port = server.local_addr().unwrap().port();
             let on = nix::sys::socket::sockopt::Ipv4RecvTtl;
             let on6 = nix::sys::socket::sockopt::Ipv6RecvHopLimit;
@@ -1885,18 +1903,15 @@ mod tests {
                     let mut control = nix::cmsg_space!(i32);
                     let message =
                         recvmsg::<()>(raw, &mut iov, Some(&mut control), MsgFlags::empty());
-                    let found = message.unwrap().cmsgs().unwrap().find_map(|c| match c {
+                    let message = message.expect("a datagram arrived");
+                    let found = message.cmsgs().unwrap().find_map(|c| match c {
                         ControlMessageOwned::Ipv4Ttl(ttl) => Some(ttl),
                         ControlMessageOwned::Ipv6HopLimit(ttl) => Some(ttl),
                         _ => None,
                     });
                     found
                 });
-                let received = tokio::time::timeout(Duration::from_secs(120), received);
-                assert_eq!(
-                    received.await.expect("a datagram arrived").unwrap(),
-                    Some(i32::from(ttl))
-                );
+                assert_eq!(received.await.unwrap(), Some(i32::from(ttl)));
             }
             h.stop().await;
         }
@@ -1926,11 +1941,8 @@ mod tests {
         assert_eq!(read(&h.counters.udp_to_host), 5);
         h.stop().await;
 
-        // ::1 with a port of an IPv4-only socket is refused.
         let mut h = Harness::start(ForwarderConfig::default());
-        let v6_only = std::net::UdpSocket::bind("[::1]:0").unwrap();
-        let port = v6_only.local_addr().unwrap().port();
-        drop(v6_only);
+        let (_held, port) = crate::test_ports::reserved_ipv6_loopback_port();
         let packet = udp6(40013, gateway6(), port, b"six");
         h.send(packet.clone()).await;
         let error = h.next().await;
@@ -1942,6 +1954,36 @@ mod tests {
         );
         assert_eq!(&ip.payload[8..], &packet[..]);
         h.stop().await;
+    }
+
+    /// A ping sent after an earlier one was refused, before anyone read the refusal, goes out
+    /// and the guest gets the refusal. A UDP socket stands in for the ping socket, whose error
+    /// queue and send work the same way.
+    #[tokio::test]
+    async fn tun_forward_a_ping_after_a_refused_one_is_sent() {
+        let (_held, refused) = crate::test_ports::reserved_port();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        queue_icmp_errors(fd, (*refused.ip()).into()).unwrap();
+        socket.connect(refused).unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let counters = Counters::default();
+        let quote = Quote::Echo {
+            guest: GUEST4.into(),
+            dest: GATEWAY4.into(),
+            id: 0x1234,
+        };
+        let ping = |sequence| [ICMP_ECHO_REQUEST, 0, 0, 0, 0xab, 0xcd, 0, sequence];
+        // Loopback answers within the send, so the refusal is queued when it returns.
+        send_to_host(fd, &ping(1), &quote, &out_tx, &counters).unwrap();
+        assert!(out_rx.try_recv().is_err());
+        send_to_host(fd, &ping(2), &quote, &out_tx, &counters).unwrap();
+        let error = out_rx.try_recv().expect("the first ping's refusal");
+        let ip = parse_ip(&error).unwrap();
+        let quoted = parse_ip(&ip.payload[8..]).unwrap();
+        assert_eq!(quoted.payload[4..8], [0x12, 0x34, 0, 1]);
+        // The second was sent: it is refused in its turn.
+        assert_eq!(report_icmp_errors(fd, &quote, &out_tx, &counters), 1);
     }
 
     /// What the guest is told of an error from the path: the router that sent it, its type and
