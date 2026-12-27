@@ -1779,6 +1779,7 @@ pub(crate) fn build_launch_config(
         env_vars: args.env.to_vec(),
         volume_mounts: args.map.to_vec(),
         privileged: args.privileged,
+        ready_exec: args.ready_exec,
         tty: args.tty,
         interactive: args.interactive,
         non_blocking_output: args.non_blocking_output,

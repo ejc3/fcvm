@@ -524,6 +524,8 @@ fn podman_run_args(
         // Sandboxes of one image are identical by design, so a create restores the
         // container already running rather than starting it in the guest.
         "--startup-snapshot".into(),
+        // A sandbox is used by exec.
+        "--ready-exec".into(),
     ];
     if no_snapshot {
         args.push("--no-snapshot".into());
@@ -1746,6 +1748,7 @@ mod tests {
             panic!("not podman run: {args:?}");
         };
         assert!(run.startup_snapshot, "{args:?}");
+        assert!(run.ready_exec, "{args:?}");
         assert!(run.health_check.is_none(), "{args:?}");
     }
 

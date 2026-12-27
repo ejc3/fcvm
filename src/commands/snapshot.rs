@@ -7814,6 +7814,8 @@ fn run_args_from_snapshot_metadata(
         guest_thp,
         health_check_timeout: meta.health_check_timeout,
         privileged: false,
+        // A disk-only clone boots without a ready session.
+        ready_exec: false,
         interactive: meta.interactive,
         tty: meta.tty,
         strace_agent: false,
