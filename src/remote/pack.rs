@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 
 use super::manifest::{
-    sha256, Chunk, Disk, Header, Manifest, Run, SmallFile, MAX_MANIFEST, PAGE, PIECE,
+    packed_file, sha256, Chunk, Disk, Header, Manifest, Run, SmallFile, MAX_MANIFEST, PAGE, PIECE,
 };
 
 /// What a pack is made of.
@@ -329,10 +329,15 @@ pub fn pack(args: Pack) -> Result<Packed> {
     }
     writer.out.flush()?;
 
-    let files = small
-        .iter()
-        .map(|name| std::fs::read(args.dir.join(name)).with_context(|| name.clone()))
-        .collect::<Result<Vec<_>>>()?;
+    let mut kept = Vec::new();
+    let mut files = Vec::new();
+    for name in small {
+        let bytes = std::fs::read(args.dir.join(&name)).with_context(|| name.clone())?;
+        if let Some(bytes) = packed_file(&name, &bytes)? {
+            files.push(bytes.into_owned());
+            kept.push(name);
+        }
+    }
     let manifest = Manifest {
         header: Header {
             tag: args.tag.to_string(),
@@ -348,7 +353,7 @@ pub fn pack(args: Pack) -> Result<Packed> {
                 })
                 .collect(),
             memory_runs: runs.len(),
-            files: small
+            files: kept
                 .into_iter()
                 .zip(&files)
                 .map(|(name, bytes)| SmallFile {

@@ -2999,13 +2999,11 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         # Last: every wait above reads /live too.
         if names is not None:
             failures += names.report(verdict, family)
-    except WebSocketClosed as closed:
-        if closed.code != ASLEEP_CLOSE:
-            raise
-        # The fleet fell asleep after the /power read above.
-        print(json.dumps({"asleep": True}), flush=True)
-        return 0
-    except Exception:
+    except Exception as error:
+        if isinstance(error, WebSocketClosed) and error.code == ASLEEP_CLOSE:
+            # The fleet fell asleep after the /power read above.
+            print(json.dumps({"asleep": True}), flush=True)
+            return 0
         if names is not None:
             names.report(verdict, family)
         raise

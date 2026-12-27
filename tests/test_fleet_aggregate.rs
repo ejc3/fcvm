@@ -857,6 +857,129 @@ async fn re_tile_skips_no_slot(late: Duration, silent: bool) {
     cancel.cancel();
 }
 
+/// Renderers that go and come back (tiles restarted), in layouts of the same generation, change
+/// their own tiles and nothing else: the stream goes on under the header it has, sends every
+/// slot once and in order, and draws the picture of the tile that stayed in each. A tile is black
+/// while it has no URL, and then its renderer is drawn: at another URL, two tiles together, and
+/// one of them at the URL it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiles_that_return_do_not_interrupt_the_stream() {
+    let epoch = now_ms() - 10_000;
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let tile = |x0: u32, id_u: u8| FakeTile {
+        header: Header {
+            codec: "raw".into(),
+            width: 16,
+            height: 72,
+            full_width: 128,
+            full_height: 72,
+            x0,
+            y0: 0,
+            fps: FPS,
+            crop: Crop {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+        },
+        id_u,
+        epoch,
+        queries: queries.clone(),
+        from_k: i64::MIN,
+        switch: None,
+        lag_ms: 0.0,
+        silent_from: never(),
+    };
+    let a = start_tile(tile(0, 60)).await;
+    let b = start_tile(tile(16, 90)).await;
+    let b2 = start_tile(tile(16, 200)).await;
+    let c = start_tile(tile(32, 100)).await;
+    let c2 = start_tile(tile(32, 210)).await;
+    let rect = |x: f64, w: f64| Rect {
+        x,
+        y: 0.0,
+        w,
+        h: 1.0,
+    };
+    let layout = |urls: [Option<&String>; 2]| Layout {
+        epoch_unix_ms: epoch,
+        image_aspect: 16.0 / 9.0,
+        region: rect(0.0, 0.375),
+        tiles: [Some(&a), urls[0], urls[1]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| TileSpec {
+                id: format!("slot-{i}"),
+                rect: rect(i as f64 / 8.0, 0.125),
+                url: url.cloned(),
+            })
+            .collect(),
+        generation: 1,
+        from_frame: 0,
+        admit_keys: Vec::new(),
+    };
+    let shared = Shared::new();
+    shared.set_layout(layout([Some(&b), Some(&c)]));
+    let cancel = CancellationToken::new();
+    let opts = Options {
+        image_height: 72,
+        late: Duration::from_millis(500),
+        ..Options::default()
+    };
+    tokio::spawn(run(shared.clone(), Arc::new(Raw), opts, cancel.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let s2 = shared.clone();
+    tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
+        .await
+        .unwrap();
+    assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
+    // The two tiles' URLs, and what their places then show: their renderers' U values, or black.
+    const BLACK_U: u8 = 128;
+    let mut last: Option<i64> = None;
+    for (urls, shows) in [
+        ([Some(&b), Some(&c)], [90, 100]),
+        ([None, Some(&c)], [BLACK_U, 100]),
+        ([Some(&b2), Some(&c)], [200, 100]),
+        ([None, None], [BLACK_U; 2]),
+        ([Some(&b2), Some(&c2)], [200, 210]),
+    ] {
+        shared.set_layout(layout(urls));
+        let mut in_a_row = 0;
+        while in_a_row < 10 {
+            let Message::Binary(bytes) = next_msg(&mut ws).await else {
+                panic!("a new header: the stream was started again");
+            };
+            let f = Frame::parse(&bytes).unwrap();
+            let k = (f.t * FPS as f64).round() as i64;
+            let pic = Picture {
+                width: 48,
+                height: 72,
+                data: f.au,
+            };
+            if let Some(last) = last {
+                assert_eq!(k, last + 1, "a slot skipped or sent twice");
+                assert_eq!(
+                    pic.get(10, 10)[..2],
+                    [20 + (k % 200) as u8, 60],
+                    "slot {k}: the tile that stayed"
+                );
+            }
+            in_a_row = match [pic.get(24, 10)[1], pic.get(40, 10)[1]] == shows {
+                true => in_a_row + 1,
+                false => 0,
+            };
+            // The stream's first slots can come before all tiles do.
+            if last.is_some() || in_a_row == 5 {
+                last = Some(k);
+            }
+        }
+    }
+    cancel.cancel();
+}
+
 /// A renderer across a re-tile (fleet/PROTOCOL.md, "Layout generations"): it reads a height
 /// under the rectangle it draws at that moment, and at frame `k` moves to its new rectangle
 /// keeping the whole image as tall as it was.

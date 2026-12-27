@@ -5598,6 +5598,95 @@ async fn a_join_that_asks_not_to_wake_is_refused_by_a_sleeping_fleet() {
         .await;
 }
 
+/// The code `ws` is closed with, having been sent no seat.
+async fn close_code_without_a_seat(ws: &mut Ws) -> Option<u16> {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => break frame.map(|f| u16::from(f.code)),
+                Some(Ok(Message::Text(t))) => {
+                    let m: Value = serde_json::from_str(&t).unwrap();
+                    assert!(
+                        m["type"] != "admission" || !m["seat"].is_string(),
+                        "a sleeping fleet seated it: {m}"
+                    );
+                }
+                other => panic!("no close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the refused connection was not closed")
+}
+
+/// A coordinator whose fleet sleeps a second after its last arrival.
+async fn sleepy_coordinator(o: Opts) -> Coord {
+    coordinator_with(Opts {
+        config: Config {
+            power_managed: true,
+            idle_scale_down_secs: 600,
+            sleep_without_new_viewer_secs: 1,
+            ..Config::default()
+        },
+        ..o
+    })
+    .await
+}
+
+/// A refused join changes no seat: not the one a hidden or closed tab of the same browser
+/// is keeping, which admitting the new connection to a full room would have evicted.
+#[tokio::test]
+async fn a_refused_join_leaves_the_browsers_idle_seat_held() {
+    let gate = test_gate(2, Duration::from_secs(600));
+    let c = sleepy_coordinator(Opts {
+        gate: Some(gate.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let ip = "203.0.113.7";
+    let mut watcher = Viewer::connect_tab(&c.url, ip, "watcher-browser-0001", false).await;
+    watcher.message("admission").await;
+    let mut tab = Viewer::connect_tab(&c.url, ip, "tester-browser-0001", false).await;
+    let ticket = tab.message("admission").await["seat"]
+        .as_str()
+        .expect("a seat")
+        .to_string();
+    watcher.until(|s| s["viewers"]["active"] == 2).await;
+    drop(tab);
+    watcher
+        .until(|s| s["viewers"]["active"] == 1 && s["fleet"]["power"]["state"] == "asleep")
+        .await;
+    assert_eq!(gate.seats.held(Instant::now()), 2, "the room is full");
+
+    let mut next = Viewer::connect_raw(&format!("{}?unless_asleep=1", c.url), Some(ip)).await;
+    next.send(json!({"type": "seat", "ticket": null, "browser": "tester-browser-0001"}))
+        .await;
+    assert_eq!(close_code_without_a_seat(&mut next.ws).await, Some(4000));
+    assert!(
+        gate.seats.holds(&ticket, Instant::now()),
+        "the refused connection took the idle tab's seat"
+    );
+    assert_eq!(gate.seats.held(Instant::now()), 2);
+}
+
+/// A connection that joins through `verify` is refused like any other: closed with 4000.
+#[tokio::test]
+async fn a_join_refused_after_verify_closes_with_the_asleep_code() {
+    let c = sleepy_coordinator(Opts {
+        verifier: turnstile_fake(),
+        site_key: Some("site-key-for-tests".into()),
+        ..Opts::default()
+    })
+    .await;
+    let mut a = Viewer::connect(&format!("{}?unless_asleep=1", c.url)).await;
+    a.until(|s| s["fleet"]["power"]["state"] == "asleep").await;
+    a.send(json!({"type": "verify", "token": "good"})).await;
+    assert_eq!(close_code_without_a_seat(&mut a.ws).await, Some(4000));
+    let s = published(&c.handle);
+    assert_eq!(s["fleet"]["power"]["state"], "asleep", "{s}");
+    assert_eq!(s["viewers"]["active"], 0, "{}", s["viewers"]);
+}
+
 /// Connected pages alone do not keep the fleet awake: with no new viewer for
 /// `sleep_without_new_viewer_secs` it sleeps under them. A page that reconnects with its
 /// seat ticket, or says it is returning, joins without waking it; a connected page's `wake`
