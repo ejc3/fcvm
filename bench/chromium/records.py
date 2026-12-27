@@ -48,7 +48,9 @@ RESULTS = os.path.join(HERE, "results")
 BOOT_RACE_RESULTS = os.path.join(REPO, "bench", "boot-race", "results")
 # bench/start-rate too, a campaign of cells per directory.
 START_RATE_RESULTS = os.path.join(REPO, "bench", "start-rate", "results")
-MANIFEST_DIRS = (RESULTS, BOOT_RACE_RESULTS, START_RATE_RESULTS)
+# And bench/blood-browser, a directory per campaign with one run directory per step of its run.sh.
+BLOOD_BROWSER_RESULTS = os.path.join(REPO, "bench", "blood-browser", "results")
+MANIFEST_DIRS = (RESULTS, BOOT_RACE_RESULTS, START_RATE_RESULTS, BLOOD_BROWSER_RESULTS)
 MANIFEST_GLOB = " or ".join(os.path.join(d, "records-*.json") for d in MANIFEST_DIRS)
 RECORDS_ENV = "FCVM_BENCH_RECORDS"
 RECORDS_REPOSITORY = "ejc3/fcvm-bench-records"
@@ -58,7 +60,7 @@ RECORDS_REPOSITORY = "ejc3/fcvm-bench-records"
 CAP_BYTES = 512 * 1024
 # The directories that hold benchmark records, relative to the repository.
 RECORD_DIRS = ("bench/chromium/results", "bench/chromium/report/evidence", "bench/boot-race/results",
-               "bench/start-rate/results")
+               "bench/start-rate/results", "bench/blood-browser/results")
 # The raw files of a run, by path inside the run directory. Everything else a
 # run commits (its indexes, evidence, provenance and summaries) stays.
 RAW = (
@@ -97,6 +99,14 @@ BOOT_RACE_RAW = (
 # A bench/start-rate campaign goes to the records repository whole: its report, the scripts that made and
 # recompute its numbers, and its cells. redact.py, kept with it, made the public copy.
 START_RATE_RAW = ("*",)
+
+
+# The raw files of a bench/blood-browser campaign: each step's rows and the arms that made them. Its report.txt and
+# box.txt stay.
+BLOOD_BROWSER_RAW = (
+    "*/rows.jsonl",
+    "*/arms.json",
+)
 
 
 # The raw files of a pages-mode campaign (results/renders-<id>, one directory per run of
@@ -280,15 +290,17 @@ def run_raw_files(run_dir):
     prefix = os.path.relpath(os.path.realpath(run_dir), REPO).replace(os.sep, "/") + "/"
     boot_race = os.path.relpath(BOOT_RACE_RESULTS, REPO).replace(os.sep, "/") + "/"
     start_rate = os.path.relpath(START_RATE_RESULTS, REPO).replace(os.sep, "/") + "/"
+    blood_browser = os.path.relpath(BLOOD_BROWSER_RESULTS, REPO).replace(os.sep, "/") + "/"
     renders = os.path.relpath(RESULTS, REPO).replace(os.sep, "/") + "/renders-"
     patterns = (BOOT_RACE_RAW if prefix.startswith(boot_race) else START_RATE_RAW if prefix.startswith(start_rate)
+                else BLOOD_BROWSER_RAW if prefix.startswith(blood_browser)
                 else RENDERS_RAW if prefix.startswith(renders) else RAW)
     return [p for p in committed_files(prefix) if is_raw(p[len(prefix):], patterns)]
 
 
 def results_dir(run_dirs):
     """The results directory the runs belong to, where their manifest goes."""
-    found = {next((r for r in (BOOT_RACE_RESULTS, START_RATE_RESULTS)
+    found = {next((r for r in (BOOT_RACE_RESULTS, START_RATE_RESULTS, BLOOD_BROWSER_RESULTS)
                    if os.path.realpath(d).startswith(os.path.realpath(r) + os.sep)), RESULTS) for d in run_dirs}
     if len(found) != 1:
         raise SystemExit("one manifest covers runs of one results directory")
