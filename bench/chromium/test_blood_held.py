@@ -14,7 +14,7 @@ FCVM = """#!/bin/sh
 echo "$*" >> "$CALLS"
 case "$*" in
   paths*) echo "{\\"data_dir\\":\\"$DATA\\"}";;
-  "snapshot hold"*) echo '{"memory_base":"/proc/1/fd/3"}'; exec sleep 60;;
+  "snapshot hold"*) [ -z "$MADE" ] || echo made > "$DATA/snapshots/$3/memory.bin.prefault"; echo '{"memory_base":"/proc/1/fd/3"}'; exec sleep 60;;
   "netpool stats"*) echo '{"grants":0,"misses":0,"ready":1}';;
 esac
 """
@@ -37,15 +37,21 @@ class Held(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if k != "SNAPSHOTS"}
         self.env.update(CALLS=str(self.calls), DATA=str(self.dir / "data"), FCVM=str(self.fcvm), WORK=str(self.dir))
 
-    def test_the_old_list_is_removed_from_the_store_fcvm_uses(self):
+    def held(self, **env):
         old = self.dir / "data/snapshots/bb-shell-8-4k-tun/memory.bin.prefault"
         old.parent.mkdir(parents=True)
         old.touch()
         (self.dir / "log").mkdir()
         script = f'set -euo pipefail; serves=()\n{function("hold")}\nhold shell 8 4k tun; echo "$base"; kill "$pid"'
-        ran = subprocess.run(["bash", "-c", script], env=self.env, capture_output=True, text=True, timeout=60)
+        ran = subprocess.run(["bash", "-c", script], env={**self.env, **env}, capture_output=True, text=True, timeout=60)
         self.assertEqual(ran.stdout.strip(), "/proc/1/fd/3", ran.stderr)
-        self.assertFalse(old.exists())
+        return old
+
+    def test_the_old_list_is_removed_from_the_store_fcvm_uses(self):
+        self.assertFalse(self.held().exists())
+
+    def test_a_list_that_the_hold_makes_is_removed_before_the_recording(self):
+        self.assertFalse(self.held(MADE="1").exists())
 
     def test_what_the_last_server_said_is_removed_before_the_next_starts(self):
         for name, said in (("hold", '"$l.out"'), ("serve", '"$l"')):
