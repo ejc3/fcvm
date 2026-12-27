@@ -36,7 +36,7 @@ use axum::Router;
 use fleet_core::protocol::{ClientMsg, ServerMsg};
 use fleet_core::state::{Outcome, TextCheck};
 use fleet_core::Event;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -550,22 +550,18 @@ pub fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[Strin
     matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
 }
 
-/// Close a connection whose join was refused because the fleet sleeps.
-async fn refuse_asleep(
-    mut sink: SplitSink<WebSocket, Message>,
-    mut stream: SplitStream<WebSocket>,
-) {
-    let close = CloseFrame {
+/// The close frame of a connection whose join was refused because the fleet sleeps.
+fn asleep_close() -> Message {
+    Message::Close(Some(CloseFrame {
         code: ASLEEP_CLOSE,
         reason: "asleep".into(),
-    };
-    let _ = sink.send(Message::Close(Some(close))).await;
-    // Read to the peer's end: dropping a socket with unread data resets it, and the close
-    // code is lost.
-    let _ = tokio::time::timeout(SEAT_WAIT, async {
-        while let Some(Ok(_)) = stream.next().await {}
-    })
-    .await;
+    }))
+}
+
+/// Read to the peer's end after a close: dropping a socket with unread data resets it, and
+/// the close code is lost.
+async fn read_to_end(stream: &mut SplitStream<WebSocket>) {
+    while let Some(Ok(_)) = stream.next().await {}
 }
 
 /// Apply a viewer's join; false when the connection asked not to wake a sleeping fleet and
@@ -716,20 +712,16 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let gate = app.cfg.gate.clone();
     // Before the admission, so no change to this browser's seats is missed after it.
     let mut bell = browser.as_deref().map(|b| gate.seats.bell(b));
-    let first = if page.proven {
-        gate.seats
-            .admit(seat.as_deref(), who, std::time::Instant::now())
-    } else {
-        seat.as_deref()
-            .and_then(|t| gate.seats.resume(t, std::time::Instant::now()))
-            .unwrap_or(Admitted::Unverified)
-    };
-    // Verified: joined as a viewer. Set once, never cleared.
-    let verified = Arc::new(AtomicBool::new(first != Admitted::Unverified));
+    // Whether it may join now is settled before it is given a seat, so that a refused join
+    // changes none: admitting it to a full room evicts an idle seat of the same browser.
+    let may_join = page.proven
+        || seat
+            .as_deref()
+            .is_some_and(|t| gate.seats.holds(t, std::time::Instant::now()));
     // A page that kept a ticket, or says it connected before, is reconnecting: it joins
     // without counting as an arrival (PROTOCOL.md, `fleet.power`). Nothing it sends is
     // applied before this. An unverified connection joins when it verifies.
-    if verified.load(Ordering::SeqCst) {
+    if may_join {
         let joined = Event::ViewerJoined {
             at: 0,
             viewer: viewer.clone(),
@@ -737,20 +729,19 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
             returning,
         };
         if !join(&app.handle, joined, page.unless_asleep).await {
-            // A seat this connection was just given goes at once; one it brought back keeps
-            // its grace.
-            if let Admitted::Seat { ticket } = &first {
-                let now = std::time::Instant::now();
-                if seat.as_ref() == Some(ticket) {
-                    gate.seats.release(ticket, now);
-                } else {
-                    gate.seats.forfeit(ticket, now);
-                }
-            }
-            refuse_asleep(sink, stream).await;
+            let _ = sink.send(asleep_close()).await;
+            let _ = tokio::time::timeout(SEAT_WAIT, read_to_end(&mut stream)).await;
             return;
         }
     }
+    let first = if may_join {
+        gate.seats
+            .admit(seat.as_deref(), who, std::time::Instant::now())
+    } else {
+        Admitted::Unverified
+    };
+    // Verified: joined as a viewer. Set once, never cleared.
+    let verified = Arc::new(AtomicBool::new(may_join));
     let mut first = Place::new(first, waits, std::time::Instant::now());
     let admission = gate.tell(
         &mut first,
@@ -856,7 +847,11 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     // Rung when a hidden page is shown again: it missed what changed meanwhile.
     let shown = Arc::new(tokio::sync::Notify::new());
     let back = shown.clone();
-    let writer = tokio::spawn(async move {
+    // Set when a join through `verify` is refused: the writer sends the close.
+    let refused = Arc::new(tokio::sync::Notify::new());
+    let refuse = refused.clone();
+    let mut refused_asleep = false;
+    let mut writer = tokio::spawn(async move {
         let mut sent: Option<u64> = None;
         let mut status_sent = 0u64;
         loop {
@@ -889,6 +884,10 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                     }
                     None => return,
                 },
+                _ = refuse.notified() => {
+                    let _ = sink.send(asleep_close()).await;
+                    return;
+                }
                 changed = snapshots.changed() => {
                     if changed.is_err() {
                         return;
@@ -1103,6 +1102,8 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                         returning,
                     };
                     if !join(&app.handle, joined, page.unless_asleep).await {
+                        refused.notify_one();
+                        refused_asleep = true;
                         break;
                     }
                     // A viewer joins visible and on no mode's page.
@@ -1254,6 +1255,13 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     }
     forward.abort();
     renew.abort();
+    if refused_asleep {
+        let _ = tokio::time::timeout(SEAT_WAIT, async {
+            let _ = (&mut writer).await;
+            read_to_end(&mut stream).await;
+        })
+        .await;
+    }
     writer.abort();
     if let Some(left) = leave(&gate, &place, &verified) {
         app.handle.send(left).await;
