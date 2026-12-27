@@ -714,10 +714,11 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let mut bell = browser.as_deref().map(|b| gate.seats.bell(b));
     // Whether it may join now is settled before it is given a seat, so that a refused join
     // changes none: admitting it to a full room evicts an idle seat of the same browser.
-    let may_join = page.proven
-        || seat
-            .as_deref()
-            .is_some_and(|t| gate.seats.holds(t, std::time::Instant::now()));
+    // The kept ticket's seat is reserved here, so that no other tab takes it meanwhile.
+    let reserved = seat
+        .as_deref()
+        .and_then(|t| gate.seats.reserve(t, std::time::Instant::now()));
+    let may_join = page.proven || reserved.is_some();
     // A page that kept a ticket, or says it connected before, is reconnecting: it joins
     // without counting as an arrival (PROTOCOL.md, `fleet.power`). Nothing it sends is
     // applied before this. An unverified connection joins when it verifies.
@@ -734,11 +735,12 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
             return;
         }
     }
-    let first = if may_join {
-        gate.seats
-            .admit(seat.as_deref(), who, std::time::Instant::now())
-    } else {
-        Admitted::Unverified
+    let first = match reserved {
+        Some(reserved) => reserved.keep(),
+        None if may_join => gate
+            .seats
+            .admit(seat.as_deref(), who, std::time::Instant::now()),
+        None => Admitted::Unverified,
     };
     // Verified: joined as a viewer. Set once, never cleared.
     let verified = Arc::new(AtomicBool::new(may_join));
