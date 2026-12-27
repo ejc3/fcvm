@@ -27,6 +27,8 @@ pub struct Pack<'a> {
     /// The bytes of a chunk that a starting VM uses, and of any other.
     pub front_chunk: u64,
     pub chunk: u64,
+    /// The snapshot's write set.
+    pub written: Option<String>,
 }
 
 /// What came out, in bytes and counts.
@@ -351,6 +353,7 @@ pub fn pack(args: Pack) -> Result<Packed> {
                     len: bytes.len() as u64,
                 })
                 .collect(),
+            written: args.written,
         },
         runs: writer.runs,
         memory: runs,
@@ -400,6 +403,7 @@ mod tests {
             out: &out,
             front_chunk: 1 << 20,
             chunk: PAGE,
+            written: None,
         };
         pack(args()).unwrap();
         // It does not write over a pack that is there.

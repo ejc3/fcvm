@@ -52,6 +52,12 @@ async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
         "{} has --pmem images, which cannot arrive while the VM runs",
         args.tag
     );
+    let recorded = crate::storage::write_set::Target::at_restore(
+        &snapshot_dir,
+        &config.memory_path,
+        &snapshot_dir.join("config.json"),
+    )?;
+    let written = crate::storage::write_set::parent_set(&recorded)?;
     let archive = work.join("archive");
     super::snapshot_export::cmd_snapshot_export(crate::cli::SnapshotExportArgs {
         tag: args.tag.clone(),
@@ -97,6 +103,7 @@ async fn pack_in(work: &Path, args: SnapshotPackArgs) -> Result<()> {
             out: &args.out,
             front_chunk: u64::from(args.front_chunk) << 10,
             chunk: u64::from(args.chunk) << 10,
+            written,
         })
     })
     .await??;
@@ -117,6 +124,11 @@ impl Fetched {
 
     pub(crate) fn socket(&self) -> PathBuf {
         self.fetch.socket.clone()
+    }
+
+    /// The snapshot's write set, if its maker had recorded one.
+    pub(crate) fn written(&self) -> Option<String> {
+        self.fetch.written.clone()
     }
 
     /// The command ended with `result`. Remove the snapshot, which nothing else can run without

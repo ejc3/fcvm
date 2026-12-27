@@ -1599,14 +1599,19 @@ async fn disk_to_copy(name: &str, of: uuid::Uuid) -> Result<Option<(PathBuf, std
 async fn cmd_snapshot_hold(mut args: crate::cli::SnapshotHoldArgs) -> Result<()> {
     let Some(from) = args.from.take() else {
         let snapshot = args.snapshot.context("no snapshot")?;
-        return hold_snapshot(snapshot, args.memory_from).await;
+        return hold_snapshot(snapshot, args.memory_from, None).await;
     };
     let fetched = super::snapshot_remote::fetch(&from, args.fetch_connections, false).await?;
-    let held = hold_snapshot(fetched.tag(), Some(fetched.socket())).await;
+    let held = hold_snapshot(fetched.tag(), Some(fetched.socket()), fetched.written()).await;
     fetched.end(held).await
 }
 
-async fn hold_snapshot(snapshot: String, memory_from: Option<PathBuf>) -> Result<()> {
+/// `written` is the write set that the snapshot came with.
+async fn hold_snapshot(
+    snapshot: String,
+    memory_from: Option<PathBuf>,
+    written: Option<String>,
+) -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -1619,16 +1624,48 @@ async fn hold_snapshot(snapshot: String, memory_from: Option<PathBuf>) -> Result
         stop.cancel();
     });
     let mut disk = tokio::task::JoinSet::new();
-    let held = hold_until(&snapshot, memory_from.as_deref(), &cancel, &mut disk).await;
+    let held = hold_until(
+        &snapshot,
+        memory_from.as_deref(),
+        written,
+        &cancel,
+        &mut disk,
+    )
+    .await;
     cancel.cancel();
     // It removes the copy that no VM took.
     disk.join_all().await;
     held
 }
 
+/// Give a held snapshot without a list of the pages that its VMs use (`storage::prefault_list`) one
+/// of those they write, which its write set knows: `written`, that it came with, or its own. Each
+/// VM then has its copies of them before it runs. Without that every copy interrupts all
+/// processors, and on 96 arm64 cores no more than 84 VMs started in a second.
+fn list_written_pages(snapshot: &str, memory: u64, written: Option<String>) -> Result<()> {
+    use crate::storage::{prefault_list, write_set};
+    let dir = paths::snapshot_dir().join(snapshot);
+    if dir.join(prefault_list::FILE).exists() {
+        return Ok(());
+    }
+    let image = dir.join(MEMORY_NAME);
+    let written = match written {
+        None if image.exists() => {
+            let own = write_set::Target::at_restore(&dir, &image, &dir.join("config.json"))?;
+            write_set::parent_set(&own)?
+        }
+        written => written,
+    };
+    let Some(written) = written else {
+        return Ok(());
+    };
+    prefault_list::install_written(&dir, memory, &write_set::parse(&written)?)
+}
+
 async fn hold_until(
     snapshot: &str,
     memory_from: Option<&Path>,
+    written: Option<String>,
     cancel: &tokio_util::sync::CancellationToken,
     disk: &mut tokio::task::JoinSet<()>,
 ) -> Result<()> {
@@ -1667,6 +1704,9 @@ async fn hold_until(
     let Some(held) = held else {
         return Ok(());
     };
+    if let Err(error) = list_written_pages(snapshot, held.metadata()?.len(), written) {
+        warn!(error = %format!("{error:#}"), "VMs copy the pages they write one by one");
+    }
     let path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
     crate::utils::write_whole_line(
         &mut std::io::stdout(),

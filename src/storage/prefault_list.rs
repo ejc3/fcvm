@@ -77,29 +77,45 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
         these.map(|entry| entry.len).sum()
     };
     let (read, written): (u64, u64) = (bytes(false), bytes(true));
+    install(dir, memory.len(), written, &entries)?;
+    Ok(Used {
+        read,
+        written,
+        entries: entries.len(),
+    })
+}
+
+/// Write to the snapshot's directory `dir` a list of `pages`, (offset, length) in the order of its
+/// `memory` bytes of memory, that a VM wrote. For a snapshot without a list, as [`record`].
+pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    let entry = |&(at, len): &(u64, u64)| Entry {
+        at,
+        len,
+        written: true,
+    };
+    let entries: Vec<Entry> = pages.iter().map(entry).collect();
+    let written = entries.iter().map(|entry| entry.len).sum();
+    install(dir, memory, written, &entries)
+}
+
+fn install(dir: &Path, memory: u64, written: u64, entries: &[Entry]) -> Result<()> {
     ensure!(
-        written <= memory.len() / MOST_WRITTEN,
-        "the VM wrote {written} of its {} bytes of memory, more than 1/{MOST_WRITTEN}, and a list of \
-         them would make each VM that much bigger",
-        memory.len()
+        written <= memory / MOST_WRITTEN,
+        "the VM wrote {written} of its {memory} bytes of memory, more than 1/{MOST_WRITTEN}, and a \
+         list of them would make each VM that much bigger"
     );
     let id = base_id(&dir.join(SNAPSHOT_VMSTATE_FILE))?;
     let new = dir.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
     let install = || -> Result<()> {
         let mut file = File::create_new(&new)?;
         crate::storage::handover::hand_new_file(&file, &new);
-        file.write_all(&bytes_of(&id, &entries))?;
+        file.write_all(&bytes_of(&id, entries))?;
         file.sync_all()?;
         Ok(std::fs::rename(&new, dir.join(FILE))?)
     };
     install()
         .inspect_err(|_| drop(std::fs::remove_file(&new)))
-        .with_context(|| format!("writing {}", dir.join(FILE).display()))?;
-    Ok(Used {
-        read,
-        written,
-        entries: entries.len(),
-    })
+        .with_context(|| format!("writing {}", dir.join(FILE).display()))
 }
 
 fn bytes_of(id: &BaseId, entries: &[Entry]) -> Vec<u8> {
@@ -202,6 +218,22 @@ mod tests {
         // SAFETY: nothing else changes the file.
         let memory = unsafe { memmap2::MmapOptions::new().map_copy(&base) };
         (dir, memory.unwrap())
+    }
+
+    /// The write set of a snapshot becomes a list that the next VM finds. One that would make each VM
+    /// more than a quarter bigger does not.
+    #[test]
+    fn a_write_set_becomes_the_list_of_its_snapshot() {
+        let (dir, _memory) = a_vm();
+        let written = [(3 * P, P), (9 * P, 4 * P)];
+        install_written(dir.path(), 64 * P, &written).unwrap();
+        let list = find(dir.path()).unwrap().expect("the list");
+        assert_eq!(pages(&list).unwrap(), written);
+        let bytes = std::fs::read(&list).unwrap();
+        assert_eq!(bytes[HEADER] & READ as u8, 0, "the VM gets copies of them");
+        std::fs::remove_file(&list).unwrap();
+        install_written(dir.path(), 64 * P, &[(0, 17 * P)]).unwrap_err();
+        assert!(find(dir.path()).unwrap().is_none());
     }
 
     /// Reads `pages`. The kernel maps their neighbours as well, and this gives those back.

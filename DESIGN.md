@@ -2522,6 +2522,10 @@ fcvm at the same time.
   list has the written pages of that list too, so they are in its own list. The others are in it if this
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
+- *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
+  set (`src/storage/write_set.rs`), if an earlier VM left one. `snapshot pack` puts that set into the
+  manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
+  the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
   (`/proc/PID/pagemap`) says which pages it wrote: those are its own copies, also the ones that got the
   bytes they had, and a page of zeros that the held memory does not have is the VM's own from its first
@@ -2766,7 +2770,8 @@ zeros, in this order:
 
 `manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
 SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
-snapshot's archive. The format is in `src/remote/manifest.rs`.
+snapshot's archive, and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
+and both files are for their owner only, because they hold the VM's memory. The format is in `src/remote/manifest.rs`.
 
 `--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
 `snapshot import --memory-arrives` and `--memory-from` would: it writes the archive without the data,

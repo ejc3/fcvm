@@ -542,6 +542,8 @@ pub struct Fetch {
     dir: PathBuf,
     /// Where the memory goes: `--memory-from`.
     pub socket: PathBuf,
+    /// The snapshot's write set.
+    pub written: Option<String>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -593,6 +595,7 @@ impl Fetch {
             tag: String::new(),
             dir,
             socket,
+            written: None,
             shared: shared.clone(),
             threads: Vec::new(),
         };
@@ -607,6 +610,7 @@ impl Fetch {
         let manifest = Manifest::parse(&bytes).context("the snapshot's manifest")?;
         shared.mark(&shared.times.manifest);
         fetch.tag = manifest.header.tag.clone();
+        fetch.written = manifest.header.written.clone();
         let mut plan = plan(manifest, &fetch.dir.join("archive"))?;
         let chunks = &plan.manifest.header.chunks;
         let count = |kind: &dyn Fn(&&Chunk) -> bool| chunks.iter().filter(kind).count() as u64;
@@ -927,6 +931,7 @@ mod tests {
             tag: "t",
             first: Vec::new(),
             disk_reads: None,
+            written: None,
             out: &out,
             front_chunk: 1 << 20,
             chunk: PIECE,

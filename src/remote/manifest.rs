@@ -28,6 +28,8 @@ pub struct Header {
     /// Runs in the memory's own list.
     pub memory_runs: usize,
     pub files: Vec<SmallFile>,
+    /// The snapshot's write set (`storage::write_set`), for the VMs of a hold.
+    pub written: Option<String>,
 }
 
 /// Bytes of the data object that are fetched and checked together.
@@ -163,6 +165,7 @@ mod tests {
                     name: "manifest.json".into(),
                     len: 2,
                 }],
+                written: None,
             },
             runs: vec![vec![(4096, 4096), (16384, 8192)]],
             memory: vec![(4096, 20480)],
