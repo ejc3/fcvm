@@ -38,8 +38,18 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
-/// Pairs of container execs left flooding conmon.
-const ORPHAN_PAIRS: usize = 2;
+/// Container execs left flooding what reads their output. The first four run under podman
+/// (`-u` keeps it) and flood conmon, which is what the stall above was measured with. The
+/// other two run without podman, and fc-agent reads their output. Of each pair one has no
+/// stdin and one has endless stdin.
+const ORPHANS: [(&[&str], bool); 6] = [
+    (&["-u", "0"], false),
+    (&["-u", "0"], true),
+    (&["-u", "0"], false),
+    (&["-u", "0"], true),
+    (&[], false),
+    (&[], true),
+];
 /// How long the flooding commands live once their clients are gone. Longer
 /// than the test, whose teardown of the VM ends them.
 const FLOOD_SECS: u64 = 120;
@@ -50,8 +60,8 @@ const WATCH: Duration = Duration::from_secs(15);
 /// its arguments under `sh -c`.
 const FLOOD_PROBE: &str = "n=0; t=0; for p in $(pidof yes); do n=$((n+1)); \
      s=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); t=$((t+${s:-0})); done; echo \"$n $t\"";
-/// Four flooding commands share two vCPUs with conmon for at least the 15 s
-/// watch and used 1,630 and 1,654 ticks in two runs. Commands that are alive
+/// Four commands flooding conmon on two vCPUs used 1,630 and 1,654 ticks over the 15 s
+/// watch in two runs. Commands that are alive
 /// but blocked on a full pipe use next to nothing.
 const MIN_FLOOD_TICKS: u64 = 300;
 /// A healthy guest answers a trivial exec in 0.2 to 0.4 s here. A starved
@@ -94,11 +104,9 @@ async fn test_a_container_flooding_conmon_leaves_the_vm_reachable() -> Result<()
          broken kernel: {features:?}"
     );
 
-    // Container execs whose clients die mid-flood. Each pair is one without
-    // stdin and one with endless stdin.
-    for _ in 0..ORPHAN_PAIRS {
-        leave_a_flooding_orphan(&fcvm, pid, false).await?;
-        leave_a_flooding_orphan(&fcvm, pid, true).await?;
+    // Container execs whose clients die mid-flood.
+    for (flags, with_stdin) in ORPHANS {
+        leave_a_flooding_orphan(&fcvm, pid, flags, with_stdin).await?;
     }
 
     let started = Instant::now();
@@ -133,11 +141,11 @@ async fn test_a_container_flooding_conmon_leaves_the_vm_reachable() -> Result<()
     assert!(
         slowest < EXEC_LIMIT,
         "a trivial exec took {:.1} s (limit {} s, {execs} execs) while {} container \
-         commands flooded conmon. The guest kernel is starving its own threads, the \
+         commands flooded their readers. The guest kernel is starving its own threads, the \
          virtio-vsock worker among them; see the header of this file",
         slowest.as_secs_f64(),
         EXEC_LIMIT.as_secs(),
-        2 * ORPHAN_PAIRS
+        ORPHANS.len()
     );
 
     // Fast execs prove nothing unless the floods ran the whole time.
@@ -151,25 +159,31 @@ async fn test_a_container_flooding_conmon_leaves_the_vm_reachable() -> Result<()
     println!("flooding commands alive: {alive}, CPU they used: {cpu_ticks} ticks");
     assert_eq!(
         alive,
-        2 * ORPHAN_PAIRS as u64,
+        ORPHANS.len() as u64,
         "the container commands were not all still running when the watch ended, so this \
          run says nothing about the guest's scheduler"
     );
     assert!(
         cpu_ticks >= MIN_FLOOD_TICKS,
         "the container commands used {cpu_ticks} ticks of CPU (at least {MIN_FLOOD_TICKS} \
-         expected), so they were not flooding conmon and this run says nothing about the \
+         expected), so they were not flooding and this run says nothing about the \
          guest's scheduler"
     );
     Ok(())
 }
 
 /// Start `timeout FLOOD_SECS yes` in the container, read its first bytes, and
-/// kill the client. The command keeps flooding conmon until its timeout.
-async fn leave_a_flooding_orphan(fcvm: &Path, pid: u32, with_stdin: bool) -> Result<()> {
+/// kill the client. The command keeps flooding until its timeout.
+async fn leave_a_flooding_orphan(
+    fcvm: &Path,
+    pid: u32,
+    flags: &[&str],
+    with_stdin: bool,
+) -> Result<()> {
     let pid_arg = pid.to_string();
     let flood_secs = FLOOD_SECS.to_string();
     let mut args = vec!["exec", "--pid", &pid_arg];
+    args.extend(flags);
     if with_stdin {
         args.push("-i");
     }

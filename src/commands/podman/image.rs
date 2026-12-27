@@ -819,6 +819,12 @@ mod tests {
              (apply_user_ns_env), and that is where a rootless default runroot lives",
         ),
         (
+            "fc-agent/src/exec.rs",
+            1,
+            "not podman: crun's own flag of that name, its state directory, in the `crun \
+             exec` of a plain container command",
+        ),
+        (
             "fc-agent/src/snapshot_network.rs",
             3,
             "not podman: crun's own flag of that name, its state directory, in the restore \

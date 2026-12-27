@@ -1742,11 +1742,12 @@ One async session per connection:
 
 ### Differences from `podman exec`
 
-- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec the group is the guest's `podman exec` or `crun exec` client; the process inside the container outlives it, exactly as it does under podman. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
+- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec under podman the group is the guest's `podman exec` client; the process inside the container outlives it and conmon reads what it writes. A container exec without podman is left running, and fc-agent reads and drops what it writes, so the command outlives its client the same way; only an fc-agent that restarts closes its output. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
 - **Shell auto-detection.** `fcvm exec -- bash` on a terminal behaves as `-it`. `podman exec` requires the flags.
 - **`-t` implies `--quiet`.** fcvm's own log shares stderr with the command, so a terminal session suppresses it.
 - **`-d` on a guest command prints its pid.** podman prints an exec session id. Both print one line and exit 0.
 - **Old agents are refused.** The handshake token names the protocol version. A VM started, or a snapshot taken, by an fcvm from before the framed protocol is refused before GO, with a message that says to restart or re-create it. Nothing runs. The `podman run -it` console has no handshake. The stdin window is the first frame of every session that forwards stdin, so there the host reports an older fc-agent when output arrives before one.
+- **No detach keys in piped input.** Without a terminal, `podman exec -i` ends the session with exit 0 at a Ctrl-P Ctrl-Q that arrives a byte at a time and drops the rest of the input. fcvm passes the bytes on.
 - **Not offered:** `--detach-keys` (a session ends with its command), `--preserve-fd`, `--preserve-fds`, `--cidfile`, `--latest`, `--no-session`.
 
 ### Limitations

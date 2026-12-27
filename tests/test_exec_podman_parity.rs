@@ -1224,6 +1224,39 @@ async fn test_exec_matches_podman_exec() -> Result<()> {
                 ));
             }
         }
+        // Piped input is data. podman takes its detach keys out of it, when they arrive a
+        // byte at a time, ends the session with exit 0 and drops the rest; fcvm turns that
+        // off, with podman (`-u`) and without.
+        for flags in [&["-i"][..], &["-i", "-u", "0"][..]] {
+            let mut cat = Command::new(&fcvm(false)[0]);
+            cat.args(&fcvm(false)[1..])
+                .args(flags)
+                .args(["--", "cat"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            common::set_test_pdeathsig_std(&mut cat);
+            let mut cat = cat.spawn().context("starting cat")?;
+            let mut stdin = cat.stdin.take().context("no stdin")?;
+            let stdout = OwnedFd::from(cat.stdout.take().context("no stdout")?);
+            set_nonblocking(&stdout);
+            let mut echoed = Vec::new();
+            for (sent, byte) in (1..).zip(*b"a\x10\x11b") {
+                let until = Instant::now() + Duration::from_secs(20);
+                let _ = stdin.write_all(&[byte]);
+                while echoed.len() < sent
+                    && read_available(&stdout, &mut echoed)
+                    && Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(stdin);
+            let _ = cat.kill();
+            let _ = cat.wait();
+            if echoed != b"a\x10\x11b" {
+                failures.push(format!("detach_keys_in_piped_input {flags:?}: {echoed:?}"));
+            }
+        }
         let mut plain = Command::new(&fcvm(false)[0]);
         plain
             .args(&fcvm(false)[1..])

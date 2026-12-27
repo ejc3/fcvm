@@ -497,6 +497,7 @@ async fn handle_connection(client_fd: OwnedFd) {
     let mut spec = session_spec(&request);
     if let Some(direct) = &direct {
         spec.argv = direct.argv(spec.argv);
+        spec.kill_on_disconnect = false;
     }
     let _running = is_the_boundary_resume(&request).then(ResumeRunning::start);
     crate::tty::run_session(conn, spec).await;
@@ -669,6 +670,10 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         }
         if request.tty {
             argv.push("-t".to_string());
+        } else if request.interactive {
+            // Without a terminal stdin is data: podman's detach keys, Ctrl-P Ctrl-Q, would
+            // end the session there with exit 0 and drop the rest.
+            argv.extend(["--detach-keys".to_string(), String::new()]);
         }
         if request.detach {
             argv.push("-d".to_string());
@@ -713,6 +718,7 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         user: request.user.clone().filter(|_| guest),
         detach: request.detach && guest,
         kill_on_disconnect: true,
+        log_end: true,
         cgroup: None,
         record_in: (!exec_proto::outlives_its_agent(request.in_container, &request.command))
             .then_some(crate::exec_record::DIR),
