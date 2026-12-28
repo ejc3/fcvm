@@ -106,6 +106,10 @@ echo "before=$before after=$(count)"
 echo "new-podman:$new"
 "#;
 
+/// Run in the guest: what `podman ps` and `podman inspect` say about the container.
+const PODMANS_VIEW: &str = "podman ps --format '{{.Status}}'; \
+    podman inspect fcvm-container --format '{{json .State.Health}}'";
+
 /// A clone of a snapshot of a healthy container becomes healthy, its HEALTHCHECK keeps
 /// running, and no podman process is started in it to run or read the check.
 #[tokio::test]
@@ -156,7 +160,9 @@ async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
                 .context("spawning the clone")?;
         let watched = async {
             common::poll_health_by_pid(clone_pid, 120).await?;
-            common::exec_in_vm(clone_pid, &[WATCH_CHECKS_AND_PODMAN]).await
+            let watched = common::exec_in_vm(clone_pid, &[WATCH_CHECKS_AND_PODMAN]).await?;
+            let view = common::exec_in_vm(clone_pid, &[PODMANS_VIEW]).await?;
+            anyhow::Ok((watched, view))
         }
         .await;
         common::kill_process(clone_pid).await;
@@ -165,8 +171,20 @@ async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
     }
     .await;
     common::delete_snapshot(&tag).await?;
-    let watched = result?;
+    let (watched, view) = result?;
     println!("{watched}");
+    println!("{view}");
+
+    // fcvm has the clone healthy, so podman must not say its health is still unknown
+    // (#3087): it runs no check, and would say `starting` for ever.
+    anyhow::ensure!(
+        view.contains("Up "),
+        "podman ps shows no running container: {view}"
+    );
+    anyhow::ensure!(
+        !view.contains("starting"),
+        "podman in the guest reports a health it never updates: {view}"
+    );
 
     let new_podman = watched
         .lines()
