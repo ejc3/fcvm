@@ -637,7 +637,12 @@ impl Live {
 
     /// The pipeline it was to give way to has stopped.
     fn go_on(&self) {
-        self.outlive.send_replace(None);
+        // It goes on past its layout's end, so the pictures of tiles that have left stay.
+        self.outlive.send_modify(|o| {
+            if let Some(o) = o {
+                o.swap_at = i64::MAX;
+            }
+        });
         self.until.send_replace(i64::MAX);
     }
 }
@@ -1293,15 +1298,19 @@ async fn composite(
             if k >= *gate.until.borrow() {
                 break;
             }
-            let late = if finish { Duration::ZERO } else { opts.late };
-            let due = wall_of(layout.epoch_unix_ms, k, opts.fps) + late.as_secs_f64() * 1000.0;
             let mut waits = (0..n).filter(|&i| tiles.live[i] && (tiles.came[i] || !told));
             let any = waits.clone().next().is_some();
             let complete = waits.all(|i| {
                 let newest = tiles.frames[i].keys().next_back();
                 newest.is_some_and(|m| *m >= k)
             });
-            // With no tile to wait for, the slot's own time paces it.
+            // With no tile to wait for, the slot's own time paces it. In a composite that took
+            // over in time that is all: another wait here stops the broadcast.
+            let late = match finish || (told && !any) {
+                true => Duration::ZERO,
+                false => opts.late,
+            };
+            let due = wall_of(layout.epoch_unix_ms, k, opts.fps) + late.as_secs_f64() * 1000.0;
             if !(any && complete) && now() < due {
                 break;
             }
@@ -2512,7 +2521,7 @@ mod tests {
     }
 
     /// A composite that took over with its only tile connected and silent draws each slot in
-    /// black at the slot's time, not as fast as the encoder takes them.
+    /// black at the slot's time: no wait for a late tile, and not as fast as the encoder takes them.
     #[tokio::test(start_paused = true)]
     async fn a_composite_told_its_start_with_silent_tiles_keeps_to_the_clock() {
         let opts = broadcast_options()[1].clone();
@@ -2535,8 +2544,11 @@ mod tests {
             };
             let (k, at) = drawn(bytes);
             assert_eq!(at, [None; 2], "slot {k}");
-            let early = wall_of(epoch, k, opts.fps) - now();
-            assert!(early <= 0.0, "slot {k} drawn {early:.0} ms before its time");
+            let after = now() - wall_of(epoch, k, opts.fps);
+            assert!(
+                (0.0..100.0).contains(&after),
+                "slot {k} drawn {after:.0} ms after its time"
+            );
             seen += 1;
         }
         new.token.cancel();
