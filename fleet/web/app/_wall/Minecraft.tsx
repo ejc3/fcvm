@@ -832,6 +832,11 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           </div>
         ) : null}
         <div ref={stageRef} className="win-stage" data-testid="mc-stage" />
+        {view.sleep ? (
+          <div className="win-sleep">
+            <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
+          </div>
+        ) : null}
         <footer className="page-foot">
           <PageCaption title={view.title} landing={view.landing}>
             {h?.note ? (
@@ -842,11 +847,6 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           </PageCaption>
         </footer>
       </main>
-      {view.sleep ? (
-        <div className="win-sleep">
-          <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
-        </div>
-      ) : null}
       {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="win-empty" role="status" data-testid="mc-empty">

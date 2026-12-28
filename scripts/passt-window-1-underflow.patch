@@ -1,0 +1,46 @@
+From 4772b5666322b490856089cfd1bb140b2d954b0e Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:12:47 +0000
+Subject: [PATCH] tcp: Don't underflow the window calculated from the send
+ buffer
+
+tcp_wnd_from_sndbuf() reads the length of the send queue first, and the
+memory it uses after that. If the receiver takes data in between, the
+memory can be less than the queue was, and we subtract it from the scaled
+size of the buffer, 75% of a big one. With a send buffer that's almost
+full, this wraps around. For example, with 4194304 bytes of send buffer,
+4089344 bytes queued and 4073792 bytes of memory used, we got a limit of
+4294039232 bytes.
+
+The guest is then told that it can send much more than the buffer can
+take. We drop the rest, and the guest sends it again only as its
+retransmission timer expires.
+
+Use zero if the memory exceeds the scaled size. We already check again
+whether we can send a new value after the window becomes zero.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ tcp.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/tcp.c b/tcp.c
+index c2bedca..554f7c3 100644
+--- a/tcp.c
++++ b/tcp.c
+@@ -1069,7 +1069,11 @@ static uint32_t tcp_wnd_from_sndbuf(int s, struct tcp_tap_conn *conn,
+ 		if (wmemq > sndbuf) {
+ 			limit = 0;
+ 		} else if (!sendq || !mss || wmemq <= sendq) {
+-			limit = SNDBUF_GET(conn) - wmemq;
++			/* The queue can shrink between SIOCOUTQ and SO_MEMINFO,
++			 * so it might still exceed the scaled buffer size here.
++			 */
++			limit = SNDBUF_GET(conn) > wmemq ?
++				SNDBUF_GET(conn) - wmemq : 0;
+ 		} else {
+ 			uint32_t used_segs = MAX(sendq / mss, 1);
+ 			uint32_t overhead = (wmemq - sendq) / used_segs;
+-- 
+2.43.0
+

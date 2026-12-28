@@ -56,13 +56,15 @@ allow_seccomp_log = false
 # And it contains e055de0, which keeps flow_log_() from reading the state of a
 # NULL flow, so a published UDP port's listening socket cannot crash pasta on a
 # socket error. fcvm carried that fix as a patch until upstream merged it.
-# fcvm carries nine patches on top of it (scripts/passt-*.patch). Six are for the
+# fcvm carries eleven patches on top of it (scripts/passt-*.patch). Six are for the
 # pastas of a namespace pool: `--no-neigh-notify`, a four-patch series that gives
 # the control socket a reset request answered with a status, and one that skips
 # idle port scans. The seventh keeps pasta from sending the guest's traffic to the
 # bridge after the bridge sent a frame of its own. The eighth keeps it from going
 # through its whole table of connections after every few events. The ninth keeps it
 # from writing all of its empty packet tables at start, 8 MiB of memory for each VM.
+# The last two keep a guest's upload to a slow reader on this host from waiting for
+# the guest's own TCP timers, 200 ms or more at a time (#3122).
 # `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
 # that binary while this section is present.
 #
@@ -76,9 +78,9 @@ allow_seccomp_log = false
 [pasta]
 repo = "https://passt.top/passt"
 commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
-archive_sha256 = "8b2876b0b52db872b53eece1b9d0d6ee1ad1e6aff8fb62331f98b88ae75cecab"
+archive_sha256 = "f4cb23a5debb49b8390d0a6728665a2cef3f995c5eacc8bd62b120d6362e4fca"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-3bd62e345e41.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-adcceb2d52b8.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.

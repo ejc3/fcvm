@@ -5340,7 +5340,7 @@ mod tests {
     #[cfg(feature = "integration-fast")]
     mod pinned_pasta {
         use super::super::{
-            PastaNetwork, GUEST_GATEWAY, GUEST_IP, NAMESPACE_IP, PASTA_DEVICE_NAME,
+            PastaNetwork, GUEST_GATEWAY, GUEST_IP, GUEST_MTU, NAMESPACE_IP, PASTA_DEVICE_NAME,
         };
         use crate::test_child::{die_with_the_spawning_thread, TestChild};
         use std::io::BufRead;
@@ -6099,6 +6099,104 @@ mod tests {
                 anonymous < LIMIT_KIB,
                 "an idle pasta holds {anonymous} KiB of anonymous memory, {LIMIT_KIB} at most"
             );
+        }
+
+        /// A guest that uploads to a service of the host which reads more slowly than the guest
+        /// sends must never have to wait for its own TCP timers (#3122). pasta told the guest
+        /// about the service's window and not about the space in its own send buffer: it dropped
+        /// what did not fit, and the guest sent that again 200 ms or more later. A window that
+        /// had shrunk below one segment was not announced again as it grew, either
+        /// (scripts/passt-window-1-underflow.patch, scripts/passt-window-2-local.patch).
+        ///
+        /// Here the guest's timers for both wait 100 s, so an upload that needs one of them
+        /// stops, and on a slow machine none of them runs out by itself. The service hashes
+        /// what it reads, which is what makes it slower than the guest. The MTU is a VM's: with
+        /// 1500 bytes a window is more packets than the TAP's queue holds, and it drops some.
+        ///
+        /// RED without the two patches: "after 258048 bytes no more came for 60s".
+        #[test]
+        fn an_upload_to_a_slow_reader_does_not_wait_for_the_guests_timers() {
+            use sha2::Digest;
+            use std::io::Read;
+
+            const UPLOAD: usize = 64 << 20;
+            // Shorter than the guest's timers, so that they cannot end a stall unseen.
+            const HANG_GUARD: Duration = Duration::from_secs(60);
+
+            let pasta_bin = this_trees_pasta();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listening");
+            let port = listener.local_addr().unwrap().port();
+            let namespace = Holder::start(&[]);
+            let dir = tempfile::tempdir().expect("creating tempdir");
+            let pid_file = dir.path().join("pasta.pid");
+            let network = PastaNetwork::new("upload".into(), "tap0".into(), vec![]);
+            let mut command = Command::new(&pasta_bin);
+            command
+                .args(network.build_pasta_args(
+                    &pid_file,
+                    namespace.pid,
+                    None,
+                    nix::unistd::geteuid().is_root(),
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            let mut pasta = spawn(&mut command);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !std::fs::metadata(&pid_file).is_ok_and(|file| file.len() > 0) {
+                assert!(
+                    pasta.try_wait().expect("polling pasta").is_none() && Instant::now() < deadline,
+                    "pasta did not start"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let up = namespace.run(&[
+                "sh",
+                "-ec",
+                &format!(
+                    "ip link set {PASTA_DEVICE_NAME} mtu {GUEST_MTU} up
+                     ip addr add {GUEST_IP}/24 dev {PASTA_DEVICE_NAME} noprefixroute
+                     ip route add {GUEST_GATEWAY} dev {PASTA_DEVICE_NAME} rto_min 100s
+                     echo 0 > /proc/sys/net/ipv4/tcp_early_retrans"
+                ),
+            ]);
+            assert!(
+                up.status.success(),
+                "setting up the guest's side: {}",
+                String::from_utf8_lossy(&up.stderr)
+            );
+
+            for read_size in [16 << 10, 1 << 20] {
+                let mut command = Command::new(&namespace.enter[0]);
+                command
+                    .args(&namespace.enter[1..])
+                    .args(["bash", "-ec"])
+                    .arg(format!(
+                        "exec 3>/dev/tcp/{GUEST_GATEWAY}/{port}
+                         exec head -c {UPLOAD} /dev/zero >&3"
+                    ))
+                    .stdin(Stdio::null());
+                let _guest = spawn(&mut command);
+                let (mut service, _) = listener.accept().expect("the guest's connection");
+                service.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                let mut hash = sha2::Sha256::new();
+                let mut buf = vec![0u8; read_size];
+                let mut received = 0;
+                loop {
+                    match service.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hash.update(&buf[..n]);
+                            received += n;
+                        }
+                        Err(e) => panic!(
+                            "with reads of up to {read_size} bytes, after {received} bytes no \
+                             more came for {HANG_GUARD:?} ({e}): the guest waits for a timer"
+                        ),
+                    }
+                }
+                std::hint::black_box(hash.finalize());
+                assert_eq!(received, UPLOAD, "with reads of up to {read_size} bytes");
+            }
         }
 
         /// The inode of the TCP socket of this network namespace with local address `addr`.

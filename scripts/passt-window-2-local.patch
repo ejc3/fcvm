@@ -1,0 +1,67 @@
+From fbd42d4cfd13d754697fec4e9fbd1909eef28aee Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:12:47 +0000
+Subject: [PATCH] tcp: Use the send buffer space as window for local
+ connections
+
+For connections to local or low-RTT destinations, we advertise the
+receiver's window to the guest, whatever the space in the send buffer of
+our socket. If the receiver is slower than the guest, that goes wrong in
+two ways:
+
+- the send buffer fills up while the receiver's window is open.
+  sendmsg() takes a part of the data, or none, and we drop the rest
+
+- the receiver's window shrinks to less than a segment, and we advertise
+  that. Nothing tells us that it opens again, and as our window isn't zero
+  we don't check, either
+
+In both cases the guest goes on only as its retransmission or persist
+timer expires, after 200 ms or more.
+
+Sending 64 MiB from a namespace to a loopback listener that calculates a
+SHA-256 between reads of 1 MiB took 4.4 seconds, with 14 pauses of up to
+408 ms. It takes 0.1 seconds with this change.
+
+Advertise the space in the send buffer instead, as we do for other
+destinations, without limiting it to the receiver's window: the kernel
+keeps what the receiver can't take yet and follows its window.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ tcp.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/tcp.c b/tcp.c
+index 554f7c3..8143293 100644
+--- a/tcp.c
++++ b/tcp.c
+@@ -1114,6 +1114,13 @@ static uint32_t tcp_wnd_from_sndbuf(int s, struct tcp_tap_conn *conn,
+ 	    tinfo->tcpi_last_data_sent < rtt_ms_ceiling * 10)
+ 		limit = 0;
+ 
++	/* With a local or low-RTT destination, let the send buffer absorb what
++	 * the receiver doesn't take yet: we aren't notified as its window opens
++	 * again, and the guest would only find out as its own timer expires.
++	 */
++	if ((conn->flags & LOCAL) || tcp_rtt_dst_low(conn))
++		return limit;
++
+ 	return MIN(tinfo->tcpi_snd_wnd, limit);
+ }
+ 
+@@ -1226,10 +1233,7 @@ int tcp_update_seqack_wnd(const struct ctx *c, struct tcp_tap_conn *conn,
+ 		}
+ 	}
+ 
+-	if ((conn->flags & LOCAL) || tcp_rtt_dst_low(conn))
+-		new_wnd_to_tap = tinfo->tcpi_snd_wnd;
+-	else
+-		new_wnd_to_tap = tcp_wnd_from_sndbuf(s, conn, tinfo);
++	new_wnd_to_tap = tcp_wnd_from_sndbuf(s, conn, tinfo);
+ 
+ 	new_wnd_to_tap = MIN(new_wnd_to_tap, MAX_WINDOW);
+ 	if (!(conn->events & ESTABLISHED))
+-- 
+2.43.0
+
