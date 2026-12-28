@@ -7,18 +7,48 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 
-/// Answers range requests for the files in `dir`, and wrong bytes from `wrong_from` on.
+/// Answers range requests for the files in `dir`.
 struct Store {
     dir: PathBuf,
-    wrong_from: AtomicU64,
-    /// Whether the answer about the last bytes waits.
-    hold_last: AtomicBool,
+    /// Where the data has a chunk that no VM reads before it is told to ([`unread_chunk`]).
+    unread: u64,
+    /// Whether every answer about the data has wrong bytes, or only the one about `unread`.
+    wrong: AtomicBool,
+    unread_wrong: AtomicBool,
+    /// Whether the answer about `unread` waits.
+    hold_unread: AtomicBool,
+}
+
+/// Where the data of the pack in `dir` has a chunk with nothing but bytes of the test's own
+/// file, `/var/big`, which are digits and ends of lines. A VM needs any other chunk of its disk
+/// at a moment of its own: the last one has the bitmaps of ext4's last block groups, and a
+/// guest that looked there for a free block during its restore waited for the bytes that this
+/// test held until the VM was healthy.
+fn unread_chunk(dir: &Path) -> Result<u64> {
+    let manifest = std::fs::read(dir.join("manifest"))?;
+    let len = manifest.get(8..16).context("no length")?.try_into()?;
+    let header = manifest.get(16..16 + u64::from_le_bytes(len) as usize);
+    let header: serde_json::Value = serde_json::from_slice(header.context("cut short")?)?;
+    let data = std::fs::File::open(dir.join("data"))?;
+    for chunk in header["chunks"].as_array().context("no chunks")? {
+        if chunk["disk"].is_null() {
+            continue;
+        }
+        let at = chunk["at"].as_u64().context("no offset")?;
+        let mut bytes = vec![0; chunk["len"].as_u64().context("no length")? as usize];
+        data.read_exact_at(&mut bytes, at)?;
+        let of_the_file = |byte: &u8| byte.is_ascii_digit() || *byte == b'\n';
+        if bytes.len() >= 4 << 20 && bytes.iter().all(of_the_file) {
+            return Ok(at);
+        }
+    }
+    anyhow::bail!("no chunk of a disk has bytes of /var/big alone")
 }
 
 impl Store {
@@ -61,13 +91,14 @@ impl Store {
             let file = std::fs::File::open(self.dir.join(&target))?;
             let status = if range.is_some() { "206" } else { "200" };
             let (first, last) = range.unwrap_or((0, file.metadata()?.len() - 1));
-            let is_last = target == "data" && last + 1 == file.metadata()?.len();
-            while is_last && self.hold_last.load(SeqCst) {
+            let is_unread = target == "data" && first == self.unread;
+            while is_unread && self.hold_unread.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let mut body = vec![0; (last + 1 - first) as usize];
             file.read_exact_at(&mut body, first)?;
-            if target == "data" && last >= self.wrong_from.load(SeqCst) {
+            let wrong = self.wrong.load(SeqCst) || is_unread && self.unread_wrong.load(SeqCst);
+            if target == "data" && wrong {
                 body[0] ^= 1;
             }
             let length = body.len();
@@ -93,7 +124,7 @@ fn text(path: &Path) -> &str {
 
 /// The VM has the bytes it had when the snapshot was taken, no matter that nothing of the
 /// snapshot was on this host. When the store sends other bytes than the manifest says, the VM
-/// is ended and the reason given, also when only the end of a disk is missing. None of them
+/// is ended and the reason given, also when only a part of a disk is missing. None of them
 /// leaves the snapshot behind, and what a killed one leaves is in nobody's way.
 #[tokio::test]
 async fn test_a_vm_starts_from_a_store() -> Result<()> {
@@ -106,7 +137,7 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     let (_child, pid) = common::spawn_fcvm_with_logs(&args, &baseline).await?;
     common::poll_health_by_pid(pid, 180).await?;
     // On the disk too: `sync` puts it there, and dropping the cache makes the VM read it again.
-    let fill = "head -c 100000000 /dev/urandom > /dev/shm/big && cp /dev/shm/big /var/big && \
+    let fill = "seq 20000000 | head -c 100000000 > /dev/shm/big && cp /dev/shm/big /var/big && \
                 sync && echo 1 > /proc/sys/vm/drop_caches && sha256sum < /dev/shm/big";
     let sums = "sha256sum < /dev/shm/big && sha256sum < /var/big";
     let before = common::exec_in_vm(pid, &[fill]).await?;
@@ -120,9 +151,11 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     common::delete_snapshot(&snapshot).await?;
 
     let store = Arc::new(Store {
-        dir: packed.clone(),
-        wrong_from: AtomicU64::new(u64::MAX),
-        hold_last: AtomicBool::new(false),
+        unread: unread_chunk(&packed)?,
+        dir: packed,
+        wrong: AtomicBool::new(true),
+        unread_wrong: AtomicBool::new(false),
+        hold_unread: AtomicBool::new(false),
     });
     let port = store.start()?;
     let urls = work.path().join("urls.json");
@@ -131,8 +164,6 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     std::fs::write(&urls, list.to_string())?;
     let run = ["snapshot", "run", "--from", text(&urls), "--name", &clone];
 
-    // The last chunk is a disk's, and the first one the memory's.
-    store.wrong_from.store(0, SeqCst);
     let out = tokio::time::timeout(Duration::from_secs(120), fcvm(&run))
         .await
         .context("snapshot run went on with wrong bytes")??;
@@ -141,34 +172,42 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     assert!(said.contains("another SHA-256"), "{said}");
     assert!(!said.contains("signature="), "the URL was shown: {said}");
 
-    // Only the last chunk, once the VM runs.
-    let end = std::fs::metadata(packed.join("data"))?.len();
-    store.wrong_from.store(end - 1, SeqCst);
-    store.hold_last.store(true, SeqCst);
+    // Only one chunk of the disk, once the VM runs.
+    store.wrong.store(false, SeqCst);
+    store.unread_wrong.store(true, SeqCst);
+    store.hold_unread.store(true, SeqCst);
     let log = work.path().join("late.log");
     let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
     command.args(run).stderr(std::fs::File::create(&log)?);
     common::set_test_pdeathsig(&mut command);
     let mut late = command.spawn()?;
-    common::poll_health_by_pid(late.id().context("it ended")?, 180).await?;
-    store.hold_last.store(false, SeqCst);
+    let pid = late.id().context("it ended")?;
+    if let Err(error) = common::poll_health_by_pid(pid, 180).await {
+        anyhow::bail!("{error:#}: {}", std::fs::read_to_string(&log)?);
+    }
+    // A VM may read all of ext4's own blocks whenever it likes, and not wait for what is held.
+    let metadata = ["echo 1 > /proc/sys/vm/drop_caches && dumpe2fs /dev/vda 2>&1 | tail -n 1"];
+    let read = common::exec_in_vm(pid, &metadata);
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.context("the VM waits for the chunk that is held")??;
+    store.hold_unread.store(false, SeqCst);
     let status = tokio::time::timeout(Duration::from_secs(120), late.wait())
         .await
-        .context("the VM went on without the end of its disk")??;
+        .context("the VM went on without a part of its disk")??;
     let said = std::fs::read_to_string(&log)?;
     assert!(!status.success(), "{said}");
     assert!(said.contains("another SHA-256"), "{said}");
-    store.wrong_from.store(u64::MAX, SeqCst);
+    store.unread_wrong.store(false, SeqCst);
 
     // Killed while it fetches: the next one has the same snapshot to install.
-    store.hold_last.store(true, SeqCst);
+    store.hold_unread.store(true, SeqCst);
     let (mut child, pid) = common::spawn_fcvm_with_logs(&run, &clone).await?;
     common::poll_health_by_pid(pid, 180).await?;
     child.kill().await?;
-    store.hold_last.store(false, SeqCst);
+    store.hold_unread.store(false, SeqCst);
 
     // A hold is for several VMs, so it says where the memory is once each can have the disk.
-    store.hold_last.store(true, SeqCst);
+    store.hold_unread.store(true, SeqCst);
     let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
     command.args(["snapshot", "hold", "--from", text(&urls)]);
     command.stdout(std::process::Stdio::piped());
@@ -178,7 +217,7 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
     let mut said = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(said));
     let early = tokio::time::timeout(Duration::from_secs(3), said.next_line()).await;
     assert!(early.is_err(), "a hold without its disk said {early:?}");
-    store.hold_last.store(false, SeqCst);
+    store.hold_unread.store(false, SeqCst);
     let line = tokio::time::timeout(Duration::from_secs(120), said.next_line())
         .await
         .context("the hold did not say where the memory is")??
