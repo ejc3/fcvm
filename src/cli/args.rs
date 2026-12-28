@@ -3236,9 +3236,14 @@ pub enum RootlessStack {
 /// `--free-page-reporting-kib`: a block is 2^order guest pages of 4 KiB.
 fn parse_reporting_block(value: &str) -> Result<u32, String> {
     match value.parse::<u32>() {
-        Ok(kib) if kib.is_power_of_two() && (4..=2048).contains(&kib) => Ok(kib),
+        Ok(kib) if is_reporting_block_kib(kib) => Ok(kib),
         _ => Err("must be a power of two from 4 to 2048".to_string()),
     }
+}
+
+/// Whether a guest can report free pages in blocks of `kib` KiB: one 4 KiB page up to 2 MiB.
+pub(crate) fn is_reporting_block_kib(kib: u32) -> bool {
+    kib.is_power_of_two() && (4..=2048).contains(&kib)
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

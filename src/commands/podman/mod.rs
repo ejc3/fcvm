@@ -1071,6 +1071,16 @@ fn nv2_profile(kernel_profile: &Option<String>) -> bool {
 /// so that RunArgs clap never parsed (the serve API, a cold boot from a snapshot, a
 /// library caller) are checked too.
 fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
+    if let Some(kib) = args.free_page_reporting_kib {
+        anyhow::ensure!(
+            args.free_page_reporting,
+            "--free-page-reporting-kib needs --free-page-reporting"
+        );
+        anyhow::ensure!(
+            crate::cli::args::is_reporting_block_kib(kib),
+            "--free-page-reporting-kib {kib}: must be a power of two from 4 to 2048"
+        );
+    }
     if !args.free_page_reporting {
         return Ok(());
     }
@@ -6563,6 +6573,28 @@ mod tests {
             let mut plain = with(change);
             plain.free_page_reporting = false;
             validate_free_page_reporting(&plain).expect("a run without the switch");
+        }
+    }
+
+    /// The launch checks the block size itself: a library caller's `RunArgs` never went
+    /// through clap, and 0 would panic where the boot argument is made.
+    #[test]
+    fn a_reporting_block_size_clap_never_parsed_is_checked() {
+        let with = |reporting: bool, kib: u32| {
+            let mut args = test_args();
+            args.balloon = Some(0);
+            args.free_page_reporting = reporting;
+            args.free_page_reporting_kib = Some(kib);
+            validate_free_page_reporting(&args)
+        };
+        for kib in [4, 16, 2048] {
+            with(true, kib).expect("a block size the guest can have");
+        }
+        for (reporting, kib) in [(true, 0), (true, 2), (true, 12), (true, 4096), (false, 16)] {
+            let error = with(reporting, kib)
+                .expect_err(&format!("{kib} KiB was accepted (reporting: {reporting})"))
+                .to_string();
+            assert!(error.contains("--free-page-reporting-kib"), "{error}");
         }
     }
 
