@@ -15,7 +15,7 @@ wake-up can be lost, not only those two.
 ## The models in this directory
 
 One Lake package, one `lake build`, one CI job. Each model is a library of its own with its own
-search executable and documents. `check-imports.sh` runs before the build (in `make verify` and
+documents, and all but the pool's with a search executable. `check-imports.sh` runs before the build (in `make verify` and
 in CI) and fails if a file of any model is not imported by that model's `Axioms.lean`, whose
 sweep looks at everything the modules it imports declare.
 
@@ -24,6 +24,7 @@ sweep looks at everything the modules it imports declare.
 | The guest vCPU wake-up path | `WakeVerify`, `Wake` | `lake exe breaks` | this file, `BREAKS.md`, `REPAIRS.md` |
 | The snapshot and restore network boundary in fc-agent | `GateVerify`, `Gate` | `lake exe gate-breaks` | [`GateVerify/README.md`](GateVerify/README.md), [`GateVerify/BREAKS.md`](GateVerify/BREAKS.md), [`GateVerify/REPAIRS.md`](GateVerify/REPAIRS.md) |
 | A vCPU's timer and interrupt state across a snapshot and a restore on arm64 (the vGIC, the timer, Cloud Hypervisor and the Firecracker fork) | `ResumeVerify`, `Resume` | `lake exe resume-breaks` | [`ResumeVerify/README.md`](ResumeVerify/README.md), [`ResumeVerify/BREAKS.md`](ResumeVerify/BREAKS.md), [`ResumeVerify/REPAIRS.md`](ResumeVerify/REPAIRS.md) |
+| The bookkeeping of the `fcvm netpool serve` pool (which namespace is free, lent or being reset) | `PoolVerify`, `Pool` | none: proofs, and a comparison with the Rust `Table` | [`PoolVerify/README.md`](PoolVerify/README.md) |
 
 The rest of this file is about the first.
 
@@ -107,7 +108,7 @@ ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 make verify
 ```
 
 Lean's core only: no Mathlib, no other package. On a shared arm64 dev box, a cold `lake build` of
-the three models under slean took 1 min 5 s (3 min 34 s of CPU). The other costs are from a shared arm64 dev box
+the three models other than the pool's under slean took 1 min 5 s (3 min 34 s of CPU). The other costs are from a shared arm64 dev box
 (Neoverse) with the toolchain installed, one run each: they say what to expect, and are not
 benchmarks, they were taken with the official Lean, and the `lake build` and `make verify` figures
 predate the resume model. All of

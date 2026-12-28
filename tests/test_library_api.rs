@@ -41,6 +41,7 @@ fn test_run_args(name: &str) -> RunArgs {
         health_check: None,
         startup_snapshot: false,
         privileged: false,
+        ready_exec: false,
         interactive: false,
         tty: false,
         strace_agent: false,

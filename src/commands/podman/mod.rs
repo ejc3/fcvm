@@ -2739,6 +2739,7 @@ async fn prepare_vm_for_lifecycle(
                         .with_loopback_ip(loopback_ip)
                         .with_dns_server(args.dns.clone())
                         .with_host_loopback_ports(args.host_loopback_ports.clone())
+                        .with_host_metadata(args.allow_host_metadata)
                         .with_publish_limit_per_source(
                             args.publish_limit_per_source.map(|n| n as usize),
                         );
@@ -5231,6 +5232,7 @@ mod tests {
             on_restore: None,
             guest_thp: None,
             privileged: false,
+            ready_exec: false,
             interactive: false,
             tty: false,
             strace_agent: false,

@@ -825,6 +825,12 @@ mod tests {
              exec` of a plain container command",
         ),
         (
+            "fc-agent/src/ready.rs",
+            1,
+            "not podman: crun's own flag of that name, its state directory, in the `crun \
+             exec` that waits for a command",
+        ),
+        (
             "fc-agent/src/snapshot_network.rs",
             3,
             "not podman: crun's own flag of that name, its state directory, in the restore \

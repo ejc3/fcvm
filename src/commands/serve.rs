@@ -10,13 +10,12 @@
 //! Each sandbox is one `fcvm podman run` child process, so a sandbox starts the way the
 //! CLI starts a VM: it restores from the snapshot cache when the snapshot exists, and
 //! boots cold and creates it otherwise. `--no-snapshot` passes `--no-snapshot` to every
-//! child. A create returns once the child's state file says Healthy (the container is
-//! running), which one shared poller of the state directory observes for every
-//! pending create (`ReadyWatch`).
+//! child. A create returns once the child says its VM is healthy (the container is running),
+//! over a pipe of its own (`crate::ready_notice`).
 
 use crate::cli::ServeArgs;
 use crate::commands::exec::{run_exec_in_vm_captured, ExecOutput};
-use crate::state::{owner_is_live, HealthStatus, StateManager, VmState};
+use crate::state::{HealthStatus, StateManager, VmState};
 use anyhow::{Context, Result};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -30,16 +29,13 @@ use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify, RwLock};
+use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
 // ============================================================================
 // Server state
 // ============================================================================
-
-/// How often `ReadyWatch` reads the state directory while a create is pending.
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long a destroy waits for the child to finish its teardown after SIGTERM before
 /// it sends SIGKILL.
@@ -63,7 +59,6 @@ struct AppState {
     /// The name of the server's own namespace pool. Without one, a sandbox looks for the
     /// user's shared pool, as any clone does.
     pool: Option<String>,
-    ready: Arc<ReadyWatch>,
 }
 
 type SharedState = Arc<AppState>;
@@ -71,7 +66,8 @@ type SharedState = Arc<AppState>;
 /// An `fcvm podman run` child process. Dropping it while the child is unreaped stops it
 /// (SIGTERM, then SIGKILL after `STOP_GRACE`) on a task of its own, so a create abandoned by
 /// its client, or a sandbox the server never stopped, does not leave a VM behind. If this
-/// process dies, the kernel SIGKILLs the child (`die_with_parent`).
+/// process dies, the kernel SIGKILLs the child (`sandbox_command`). The child's own children
+/// (VMM, namespace holder, pasta) carry their own parent-death signals, so the VM goes with it.
 struct ChildGuard {
     child: Option<tokio::process::Child>,
 }
@@ -79,12 +75,6 @@ struct ChildGuard {
 impl ChildGuard {
     fn new(child: tokio::process::Child) -> Self {
         Self { child: Some(child) }
-    }
-
-    fn pid(&self) -> Option<u32> {
-        // `id` is None once tokio has reaped the child, so the PID cannot be recycled
-        // while this returns Some.
-        self.child.as_ref().and_then(|c| c.id())
     }
 
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
@@ -169,113 +159,6 @@ impl SandboxProcess {
 
     async fn stop(&mut self) -> Result<std::process::ExitStatus> {
         self.child.stop().await
-    }
-}
-
-/// Arm `command` so the kernel SIGKILLs the child when this process dies. SIGKILL, because
-/// nothing is left to escalate after this process is gone, and a SIGTERM that lands before a
-/// cache hit's restore installs its own handlers is not acted on. The child's own children
-/// (VMM, namespace holder, pasta) carry their own parent-death signals, so the VM goes with
-/// it. tokio spawns from a runtime worker thread, which lives as long as the runtime, so the
-/// signal is not sent early by a thread exiting.
-fn die_with_parent(command: &mut tokio::process::Command) {
-    signal_with_parent(command, libc::SIGKILL);
-}
-
-/// Have the child of `command` get `signal` when this process dies.
-fn signal_with_parent(command: &mut tokio::process::Command, signal: libc::c_int) {
-    let parent = std::process::id() as libc::pid_t;
-    // SAFETY: the hook runs in the forked child before exec and makes two
-    // async-signal-safe calls; `parent` was captured before the fork.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // The parent died between the fork and the prctl: no signal is coming.
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Waits for sandbox children to become healthy. One task reads the state directory every
-/// `READY_POLL_INTERVAL` while any create is pending, and hands each pending create the
-/// first state its child wrote that is Healthy or Stopped. A poller per create would read
-/// every state file once per create per interval.
-struct ReadyWatch {
-    state_dir: PathBuf,
-    waiters: std::sync::Mutex<HashMap<u32, oneshot::Sender<VmState>>>,
-    wake: Notify,
-}
-
-/// Removes its waiter when the create that registered it finishes or is dropped.
-struct ReadyRegistration<'a> {
-    watch: &'a ReadyWatch,
-    pid: u32,
-}
-
-impl Drop for ReadyRegistration<'_> {
-    fn drop(&mut self) {
-        self.watch.waiters.lock().unwrap().remove(&self.pid);
-    }
-}
-
-impl ReadyWatch {
-    fn new(state_dir: PathBuf) -> Self {
-        Self {
-            state_dir,
-            waiters: std::sync::Mutex::new(HashMap::new()),
-            wake: Notify::new(),
-        }
-    }
-
-    fn register(&self, pid: u32) -> (ReadyRegistration<'_>, oneshot::Receiver<VmState>) {
-        let (tx, rx) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(pid, tx);
-        // notify_one stores a permit when the poller is not waiting, so a registration
-        // that lands between its emptiness check and its wait is not missed.
-        self.wake.notify_one();
-        (ReadyRegistration { watch: self, pid }, rx)
-    }
-
-    /// Deliver every waiter whose child has written a Healthy or Stopped state.
-    fn deliver(&self, states: Vec<VmState>) {
-        let mut waiters = self.waiters.lock().unwrap();
-        for vm in states {
-            let Some(pid) = vm.pid else { continue };
-            if !matches!(
-                vm.health_status,
-                HealthStatus::Healthy | HealthStatus::Stopped
-            ) {
-                continue;
-            }
-            // A stale state file can carry a recycled PID; only the process that wrote
-            // it counts.
-            if !waiters.contains_key(&pid) || !owner_is_live(&vm) {
-                continue;
-            }
-            if let Some(tx) = waiters.remove(&pid) {
-                let _ = tx.send(vm);
-            }
-        }
-    }
-
-    async fn run(self: Arc<Self>) {
-        let manager = StateManager::new(self.state_dir.clone());
-        loop {
-            if self.waiters.lock().unwrap().is_empty() {
-                self.wake.notified().await;
-                continue;
-            }
-            match manager.list_vms().await {
-                Ok(states) => self.deliver(states),
-                Err(e) => warn!(error = %e, "reading the state directory for pending sandboxes"),
-            }
-            tokio::time::sleep(READY_POLL_INTERVAL).await;
-        }
     }
 }
 
@@ -533,6 +416,8 @@ fn podman_run_args(
         // Sandboxes of one image are identical by design, so a create restores the
         // container already running rather than starting it in the guest.
         "--startup-snapshot".into(),
+        // A sandbox is used by exec.
+        "--ready-exec".into(),
     ];
     if no_snapshot {
         args.push("--no-snapshot".into());
@@ -549,6 +434,36 @@ fn podman_run_args(
     args.push("sh -c 'while :; do sleep 3600; done'".into());
     args.push(image.into());
     args
+}
+
+/// The `fcvm podman run` of one sandbox. It has no `pre_exec` hook, so std starts it with
+/// `posix_spawn`: a fork copies this server's page tables under a lock, and the forks of a
+/// burst of creates ran one after another. The child arms its parent-death signal itself.
+/// SIGKILL, because nothing is left to escalate after this process is gone, and a SIGTERM
+/// that lands before a cache hit's restore installs its own handlers is not acted on. tokio
+/// spawns from a runtime worker thread, which lives as long as the runtime, so the signal is
+/// not sent early by a thread exiting.
+fn sandbox_command(
+    fcvm_bin: &std::path::Path,
+    pool: Option<&str>,
+    args: &[String],
+    ready_notice: std::process::Stdio,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(fcvm_bin);
+    if let Some(pool) = pool {
+        command.env(crate::netpool::proto::NAME_ENV, pool);
+    }
+    command
+        .args(args)
+        .env(
+            crate::utils::EXIT_WITH_PARENT_ENV,
+            crate::utils::kill_with_parent(),
+        )
+        .env(crate::ready_notice::NOTICE_ENV, "1")
+        .stdin(ready_notice)
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    command
 }
 
 async fn create_sandbox(
@@ -593,19 +508,16 @@ async fn create_sandbox(
 
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
-    let mut command = tokio::process::Command::new(&state.fcvm_bin);
-    if let Some(pool) = &state.pool {
-        command.env(crate::netpool::proto::NAME_ENV, pool);
-    }
-    command
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    die_with_parent(&mut command);
-    let mut child = match command.spawn() {
-        Ok(child) => ChildGuard::new(child),
+    let started = crate::ready_notice::channel().and_then(|(notice, stdin)| {
+        let child = sandbox_command(&state.fcvm_bin, state.pool.as_deref(), &args, stdin)
+            .spawn()
+            .context("starting fcvm podman run")?;
+        Ok((ChildGuard::new(child), notice))
+    });
+    let (mut child, notice) = match started {
+        Ok(started) => started,
         Err(e) => {
+            let e = format!("{e:#}");
             error!(error = %e, "Failed to start fcvm podman run");
             return gateway_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -613,18 +525,23 @@ async fn create_sandbox(
             );
         }
     };
-    let Some(pid) = child.pid() else {
-        return gateway_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to create sandbox: the child exited before it could be watched",
-        );
-    };
 
-    // If this future is dropped (the client went away), the registration and the
-    // child guard drop with it: the waiter is removed and the child gets SIGTERM.
-    let (_registration, ready_rx) = state.ready.register(pid);
+    // A child that goes without a notice has exited, or is about to: its status says more.
+    let ready = async {
+        match notice.received().await {
+            Ok(Some(vm)) => vm,
+            Ok(None) => std::future::pending().await,
+            Err(e) => {
+                warn!(name = %name, error = %format!("{e:#}"), "waiting for the sandbox");
+                std::future::pending().await
+            }
+        }
+    };
+    // If this future is dropped (the client went away), the child guard drops with it and
+    // the child gets SIGTERM. `biased`: a child that reported and then exited has reported.
     let vm = tokio::select! {
-        vm = ready_rx => vm.ok(),
+        biased;
+        vm = ready => Some(vm),
         status = child.wait() => {
             let detail = match status {
                 Ok(status) => format!("fcvm podman run exited before the sandbox was ready: {}", status),
@@ -1664,11 +1581,14 @@ impl NetworkPool {
         let mut command = crate::netpool::command(fcvm_bin, size);
         command
             .args(["--stop-budget-secs", &POOL_STOP_SECS.to_string()])
-            .env(crate::netpool::proto::NAME_ENV, pool_name(port));
+            .env(crate::netpool::proto::NAME_ENV, pool_name(port))
+            .env(
+                crate::utils::EXIT_WITH_PARENT_ENV,
+                std::process::id().to_string(),
+            );
         // Not in this process's group: Ctrl-C reaches the sandboxes first, and a pool that
         // ended before them would end them with an error.
         command.process_group(0);
-        signal_with_parent(&mut command, libc::SIGTERM);
         Ok(Self(
             command.spawn().context("starting fcvm netpool serve")?,
         ))
@@ -1709,9 +1629,6 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             .inspect_err(|e| warn!(error = %format!("{e:#}"), "sandboxes build their own networks"))
             .ok()
     });
-    let ready_watch = Arc::new(ReadyWatch::new(crate::paths::state_dir()));
-    tokio::spawn(ready_watch.clone().run());
-
     let state = Arc::new(AppState {
         sandboxes: RwLock::new(HashMap::new()),
         port: bound.port(),
@@ -1719,7 +1636,6 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         no_snapshot: args.no_snapshot,
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
-        ready: ready_watch,
     });
 
     // Spawn idle timeout reaper
@@ -1840,6 +1756,32 @@ mod tests {
         assert_eq!((size.slots, size.ready), (9000, 9000));
     }
 
+    /// With a `pre_exec` hook std forks the server for every create instead of using
+    /// `posix_spawn`.
+    #[test]
+    fn a_sandbox_is_started_without_copying_the_server() {
+        let source = include_str!("serve.rs");
+        let hook = concat!(".pre_", "exec(");
+        assert!(!source.contains(hook), "a hook makes std fork");
+        let command = sandbox_command(
+            std::path::Path::new("/bin/true"),
+            Some("s1"),
+            &["podman".to_string()],
+            std::process::Stdio::null(),
+        );
+        let env: HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            env[crate::utils::EXIT_WITH_PARENT_ENV],
+            format!("{}:kill", std::process::id())
+        );
+        assert_eq!(env[crate::ready_notice::NOTICE_ENV], "1");
+        assert_eq!(env[crate::netpool::proto::NAME_ENV], "s1");
+    }
+
     /// The create handler waits on the state's timeout, not a constant.
     /// The runtime directory of a container run is the deepest fcvm makes by itself, and the
     /// largest pool of the server on any port still binds its sockets there.
@@ -1876,6 +1818,7 @@ mod tests {
             panic!("not podman run: {args:?}");
         };
         assert!(run.startup_snapshot, "{args:?}");
+        assert!(run.ready_exec, "{args:?}");
         assert!(run.health_check.is_none(), "{args:?}");
     }
 

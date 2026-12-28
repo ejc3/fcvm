@@ -2029,6 +2029,12 @@ pub struct RunArgs {
     #[arg(long)]
     pub privileged: bool,
 
+    /// Keep a `crun exec` waiting in the container for the next command, so that a plain
+    /// `fcvm exec` in it does not pay for starting one. For a root container. The waiting
+    /// process is in the container, and in the VM's snapshots. `fcvm serve` passes it.
+    #[arg(long, env = "FCVM_READY_EXEC")]
+    pub ready_exec: bool,
+
     /// Keep STDIN open even if not attached
     #[arg(short, long)]
     pub interactive: bool,
@@ -3212,8 +3218,8 @@ pub enum RootlessStack {
     /// the host.
     #[default]
     Pasta,
-    /// No pasta. Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta;
-    /// every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
+    /// No pasta. fcvm relays guest TCP from listeners in the VM's namespace (over vsock to
+    /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
 }
