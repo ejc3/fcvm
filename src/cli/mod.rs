@@ -48,6 +48,12 @@ pub const SNAPSHOT_CREATE_WORKERS: usize = 2;
 /// reads through a volume were 3% slower than with 192, with 32 they were not.
 pub const MAX_WORKERS: usize = 32;
 
+/// Worker threads for a `podman run` that shares no host directory with its VM. It serves no
+/// files, so its workers only wait, relay the guest's connections and start the VMM. `fcvm
+/// serve` starts one such process per sandbox: with [`MAX_WORKERS`] a hundred sandboxes started
+/// 3,200 threads.
+pub const RUN_WITHOUT_VOLUMES_WORKERS: usize = 4;
+
 /// The most worker threads for `snapshot serve`. Its workers copy the pages its clones fault
 /// on, so more of them serve more clones at the same moment. One serve has all the clones of
 /// a snapshot, so a host runs few of them.
@@ -83,6 +89,9 @@ fn runtime_workers(cmd: &Commands, env: Option<&str>, cpus: usize) -> usize {
         Commands::Snapshot(SnapshotArgs {
             cmd: SnapshotCommands::Serve(_),
         }) => cpus.min(MAX_SERVE_WORKERS),
+        Commands::Podman(podman) if matches!(&podman.cmd, PodmanCommands::Run(run) if run.map.is_empty()) => {
+            cpus.min(RUN_WITHOUT_VOLUMES_WORKERS)
+        }
         _ => cpus.min(MAX_WORKERS),
     }
 }
@@ -214,6 +223,17 @@ mod runtime_workers_tests {
             MAX_SERVE_WORKERS
         );
         let run = ["fcvm", "podman", "run", "--name", "n", "nginx:alpine"];
+        assert_eq!(workers(&run, None), RUN_WITHOUT_VOLUMES_WORKERS);
+        let run = [
+            "fcvm",
+            "podman",
+            "run",
+            "--name",
+            "n",
+            "--map",
+            "/a:/a",
+            "nginx:alpine",
+        ];
         for args in [&run[..], &["fcvm", "setup"], &["fcvm", "snapshot", "ls"]] {
             assert_eq!(workers(args, None), MAX_WORKERS, "{args:?}");
         }

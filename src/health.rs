@@ -222,7 +222,10 @@ pub fn spawn_health_monitor_full(
                     .update_health_status(&vm_id, health_status, exit_code)
                     .await
                 {
-                    Ok(_) => persisted = true,
+                    Ok(_) => {
+                        persisted = true;
+                        notify_parent(&state_manager, &vm_id, health_status).await;
+                    }
                     Err(e) => {
                         warn!(target: "health-monitor", error = %e, "persisting health status failed");
                     }
@@ -289,6 +292,23 @@ pub fn spawn_health_monitor_full(
             }
         }
     })
+}
+
+/// Tell the process that started this one, if it asked, once the VM is healthy or its container
+/// has stopped (`crate::ready_notice`). Called after the state file says so, so whoever hears it
+/// finds the same there.
+async fn notify_parent(state_manager: &StateManager, vm_id: &str, status: HealthStatus) {
+    if !matches!(status, HealthStatus::Healthy | HealthStatus::Stopped)
+        || !crate::ready_notice::is_wanted()
+    {
+        return;
+    }
+    match state_manager.load_state(vm_id).await {
+        Ok(state) => crate::ready_notice::send(&state),
+        Err(e) => {
+            warn!(target: "health-monitor", error = %e, "reading the state for the ready notice")
+        }
+    }
 }
 
 /// Same as `spawn_health_monitor` but with an explicit state directory.

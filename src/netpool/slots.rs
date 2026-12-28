@@ -12,6 +12,8 @@ pub type LeaseId = u64;
 /// Where one namespace is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    /// Nothing is built: the pool has as many namespaces as it keeps free.
+    Idle,
     /// Being built: the first build, or the replacement of a destroyed namespace.
     Building,
     /// Built or reset, verified, and free.
@@ -26,6 +28,7 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counts {
+    pub idle: usize,
     pub building: usize,
     pub ready: usize,
     pub leased: usize,
@@ -35,7 +38,12 @@ pub struct Counts {
 
 impl Counts {
     pub fn total(&self) -> usize {
-        self.building + self.ready + self.leased + self.resetting + self.destroying
+        self.idle + self.building + self.ready + self.leased + self.resetting + self.destroying
+    }
+
+    /// Namespaces that are free or about to be.
+    fn supply(&self) -> usize {
+        self.building + self.ready + self.resetting
     }
 }
 
@@ -81,22 +89,47 @@ pub struct Table {
     next_lease: LeaseId,
     /// Claims waiting for a namespace.
     waiting: usize,
+    /// Namespaces to keep free ([`Self::start_build`]).
+    keep: usize,
 }
 
 impl Table {
-    /// `slots` namespaces, all being built.
-    pub fn new(slots: usize) -> Self {
+    /// `slots` namespaces, none of them built, of which `keep` are to be free at any time.
+    pub fn new(slots: usize, keep: usize) -> Self {
         Self {
             slots: (0..slots)
                 .map(|_| Slot {
-                    state: State::Building,
+                    state: State::Idle,
                     generation: 0,
                 })
                 .collect(),
             ready: VecDeque::new(),
             next_lease: 1,
             waiting: 0,
+            keep,
         }
+    }
+
+    /// Start building `slot` if fewer namespaces than the table keeps are free or on their
+    /// way. With `keep` the number of slots that is always so.
+    pub fn start_build(&mut self, slot: SlotId) -> bool {
+        self.state(slot) == State::Idle
+            && self.wants_a_build()
+            && self
+                .step(slot, "built", |s| s == State::Idle, State::Building)
+                .is_ok()
+    }
+
+    /// Whether an idle slot would be built now.
+    pub fn wants_a_build(&self) -> bool {
+        self.counts().supply() < self.keep
+    }
+
+    /// Whether a namespace whose lease has ended is one too many. Twice what is kept free may
+    /// stay, so that a burst of starts and stops recycles namespaces rather than building and
+    /// destroying them.
+    pub fn has_too_many(&self) -> bool {
+        self.counts().supply() > self.keep.saturating_mul(2)
     }
 
     fn step(
@@ -177,12 +210,12 @@ impl Table {
     }
 
     /// `slot` must not be lent again: its verification failed or one of its processes died.
-    /// From any state but `Destroying`; a lease it had is over.
+    /// From any state with a namespace but `Destroying`; a lease it had is over.
     pub fn condemn(&mut self, slot: SlotId) -> Result<(), Refused> {
         self.step(
             slot,
             "condemned",
-            |s| s != State::Destroying,
+            |s| !matches!(s, State::Destroying | State::Idle),
             State::Destroying,
         )?;
         self.ready.retain(|ready| *ready != slot);
@@ -200,14 +233,9 @@ impl Table {
         ready.len()
     }
 
-    /// The processes of `slot` are gone; its replacement is being built.
+    /// The processes of `slot` are gone; it can be built again.
     pub fn destroyed(&mut self, slot: SlotId) -> Result<(), Refused> {
-        self.step(
-            slot,
-            "destroyed",
-            |s| s == State::Destroying,
-            State::Building,
-        )
+        self.step(slot, "destroyed", |s| s == State::Destroying, State::Idle)
     }
 
     pub fn state(&self, slot: SlotId) -> State {
@@ -218,6 +246,7 @@ impl Table {
         let mut counts = Counts::default();
         for slot in &self.slots {
             match slot.state {
+                State::Idle => counts.idle += 1,
                 State::Building => counts.building += 1,
                 State::Ready => counts.ready += 1,
                 State::Leased(_) => counts.leased += 1,
@@ -234,8 +263,9 @@ mod tests {
     use super::*;
 
     fn ready_table(slots: usize) -> Table {
-        let mut table = Table::new(slots);
+        let mut table = Table::new(slots, slots);
         for slot in 0..slots as SlotId {
+            assert!(table.start_build(slot));
             table.built(slot).unwrap();
         }
         table
@@ -290,6 +320,7 @@ mod tests {
         let old = table.claim().unwrap();
         table.condemn(old.slot).unwrap();
         table.destroyed(old.slot).unwrap();
+        assert!(table.start_build(old.slot));
         table.built(old.slot).unwrap();
         let current = table.claim().unwrap();
         assert_eq!(current.generation, 1, "a rebuilt namespace starts over");
@@ -309,12 +340,44 @@ mod tests {
         assert!(table.built(0).is_err());
     }
 
+    /// A table that keeps two free builds two, one more for each that is lent, and calls a
+    /// returned one too many only past twice that.
+    #[test]
+    fn as_many_as_are_kept_are_free_whatever_is_lent() {
+        let mut table = Table::new(8, 2);
+        let build_all = |table: &mut Table| {
+            let slots: Vec<_> = (0..8).filter(|slot| table.start_build(*slot)).collect();
+            slots.iter().for_each(|slot| table.built(*slot).unwrap());
+            slots.len()
+        };
+        assert_eq!(build_all(&mut table), 2);
+        let mut leases = Vec::new();
+        for _ in 0..3 {
+            leases.extend([table.claim().unwrap(), table.claim().unwrap()]);
+            assert_eq!(build_all(&mut table), 2);
+        }
+        assert_eq!((table.counts().leased, table.counts().ready), (6, 2));
+        // Every slot is taken: nothing is left to build.
+        leases.push(table.claim().unwrap());
+        assert!(table.wants_a_build());
+        assert_eq!(build_all(&mut table), 0);
+        let too_many: Vec<_> = leases[..5]
+            .iter()
+            .map(|claimed| {
+                table.released(claimed.slot, claimed.lease).unwrap();
+                table.has_too_many()
+            })
+            .collect();
+        assert_eq!(too_many, [false, false, false, true, true]);
+    }
+
     /// Every sequence of events, valid or refused, leaves each namespace in exactly one
     /// state, no namespace both free and lent, and no lease on two namespaces.
     #[test]
     fn counts_are_conserved_under_any_order_of_events() {
         const SLOTS: usize = 5;
-        let mut table = Table::new(SLOTS);
+        const KEEP: usize = 3;
+        let mut table = Table::new(SLOTS, KEEP);
         let mut leases: Vec<Option<LeaseId>> = vec![None; SLOTS];
         // A fixed-seed linear congruential generator: the run is the same every time.
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -326,7 +389,7 @@ mod tests {
         };
         for _ in 0..20_000 {
             let slot = next(SLOTS as u64) as SlotId;
-            match next(6) {
+            match next(7) {
                 0 => {
                     let _ = table.built(slot);
                 }
@@ -347,6 +410,13 @@ mod tests {
                     let _ = table.reset_done(slot);
                 }
                 4 => {
+                    let supply = table.counts().supply();
+                    assert!(
+                        !table.start_build(slot) || supply < KEEP,
+                        "built one too many"
+                    );
+                }
+                5 => {
                     if table.condemn(slot).is_ok() {
                         leases[slot as usize] = None;
                     }
@@ -374,5 +444,149 @@ mod tests {
                 assert_eq!(table.state(slot), State::Ready);
             }
         }
+    }
+
+    fn copy(table: &Table) -> Table {
+        Table {
+            slots: table
+                .slots
+                .iter()
+                .map(|slot| Slot {
+                    state: slot.state,
+                    generation: slot.generation,
+                })
+                .collect(),
+            ready: table.ready.clone(),
+            next_lease: table.next_lease,
+            waiting: table.waiting,
+            keep: table.keep,
+        }
+    }
+
+    /// A table as the Lean model writes one: its slots, its ready queue, its waiting claims.
+    fn key(table: &Table) -> String {
+        let letter = |slot: &Slot| match slot.state {
+            State::Idle => 'I',
+            State::Building => 'B',
+            State::Ready => 'R',
+            State::Leased(_) => 'L',
+            State::Resetting => 'S',
+            State::Destroying => 'D',
+        };
+        format!(
+            "{}/{}/{}",
+            table.slots.iter().map(letter).collect::<String>(),
+            table.ready.iter().map(u32::to_string).collect::<String>(),
+            table.waiting
+        )
+    }
+
+    /// Every call on `table`, in the order of `Pool.Table.calls`, each on a copy: the copy
+    /// afterwards, or `None` where the call was refused.
+    fn calls(table: &Table) -> Vec<Option<Table>> {
+        fn on(table: &Table, call: impl FnOnce(&mut Table) -> bool) -> Option<Table> {
+            let mut next = copy(table);
+            let done = call(&mut next);
+            // A refused call changes nothing.
+            if !done {
+                assert_eq!(key(&next), key(table));
+            }
+            done.then_some(next)
+        }
+        let slots = 0..table.slots.len() as SlotId;
+        let lease = |slot: SlotId| match table.state(slot) {
+            State::Leased(lease) => lease,
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        out.extend(slots.clone().map(|s| on(table, |t| t.start_build(s))));
+        out.extend(slots.clone().map(|s| on(table, |t| t.built(s).is_ok())));
+        out.push(on(table, |t| {
+            let claimed = t.claim();
+            if let Some(claimed) = claimed {
+                assert_eq!(t.state(claimed.slot), State::Leased(claimed.lease));
+                let holders = t
+                    .slots
+                    .iter()
+                    .filter(|s| s.state == State::Leased(claimed.lease));
+                assert_eq!(holders.count(), 1);
+            }
+            claimed.is_some()
+        }));
+        out.push(on(table, Table::wait));
+        out.push(on(table, |t| {
+            let waits = t.waiting() > 0;
+            if waits {
+                t.stop_waiting();
+            }
+            waits
+        }));
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.released(s, lease(s)).is_ok())),
+        );
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.released(s, table.next_lease).is_ok())),
+        );
+        out.extend(
+            slots
+                .clone()
+                .map(|s| on(table, |t| t.reset_done(s).is_ok())),
+        );
+        out.extend(slots.clone().map(|s| on(table, |t| t.condemn(s).is_ok())));
+        out.push(on(table, |t| {
+            t.condemn_ready();
+            true
+        }));
+        out.extend(slots.map(|s| on(table, |t| t.destroyed(s).is_ok())));
+        out
+    }
+
+    /// Conformance with `verify/PoolVerify`, whose theorems are about its own table: from every
+    /// state three slots reach, keeping one free and keeping two, each call does what the
+    /// model's does. `table.fnv` is the model's text of all of them, as lines and FNV-1a, which
+    /// the Lean build holds to the model.
+    #[test]
+    fn the_table_does_what_the_model_does() {
+        let mut text = String::new();
+        for keep in [1, 2] {
+            let first = Table::new(3, keep);
+            let mut seen = std::collections::HashSet::from([key(&first)]);
+            let mut todo = VecDeque::from([first]);
+            while let Some(table) = todo.pop_front() {
+                let after: Vec<String> = calls(&table)
+                    .into_iter()
+                    .map(|next| match next {
+                        Some(next) => {
+                            let after = key(&next);
+                            if seen.insert(after.clone()) {
+                                todo.push_back(next);
+                            }
+                            after
+                        }
+                        None => "-".to_string(),
+                    })
+                    .collect();
+                text += &format!(
+                    "{keep} {} {}{} {}\n",
+                    key(&table),
+                    u8::from(table.wants_a_build()),
+                    u8::from(table.has_too_many()),
+                    after.join(" ")
+                );
+            }
+        }
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            format!("{} {hash}\n", text.lines().count()),
+            include_str!("../../verify/PoolVerify/table.fnv"),
+            "slots::Table and verify/PoolVerify differ. The model's lines: in verify/, \
+             `lake env lean --run PoolVerify/Table.lean`. The table's:\n{text}"
+        );
     }
 }

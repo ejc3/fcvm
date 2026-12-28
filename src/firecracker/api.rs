@@ -303,6 +303,31 @@ impl FirecrackerClient {
         Ok(())
     }
 
+    /// Start to copy guest memory to the file of a snapshot that will be created while the VM
+    /// runs (`copy-ahead` in the build's version). The answer comes at once.
+    pub async fn start_copy_ahead(&self, snapshot_type: &str, mem_file_path: &str) -> Result<()> {
+        let params = serde_json::json!({
+            "snapshot_type": snapshot_type,
+            "mem_file_path": mem_file_path,
+        });
+        self.put("/snapshot/copy-ahead", &params).await
+    }
+
+    /// Where that copy is.
+    pub async fn copy_ahead(&self) -> Result<CopyAhead> {
+        self.get("/snapshot/copy-ahead").await
+    }
+
+    /// End that copy, if there is one. The next snapshot is as if it had never been.
+    pub async fn cancel_copy_ahead(&self) -> Result<()> {
+        let path = "/snapshot/copy-ahead";
+        let (status, reply) = self.request(Method::DELETE, path, None).await?;
+        if status != StatusCode::NO_CONTENT {
+            return Err(ApiRefusal::new(status, &reply).into());
+        }
+        Ok(())
+    }
+
     pub async fn set_vsock(&self, config: Vsock) -> Result<()> {
         self.put("/vsock", &config).await
     }
@@ -532,6 +557,31 @@ pub struct SnapshotCreate {
     /// VMM flushes them when it is not told.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_snapshot_files: Option<bool>,
+}
+
+/// The copy of guest memory ahead of a snapshot.
+#[derive(Debug, Deserialize)]
+pub struct CopyAhead {
+    pub state: CopyAheadState,
+    pub rounds: Vec<CopyAheadRound>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum CopyAheadState {
+    None,
+    Copying,
+    Ready,
+    Failed,
+}
+
+/// The guest goes on during a round, but for `pause_us` at its start.
+#[derive(Debug, Deserialize)]
+pub struct CopyAheadRound {
+    pub bytes: u64,
+    pub pause_us: u64,
+    pub copy_us: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
