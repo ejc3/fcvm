@@ -1457,6 +1457,19 @@ async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
     let udp = format!(
         "exec 3<>/dev/udp/10.0.2.2/{port}; printf hello >&3; timeout 5 head -c 11 <&3; echo"
     );
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let tcp_echo = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp.accept().await {
+            let _ = stream.write_all(b"from-host\n").await;
+        }
+    });
+    // The second word is whether the guest redirects no TCP, which says the namespace's
+    // listeners are what carried it.
+    let tcp_ask = format!(
+        "exec 3<>/dev/tcp/10.0.2.2/{tcp_port}; head -n 1 <&3; \
+         /usr/sbin/iptables -w -t nat -C FCVM-GATEWAY -p tcp -j ACCEPT && echo direct"
+    );
     let tun = ["--rootless-stack", "tun", NO_PORTS[0], NO_PORTS[1]];
     for (name, generation) in [("tun-first", 1), ("tun-second", 2)] {
         let (mut clone, pid) = fixture.clone(name, &tun, &[]).await;
@@ -1475,6 +1488,12 @@ async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
             }),
             "a TUN pool ran pasta"
         );
+        let said = fixture.exec(pid, &["/usr/bin/bash", "-c", &tcp_ask]).await;
+        assert_eq!(
+            said.as_deref().map(str::trim),
+            Ok("from-host\ndirect"),
+            "TCP from {name} to 10.0.2.2:{tcp_port}"
+        );
         assert!(holds_a_tun(pid), "{name} runs no forwarder over the TUN");
         assert!(!holds_a_tun(fixture.pool.pid), "the pool holds a TUN");
         common::kill_process(pid).await;
@@ -1485,6 +1504,7 @@ async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
             .await;
     }
     echo.abort();
+    tcp_echo.abort();
     fixture.pool.stop().await;
 }
 

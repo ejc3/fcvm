@@ -57,6 +57,7 @@ async fn test_state_persistence() {
                 namespace_name: None,
                 guest_mtu: None,
                 gateway_through_egress_proxy: None,
+                guest_tcp_direct: Default::default(),
             },
             volumes: vec![],
             extra_disks: vec![],

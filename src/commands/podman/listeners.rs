@@ -462,6 +462,9 @@ pub(crate) async fn run_status_listener(
 pub(crate) fn spawn_bootplan_listener(
     socket_path: &str,
     plan: &serde_json::Value,
+    // For a restore document: `NetworkConfig::guest_tcp_direct`, read at each connection,
+    // which comes after the restore's network has decided it.
+    guest_tcp_direct: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     use tokio::net::UnixListener;
 
@@ -484,6 +487,7 @@ pub(crate) fn spawn_bootplan_listener(
     Ok(tokio::spawn(serve_bootplan(
         listener,
         plan,
+        guest_tcp_direct,
         crate::utils::host_clock_now,
     )))
 }
@@ -497,6 +501,7 @@ pub(crate) fn spawn_bootplan_listener(
 async fn serve_bootplan(
     listener: tokio::net::UnixListener,
     mut plan: serde_json::Map<String, serde_json::Value>,
+    guest_tcp_direct: Option<Arc<std::sync::atomic::AtomicBool>>,
     now: impl Fn() -> std::time::Duration,
 ) {
     use tokio::io::AsyncWriteExt;
@@ -505,6 +510,12 @@ async fn serve_bootplan(
             Ok((mut stream, _)) => {
                 for (key, value) in crate::utils::host_clock_fields(now()) {
                     plan.insert(key.to_string(), serde_json::Value::String(value));
+                }
+                if let Some(direct) = &guest_tcp_direct {
+                    plan.insert(
+                        crate::commands::common::GUEST_TCP_DIRECT_KEY.to_string(),
+                        direct.load(std::sync::atomic::Ordering::Acquire).into(),
+                    );
                 }
                 let payload = match serde_json::to_vec(&plan) {
                     Ok(payload) => payload,
@@ -2818,7 +2829,7 @@ mod tests {
             .as_object()
             .expect("a test plan is a JSON object")
             .clone();
-        tokio::spawn(serve_bootplan(listener, plan, move || {
+        tokio::spawn(serve_bootplan(listener, plan, None, move || {
             std::time::Duration::from_nanos(clock.load(std::sync::atomic::Ordering::SeqCst))
         }))
     }
@@ -2956,6 +2967,26 @@ mod tests {
     /// A snapshot restore hands over a document with no host-time and relies on the
     /// listener for it: fc-agent refuses metadata without the key. This goes through the
     /// entry point both callers use, so it also covers the clock that entry point supplies.
+    /// The restore document is made before the restore's network has decided who carries
+    /// guest TCP, so each connection is told what the flag holds then.
+    #[tokio::test]
+    async fn a_bootplan_connection_is_told_whether_guest_tcp_is_direct() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket_path = temp_dir.path().join("bootplan.sock");
+        let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = spawn_bootplan_listener(
+            &socket_path.to_string_lossy(),
+            &serde_json::json!({ "restore-epoch": "epoch-1" }),
+            Some(direct.clone()),
+        )
+        .unwrap();
+        let key = crate::commands::common::GUEST_TCP_DIRECT_KEY;
+        assert_eq!(fetch_bootplan(&socket_path).await[key], false);
+        direct.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(fetch_bootplan(&socket_path).await[key], true);
+        task.abort();
+    }
+
     #[tokio::test]
     async fn spawned_bootplan_listener_stamps_a_plan_that_carries_no_host_time() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2963,6 +2994,7 @@ mod tests {
         let task = spawn_bootplan_listener(
             &socket_path.to_string_lossy(),
             &serde_json::json!({ "restore-epoch": "epoch-1" }),
+            None,
         )
         .unwrap();
 
@@ -2995,6 +3027,7 @@ mod tests {
         let error = spawn_bootplan_listener(
             &socket_path.to_string_lossy(),
             &serde_json::json!(["container-plan", "host-time"]),
+            None,
         )
         .expect_err("a boot plan that is not a JSON object must be refused at spawn");
 

@@ -8,7 +8,7 @@ Pinned versions, as of 2026-12-26: Linux 7.3.8, and Firecracker's main branch of
 - The kernel patches are files under [`kernel/`](kernel). [kernel/README.md](kernel/README.md) says
   which kernel applies which one, and how each is tested.
 - The Firecracker commits are on the branch
-  [`fcvm/futex-global-hash-811bbd7a`](https://github.com/ejc3/firecracker/commits/fcvm/futex-global-hash-811bbd7a)
+  [`fcvm/copy-ahead-12ae9a5c`](https://github.com/ejc3/firecracker/commits/fcvm/copy-ahead-12ae9a5c)
   of our fork. [rootfs-config.toml](rootfs-config.toml) pins the commit.
 
 ## Linux
@@ -160,6 +160,9 @@ Each of these was a difference between the VM that was saved and the VM that cam
 - **Snapshots move between more machines** (x86): from a newer kernel to an older one
   ([`24858b19c`](https://github.com/ejc3/firecracker/commit/24858b19c)), and from AMD Zen 5 to Zen 4
   ([`8811d4cc2`](https://github.com/ejc3/firecracker/commit/8811d4cc2)).
+- **Memory can be written before the pause.** A snapshot paused the VM while its memory was written.
+  Firecracker can now copy it while the VM runs, and write only what changed since in the pause
+  ([`ff51fc62e`](https://github.com/ejc3/firecracker/commit/ff51fc62e)).
 - **A snapshot in another build's format is refused** before any of it is read
   ([`17c582658`](https://github.com/ejc3/firecracker/commit/17c582658)).
 

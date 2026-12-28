@@ -1360,9 +1360,9 @@ restores what it can and releases what was bound to the old process:
   fell asleep (`stage-smoke.py --unless-asleep`).
 - `/live?unless_asleep=1` does not wake the fleet: its join is refused while the fleet sleeps,
   and the socket is closed with code `4000` (reason `asleep`), after `hello` and with no
-  `admission`; a seat it was just given is taken back. A connection that joins later, through
-  `verify`, is just closed. The release check sends it on every connection, for a fleet that
-  falls asleep after its `GET /power`.
+  `admission`; no seat is given or taken for it. A connection that joins later, through
+  `verify`, is closed with the same code. The release check sends it on every connection, for
+  a fleet that falls asleep after its `GET /power`.
 - `/live` refuses a cross-origin browser with `403`: a request whose `Origin` is neither
   the coordinator's own (`Origin` naming the request's `Host`) nor one given with
   `--allowed-origin`. A request without `Origin` (not a browser) is served.
@@ -3418,8 +3418,11 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   that keyframe has been encoded, then the picture jumps ahead, by 2 s if the first
   keyframe alone was dropped. Across a new header `t` may repeat once or jump. Until the
   new layout takes over viewers hold the old composite's last frame. No frame mixes the two
-  generations. A layout of the same generation (a tile's URL changed) replaces the old one
-  at once. If the new layout's pipeline stops before it takes over (its encoder failed),
+  generations. A layout of the same generation in which only tiles' URLs changed (a tile
+  restarted, or lent to a visitor) moves those tiles' subscriptions and nothing else: the
+  composite sends every slot under the header it has, and a moved tile is black until its
+  new stream's first frame. Any other layout of the same generation replaces the old one at
+  once. If the new layout's pipeline stops before it takes over (its encoder failed),
   the old layout keeps composing past `from_frame`. If it stops while the old composite is
   sending its last slots, the new layout is tried again after 1 s (doubling, as below, also
   when a retry does not start), to take effect a second after that; a publishing pipeline that stops is
