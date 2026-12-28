@@ -89,6 +89,15 @@
 //! create and restore their own entries — and normal runs can never restore a
 //! snapshot with failpoints armed.
 
+/// Print one marker line to stderr in a single write. `eprintln!` writes each piece of its
+/// format separately, and on the guest's console a line systemd prints between two pieces
+/// splits the marker a test waits for.
+macro_rules! marker {
+    ($($arg:tt)*) => {
+        $crate::write_marker(format!($($arg)*))
+    };
+}
+
 mod burn;
 mod park;
 mod points;
@@ -310,7 +319,7 @@ fn arm(spec: &str, map: Result<HashMap<String, Action>, String>) {
     if ARMED.set(Some(map)).is_err() {
         panic!("failpoints already armed (arm_from_env/arm_from_str called twice)");
     }
-    eprintln!("FAILPOINT armed spec={spec}");
+    marker!("FAILPOINT armed spec={spec}");
 }
 
 /// Validate a spec for forwarding to the guest kernel cmdline: parseable,
@@ -397,7 +406,7 @@ impl Drop for Hold {
     fn drop(&mut self) {
         drop(self.burn.take());
         if let Some(name) = &self.name {
-            eprintln!("FAILPOINT {name} released");
+            marker!("FAILPOINT {name} released");
         }
     }
 }
@@ -417,7 +426,7 @@ fn perform_sync(name: &str, action: &Action, cap: Duration) {
 /// Print "reached" and perform `action`, except that a burn is only started. The returned
 /// guard ends the burn and prints "released" when dropped.
 fn begin_sync(name: &str, action: &Action, cap: Duration) -> Hold {
-    eprintln!("FAILPOINT {name} reached action={action}");
+    marker!("FAILPOINT {name} reached action={action}");
     let mut burn = None;
     match action {
         Action::Sleep(d) => std::thread::sleep(*d),
@@ -464,7 +473,7 @@ fn begin_sync(name: &str, action: &Action, cap: Duration) -> Hold {
 }
 
 async fn perform_async(name: &str, action: &Action, cap: Duration) {
-    eprintln!("FAILPOINT {name} reached action={action}");
+    marker!("FAILPOINT {name} reached action={action}");
     match action {
         Action::Sleep(d) => tokio::time::sleep(*d).await,
         Action::Fail(_) => {}
@@ -483,7 +492,7 @@ async fn perform_async(name: &str, action: &Action, cap: Duration) {
         }
         // A burn raises the hitting thread above its burners, and an async task does not
         // own its thread, so it is refused here instead of raising a runtime worker.
-        Action::Burn(_) => eprintln!(
+        Action::Burn(_) => marker!(
             "FAILPOINT {name} BURN ABORTED: a burn raises the thread that hits it, so it needs \
              failpoint::hit or failpoint::hit_scoped on a blocking thread, not hit_async"
         ),
@@ -500,7 +509,7 @@ async fn perform_async(name: &str, action: &Action, cap: Duration) {
             }
         }
     }
-    eprintln!("FAILPOINT {name} released");
+    marker!("FAILPOINT {name} released");
 }
 
 /// Record an event the race gym's controller needs and that is not a point: an actor that
@@ -513,8 +522,15 @@ pub fn note(kind: &str, detail: impl fmt::Display) {
     }
 }
 
+fn write_marker(mut line: String) {
+    use std::io::Write;
+    line.push('\n');
+    // Nothing to report a failed write to: stderr is where it would go.
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 fn release_by_timeout(name: &str, path: &Path, cap: Duration) {
-    eprintln!(
+    marker!(
         "FAILPOINT {name} RELEASED BY TIMEOUT after {}s: {} never appeared \
          (wedged harness — releasing so the VM is not wedged too)",
         cap.as_secs(),
@@ -855,5 +871,40 @@ mod tests {
         )
         .await;
         assert!(start.elapsed() >= Duration::from_millis(80));
+    }
+
+    /// Each marker reaches stderr in one write, so that a line another process prints on the
+    /// guest's console cannot land inside it. A datagram socket keeps every write apart.
+    #[test]
+    fn a_marker_is_one_write() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        const CHILD: &str = "FAILPOINT_TEST_PRINT_MARKERS";
+        if std::env::var_os(CHILD).is_some() {
+            perform_sync("a.b", &Action::Sleep(Duration::ZERO), BLOCK_CAP);
+            return;
+        }
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_marker_is_one_write", "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(OwnedFd::from(theirs))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        ours.set_nonblocking(true).unwrap();
+        let mut writes = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n) = ours.recv(&mut buf) {
+            writes.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        assert_eq!(
+            writes,
+            [
+                "FAILPOINT a.b reached action=sleep:0ms\n",
+                "FAILPOINT a.b released\n"
+            ]
+        );
     }
 }

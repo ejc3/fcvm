@@ -602,12 +602,25 @@ fn users_unchanged(crun_root: &std::path::Path, id: &str) -> bool {
 /// Runs `crun exec`: $1 is crun's log, $2 its state root, $3 the process file, $4 the
 /// container, and the rest is the `podman exec` of the same command. When crun cannot start
 /// the command it exits 255 with the reason in its log, and nothing of the command has run,
-/// so podman is asked instead and its error text and status are the answer. A command that
-/// itself exits 255 leaves the log empty.
+/// so podman is asked instead and its status is the answer. A command that itself exits 255
+/// leaves the log empty.
+///
+/// crun also writes that reason to stderr, the command's own, where it cannot be held back:
+/// so what is dropped is podman's `Error: crun: <reason>: OCI ...` line, which repeats it.
+/// The filter works a line at a time, so it is applied only for the reasons crun gives when
+/// the program or directory is not usable, which podman cannot start either. For any other
+/// reason podman may start the command, and its stderr is left as it is.
 const DIRECT_EXEC_SCRIPT: &str = r#"log=$1 root=$2 process=$3 id=$4; shift 4
 crun --log "$log" --log-level error --root "$root" exec --process "$process" "$id"
 status=$?
-[ $status = 255 ] && [ -s "$log" ] && exec "$@"
+[ $status = 255 ] && [ -s "$log" ] || exit $status
+case $(cat "$log") in
+*'executable file `'*|*'exists but it is not'*|*'chdir to `'*|*'chdir `'*) ;;
+*) exec "$@" ;;
+esac
+exec 3>&1
+status=$({ { "$@" 2>&1 >&3 3>&- 4>&-; echo $? >&4; } |
+    grep -a --line-buffered -v '^Error: crun: .*: OCI ' >&2 3>&- 4>&-; } 4>&1)
 exit $status"#;
 
 /// A container command that runs as `crun exec`, which is the last step of `podman exec`,
@@ -1048,6 +1061,68 @@ mod tests {
         assert_eq!(
             run("echo warned > \"$2\"; exit 3"),
             (Some(3), String::new())
+        );
+    }
+
+    /// crun writes why it could not start a command to stderr as well as to its log, and
+    /// podman's error line says it again. The user gets crun's line, once, with whatever else
+    /// podman says, and podman's status.
+    #[test]
+    fn the_reason_a_command_cannot_start_reaches_stderr_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |reason: &str, podman: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("crun");
+            // $2 is the log.
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\necho '{reason}' >&2\necho '{reason}' > \"$2\"\nexit 255\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let direct = DirectExec {
+                crun_root: "/run/crun".into(),
+                id: "abab".to_string(),
+                process: dir.path().join("exec-0.json"),
+                log: dir.path().join("exec-0.log"),
+            };
+            let argv = direct.argv(["sh", "-c", podman].map(str::to_string).to_vec());
+            let output = std::process::Command::new("/bin/sh")
+                .args(&argv[1..])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+        for reason in [
+            "executable file `x` not found in $PATH",
+            "the path `/etc/passwd` exists but it is not executable",
+            "chdir to `/nope`: No such file or directory",
+        ] {
+            let podman = "echo 'level=warning msg=kept' >&2; echo out; \
+                          echo 'Error: crun: repeated: OCI runtime error' >&2; exit 126";
+            assert_eq!(
+                run(reason, podman),
+                (
+                    Some(126),
+                    "out\n".to_string(),
+                    format!("{reason}\nlevel=warning msg=kept\n")
+                )
+            );
+        }
+        // Any other reason: podman may well start the command, so its stderr is its own,
+        // an unfinished line included.
+        assert_eq!(
+            run("cannot join the cgroup", "printf 'prompt> ' >&2; exit 0"),
+            (
+                Some(0),
+                String::new(),
+                "cannot join the cgroup\nprompt> ".to_string()
+            )
         );
     }
 
