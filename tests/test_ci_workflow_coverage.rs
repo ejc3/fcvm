@@ -7032,6 +7032,50 @@ fn in_the_mock_vmm_build(text: &str) -> bool {
     features.captures_iter(&cfg).all(|c| built.contains(&&c[1])) && !cfg.contains("target_arch")
 }
 
+/// The fc-mock job's tests start real containers. ECR Public limits what one address may
+/// download and GitHub's runners share addresses, so the image must be in podman's storage
+/// before the tests run, from the job's cache, under the name the tests use.
+#[test]
+fn the_mock_vmm_job_loads_its_test_image_before_the_tests() {
+    let common = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/common/mod.rs"));
+    let image = regex::Regex::new(r#"pub const ALPINE_IMAGE: &str = "([^"]+)""#)
+        .unwrap()
+        .captures(&common)
+        .expect("ALPINE_IMAGE")[1]
+        .to_string();
+    let ci = parse_workflow("ci.yml");
+    let steps = workflow_job(&ci, "fc-mock")["steps"]
+        .as_sequence()
+        .expect("fc-mock steps");
+    let at = |what: &str, found: &dyn Fn(&Value) -> bool| {
+        steps
+            .iter()
+            .position(found)
+            .unwrap_or_else(|| panic!("the fc-mock job has no step that {what}"))
+    };
+    let restore = at("restores the image from the cache", &|s| {
+        s["uses"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("actions/cache/restore@"))
+            && s["with"]["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/fc-mock-image"))
+    });
+    let load = at("loads the image the tests name", &|s| {
+        s["env"]["IMAGE"].as_str() == Some(image.as_str())
+            && s["run"].as_str().is_some_and(|r| {
+                r.contains("podman load -i") && r.contains("podman image exists \"$IMAGE\"")
+            })
+    });
+    let test = at("runs the tests", &|s| {
+        s["name"].as_str() == Some("Test fc-mock")
+    });
+    assert!(
+        restore < load && load < test,
+        "restore {restore}, load {load}, test {test}"
+    );
+}
+
 /// The fc-mock job (GitHub-hosted) names on its command line the binaries that hold the
 /// tests its filter selects, so the build skips the rest. A test added under a matching
 /// name in another file would otherwise drop out of the job without a sign.
