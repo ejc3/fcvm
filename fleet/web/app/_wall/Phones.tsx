@@ -648,15 +648,15 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
           </p>
         ) : null}
         <div ref={stageRef} className="phones-stage" data-testid="phones-stage" />
+        {view.sleep ? (
+          <div className="phones-sleep">
+            <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
+          </div>
+        ) : null}
         <footer className="page-foot">
           <PageCaption title={view.title} landing={view.landing} />
         </footer>
       </main>
-      {view.sleep ? (
-        <div className="phones-sleep">
-          <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
-        </div>
-      ) : null}
       {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="phones-empty" role="status" data-testid="phones-empty">

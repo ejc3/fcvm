@@ -1031,8 +1031,10 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   subzone with `--tls-scope subzone`, a name the certificate covers) with `ready` true; a
   reply carrying `error` fails the launch like no answer at all. It is terminated by
   id. A relaunch launches the replacement first and terminates the old instance once the
-  new launch is accepted. A tile whose instance never serves `/health` has that instance
-  terminated and is launched again after a backoff (1 s doubling to 30 s), and so does a
+  new launch is accepted. A tile whose instance does not serve `/health` within 180 s of
+  its accepted launch has that instance terminated and is launched again after a backoff (1 s
+  doubling to 30 s); each instance in a row that did not serve in time doubles the tile's next
+  wait, to 600 s at most, until one serves or the tile leaves the assignment. So does a
   running tile whose instance is found shutting down, stopped or terminated (a spot
   reclaim), whose renderer's `/health` carries an `error`, or whose renderer leaves
   `/health` unanswered three checks in a row (checked every 15 s). A renderer that

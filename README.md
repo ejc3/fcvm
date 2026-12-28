@@ -205,7 +205,9 @@ identical run (same image, command, environment and volumes; the name and labels
 restores the container already running instead of starting it with `podman run`. A run asks
 for this with `--startup-snapshot`, or with `--health-check`, which also decides when it is
 healthy. Otherwise healthy is the image's HEALTHCHECK for an image that defines one, and the
-container's start for one that does not:
+container's start for one that does not. fc-agent runs that HEALTHCHECK and `fcvm ls`
+reports the result; podman in the guest is given no check, so `podman ps` and
+`podman inspect` there show no health status:
 
 ```bash
 ./fcvm podman run --name web1 --startup-snapshot nginx:alpine
