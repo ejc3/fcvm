@@ -116,14 +116,21 @@ impl DirEventSource for Option<DirWatch> {
 }
 
 /// Set by a parent on an `fcvm` child, to the parent's pid, to tie the child to the parent's
-/// life. The child arms `PR_SET_PDEATHSIG` itself ([`exit_with_parent_from_env`]), so the
+/// life. The kernel sends the child SIGTERM when the parent dies, or SIGKILL when the value is
+/// the pid followed by `:kill` ([`kill_with_parent`]). The child arms `PR_SET_PDEATHSIG` itself ([`exit_with_parent_from_env`]), so the
 /// parent needs no `pre_exec` hook, and without one std spawns with `posix_spawn` (vfork)
 /// instead of fork. A fork copies the parent's page tables while it holds the parent's
 /// `mmap_lock`, so forks of one process run one at a time: the Starts demo could fork about
 /// 400 clones a second however many threads called it.
 pub const EXIT_WITH_PARENT_ENV: &str = "FCVM_EXIT_WITH_PARENT";
 
-/// Arm `PR_SET_PDEATHSIG` (SIGTERM) when the parent asked for it through
+/// The value of [`EXIT_WITH_PARENT_ENV`] for a child that this process's death must SIGKILL.
+/// For a child that would not act on a SIGTERM at every point of its start.
+pub fn kill_with_parent() -> String {
+    format!("{}:kill", std::process::id())
+}
+
+/// Arm `PR_SET_PDEATHSIG` when the parent asked for it through
 /// [`EXIT_WITH_PARENT_ENV`], and exit if that parent is already gone. Removes the variable, so
 /// this process's own children do not inherit it. Call it from `main` while the process has
 /// one thread. The signal comes when the parent THREAD that spawned this process exits.
@@ -139,12 +146,17 @@ pub fn exit_with_parent_from_env() {
 }
 
 fn arm_exit_with_parent(value: &std::ffi::OsStr) -> anyhow::Result<()> {
-    let parent: libc::pid_t = value
-        .to_str()
-        .and_then(|v| v.parse().ok())
+    let text = value.to_str().unwrap_or_default();
+    let (pid, signal) = match text.strip_suffix(":kill") {
+        Some(pid) => (pid, libc::SIGKILL),
+        None => (text, libc::SIGTERM),
+    };
+    let parent: libc::pid_t = pid
+        .parse()
+        .ok()
         .with_context(|| format!("{EXIT_WITH_PARENT_ENV}={value:?} is not a pid"))?;
     // SAFETY: plain syscalls on the calling thread.
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) } != 0 {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) } != 0 {
         anyhow::bail!("PR_SET_PDEATHSIG: {}", std::io::Error::last_os_error());
     }
     // SAFETY: getppid cannot fail.
@@ -3227,6 +3239,10 @@ mod tests {
             0
         );
         assert_eq!(sig, libc::SIGTERM);
+        arm_exit_with_parent(std::ffi::OsStr::new(&format!("{parent}:kill"))).unwrap();
+        // SAFETY: as above.
+        unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut sig as *mut libc::c_int) };
+        assert_eq!(sig, libc::SIGKILL);
         // SAFETY: getppid cannot fail.
         let other = (unsafe { libc::getppid() } + 1).to_string();
         assert!(arm_exit_with_parent(std::ffi::OsStr::new(&other)).is_err());

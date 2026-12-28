@@ -229,7 +229,7 @@ pub async fn run() -> Result<()> {
     let egress_gen_rx = start_egress_proxy(
         plan.egress_proxy,
         proxy::GatewayAtStart::Route {
-            through_proxy: plan.gateway_through_egress_proxy,
+            to: proxy::GatewayRoute::of(plan.gateway_through_egress_proxy, plan.guest_tcp_direct),
         },
     )
     .await?;
@@ -954,7 +954,7 @@ async fn take_over(
     start_egress_proxy(
         plan.egress_proxy,
         proxy::GatewayAtStart::Keep {
-            plan_through_proxy: plan.gateway_through_egress_proxy,
+            plan: proxy::GatewayRoute::of(plan.gateway_through_egress_proxy, plan.guest_tcp_direct),
         },
     )
     .await?;

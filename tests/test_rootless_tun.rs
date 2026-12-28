@@ -1,7 +1,9 @@
 //! Integration tests for `--rootless-stack tun`: a rootless VM with no pasta.
 //!
-//! Guest TCP leaves through the egress proxy over vsock, and every other packet the guest
-//! sends beyond its namespace reaches fcvm's TUN forwarder (`src/network/tun_forward.rs`).
+//! Guest TCP leaves the VM as packets and fcvm relays it from transparent listeners in the
+//! namespace (`src/network/tcp_forward.rs`); where the namespace cannot take it, it goes
+//! through the egress proxy over vsock. Every other packet the guest sends beyond its
+//! namespace reaches fcvm's TUN forwarder (`src/network/tun_forward.rs`).
 //! Each test also checks that no pasta process ran for the VM.
 
 #![cfg(feature = "integration-fast")]
@@ -9,6 +11,7 @@
 mod common;
 
 use anyhow::{Context, Result};
+use fcvm::network::tcp_forward;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The namespace's view of the guest, for a failure message: its neighbour table, the
@@ -126,7 +129,7 @@ fn children_named(parent: u32, comm: &str) -> Vec<u32> {
 
 /// The guest reaches services on the host's loopback through its gateway with no pasta:
 /// UDP over IPv4 (10.0.2.2) and IPv6 (fd00::2) through the TUN forwarder, TCP through the
-/// egress proxy, and ICMP echo to the gateway. Runs with the snapshot cache and a variable
+/// namespace's transparent listeners, and ICMP echo to the gateway. Runs with the snapshot cache and a variable
 /// unique to the run, so every run is a cold boot that makes its pre-start snapshot and is
 /// then restored from it: the VM it checks has a namespace and a forwarder built for the
 /// restore.
@@ -359,14 +362,15 @@ async fn test_tun_stack_resolves_through_the_host_resolvers() -> Result<()> {
     result
 }
 
-/// A pre-start snapshot made under pasta restores under the TUN stack: the stack is not
-/// part of the snapshot key, and the restored guest reaches the host through the TUN. Its
-/// fc-agent booted under pasta, where gateway TCP leaves through the TAP; the restore
-/// document tells it to send gateway TCP through the egress proxy instead, which the TCP
-/// request checks (without that, the TUN forwarder answers it with a reset).
-#[tokio::test]
-async fn test_a_pasta_snapshot_restores_under_the_tun_stack() -> Result<()> {
-    let (vm_name, _, _, _) = common::unique_names("tun-cross");
+/// A pre-start snapshot made under one rootless stack restores under the other: the stack
+/// is not part of the snapshot key, and the restore tells the restored fc-agent how this
+/// stack carries guest TCP. Under tun the guest redirects none of it; under pasta it
+/// redirects all but the gateway's, which pasta carries.
+async fn a_snapshot_restores_under_the_other_stack(
+    first: &'static str,
+    second: &'static str,
+) -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("cross-stack");
     let unique = format!("TUN_TEST_RUN={vm_name}");
     let (udp_port, udp) = udp_echo("127.0.0.1:0").await?;
     let (tcp_port, tcp) = tcp_answer("cross-tcp-ok").await?;
@@ -399,33 +403,46 @@ async fn test_a_pasta_snapshot_restores_under_the_tun_stack() -> Result<()> {
         }
     };
 
-    // Under pasta: a cold boot that makes the pre-start snapshot.
-    let (mut child, pid, log) = run("pasta", format!("{vm_name}-pasta")).await?;
+    // A cold boot that makes the pre-start snapshot.
+    let (mut child, pid, log) = run(first, format!("{vm_name}-{first}")).await?;
     let made = common::poll_health_by_pid(pid, 180).await;
     common::kill_process(pid).await;
     let _ = child.wait().await;
-    made.context("the pasta VM never became healthy")?;
-    let pasta_key = match common::cache_choice(&log) {
+    made.context("the first VM never became healthy")?;
+    let key = match common::cache_choice(&log) {
         Some(("cold boot", key)) => key,
-        choice => anyhow::bail!("the pasta run was not a cold boot: {choice:?}"),
+        choice => anyhow::bail!("the {first} run was not a cold boot: {choice:?}"),
     };
 
-    // Under the TUN stack, with the same key: a restore of that snapshot.
-    let (mut child, pid, log) = run("tun", format!("{vm_name}-tun")).await?;
+    // Under the other stack, with the same key: a restore of that snapshot.
+    let (mut child, pid, log) = run(second, format!("{vm_name}-{second}")).await?;
     let result = async {
         common::poll_health_by_pid(pid, 180)
             .await
-            .context("the tun VM never became healthy")?;
+            .context("the restored VM never became healthy")?;
         // Every decision the run logged: a restore that failed after the hit would fall back
-        // to a cold boot under tun, which logs a second one.
+        // to a cold boot, which logs a second one.
         let choices = common::cache_choices(&log);
         anyhow::ensure!(
-            choices == [("pre-start snapshot", pasta_key.clone())],
-            "the tun run did not restore the pasta run's snapshot, and only that: {choices:?}"
+            choices == [("pre-start snapshot", key.clone())],
+            "the {second} run did not restore the {first} run's snapshot, and only that: \
+             {choices:?}"
         );
         anyhow::ensure!(
-            children_named(pid, "pasta").is_empty(),
+            second != "tun" || children_named(pid, "pasta").is_empty(),
             "pasta ran for a tun VM"
+        );
+        let chain = gateway_chain(pid).await?;
+        let expected = if second == "tun" {
+            [ACCEPT_ALL, ACCEPT_ALL].join("\n")
+        } else {
+            "-A FCVM-GATEWAY -d 10.0.2.0/24 -p tcp -j ACCEPT\n\
+             -A FCVM-GATEWAY -d fd00::/64 -p tcp -j ACCEPT"
+                .to_string()
+        };
+        anyhow::ensure!(
+            chain == expected,
+            "the gateway chain under {second}: {chain:?}"
         );
         let reply = common::exec_in_vm(
             pid,
@@ -458,6 +475,16 @@ async fn test_a_pasta_snapshot_restores_under_the_tun_stack() -> Result<()> {
     udp.abort();
     tcp.abort();
     result
+}
+
+#[tokio::test]
+async fn test_a_pasta_snapshot_restores_under_the_tun_stack() -> Result<()> {
+    a_snapshot_restores_under_the_other_stack("pasta", "tun").await
+}
+
+#[tokio::test]
+async fn test_a_tun_snapshot_restores_under_pasta() -> Result<()> {
+    a_snapshot_restores_under_the_other_stack("tun", "pasta").await
 }
 
 /// Under pasta, guest TCP to the gateway leaves through the TAP and pasta carries it to
@@ -513,6 +540,242 @@ async fn test_pasta_carries_gateway_tcp_and_its_refusal() -> Result<()> {
         anyhow::ensure!(
             closed.trim() == "rc=7",
             "TCP to the closed port 10.0.2.2:{closed_port} was not refused: {closed:?}"
+        );
+        Ok(())
+    }
+    .await;
+
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    tcp.abort();
+    result
+}
+
+/// The rule the guest's chain holds, in either family, where it redirects no TCP.
+const ACCEPT_ALL: &str = "-A FCVM-GATEWAY -p tcp -j ACCEPT";
+
+/// The rules of the guest's FCVM-GATEWAY chain, IPv4's then IPv6's.
+async fn gateway_chain(pid: u32) -> Result<String> {
+    let rules = common::exec_in_vm(
+        pid,
+        &["{ /usr/sbin/iptables -w -t nat -S FCVM-GATEWAY; \
+             /usr/sbin/ip6tables -w -t nat -S FCVM-GATEWAY; } | sed -n '/^-A/p'"],
+    )
+    .await?;
+    Ok(rules.trim().to_string())
+}
+
+/// `curl` in the VM for `url`: its exit status and what it received.
+async fn guest_curl(pid: u32, url: &str) -> Result<String> {
+    let said = common::exec_in_vm(
+        pid,
+        &[&format!(
+            "curl -s -g --max-time 60 --noproxy '*' '{url}'; echo \" rc=$?\""
+        )],
+    )
+    .await?;
+    Ok(said.trim().to_string())
+}
+
+/// Guest TCP leaves the VM as packets and fcvm relays it from the namespace: it reaches the
+/// host's loopback through both gateways and this host's own address, a closed port resets
+/// it, the listeners cannot be dialed as themselves, and an open connection survives
+/// `snapshot create` of the VM, which through the egress proxy it does not.
+#[tokio::test]
+async fn test_tun_stack_relays_guest_tcp_from_the_namespace() -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let (vm_name, _, snapshot, _) = common::unique_names("tun-tcp");
+    let (tcp_port, tcp) = tcp_answer("direct-ok").await?;
+    let v6 = tokio::net::TcpListener::bind("[::1]:0").await?;
+    let v6_port = v6.local_addr()?.port();
+    let v6_service = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = v6.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nsix-6")
+                    .await;
+            });
+        }
+    });
+    let own = common::get_host_primary_ip().await?;
+    let elsewhere = tokio::net::TcpListener::bind((own.as_str(), 0)).await?;
+    let elsewhere_port = elsewhere.local_addr()?.port();
+    let elsewhere_service = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = elsewhere.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nown")
+                    .await;
+            });
+        }
+    });
+    let (_held, refused) = common::test_ports::refused_address();
+    let closed = refused.port();
+    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let held_port = held.local_addr()?.port();
+
+    let (mut child, pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--rootless-stack",
+        "tun",
+        "--no-snapshot",
+        common::ALPINE_IMAGE,
+        "sleep",
+        "infinity",
+    ])
+    .await
+    .context("spawn fcvm")?;
+
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("VM never became healthy")?;
+        let chain = gateway_chain(pid).await?;
+        anyhow::ensure!(
+            chain == [ACCEPT_ALL, ACCEPT_ALL].join("\n"),
+            "the guest still redirects TCP: {chain:?}"
+        );
+        // Where the host is a container its address can be the guest's own, and the guest's
+        // kernel answers for it.
+        let own_url =
+            (own != "10.0.2.100").then(|| (format!("http://{own}:{elsewhere_port}/"), "own rc=0"));
+        for (url, expected) in own_url.into_iter().chain([
+            (format!("http://10.0.2.2:{tcp_port}/"), "direct-ok rc=0"),
+            (format!("http://[fd00::2]:{v6_port}/"), "six-6 rc=0"),
+            // The namespace's own addresses are not relayed, and nothing listens on them.
+            (format!("http://10.0.2.1:{}/", tcp_forward::PORT), "rc=7"),
+            (format!("http://[fd00::1]:{}/", tcp_forward::PORT), "rc=7"),
+        ]) {
+            let said = guest_curl(pid, &url).await?;
+            anyhow::ensure!(
+                said == expected,
+                "{url} from the guest: {said:?}, not {expected:?}"
+            );
+        }
+        // A closed host port resets the connection. The guest's handshake ends before the
+        // host dials, so the reset arrives at the connect or at the read after it. The
+        // client sends nothing: closing a socket with unread data would reset it anyway.
+        for gateway in ["10.0.2.2", "fd00::2"] {
+            let said = common::exec_in_vm(
+                pid,
+                &[&format!(
+                    "bash -c 'exec 3<>/dev/tcp/{gateway}/{closed} && cat <&3' 2>&1; echo rc=$?"
+                )],
+            )
+            .await?;
+            anyhow::ensure!(
+                said.contains("Connection reset by peer") && said.trim().ends_with("rc=1"),
+                "the closed port {closed} at {gateway}: {said:?}"
+            );
+        }
+
+        // A connection the guest holds while its VM is snapshotted.
+        common::exec_in_vm(
+            pid,
+            &[&format!(
+                "nohup bash -c 'exec 3<>/dev/tcp/10.0.2.2/{held_port}; \
+                 while read -r line <&3; do echo \"got:$line\" >&3; done' \
+                 >/dev/null 2>&1 &"
+            )],
+        )
+        .await?;
+        let guard = std::time::Duration::from_secs(120);
+        let (stream, _) = tokio::time::timeout(guard, held.accept())
+            .await
+            .context("the guest never opened its held connection")??;
+        let mut stream = tokio::io::BufReader::new(stream);
+        for round in ["before", "after"] {
+            if round == "after" {
+                common::create_snapshot_by_pid(pid, &snapshot).await?;
+            }
+            stream.write_all(format!("{round}\n").as_bytes()).await?;
+            let mut line = String::new();
+            tokio::time::timeout(guard, stream.read_line(&mut line))
+                .await
+                .with_context(|| format!("no answer {round} the snapshot"))??;
+            anyhow::ensure!(
+                line.trim() == format!("got:{round}"),
+                "the held connection {round} the snapshot: {line:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    tcp.abort();
+    v6_service.abort();
+    elsewhere_service.abort();
+    result
+}
+
+/// Where the namespace's rules cannot be loaded (here an `nft` that fails), the VM says so
+/// once and its guest's TCP goes through the egress proxy, as it did before.
+#[tokio::test]
+async fn test_tun_stack_falls_back_to_the_egress_proxy() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (vm_name, _, _, _) = common::unique_names("tun-fallback");
+    let (tcp_port, tcp) = tcp_answer("fallback-ok").await?;
+    let stubs = tempfile::tempdir()?;
+    let nft = stubs.path().join("nft");
+    std::fs::write(
+        &nft,
+        "#!/bin/sh\necho 'nft refused by this test' >&2\nexit 1\n",
+    )?;
+    std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755))?;
+    let path = format!(
+        "{}:{}",
+        stubs.path().display(),
+        std::env::var("PATH").context("reading PATH")?
+    );
+
+    let (mut child, pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--network",
+            "rootless",
+            "--rootless-stack",
+            "tun",
+            "--no-snapshot",
+            common::ALPINE_IMAGE,
+            "sleep",
+            "infinity",
+        ],
+        &[("PATH", path.as_str())],
+    )
+    .await
+    .context("spawn fcvm")?;
+
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("VM never became healthy")?;
+        let chain = gateway_chain(pid).await?;
+        anyhow::ensure!(chain.is_empty(), "the gateway chain: {chain:?}");
+        let said = guest_curl(pid, &format!("http://10.0.2.2:{tcp_port}/")).await?;
+        anyhow::ensure!(
+            said == "fallback-ok rc=0",
+            "TCP through the proxy: {said:?}"
+        );
+        let log = std::fs::read_to_string(&log)?;
+        let warned: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("guest TCP stays on the egress proxy"))
+            .collect();
+        anyhow::ensure!(
+            warned.len() == 1 && warned[0].contains("nft refused by this test"),
+            "the fallback's warning: {warned:?}"
         );
         Ok(())
     }

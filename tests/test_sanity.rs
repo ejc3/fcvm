@@ -1785,6 +1785,35 @@ async fn test_sanity_chrony_ntp_configured() -> Result<()> {
     Ok(())
 }
 
+/// fcvm runs `fcvm exec` to confirm that a container is running before it snapshots it, and it
+/// has to find itself for that whatever its file is called. It used to look for a file named
+/// `fcvm`, so a prepare by a binary with another name waited until its timeout.
+#[tokio::test]
+async fn test_prepare_by_a_binary_with_another_name() -> Result<()> {
+    let (vm_name, _, tag, _) = common::unique_names("renamed");
+    let fcvm = std::fs::canonicalize(common::find_fcvm_binary()?)?;
+    // Beside the original, where its fc-agent is.
+    let renamed = fcvm.with_file_name(&vm_name);
+    std::fs::copy(&fcvm, &renamed)?;
+    // Not the checkout, whose ./target/release/fcvm would do.
+    let elsewhere = tempfile::tempdir()?;
+    let mut command = tokio::process::Command::new(&renamed);
+    command
+        .args(["podman", "prepare", "--name", &vm_name, "--tag", &tag])
+        .args(["--ready-timeout", "120", "--no-record-working-set"])
+        .arg(common::TEST_IMAGE)
+        .current_dir(&elsewhere)
+        .env_remove("FCVM_NO_SNAPSHOT")
+        .stdin(std::process::Stdio::null());
+    common::set_test_pdeathsig(&mut command);
+    let status = command.status().await;
+    std::fs::remove_file(&renamed)?;
+    let _ = std::fs::remove_dir_all(fcvm::paths::snapshot_dir().join(&tag));
+    let status = status?;
+    assert!(status.success(), "the prepare ended with {status}");
+    Ok(())
+}
+
 /// `podman prepare` forwards none of the container's output, so a prepare whose container fails
 /// must still leave that output on the host: teardown copies it to `/tmp/fcvm-container-<vm_id>.log`.
 /// Before that file existed, a prepare that failed before its snapshot left no record of why.

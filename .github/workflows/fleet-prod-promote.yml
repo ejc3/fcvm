@@ -13,7 +13,8 @@ name: Fleet prod promote
 #    while the environment has no role yet.
 # 3. hold: until prod is asleep when its images change, otherwise until it has had no active viewer
 #    for 5 minutes; up to 350 minutes, then nothing changes and a later run tries again.
-# 4. release: the host and tile templates (only while asleep), the coordinator (only with no viewer),
+# 4. release: the host and tile templates (only while asleep), the coordinator (only with no viewer:
+#    one who arrives after step 3 is waited out, up to 4 hours),
 #    then the Worker (`wrangler versions upload` and `versions deploy`, `wrangler deploy` the first
 #    time). The coordinator and the Worker are built and published by staging's own deploys; prod
 #    pushes no image.
@@ -174,7 +175,7 @@ jobs:
     if: needs.hold.outputs.free == 'true'
     runs-on: ubuntu-24.04
     environment: fleet-prod-deploy
-    timeout-minutes: 90
+    timeout-minutes: 330
     # As staging's coordinator release: never while a prod smoke reads /live.
     concurrency:
       group: fleet-prod-viewer-smoke
@@ -218,6 +219,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-west-1
           role-session-name: fcvm-prod-release-${{ github.run_id }}
+          role-duration-seconds: 21600
           mask-aws-account-id: true
       # The lane image staging tested reaches prod's own lane repository only as a copy of that digest, on prod's
       # credentials, before anything prod runs moves: a failed copy changes nothing, and a copy no release selects
@@ -245,17 +247,27 @@ jobs:
           if [ "$rc" = 3 ]; then echo "::notice::the image release was held (prod woke, or Terraform's lock stayed held) before prod's images moved: nothing changed"; echo "held=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           exit "$rc"
       # The set's lane image, when it carries one, is selected for prod and released with the coordinator.
+      # Held (exit 3) is a viewer who arrived after the hold, when the images may already have moved: it asks again
+      # every minute until they leave, for up to 4 hours. Failing here instead would start the rollback, which
+      # needs prod asleep to return the images.
       - name: Coordinator
         if: (needs.candidate.outputs.coordinator == 'true' || needs.candidate.outputs.lane == 'true') && steps.image.outputs.held != 'true'
         env:
           COORDINATOR_RELEASE: ${{ vars.COORDINATOR_RELEASE }}
           TARGET: ${{ needs.candidate.outputs.target }}
           LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
+          WAIT_SECONDS: 14400
         run: |
           lane=$(jq -r '.lambda_digest // empty' <<<"$TARGET")
-          python3 -B fcvm/fleet/coord/publish.py --stack prod \
-            --commit "$(jq -r .coordinator.commit <<<"$TARGET")" --digest "$(jq -r .coordinator.digest <<<"$TARGET")" \
-            ${lane:+--lambda-digest "$lane"}
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            rc=0
+            python3 -B fcvm/fleet/coord/publish.py --stack prod \
+              --commit "$(jq -r .coordinator.commit <<<"$TARGET")" --digest "$(jq -r .coordinator.digest <<<"$TARGET")" \
+              ${lane:+--lambda-digest "$lane"} || rc=$?
+            if [ "$rc" != 3 ] || [ "$SECONDS" -ge "$deadline" ]; then exit "$rc"; fi
+            sleep 60
+          done
       - name: Worker
         id: worker
         if: needs.candidate.outputs.web == 'true' && steps.image.outputs.held != 'true'
