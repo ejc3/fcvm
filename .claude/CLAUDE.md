@@ -1455,7 +1455,8 @@ sudo sysctl -p /etc/sysctl.d/99-fcvm.conf
 grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf
 
 # 2. Packages (Ubuntu 24.04). btrfs-progs is needed by the very next step;
-#    bc/bison/flex/libelf-dev are the kernel fallback build's dependencies —
+#    bc/bison/flex/libelf-dev are the kernel fallback build's dependencies, as is
+#    dwarves (pahole, which generates every kernel's BTF):
 #    setup builds a kernel locally whenever a profile's release artifact is
 #    absent, and a fresh box hits that path. libseccomp-dev is the firecracker
 #    fork's: setup builds it from source and the link fails with
@@ -1478,7 +1479,7 @@ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo use
 #    Each of those tests fails at once naming the package when it is missing.
 sudo apt-get install -y build-essential git jq qemu-utils busybox-static \
     pkg-config libssl-dev clang make podman skopeo uidmap slirp4netns fuse3 passt \
-    btrfs-progs bc bison flex libelf-dev libseccomp-dev \
+    btrfs-progs bc bison flex dwarves libelf-dev libseccomp-dev \
     debhelper libdw-dev rsync kmod cpio patch iperf3 nfs-kernel-server strace
 
 # 3. Fast local storage. Instance-store NVMe is WIPED by a cloud stop/start —

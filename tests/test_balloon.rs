@@ -689,6 +689,89 @@ async fn test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_in
     Ok(())
 }
 
+/// `--free-page-reporting-kib` sets the block size the guest gives memory back in, and the
+/// clones of its memory snapshot and of its disk-only snapshot keep it.
+#[tokio::test]
+async fn test_free_page_reporting_block_size_reaches_the_guest_and_its_clones() -> Result<()> {
+    let (name, clone_name, snapshot, _serve) = common::unique_names("fpr-block");
+    let disk_only = format!("{snapshot}-disk");
+    let (mut vm, pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &name,
+        "--balloon",
+        "0",
+        "--free-page-reporting",
+        "--free-page-reporting-kib",
+        "16",
+        common::TEST_IMAGE,
+    ])
+    .await?;
+    let captured = async {
+        common::poll_health(&mut vm, 300).await?;
+        let order = reporting_order(pid).await?;
+        common::create_snapshot_by_pid(pid, &snapshot).await?;
+        let output = tokio::process::Command::new(common::find_fcvm_binary()?)
+            .args(["snapshot", "create", "--disk-only"])
+            .args(["--pid", &pid.to_string(), "--tag", &disk_only])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "the disk-only snapshot failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(order)
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = vm.wait().await;
+
+    let mut orders = vec![("the source", captured)];
+    if orders[0].1.is_ok() {
+        for (what, tag) in [
+            ("its clone", &snapshot),
+            ("its disk-only clone", &disk_only),
+        ] {
+            let clone = format!("{clone_name}-{}", orders.len());
+            orders.push((what, clones_reporting_order(tag, &clone).await));
+        }
+    }
+    // Whatever failed above, neither snapshot stays behind.
+    for tag in [&snapshot, &disk_only] {
+        if common::snapshot_exists(tag) {
+            common::delete_snapshot(tag).await?;
+        }
+    }
+    let wrong: Vec<String> = orders
+        .iter()
+        .filter(|(_, order)| !matches!(order, Ok(order) if order == "2"))
+        .map(|(what, order)| format!("{what}: {order:?}"))
+        .collect();
+    anyhow::ensure!(wrong.is_empty(), "not order 2 in {}", wrong.join(", "));
+    Ok(())
+}
+
+async fn reporting_order(pid: u32) -> Result<String> {
+    const READ: &str = "/usr/bin/cat /sys/module/page_reporting/parameters/page_reporting_order";
+    Ok(common::exec_in_vm(pid, &[READ]).await?.trim().to_string())
+}
+
+async fn clones_reporting_order(snapshot: &str, name: &str) -> Result<String> {
+    let (mut clone, pid) =
+        common::spawn_fcvm(&["snapshot", "run", "--snapshot", snapshot, "--name", name]).await?;
+    let order = async {
+        common::poll_health(&mut clone, 300).await?;
+        reporting_order(pid).await
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = clone.wait().await;
+    order
+}
+
 /// nginx, started only once the test has made `/tmp/go` in the container. Until
 /// then the health check fails, so the run cannot reach its startup snapshot.
 #[cfg(feature = "privileged-tests")]

@@ -2329,6 +2329,19 @@ impl StartNotify {
             };
             CONTAINER_START.store(started, std::sync::atomic::Ordering::Release);
             eprintln!("[fc-agent] container running (podman READY=1)");
+            // Before the host hears of the start, so that a snapshot taken at Healthy has
+            // the session. Bounded: without one a command only takes longer.
+            if record.as_ref().is_some_and(|record| record.plan.ready_exec) {
+                crate::ready::enable();
+                // Its own task: a wait that runs out must not cancel it half way.
+                let preparing = tokio::spawn(crate::ready::prepare());
+                if tokio::time::timeout(READY_SESSION_WAIT, preparing)
+                    .await
+                    .is_err()
+                {
+                    eprintln!("[fc-agent] ready session: not started yet; reporting the start");
+                }
+            }
             if let Some(record) = record {
                 if let Err(e) = record.store(Path::new(LAUNCH_RECORD)) {
                     eprintln!(
@@ -2355,6 +2368,9 @@ impl StartNotify {
         }
     }
 }
+
+/// How long the report of the container's start waits for its first ready session.
+const READY_SESSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Tell the host the container is running, off the runtime's worker threads: the send
 /// is a blocking vsock connect, retried.
@@ -2821,6 +2837,10 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
     // started, and may have died between the two. The host records the start whenever it
     // hears it, as it does a restored clone's resend.
     send_container_started(record.healthcheck.is_some()).await;
+    if record.plan.ready_exec {
+        crate::ready::enable();
+        crate::ready::prepare_in_background();
+    }
     let checks = record
         .healthcheck
         .clone()

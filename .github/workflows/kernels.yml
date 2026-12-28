@@ -112,7 +112,7 @@ jobs:
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true
         run: |
           ./fcvm/scripts/ci-apt-get.sh update
-          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
+          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc dwarves libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
 
       - name: Build fcvm and fc-agent
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true
@@ -281,7 +281,7 @@ jobs:
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true
         run: |
           ./fcvm/scripts/ci-apt-get.sh update
-          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
+          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc dwarves libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
 
       - name: Build fcvm and fc-agent
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true
@@ -555,7 +555,7 @@ jobs:
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true
         run: |
           ./fcvm/scripts/ci-apt-get.sh update
-          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
+          ./fcvm/scripts/ci-apt-get.sh install -y flex bison bc dwarves libelf-dev libssl-dev libfuse3-dev libseccomp-dev libclang-dev clang musl-tools
 
       - name: Build fcvm and fc-agent
         if: steps.check.outputs.exists == 'false' || inputs.force_build == true

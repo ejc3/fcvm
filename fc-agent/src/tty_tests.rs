@@ -24,6 +24,7 @@ fn spec(argv: &[&str], tty: bool, interactive: bool) -> SessionSpec {
         user: None,
         detach: false,
         kill_on_disconnect: true,
+        log_end: true,
         cgroup: None,
         record_in: None,
     }
@@ -692,6 +693,49 @@ async fn the_console_session_survives_a_host_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_left_to_run_outlives_its_host_while_it_writes() {
+    // A plain container exec has no monitor process that reads its output once the client
+    // is gone. The session does: the writer below fills a pipe many times over and must
+    // not end with SIGPIPE or block. The connection is closed meanwhile.
+    let dir = tempfile::tempdir().unwrap();
+    // Each wait ends with the directory, so a test that fails leaves no command behind.
+    let wait = |name: &str| {
+        let dir = dir.path().display();
+        format!("until [ -e {dir}/{name} ]; do [ -d {dir} ] || exit 9; sleep 0.02; done")
+    };
+    let script = format!(
+        "echo $$; {}; head -c 1000000 /dev/zero && {{ {}; exit 7; }}",
+        wait("write"),
+        wait("end")
+    );
+    let mut spec = sh(&script, false, true);
+    spec.kill_on_disconnect = false;
+    let (host, guest) = UnixStream::pair().expect("socket pair");
+    let session = tokio::spawn(run_session(OwnedFd::from(guest), spec));
+    // A second descriptor of the host's end: its writes are gone with the shutdown below,
+    // and it reads end of file once the session has let go of the connection.
+    let watch = host.try_clone().unwrap();
+    let mut host = AsyncFdStream::new(OwnedFd::from(host)).expect("register host end");
+    read_pid(&mut host).await;
+    watch.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::io::AsyncReadExt::read_to_end(&mut host, &mut rest),
+    )
+    .await
+    .expect("the session kept the connection of a host that is gone")
+    .unwrap();
+    std::fs::write(dir.path().join("write"), "").unwrap();
+    std::fs::write(dir.path().join("end"), "").unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(60), session)
+        .await
+        .expect("the command never ended")
+        .unwrap();
+    assert_eq!(code, 7, "the command did not run to its own end");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_background_process_that_keeps_writing_does_not_hold_the_session() {
     // `yes` inherits the output and never stops writing. `podman exec` returns
     // when the command exits and drops what the holder writes afterwards.
@@ -1121,6 +1165,7 @@ async fn the_end_line_counts_what_each_stream_forwarded() {
         let session = tokio::spawn(run_session_counted(
             OwnedFd::from(guest),
             sh(script, tty, false),
+            None,
         ));
         let mut host = AsyncFdStream::new(OwnedFd::from(host)).expect("register host end");
         let mut outcome = Outcome {

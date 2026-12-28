@@ -75,9 +75,11 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     fcvm::storage::cleaner::enable();
+    fcvm::health::this_process_is_fcvm();
     // A parent that spawned this process without a pre_exec hook (so with posix_spawn) asks
     // for its parent-death signal here, while the process has one thread.
     fcvm::utils::exit_with_parent_from_env();
+    fcvm::ready_notice::take_from_env();
 
     // Everything that mutates PROCESS-WIDE state runs here, on the one thread
     // that exists, before the tokio runtime is built.
@@ -189,7 +191,10 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Netpool(args) => match args.cmd {
             cli::NetpoolCommands::Serve(serve) => {
                 fcvm::netpool::server::serve(
-                    serve.slots,
+                    fcvm::netpool::server::Size {
+                        slots: serve.slots,
+                        ready: serve.ready.unwrap_or(serve.slots),
+                    },
                     serve.rootless_stack,
                     std::time::Duration::from_secs(serve.stop_budget_secs),
                     serve.wait,

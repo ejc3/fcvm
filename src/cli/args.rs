@@ -84,6 +84,12 @@ pub struct NetpoolServeArgs {
     #[arg(long)]
     pub slots: usize,
 
+    /// Keep this many namespaces free, whatever is lent: each one lent is replaced, up to
+    /// --slots in all, and one given back is destroyed when more than twice as many are free.
+    /// Without it all --slots are built at the start and kept.
+    #[arg(long)]
+    pub ready: Option<usize>,
+
     /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
     /// namespace only when it runs on the same stack: under `fcvm snapshot run
     /// --rootless-stack tun`, a pool started with tun.
@@ -1609,6 +1615,17 @@ pub struct ServeArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub create_timeout: u64,
+
+    /// Keep this many network namespaces built and free, so that a create takes one instead
+    /// of building it (`fcvm netpool serve`). By default twice the host's CPUs, at most 128. 0 keeps none, and so does --no-snapshot,
+    /// since only a restored sandbox takes one.
+    #[arg(long)]
+    pub ready_networks: Option<usize>,
+
+    /// What carries the sandboxes' traffic out of their namespaces (`RootlessStack`): tun
+    /// (default), fcvm's own forwarder with no pasta process, or pasta.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -1880,6 +1897,15 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
+    /// Size in KiB of the blocks that a guest with --free-page-reporting gives back: a
+    /// power of two from 4 to 2048. Default: the guest kernel's, 2048.
+    /// A guest frees most of its memory in pieces smaller than 2 MiB, so small blocks
+    /// give back more. Each block takes the host a call, and blocks that are not next to
+    /// each other split the VMM's mapping of guest memory (vm.max_map_count).
+    /// Part of the snapshot key, and a restored VM keeps it.
+    #[arg(long, value_name = "KIB", requires = "free_page_reporting", value_parser = parse_reporting_block)]
+    pub free_page_reporting_kib: Option<u32>,
+
     /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
     /// its own, one request at a time, so with one queue every read of a drive waits for the
     /// read before it. More queues let that many vCPUs read at once, which helps a guest that
@@ -2016,6 +2042,12 @@ pub struct RunArgs {
     /// Use for POSIX compliance tests that need full filesystem capabilities
     #[arg(long)]
     pub privileged: bool,
+
+    /// Keep a `crun exec` waiting in the container for the next command, so that a plain
+    /// `fcvm exec` in it does not pay for starting one. For a root container. The waiting
+    /// process is in the container, and in the VM's snapshots. `fcvm serve` passes it.
+    #[arg(long, env = "FCVM_READY_EXEC")]
+    pub ready_exec: bool,
 
     /// Keep STDIN open even if not attached
     #[arg(short, long)]
@@ -2482,6 +2514,21 @@ pub struct SnapshotCreateArgs {
     /// Cloud Hypervisor snapshots are always whole.
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,
+
+    /// Copy the guest's memory while the VM runs, and pause it only to write what changed since.
+    ///
+    /// Without it the VM is paused while its memory is written: all of it for a first snapshot,
+    /// or what it changed since its parent. With it that is written in up to five rounds, each
+    /// with what changed during the round before, and the pause writes the rest. The create as a
+    /// whole takes longer and writes more. The guest's CPUs stop for a moment at the start of
+    /// each round, and a guest that writes faster than the store takes it gains little.
+    /// The VM has to track dirty pages (one started with `--no-snapshot` or restored with
+    /// `--no-dirty-tracking` does not).
+    /// Refused for a VM that is confined, on huge pages or runs with nested virtualization, for a
+    /// clone that a memory server backs and that has no parent to write a difference over, and
+    /// for a Firecracker that does not say `copy-ahead` in its version. Firecracker VMs only.
+    #[arg(long, conflicts_with_all = ["disk_only", "full", "overlay", "gpu_warm", "memory_dir", "consume_parent"])]
+    pub copy_ahead: bool,
 
     /// Save only what the VM changed in the snapshot it was made from, packed against it: its
     /// memory and its disks. No memory file is written, not even for a moment.
@@ -3185,10 +3232,33 @@ pub enum RootlessStack {
     /// the host.
     #[default]
     Pasta,
-    /// No pasta. Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta;
-    /// every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
+    /// No pasta. fcvm relays guest TCP from listeners in the VM's namespace (over vsock to
+    /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
+}
+
+/// `--free-page-reporting-kib`: a block is 2^order guest pages of 4 KiB.
+fn parse_reporting_block(value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(kib) if is_reporting_block_kib(kib) => Ok(kib),
+        _ => Err("must be a power of two from 4 to 2048".to_string()),
+    }
+}
+
+/// Whether a guest can report free pages in blocks of `kib` KiB: one 4 KiB page up to 2 MiB.
+pub(crate) fn is_reporting_block_kib(kib: u32) -> bool {
+    kib.is_power_of_two() && (4..=2048).contains(&kib)
+}
+
+impl RootlessStack {
+    /// What names it on the command line and in `FCVM_ROOTLESS_STACK`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RootlessStack::Pasta => "pasta",
+            RootlessStack::Tun => "tun",
+        }
+    }
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

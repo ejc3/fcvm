@@ -23,8 +23,9 @@
 //! |---|---|
 //! | `tcp4`, `tcp6` | `ok` with a non-blocking, unconnected TCP socket made in the namespace |
 //! | `udp4`, `udp6` | `ok` with a non-blocking, unbound UDP socket made in the namespace |
+//! | `proxy4`, `proxy6` | `ok` with a transparent listener for guest TCP ([`super::tcp_forward`]), or why the namespace cannot take guest TCP |
 //! | `build` and a [`Shape`] as JSON | `ok` once the namespace's links exist as the shape says |
-//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4`, `udp6` and `tun` on that socket |
+//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4`, `udp6`, `proxy4`, `proxy6` and `tun` on that socket |
 //! | `queue` | `ok` with the queue the VMM's TAP is attached by, when the shape made it attached |
 //! | `tun` | `ok` with the namespace's TUN, when the shape has one |
 //! | `reset` | `ok` once nothing a VM's use of the namespace left is in it ([`reset`]) |
@@ -63,6 +64,9 @@ const TCP4: &[u8] = b"tcp4";
 const TCP6: &[u8] = b"tcp6";
 const UDP4: &[u8] = b"udp4";
 const UDP6: &[u8] = b"udp6";
+/// The transparent listeners guest TCP is handed to ([`super::tcp_forward`]).
+const PROXY4: &[u8] = b"proxy4";
+const PROXY6: &[u8] = b"proxy6";
 
 const BUILD: &[u8] = b"build ";
 const ADOPT: &[u8] = b"adopt";
@@ -271,6 +275,9 @@ pub struct TunShape {
 pub struct Built {
     pub queue: Option<OwnedFd>,
     pub tun: Option<OwnedFd>,
+    /// With a [`TunShape`]: whether the namespace takes guest TCP for the owner
+    /// ([`super::tcp_forward`]), or why it cannot.
+    pub tcp_forward: Option<std::result::Result<(), String>>,
 }
 
 /// Build `shape` in the calling process's network namespace, which must hold nothing but
@@ -289,6 +296,11 @@ pub fn build(shape: &Shape) -> Result<Built> {
     use super::rtnl::{add_tap, link_index, LinkChange, Rtnl};
     let mut rtnl = Rtnl::open().context("opening a netlink socket")?;
     let index = |name: &str| link_index(name).with_context(|| format!("finding {name}"));
+    // Beside the links: loading the rules waits, and they name the bridge, not its index.
+    let rules = shape
+        .tun
+        .as_ref()
+        .map(|_| super::tcp_forward::start_loading(&shape.bridge));
 
     let up = LinkChange {
         up: true,
@@ -364,7 +376,19 @@ pub fn build(shape: &Shape) -> Result<Built> {
         Some(tun) => Some(build_tun(&mut rtnl, shape, tun, bridge_index)?),
         None => None,
     };
-    Ok(Built { queue, tun })
+    // A namespace that cannot take guest TCP is built all the same: the guest's TCP then
+    // goes through the egress proxy, and the owner is told why when it asks for a listener.
+    let tcp_forward = rules.map(|loading| {
+        loading
+            .and_then(super::tcp_forward::Loading::finish)
+            .and_then(|()| super::tcp_forward::route_marked(&mut rtnl))
+            .map_err(|error| format!("{error:#}"))
+    });
+    Ok(Built {
+        queue,
+        tun,
+        tcp_forward,
+    })
 }
 
 /// The [`TunShape`] part of a build, after the bridge has its IPv4 address: the TUN up at
@@ -579,9 +603,12 @@ fn serve_socket(
     channel: &UnixStream,
     request: &[u8],
     tun: Option<&OwnedFd>,
+    tcp_forward: Option<&std::result::Result<(), String>>,
 ) -> std::io::Result<()> {
     let (family, kind) = match request {
         TUN => return send_tun(channel, tun),
+        PROXY4 => return send_listener(channel, tcp_forward, false),
+        PROXY6 => return send_listener(channel, tcp_forward, true),
         TCP4 => (libc::AF_INET, libc::SOCK_STREAM),
         TCP6 => (libc::AF_INET6, libc::SOCK_STREAM),
         UDP4 => (libc::AF_INET, libc::SOCK_DGRAM),
@@ -599,6 +626,27 @@ fn serve_socket(
             .map(drop)
             .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
         Err(error) => send(channel, format!("err socket: {error}").as_bytes()),
+    }
+}
+
+/// Send a new transparent listener for guest TCP on `channel`, or why there is none.
+fn send_listener(
+    channel: &UnixStream,
+    tcp_forward: Option<&std::result::Result<(), String>>,
+    v6: bool,
+) -> std::io::Result<()> {
+    let listener = match tcp_forward {
+        Some(Ok(())) => super::tcp_forward::listener(v6)
+            .map_err(|error| format!("making the transparent listener: {error}")),
+        Some(Err(why)) => Err(why.clone()),
+        None => Err("the namespace was not built with a TUN".to_string()),
+    };
+    match listener {
+        Ok(listener) => channel
+            .send_with_fd(OK, listener.as_raw_fd())
+            .map(drop)
+            .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
+        Err(why) => refuse(channel, &why),
     }
 }
 
@@ -624,6 +672,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
     // The queue of the VMM's TAP, when the namespace was built with it attached.
     let mut queue: Option<OwnedFd> = None;
     let mut tun: Option<OwnedFd> = None;
+    let mut tcp_forward: Option<std::result::Result<(), String>> = None;
     // With a TUN: the guest's IPv4 address and the bridge its host route goes through.
     let mut tun_route: Option<(std::net::Ipv4Addr, String)> = None;
     loop {
@@ -651,7 +700,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
             }
             let served = match receive(&lessees[at]) {
                 Ok(Some((request, _))) => {
-                    serve_socket(&lessees[at], &request, tun.as_ref()).is_ok()
+                    serve_socket(&lessees[at], &request, tun.as_ref(), tcp_forward.as_ref()).is_ok()
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     refuse(&lessees[at], &error.to_string()).is_ok()
@@ -687,6 +736,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                     .map(|(shape, made)| {
                         queue = made.queue;
                         tun = made.tun;
+                        tcp_forward = made.tcp_forward;
                         tun_route = shape.tun.map(|tun| (tun.guest_v4, shape.bridge));
                     });
                 answer(owner, built.map(|()| Vec::new())).context("answering a build")?;
@@ -749,9 +799,8 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 });
                 answer(owner, text).context("answering a fingerprint")?;
             }
-            other => {
-                serve_socket(owner, other, tun.as_ref()).context("answering a socket request")?
-            }
+            other => serve_socket(owner, other, tun.as_ref(), tcp_forward.as_ref())
+                .context("answering a socket request")?,
         }
     }
 }
@@ -1057,6 +1106,21 @@ impl Client {
             bail!("{}", String::from_utf8_lossy(reason));
         }
         tun.context("the namespace agent's reply carried no TUN")
+    }
+
+    /// A transparent listener for guest TCP in a namespace built with a [`Shape::tun`]
+    /// ([`super::tcp_forward`]), IPv4's or IPv6's. An error says why there is none.
+    pub async fn tcp_forward_listener(&self, v6: bool) -> Result<std::net::TcpListener> {
+        let (reply, listener) = self
+            .exchange(if v6 { PROXY6 } else { PROXY4 }, None)
+            .await
+            .context("asking the namespace agent for a transparent listener")?;
+        if let Some(reason) = reply.strip_prefix(b"err ") {
+            bail!("{}", String::from_utf8_lossy(reason));
+        }
+        listener
+            .map(std::net::TcpListener::from)
+            .context("the namespace agent's reply carried no listener")
     }
 
     /// Have the agent serve socket requests on `channel` too: the other end of that socket
