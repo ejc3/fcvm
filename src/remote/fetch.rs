@@ -1028,12 +1028,16 @@ mod tests {
         let urls = |url: &str| format!(r#"{{"manifest":"{url}","data":"{url}"}}"#);
         let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = moved.local_addr().unwrap();
+        // The fetch connects for the data while it asks for the manifest, so each connection has
+        // its own thread: one that has not asked yet holds up no other.
         std::thread::spawn(move || {
             for stream in moved.incoming() {
                 let mut stream = stream.unwrap();
-                let answer = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://e/x?sig=TOKEN\r\nContent-Length: 0\r\n\r\n";
-                let _ = stream.write_all(answer.as_bytes());
-                let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+                std::thread::spawn(move || {
+                    let answer = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://e/x?sig=TOKEN\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+                });
             }
         });
         let (_held, nobody) = crate::test_ports::refused_address();
