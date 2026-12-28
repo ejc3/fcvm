@@ -14838,10 +14838,14 @@ mod tests {
     /// page 70,000 times a second for as long as it ran. The kernel answers a copy that finds
     /// no free page with EEXIST, which was taken for a page that is there.
     ///
-    /// The memory here has the first page size of this host that has no free page in its
-    /// pool, so the test sets up no pool and takes no page from another test.
+    /// Every page size of this host whose pool has no free page is tried, so the test sets up
+    /// no pool and takes no page from another test. The kernel's answer depends on the size.
+    /// On arm64 (7.0) it is EEXIST for 32 MiB pages, as it was for the clones' 2 MiB ones, and
+    /// ENOMEM for 64 KiB and 1 GiB ones. So where only the 1 GiB pool is empty, as on an
+    /// x86_64 host with 2 MiB pages set aside, this passes without the check too.
     ///
-    /// RED without the check: "an empty pool was reported as AlreadyPresent".
+    /// RED without the check: "an empty pool of 33554432 byte pages was reported as
+    /// AlreadyPresent".
     #[test]
     fn a_copy_that_finds_the_page_pool_empty_fails_and_does_not_count_as_there() {
         let read = |path: std::path::PathBuf| -> usize {
@@ -14863,10 +14867,13 @@ mod tests {
             })
             .collect();
         sizes.sort();
-        let page_size = *sizes
-            .first()
-            .expect("every hugetlb pool here has free pages");
+        assert!(!sizes.is_empty(), "every hugetlb pool here has free pages");
+        for page_size in sizes {
+            a_copy_into_an_empty_pool_fails(page_size);
+        }
+    }
 
+    fn a_copy_into_an_empty_pool_fails(page_size: usize) {
         let map = |flags: libc::c_int| {
             // SAFETY: a fresh anonymous mapping, unmapped with the process.
             let at = unsafe {
@@ -14909,10 +14916,10 @@ mod tests {
             ) {
                 Err(error) => assert!(
                     format!("{error:#}").contains(&format!("os error {}", libc::ENOMEM)),
-                    "the {fault} fault: {error:#}"
+                    "{page_size} bytes, the {fault} fault: {error:#}"
                 ),
                 Ok(FaultOutcome::AlreadyPresent) => {
-                    panic!("an empty pool was reported as AlreadyPresent")
+                    panic!("an empty pool of {page_size} byte pages was reported as AlreadyPresent")
                 }
                 Ok(_) => panic!("the {fault} copy found a page in an empty pool"),
             }
