@@ -9591,6 +9591,74 @@ async fn the_aws_tile_driver_waits_for_a_ready_renderer_and_refuses_a_failed_one
     assert!(format!("{e:#}").contains("CUDA init failed"), "{e:#}");
 }
 
+/// An instance that never serves is given up after 180 s, not 600 s (#3105: a tile stayed
+/// black for ten minutes; the slowest healthy launch measured took 84 s). Each one in a row
+/// doubles the tile's next wait up to 600 s, so a region where every instance is slow is not
+/// relaunched every 180 s for ever. One that serves, or the tile joining the assignment again,
+/// starts over, and one tile's timeouts do not change another's wait.
+#[tokio::test]
+async fn an_instance_that_never_serves_is_given_up_sooner_and_a_slow_region_gets_longer() {
+    use fcvm::fleet::coord::ec2::Ec2Driver;
+    use fcvm::fleet::coord::ec2_aws::AwsEc2;
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDFORTESTS");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-for-tests");
+    let serves = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = serves.clone();
+    let app = axum::Router::new().route(
+        "/health",
+        axum::routing::get(move || {
+            let ready = answer.load(std::sync::atomic::Ordering::SeqCst);
+            async move { axum::Json(json!({ "ready": ready })) }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut d = AwsEc2::new(
+        vec!["us-east-1".to_string()],
+        "fcvm-fleet-tile-x86_64".into(),
+        None,
+        "fcvm.example".into(),
+    )
+    .unwrap();
+    assert_eq!(d.ready_timeout, Duration::from_secs(180));
+    assert_eq!(d.ready_timeout_max, Duration::from_secs(600));
+    let base = fake_ec2_api(FakeEc2Api::default()).await;
+    d.endpoints.insert("us-east-1".into(), base);
+    d.health_scheme = "http".into();
+    d.health_port = port;
+    // The same 180 to 600, in milliseconds.
+    let (first, most) = (Duration::from_millis(180), Duration::from_millis(600));
+    (d.ready_timeout, d.ready_timeout_max) = (first, most);
+    let launched = ec2::Launched {
+        instance: "us-east-1/i-0123456789abcdef0".into(),
+        frame_url: None,
+        ipv6: None,
+        ipv4: None,
+    };
+    async fn gave_up(d: &AwsEc2, tile: &str, l: &ec2::Launched) -> String {
+        let e = d.ready(tile, l).await.expect_err("it never serves");
+        let e = format!("{e:#}");
+        e.rsplit(' ').next().unwrap().to_string()
+    }
+    for want in ["180ms", "360ms", "600ms", "600ms"] {
+        assert_eq!(gave_up(&d, "ec2-1", &launched).await, want);
+    }
+    assert_eq!(gave_up(&d, "ec2-2", &launched).await, "180ms");
+
+    // One instance serves (the wait is long here, so a slow test host cannot end it).
+    serves.store(true, std::sync::atomic::Ordering::SeqCst);
+    (d.ready_timeout, d.ready_timeout_max) = (Duration::from_secs(120), Duration::from_secs(120));
+    d.ready("ec2-1", &launched).await.unwrap();
+    serves.store(false, std::sync::atomic::Ordering::SeqCst);
+    (d.ready_timeout, d.ready_timeout_max) = (first, most);
+    assert_eq!(gave_up(&d, "ec2-1", &launched).await, "180ms");
+
+    // The tile leaves and joins again: a new task claims it.
+    d.claim("ec2-1", 7).await;
+    assert_eq!(gave_up(&d, "ec2-1", &launched).await, "180ms");
+}
+
 /// A starting tile's renderer is asked for `/health` every 250 ms, not every describe
 /// (3 s): the coordinator saw tiles ready up to 3 s late. EC2 is described once per `poll`
 /// all the same, so an instance reclaimed while it boots is still noticed.
