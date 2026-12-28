@@ -1621,6 +1621,11 @@ pub struct ServeArgs {
     /// since only a restored sandbox takes one.
     #[arg(long)]
     pub ready_networks: Option<usize>,
+
+    /// What carries the sandboxes' traffic out of their namespaces (`RootlessStack`): tun
+    /// (default), fcvm's own forwarder with no pasta process, or pasta.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -3216,6 +3221,16 @@ pub enum RootlessStack {
     /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
+}
+
+impl RootlessStack {
+    /// What names it on the command line and in `FCVM_ROOTLESS_STACK`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RootlessStack::Pasta => "pasta",
+            RootlessStack::Tun => "tun",
+        }
+    }
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

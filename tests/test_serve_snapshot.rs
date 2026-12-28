@@ -208,6 +208,35 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     let out = run_command(&client, &base, &second, "echo serve-ok").await?;
     assert_eq!(out.trim(), "serve-ok");
 
+    // The sandboxes and the pool's namespaces run without pasta, and a sandbox reaches the
+    // host's loopback at the gateway.
+    let names: Vec<String> = common::descendants_of(serve.id().context("serve pid")?)
+        .into_iter()
+        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+        .collect();
+    assert!(
+        names.iter().any(|name| name.starts_with("firecracker")),
+        "the VM is not below the server: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("pasta")),
+        "the server runs pasta: {names:?}"
+    );
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = service.local_addr()?.port();
+    let answer = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = service.accept().await?;
+        let _ = stream.read(&mut [0u8; 1024]).await?;
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nhost-ok")
+            .await
+    });
+    let fetch = format!("wget -q -T 30 -O - http://10.0.2.2:{port}/");
+    let out = run_command(&client, &base, &second, &fetch).await?;
+    assert_eq!(out.trim(), "host-ok");
+    answer.await??;
+
     let child = Proc::of(state.pid.context("sandbox state has no pid")?)
         .context("the sandbox's fcvm process is not running")?;
     destroy(&client, &base, &second).await?;
