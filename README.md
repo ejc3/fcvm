@@ -341,6 +341,8 @@ L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results]
 
 The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
 
+The first sandbox with a given image, command, environment and size boots and saves a startup snapshot, and later ones like it restore that. Once the first is running, the server improves the snapshot in the background with two short-lived VMs. It saves the snapshot again from the first of them, and uses the second to record which memory pages a starting VM writes ([details](DESIGN.md#rehearsed-startup-snapshots-fcvm-snapshot-rehearse)). Sandboxes start faster from the new snapshot. A sandbox created while the snapshot is being replaced waits until the new one is in place. `--no-rehearse` turns this off. `fcvm snapshot rehearse NAME` rehearses a startup snapshot that `podman prepare` made, or `podman run` with `--startup-snapshot` or `--health-check`. `fcvm snapshots ls` lists the names.
+
 The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
 
 ```typescript
@@ -548,6 +550,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM, or with `--overlay` only what a clone changed |
 | `fcvm snapshot serve` | Start a memory server (userfaultfd) that clones restore through, with working-set replay |
+| `fcvm snapshot rehearse` | Restore a startup snapshot, save it again in place and record its write set, so that VMs start faster from it. `fcvm serve` runs it automatically |
 | `fcvm snapshot hold` | Keep the memory of a snapshot on this host, with no VM running, for `snapshot run --memory-base` |
 | `fcvm snapshot prefault-list` | Record which pages of its snapshot a VM on held memory used. The next VMs on held memory get their copies of the written ones before they run, and with `snapshot run --prefault-map` the others are mapped too |
 | `fcvm snapshot run` | Clone a VM from a snapshot, through a memory server or from its memory file |
@@ -557,7 +560,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot pack` | Write a snapshot as two objects for S3 or another HTTP store. `fcvm snapshot run --from` starts a VM of them while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
-| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--no-rehearse`) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
 | `fcvm vm run` | Boot a raw VM with no container from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only) |

@@ -24,7 +24,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +61,89 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
+    /// None with `--no-rehearse` or `--no-snapshot`.
+    rehearsals: Option<Rehearsals>,
+}
+
+/// The snapshots this server has rehearsed (`fcvm snapshot rehearse`), one at a time and each
+/// generation once: a rehearsal that failed is not tried again on the same generation.
+struct Rehearsals {
+    seen: std::sync::Mutex<HashSet<(String, uuid::Uuid)>>,
+    one_at_a_time: tokio::sync::Semaphore,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// How much longer than its two VMs' health budgets a rehearsal may take: a hang guard.
+const REHEARSAL_GUARD: Duration = Duration::from_secs(180);
+
+impl Rehearsals {
+    fn new() -> Self {
+        Self {
+            seen: Default::default(),
+            one_at_a_time: tokio::sync::Semaphore::new(1),
+            cancel: Default::default(),
+        }
+    }
+
+    /// Whether the generation a sandbox started from is one to rehearse now.
+    fn first_seen(&self, name: &str, generation: uuid::Uuid) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert((name.to_string(), generation))
+    }
+
+    /// Ends a rehearsal that is running, and waits until it is gone.
+    async fn stop(&self) {
+        self.cancel.cancel();
+        let _ = self.one_at_a_time.acquire().await;
+    }
+}
+
+/// `fcvm snapshot rehearse` for this server's sandboxes.
+fn rehearse_command(state: &AppState, snapshot: &str) -> tokio::process::Command {
+    let mut command = super::podman::child_command(&state.fcvm_bin);
+    if let Some(pool) = &state.pool {
+        command.env(crate::netpool::proto::NAME_ENV, pool);
+    }
+    command
+        .args(["snapshot", "rehearse", snapshot, "--ready-timeout"])
+        .arg(state.create_timeout.as_secs().to_string())
+        .args(["--rootless-stack", state.rootless_stack.name()]);
+    command
+}
+
+/// Rehearses the snapshot a new sandbox started from, in the background. The sandbox is already
+/// answered for, and a failure changes nothing for later ones.
+fn rehearse(state: &SharedState, vm: &VmState) {
+    let (Some(rehearsals), Some(name), Some(generation)) = (
+        &state.rehearsals,
+        vm.config.snapshot_name.clone(),
+        vm.config.snapshot_generation,
+    ) else {
+        return;
+    };
+    if !rehearsals.first_seen(&name, generation) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(rehearsals) = &state.rehearsals else {
+            return;
+        };
+        let Ok(_turn) = rehearsals.one_at_a_time.acquire().await else {
+            return;
+        };
+        if rehearsals.cancel.is_cancelled() {
+            return;
+        }
+        let guard = state.create_timeout * 2 + REHEARSAL_GUARD;
+        let mut command = rehearse_command(&state, &name);
+        match super::podman::run_recording(&mut command, guard, &rehearsals.cancel).await {
+            Ok(()) => info!(snapshot = %name, "Rehearsed the sandboxes' snapshot"),
+            Err(_) if rehearsals.cancel.is_cancelled() => {}
+            Err(e) => warn!(snapshot = %name, error = %format!("{e:#}"),
+                "Could not rehearse the sandboxes' snapshot; they start from it as it is"),
+        }
+    });
 }
 
 type SharedState = Arc<AppState>;
@@ -656,6 +739,7 @@ async fn create_sandbox(
         snapshot = ?vm.config.snapshot_name,
         "Sandbox created"
     );
+    rehearse(&state, &vm);
 
     let info = SandboxInfo {
         sandbox_id,
@@ -1688,6 +1772,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
+        rehearsals: (!args.no_rehearse && !args.no_snapshot && !env_no_snapshot)
+            .then(Rehearsals::new),
     });
 
     // Spawn idle timeout reaper
@@ -1751,6 +1837,9 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             server.await
         }
     };
+    if let Some(rehearsals) = &state.rehearsals {
+        rehearsals.stop().await;
+    }
     if let Some(pool) = pool {
         pool.stop().await;
     }
@@ -1763,6 +1852,19 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each snapshot generation is rehearsed once, failed or not, and `--no-rehearse` turns
+    /// it off.
+    #[test]
+    fn a_generation_is_rehearsed_once() {
+        let rehearsals = Rehearsals::new();
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(rehearsals.first_seen("example-startup", one));
+        assert!(!rehearsals.first_seen("example-startup", one));
+        assert!(rehearsals.first_seen("example-startup", two));
+        assert!(!parse_serve(&[]).unwrap().no_rehearse);
+        assert!(parse_serve(&["--no-rehearse"]).unwrap().no_rehearse);
+    }
 
     fn parse_serve(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
         use clap::Parser;

@@ -174,6 +174,16 @@ impl Target {
     /// generation has its own set, is marked as getting none, or another clone holds the claim.
     /// A provisional set does not stop it.
     pub fn reserve(&self) -> Result<Option<Claim>> {
+        self.reserve_with(libc::LOCK_NB)
+    }
+
+    /// [`Self::reserve`], but behind a clone that holds the claim: it waits until that one has
+    /// recorded or has gone, so None means only that there is nothing left to record. Blocks.
+    pub fn reserve_in_turn(&self) -> Result<Option<Claim>> {
+        self.reserve_with(0)
+    }
+
+    fn reserve_with(&self, wait: i32) -> Result<Option<Claim>> {
         use std::os::fd::AsRawFd;
         if self.recorded().is_some() || self.marked_unrecordable() {
             return Ok(None);
@@ -182,7 +192,7 @@ impl Target {
         let claim = crate::utils::open_shared_lock_file(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | wait) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 return Ok(None);
@@ -786,6 +796,34 @@ mod tests {
         );
         drop(first);
         assert!(target.claim(std::process::id()).unwrap().is_some());
+    }
+
+    /// `snapshot rehearse`'s clone waits behind a clone that holds the claim, and takes it when
+    /// that one goes without having recorded.
+    #[test]
+    fn a_claim_in_turn_waits_for_the_holder() {
+        let (_dir, snapshot, memory, config) = generation(16);
+        let target = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        let held = target.reserve().unwrap().unwrap();
+        assert!(target.reserve().unwrap().is_none());
+        let waiting = target.clone();
+        let waiter = std::thread::spawn(move || waiting.reserve_in_turn().unwrap().is_some());
+        // The kernel lists a blocked lock as `-> FLOCK ... <device>:<inode> ...`.
+        let inode = std::fs::metadata(target.with_suffix(".claim"))
+            .unwrap()
+            .ino();
+        while !waiter.is_finished() {
+            let locks = std::fs::read_to_string("/proc/locks").unwrap();
+            if locks
+                .lines()
+                .any(|line| line.contains("-> FLOCK") && line.contains(&format!(":{inode} ")))
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(held);
+        assert!(waiter.join().unwrap(), "it gave up instead of waiting");
     }
 
     /// A clone killed while it holds the claim, without any cleanup, is taken over: the kernel

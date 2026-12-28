@@ -2230,6 +2230,37 @@ restore that cannot write it fails. A running container that has the guest's lis
 new one too. A container with a resolv.conf of its own, or with other name servers in it,
 keeps what it has.
 
+#### Rehearsed startup snapshots (`fcvm snapshot rehearse`)
+
+A startup snapshot is saved when its container first becomes healthy. `fcvm snapshot rehearse NAME` (`src/commands/snapshot_rehearse.rs`) improves one in two steps:
+
+1. **Rehearsal.** A VM restored from the snapshot waits for Healthy, and a snapshot of that VM replaces the one it came from. If this fails before the replacement, the old snapshot stays. VMs that already run keep the memory file they mapped. A restore of this snapshot that begins while it is being replaced waits on the snapshot's generation lock.
+2. **Recording.** A second VM is restored from the new snapshot and stops once the snapshot's write set is recorded: which memory pages a VM writes in the 2 s after its restore. The set holds their locations, not what was written. For later VMs restored from the memory file, a Firecracker build that takes write sets makes private copies of those pages from the snapshot before the VM runs (`src/storage/write_set.rs`). Without this step the first VM that lives 2 s past its restore records the set, and each VM that tries starts without one, so sandboxes that end sooner never leave a set.
+
+Both VMs resume the snapshot's container and run it until it is healthy, with outbound network and no published ports, so a workload that calls out when it resumes does so two more times. Each has `--ready-timeout` seconds, 120 by default. `--confine` and `--rootless-stack` apply to both.
+
+A rehearsed snapshot records its own name as its parent (`parent_snapshot` in its `config.json`), which is how a second `rehearse` knows to skip the first step. It skips the second when the snapshot has its own write set or is marked as getting none. A recording that finds no written page, or more than a quarter of the memory image, marks it so and leaves no set, and `rehearse` still succeeds.
+
+`rehearse` accepts only startup snapshots of Firecracker VMs that `podman run`, `podman prepare` or `serve` made. It refuses these, and says why:
+
+- a snapshot with no memory image of its own (disk-only or an overlay);
+- published ports or a restore hook: the rehearsal's VM has neither, so the new snapshot would not record them;
+- host directories or NFS shares, which the rehearsal's workload could write to;
+- huge pages or a GPU, whose restores take no write set;
+- a balloon, a terminal, or access to the host's metadata service.
+
+`fcvm serve` runs it in the background after it creates a sandbox, once for each snapshot generation its sandboxes start from, one rehearsal at a time. A failure is logged as a warning and not retried for that generation until the server restarts, and sandboxes keep starting from the snapshot as it is. A rehearsal that runs longer than twice `--create-timeout` plus 180 s is stopped, and so is one that is running at shutdown. `--no-rehearse` turns it off, and so does `--no-snapshot`.
+
+Measured on 2026-12-28 on one x86 host with 96 hardware threads, with no reboot between rounds: 512 MiB VMs that run a Python server, 100 started at once, medians of 3 to 4 rounds. The first two rows ran without a write set.
+
+| Startup snapshot | Start to healthy | Memory per VM |
+|---|---|---|
+| as first saved | 400 ms | 32.7 MiB |
+| rehearsed | 351 ms | 24.1 MiB |
+| rehearsed, with its own write set | 317 ms | 25.4 MiB |
+
+The pages of the write set are private copies, which is why the last row uses more memory than the second. A second rehearsal did not help: 365 against 354 ms in one session, both without a write set.
+
 #### `fcvm snapshot ls`
 
 **Purpose**: List running memory servers.

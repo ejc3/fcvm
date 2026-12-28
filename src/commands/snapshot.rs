@@ -303,6 +303,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args).await,
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
+        SnapshotCommands::Rehearse(args) => super::snapshot_rehearse::cmd(args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
         SnapshotCommands::Pack(args) => super::snapshot_remote::cmd_pack(args).await,
         SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
@@ -5846,6 +5847,13 @@ async fn cmd_snapshot_run_inner(
                 std::env::var_os("FCVM_STRACE_FC").is_some(),
             );
             let (claim, write_set) = match &write_set_target {
+                Some(target) if records && args.stop_after_write_set => {
+                    let target = target.clone();
+                    let claim = tokio::task::spawn_blocking(move || target.reserve_in_turn())
+                        .await
+                        .context("the wait for the write set's claim");
+                    (setup_try!(claim.and_then(|claim| claim)), None)
+                }
                 Some(target) if records => target.plan_restore(),
                 Some(target) => (None, target.for_restore()),
                 None => (None, None),
@@ -6482,6 +6490,7 @@ async fn cmd_snapshot_run_inner(
     ) = if args.startup_snapshot_base_key.is_some()
         || args.prepare.is_some()
         || args.write_set_probe
+        || args.stop_after_write_set
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Some(tx), Some(rx))
@@ -6490,12 +6499,13 @@ async fn cmd_snapshot_run_inner(
     };
     // `snapshot create`'s probe stops once its write set is published and it is healthy: the
     // first is sent when the publication is over, the second is the startup trigger above.
-    let (mut probe_write_set_done, mut probe_write_set_published) = if args.write_set_probe {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
+    let (mut probe_write_set_done, mut probe_write_set_published) =
+        if args.write_set_probe || args.stop_after_write_set {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
     // Wait for fc-agent output connection before starting health monitor.
     // This ensures the deterministic handshake chain is complete:
@@ -6567,6 +6577,9 @@ async fn cmd_snapshot_run_inner(
         warn!("the write-set probe's output never connected; stopping it unrecorded");
         super::common::request_process_shutdown();
     }
+    if !output_connected {
+        drop(probe_write_set_done.take());
+    }
     if output_connected {
         if write_set_probe {
             // The probe's server tracked its writes; RECORD_AFTER after the restore completed,
@@ -6613,9 +6626,13 @@ async fn cmd_snapshot_run_inner(
                 ),
                 _ => None,
             };
+            // For `stop_after_write_set`: dropped when the recording is over, which is now when
+            // this clone makes none.
+            let done = probe_write_set_done.take();
             if let Some(recording) = claimed {
                 let cancel = health_cancel_token.clone();
                 tokio::spawn(async move {
+                    let _done = done;
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
@@ -8666,7 +8683,7 @@ mod tests {
         let claim = inner
             .find("Some(target) if records => target.plan_restore(),")
             .expect("the claim is taken only when the clone records");
-        assert!(records < claim && claim - records < 400);
+        assert!(records < claim && claim - records < 800);
         assert_eq!(inner.matches("plan_restore()").count(), 1);
     }
 
@@ -11503,6 +11520,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            stop_after_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,
@@ -12316,6 +12334,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            stop_after_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,
