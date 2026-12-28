@@ -5232,6 +5232,7 @@ mod tests {
             on_restore: None,
             guest_thp: None,
             privileged: false,
+            ready_exec: false,
             interactive: false,
             tty: false,
             strace_agent: false,

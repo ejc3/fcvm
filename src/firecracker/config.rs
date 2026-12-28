@@ -76,6 +76,11 @@ pub struct FirecrackerConfig {
     /// Affects container capabilities and MMDS plan.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub privileged: bool,
+    /// Whether fc-agent keeps a ready exec session (`--ready-exec`). In the key because
+    /// fc-agent reads it from the Plan at boot and the waiting process is in the
+    /// snapshot, so a restore cannot add or remove it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ready_exec: bool,
     /// Whether to allocate a TTY for the container.
     /// Affects MMDS plan and container PTY allocation.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -281,6 +286,7 @@ impl Default for FirecrackerConfig {
             env_vars: Vec::new(),
             volume_mounts: Vec::new(),
             privileged: false,
+            ready_exec: false,
             tty: false,
             interactive: false,
             non_blocking_output: false,
@@ -710,6 +716,7 @@ impl FirecrackerConfig {
                     "gpu_driver": runtime.gpu_driver_device.as_ref().map(|device| serde_json::json!({ "device": device })),
                     "await_gpu_restore": runtime.await_gpu_restore,
                     "privileged": self.privileged,
+                    "ready_exec": self.ready_exec,
                     "user": self.user.as_deref(),
                     "subuid_start": runtime.subuid_start,
                     "subuid_count": runtime.subuid_count,
@@ -1172,6 +1179,22 @@ mod tests {
         let mut config2 = test_config();
         config2.privileged = true;
         assert_ne!(config1.snapshot_key(), config2.snapshot_key());
+    }
+
+    /// `--ready-exec` is part of the key and reaches fc-agent in the Plan.
+    #[test]
+    fn the_ready_exec_mode_is_keyed_and_told_to_the_guest() {
+        let off = test_config();
+        let mut on = test_config();
+        on.ready_exec = true;
+        assert_ne!(off.snapshot_key(), on.snapshot_key());
+        for config in [off, on] {
+            let plan = config.to_mmds_json(test_mmds_runtime());
+            assert_eq!(
+                plan.pointer("/latest/container-plan/ready_exec"),
+                Some(&serde_json::json!(config.ready_exec))
+            );
+        }
     }
 
     /// Guest failpoints ride the kernel cmdline and are baked into the snapshot,

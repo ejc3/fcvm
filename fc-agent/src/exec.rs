@@ -454,6 +454,16 @@ fn refusal_frame() -> Vec<u8> {
     .encode()
 }
 
+/// What a client is sent whose command went to the ready session and may or may not have
+/// run.
+fn lost_frame(reason: &str) -> Vec<u8> {
+    exec_proto::Message::Error(format!(
+        "the command was sent to the ready exec session and whether it ran is not known \
+         ({reason}); it was not run again"
+    ))
+    .encode()
+}
+
 /// Whether `request` is the host's `fc-agent --resume-snapshot-network`, run in the guest.
 fn is_the_boundary_resume(request: &ExecRequest) -> bool {
     !request.in_container
@@ -490,6 +500,28 @@ async fn handle_connection(client_fd: OwnedFd) {
         use std::io::Write;
         let _ = std::fs::File::from(conn).write_all(&refusal_frame());
         return;
+    }
+
+    if crate::ready::enabled() && needs_no_podman(&request) {
+        let id = direct_container().await.map(|(_, id)| id);
+        let env = container_env(&request);
+        match crate::ready::claim(&request, id.as_deref(), &env).await {
+            crate::ready::Claim::Started(spawned) => {
+                let mut spec = session_spec(&request);
+                // crun is the command's parent, and no monitor: as for a direct exec.
+                spec.kill_on_disconnect = false;
+                spec.record_in = None;
+                crate::tty::run_started(conn, spec, *spawned).await;
+                return;
+            }
+            crate::ready::Claim::Lost(reason) => {
+                eprintln!("[fc-agent] exec: the ready session is lost: {reason}");
+                use std::io::Write;
+                let _ = std::fs::File::from(conn).write_all(&lost_frame(&reason));
+                return;
+            }
+            crate::ready::Claim::AsUsual => {}
+        }
     }
 
     // Kept until the session ends: it removes the files crun reads.
@@ -611,18 +643,26 @@ impl Drop for DirectExec {
     }
 }
 
+/// The container crun may run a plain command in as `podman exec` would: root's, the only
+/// one, its users unchanged since its start.
+async fn direct_container() -> Option<(&'static crate::container::ContainerRuntime, String)> {
+    if !crate::container::podman_cmd_prefix().is_empty() {
+        return None;
+    }
+    let (runtime, id) = crate::healthcheck::container_id().await.ok()?;
+    (only_container(&runtime.crun_root, &id) && users_unchanged(&runtime.crun_root, &id))
+        .then_some((runtime, id))
+}
+
 /// `request` as a `crun exec`, or None when podman has to run it: the request needs podman,
 /// the container is another user's or not the only one, its users have changed, or its state
 /// cannot be read.
 async fn direct_exec(request: &ExecRequest) -> Option<DirectExec> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !needs_no_podman(request) || !crate::container::podman_cmd_prefix().is_empty() {
+    if !needs_no_podman(request) {
         return None;
     }
-    let (runtime, id) = crate::healthcheck::container_id().await.ok()?;
-    if !only_container(&runtime.crun_root, &id) || !users_unchanged(&runtime.crun_root, &id) {
-        return None;
-    }
+    let (runtime, id) = direct_container().await?;
     let name = format!("exec-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let process = crate::snapshot_network::write_session_process(
         runtime,
