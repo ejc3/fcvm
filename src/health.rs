@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::paths;
-use crate::state::{truncate_id, HealthStatus, StateManager};
+use crate::state::{truncate_id, HealthStatus, StateManager, VmState};
 
 /// Health check polling intervals.
 /// During startup, the interval adapts to match how long each check takes
@@ -219,12 +219,14 @@ pub fn spawn_health_monitor_full(
             let mut persisted = false;
             if check_ok {
                 match state_manager
-                    .update_health_status(&vm_id, health_status, exit_code)
+                    .persist_health(&vm_id, health_status, exit_code)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(written) => {
                         persisted = true;
-                        notify_parent(&state_manager, &vm_id, health_status).await;
+                        if let Some(state) = written {
+                            notify_parent(&state);
+                        }
                     }
                     Err(e) => {
                         warn!(target: "health-monitor", error = %e, "persisting health status failed");
@@ -295,19 +297,15 @@ pub fn spawn_health_monitor_full(
 }
 
 /// Tell the process that started this one, if it asked, once the VM is healthy or its container
-/// has stopped (`crate::ready_notice`). Called after the state file says so, so whoever hears it
-/// finds the same there.
-async fn notify_parent(state_manager: &StateManager, vm_id: &str, status: HealthStatus) {
-    if !matches!(status, HealthStatus::Healthy | HealthStatus::Stopped)
-        || !crate::ready_notice::is_wanted()
-    {
-        return;
-    }
-    match state_manager.load_state(vm_id).await {
-        Ok(state) => crate::ready_notice::send(&state),
-        Err(e) => {
-            warn!(target: "health-monitor", error = %e, "reading the state for the ready notice")
-        }
+/// has stopped (`crate::ready_notice`). `state` is what was just written to the state file, so
+/// whoever hears it finds the same there. It is not read back: a read that failed would lose
+/// the notice, and with it a stopped container's exit code.
+fn notify_parent(state: &VmState) {
+    if matches!(
+        state.health_status,
+        HealthStatus::Healthy | HealthStatus::Stopped
+    ) {
+        crate::ready_notice::send(state);
     }
 }
 
@@ -1702,6 +1700,16 @@ fn build_netns_curl_args(
 
 #[cfg(test)]
 mod tests {
+
+    /// The ready notice is the state the monitor wrote. Reading it back could fail after
+    /// Stopped was persisted, and the parent would never hear the exit code (#3109).
+    #[test]
+    fn the_ready_notice_does_not_read_the_state_again() {
+        let source = include_str!("health.rs");
+        let start = source.find("fn notify_parent(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(!body.contains("load_state"), "{body}");
+    }
 
     /// The path that `current_exe` gives has " (deleted)" at its end once an upgrade has
     /// replaced the file, and an installed copy must not stand in for the running one.
