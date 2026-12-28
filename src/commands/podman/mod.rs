@@ -4632,13 +4632,9 @@ fn recording_restore_command(
     confine: bool,
     rootless_stack: crate::cli::RootlessStack,
 ) -> tokio::process::Command {
-    let stack = match rootless_stack {
-        crate::cli::RootlessStack::Pasta => "pasta",
-        crate::cli::RootlessStack::Tun => "tun",
-    };
     let mut command = restore_probe_command(exe, snapshot_key, name);
     command
-        .args(["--rootless-stack", stack])
+        .args(["--rootless-stack", rootless_stack.name()])
         .args(["--exec", "true"])
         .args(confine.then_some("--confine"))
         .env("FCVM_FORCE_UFFD", "1");
