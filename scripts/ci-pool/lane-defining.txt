@@ -40,6 +40,8 @@ scripts/passt-guest-mac.patch
 scripts/passt-no-neigh-notify.patch
 scripts/passt-pool-init.patch
 scripts/passt-skip-empty-fwd-sync.patch
+scripts/passt-window-1-underflow.patch
+scripts/passt-window-2-local.patch
 scripts/podman-build-proxy-args.sh
 scripts/preflight.sh
 scripts/prune-cargo-target.sh

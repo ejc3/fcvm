@@ -44,11 +44,14 @@ async function viewer(browser: Browser): Promise<Page> {
  * holds: its rectangle of the 3D view's one WebGL canvas, or its own canvas with the flat map.
  * The rectangle is copied onto the background colour, so a pixel nothing was drawn on (outside
  * the source, or never painted) reads as background, and a transparent pixel is never a drawn one.
- * `blank` reads where nothing is drawn instead (beside the WebGL canvas's bitmap, or a canvas of
- * the tile's size that nobody painted), which must read as no picture: the helper's own check.
+ * Only the background's exact colour counts as not drawn: leaves in the shade are within a few
+ * steps of it, and a camera under a tree has more than a tenth of its picture in them.
+ * Two sources are the helper's own checks: `nothing` reads where nothing is drawn (beside the WebGL
+ * canvas's bitmap, or a canvas of the tile's size that nobody painted), and must read as no
+ * picture; `shade` reads a canvas of the tile's size painted in such a leaf's colour.
  */
-async function drawnShare(page: Page, slot: string, blank = false): Promise<{ share: number; colours: number }> {
-  return page.getByTestId(`mc-canvas-${slot}`).evaluate((c: HTMLCanvasElement, blank: boolean) => {
+async function drawnShare(page: Page, slot: string, from: "tile" | "nothing" | "shade" = "tile"): Promise<{ share: number; colours: number }> {
+  return page.getByTestId(`mc-canvas-${slot}`).evaluate((c: HTMLCanvasElement, from: "tile" | "nothing" | "shade") => {
     const gl = document.querySelector<HTMLCanvasElement>('[data-renderer="3d"] [data-testid="mc-gl"]');
     const copy = document.createElement("canvas");
     let src: HTMLCanvasElement = c;
@@ -62,12 +65,19 @@ async function drawnShare(page: Page, slot: string, blank = false): Promise<{ sh
       copy.width = Math.max(1, Math.round(r.width * k));
       copy.height = Math.max(1, Math.round(r.height * k));
       src = gl;
-      sx = blank ? gl.width + 16 : Math.round((r.left - g.left) * k);
+      sx = from === "nothing" ? gl.width + 16 : Math.round((r.left - g.left) * k);
       sy = Math.round((r.top - g.top) * k);
     } else {
       copy.width = c.width;
       copy.height = c.height;
-      if (blank) src = Object.assign(document.createElement("canvas"), { width: c.width, height: c.height });
+      if (from === "nothing") src = Object.assign(document.createElement("canvas"), { width: c.width, height: c.height });
+    }
+    if (from === "shade") {
+      src = Object.assign(document.createElement("canvas"), { width: copy.width, height: copy.height });
+      sx = sy = 0;
+      const shade = src.getContext("2d")!;
+      shade.fillStyle = "rgb(7, 13, 9)";
+      shade.fillRect(0, 0, src.width, src.height);
     }
     const ctx = copy.getContext("2d")!;
     ctx.fillStyle = "#06080b";
@@ -77,11 +87,11 @@ async function drawnShare(page: Page, slot: string, blank = false): Promise<{ sh
     let drawn = 0;
     const colours = new Set<number>();
     for (let i = 0; i < d.length; i += 4) {
-      if (d[i + 3] !== 0 && Math.abs(d[i]! - 6) + Math.abs(d[i + 1]! - 8) + Math.abs(d[i + 2]! - 11) > 12) drawn++;
+      if (d[i + 3] !== 0 && (d[i] !== 6 || d[i + 1] !== 8 || d[i + 2] !== 11)) drawn++;
       if (i % 64 === 0) colours.add((d[i]! << 16) | (d[i + 1]! << 8) | d[i + 2]!);
     }
     return { share: drawn / (d.length / 4), colours: colours.size };
-  }, blank);
+  }, from);
 }
 
 const stageNow = (page: Page) => page.evaluate(() => window.__minecraft!.stage());
@@ -107,7 +117,9 @@ test("each tile draws its world from its own view socket, and says its slot, tic
   const v = await view(page);
   expect(v.title).toBe("Minecraft");
   // where nothing is drawn the sampling reads no picture, so a share below is a picture's
-  expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
+  expect(await drawnShare(page, SLOTS[0]!, "nothing")).toEqual({ share: 0, colours: 1 });
+  // and a picture as dark as leaves in the shade is a picture
+  expect(await drawnShare(page, SLOTS[0]!, "shade")).toEqual({ share: 1, colours: 1 });
   for (const slot of SLOTS) {
     // the world is drawn, in many colours, over nearly the whole tile
     await expect.poll(async () => (await drawnShare(page, slot)).share, { message: slot }).toBeGreaterThan(0.9);
@@ -878,7 +890,7 @@ test("a browser with no WebGL2 gets the flat map, and the page says so", async (
   // a map from above needs no blocks, and does not ask for them
   expect(Object.values(await tilesNow(page)).map((t) => t.blocks)).toEqual(SLOTS.map(() => false));
   await expect(page.getByTestId("mc-note")).toHaveText("Flat map: no WebGL2 in this browser.");
-  expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
+  expect(await drawnShare(page, SLOTS[0]!, "nothing")).toEqual({ share: 0, colours: 1 });
   for (const slot of SLOTS) {
     await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(new RegExp(`^${slot}, running.*, flat map$`));
     // the canvas is a button that says what it does; what it shows is its description

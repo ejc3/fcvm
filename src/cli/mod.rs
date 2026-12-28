@@ -108,7 +108,14 @@ pub fn build_runtime(cmd: &Commands) -> std::io::Result<tokio::runtime::Runtime>
     let env = std::env::var("FCVM_RUNTIME_WORKERS").ok();
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     exit_when_a_thread_cannot_start();
-    build_runtime_with(cmd, env.as_deref(), cpus)
+    // Tokio's builder returns a refused thread as the bare error of the system.
+    build_runtime_with(cmd, env.as_deref(), cpus).map_err(|e| {
+        let what = match e.kind() {
+            std::io::ErrorKind::WouldBlock => "worker threads",
+            _ => "runtime",
+        };
+        std::io::Error::new(e.kind(), format!("fcvm could not start its {what}: {e}"))
+    })
 }
 
 /// The start of tokio's panic message when the system refuses it a thread: a runtime worker,
@@ -119,12 +126,10 @@ const THREAD_REFUSED: &str = "OS can't spawn worker thread";
 /// a cgroup's pids.max, memory for a stack) prints one error and exits 1. Other panics go to
 /// the hook that was installed before.
 ///
-/// Tokio panics when it cannot start a thread, wherever that happens. In the runtime's
-/// builder the unwind then waits for ever: it drops the pool that holds the workers already
-/// started, which joins them, and nothing has told them to stop. A `snapshot create` that hung
-/// so held its caller for as long as the caller waited. A blocking-pool thread refused later
-/// panicked the task that asked for it, and the command exited 101, a crash to its caller
-/// (#2627).
+/// Tokio returns an error when the runtime's builder is refused a worker (since 1.55; before,
+/// it panicked there and the unwind waited for ever for the workers already started). It
+/// panics when a thread is refused later: a refused blocking-pool thread panicked the task
+/// that asked for it, and the command exited 101, a crash to its caller (#2627).
 fn exit_when_a_thread_cannot_start() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {

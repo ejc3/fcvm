@@ -1,6 +1,7 @@
 //! The image's HEALTHCHECK, run by the agent with `crun exec` and pushed to the host.
 //!
-//! podman runs no check and no timer for the container ([`crate::container::PODMAN_NO_HEALTH_TIMER`]):
+//! podman is given no check for the container (`--no-healthcheck`) and runs no timer
+//! ([`crate::container::PODMAN_NO_HEALTH_TIMER`]):
 //! each check would start a podman process, and so would each time the host asked for the
 //! result, and a restored clone pays for both in memory it has to write.
 //!

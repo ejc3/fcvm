@@ -30,16 +30,17 @@ const UPSTREAM_ARCHIVE_SHA256: &str =
     "9343080edb28514ab6a89d602ab7e1240c1956ac71f2bcadc82a6cd2f5ae5656";
 /// The archive both builds build: the pin with the patches below applied, as
 /// scripts/publish-passt-archive.sh packs it, uploaded as a release asset.
-const ARCHIVE_SHA256: &str = "8b2876b0b52db872b53eece1b9d0d6ee1ad1e6aff8fb62331f98b88ae75cecab";
+const ARCHIVE_SHA256: &str = "f4cb23a5debb49b8390d0a6728665a2cef3f995c5eacc8bd62b120d6362e4fca";
 
 /// Every carried patch, in the order scripts/publish-passt-archive.sh applies them,
-/// pinned by content: a patch that changes needs a new archive. All but the last three serve
+/// pinned by content: a patch that changes needs a new archive. All but the last five serve
 /// the pastas of a namespace pool (`fcvm netpool serve`): an option to run without the
 /// neighbour listener, and four that give the control socket a reset answered with
-/// a status (`src/network/pesto.rs` is the client). Of the last three, one keeps pasta
+/// a status (`src/network/pesto.rs` is the client). Of the last five, one keeps pasta
 /// from taking the bridge's MAC address for the guest's, one keeps it from going through
-/// its table of connections after every few events, and one keeps it from writing all of
-/// its empty packet tables at start.
+/// its table of connections after every few events, one keeps it from writing all of
+/// its empty packet tables at start, and two size the TCP window for a connection to this
+/// host by the space in pasta's send buffer.
 const PATCHES: &[(&str, &str)] = &[
     (
         "scripts/passt-no-neigh-notify.patch",
@@ -76,6 +77,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "scripts/passt-pool-init.patch",
         "c333b2e5f21d0db687f273f6432b87d0a2a3529437c1db484caf112b6346327f",
+    ),
+    (
+        "scripts/passt-window-1-underflow.patch",
+        "c6499c069f5b55ba807501306c5811deae36d76ae460a8ab5525622bb5fe4707",
+    ),
+    (
+        "scripts/passt-window-2-local.patch",
+        "d598d0f1dc472cdb3502bc4d1384739efb980aede2a37dbf2bbda19efdfb62c0",
     ),
 ];
 
