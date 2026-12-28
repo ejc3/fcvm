@@ -1036,9 +1036,7 @@ mod tests {
                 let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
             }
         });
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let nobody = closed.local_addr().unwrap();
-        drop(closed);
+        let (_held, nobody) = crate::test_ports::refused_address();
         for (text, says) in [
             ("http://store.example/a?sig=TOKEN".to_string(), "is not"),
             (urls("s3://bucket/a?sig=TOKEN"), "https or http"),
