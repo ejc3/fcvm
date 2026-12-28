@@ -3851,7 +3851,8 @@ fn ci_apt_get_waits_less_for_a_lock_on_a_hosted_runner() {
 }
 
 /// A PATH whose `timeout` runs the command with `LIMITED` set and ends nothing itself, so a fake
-/// apt-get knows that it has a limit and plays the end of it.
+/// apt-get knows that it has a limit and plays the end of it. It takes no limit but the two the
+/// tests give the script, 61 s for an update and 62 s for a download.
 fn path_with_a_fake_timeout(dir: &std::path::Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
@@ -3859,7 +3860,7 @@ fn path_with_a_fake_timeout(dir: &std::path::Path) -> String {
     let fake = bin.join("timeout");
     std::fs::write(
         &fake,
-        "#!/bin/bash\n[[ $1 == --kill-after=* && $2 =~ ^[0-9]+$ ]] || exit 125\nshift 2\n\
+        "#!/bin/bash\n[[ $1 == --kill-after=* && $2 == 6[12] ]] || exit 125\nshift 2\n\
          LIMITED=1 exec \"$@\"\n",
     )
     .unwrap();
@@ -3945,6 +3946,9 @@ esac
             .env("APT_ETC", etc)
             .env("APT_LOCK_WAIT", lock_wait)
             .env("APT_ARCH", "amd64")
+            .env("APT_UPDATE_LIMIT_S", "61")
+            .env("APT_DOWNLOAD_LIMIT_S", "62")
+            .env_remove("LIMITED")
             .env("PATH", path_with_a_fake_timeout(&dir))
             .env("RUNNER_TEMP", &job)
             .env("APT_LOCK_RETRY_S", "0")
@@ -4113,6 +4117,9 @@ esac
         .env("SUDO", "")
         .env("APT_ETC", &etc)
         .env("APT_ARCH", "arm64")
+        .env("APT_UPDATE_LIMIT_S", "61")
+        .env("APT_DOWNLOAD_LIMIT_S", "62")
+        .env_remove("LIMITED")
         .env("PATH", path_with_a_fake_timeout(&dir))
         .env("RUNNER_TEMP", &job)
         .env("APT_LOCK_RETRY_S", "0")
@@ -5689,6 +5696,9 @@ fn run_follow_up(dir: &std::path::Path, plan: &[&str], args: &[&str]) -> Vec<Str
         .env("APT_ETC", dir.join("etc-apt"))
         .env("APT_LOCK_WAIT", "600")
         .env("APT_ARCH", "amd64")
+        .env("APT_UPDATE_LIMIT_S", "61")
+        .env("APT_DOWNLOAD_LIMIT_S", "62")
+        .env_remove("LIMITED")
         .env("PATH", path_with_a_fake_timeout(dir))
         .env("RUNNER_TEMP", &job)
         .env("APT_LOCK_RETRY_S", "0")
