@@ -170,25 +170,34 @@ impl Target {
         }
     }
 
-    /// Takes the recording's claim without waiting, before the restore. None when the
-    /// generation has its own set, is marked as getting none, or another clone holds the claim.
-    /// A provisional set does not stop it.
-    pub fn reserve(&self) -> Result<Option<Claim>> {
-        self.reserve_with(libc::LOCK_NB)
-    }
-
     /// Whether a restore of this generation would still record its set.
     pub fn unrecorded(&self) -> bool {
         self.recorded().is_none() && !self.marked_unrecordable()
     }
 
-    /// [`Self::reserve`], but behind a clone that holds the claim: it waits until that one has
-    /// recorded or has gone, so None means only that there is nothing left to record. Blocks.
-    pub fn reserve_in_turn(&self) -> Result<Option<Claim>> {
-        self.reserve_with(0)
+    /// [`Self::reserve`], but behind a clone that holds the claim: it asks again until that one
+    /// has recorded or has gone. None when there is nothing left to record, or once `cancel` is.
+    pub async fn reserve_in_turn(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Claim>> {
+        while self.unrecorded() {
+            if let Some(claim) = self.reserve()? {
+                return Ok(Some(claim));
+            }
+            // Not a blocking flock, which a shutdown could not end.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(None),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        Ok(None)
     }
 
-    fn reserve_with(&self, wait: i32) -> Result<Option<Claim>> {
+    /// Takes the recording's claim without waiting, before the restore. None when the
+    /// generation has its own set, is marked as getting none, or another clone holds the claim.
+    /// A provisional set does not stop it.
+    pub fn reserve(&self) -> Result<Option<Claim>> {
         use std::os::fd::AsRawFd;
         if !self.unrecorded() {
             return Ok(None);
@@ -197,7 +206,7 @@ impl Target {
         let claim = crate::utils::open_shared_lock_file(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | wait) } != 0 {
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 return Ok(None);
@@ -803,32 +812,30 @@ mod tests {
         assert!(target.claim(std::process::id()).unwrap().is_some());
     }
 
-    /// `serve`'s recording clone waits behind a clone that holds the claim, and takes it when
-    /// that one goes without having recorded.
-    #[test]
-    fn a_claim_in_turn_waits_for_the_holder() {
+    /// `serve`'s recording clone waits behind a clone that holds the claim, takes it when that
+    /// one goes without having recorded, and stops waiting when it is shut down.
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_in_turn_waits_for_the_holder_or_a_shutdown() {
         let (_dir, snapshot, memory, config) = generation(16);
         let target = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let hour = std::time::Duration::from_secs(3600);
         let held = target.reserve().unwrap().unwrap();
-        assert!(target.reserve().unwrap().is_none());
-        let waiting = target.clone();
-        let waiter = std::thread::spawn(move || waiting.reserve_in_turn().unwrap().is_some());
-        // The kernel lists a blocked lock as `-> FLOCK ... <device>:<inode> ...`.
-        let inode = std::fs::metadata(target.with_suffix(".claim"))
-            .unwrap()
-            .ino();
-        while !waiter.is_finished() {
-            let locks = std::fs::read_to_string("/proc/locks").unwrap();
-            if locks
-                .lines()
-                .any(|line| line.contains("-> FLOCK") && line.contains(&format!(":{inode} ")))
-            {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        let mut waiting = std::pin::pin!(target.reserve_in_turn(&cancel));
+        assert!(
+            tokio::time::timeout(hour, &mut waiting).await.is_err(),
+            "it gave up instead of waiting"
+        );
         drop(held);
-        assert!(waiter.join().unwrap(), "it gave up instead of waiting");
+        let _held = waiting.await.unwrap().expect("the claim is free");
+
+        let waiting = target.reserve_in_turn(&cancel);
+        cancel.cancel();
+        let stopped = tokio::time::timeout(hour, waiting).await;
+        assert!(stopped
+            .expect("a shutdown did not end the wait")
+            .unwrap()
+            .is_none());
     }
 
     /// A clone killed while it holds the claim, without any cleanup, is taken over: the kernel

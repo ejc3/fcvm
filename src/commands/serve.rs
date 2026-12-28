@@ -1843,6 +1843,10 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             }
 
             info!("Shutting down — stopping all sandboxes");
+            // First, so that no recording resumes a container while the sandboxes stop.
+            if let Some(recordings) = &shutdown_state.write_sets {
+                recordings.cancel.cancel();
+            }
             // Drain the map first to release the write lock, then stop handles
             // outside the lock so in-flight API requests aren't blocked.
             let entries: Vec<_> = shutdown_state.sandboxes.write().await.drain().collect();
@@ -1879,6 +1883,16 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shutdown ends the recordings before it waits for the sandboxes to stop.
+    #[test]
+    fn a_shutdown_cancels_the_recordings_first() {
+        let source = include_str!("serve.rs");
+        let shutdown = &source[source.find("info!(\"Shutting down").unwrap()..];
+        let cancel = shutdown.find("recordings.cancel.cancel();");
+        let stop = shutdown.find("stop_all(entries, \"Stopping sandbox\")");
+        assert!(cancel.is_some() && cancel < stop, "{cancel:?} {stop:?}");
+    }
 
     /// Each snapshot generation is recorded once, failed or not, and `--no-record-write-sets`
     /// turns it off.
