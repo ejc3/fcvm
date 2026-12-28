@@ -5,6 +5,7 @@
 // wall page draws, so a mode added to it is covered without a change here.
 import { expect, test, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
+import { admin } from "./helpers.ts";
 
 const SIZES = [
   { name: "phone-390", width: 390, height: 844, touch: true },
@@ -166,4 +167,99 @@ test.describe("the row and the caption", () => {
     await resize(4);
     expect(faults, faults.join("\n")).toEqual([]);
   });
+});
+
+// While the fleet wakes, the waking card, the mode's caption, the page's message boxes and the
+// view links each keep their own room (#3124): none covers another and none is cut off.
+const WAKE_SIZES = SIZES.filter((s) => ["phone-390", "phone-360", "desktop-1728"].includes(s.name));
+const WAKE_BOXES = "[data-testid=sleep-card], .page-caption, .pages-title, nav.mode-switch, [data-testid$=-empty], [data-testid=no-video], [data-testid^=banner-], [data-testid=phones-banner], [data-testid=win-banner]";
+
+async function crowded(page: Page): Promise<string[]> {
+  return page.evaluate((sel) => {
+    const out: string[] = [];
+    const boxes = Array.from(document.querySelectorAll<HTMLElement>(sel))
+      .map((el) => ({ el, r: el.getBoundingClientRect(), name: el.dataset["testid"] ?? el.className.split(" ")[0] }))
+      .filter(({ el, r }) => r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden");
+    boxes.forEach((a, i) => {
+      if (a.r.left < -0.5 || a.r.right > window.innerWidth + 0.5) out.push(`${a.name} leaves the screen sideways`);
+      if (a.el.scrollHeight > a.el.clientHeight + 1 && getComputedStyle(a.el).overflowY !== "visible") out.push(`${a.name} scrolls inside itself`);
+      // Below the fold is fine only where the viewer can scroll to it.
+      let scrolls = false;
+      for (let up: HTMLElement | null = a.el.parentElement; up !== null; up = up.parentElement) {
+        const o = getComputedStyle(up).overflowY;
+        if (up.scrollHeight > up.clientHeight + 1 && (o === "auto" || o === "scroll" || (up === document.documentElement && o === "visible" && getComputedStyle(document.body).overflowY !== "hidden"))) scrolls = true;
+      }
+      if (!scrolls && (a.r.top < -0.5 || a.r.bottom > window.innerHeight + 0.5)) out.push(`${a.name} is off the screen: y ${Math.round(a.r.top)}..${Math.round(a.r.bottom)} of ${window.innerHeight}`);
+      for (let up = a.el.parentElement; up !== null && up !== document.body; up = up.parentElement) {
+        // A box that scrolls can still be read; one that hides its overflow cuts it.
+        if (!["hidden", "clip"].includes(getComputedStyle(up).overflowY)) continue;
+        const u = up.getBoundingClientRect();
+        if (a.r.top < u.top - 0.5 || a.r.bottom > u.bottom + 0.5) out.push(`${a.name} is cut off by ${up.className}: ${Math.round(a.r.height)} px in ${Math.round(u.height)} px`);
+      }
+      for (const b of boxes.slice(i + 1)) {
+        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+        const x = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+        const y = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+        if (x > 0.5 && y > 0.5) out.push(`${a.name} and ${b.name} overlap by ${Math.round(x)}x${Math.round(y)} px`);
+      }
+    });
+    return out;
+  }, WAKE_BOXES);
+}
+
+/** As a real fleet that sleeps: no host is up, so the coordinator lists none of these modes' machines yet. */
+async function listNoMachines(page: Page): Promise<void> {
+  const unlisted = ["phones", "windows", "minecraft"];
+  await page.routeWebSocket(/\/live$/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => server.send(m));
+    server.onMessage((m) => {
+      if (typeof m !== "string") return ws.send(m);
+      const msg = JSON.parse(m) as { type: string; state?: Record<string, unknown>; set?: [string[], unknown][] };
+      for (const mode of unlisted) delete msg.state?.[mode];
+      if (msg.set) msg.set = msg.set.filter(([path]) => !unlisted.includes(path[0] ?? ""));
+      ws.send(JSON.stringify(msg));
+    });
+  });
+}
+
+test.describe("while the fleet wakes", () => {
+  // A wake long enough to look at every page inside it.
+  test.beforeAll(async () => {
+    await admin("/mock/power", { sleep: true, hold: true });
+    await admin("/mock/power", { wake_ms: 600_000, wake: true });
+  });
+  test.afterAll(async () => {
+    await admin("/mock/power", { wake_ms: 1 });
+  });
+
+  for (const size of WAKE_SIZES) {
+    for (const { decodes, listed } of [{ decodes: true, listed: true }, { decodes: false, listed: true }, { decodes: true, listed: false }, { decodes: false, listed: false }]) {
+      test.describe(`${size.name}${decodes ? "" : ", no H.264"}${listed ? "" : ", no machines listed"}`, () => {
+        test.use({ viewport: { width: size.width, height: size.height }, hasTouch: size.touch, isMobile: size.touch });
+
+        test("the waking card covers nothing and nothing cuts it off, in every mode", async ({ page }) => {
+          if (!decodes) {
+            await page.addInitScript(() => {
+              if (typeof VideoDecoder !== "undefined") VideoDecoder.isConfigSupported = async (config) => ({ supported: false, config });
+            });
+          }
+          if (!listed) await listNoMachines(page);
+          const shots = process.env.FLEET_TOPBAR_SHOTS;
+          if (shots) mkdirSync(shots, { recursive: true });
+          const faults: string[] = [];
+          for (const href of await modes(page)) {
+            await page.goto(href);
+            await expect(page.getByTestId("sleep-card")).toContainText("WAKING");
+            if (!decodes && /phones|windows/.test(href)) await expect(page.getByTestId(/^(phones|win)-banner$/)).toBeVisible();
+            if (!listed && /phones|windows|minecraft/.test(href)) await expect(page.getByTestId(/^(phones|win|mc)-empty$/)).toBeVisible();
+            if (!decodes && href === "/") await expect(page.getByTestId("banner-decode")).toBeVisible();
+            if (shots) await page.screenshot({ path: `${shots}/waking-${size.name}-${decodes}-${listed}-${href.replace(/\W+/g, "_")}.png` });
+            faults.push(...(await crowded(page)).map((f) => `${href}: ${f}`));
+          }
+          expect(faults).toEqual([]);
+        });
+      });
+    }
+  }
 });

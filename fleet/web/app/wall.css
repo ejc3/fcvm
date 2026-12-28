@@ -474,6 +474,7 @@ body:has(.verify-pop) .lower-third.asleep { visibility: hidden; }
 /* The overlay layer lets the pointer through; the Wake button takes it. */
 .lower-third .wake { pointer-events: auto; min-width: 120px; justify-content: center; }
 .phone .lower-third { margin: 0 16px; padding: 10px 12px; gap: 8px; }
+.phone .banners { position: static; transform: none; width: auto; margin: 0 16px; }
 .phone .lower-third .dots { gap: 8px 12px; }
 .phone .lower-third .dots li { min-width: 0; }
 @media (prefers-reduced-motion: reduce) {

@@ -41,8 +41,8 @@
 /* In the page's flow under the top bar, so the stage is laid out below it. */
 .phones-banner { position: static; transform: none; align-self: center; flex: none; margin: 0 16px 8px; }
 .phones-empty { top: 40%; font-size: 17px; }
-/* Asleep or waking: the wall's card, over the bottom of the stage. */
-.phones-sleep { position: fixed; z-index: 4; left: 50%; bottom: 72px; transform: translateX(-50%); width: max-content; max-width: 92vw; }
+/* Asleep or waking: the wall's card, in the page's flow above the caption, which it would otherwise cover. */
+.phones-sleep { align-self: center; flex: none; width: max-content; max-width: calc(100% - 32px); margin: 0 16px 12px; }
 /* Above an opened phone's panel (z-index 5), which on a narrow screen covers the bottom. */
 .phones-notice { bottom: 24px; z-index: 6; border-color: var(--refused); color: var(--refused); }
 

@@ -13,6 +13,9 @@ export default defineConfig({
     url: `http://localhost:${PORTS.web}/`,
     env: {
       ...mockServer.env,
+      // Named by a loopback address that is not the page's own, so Starts takes its hosts from the
+      // coordinator's state, as it does against a real fleet (playwright.hosts-starts.config.ts).
+      FLEET_MOCK_HOST: "127.0.0.2",
       FLEET_MOCK_PHONES: "4",
       FLEET_MOCK_PHONE_ZOOM_GAP_MS: "2000",
       FLEET_MOCK_WINDOWS: "4",

@@ -162,7 +162,20 @@ export function WakeCard({ sleep, style, onWake }: { sleep: SleepView; style?: C
   );
 }
 
-export function Overlays({ view, phone, onWake }: { view: WallView; phone: boolean; onWake: () => void }) {
+/** What the whole page has to say: over the image, or under it on an upright phone, where the waking card is. */
+export function Banners({ view }: { view: WallView }) {
+  return view.banners.length > 0 ? (
+    <div className="banners" role="status">
+      {view.banners.map((b) => (
+        <div key={b.kind} className={`banner ${b.kind}`} data-testid={`banner-${b.kind}`}>
+          {b.text}
+        </div>
+      ))}
+    </div>
+  ) : null;
+}
+
+export function Overlays({ view, phone, covered, onWake }: { view: WallView; phone: boolean; covered: boolean; onWake: () => void }) {
   const L = view.layout;
   const showMosaic = L !== null && view.focus === null && view.own === null;
   const img = L?.image;
@@ -282,15 +295,7 @@ export function Overlays({ view, phone, onWake }: { view: WallView; phone: boole
         </>
       ) : null}
       {view.sleep && img && !phone ? <WakeCard sleep={view.sleep} style={{ left: img.x + img.w / 2, top: img.y + img.h * 0.74 }} onWake={onWake} /> : null}
-      {view.banners.length > 0 ? (
-        <div className="banners" role="status">
-          {view.banners.map((b) => (
-            <div key={b.kind} className={`banner ${b.kind}`} data-testid={`banner-${b.kind}`}>
-              {b.text}
-            </div>
-          ))}
-        </div>
-      ) : null}
+      {phone && !covered ? null : <Banners view={view} />}
       {view.notices.length > 0 ? (
         <div className="notices" role="status">
           {view.notices.map((n) => (

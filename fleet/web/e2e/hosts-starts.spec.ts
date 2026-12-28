@@ -558,7 +558,9 @@ test("the wait goes on with a clock from the wake to the board", async ({ page }
   const card = page.getByTestId("sleep-card");
   await expect(card).toContainText("STARTING THE BOARD");
   await expect(page.getByTestId("wake-starts_board")).toContainText("booting");
-  await expect(page.getByTestId("starts-fleet-overlay")).not.toContainText("No host runs");
+  // The card is above the board, which nothing lies over while it comes: on a phone the board is shorter than the card.
+  await expect(page.getByTestId("starts-fleet-overlay")).toHaveCount(0);
+  await expect(page.locator("main")).not.toContainText("No host runs");
   await expect(page.getByRole("region", { name: "Mode controls" })).toHaveCount(0);
   await page.screenshot({ path: "../../.scratch/shots/starts-coming-390.png" });
   const own = await newHost(1050, "own-one", "starts");

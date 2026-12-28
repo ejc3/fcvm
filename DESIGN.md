@@ -1736,7 +1736,7 @@ Frames carry raw bytes, so output is exact: no line splitting, no UTF-8 requirem
 One async session per connection:
 
 - Without `-t` the command gets three pipes and its own process group. With `-t` it gets a PTY as controlling terminal in a new session.
-- A plain container exec (no `-t`, `-d`, `-u` or `--privileged`) is `crun exec`, the last step of `podman exec`, without podman's client, database and monitor process around it: in a 2 vCPU guest `podman exec` of `echo` took 93 ms and `crun exec` 3 ms. fc-agent gives crun the process podman would make for the session (`exec_process` in `fc-agent/src/snapshot_network.rs`, which the restore hook and health checks use too), with `-w` and `-e` applied. podman still runs the command when the container belongs to a guest user, when the guest holds more than one container, and when crun could not start it: nothing has run then, and the error text and exit code are podman's. Such an exec leaves no exec session or event in podman.
+- A plain container exec (no `-t`, `-d`, `-u` or `--privileged`) is `crun exec`, the last step of `podman exec`, without podman's client, database and monitor process around it: in a 2 vCPU guest `podman exec` of `echo` took 93 ms and `crun exec` 3 ms. fc-agent gives crun the process podman would make for the session (`exec_process` in `fc-agent/src/snapshot_network.rs`, which the restore hook and health checks use too), with `-w` and `-e` applied. podman still runs the command when the container belongs to a guest user, when the guest holds more than one container, and when crun could not start it: nothing has run then, and the exit code is podman's. The error text is crun's line, which crun has already written, so podman's `Error: crun: ...` line that repeats it is dropped. Such an exec leaves no exec session or event in podman.
 - With `--ready-exec` (off by default, `fcvm serve` passes it) that `crun exec` is started before there is a command. It runs `fcvm-ready` (`fc-agent/helper/fcvm_ready.rs`, a static binary fc-agent holds in a sealed memfd), which waits in the container, with the namespaces, cgroup, user, capabilities, seccomp filter and limits of any exec, for the arguments, environment, directory and descriptors of one command, and execs it. crun stays its parent, so the exit status is the command's. One session waits: fc-agent starts it before reporting the container started, so a startup snapshot holds it, and starts the next after one is taken. A command that finds none runs as above. A command is sent to a session once, and runs another way only when the session answers that nothing of it ran; when that is not known the client gets an error. The waiting process shows in the container's process list and counts against its pids limit, and a `crun exec` waits in fc-agent's cgroup.
 - For any other container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
 - The session ends when the command exits. Whatever it wrote is forwarded first: a pipe is drained of the bytes it held at exit, and a PTY is read until it hangs up, for at most a second. A background process that inherited the output does not hold the session open, and what it writes afterwards is dropped.
@@ -2561,7 +2561,11 @@ fcvm at the same time.
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
-  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. `snapshot pack` puts that set into the
+  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. A list made of
+  a set that no VM of this snapshot recorded (the provisional one of a create, or the one that came in a
+  manifest) lists more than its VMs write, so a later hold replaces it once a File-backend VM of the snapshot
+  has recorded one. `memory.bin.prefault.provisional` holds the bytes of such a list; a list that differs
+  from it, as `prefault-list` records, stays. `snapshot pack` puts that set into the
   manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
   the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
@@ -2835,9 +2839,10 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
 The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
 is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
 snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
-carry a signature that lets anybody read the object, so the URLs come from a file and no message
-shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
-maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+carry a signature that lets anybody read the object, so the URLs come from a file and no error that
+fcvm prints shows a URL's query (`utils::without_queries`). A snapshot is trusted as an archive is
+(`fcvm snapshot import`): start only those whose maker you would let create snapshots on this host.
+The restrictions of `--memory-from` hold.
 
 With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
 and the disks were there, in milliseconds from the start, and how many requests that took.

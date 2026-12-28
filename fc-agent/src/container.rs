@@ -1879,6 +1879,9 @@ pub fn build_podman_args(
         // podman sends READY=1 to $NOTIFY_SOCKET (START_NOTIFY_SOCKET) once the
         // container is running; that is the host's signal that it started.
         "--sdnotify=conmon".to_string(),
+        // The agent runs the image's HEALTHCHECK ([`crate::healthcheck`]). A container
+        // that had podman's would read as `starting` there for ever: nothing runs it.
+        "--no-healthcheck".to_string(),
     ]);
 
     if let Some((username, runtime_dir)) = user_info {
@@ -2244,9 +2247,10 @@ pub fn podman_user_ids(user_spec: Option<&str>) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
-/// In podman's environment when it starts the container: it makes no systemd timer for the
-/// image's HEALTHCHECK, whether it creates the container or starts a captured one. The
-/// agent runs the checks ([`crate::healthcheck`]).
+/// In podman's environment when it starts the container: it makes no systemd timer for a
+/// HEALTHCHECK. `podman run` gives the container none ([`build_podman_args`]); a captured
+/// container that `podman start` starts can still have the image's. The agent runs the
+/// checks ([`crate::healthcheck`]).
 pub const PODMAN_NO_HEALTH_TIMER: (&str, &str) = ("DISABLE_HC_SYSTEMD", "true");
 
 /// Where podman reports that the container is running.
@@ -3441,6 +3445,20 @@ mod tests {
             let sdnotify = args.iter().position(|a| a == "--sdnotify=conmon");
             let image = args.iter().position(|a| a == "alpine").unwrap();
             assert!(sdnotify.is_some_and(|i| i < image), "{args:?}");
+        }
+    }
+
+    /// The agent runs the image's HEALTHCHECK, so podman is given none: a container that
+    /// had one would read as `starting` in `podman ps` and `podman inspect` for ever
+    /// (#3087).
+    #[test]
+    fn podman_run_gives_the_container_no_healthcheck_of_its_own() {
+        let plan: crate::types::Plan = serde_json::from_str(r#"{"image": "alpine"}"#).unwrap();
+        for user in [None, Some(("fcvm-user", "/run/user/1000"))] {
+            let args = super::build_podman_args(&plan, "alpine", user, &[]);
+            let off = args.iter().position(|a| a == "--no-healthcheck");
+            let image = args.iter().position(|a| a == "alpine").unwrap();
+            assert!(off.is_some_and(|i| i < image), "{args:?}");
         }
     }
 
