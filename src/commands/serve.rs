@@ -61,22 +61,26 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
-    /// None with `--no-rehearse` or `--no-snapshot`.
-    rehearsals: Option<Rehearsals>,
+    /// None with `--no-record-write-sets` or `--no-snapshot`.
+    write_sets: Option<WriteSetRecordings>,
 }
 
-/// The snapshots this server has rehearsed (`fcvm snapshot rehearse`), one at a time and each
-/// generation once: a rehearsal that failed is not tried again on the same generation.
-struct Rehearsals {
+/// The write sets this server records (`storage::write_set`), one at a time and for each
+/// snapshot generation once: a recording that failed is not tried again on the same generation.
+///
+/// A sandbox records its generation's set only when it lives
+/// [`crate::storage::write_set::RECORD_AFTER`], and each one that tries starts without a set, so
+/// a server of short-lived sandboxes would never have one.
+struct WriteSetRecordings {
     seen: std::sync::Mutex<HashSet<(String, uuid::Uuid)>>,
     one_at_a_time: tokio::sync::Semaphore,
     cancel: tokio_util::sync::CancellationToken,
 }
 
-/// How much longer than its two VMs' health budgets a rehearsal may take: a hang guard.
-const REHEARSAL_GUARD: Duration = Duration::from_secs(180);
+/// How much longer than its VM's budget to become healthy a recording may take: a hang guard.
+const RECORDING_GUARD: Duration = Duration::from_secs(60);
 
-impl Rehearsals {
+impl WriteSetRecordings {
     fn new() -> Self {
         Self {
             seen: Default::default(),
@@ -85,63 +89,86 @@ impl Rehearsals {
         }
     }
 
-    /// Whether the generation a sandbox started from is one to rehearse now.
+    /// Whether this is the first sandbox to start from the generation.
     fn first_seen(&self, name: &str, generation: uuid::Uuid) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.insert((name.to_string(), generation))
     }
 
-    /// Ends a rehearsal that is running, and waits until it is gone.
+    /// Ends a recording that is running, and waits until it is gone.
     async fn stop(&self) {
         self.cancel.cancel();
         let _ = self.one_at_a_time.acquire().await;
     }
 }
 
-/// `fcvm snapshot rehearse` for this server's sandboxes.
-fn rehearse_command(state: &AppState, snapshot: &str) -> tokio::process::Command {
-    let mut command = super::podman::child_command(&state.fcvm_bin);
+/// The write set of the installed generation of `name`.
+fn write_set_of(name: &str) -> Result<crate::storage::write_set::Target> {
+    let dir = crate::paths::snapshot_dir().join(name);
+    let path = dir.join("config.json");
+    let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let config: crate::storage::SnapshotConfig =
+        serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
+    crate::storage::write_set::Target::at_restore(&dir, &config.memory_path, &path)
+}
+
+/// The restore that records `snapshot`'s write set and stops.
+fn record_write_set_command(state: &AppState, snapshot: &str) -> tokio::process::Command {
+    let name = format!("write-set-{}", std::process::id());
+    let mut command = super::podman::restore_probe_command(&state.fcvm_bin, snapshot, &name);
     if let Some(pool) = &state.pool {
         command.env(crate::netpool::proto::NAME_ENV, pool);
     }
     command
-        .args(["snapshot", "rehearse", snapshot, "--ready-timeout"])
-        .arg(state.create_timeout.as_secs().to_string())
+        .args(["--record-write-set", "--publish"])
+        .arg(super::snapshot::PUBLISH_NONE)
         .args(["--rootless-stack", state.rootless_stack.name()]);
     command
 }
 
-/// Rehearses the snapshot a new sandbox started from, in the background. The sandbox is already
-/// answered for, and a failure changes nothing for later ones.
-fn rehearse(state: &SharedState, vm: &VmState) {
-    let (Some(rehearsals), Some(name), Some(generation)) = (
-        &state.rehearsals,
+/// Records the write set of the snapshot a new sandbox started from, in the background. The
+/// sandbox is already answered for, and a failure changes nothing for later ones.
+fn record_write_set(state: &SharedState, vm: &VmState) {
+    let (Some(recordings), Some(name), Some(generation)) = (
+        &state.write_sets,
         vm.config.snapshot_name.clone(),
         vm.config.snapshot_generation,
     ) else {
         return;
     };
-    if !rehearsals.first_seen(&name, generation) {
+    if !recordings.first_seen(&name, generation) {
         return;
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let Some(rehearsals) = &state.rehearsals else {
+        let Some(recordings) = &state.write_sets else {
             return;
         };
-        let Ok(_turn) = rehearsals.one_at_a_time.acquire().await else {
+        let Ok(_turn) = recordings.one_at_a_time.acquire().await else {
             return;
         };
-        if rehearsals.cancel.is_cancelled() {
+        if recordings.cancel.is_cancelled() {
             return;
         }
-        let guard = state.create_timeout * 2 + REHEARSAL_GUARD;
-        let mut command = rehearse_command(&state, &name);
-        match super::podman::run_recording(&mut command, guard, &rehearsals.cancel).await {
-            Ok(()) => info!(snapshot = %name, "Rehearsed the sandboxes' snapshot"),
-            Err(_) if rehearsals.cancel.is_cancelled() => {}
-            Err(e) => warn!(snapshot = %name, error = %format!("{e:#}"),
-                "Could not rehearse the sandboxes' snapshot; they start from it as it is"),
+        let recorded = async {
+            if !write_set_of(&name)?.unrecorded() {
+                return Ok(());
+            }
+            let guard = state.create_timeout + RECORDING_GUARD;
+            let mut command = record_write_set_command(&state, &name);
+            super::podman::run_recording(&mut command, guard, &recordings.cancel).await?;
+            let target = write_set_of(&name)?;
+            anyhow::ensure!(!target.unrecorded(), "the recording restore left none");
+            info!(snapshot = %name, recorded = target.recorded().is_some(),
+                "Recorded the write set of the sandboxes' snapshot");
+            Ok(())
+        };
+        match recorded.await {
+            Err(e) if !recordings.cancel.is_cancelled() => {
+                warn!(snapshot = %name, error = %format!("{e:#}"),
+                    "Could not record the write set of the sandboxes' snapshot")
+            }
+            _ => {}
         }
     });
 }
@@ -739,7 +766,7 @@ async fn create_sandbox(
         snapshot = ?vm.config.snapshot_name,
         "Sandbox created"
     );
-    rehearse(&state, &vm);
+    record_write_set(&state, &vm);
 
     let info = SandboxInfo {
         sandbox_id,
@@ -1772,8 +1799,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
-        rehearsals: (!args.no_rehearse && !args.no_snapshot && !env_no_snapshot)
-            .then(Rehearsals::new),
+        write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
+            .then(WriteSetRecordings::new),
     });
 
     // Spawn idle timeout reaper
@@ -1837,8 +1864,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             server.await
         }
     };
-    if let Some(rehearsals) = &state.rehearsals {
-        rehearsals.stop().await;
+    if let Some(recordings) = &state.write_sets {
+        recordings.stop().await;
     }
     if let Some(pool) = pool {
         pool.stop().await;
@@ -1853,17 +1880,18 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Each snapshot generation is rehearsed once, failed or not, and `--no-rehearse` turns
-    /// it off.
+    /// Each snapshot generation is recorded once, failed or not, and `--no-record-write-sets`
+    /// turns it off.
     #[test]
-    fn a_generation_is_rehearsed_once() {
-        let rehearsals = Rehearsals::new();
+    fn a_generation_is_recorded_once() {
+        let recordings = WriteSetRecordings::new();
         let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        assert!(rehearsals.first_seen("example-startup", one));
-        assert!(!rehearsals.first_seen("example-startup", one));
-        assert!(rehearsals.first_seen("example-startup", two));
-        assert!(!parse_serve(&[]).unwrap().no_rehearse);
-        assert!(parse_serve(&["--no-rehearse"]).unwrap().no_rehearse);
+        assert!(recordings.first_seen("example-startup", one));
+        assert!(!recordings.first_seen("example-startup", one));
+        assert!(recordings.first_seen("example-startup", two));
+        assert!(!parse_serve(&[]).unwrap().no_record_write_sets);
+        let off = parse_serve(&["--no-record-write-sets"]).unwrap();
+        assert!(off.no_record_write_sets);
     }
 
     fn parse_serve(extra: &[&str]) -> Result<ServeArgs, clap::Error> {

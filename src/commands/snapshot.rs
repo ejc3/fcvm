@@ -303,7 +303,6 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args).await,
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
-        SnapshotCommands::Rehearse(args) => super::snapshot_rehearse::cmd(args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
         SnapshotCommands::Pack(args) => super::snapshot_remote::cmd_pack(args).await,
         SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
@@ -5847,7 +5846,7 @@ async fn cmd_snapshot_run_inner(
                 std::env::var_os("FCVM_STRACE_FC").is_some(),
             );
             let (claim, write_set) = match &write_set_target {
-                Some(target) if records && args.stop_after_write_set => {
+                Some(target) if records && args.record_write_set => {
                     let target = target.clone();
                     let claim = tokio::task::spawn_blocking(move || target.reserve_in_turn())
                         .await
@@ -6490,7 +6489,7 @@ async fn cmd_snapshot_run_inner(
     ) = if args.startup_snapshot_base_key.is_some()
         || args.prepare.is_some()
         || args.write_set_probe
-        || args.stop_after_write_set
+        || args.record_write_set
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Some(tx), Some(rx))
@@ -6500,7 +6499,7 @@ async fn cmd_snapshot_run_inner(
     // `snapshot create`'s probe stops once its write set is published and it is healthy: the
     // first is sent when the publication is over, the second is the startup trigger above.
     let (mut probe_write_set_done, mut probe_write_set_published) =
-        if args.write_set_probe || args.stop_after_write_set {
+        if args.write_set_probe || args.record_write_set {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             (Some(tx), Some(rx))
         } else {
@@ -6626,7 +6625,7 @@ async fn cmd_snapshot_run_inner(
                 ),
                 _ => None,
             };
-            // For `stop_after_write_set`: dropped when the recording is over, which is now when
+            // For `record_write_set`: dropped when the recording is over, which is now when
             // this clone makes none.
             let done = probe_write_set_done.take();
             if let Some(recording) = claimed {
@@ -11520,7 +11519,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
-            stop_after_write_set: false,
+            record_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,
@@ -12334,7 +12333,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
-            stop_after_write_set: false,
+            record_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,

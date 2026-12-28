@@ -1315,7 +1315,7 @@ fn snapshot_restore_args(
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
         write_set_probe: false,
-        stop_after_write_set: false,
+        record_write_set: false,
         memory_from: None,
         memory_base: None,
         prefault_map: false,
@@ -4661,23 +4661,16 @@ pub(crate) fn restore_probe_command(
     snapshot_key: &str,
     name: &str,
 ) -> tokio::process::Command {
-    let mut command = child_command(exe);
-    command.args([
-        "snapshot",
-        "run",
-        "--snapshot",
-        snapshot_key,
-        "--name",
-        name,
-    ]);
-    command
-}
-
-/// The binary `exe` as a child that restores a snapshot for its parent: stdin and stdout
-/// closed, and killed when this process exits or drops it.
-pub(crate) fn child_command(exe: &std::path::Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(exe);
     command
+        .args([
+            "snapshot",
+            "run",
+            "--snapshot",
+            snapshot_key,
+            "--name",
+            name,
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         // The create and the prepare read back the unkeyed working set, which is the one

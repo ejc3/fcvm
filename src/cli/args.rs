@@ -1622,11 +1622,11 @@ pub struct ServeArgs {
     #[arg(long)]
     pub ready_networks: Option<usize>,
 
-    /// Leave the snapshots that sandboxes start from as they were first taken. By default, after
-    /// the first sandbox of a kind, the server improves its snapshot once in the background
-    /// (`fcvm snapshot rehearse`), which makes later sandboxes of that kind start faster.
+    /// Do not record write sets. By default, the first time a sandbox starts from a snapshot that
+    /// has none, the server restores the snapshot once more in the background to record which
+    /// memory pages a starting VM writes, so that later sandboxes start faster.
     #[arg(long)]
-    pub no_rehearse: bool,
+    pub no_record_write_sets: bool,
 
     /// What carries the sandboxes' traffic out of their namespaces (`RootlessStack`): tun
     /// (default), fcvm's own forwarder with no pasta process, or pasta.
@@ -2202,14 +2202,6 @@ pub enum SnapshotCommands {
     Serve(SnapshotServeArgs),
     /// Run a clone from a snapshot
     Run(Box<SnapshotRunArgs>),
-    /// Restore a startup snapshot once and take it again in place, so its next restores start faster
-    ///
-    /// For a startup snapshot that `podman run`, `podman prepare` or `serve` made. The new
-    /// snapshot is of a guest that has already been through a restore, and a second VM then
-    /// records which pages a restore writes, so that later ones get them before they run. Does
-    /// nothing when both were done before. `serve` runs it by itself. On an error before the new
-    /// snapshot is in place, the old one stands.
-    Rehearse(SnapshotRehearseArgs),
     /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
     Hold(SnapshotHoldArgs),
     /// Write down which pages of its snapshot's memory a VM on held memory used
@@ -2248,24 +2240,6 @@ pub enum SnapshotCommands {
     /// stops before reopening the source (`commands::snapshot_guard`)
     #[command(hide = true)]
     SourceGuard(SnapshotSourceGuardArgs),
-}
-
-#[derive(Args, Debug)]
-pub struct SnapshotRehearseArgs {
-    /// The snapshot's name
-    pub snapshot: String,
-
-    /// Seconds each of the two VMs has to become healthy
-    #[arg(long, default_value_t = DEFAULT_CREATE_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
-    pub ready_timeout: u64,
-
-    /// Confine both VMs' Firecracker, as `snapshot run --confine` does
-    #[arg(long)]
-    pub confine: bool,
-
-    /// What carries the VMs' traffic (see `snapshot run --rootless-stack`)
-    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
-    pub rootless_stack: RootlessStack,
 }
 
 /// The descriptors and VM a snapshot create hands its source guard
@@ -3076,10 +3050,11 @@ pub struct SnapshotRunArgs {
     #[arg(long, hide = true, conflicts_with = "pid")]
     pub write_set_probe: bool,
 
-    /// Stop once this clone is healthy and its recording of the generation's write set is over
-    /// (internal use only, `snapshot rehearse`). A clone that has none to make stops at healthy.
-    #[arg(skip)]
-    pub stop_after_write_set: bool,
+    /// Run as `serve`'s recording clone: wait for the claim of the generation's write set,
+    /// record it, and stop once that is over and the clone is healthy. A clone that has none to
+    /// record stops at healthy.
+    #[arg(long, hide = true, conflicts_with_all = ["pid", "write_set_probe"])]
+    pub record_write_set: bool,
 
     /// The guest's transparent huge page mode for this clone, instead of the one the
     /// snapshot recorded (see `podman run --guest-thp`). Without either, the guest

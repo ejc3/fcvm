@@ -177,6 +177,11 @@ impl Target {
         self.reserve_with(libc::LOCK_NB)
     }
 
+    /// Whether a restore of this generation would still record its set.
+    pub fn unrecorded(&self) -> bool {
+        self.recorded().is_none() && !self.marked_unrecordable()
+    }
+
     /// [`Self::reserve`], but behind a clone that holds the claim: it waits until that one has
     /// recorded or has gone, so None means only that there is nothing left to record. Blocks.
     pub fn reserve_in_turn(&self) -> Result<Option<Claim>> {
@@ -185,7 +190,7 @@ impl Target {
 
     fn reserve_with(&self, wait: i32) -> Result<Option<Claim>> {
         use std::os::fd::AsRawFd;
-        if self.recorded().is_some() || self.marked_unrecordable() {
+        if !self.unrecorded() {
             return Ok(None);
         }
         let path = self.with_suffix(".claim");
@@ -200,7 +205,7 @@ impl Target {
             return Err(error).with_context(|| format!("locking {}", path.display()));
         }
         // A clone that took the claim after another clone recorded and released it.
-        if self.recorded().is_some() || self.marked_unrecordable() {
+        if !self.unrecorded() {
             return Ok(None);
         }
         Ok(Some(Claim {
@@ -798,7 +803,7 @@ mod tests {
         assert!(target.claim(std::process::id()).unwrap().is_some());
     }
 
-    /// `snapshot rehearse`'s clone waits behind a clone that holds the claim, and takes it when
+    /// `serve`'s recording clone waits behind a clone that holds the claim, and takes it when
     /// that one goes without having recorded.
     #[test]
     fn a_claim_in_turn_waits_for_the_holder() {

@@ -328,18 +328,17 @@ async fn serve_restores_a_sandbox_with_its_command_already_running() -> Result<(
     Ok(())
 }
 
-/// After the first sandbox of a kind, the server takes its snapshot again from a VM restored
-/// from it and records the new one's write set. The first sandbox keeps running on the memory
-/// of the replaced snapshot, and the next is restored from the new one, in the same started
-/// container.
+/// After the first sandbox of a kind, the server records the write set of the snapshot it saved,
+/// with no other sandbox started, and leaves the snapshot itself as it was. The sandboxes on both
+/// sides of the recording run the container that was started once.
 #[tokio::test(flavor = "multi_thread")]
-async fn serve_rehearses_the_snapshot_its_sandboxes_start_from() -> Result<()> {
+async fn serve_records_the_write_set_of_the_snapshot_its_sandboxes_start_from() -> Result<()> {
     let (mut serve, base) = start_serve(&[], true).await?;
     let client = fcvm::tls_provider::client_builder()
         .build()
         .expect("http client");
-    let (mark, ..) = common::unique_names("rehearse");
-    // Its own snapshot key, so no other test's server rehearses it.
+    let (mark, ..) = common::unique_names("write-set");
+    // Its own snapshot key, so no other test's sandbox records it.
     let request = serde_json::json!({
         "image": common::TEST_IMAGE,
         "command": format!("sh -c 'echo {mark} >> /tmp/starts; exec nginx -g \"daemon off;\"'"),
@@ -347,13 +346,13 @@ async fn serve_rehearses_the_snapshot_its_sandboxes_start_from() -> Result<()> {
     });
 
     let first = create_with(&client, &base, request.clone()).await?;
-    let before = state_of(&first).await?.config;
-    let name = before
+    let config = state_of(&first).await?.config;
+    let name = config
         .snapshot_name
         .context("the first sandbox saved no snapshot")?;
     let dir = fcvm::paths::snapshot_dir().join(&name);
-    let write_set = |dir: &Path| -> bool {
-        std::fs::read_dir(dir).is_ok_and(|entries| {
+    let write_set = || {
+        std::fs::read_dir(&dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 let file = entry.file_name().to_string_lossy().into_owned();
                 file.split_once(".write-set-")
@@ -362,51 +361,29 @@ async fn serve_rehearses_the_snapshot_its_sandboxes_start_from() -> Result<()> {
         })
     };
     let deadline = Instant::now() + Duration::from_secs(120);
-    let after = loop {
-        let config: Option<serde_json::Value> = std::fs::read(dir.join("config.json"))
-            .ok()
-            .and_then(|text| serde_json::from_slice(&text).ok());
-        if let Some(config) = config.filter(|c| c["parent_snapshot"] == name.as_str()) {
-            if write_set(&dir) {
-                break config;
-            }
-        }
+    while !write_set() {
         anyhow::ensure!(
             Instant::now() < deadline,
-            "the server did not rehearse snapshot {name}"
+            "the server did not record a write set for snapshot {name}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_ne!(
-        after["generation_id"].as_str(),
-        before.snapshot_generation.map(|g| g.to_string()).as_deref(),
-    );
+    }
 
-    let starts = |id: String| {
-        let (client, base) = (client.clone(), base.clone());
-        async move {
-            run_command(
-                &client,
-                &base,
-                &id,
-                "wget -q -O /dev/null http://127.0.0.1/ && cat /tmp/starts",
-            )
-            .await
-        }
-    };
     let second = create_with(&client, &base, request).await?;
-    let state = state_of(&second).await?;
     assert_eq!(
-        state
-            .config
-            .snapshot_generation
-            .map(|g| g.to_string())
-            .as_deref(),
-        after["generation_id"].as_str(),
-        "the second sandbox was not restored from the new snapshot"
+        state_of(&second).await?.config.snapshot_generation,
+        config.snapshot_generation,
+        "the recording replaced the snapshot"
     );
     for id in [&first, &second] {
-        assert_eq!(starts(id.clone()).await?.trim(), mark);
+        let starts = run_command(
+            &client,
+            &base,
+            id,
+            "wget -q -O /dev/null http://127.0.0.1/ && cat /tmp/starts",
+        )
+        .await?;
+        assert_eq!(starts.trim(), mark);
         destroy(&client, &base, id).await?;
     }
 
