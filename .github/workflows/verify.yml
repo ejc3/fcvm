@@ -1,7 +1,8 @@
 name: Verify
 
 # Checks the Lean models under verify/ (the vCPU wake-up path, the snapshot and restore network
-# boundary, and a vCPU's timer and interrupt state across a snapshot and restore on arm64):
+# boundary, a vCPU's timer and interrupt state across a snapshot and restore on arm64, and the
+# bookkeeping of the netpool server):
 # `lake build` elaborates every proof and replays every recorded break. A
 # broken proof, a `sorry`, or a recorded run that no longer breaks its property fails it. Around
 # the build, the same step runs what the build cannot check about itself (check-imports.sh

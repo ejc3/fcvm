@@ -712,6 +712,29 @@ impl Rtnl {
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
+    /// `ip rule add fwmark MARK lookup TABLE`, for `family` (`AF_INET` or `AF_INET6`).
+    pub fn add_fwmark_rule(&mut self, family: u8, mark: u32, table: u8) -> io::Result<()> {
+        const RTM_NEWRULE: u16 = 32;
+        const FRA_FWMARK: u16 = 10;
+        const FR_ACT_TO_TBL: u8 = 1;
+        // struct fib_rule_hdr has the layout of rtmsg, with the action where the type is.
+        let mut payload = rtmsg(0, table, 0, 0, FR_ACT_TO_TBL, 0);
+        payload[0] = family;
+        attr(&mut payload, FRA_FWMARK, &mark.to_ne_bytes());
+        self.change(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip route add local default dev INDEX table TABLE`: every destination a lookup in
+    /// `table` asks for is delivered to this host.
+    pub fn add_local_default_route(&mut self, family: u8, index: u32, table: u8) -> io::Result<()> {
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_HOST: u8 = 254;
+        let mut payload = rtmsg(0, table, RTPROT_BOOT, RT_SCOPE_HOST, RTN_LOCAL, 0);
+        payload[0] = family;
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
     /// `ip -6 route replace ADDRESS/128 dev INDEX` in the main table.
     pub fn replace_device_route6(
         &mut self,

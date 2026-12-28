@@ -4191,8 +4191,13 @@ impl RestoreIdentity {
 /// fc-agent's `LatestMetadata`). See [`crate::guest_protocols`] for when to raise it.
 pub const RESTORE_DOCUMENT_VERSION: u32 = 1;
 
+/// The restore document's key for `NetworkConfig::guest_tcp_direct`. It is not a field of
+/// [`RestoreDocument`], which is made before the restore's network has decided it. A guest
+/// that does not know the key, and a document without it, keep the guest's redirect.
+pub const GUEST_TCP_DIRECT_KEY: &str = "guest-tcp-direct";
+
 /// What the host tells a restored guest over the boot-plan port. The listener adds the host's
-/// clock when the guest connects.
+/// clock and [`GUEST_TCP_DIRECT_KEY`] when the guest connects.
 pub struct RestoreDocument<'a> {
     /// New for every restore: the guest does its restore work once per epoch.
     pub epoch: &'a str,
@@ -5847,6 +5852,10 @@ pub async fn restore_from_snapshot(
         if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
             mmds_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
         }
+        // Read after `post_start`, which is what decides it.
+        mmds_latest[GUEST_TCP_DIRECT_KEY] = serde_json::json!(network_config
+            .guest_tcp_direct
+            .load(std::sync::atomic::Ordering::Acquire));
         // The command the guest runs in the container before the restored VM is
         // published (`--on-restore`). The guest skips it when its container has not
         // started yet, which is every restore of a pre-start snapshot.

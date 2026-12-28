@@ -649,6 +649,7 @@ pub(super) fn build_firecracker_config(
         env_vars: args.env.to_vec(),
         volume_mounts: args.map.to_vec(),
         privileged: args.privileged,
+        ready_exec: args.ready_exec,
         tty: args.tty,
         interactive: args.interactive,
         rootfs_size: args.rootfs_size.clone(),

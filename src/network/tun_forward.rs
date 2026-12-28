@@ -10,8 +10,9 @@
 //! - ICMP echo: a flow on a host ping socket (`SOCK_DGRAM` with `IPPROTO_ICMP` or
 //!   `IPPROTO_ICMPV6`). The kernel picks the echo identifier on the host, so a reply gets the
 //!   guest's identifier back before it is written to the TUN.
-//! - TCP: never expected, because guest TCP leaves through the vsock egress proxy. A segment
-//!   that arrives anyway gets a reset, so the guest fails at once instead of retransmitting
+//! - TCP: never expected, because guest TCP is taken in the namespace
+//!   ([`super::tcp_forward`]) or leaves through the vsock egress proxy. A segment that
+//!   arrives anyway gets a reset, so the guest fails at once instead of retransmitting
 //!   into nothing.
 //! - Anything else (other protocols, fragments): dropped and counted, as pasta does. IPv6
 //!   extension headers other than the fragment header are stepped over.

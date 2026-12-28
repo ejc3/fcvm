@@ -1,7 +1,7 @@
 //! `--host-loopback-ports`: a rootless guest limited to named ports of the host's loopback.
 //!
 //! The guest's root tries this host's services on every path it has: its own kernel's TCP
-//! and UDP, and OPEN frames it writes itself to the egress proxy's vsock port. Each case runs
+//! and UDP (TCP with and without the guest's own nat rules), and OPEN frames it writes itself to the egress proxy's vsock port. Each case runs
 //! with the limit, after a snapshot and restore of the limited VM, and without the option,
 //! where every service answers, so a refusal is the limit's.
 
@@ -209,13 +209,13 @@ async fn test_host_loopback_ports_hold_against_guest_root_and_across_a_restore()
     let restored = async {
         common::poll_health_by_pid(pid, 180).await?;
         assert_reach(pid, &probes, true).await?;
-        // Guest root drops the redirect that sends its TCP to the proxy: the segments leave
-        // through the TAP and are reset, listed port or not.
+        // Guest root drops every rule that redirects its TCP. Its segments leave through
+        // the TAP as they do without that here, and the namespace's relays hold the limit.
         common::exec_in_vm(pid, &["iptables -t nat -F && ip6tables -t nat -F"]).await?;
         let bypass: Vec<_> = probes
             .iter()
             .filter(|(probe, _)| probe.starts_with("tcp,"))
-            .map(|(probe, _)| (probe.clone(), false))
+            .cloned()
             .collect();
         assert_reach(pid, &bypass, true).await
     }

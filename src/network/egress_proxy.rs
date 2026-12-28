@@ -536,7 +536,7 @@ impl Dials {
 ///
 /// A destination `reach` refuses is not dialed. Every dial but one to the IPv4 gateway, which does
 /// not leave this host, waits for its turn ([`DIALS_AT_ONCE`]).
-async fn connect_destination(dest: SocketAddr, reach: &HostReach) -> Result<TcpStream> {
+pub(super) async fn connect_destination(dest: SocketAddr, reach: &HostReach) -> Result<TcpStream> {
     let (dest_ip, dest_port) = (dest.ip(), dest.port());
     let allowed = || reach.check(dest_ip, dest_port);
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {

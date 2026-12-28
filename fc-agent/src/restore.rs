@@ -509,16 +509,15 @@ pub async fn handle_clone_restore(
         .await?;
     }
 
-    // Guest TCP to the gateway goes as the restoring namespace's stack needs: through the
-    // egress proxy with the TUN stack, through pasta with pasta. Set before the boundary
-    // opens egress, so no connection to the gateway is made under the snapshot's route.
+    // Guest TCP goes as the restoring namespace's stack needs (`proxy::GatewayRoute`). Set
+    // before the boundary opens egress, so no connection is made under the snapshot's route.
     let gateway_route_started = std::time::Instant::now();
     if let Some(through_proxy) = metadata.gateway_through_egress_proxy {
-        phases.gateway_route_written = network::off_the_runtime("the gateway route", move || {
-            crate::proxy::route_gateway(through_proxy)
-        })
-        .await
-        .context("restore phase gateway-route")?;
+        let to = crate::proxy::GatewayRoute::of(through_proxy, metadata.guest_tcp_direct);
+        phases.gateway_route_written =
+            network::off_the_runtime("the gateway route", move || crate::proxy::route_gateway(to))
+                .await
+                .context("restore phase gateway-route")?;
     }
     phases.gateway_route_ms = elapsed_ms(gateway_route_started);
 
