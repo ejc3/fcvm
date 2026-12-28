@@ -619,6 +619,31 @@ class PhoneLayout(unittest.TestCase):
             self.assertTrue(any(element in sels for sels in blocks),
                             f"{element} is not display: block where the header is hidden")
 
+    def test_a_wrapped_row_label_makes_its_stacked_row_taller(self):
+        """RED BEFORE THE FIX (#3115): the row labels were absolutely
+        positioned, so a row's height came from its value alone and a label
+        that wrapped to two lines ran into the next row's label. The label is
+        now a float in the cell's left padding, and the cell is a flow root,
+        which grows to hold its floats."""
+        stacked = [(sels, body) for media, sels, body in self.rules
+                   if media and "max-width" in media
+                   and any(s.startswith(("table.stack td", "table.records td")) for s in sels)]
+
+        def cascade(selector, prop):
+            body = ";".join(body for sels, body in stacked if selector in sels)
+            return last_declaration(body, prop)
+
+        for sels, body in stacked:
+            self.assertNotIn(declaration(body, "position"), ("absolute", "fixed"),
+                             f"{sels}: an out-of-flow label does not size its row")
+        self.assertEqual(cascade("table.stack td::before", "float"), "left")
+        self.assertEqual(cascade("table.stack td", "display"), "flow-root")
+        # The float pulls back by exactly the padding, so values keep their column.
+        padding = cascade("table.stack td", "padding").split()[-1]
+        self.assertEqual(cascade("table.stack td::before", "margin-left"), "-" + padding)
+        self.assertEqual(cascade("table.records td::before", "margin-left"),
+                         "-" + cascade("table.records td", "padding-left"))
+
     # Chart rows at 320 px: 16 px page gutters, a 1 px figure border and 12 px
     # figure padding each side leave a 262 px track. Rows inside a .grp keep a
     # 5.5rem label column and an 8 px gap beside the track. A value label
