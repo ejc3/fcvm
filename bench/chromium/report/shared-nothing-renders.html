@@ -156,13 +156,13 @@ table.records td:first-child { white-space: nowrap; }
   table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: auto; }
   table.stack thead { display: none; }
   table.stack tr { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 12px; padding: 8px 12px; background: var(--canvas) !important; }
-  table.stack td { border: 0; padding: 3px 0 3px 9rem; position: relative; min-height: 1.5em; font-size: 13px; overflow-wrap: anywhere; }
-  table.stack td::before { content: attr(data-label); position: absolute; left: 0; top: 3px; width: 8.5rem; color: var(--fg-muted); font-weight: 600; }
+  table.stack td { border: 0; padding: 3px 0 3px 9rem; display: flow-root; min-height: 1.5em; font-size: 13px; overflow-wrap: anywhere; }
+  table.stack td::before { content: attr(data-label); float: left; width: 8.5rem; margin-left: -9rem; color: var(--fg-muted); font-weight: 600; }
   table.stack td:first-child { font-weight: 600; font-size: 15px; display: block; padding: 0 0 6px; }
   table.stack td:first-child::before { content: none; }
   table.stack td.n { text-align: left; white-space: normal; }
   table.records td { padding-left: 5rem; }
-  table.records td::before { width: 4.5rem; }
+  table.records td::before { width: 4.5rem; margin-left: -5rem; }
 }
 /* Below 360 px the plain data tables need narrower cells to fit without
    clipping a column. */
