@@ -689,6 +689,49 @@ async fn test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_in
     Ok(())
 }
 
+/// `--free-page-reporting-kib` sets the block size the guest gives memory back in, and a
+/// snapshot and its clone keep it.
+#[tokio::test]
+async fn test_free_page_reporting_block_size_reaches_the_guest_and_its_clone() -> Result<()> {
+    const ORDER: &str = "/usr/bin/cat /sys/module/page_reporting/parameters/page_reporting_order";
+    let (name, clone_name, snapshot, _serve) = common::unique_names("fpr-block");
+    let (mut vm, pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &name,
+        "--balloon",
+        "0",
+        "--free-page-reporting",
+        "--free-page-reporting-kib",
+        "16",
+        common::TEST_IMAGE,
+    ])
+    .await?;
+    common::poll_health(&mut vm, 300).await?;
+    let in_the_guest = common::exec_in_vm(pid, &[ORDER]).await?;
+    common::create_snapshot_by_pid(pid, &snapshot).await?;
+    common::kill_process(pid).await;
+    let _ = vm.wait().await;
+
+    let (mut clone, clone_pid) = common::spawn_fcvm(&[
+        "snapshot",
+        "run",
+        "--snapshot",
+        &snapshot,
+        "--name",
+        &clone_name,
+    ])
+    .await?;
+    common::poll_health(&mut clone, 300).await?;
+    let in_the_clone = common::exec_in_vm(clone_pid, &[ORDER]).await?;
+    common::kill_process(clone_pid).await;
+    let _ = clone.wait().await;
+    common::delete_snapshot(&snapshot).await?;
+    assert_eq!((in_the_guest.trim(), in_the_clone.trim()), ("2", "2"));
+    Ok(())
+}
+
 /// nginx, started only once the test has made `/tmp/go` in the container. Until
 /// then the health check fails, so the run cannot reach its startup snapshot.
 #[cfg(feature = "privileged-tests")]

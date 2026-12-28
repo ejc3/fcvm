@@ -5127,7 +5127,9 @@ and at single pages the worst case is 262,144 mappings per GiB. Past `vm.max_map
 (65,530 by kernel default, 1,048,576 on Ubuntu 24.04) the replacement mapping fails after
 `MAP_FIXED` has unmapped the range, and Firecracker panics. Copy mode's guest memory is
 anonymous, so Firecracker discards a reported block with `MADV_DONTNEED` and adds no
-mapping. fcvm does not set the block size.
+mapping. `--free-page-reporting-kib` sets the block size with that boot argument (4 to 2048,
+in powers of two); without it fcvm leaves the guest's default. A disk-only clone boots with
+the size its snapshot recorded.
 
 fcvm records the order and checks the count at restore. A memory snapshot of a guest that
 reports free pages reads the guest's `page_reporting_order` parameter

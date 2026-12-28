@@ -1892,6 +1892,15 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
+    /// Size in KiB of the blocks that a guest with --free-page-reporting gives back: a
+    /// power of two from 4 to 2048. Default: the guest kernel's, 2048.
+    /// A guest frees most of its memory in pieces smaller than 2 MiB, so small blocks
+    /// give back more. Each block takes the host a call, and blocks that are not next to
+    /// each other split the VMM's mapping of guest memory (vm.max_map_count).
+    /// Part of the snapshot key, and a restored VM keeps it.
+    #[arg(long, value_name = "KIB", requires = "free_page_reporting", value_parser = parse_reporting_block)]
+    pub free_page_reporting_kib: Option<u32>,
+
     /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
     /// its own, one request at a time, so with one queue every read of a drive waits for the
     /// read before it. More queues let that many vCPUs read at once, which helps a guest that
@@ -3222,6 +3231,14 @@ pub enum RootlessStack {
     /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
+}
+
+/// `--free-page-reporting-kib`: a block is 2^order guest pages of 4 KiB.
+fn parse_reporting_block(value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(kib) if kib.is_power_of_two() && (4..=2048).contains(&kib) => Ok(kib),
+        _ => Err("must be a power of two from 4 to 2048".to_string()),
+    }
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

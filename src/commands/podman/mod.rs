@@ -2289,7 +2289,7 @@ async fn prepare_vm_for_lifecycle(
             runtime_config.firecracker_bin.as_deref(),
             runtime_config.gpu_driver_image.as_ref(),
             image_disk_identity.clone(),
-            vm_config::effective_extra_boot_args(&runtime_config),
+            vm_config::effective_extra_boot_args(&runtime_config, &args),
             boot_inputs.clone(),
             &volume_mappings,
         );
@@ -5222,6 +5222,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
+            free_page_reporting_kib: None,
             drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,

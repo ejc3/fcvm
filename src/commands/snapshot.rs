@@ -7828,6 +7828,12 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
+        // The block size the source's guest reported at, where the snapshot recorded one.
+        free_page_reporting_kib: balloon
+            .filter(|device| device.free_page_reporting)
+            .and(meta.page_reporting_order)
+            .filter(|order| *order <= crate::storage::snapshot::DEFAULT_PAGE_REPORTING_ORDER)
+            .map(|order| 4 << order),
         // The source's count, or fewer when this boot has fewer vCPUs. A source that records
         // none had one queue, and the clone does not take the default instead.
         drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
@@ -10496,7 +10502,7 @@ mod tests {
     fn run_args_from_metadata_carry_the_balloon() {
         let meta: crate::storage::SnapshotMetadata = serde_json::from_str(
             r#"{
-                "image": "x", "vcpu": 1, "memory_mib": 1024,
+                "image": "x", "vcpu": 1, "memory_mib": 1024, "page_reporting_order": 2,
                 "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
             }"#,
         )
@@ -10530,6 +10536,8 @@ mod tests {
             );
             assert_eq!(args.balloon, target, "{balloon:?}");
             assert_eq!(args.free_page_reporting, reporting, "{balloon:?}");
+            let kib = reporting.then_some(16);
+            assert_eq!(args.free_page_reporting_kib, kib, "{balloon:?}");
         }
     }
 
