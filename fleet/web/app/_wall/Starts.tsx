@@ -685,7 +685,8 @@ export function Starts({
       <StartsNotice fleet={fleetClient} stream={client} variant="line" />
 
       <main className="starts-main">
-        {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
+        {/* Above the board, not over it: on a phone the board is shorter than the card. */}
+        {fleetClient !== null && fleetSleep !== null ? (
           <div className="starts-sleep-bar" data-testid="starts-sleep-bar">
             <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
           </div>
@@ -826,21 +827,17 @@ export function Starts({
                     }
                   }}
                 />
-                {fleetClient !== null && primaryStreamUrl === null ? (
+                {fleetClient !== null && primaryStreamUrl === null && !fleetSleep ? (
                   <div className="starts-fleet-overlay" data-testid="starts-fleet-overlay">
-                    {fleetSleep ? (
-                      <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
-                    ) : (
-                      <div className="starts-wait-card" role="status">
-                        <span className="starts-wait-title">{waitText.title}</span>
-                        <span className="starts-wait-sub">{waitText.sub}</span>
-                        {waitText.button ? (
-                          <button type="button" className="starts-btn" onClick={() => fleetClient.takeSeat()}>
-                            {waitText.button}
-                          </button>
-                        ) : null}
-                      </div>
-                    )}
+                    <div className="starts-wait-card" role="status">
+                      <span className="starts-wait-title">{waitText.title}</span>
+                      <span className="starts-wait-sub">{waitText.sub}</span>
+                      {waitText.button ? (
+                        <button type="button" className="starts-btn" onClick={() => fleetClient.takeSeat()}>
+                          {waitText.button}
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
               </div>

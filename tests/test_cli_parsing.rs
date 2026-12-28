@@ -589,3 +589,53 @@ fn snapshot_check_needs_no_rootfs_config() {
         "{stderr}"
     );
 }
+
+/// fcvm prints no URL's query, which can be a signature: not from its own errors, and not from
+/// the parser's refusal of an argument.
+#[test]
+fn no_printed_error_shows_a_urls_query() {
+    let empty = tempfile::tempdir().unwrap();
+    let url = "http://store.example/manifest?sig=TOKEN";
+    for args in [
+        &["snapshot", "run", url][..],
+        &["snapshot", "hold", url][..],
+        // A query need not be a name and a value.
+        &["snapshot", "run", "http://store.example/manifest?TOKEN"][..],
+        // A query can hold quotes.
+        &[
+            "snapshot",
+            "run",
+            "http://store.example/manifest?name=O'Reilly&sig=TOKEN",
+        ][..],
+        &[
+            "snapshot",
+            "run",
+            "http://store.example/manifest?token='TOKEN'",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fcvm"))
+            .args(args)
+            .current_dir(empty.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{said}");
+        assert!(said.contains("store.example/manifest?"), "{args:?}: {said}");
+        assert!(!said.contains("TOKEN"), "{args:?}: {said}");
+    }
+}
+
+/// Help whose text holds a URL query (`fleet --help` names `?mode=starts`) is no refusal: it goes
+/// to stdout.
+#[test]
+fn help_that_names_a_url_query_goes_to_stdout() {
+    let fcvm_path = common::find_fcvm_binary().expect("fcvm binary");
+    let output = Command::new(&fcvm_path)
+        .args(["fleet", "--help"])
+        .output()
+        .expect("run fcvm");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("starts-demo"), "stdout: {stdout:?}");
+}

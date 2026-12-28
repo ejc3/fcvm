@@ -30,6 +30,8 @@ PATCHES=(
     scripts/passt-guest-mac.patch
     scripts/passt-flow-table-walks.patch
     scripts/passt-pool-init.patch
+    scripts/passt-window-1-underflow.patch
+    scripts/passt-window-2-local.patch
 )
 
 # pack_tree <parent> <name> <out>

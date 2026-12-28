@@ -1031,8 +1031,10 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   subzone with `--tls-scope subzone`, a name the certificate covers) with `ready` true; a
   reply carrying `error` fails the launch like no answer at all. It is terminated by
   id. A relaunch launches the replacement first and terminates the old instance once the
-  new launch is accepted. A tile whose instance never serves `/health` has that instance
-  terminated and is launched again after a backoff (1 s doubling to 30 s), and so does a
+  new launch is accepted. A tile whose instance does not serve `/health` within 180 s of
+  its accepted launch has that instance terminated and is launched again after a backoff (1 s
+  doubling to 30 s); each instance in a row that did not serve in time doubles the tile's next
+  wait, to 600 s at most, until one serves or the tile leaves the assignment. So does a
   running tile whose instance is found shutting down, stopped or terminated (a spot
   reclaim), whose renderer's `/health` carries an `error`, or whose renderer leaves
   `/health` unanswered three checks in a row (checked every 15 s). A renderer that
@@ -3428,6 +3430,15 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   when a retry does not start), to take effect a second after that; a publishing pipeline that stops is
   started again after 1 s, doubling to 30 s. A viewer that falls behind the stream starts
   again from the newest keyframe.
+- In an aggregator that pushes (the broadcast) the old composite does not stop at
+  `from_frame`: it sends every slot until the new layout is ready, and the new one starts at
+  the slot after its last. The stream therefore goes on when a new tile's first frame is late.
+  At `from_frame` the old composite gives the new one 3 slots' time to be ready, so a re-tile
+  whose tiles are all on time still switches at that frame. From `from_frame` on it draws the
+  frames its tiles deliver where their headers put them, the newest on top, and leaves the last
+  picture where no tile draws any more. A layout with another `epoch_unix_ms` switches at
+  `from_frame`, as in a region's stream. The page takes a region's frames from `from_t` on for
+  the new generation's, so the aggregators it reads keep the rule above.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
   the fcvm half of a 1920 x 1080 image is 960 x 1080. `?h=` is accepted and ignored. A
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than
