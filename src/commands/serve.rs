@@ -59,6 +59,8 @@ struct AppState {
     /// The name of the server's own namespace pool. Without one, a sandbox looks for the
     /// user's shared pool, as any clone does.
     pool: Option<String>,
+    /// The pool's namespaces are built for it too.
+    rootless_stack: crate::cli::RootlessStack,
 }
 
 type SharedState = Arc<AppState>;
@@ -177,6 +179,13 @@ struct CreateSandboxRequest {
     timeout_ms: Option<u64>,
     env: Option<HashMap<String, String>>,
     labels: Option<HashMap<String, String>>,
+    /// What the container runs, in place of an idle loop. It is running, with what it has
+    /// loaded in memory, in the startup snapshot later sandboxes are restored from.
+    command: Option<String>,
+    /// The URL that says the command is ready, as `podman run --health-check` takes it. The
+    /// startup snapshot is taken once it answers.
+    #[serde(alias = "healthCheck")]
+    health_check: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -392,7 +401,11 @@ fn key_value_flags(map: HashMap<String, String>) -> Vec<String> {
         .collect()
 }
 
+/// What a sandbox runs when its request names no command: nothing, until it is used by exec.
+const IDLE_COMMAND: &str = "sh -c 'while :; do sleep 3600; done'";
+
 /// The `fcvm podman run` arguments for one sandbox.
+#[allow(clippy::too_many_arguments)]
 fn podman_run_args(
     name: &str,
     image: &str,
@@ -400,6 +413,8 @@ fn podman_run_args(
     mem_mib: u32,
     env: &[String],
     labels: &[String],
+    command: Option<&str>,
+    health_check: Option<&str>,
     no_snapshot: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -430,8 +445,12 @@ fn podman_run_args(
         args.push("--label".into());
         args.push(l.clone());
     }
-    args.push("--cmd".into());
-    args.push("sh -c 'while :; do sleep 3600; done'".into());
+    if let Some(url) = health_check {
+        args.push("--health-check".into());
+        args.push(url.into());
+    }
+    // One argument, so that a command that starts with a dash is not read as a flag.
+    args.push(format!("--cmd={}", command.unwrap_or(IDLE_COMMAND)));
     args.push(image.into());
     args
 }
@@ -446,6 +465,7 @@ fn podman_run_args(
 fn sandbox_command(
     fcvm_bin: &std::path::Path,
     pool: Option<&str>,
+    rootless_stack: crate::cli::RootlessStack,
     args: &[String],
     ready_notice: std::process::Stdio,
 ) -> tokio::process::Command {
@@ -460,6 +480,7 @@ fn sandbox_command(
             crate::utils::kill_with_parent(),
         )
         .env(crate::ready_notice::NOTICE_ENV, "1")
+        .env("FCVM_ROOTLESS_STACK", rootless_stack.name())
         .stdin(ready_notice)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
@@ -494,6 +515,11 @@ async fn create_sandbox(
             );
         }
     }
+    if let Some(url) = &req.health_check {
+        if let Err(e) = crate::health::parse_health_check_url(url) {
+            return gateway_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        }
+    }
     let env = key_value_flags(env_map);
     let labels = key_value_flags(req.labels.unwrap_or_default());
     let args = podman_run_args(
@@ -503,15 +529,23 @@ async fn create_sandbox(
         req.memory_mib.unwrap_or(2048),
         &env,
         &labels,
+        req.command.as_deref(),
+        req.health_check.as_deref(),
         state.no_snapshot,
     );
 
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
     let started = crate::ready_notice::channel().and_then(|(notice, stdin)| {
-        let child = sandbox_command(&state.fcvm_bin, state.pool.as_deref(), &args, stdin)
-            .spawn()
-            .context("starting fcvm podman run")?;
+        let child = sandbox_command(
+            &state.fcvm_bin,
+            state.pool.as_deref(),
+            state.rootless_stack,
+            &args,
+            stdin,
+        )
+        .spawn()
+        .context("starting fcvm podman run")?;
         Ok((ChildGuard::new(child), notice))
     });
     let (mut child, notice) = match started {
@@ -1577,10 +1611,12 @@ impl NetworkPool {
         fcvm_bin: &std::path::Path,
         port: u16,
         size: crate::netpool::server::Size,
+        rootless_stack: crate::cli::RootlessStack,
     ) -> Result<Self> {
         let mut command = crate::netpool::command(fcvm_bin, size);
         command
             .args(["--stop-budget-secs", &POOL_STOP_SECS.to_string()])
+            .args(["--rootless-stack", rootless_stack.name()])
             .env(crate::netpool::proto::NAME_ENV, pool_name(port))
             .env(
                 crate::utils::EXIT_WITH_PARENT_ENV,
@@ -1625,7 +1661,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
     let env_no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
     let mut pool = pool_size(&args, cpus, env_no_snapshot).and_then(|size| {
-        NetworkPool::start(&fcvm_bin, bound.port(), size)
+        NetworkPool::start(&fcvm_bin, bound.port(), size, args.rootless_stack)
             .inspect_err(|e| warn!(error = %format!("{e:#}"), "sandboxes build their own networks"))
             .ok()
     });
@@ -1636,6 +1672,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         no_snapshot: args.no_snapshot,
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
+        rootless_stack: args.rootless_stack,
     });
 
     // Spawn idle timeout reaper
@@ -1722,6 +1759,21 @@ mod tests {
         }
     }
 
+    /// A server's sandboxes run without pasta unless it is asked for; `podman run` keeps it.
+    #[test]
+    fn a_servers_sandboxes_use_the_tun_stack() {
+        use crate::cli::RootlessStack;
+        // Without the variable that sets it, which the environment of a test run may hold.
+        let stack = |extra: &[&str]| {
+            let serve = <ServeArgs as clap::Args>::augment_args(clap::Command::new("serve"))
+                .mut_arg("rootless_stack", |arg| arg.env(None::<&str>));
+            let matches = serve.get_matches_from([&["serve"], extra].concat());
+            *matches.get_one::<RootlessStack>("rootless_stack").unwrap()
+        };
+        assert_eq!(stack(&[]), RootlessStack::Tun);
+        assert_eq!(stack(&["--rootless-stack", "pasta"]), RootlessStack::Pasta);
+    }
+
     /// `--create-timeout` reaches the duration a create waits; without it the wait stays 120 s.
     #[test]
     fn create_timeout_flag_sets_the_ready_wait() {
@@ -1766,6 +1818,7 @@ mod tests {
         let command = sandbox_command(
             std::path::Path::new("/bin/true"),
             Some("s1"),
+            crate::cli::RootlessStack::Tun,
             &["podman".to_string()],
             std::process::Stdio::null(),
         );
@@ -1779,6 +1832,7 @@ mod tests {
             format!("{}:kill", std::process::id())
         );
         assert_eq!(env[crate::ready_notice::NOTICE_ENV], "1");
+        assert_eq!(env["FCVM_ROOTLESS_STACK"], "tun");
         assert_eq!(env[crate::netpool::proto::NAME_ENV], "s1");
     }
 
@@ -1806,7 +1860,7 @@ mod tests {
     #[test]
     fn sandboxes_take_the_startup_snapshot() {
         use clap::Parser;
-        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], false);
+        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], None, None, false);
         let cli = crate::cli::Cli::try_parse_from(
             std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
         )

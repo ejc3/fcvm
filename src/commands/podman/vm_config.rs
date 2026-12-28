@@ -1417,8 +1417,11 @@ use crate::utils::SLOW_CONSOLE_BOOT_ARGS;
 /// Resolved once at FirecrackerConfig construction (hashed);
 /// build_runtime_boot_args emits the config's value, so the hashed value and
 /// the applied value cannot drift.
+///
+/// `--free-page-reporting-kib` comes after them all: the kernel takes the last value.
 pub(crate) fn effective_extra_boot_args(
     runtime_config: &crate::commands::common::RuntimeConfig,
+    args: &RunArgs,
 ) -> Option<String> {
     let in_a_virtual_machine = crate::utils::runs_in_a_virtual_machine();
     if in_a_virtual_machine {
@@ -1436,18 +1439,23 @@ pub(crate) fn effective_extra_boot_args(
             .clone()
             .or_else(|| std::env::var("FCVM_BOOT_ARGS").ok()),
         in_a_virtual_machine,
+        args.free_page_reporting_kib,
     )
 }
 
 /// [`effective_extra_boot_args`] for a launcher that runs in a virtual machine or not.
-fn extra_boot_args_for(extra: Option<String>, in_a_virtual_machine: bool) -> Option<String> {
-    if !in_a_virtual_machine {
-        return extra;
-    }
-    Some(match extra {
-        Some(extra) => format!("{SLOW_CONSOLE_BOOT_ARGS} {extra}"),
-        None => SLOW_CONSOLE_BOOT_ARGS.to_string(),
-    })
+fn extra_boot_args_for(
+    extra: Option<String>,
+    in_a_virtual_machine: bool,
+    reporting_block_kib: Option<u32>,
+) -> Option<String> {
+    let quiet = in_a_virtual_machine.then(|| SLOW_CONSOLE_BOOT_ARGS.to_string());
+    let reporting = reporting_block_kib.map(|kib| {
+        let order = (kib / 4).ilog2();
+        format!("page_reporting.page_reporting_order={order}")
+    });
+    let all: Vec<String> = [quiet, extra, reporting].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 /// Guest-visible boot inputs read from the host, resolved once per
@@ -1807,7 +1815,7 @@ pub(crate) fn build_launch_config(
             }),
         drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
-        extra_boot_args: effective_extra_boot_args(runtime_config),
+        extra_boot_args: effective_extra_boot_args(runtime_config, args),
         // Launch-only config: never hashed into a snapshot key, so the image
         // disk's build identity is not resolved here.
         image_disk_identity: None,
@@ -2584,17 +2592,25 @@ mod tests {
     /// profile's wins.
     #[test]
     fn a_guest_of_a_guest_boots_with_a_quiet_console() {
-        assert_eq!(extra_boot_args_for(None, false), None);
+        assert_eq!(extra_boot_args_for(None, false, None), None);
+        for (kib, order) in [(4, 0), (64, 4), (2048, 9)] {
+            assert_eq!(
+                extra_boot_args_for(Some("arm64.nv2".to_string()), false, Some(kib)),
+                Some(format!(
+                    "arm64.nv2 page_reporting.page_reporting_order={order}"
+                ))
+            );
+        }
         assert_eq!(
-            extra_boot_args_for(Some("arm64.nv2".to_string()), false).as_deref(),
+            extra_boot_args_for(Some("arm64.nv2".to_string()), false, None).as_deref(),
             Some("arm64.nv2")
         );
         assert_eq!(
-            extra_boot_args_for(None, true).as_deref(),
+            extra_boot_args_for(None, true, None).as_deref(),
             Some("loglevel=5 systemd.show_status=false")
         );
         assert_eq!(
-            extra_boot_args_for(Some("arm64.nv2 loglevel=7".to_string()), true).as_deref(),
+            extra_boot_args_for(Some("arm64.nv2 loglevel=7".to_string()), true, None).as_deref(),
             Some("loglevel=5 systemd.show_status=false arm64.nv2 loglevel=7")
         );
     }

@@ -34,6 +34,7 @@ fn test_run_args(name: &str) -> RunArgs {
         publish_limit_per_source: None,
         balloon: None,
         free_page_reporting: false,
+        free_page_reporting_kib: None,
         drive_queues: None,
         network: NetworkMode::Rootless,
         rootless_stack: fcvm::cli::RootlessStack::Pasta,

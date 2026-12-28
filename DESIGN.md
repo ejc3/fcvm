@@ -887,7 +887,7 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 
 #### Without pasta (`--rootless-stack tun`)
 
-`--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted:
+`--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted. It is the default for the sandboxes of `fcvm serve`, whose `--rootless-stack pasta` turns it off:
 
 - Guest TCP leaves the VM as packets and fcvm relays it. Two nftables rules in the namespace's prerouting hand every TCP connection that arrives from the bridge for an address beyond the namespace to a transparent listener on the namespace's loopback (TPROXY, with a policy route for the marked packets), which the namespace holder makes and passes to fcvm. fcvm reads the destination from the accepted socket, dials it as the egress proxy does (the gateway mapping, `--host-loopback-ports`, the metadata refusal and the dial turns), and relays with splice(2). The guest redirects no TCP. The rules take no connection for the namespace's own addresses, for link-local addresses or while no listener exists, and the TUN forwarder resets any TCP that reaches it. A VM relays at most 4,096 connections at once; further ones wait. The guest's handshake ends before the host dials, so a destination that refuses, or a limit that does, resets the connection.
 - Where the namespace cannot take guest TCP (no `nft`, no `nft_tproxy`), fcvm logs one warning and guest TCP goes over vsock to the egress proxy, as under pasta. There the gateway connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection).
@@ -5127,7 +5127,9 @@ and at single pages the worst case is 262,144 mappings per GiB. Past `vm.max_map
 (65,530 by kernel default, 1,048,576 on Ubuntu 24.04) the replacement mapping fails after
 `MAP_FIXED` has unmapped the range, and Firecracker panics. Copy mode's guest memory is
 anonymous, so Firecracker discards a reported block with `MADV_DONTNEED` and adds no
-mapping. fcvm does not set the block size.
+mapping. `--free-page-reporting-kib` sets the block size with that boot argument (4 to 2048,
+in powers of two); without it fcvm leaves the guest's default. A disk-only clone boots with
+the size its snapshot recorded.
 
 fcvm records the order and checks the count at restore. A memory snapshot of a guest that
 reports free pages reads the guest's `page_reporting_order` parameter

@@ -1621,6 +1621,11 @@ pub struct ServeArgs {
     /// since only a restored sandbox takes one.
     #[arg(long)]
     pub ready_networks: Option<usize>,
+
+    /// What carries the sandboxes' traffic out of their namespaces (`RootlessStack`): tun
+    /// (default), fcvm's own forwarder with no pasta process, or pasta.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -1891,6 +1896,15 @@ pub struct RunArgs {
     /// booted with, so runs with and without the flag do not share snapshots.
     #[arg(long)]
     pub free_page_reporting: bool,
+
+    /// Size in KiB of the blocks that a guest with --free-page-reporting gives back: a
+    /// power of two from 4 to 2048. Default: the guest kernel's, 2048.
+    /// A guest frees most of its memory in pieces smaller than 2 MiB, so small blocks
+    /// give back more. Each block takes the host a call, and blocks that are not next to
+    /// each other split the VMM's mapping of guest memory (vm.max_map_count).
+    /// Part of the snapshot key, and a restored VM keeps it.
+    #[arg(long, value_name = "KIB", requires = "free_page_reporting", value_parser = parse_reporting_block)]
+    pub free_page_reporting_kib: Option<u32>,
 
     /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
     /// its own, one request at a time, so with one queue every read of a drive waits for the
@@ -3222,6 +3236,29 @@ pub enum RootlessStack {
     /// its egress proxy where the namespace cannot take it); every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
     /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
     Tun,
+}
+
+/// `--free-page-reporting-kib`: a block is 2^order guest pages of 4 KiB.
+fn parse_reporting_block(value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(kib) if is_reporting_block_kib(kib) => Ok(kib),
+        _ => Err("must be a power of two from 4 to 2048".to_string()),
+    }
+}
+
+/// Whether a guest can report free pages in blocks of `kib` KiB: one 4 KiB page up to 2 MiB.
+pub(crate) fn is_reporting_block_kib(kib: u32) -> bool {
+    kib.is_power_of_two() && (4..=2048).contains(&kib)
+}
+
+impl RootlessStack {
+    /// What names it on the command line and in `FCVM_ROOTLESS_STACK`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RootlessStack::Pasta => "pasta",
+            RootlessStack::Tun => "tun",
+        }
+    }
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

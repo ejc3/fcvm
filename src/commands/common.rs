@@ -8028,7 +8028,7 @@ fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<Strin
 /// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`), and
 /// passes the per-VM lock as `vm_lock` for the source guard to hold.
 pub async fn create_disk_only_snapshot_core(
-    snapshot_config: crate::storage::snapshot::SnapshotConfig,
+    mut snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket: &Path,
     api_socket: &Path,
@@ -8077,6 +8077,12 @@ pub async fn create_disk_only_snapshot_core(
              of this disk would wipe its container storage on boot. The source must be \
              running a current fc-agent that completed provisioning."
         );
+    }
+
+    // The clone's boot arguments carry the order on (`run_args_from_snapshot_metadata`).
+    if snapshot_config.metadata.balloon_free_page_reporting {
+        snapshot_config.metadata.page_reporting_order =
+            read_guest_page_reporting_order(vsock_socket, &snapshot_config.vm_id).await;
     }
 
     // Quiesce so the reflink captures a crash-consistent filesystem. No vCPU pause.
