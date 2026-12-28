@@ -178,6 +178,9 @@ preserved, container restarted, identity regenerated.
 `snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file back
 to the store while the new one is written; see [`--consume-parent`](DESIGN.md#giving-the-parents-memory-back---consume-parent).
 
+`snapshot create --copy-ahead` writes the memory while the VM runs and pauses it only to write
+what changed since; see [`--copy-ahead`](DESIGN.md#copying-memory-while-the-vm-runs---copy-ahead).
+
 ### In-Place Reboot
 
 A guest `reboot` does not terminate the VM. The host relaunches the configured hypervisor backend
@@ -334,6 +337,8 @@ L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results]
 ./fcvm serve --port 8090
 ```
 
+The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
+
 The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
 
 ```typescript
@@ -379,6 +384,13 @@ await sandbox.destroy();
 curl -s -X POST localhost:8090/v1/sandboxes -H 'Content-Type: application/json' -d '{"runtime":"python"}' | jq .
 curl -s -X POST localhost:8090/s/<id>/run/code -H 'Content-Type: application/json' -d '{"code":"print(42)"}' | jq .
 curl -s -X DELETE localhost:8090/v1/sandboxes/<id> | jq .
+```
+
+A sandbox's container idles until it is used. To have a program running in it instead, name its `command`, and a `health_check` URL that answers once it is ready. The first sandbox starts it and is saved as a snapshot; later ones are restored with it already running:
+
+```bash
+curl -s -X POST localhost:8090/v1/sandboxes -H 'Content-Type: application/json' \
+  -d '{"image":"nginx:alpine","command":"nginx -g \"daemon off;\"","health_check":"http://localhost/"}' | jq .
 ```
 
 Runtimes: `python` (python:3.12-slim), `node` (node:22-slim), `ruby` (ruby:3.3-slim), `go` (golang:1.23-alpine), or any other image name, which is used as given.
@@ -487,7 +499,7 @@ sudo apt-get update && sudo apt-get install -y \
     iproute2 iptables qemu-utils e2fsprogs btrfs-progs \
     podman skopeo busybox-static cpio zstd uidmap jq passt slirp4netns \
     libseccomp-dev \
-    flex bison bc libelf-dev libssl-dev   # a local kernel build, when a release is absent
+    flex bison bc dwarves libelf-dev libssl-dev   # a local kernel build, when a release is absent
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -543,7 +555,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot pack` | Write a snapshot as two objects for S3 or another HTTP store. `fcvm snapshot run --from` starts a VM of them while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
-| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
 | `fcvm vm run` | Boot a raw VM with no container from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only) |
@@ -562,6 +574,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --cpu <N> --mem <MB>    vCPUs (default 2) and MiB (default 1024; 2048 with --kernel-profile nested)
 --health-check <URL>    Plain http:// URL that decides healthy; also takes a startup snapshot
 --startup-snapshot      Snapshot the running container at its first Healthy (off by default)
+--ready-exec            Keep a crun exec waiting in the container for the next exec (off by default)
 --no-snapshot           Disable automatic snapshot creation
 --hypervisor <VMM>      firecracker (default) or cloud-hypervisor
 --kernel-profile <P>    A kernel profile from rootfs-config.toml, such as nested, btrfs, gpu or phone
@@ -593,7 +606,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `FCVM_CGROUP_JOIN` | unset | Existing cgroup, below the cgroup2 root, that a VM's fcvm joins instead of making one; not used with `--no-swap` |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix`: routed mode's prefix |
 | `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes |
-| `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack`: `pasta` or `tun` |
+| `FCVM_ROOTLESS_STACK` | `pasta`, and `tun` for `fcvm serve` | `--rootless-stack`: `pasta` or `tun` |
 | `FCVM_FIRECRACKER_BIN` | unset | A Firecracker for the setup VM and for a config that names none |
 | `FCVM_CLOUD_HYPERVISOR_BIN` | unset | Path to a `cloud-hypervisor` binary to run instead of the build `[cloud_hypervisor]` pins |
 | `FCVM_FIRECRACKER_LOG_LEVEL` | `Info` | Level of Firecracker's own per-VM `firecracker.log` |

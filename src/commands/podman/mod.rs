@@ -1071,6 +1071,16 @@ fn nv2_profile(kernel_profile: &Option<String>) -> bool {
 /// so that RunArgs clap never parsed (the serve API, a cold boot from a snapshot, a
 /// library caller) are checked too.
 fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
+    if let Some(kib) = args.free_page_reporting_kib {
+        anyhow::ensure!(
+            args.free_page_reporting,
+            "--free-page-reporting-kib needs --free-page-reporting"
+        );
+        anyhow::ensure!(
+            crate::cli::args::is_reporting_block_kib(kib),
+            "--free-page-reporting-kib {kib}: must be a power of two from 4 to 2048"
+        );
+    }
     if !args.free_page_reporting {
         return Ok(());
     }
@@ -2289,7 +2299,7 @@ async fn prepare_vm_for_lifecycle(
             runtime_config.firecracker_bin.as_deref(),
             runtime_config.gpu_driver_image.as_ref(),
             image_disk_identity.clone(),
-            vm_config::effective_extra_boot_args(&runtime_config),
+            vm_config::effective_extra_boot_args(&runtime_config, &args),
             boot_inputs.clone(),
             &volume_mappings,
         );
@@ -2739,6 +2749,7 @@ async fn prepare_vm_for_lifecycle(
                         .with_loopback_ip(loopback_ip)
                         .with_dns_server(args.dns.clone())
                         .with_host_loopback_ports(args.host_loopback_ports.clone())
+                        .with_host_metadata(args.allow_host_metadata)
                         .with_publish_limit_per_source(
                             args.publish_limit_per_source.map(|n| n as usize),
                         );
@@ -4631,13 +4642,9 @@ fn recording_restore_command(
     confine: bool,
     rootless_stack: crate::cli::RootlessStack,
 ) -> tokio::process::Command {
-    let stack = match rootless_stack {
-        crate::cli::RootlessStack::Pasta => "pasta",
-        crate::cli::RootlessStack::Tun => "tun",
-    };
     let mut command = restore_probe_command(exe, snapshot_key, name);
     command
-        .args(["--rootless-stack", stack])
+        .args(["--rootless-stack", rootless_stack.name()])
         .args(["--exec", "true"])
         .args(confine.then_some("--confine"))
         .env("FCVM_FORCE_UFFD", "1");
@@ -5221,6 +5228,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
+            free_page_reporting_kib: None,
             drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
@@ -5231,6 +5239,7 @@ mod tests {
             on_restore: None,
             guest_thp: None,
             privileged: false,
+            ready_exec: false,
             interactive: false,
             tty: false,
             strace_agent: false,
@@ -6560,6 +6569,28 @@ mod tests {
             let mut plain = with(change);
             plain.free_page_reporting = false;
             validate_free_page_reporting(&plain).expect("a run without the switch");
+        }
+    }
+
+    /// The launch checks the block size itself: a library caller's `RunArgs` never went
+    /// through clap, and 0 would panic where the boot argument is made.
+    #[test]
+    fn a_reporting_block_size_clap_never_parsed_is_checked() {
+        let with = |reporting: bool, kib: u32| {
+            let mut args = test_args();
+            args.balloon = Some(0);
+            args.free_page_reporting = reporting;
+            args.free_page_reporting_kib = Some(kib);
+            validate_free_page_reporting(&args)
+        };
+        for kib in [4, 16, 2048] {
+            with(true, kib).expect("a block size the guest can have");
+        }
+        for (reporting, kib) in [(true, 0), (true, 2), (true, 12), (true, 4096), (false, 16)] {
+            let error = with(reporting, kib)
+                .expect_err(&format!("{kib} KiB was accepted (reporting: {reporting})"))
+                .to_string();
+            assert!(error.contains("--free-page-reporting-kib"), "{error}");
         }
     }
 

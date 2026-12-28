@@ -70,9 +70,37 @@ function run(args, { umask, env } = {}) {
   });
 }
 
+const INSTALL = 'Install it (https://github.com/ejc3/fcvm), or set FCVM_BIN.';
+
 function missing(error) {
   if (error.code !== 'ENOENT') return error;
-  return new Error('fcvm is not on the PATH. Install it (https://github.com/ejc3/fcvm), or set FCVM_BIN.');
+  return new Error(`fcvm is not on the PATH. ${INSTALL}`);
+}
+
+// Why `file` cannot be run, or undefined when it can.
+function unrunnable(file) {
+  try {
+    if (fs.statSync(file).isDirectory()) return 'it is a directory';
+    fs.accessSync(file, fs.constants.X_OK);
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'there is no such file';
+    return error.code === 'EACCES' ? 'it is not executable' : error.code;
+  }
+}
+
+// Fails when fcvm cannot be run. Asked before a VM is wanted: `start` runs it through a shell, whose
+// 'not found' would look like a snapshot that is gone.
+function found() {
+  const bin = fcvm();
+  if (bin.includes('/')) {
+    const why = unrunnable(bin);
+    if (why) throw new Error(`cannot run ${bin} (FCVM_BIN): ${why}. ${INSTALL}`);
+    return;
+  }
+  const dirs = (process.env.PATH ?? '/usr/bin:/bin').split(':');
+  if (dirs.every((dir) => unrunnable(path.resolve(dir, bin)))) {
+    throw new Error(`${bin} is not on the PATH. ${INSTALL}`);
+  }
 }
 
 async function freePorts(count) {
@@ -191,6 +219,7 @@ async function prepared(wanted, stale) {
 
 // A new VM with a browser. `localhost` are the ports of this host's loopback that it reaches.
 async function restore(wanted, { localhost = [], timeout = 30000 } = {}) {
+  found();
   let snapshot = await prepared(wanted);
   for (let attempt = 1; ; attempt++) {
     const ports = await freePorts(2);
@@ -203,7 +232,6 @@ async function restore(wanted, { localhost = [], timeout = 30000 } = {}) {
       return { ...vm, vm, name, endpoint: `ws://127.0.0.1:${ports[0]}/${snapshot.token}` };
     } catch (error) {
       const said = await vm.stop();
-      if (/ENOENT/.test(said)) throw missing({ code: 'ENOENT' });
       if (attempt === 3 || error.late) throw error;
       // Someone took a port meanwhile. Otherwise the snapshot is gone, or another fcvm's.
       if (!/address (already )?in use|os error 98/i.test(said)) snapshot = await prepared(wanted, snapshot.token);
@@ -212,6 +240,9 @@ async function restore(wanted, { localhost = [], timeout = 30000 } = {}) {
 }
 
 // Make the snapshot, also if there is one.
-const renew = (wanted) => prepared(wanted, read(wanted.file)?.token);
+const renew = async (wanted) => {
+  found();
+  return prepared(wanted, read(wanted.file)?.token);
+};
 
 module.exports = { PORTS, answer, describe, renew, restore };

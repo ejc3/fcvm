@@ -23,9 +23,9 @@ set -euo pipefail
 
 # What `make bindeb-pkg` and the generated build script use: the compiler
 # toolchain, the kernel's own build dependencies (bc, bison, flex, libssl,
-# libelf, libdw), the deb packaging tools (debhelper, dpkg-dev via
+# libelf, libdw, and pahole from dwarves for BTF), the deb packaging tools (debhelper, dpkg-dev via
 # build-essential), and tools the script calls (rsync, kmod, cpio, patch).
-PACKAGES=(build-essential bc bison flex libssl-dev libelf-dev libdw-dev debhelper rsync kmod cpio patch)
+PACKAGES=(build-essential bc bison flex libssl-dev libelf-dev libdw-dev dwarves debhelper rsync kmod cpio patch)
 
 missing=()
 for pkg in "${PACKAGES[@]}"; do

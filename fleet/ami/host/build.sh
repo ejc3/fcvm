@@ -138,7 +138,7 @@ prep)
   systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
   $APT update
   $APT install -y build-essential git jq qemu-utils busybox-static pkg-config libssl-dev clang make \
-    podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex libelf-dev libseccomp-dev \
+    podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex dwarves libelf-dev libseccomp-dev \
     curl zstd ffmpeg python3-pil python3-boto3 strace openjdk-17-jdk-headless \
     qemu-system-x86 ovmf genisoimage
   step settings

@@ -97,6 +97,25 @@ struct Host {
     key: String,
 }
 
+/// How many namespaces a pool has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    /// At most this many, lent ones included.
+    pub slots: usize,
+    /// As many as this are kept free: one that is lent is replaced while there are slots.
+    pub ready: usize,
+}
+
+impl Size {
+    /// All `slots` namespaces are built at the start and kept.
+    pub fn fixed(slots: usize) -> Self {
+        Self {
+            slots,
+            ready: slots,
+        }
+    }
+}
+
 struct Pool {
     dir: PathBuf,
     /// What carries the pool's namespaces out: pasta, which the pool runs, or the TUN
@@ -120,6 +139,8 @@ struct Pool {
     offers: RefCell<HashMap<SlotId, oneshot::Sender<Offer>>>,
     /// Told once for each namespace that becomes ready while claims wait ([`next_free`]).
     freed: tokio::sync::Notify,
+    /// Told when a namespace is lent, for an idle slot to build another ([`may_build`]).
+    lent: tokio::sync::Notify,
     counters: RefCell<Stats>,
     builds: tokio::sync::Semaphore,
     resets: tokio::sync::Semaphore,
@@ -141,6 +162,7 @@ impl Pool {
     fn stats(&self) -> Stats {
         let counts = self.table.borrow().counts();
         Stats {
+            idle: counts.idle,
             building: counts.building,
             ready: counts.ready,
             leased: counts.leased,
@@ -149,6 +171,13 @@ impl Pool {
             waiting: self.table.borrow().waiting(),
             ..*self.counters.borrow()
         }
+    }
+
+    /// Lend a ready namespace, if one is, and have an idle slot build another.
+    fn claim(&self) -> Option<Claimed> {
+        let claimed = self.table.borrow_mut().claim()?;
+        self.lent.notify_one();
+        Some(claimed)
     }
 
     /// Wake one waiting claim if there is a namespace for it.
@@ -167,12 +196,12 @@ impl Pool {
         *self.epoch.borrow()
     }
 
-    /// A pool with the counters zeroed and every slot building. `probe` says what the host
+    /// A pool with the counters zeroed and nothing built. `probe` says what the host
     /// is now; the pool starts by building for its first answer.
     fn new(
         dir: PathBuf,
         stack: RootlessStack,
-        slots: usize,
+        size: Size,
         host: Host,
         probe: Box<dyn Fn() -> Option<Host>>,
         start_pasta: bool,
@@ -185,9 +214,10 @@ impl Pool {
             probe,
             probed: std::cell::Cell::new(None),
             start_pasta,
-            table: RefCell::new(Table::new(slots)),
+            table: RefCell::new(Table::new(size.slots, size.ready)),
             offers: RefCell::new(HashMap::new()),
             freed: tokio::sync::Notify::new(),
+            lent: tokio::sync::Notify::new(),
             counters: RefCell::new(Stats::default()),
             builds: tokio::sync::Semaphore::new(BUILD_CONCURRENCY),
             resets: tokio::sync::Semaphore::new(RESET_CONCURRENCY),
@@ -609,6 +639,9 @@ async fn lease_ended(lease: &AsyncFd<UnixStream>) {
     }
 }
 
+/// Why a namespace is destroyed that nothing is wrong with.
+const SURPLUS: &str = "enough others are free";
+
 /// Lend the namespace of `slot` until it must be destroyed, and say why.
 async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
     const STALE: &str = "the host changed since it was built";
@@ -688,6 +721,9 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
         if pool.epoch() != built_under {
             return STALE.to_string();
         }
+        if pool.table.borrow().has_too_many() {
+            return SURPLUS.to_string();
+        }
         let reset = {
             let _permit = pool.resets.acquire().await;
             namespace.reset().await
@@ -707,9 +743,39 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
     }
 }
 
+/// Wait until the pool has fewer free namespaces than it keeps, and take `slot` to build one.
+/// False when the pool stops.
+///
+/// A namespace is wanted when one is lent, and each such event wakes one idle slot. Wakes that
+/// come together are one ([`tokio::sync::Notify::notify_one`]), so a slot that is woken wakes
+/// the next while another is wanted.
+async fn may_build(pool: &Pool, slot: SlotId) -> bool {
+    let mut stop = pool.stop.subscribe();
+    loop {
+        if pool.stopping() {
+            return false;
+        }
+        let building = pool.table.borrow_mut().start_build(slot);
+        if pool.table.borrow().wants_a_build() {
+            pool.lent.notify_one();
+        }
+        if building {
+            return true;
+        }
+        tokio::select! {
+            _ = pool.lent.notified() => {}
+            _ = stop.wait_for(|stopping| *stopping) => return false,
+        }
+    }
+}
+
 /// One namespace's life, again and again until the pool stops.
 async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
     loop {
+        // A build that failed is still this slot's to make.
+        if pool.table.borrow().state(slot) != State::Building && !may_build(&pool, slot).await {
+            return;
+        }
         if pool.stopping() {
             return;
         }
@@ -722,7 +788,7 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
             }
             let (epoch, ipv6) = (pool.epoch(), pool.host.borrow().ipv6.clone());
             Namespace::build_for(
-                pool.dir.join("slots").join(slot.to_string()),
+                pool.dir.join(proto::SLOTS_DIR).join(slot.to_string()),
                 format!("netpool-{}-{slot}", std::process::id()),
                 pool.stack,
                 pool.start_pasta,
@@ -755,7 +821,11 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
             pool.retired.borrow_mut().push(namespace);
             return;
         }
-        warn!(slot, reason, "destroying a pooled namespace");
+        if reason == SURPLUS {
+            debug!(slot, reason, "destroying a pooled namespace");
+        } else {
+            warn!(slot, reason, "destroying a pooled namespace");
+        }
         {
             // One at a time, and not faster than the kernel cleans up after each.
             let _turn = pool.destroying.lock().await;
@@ -816,7 +886,7 @@ impl Drop for Waiting<'_> {
 async fn next_free(pool: &Pool, connection: &AsyncFd<UnixStream>) -> Result<Claimed, &'static str> {
     const NONE_FREE: &str = "no namespace is free";
     if pool.table.borrow().waiting() == 0 {
-        if let Some(claimed) = pool.table.borrow_mut().claim() {
+        if let Some(claimed) = pool.claim() {
             return Ok(claimed);
         }
     }
@@ -839,7 +909,7 @@ async fn next_free(pool: &Pool, connection: &AsyncFd<UnixStream>) -> Result<Clai
             _ = pool.freed.notified() => {}
             _ = &mut deadline => return Err(NONE_FREE),
         }
-        if let Some(claimed) = pool.table.borrow_mut().claim() {
+        if let Some(claimed) = pool.claim() {
             pool.counters.borrow_mut().waited_grants += 1;
             return Ok(claimed);
         }
@@ -1016,7 +1086,7 @@ async fn accept(listener: &AsyncFd<UnixStream>) -> std::io::Result<UnixStream> {
 /// The deepest Unix socket a pool of `slots` namespaces binds under its directory: the
 /// control socket of the last slot's pasta.
 fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
-    dir.join("slots")
+    dir.join(proto::SLOTS_DIR)
         .join(slots.saturating_sub(1).to_string())
         .join("pasta.ctl")
 }
@@ -1025,7 +1095,7 @@ fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
 /// slot's pasta cannot bind a control socket longer than `sockaddr_un` holds; it reports
 /// that as a startup failure it retries, the slot never becomes ready, and every claim
 /// waits for a pool that never answers.
-fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
+pub(crate) fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
     let deepest = deepest_socket(dir, slots);
     let length = deepest.as_os_str().len();
     anyhow::ensure!(
@@ -1135,22 +1205,27 @@ fn take_lock(path: &Path, wait: bool) -> Result<nix::fcntl::Flock<std::fs::File>
         .map_err(|(_, errno)| anyhow::anyhow!("locking {}: {errno}", path.display()))
 }
 
-/// Run a pool of `slots` namespaces for this user and data directory until SIGTERM or
+/// Run a pool of `size` for this user and data directory until SIGTERM or
 /// SIGINT, then destroy them within `stop_budget` ([`drain`]). A second signal ends the
 /// process at once, and the kernel then kills every holder and pasta with it. With `wait` it
 /// first waits for a pool that already serves them to stop.
 pub async fn serve(
-    slots: usize,
+    size: Size,
     stack: RootlessStack,
     stop_budget: Duration,
     wait: bool,
 ) -> Result<()> {
-    anyhow::ensure!(slots > 0, "a pool needs at least one namespace");
+    let Size { slots, ready } = size;
+    anyhow::ensure!(
+        0 < ready && ready <= slots,
+        "a pool keeps at least one namespace ready, and no more than it has slots \
+         ({ready} of {slots})"
+    );
     let dir = proto::dir()?;
     check_socket_budget(&dir, slots)?;
     let _lock = take_lock(&proto::lock_path(&dir), wait)?;
     // What a killed pool left: its PID files. The lock says no other pool uses them.
-    match std::fs::remove_dir_all(dir.join("slots")) {
+    match std::fs::remove_dir_all(dir.join(proto::SLOTS_DIR)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("removing a previous pool's slot directories"),
@@ -1173,8 +1248,8 @@ pub async fn serve(
     let host = host_probed(&probe).await?;
     let socket_path = proto::socket_path(&dir);
     let listener = listen(&socket_path)?;
-    let pool = Rc::new(Pool::new(dir, stack, slots, host, Box::new(probe), true));
-    info!(slots, socket = %socket_path.display(), key = %pool.host.borrow().key, "namespace pool starting");
+    let pool = Rc::new(Pool::new(dir, stack, size, host, Box::new(probe), true));
+    info!(slots, ready, socket = %socket_path.display(), key = %pool.host.borrow().key, "namespace pool starting");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1411,6 +1486,7 @@ mod tests {
         .await
         .expect("building a namespace as the pool does");
         let pool = test_pool(scratch.path(), 1, fixed_host("stop-claim")).0;
+        assert!(pool.table.borrow_mut().start_build(0));
         pool.table.borrow_mut().built(0).unwrap();
         let (claimer, pools_end) = netns_agent::channel().unwrap();
         let reason = {
@@ -1488,7 +1564,7 @@ mod tests {
         let pool = Rc::new(Pool::new(
             dir.to_path_buf(),
             stack,
-            slots,
+            Size::fixed(slots),
             first,
             probe,
             false,
@@ -1554,6 +1630,40 @@ mod tests {
         drop(lease);
         wait_until(pool, "a namespace in reset", |s| s.resetting == 1).await;
         held.unwrap()
+    }
+
+    /// A pool that keeps two free builds one for each that is lent, up to its slots, and
+    /// destroys one that comes back when more than twice as many are free.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lent_namespace_is_replaced_and_a_surplus_one_destroyed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pool, _host) =
+            test_pool_on(RootlessStack::Tun, scratch.path(), 7, fixed_host("keep"));
+        Rc::get_mut(&mut pool).unwrap().table = RefCell::new(Table::new(7, 2));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, 7);
+                wait_until(&pool, "two free", |s| (s.ready, s.idle) == (2, 5)).await;
+                let mut leases = Vec::new();
+                for lent in 1..=5 {
+                    let (lease, reply) = claim(&pool, "keep").await;
+                    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+                    leases.push(lease);
+                    wait_until(&pool, "its replacement", |s| {
+                        (s.leased, s.ready) == (lent, 2)
+                    })
+                    .await;
+                }
+                assert_eq!(pool.stats().builds, 7);
+                drop(leases);
+                let after = wait_until(&pool, "the surplus destroyed", |s| {
+                    s.destroys == 3 && s.ready + s.idle == 7
+                })
+                .await;
+                assert_eq!((after.ready, after.builds), (4, 7));
+                stop(&pool, tasks, Duration::ZERO).await;
+            })
+            .await;
     }
 
     /// A claim that finds no free namespace and one being reset gets that one when its reset
@@ -1814,6 +1924,7 @@ mod tests {
         .await
         .expect("building a namespace as the pool does");
         let pool = test_pool(scratch.path(), 1, fixed_host("rekey-grant")).0;
+        assert!(pool.table.borrow_mut().start_build(0));
         pool.table.borrow_mut().built(0).unwrap();
         let (claimer, pools_end) = netns_agent::channel().unwrap();
         claimer.set_nonblocking(true).unwrap();

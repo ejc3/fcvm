@@ -137,7 +137,7 @@ const ZERO_BLOCK: [u8; BLOCK] = [0; BLOCK];
 const USTAR_MAX_SIZE: u64 = 0o77_777_777_777;
 
 pub(super) const MANIFEST_NAME: &str = "manifest.json";
-pub(super) const TRAILER_NAME: &str = "trailer.json";
+pub(crate) const TRAILER_NAME: &str = "trailer.json";
 const SNAPSHOT_PREFIX: &str = "snapshot/";
 const EXTERNAL_PREFIX: &str = "external/";
 

@@ -70,10 +70,15 @@ pub struct SessionSpec {
     /// return without waiting for it.
     pub detach: bool,
     /// Kill the command when the host side of the connection goes away (#636).
-    /// True for `fcvm exec`. False for the VM's own `podman run -it` console:
-    /// a snapshot resets vsock and drops that connection, and the container
-    /// it carries must not be disturbed by a snapshot.
+    /// True for a guest command, and for a podman client, whose container process runs
+    /// on under podman's monitor. False for a `crun exec`, which has no monitor: the
+    /// command runs on, as it would under podman, and this session reads its output.
+    /// False for the VM's own `podman run -it` console too: a snapshot resets vsock and
+    /// drops that connection, and the container it carries must not be disturbed by a
+    /// snapshot.
     pub kill_on_disconnect: bool,
+    /// Log how the command ended ([`end_line`]). For an `fcvm exec`, not the console.
+    pub log_end: bool,
     /// The cgroup the command starts in (`container::start_in_cgroup`); None for the
     /// agent's own.
     pub cgroup: Option<&'static str>,
@@ -117,6 +122,7 @@ pub async fn run_with_pty(
         user: None,
         detach: false,
         kill_on_disconnect: false,
+        log_end: false,
         cgroup,
         record_in: None,
     };
@@ -127,8 +133,18 @@ pub async fn run_with_pty(
 ///
 /// The connection is closed when this returns.
 pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
-    let log_end = spec.kill_on_disconnect && !spec.detach;
-    let end = run_session_counted(conn, spec).await;
+    run(conn, spec, None).await
+}
+
+/// [`run_session`] for a command that is already running (`crate::ready`): `spec` says how
+/// the session goes, and its program only names the command.
+pub async fn run_started(conn: OwnedFd, spec: SessionSpec, spawned: Spawned) -> i32 {
+    run(conn, spec, Some(spawned)).await
+}
+
+async fn run(conn: OwnedFd, spec: SessionSpec, started: Option<Spawned>) -> i32 {
+    let log_end = spec.log_end && !spec.detach;
+    let end = run_session_counted(conn, spec, started).await;
     if log_end {
         if let Some(forwarded) = end.forwarded {
             eprintln!("{}", end_line(end.exit_code, forwarded));
@@ -155,7 +171,11 @@ fn end_line(exit_code: i32, [stdout, stderr]: [u64; 2]) -> String {
     )
 }
 
-async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
+async fn run_session_counted(
+    conn: OwnedFd,
+    spec: SessionSpec,
+    started: Option<Spawned>,
+) -> SessionEnd {
     let ended = |exit_code: i32| SessionEnd {
         exit_code,
         forwarded: None,
@@ -195,7 +215,7 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
         outputs,
         stdin,
         pty,
-    } = match spawn(&spec) {
+    } = match started.map_or_else(|| spawn(&spec), Ok) {
         Ok(spawned) => spawned,
         Err(e) => {
             if let Some(dir) = spec.record_in {
@@ -247,8 +267,8 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
                 output,
                 writer.clone(),
                 exited_rx.clone(),
-                // The console's command runs on without a host. Keep reading
-                // its output so it never blocks on a full pipe or PTY.
+                // A command that runs on without a host must never block on a full
+                // pipe or PTY, nor get SIGPIPE.
                 !spec.kill_on_disconnect,
             ));
             (stream, pump)
@@ -274,6 +294,8 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
         )),
         tokio::spawn(apply_input(input_rx, stdin, window, writer.clone())),
     ];
+    // The tasks hold the connection from here, so it closes with the last of them.
+    drop(conn);
     let stop_helpers = |helpers: Vec<tokio::task::JoinHandle<()>>| async move {
         for helper in &helpers {
             helper.abort();
@@ -285,6 +307,7 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
         }
     };
 
+    let mut host_gone = false;
     let status = tokio::select! {
         status = child.wait() => status,
         () = peer_gone.notified() => {
@@ -310,7 +333,10 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
                 let _ = writer_task.await;
                 return ended(EXIT_CANNOT_RUN);
             }
-            // The console: the host is gone and the container is not ours to stop.
+            // The host is gone and the container is not ours to stop. The command may run
+            // for as long as the VM does: let go of the connection now.
+            host_gone = true;
+            writer_task.abort();
             child.wait().await
         }
     };
@@ -343,7 +369,7 @@ async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
     writer.finish(writer_task).await;
     SessionEnd {
         exit_code,
-        forwarded: Some(forwarded),
+        forwarded: (!host_gone).then_some(forwarded),
     }
 }
 
@@ -414,13 +440,42 @@ struct Output {
     is_pty: bool,
 }
 
-struct Spawned {
+/// A started command and what is attached to it.
+pub struct Spawned {
     child: tokio::process::Child,
     outputs: Vec<Output>,
     /// Where forwarded stdin goes; `None` without -i.
     stdin: Option<StdinSink>,
     /// The PTY master, for applying resizes; `None` without -t.
     pty: Option<AsyncFdStream>,
+}
+
+impl Spawned {
+    /// A command on pipes; `stdin` only with -i.
+    pub fn of_pipes(
+        child: tokio::process::Child,
+        stdin: Option<tokio::process::ChildStdin>,
+        stdout: tokio::process::ChildStdout,
+        stderr: tokio::process::ChildStderr,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            child,
+            outputs: vec![
+                Output {
+                    source: Box::new(stdout),
+                    stream: OutputStream::Data,
+                    is_pty: false,
+                },
+                Output {
+                    source: Box::new(stderr),
+                    stream: OutputStream::Stderr,
+                    is_pty: false,
+                },
+            ],
+            stdin: stdin.map(StdinSink::Pipe),
+            pty: None,
+        })
+    }
 }
 
 enum StdinSink {
@@ -731,24 +786,8 @@ fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        let stdin = child.stdin.take().map(StdinSink::Pipe);
-        Ok(Spawned {
-            child,
-            outputs: vec![
-                Output {
-                    source: Box::new(stdout),
-                    stream: OutputStream::Data,
-                    is_pty: false,
-                },
-                Output {
-                    source: Box::new(stderr),
-                    stream: OutputStream::Stderr,
-                    is_pty: false,
-                },
-            ],
-            stdin,
-            pty: None,
-        })
+        let stdin = child.stdin.take();
+        Spawned::of_pipes(child, stdin, stdout, stderr)
     }
 }
 

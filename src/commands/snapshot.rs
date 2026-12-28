@@ -1681,15 +1681,19 @@ async fn list_written_pages(
     if now.0.generation_id != of {
         return Ok(());
     }
-    let image = dir.join(MEMORY_NAME);
+    let image = &now.0.memory_path;
     let written = match written {
         None if image.exists() => {
-            let own = write_set::Target::at_restore(&dir, &image, &dir.join("config.json"))?;
+            let own = write_set::Target::at_restore(&dir, image, &dir.join("config.json"))?;
             write_set::parent_set(&own)?
         }
         written => written,
     };
     let Some(written) = written else {
+        warn!(
+            snapshot,
+            "no write set of this snapshot is recorded, so VMs copy the pages they write one by one"
+        );
         return Ok(());
     };
     prefault_list::install_written(&dir, memory, &write_set::parse(&written)?)
@@ -2480,6 +2484,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             "--memory-dir needs a Firecracker VM"
         );
     }
+    if args.copy_ahead {
+        anyhow::ensure!(
+            matches!(
+                vm_state.config.hypervisor,
+                crate::hypervisor::Backend::Firecracker
+            ),
+            "--copy-ahead needs a Firecracker VM"
+        );
+    }
     if args.gpu_warm {
         anyhow::ensure!(
             matches!(
@@ -2684,6 +2697,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         );
     };
 
+    // Before the VM's parent is forgotten below, so that a refusal leaves everything as it was.
+    // `Untouched` keeps --stop from stopping a VM that was not saved.
+    if args.copy_ahead {
+        let client = crate::firecracker::FirecrackerClient::new(socket_path.clone())?;
+        super::common::ensure_can_copy_ahead(&client, vm_state.confinement.is_some())
+            .await
+            .context(super::snapshot_overlay::Untouched)?;
+    }
+
     // --consume-parent: nothing but this VM reads the parent's memory file, and with its
     // generation lock held exclusively nothing else can begin to. What the new snapshot
     // inherits is read now, because it is bound to the file as it is.
@@ -2829,6 +2851,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             super::common::SnapshotSourceDisposition::Resume
                         },
                         args.memory_dir.as_deref(),
+                        args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
                     )
@@ -2918,7 +2941,16 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     gpu_recovery_failure = warm.recovery;
                     warm.snapshot
                 } else {
-                    core(None).await?
+                    let created = core(None).await;
+                    // Firecracker takes back what the copy had taken, so that the next snapshot
+                    // is as if this one had never been.
+                    if args.copy_ahead && created.is_err() {
+                        if let Err(error) = client.cancel_copy_ahead().await {
+                            warn!(snapshot = %snapshot_name, error = %format!("{error:#}"),
+                                "could not cancel the copy of the VM's memory; the next create does");
+                        }
+                    }
+                    created?
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
@@ -5279,6 +5311,7 @@ async fn cmd_snapshot_run_inner(
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
                 .with_host_loopback_ports(args.host_loopback_ports.clone())
+                .with_host_metadata(args.allow_host_metadata)
                 .with_restore_mode()
                 .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
                 .with_port_listeners(port_listeners.take().unwrap_or_default())
@@ -5992,7 +6025,8 @@ async fn cmd_snapshot_run_inner(
     );
     setup.bootplan_handle = Some(setup_try!(super::podman::spawn_bootplan_listener(
         &bootplan_socket,
-        &restore_latest
+        &restore_latest,
+        Some(network_config.guest_tcp_direct.clone()),
     )
     .context("spawning snapshot restore boot-plan listener")));
 
@@ -7794,6 +7828,12 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
+        // The block size the source's guest reported at, where the snapshot recorded one.
+        free_page_reporting_kib: balloon
+            .filter(|device| device.free_page_reporting)
+            .and(meta.page_reporting_order)
+            .filter(|order| *order <= crate::storage::snapshot::DEFAULT_PAGE_REPORTING_ORDER)
+            .map(|order| 4 << order),
         // The source's count, or fewer when this boot has fewer vCPUs. A source that records
         // none had one queue, and the clone does not take the default instead.
         drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
@@ -7810,6 +7850,8 @@ fn run_args_from_snapshot_metadata(
         guest_thp,
         health_check_timeout: meta.health_check_timeout,
         privileged: false,
+        // A disk-only clone boots without a ready session.
+        ready_exec: false,
         interactive: meta.interactive,
         tty: meta.tty,
         strace_agent: false,
@@ -10460,7 +10502,7 @@ mod tests {
     fn run_args_from_metadata_carry_the_balloon() {
         let meta: crate::storage::SnapshotMetadata = serde_json::from_str(
             r#"{
-                "image": "x", "vcpu": 1, "memory_mib": 1024,
+                "image": "x", "vcpu": 1, "memory_mib": 1024, "page_reporting_order": 2,
                 "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
             }"#,
         )
@@ -10494,6 +10536,8 @@ mod tests {
             );
             assert_eq!(args.balloon, target, "{balloon:?}");
             assert_eq!(args.free_page_reporting, reporting, "{balloon:?}");
+            let kib = reporting.then_some(16);
+            assert_eq!(args.free_page_reporting_kib, kib, "{balloon:?}");
         }
     }
 
@@ -11102,6 +11146,46 @@ mod tests {
         drop(replaces);
         lists(config.generation_id).await.unwrap();
         assert!(list.exists());
+    }
+
+    /// A snapshot on this host comes with no write set: the hold reads the one beside its memory.
+    #[tokio::test]
+    async fn a_hold_reads_the_write_set_of_a_snapshot_on_this_host() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let dir = snapshots.join("base");
+        let set = crate::storage::write_set::Target::at_restore(
+            &dir,
+            &config.memory_path,
+            &dir.join("config.json"),
+        )
+        .unwrap();
+        std::fs::write(set.provisional(), "0 65536\n").unwrap();
+        list_written_pages(snapshots, "base", config.generation_id, 1 << 20, None)
+            .await
+            .unwrap();
+        let list = dir.join(crate::storage::prefault_list::FILE);
+        assert!(list.exists(), "the snapshot's write set was not read");
+    }
+
+    #[tokio::test]
+    async fn a_hold_says_when_its_snapshot_has_no_write_set() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let log = snapshots.join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let logged = tracing::subscriber::set_default(subscriber);
+        list_written_pages(snapshots, "base", config.generation_id, 1 << 20, None)
+            .await
+            .unwrap();
+        drop(logged);
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("no write set"), "nothing was said: {said:?}");
     }
 
     /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
@@ -12167,6 +12251,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             overlay: false,
+            copy_ahead: false,
             inherit_working_set: false,
             no_probe: false,
             full: false,

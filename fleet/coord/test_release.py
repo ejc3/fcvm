@@ -2366,6 +2366,22 @@ class ASleepingFleetIsLeftAsleepTests(unittest.TestCase):
             self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, agents=True, unless_asleep=True)
         self.assertEqual(urls, ["wss://api.example.test/live?unless_asleep=1"] * 2)
 
+    def test_a_pages_run_whose_connection_is_gone_still_reports_the_frame_names(self):
+        class Fake:
+            def __init__(self, url, headers=None, opener=None):
+                pass
+            def send(self, value):
+                pass
+            def close(self):
+                pass
+        def gone(*args, **kwargs):
+            raise smoke.WebSocketClosed("WebSocket closed")
+        with patch.object(smoke, "Socket", Fake), patch.object(smoke, "viewer_path", gone), \
+                patch.object(smoke.RendersNames, "report", return_value=0) as report, \
+                self.assertRaises(smoke.WebSocketClosed):
+            self.run_main((200, {}, b'{"power": "awake"}'), upgraded=False, modes=("pages",), unless_asleep=True)
+        report.assert_called_once()
+
     def test_an_answer_that_says_nothing_fails_and_joins_nothing(self):
         for answer in ((200, {}, b'{"power": null}'), (200, {}, b"ok"), (200, {}, b"[]"), (502, {}, b""), (404, {}, b"")):
             with self.assertRaisesRegex(AssertionError, "did not say whether the fleet sleeps") as failed:
@@ -5922,6 +5938,33 @@ class ProdWorkflowTests(unittest.TestCase):
             if job != "rollback":
                 self.assertNotIn("--force", body, job)
         self.assertIn("needs.smoke.result == 'success'", jobs["record"])
+
+    def test_a_viewer_who_arrives_after_the_images_moved_delays_the_coordinator_and_does_not_undo_the_release(self):
+        # 2026-12-27: a viewer came between the image step and the coordinator step. The coordinator answered held,
+        # the step failed, and the rollback waited hours for prod to sleep and gave up, with prod on parts of both sets.
+        body = self.jobs("fleet-prod-promote.yml")["release"]
+        step = body.split("      - name: Coordinator\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        target = json.dumps({"coordinator": {"commit": "a" * 40, "digest": "sha256:" + "b" * 64}})
+        for answers, code, calls, waits in (("3 3 0", 0, 3, 2), ("0", 0, 1, 0), ("3 1", 1, 2, 1), ("1", 1, 1, 0), ("3", 3, 1, 0)):
+            with self.subTest(answers), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                (tmp / "answers").write_text(answers.replace(" ", "\n") + "\n")
+                (tmp / "python3").write_text('#!/bin/bash\necho call >> "$T/calls"\nrc=$(head -1 "$T/answers")\n'
+                                             'sed -i 1d "$T/answers"\nexit "$rc"\n')
+                (tmp / "sleep").write_text('#!/bin/bash\necho "$1" >> "$T/waits"\n')
+                for name in ("python3", "sleep"):
+                    (tmp / name).chmod(0o755)
+                env = {"PATH": f"{tmp}:{os.environ['PATH']}", "T": str(tmp), "TARGET": target,
+                       "WAIT_SECONDS": "0" if answers == "3" else "600"}
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                                      env=env, capture_output=True, text=True, timeout=60)
+                count = lambda name: len((tmp / name).read_text().split()) if (tmp / name).exists() else 0
+                self.assertEqual((done.returncode, count("calls"), count("waits")), (code, calls, waits), done.stderr)
+        # The wait fits in the job and in its AWS session, with the job's 90 minutes of work beside it.
+        wait = int(re.search(r'WAIT_SECONDS: "?(\d+)', step)[1])
+        self.assertLessEqual(wait + 90 * 60, 60 * int(re.search(r"(?m)^    timeout-minutes: (\d+)$", body)[1]))
+        self.assertLessEqual(wait + 90 * 60, int(re.search(r"role-duration-seconds: (\d+)", body)[1]))
 
     def test_every_component_rollback_is_attempted_whatever_failed_before_it(self):
         steps = {"fleet-prod-promote.yml": self.jobs("fleet-prod-promote.yml")["rollback"],

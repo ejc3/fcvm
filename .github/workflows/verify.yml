@@ -1,7 +1,8 @@
 name: Verify
 
 # Checks the Lean models under verify/ (the vCPU wake-up path, the snapshot and restore network
-# boundary, and a vCPU's timer and interrupt state across a snapshot and restore on arm64):
+# boundary, a vCPU's timer and interrupt state across a snapshot and restore on arm64, and the
+# bookkeeping of the netpool server):
 # `lake build` elaborates every proof and replays every recorded break. A
 # broken proof, a `sorry`, or a recorded run that no longer breaks its property fails it. Around
 # the build, the same step runs what the build cannot check about itself (check-imports.sh
@@ -12,6 +13,12 @@ name: Verify
 # `gate-seq check`, which compares the boundary model's restore order with
 # the order fc-agent's own tests pin, so a change to the Rust source that the model does not
 # follow fails here too.
+#
+# The pin in verify/lean-toolchain is slean (https://github.com/vjeux/slean), a Lean 4 written in
+# Rust, its release checked against verify/slean.sha256sums (verify/install-lean.sh). A pull
+# request's run uses it. A push to main and a dispatch use the official Lean of the same version
+# (ELAN_TOOLCHAIN), so nothing on main rests on slean's kernel alone. Every cache key names the
+# toolchain, so neither restores what the other built.
 #
 # A workflow of its own, not a job in ci.yml: nothing in ci.yml's matrix builds or reads
 # verify/, and this job needs none of its scope machinery. It renders its own check ("Lean")
@@ -36,6 +43,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # without it slean may take a proof ready-built from its author's CDN instead of checking it
+  SLEAN_CDN: '0'
+
 concurrency:
   group: verify-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -55,7 +66,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # elan and the toolchain verify/lean-toolchain pins. Saved as soon as they are
+      - name: Which Lean
+        id: lean
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          lean="$(tr -d '[:space:]' < verify/lean-toolchain)"
+          if [ "$EVENT" != pull_request ]; then
+            version="$(sed -nE 's/^(leanprover\/lean4|vjeux\/slean):(v[0-9]+\.[0-9]+\.[0-9]+)(-slean\..+)?$/\2/p' <<< "$lean")"
+            [ -n "$version" ] || { echo "no Lean version in $lean" >&2; exit 1; }
+            lean="leanprover/lean4:$version"
+            echo "ELAN_TOOLCHAIN=$lean" >> "$GITHUB_ENV"
+          fi
+          echo "lean=$lean" >> "$GITHUB_OUTPUT"
+
+      # elan and the toolchain chosen above. Saved as soon as they are
       # installed, so a failing proof does not cost the next run the download. A pull request
       # reads the copy main saved and saves none of its own.
       - name: Restore elan and the Lean toolchain
@@ -65,8 +91,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.elan
-          key: elan-4.4.0-0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2-${{ hashFiles('verify/lean-toolchain') }}
-      - name: Install elan (checksum-pinned) and the pinned toolchain
+          key: elan-4.4.0-0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2-${{ steps.lean.outputs.lean }}-${{ hashFiles('verify/lean-toolchain') }}
+      - name: Install elan (checksum-pinned)
         if: steps.elan-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -75,7 +101,9 @@ jobs:
             0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 "$RUNNER_TEMP/elan.tar.gz" "$RUNNER_TEMP/downloads"
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/elan.tar.gz" elan-init
           "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain none
-          "$HOME/.elan/bin/elan" toolchain install "$(cat verify/lean-toolchain)"
+      # slean against its checksum, never through elan; a no-op where the cache restored it
+      - name: Install the toolchain
+        run: ./verify/install-lean.sh
       - name: Save elan and the Lean toolchain
         if: steps.elan-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
         continue-on-error: true
@@ -91,9 +119,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: verify/.lake
-          key: lake-${{ hashFiles('verify/lean-toolchain') }}-${{ hashFiles('verify/lakefile.toml', 'verify/lake-manifest.json', 'verify/**/*.lean') }}
+          key: lake-${{ steps.lean.outputs.lean }}-${{ hashFiles('verify/lean-toolchain') }}-${{ hashFiles('verify/lakefile.toml', 'verify/lake-manifest.json', 'verify/**/*.lean') }}
           restore-keys: |
-            lake-${{ hashFiles('verify/lean-toolchain') }}-
+            lake-${{ steps.lean.outputs.lean }}-${{ hashFiles('verify/lean-toolchain') }}-
 
       - name: Check every proof, every recorded break and the axioms
         working-directory: verify
@@ -141,14 +169,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Which Lean
+        id: lean
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          lean="$(tr -d '[:space:]' < verify/lean-toolchain)"
+          if [ "$EVENT" != pull_request ]; then
+            version="$(sed -nE 's/^(leanprover\/lean4|vjeux\/slean):(v[0-9]+\.[0-9]+\.[0-9]+)(-slean\..+)?$/\2/p' <<< "$lean")"
+            [ -n "$version" ] || { echo "no Lean version in $lean" >&2; exit 1; }
+            lean="leanprover/lean4:$version"
+            echo "ELAN_TOOLCHAIN=$lean" >> "$GITHUB_ENV"
+          fi
+          echo "lean=$lean" >> "$GITHUB_OUTPUT"
+
       - name: Restore elan and the Lean toolchain
         id: elan-cache
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.elan
-          key: elan-4.4.0-0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2-${{ hashFiles('verify/lean-toolchain') }}
-      - name: Install elan (checksum-pinned) and the pinned toolchain
+          key: elan-4.4.0-0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2-${{ steps.lean.outputs.lean }}-${{ hashFiles('verify/lean-toolchain') }}
+      - name: Install elan (checksum-pinned)
         if: steps.elan-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -157,7 +200,8 @@ jobs:
             0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 "$RUNNER_TEMP/elan.tar.gz" "$RUNNER_TEMP/downloads"
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/elan.tar.gz" elan-init
           "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain none
-          "$HOME/.elan/bin/elan" toolchain install "$(cat verify/lean-toolchain)"
+      - name: Install the toolchain
+        run: ./verify/install-lean.sh
       - name: Run every search and compare it with search.expected
         working-directory: verify
         run: |

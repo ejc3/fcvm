@@ -33,6 +33,7 @@ mod output;
 mod payload_freeze;
 mod prepare_steps;
 mod proxy;
+mod ready;
 mod relay_socket;
 mod restore;
 mod restore_nudge;

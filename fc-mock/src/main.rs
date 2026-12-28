@@ -5,6 +5,7 @@
 
 mod api_server;
 mod container;
+mod supervise;
 mod vsock_exec;
 
 use anyhow::{Context, Result};
@@ -15,6 +16,12 @@ use tokio::sync::Notify;
 fn main() -> Result<()> {
     // Handle --version before anything else (no args parsing needed)
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(supervise::ARG) {
+        std::process::exit(supervise::run(&args[2..]));
+    }
+    // Nothing this process starts gets a descriptor it inherited. A test recipe's
+    // shared lock on the build directory is one, and conmon would keep it.
+    close_inherited_descriptors_on_exec();
     if args.iter().any(|a| a == "--version") {
         // A suffix makes this a pre-release, and fcvm refuses a pre-release of its
         // minimum version (1.14.0), so the mock reports the next patch release.
@@ -96,6 +103,25 @@ async fn run(api_sock: PathBuf) -> Result<()> {
 
     tracing::info!("fc-mock exiting");
     Ok(())
+}
+
+/// Mark every descriptor above stderr close-on-exec.
+fn close_inherited_descriptors_on_exec() {
+    // SAFETY: close_range with CLOEXEC changes descriptor flags only.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if ret != 0 {
+        eprintln!(
+            "fc-mock: cannot mark inherited descriptors close-on-exec: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 /// Parse a named argument from argv (e.g., --api-sock /path)

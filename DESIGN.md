@@ -887,12 +887,13 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 
 #### Without pasta (`--rootless-stack tun`)
 
-`--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted:
+`--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted. It is the default for the sandboxes of `fcvm serve`, whose `--rootless-stack pasta` turns it off:
 
-- Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta.
-- Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. It drops and counts every other protocol, IPv4 fragments and IPv6 packets with extension headers.
+- Guest TCP leaves the VM as packets and fcvm relays it. Two nftables rules in the namespace's prerouting hand every TCP connection that arrives from the bridge for an address beyond the namespace to a transparent listener on the namespace's loopback (TPROXY, with a policy route for the marked packets), which the namespace holder makes and passes to fcvm. fcvm reads the destination from the accepted socket, dials it as the egress proxy does (the gateway mapping, `--host-loopback-ports`, the metadata refusal and the dial turns), and relays with splice(2). The guest redirects no TCP. The rules take no connection for the namespace's own addresses, for link-local addresses or while no listener exists, and the TUN forwarder resets any TCP that reaches it. A VM relays at most 4,096 connections at once; further ones wait. The guest's handshake ends before the host dials, so a destination that refuses, or a limit that does, resets the connection.
+- Where the namespace cannot take guest TCP (no `nft`, no `nft_tproxy`), fcvm logs one warning and guest TCP goes over vsock to the egress proxy, as under pasta. There the gateway connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection).
+- Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. Each packet leaves with the TTL it had when fcvm read it, and an ICMP error the host gets for one goes to the guest from the host that sent it, so path MTU discovery and traceroute work in the guest. It drops and counts every other protocol and fragments, as pasta does.
 - The namespace's kernel answers ARP and neighbour solicitations for the gateways with the bridge's pinned MAC, and forwards between the bridge and the TUN. The bridge has a fixed link-local address, `fe80::fc:ff:fe00:201`, added without duplicate detection: a reply from the TUN carries an address the namespace does not have, and the kernel sources its solicitation for the guest from the link-local address, or sends none without one. Nothing outside the VM's user and network namespaces changes: no host netfilter rule, no host sysctl, no root.
-- The gateways stand for the host's loopback, as under pasta: TCP to `10.0.2.2` reaches 127.0.0.1, or ::1 when 127.0.0.1 refuses; `fd00::2` reaches ::1, for UDP as well. Gateway TCP goes through the egress proxy, as all other guest TCP does, so a connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection). Under pasta, pasta carries gateway TCP, and neither applies.
+- The gateways stand for the host's loopback, as under pasta: TCP to `10.0.2.2` reaches 127.0.0.1, or ::1 when 127.0.0.1 refuses; `fd00::2` reaches ::1, for UDP as well. An open TCP connection of the guest survives `snapshot create`, because both its ends are sockets of the host's kernel; a clone destroys the sockets it restored, as under pasta.
 - The guest's addresses, routes and MTU are the same under both stacks, so a snapshot made under one restores under the other, and the stack is not part of the snapshot key.
 - The guest's echo requests go out through unprivileged ping sockets, which the host's `net.ipv4.ping_group_range` must allow for the user running fcvm (it covers IPv6 too). A host whose range excludes that user drops them, and fcvm logs one warning naming the sysctl; `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"` allows every group.
 - `--publish` works as under pasta, with fcvm forwarding the ports instead of pasta. fcvm listens on the mapping's host address (the VM's loopback address when it names none) and reaches the guest through sockets the namespace holder makes in the namespace: a connection per TCP client connection, and for UDP a socket per client address, which closes after 180 s with no datagram either way (at most 4,096 a port). The guest sees each client come from the bridge, `10.0.2.1`, or `fd00::1` for a mapping on an IPv6 address. `--publish-limit-per-source` applies to the TCP mappings, as in routed mode.
@@ -922,12 +923,12 @@ fcvm podman run --name ci --rootless-stack tun --host-loopback-ports 8080,9000 a
 
 #### The host's instance metadata service (`--allow-host-metadata`)
 
-On a cloud machine, `169.254.169.254` and `fd00:ec2::254` are the instance metadata service, which gives whoever asks the credentials of the machine's role. fcvm's egress proxy, which carries a rootless guest's TCP, refuses to connect to either address. It judges the address it is about to dial, so a host name that resolves to one of them is refused too. `--allow-host-metadata` on `podman run` or `snapshot run` allows them; a snapshot does not record it, so give it to each clone that needs it. Runs with and without it share the pre-start snapshot and have a startup snapshot each, because a program that started without the service keeps the fallback it chose.
+On a cloud machine, `169.254.169.254` and `fd00:ec2::254` are the instance metadata service, which gives whoever asks the credentials of the machine's role. fcvm's egress proxy and the TUN stack's TCP relays, which carry a rootless guest's TCP, refuse to connect to either address. It judges the address it is about to dial, so a host name that resolves to one of them is refused too. `--allow-host-metadata` on `podman run` or `snapshot run` allows them; a snapshot does not record it, so give it to each clone that needs it. Runs with and without it share the pre-start snapshot and have a startup snapshot each, because a program that started without the service keeps the fallback it chose.
 
-The refusal covers what goes through the proxy. It does not cover:
+The refusal covers what goes through the proxy or those relays. It does not cover:
 
 - the packets pasta carries: `169.254.169.254` from a Cloud Hypervisor guest, and whatever the guest's root sends past the redirect to the proxy;
-- UDP and ICMP echo on the TUN stack. The metadata service hands out credentials over TCP, which that stack carries through the proxy alone;
+- UDP and ICMP echo on the TUN stack. The metadata service hands out credentials over TCP, which that stack carries through the proxy or its relays alone;
 - bridged and routed networking, where the host's kernel forwards the guest's packets.
 
 In a Firecracker guest `169.254.169.254` is Firecracker's own metadata service, with the option or without it. IMDSv2 with a hop limit of 1 keeps its tokens from bridged and routed guests, whose packets the host forwards. It does not stop a rootless guest's connection, which a process of the host makes, so give a host whose guests you do not trust a role with only what it needs.
@@ -948,6 +949,8 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 - A clone that publishes a port on the pasta stack, or publishes a UDP port, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before. When none is free and one is being reset, the clone first waits for it, half a second at most.
 - `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
+- `--ready N` keeps N namespaces free whatever is lent: one that is lent is replaced, up to `--slots` in all, and one given back is destroyed when more than 2N are free. Without it all `--slots` are built at the start and kept, so clones that stay up use the pool up.
+- `fcvm serve` runs a pool of its own this way (`--ready-networks`, up to 4096 slots), unless it runs with `--no-snapshot`. The pool is named after the server's port (`FCVM_NETPOOL_NAME=s<port>`) and lends to that server's sandboxes only, so a server that stops takes no other's sandboxes with it. If the pool dies, the sandboxes in its namespaces end and later ones build their own. `FCVM_NETPOOL_NAME=s8090 fcvm netpool stats` prints its counters.
 - A second pool in a data directory exits with an error. With `--wait` it waits for the first to stop and then serves, so a service that is restarted while its previous pool still drains gets a pool.
 - A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
 
@@ -957,7 +960,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 
 | | |
 |---|---|
-| Owner | One pool process per data directory and user (`<data_dir>/netpool/<user>/`, `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
+| Owner | One pool process per data directory, user and pool name (`<data_dir>/netpool/<user>/`, and in it the directory of a pool that has a name, `FCVM_NETPOOL_NAME`; `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
 | Claim | `PastaNetwork::setup` of a restored clone (one that publishes no port, or on the TUN stack only TCP ports) connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
 | Wait | A claim that finds no namespace ready waits for one that is being reset, up to 500 ms (`CLAIM_WAIT`). Waiting claims are woken in the order they came. No more claims wait than namespaces are ready or in reset, so a pool whose namespaces are all lent refuses at once; a stop, a change of the host or the claimer's exit ends the wait. A refused clone builds its own namespace under `rtnl_mutex`, which the resets need too: with 40 starts in flight on a pool of 80, on 192 cores, refusals slowed the resets from 4 to 32 ms to 130 to 520 ms and the start rate stayed at half (#3009). `fcvm netpool stats` shows the claims waiting (`waiting`) and the grants that waited (`waited_grants`). |
 | Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both closed it, the VMM by exiting. A process closes its files partway through its exit, so the VMM may not be a zombie yet; it runs no more of its own code and has no descriptor of the TAP. |
@@ -969,7 +972,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 
 **Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is off the TAP is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
 
-The slot table (`src/netpool/slots.rs`) is pure state: Building, Ready, Leased(lease), Resetting, Destroying. A lease's end is refused for any lease but the one the namespace has, so a connection seen closing late cannot take a namespace from its next tenant.
+The slot table (`src/netpool/slots.rs`) is pure state: Idle (nothing built), Building, Ready, Leased(lease), Resetting, Destroying. A lease's end is refused for any lease but the one the namespace has, so a connection seen closing late cannot take a namespace from its next tenant.
 
 ### Egress Proxy (Outbound IPv4 TCP)
 
@@ -1677,7 +1680,7 @@ async fn fetch_plan() -> Result<Plan> {
 │ Guest (fc-agent)                                          │           │
 │  ┌──────────────────┐     ┌──────────────┐     ┌──────────▼─────────┐ │
 │  │ exec_proto       │────►│ PTY (-t) or  │────►│ Command, or the    │ │
-│  │ frames           │◄────│ three pipes  │◄────│ `podman exec` client│ │
+│  │ frames           │◄────│ three pipes  │◄────│ container runtime  │ │
 │  └──────────────────┘     └──────────────┘     └────────────────────┘ │
 └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -1691,7 +1694,7 @@ async fn fetch_plan() -> Result<Plan> {
 | `-it` | Both | Interactive shell with full terminal support |
 | neither | Plain exec | Pipes for stdout and stderr, `/dev/null` on stdin |
 | `-e`, `--env-file` | Environment | Resolved on the host into `KEY=VALUE`, files first so `-e` wins |
-| `-w`, `-u` | Directory, user | `podman exec` applies them in a container; fc-agent applies them to a guest command |
+| `-w`, `-u` | Directory, user | In a container crun applies the directory and `podman exec` the user; fc-agent applies both to a guest command |
 | `--privileged` | Extended capabilities | Container only; a `--vm` command is already the guest's root |
 | `-d` | Detach | Returns one identifier line and exit 0; the command keeps running. With `-t` it has a terminal of its own and no `TERM`, as under podman |
 
@@ -1733,7 +1736,9 @@ Frames carry raw bytes, so output is exact: no line splitting, no UTF-8 requirem
 One async session per connection:
 
 - Without `-t` the command gets three pipes and its own process group. With `-t` it gets a PTY as controlling terminal in a new session.
-- For a container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
+- A plain container exec (no `-t`, `-d`, `-u` or `--privileged`) is `crun exec`, the last step of `podman exec`, without podman's client, database and monitor process around it: in a 2 vCPU guest `podman exec` of `echo` took 93 ms and `crun exec` 3 ms. fc-agent gives crun the process podman would make for the session (`exec_process` in `fc-agent/src/snapshot_network.rs`, which the restore hook and health checks use too), with `-w` and `-e` applied. podman still runs the command when the container belongs to a guest user, when the guest holds more than one container, and when crun could not start it: nothing has run then, and the error text and exit code are podman's. Such an exec leaves no exec session or event in podman.
+- With `--ready-exec` (off by default, `fcvm serve` passes it) that `crun exec` is started before there is a command. It runs `fcvm-ready` (`fc-agent/helper/fcvm_ready.rs`, a static binary fc-agent holds in a sealed memfd), which waits in the container, with the namespaces, cgroup, user, capabilities, seccomp filter and limits of any exec, for the arguments, environment, directory and descriptors of one command, and execs it. crun stays its parent, so the exit status is the command's. One session waits: fc-agent starts it before reporting the container started, so a startup snapshot holds it, and starts the next after one is taken. A command that finds none runs as above. A command is sent to a session once, and runs another way only when the session answers that nothing of it ran; when that is not known the client gets an error. The waiting process shows in the container's process list and counts against its pids limit, and a `crun exec` waits in fc-agent's cgroup.
+- For any other container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
 - The session ends when the command exits. Whatever it wrote is forwarded first: a pipe is drained of the bytes it held at exit, and a PTY is read until it hangs up, for at most a second. A background process that inherited the output does not hold the session open, and what it writes afterwards is dropped.
 - Frames from the host are read by one task and applied by another. A command that does not read its stdin blocks only the applier. The reader never stops, because the window bounds what the host may send, so it notices the host hanging up at once.
 - STDIN_EOF closes the command's stdin. A PTY has no half-close, so with `-t` it does nothing and Ctrl-D is the way to end input.
@@ -1741,11 +1746,12 @@ One async session per connection:
 
 ### Differences from `podman exec`
 
-- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec the group is the guest's `podman exec` client; the process inside the container outlives it, exactly as it does under podman. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
+- **Client death kills a guest command.** When the host side of an `fcvm exec --vm` disappears, fc-agent kills the command's process group (#636), so a host-side timeout cannot leak a guest process. For a container exec under podman the group is the guest's `podman exec` client; the process inside the container outlives it and conmon reads what it writes. A container exec without podman is left running, and fc-agent reads and drops what it writes, so the command outlives its client the same way; only an fc-agent that restarts closes its output. Exempt: a detached command (`-d`), and the VM's own `podman run -it` console, whose connection a snapshot drops and whose container a snapshot must not disturb.
 - **Shell auto-detection.** `fcvm exec -- bash` on a terminal behaves as `-it`. `podman exec` requires the flags.
 - **`-t` implies `--quiet`.** fcvm's own log shares stderr with the command, so a terminal session suppresses it.
 - **`-d` on a guest command prints its pid.** podman prints an exec session id. Both print one line and exit 0.
 - **Old agents are refused.** The handshake token names the protocol version. A VM started, or a snapshot taken, by an fcvm from before the framed protocol is refused before GO, with a message that says to restart or re-create it. Nothing runs. The `podman run -it` console has no handshake. The stdin window is the first frame of every session that forwards stdin, so there the host reports an older fc-agent when output arrives before one.
+- **No detach keys in piped input.** Without a terminal, `podman exec -i` ends the session with exit 0 at a Ctrl-P Ctrl-Q that arrives a byte at a time and drops the rest of the input. fcvm passes the bytes on.
 - **Not offered:** `--detach-keys` (a session ends with its command), `--preserve-fd`, `--preserve-fds`, `--cidfile`, `--latest`, `--no-session`.
 
 ### Limitations
@@ -1923,6 +1929,35 @@ of it, so data in a chunk of the new file says that the save no longer reads tha
 punches it. A save that fails half way costs the parent, so its memory file is renamed to `memory.consumed` before the
 first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
 `src/storage/consume.rs`.
+
+##### Copying memory while the VM runs (`--copy-ahead`)
+
+A create pauses the VM while its memory is written: all of it, or for a diff what changed since the parent.
+`snapshot create --copy-ahead` has Firecracker write that while the VM runs, so that the pause writes only what changed
+since the last round of the copy began:
+
+1. fcvm stages the memory file as for any create, asks Firecracker for the copy (`PUT /snapshot/copy-ahead`) and waits
+   until it is ready. The guest's network is open and its CPUs run.
+2. Each round stops the vCPUs, takes the marks of the pages written or discarded since the round before, lets them run
+   again, and copies those pages on four threads. The first round of a Full copies all memory. There are at most five
+   rounds, and none after one that copied 8 MiB or less, or more than half of what the one before it copied: a guest
+   that writes as fast as it is copied gets a long pause, not an endless copy.
+3. Then the sequence is the ordinary one: gate, pause, save, disks, resume. The save finds the copy, takes the last
+   marks and writes those pages. Every save marks a page after it was written, by a vCPU or by a device, so a page is
+   either in the file as it is at the pause or in those last marks.
+4. The memory file and the state are flushed after the resume and before the snapshot is published.
+
+A copy that fails or is cancelled gives back every mark it took, so the next diff over the older parent is complete. The
+same holds when the create itself fails, or is killed: a create that is not for the same file and type cancels the copy
+first. The log has the bytes and times of each round (`memory copied ahead of the pause`) beside the
+`snapshot boundary timings`.
+
+It is refused, before anything is changed, for a VM that does not track dirty pages (started with
+`--no-snapshot`, or restored with `--no-dirty-tracking`), for a confined VM (its Firecracker
+may start no thread), for Cloud Hypervisor, and for a Firecracker that does not say `copy-ahead` in its version. Firecracker refuses it,
+after the parent was forgotten, for huge pages, nested virtualization, hotpluggable memory, and a Full of a VM that a
+memory server backs. The create as a whole takes longer, and writes a page again for each round it changed in. Of a
+restored VM only pages it has are read, so the copy fetches nothing from the memory server.
 
 ##### Giving the parent's memory back (`--consume-parent`)
 
@@ -2526,7 +2561,7 @@ fcvm at the same time.
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
-  set (`src/storage/write_set.rs`), if an earlier VM left one. `snapshot pack` puts that set into the
+  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. `snapshot pack` puts that set into the
   manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
   the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
@@ -2773,7 +2808,8 @@ zeros, in this order:
 
 `manifest` cuts that into chunks, 1 MiB each in front and up to 8 MiB after that, and says for each one its
 SHA-256 and which pages or disk pieces its bytes are. It also carries the small files of the
-snapshot's archive, and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
+snapshot's archive, without the recorded working set (the order of `data` says the same, and a fetch
+leaves it out of an older pack that holds it), and the snapshot's write set if it has one, for `snapshot hold --from`. The directory
 and both files are for their owner only, because they hold the VM's memory. The format is in `src/remote/manifest.rs`.
 
 `--from` (`src/remote/fetch.rs`) opens its connections, reads the manifest, and does what a caller of
@@ -2975,6 +3011,7 @@ prune:
 | `FCVM_FIRECRACKER_BIN` | unset | A Firecracker binary for the setup VM of `fcvm setup`, which tries it first, and for a run or restore whose config, kernel profile and snapshot name no Firecracker. With the stock config every run's profile names one, so the variable is not used there; a clone runs another binary with `snapshot run --firecracker-bin` |
 | `FCVM_KEEP_FIRECRACKER_LOG` | unset | Set to anything but empty or `0`, teardown copies the last 16 MiB of the VM's `firecracker.log` to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix` of `podman run` and `snapshot run`: routed mode's prefix, for a host whose own addresses are not a routable /64 |
+| `FCVM_NETPOOL_NAME` | none | The namespace pool a clone takes its namespace from and `fcvm netpool` runs or reports on. Without it, the user's shared one |
 | `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack` of `podman run`, `snapshot run` and `netpool serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
 | `FCVM_UFFD_MODE` | `copy` | `--uffd-mode` of `snapshot serve`, and the mode of the memory server `snapshot run --snapshot` starts for itself: `copy` or `minor`. An NV2 snapshot is always served in copy mode |
 | `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own instead of the snapshot's memory file (for debugging and tests, and for `--consume-parent`) |
@@ -5090,7 +5127,9 @@ and at single pages the worst case is 262,144 mappings per GiB. Past `vm.max_map
 (65,530 by kernel default, 1,048,576 on Ubuntu 24.04) the replacement mapping fails after
 `MAP_FIXED` has unmapped the range, and Firecracker panics. Copy mode's guest memory is
 anonymous, so Firecracker discards a reported block with `MADV_DONTNEED` and adds no
-mapping. fcvm does not set the block size.
+mapping. `--free-page-reporting-kib` sets the block size with that boot argument (4 to 2048,
+in powers of two); without it fcvm leaves the guest's default. A disk-only clone boots with
+the size its snapshot recorded.
 
 fcvm records the order and checks the count at restore. A memory snapshot of a guest that
 reports free pages reads the guest's `page_reporting_order` parameter

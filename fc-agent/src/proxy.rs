@@ -1022,18 +1022,50 @@ impl Family {
     }
 }
 
-/// The `iptables-restore` lines that make [`GATEWAY_CHAIN`] route the gateway: they declare
-/// the chain (made if missing), empty it, and for pasta accept the guest subnet.
-fn gateway_rules(family: Family, through_proxy: bool) -> String {
+/// Which of the guest's TCP leaves it as packets, past the REDIRECT to the egress proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayRoute {
+    /// The gateway's subnet, which pasta carries.
+    Pasta,
+    /// None: the TUN stack on a host that cannot take guest TCP from the namespace.
+    EgressProxy,
+    /// All of it: fcvm takes it from the namespace.
+    Direct,
+}
+
+impl GatewayRoute {
+    /// From the two fields of a boot plan or restore document.
+    pub fn of(gateway_through_proxy: bool, tcp_direct: bool) -> Self {
+        match (tcp_direct, gateway_through_proxy) {
+            (true, _) => Self::Direct,
+            (false, true) => Self::EgressProxy,
+            (false, false) => Self::Pasta,
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Pasta => "guest TCP to the gateway goes through pasta",
+            Self::EgressProxy => "guest TCP to the gateway goes through the egress proxy",
+            Self::Direct => "guest TCP leaves as packets, not through the egress proxy",
+        }
+    }
+}
+
+/// The `iptables-restore` lines that make [`GATEWAY_CHAIN`] hold `to`: they declare the
+/// chain (made if missing), empty it, and add the rule that accepts what bypasses the proxy.
+fn gateway_rules(family: Family, to: GatewayRoute) -> String {
     let subnet = match family {
         Family::V4 => "10.0.2.0/24",
         Family::V6 => "fd00::/64",
     };
     let mut rules = format!(":{GATEWAY_CHAIN} - [0:0]\n-F {GATEWAY_CHAIN}\n");
-    if !through_proxy {
-        rules.push_str(&format!(
+    match to {
+        GatewayRoute::Pasta => rules.push_str(&format!(
             "-A {GATEWAY_CHAIN} -p tcp -d {subnet} -j ACCEPT\n"
-        ));
+        )),
+        GatewayRoute::EgressProxy => {}
+        GatewayRoute::Direct => rules.push_str(&format!("-A {GATEWAY_CHAIN} -p tcp -j ACCEPT\n")),
     }
     rules
 }
@@ -1084,7 +1116,7 @@ fn output_of(
 }
 
 /// The route this agent last wrote into [`GATEWAY_CHAIN`], per family (`[IPv4, IPv6]`):
-/// `Some(through_proxy)` after a write that succeeded, `None` while unknown (nothing written
+/// `Some(route)` after a write that succeeded, `None` while unknown (nothing written
 /// yet, a write that failed, or a takeover that kept the chain the kernel holds). The agent is
 /// a process the snapshot captures, so a restored clone's agent holds what its source wrote,
 /// and a restore that wants the same route writes nothing.
@@ -1093,7 +1125,8 @@ fn output_of(
 /// and `iptables-restore` then waits one RCU grace period when it closes its nfnetlink socket
 /// (see `NetfilterOpener` in `snapshot_network.rs`). Measured as +87 ms between the neighbour
 /// pin and the host identity in every pasta clone after #2469.
-static GATEWAY_WRITTEN: std::sync::Mutex<[Option<bool>; 2]> = std::sync::Mutex::new([None, None]);
+static GATEWAY_WRITTEN: std::sync::Mutex<[Option<GatewayRoute>; 2]> =
+    std::sync::Mutex::new([None, None]);
 
 fn family_index(family: Family) -> usize {
     match family {
@@ -1104,23 +1137,23 @@ fn family_index(family: Family) -> usize {
 
 /// Write [`GATEWAY_CHAIN`] for one family and record the outcome in `written`.
 fn write_gateway_family(
-    written: &mut [Option<bool>; 2],
+    written: &mut [Option<GatewayRoute>; 2],
     family: Family,
-    through_proxy: bool,
-    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+    to: GatewayRoute,
+    route: impl Fn(Family, GatewayRoute) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let outcome = route(family, through_proxy);
-    written[family_index(family)] = outcome.is_ok().then_some(through_proxy);
+    let outcome = route(family, to);
+    written[family_index(family)] = outcome.is_ok().then_some(to);
     outcome
 }
 
-fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<()> {
+fn route_gateway_family(family: Family, to: GatewayRoute) -> anyhow::Result<()> {
     use anyhow::Context;
     output_of(
         &crate::retired_address::run,
         family.iptables_restore(),
         &["--noflush"],
-        Some(&nat_transaction(&gateway_rules(family, through_proxy))),
+        Some(&nat_transaction(&gateway_rules(family, to))),
     )
     .context("routing the gateway")?;
     Ok(())
@@ -1130,20 +1163,20 @@ fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatewayAtStart {
     /// A boot: fill the chain as the boot plan says.
-    Route { through_proxy: bool },
+    Route { to: GatewayRoute },
     /// An agent taking over in the same boot (#2158): keep the chain the kernel holds. A
     /// restore may have rewritten it since the boot plan was written, for a namespace of
     /// the other rootless stack, and the plan the takeover reads is the boot's. Only a
     /// chain that is missing is filled, from the plan.
-    Keep { plan_through_proxy: bool },
+    Keep { plan: GatewayRoute },
 }
 
 /// What the start writes into [`GATEWAY_CHAIN`]: `None` keeps the chain as it is.
-fn gateway_at_start(gateway: GatewayAtStart, chain_exists: bool) -> Option<bool> {
+fn gateway_at_start(gateway: GatewayAtStart, chain_exists: bool) -> Option<GatewayRoute> {
     match gateway {
-        GatewayAtStart::Route { through_proxy } => Some(through_proxy),
+        GatewayAtStart::Route { to } => Some(to),
         GatewayAtStart::Keep { .. } if chain_exists => None,
-        GatewayAtStart::Keep { plan_through_proxy } => Some(plan_through_proxy),
+        GatewayAtStart::Keep { plan } => Some(plan),
     }
 }
 
@@ -1167,7 +1200,7 @@ fn start_family(family: Family, gateway: GatewayAtStart, run: RunProgram) -> any
     let route = gateway_at_start(gateway, chain_exists);
     let mut rules = String::new();
     match route {
-        Some(through_proxy) => rules.push_str(&gateway_rules(family, through_proxy)),
+        Some(to) => rules.push_str(&gateway_rules(family, to)),
         None => eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds"),
     }
     if !redirected {
@@ -1184,20 +1217,18 @@ fn start_family(family: Family, gateway: GatewayAtStart, run: RunProgram) -> any
             .map(|_| ())
         };
         match route {
-            Some(through_proxy) => write_gateway_family(
-                &mut GATEWAY_WRITTEN.lock().unwrap(),
-                family,
-                through_proxy,
-                write,
-            )?,
-            None => write(family, false)?,
+            Some(to) => {
+                write_gateway_family(&mut GATEWAY_WRITTEN.lock().unwrap(), family, to, write)?
+            }
+            // `write` takes the route for the record's sake and does not read it.
+            None => write(family, GatewayRoute::Pasta)?,
         }
     }
     eprintln!("[fc-agent] {binary} REDIRECT rules configured for egress proxy");
     Ok(())
 }
 
-/// Route guest TCP to the gateway through the egress proxy or through pasta, in both
+/// Set which guest TCP bypasses the egress proxy ([`GatewayRoute`]), in both
 /// families ([`GATEWAY_CHAIN`]). Run on every restore before egress opens, with the
 /// restoring namespace's stack's answer, so a snapshot made under one rootless stack
 /// restores under the other (the boot fills the chain in [`start_family`]).
@@ -1209,9 +1240,9 @@ fn start_family(family: Family, gateway: GatewayAtStart, run: RunProgram) -> any
 ///
 /// A family whose chain this agent last wrote with the same route ([`GATEWAY_WRITTEN`]) is
 /// left alone: nothing is spawned for it. Returns whether anything was written.
-pub fn route_gateway(through_proxy: bool) -> anyhow::Result<bool> {
+pub fn route_gateway(to: GatewayRoute) -> anyhow::Result<bool> {
     route_gateway_with(
-        through_proxy,
+        to,
         &mut GATEWAY_WRITTEN.lock().unwrap(),
         v6_jumps_to_gateway,
         route_gateway_family,
@@ -1245,30 +1276,23 @@ fn jump_may_be_installed(probe: std::io::Result<std::process::ExitStatus>) -> bo
 }
 
 fn route_gateway_with(
-    through_proxy: bool,
-    written: &mut [Option<bool>; 2],
+    to: GatewayRoute,
+    written: &mut [Option<GatewayRoute>; 2],
     v6_in_use: impl FnOnce() -> bool,
-    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+    route: impl Fn(Family, GatewayRoute) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let via = if through_proxy {
-        "the egress proxy"
-    } else {
-        "pasta"
-    };
-    let v4_current = written[family_index(Family::V4)] == Some(through_proxy);
-    let v6_current = written[family_index(Family::V6)] == Some(through_proxy);
+    let v4_current = written[family_index(Family::V4)] == Some(to);
+    let v6_current = written[family_index(Family::V6)] == Some(to);
     if v4_current && v6_current {
-        eprintln!(
-            "[fc-agent] guest TCP to the gateway already goes through {via}; nothing written"
-        );
+        eprintln!("[fc-agent] {} already; nothing written", to.describe());
         return Ok(false);
     }
     if !v4_current {
-        write_gateway_family(written, Family::V4, through_proxy, &route)?;
+        write_gateway_family(written, Family::V4, to, &route)?;
     }
     if !v6_current {
         let v6_in_use = v6_in_use();
-        if let Err(error) = write_gateway_family(written, Family::V6, through_proxy, &route) {
+        if let Err(error) = write_gateway_family(written, Family::V6, to, &route) {
             anyhow::ensure!(
                 !v6_in_use,
                 "{error:#}, and IPv6 guest TCP passes through {GATEWAY_CHAIN}"
@@ -1276,7 +1300,7 @@ fn route_gateway_with(
             eprintln!("[fc-agent] WARNING: {error:#}");
         }
     }
-    eprintln!("[fc-agent] guest TCP to the gateway goes through {via}");
+    eprintln!("[fc-agent] {}", to.describe());
     Ok(true)
 }
 
@@ -1367,40 +1391,45 @@ mod tests {
     /// only when it is missing.
     #[test]
     fn a_takeover_keeps_the_gateway_route_the_kernel_holds() {
-        for through_proxy in [true, false] {
+        use GatewayRoute::{Direct, EgressProxy, Pasta};
+        for to in [EgressProxy, Pasta, Direct] {
             for exists in [true, false] {
                 assert_eq!(
-                    gateway_at_start(GatewayAtStart::Route { through_proxy }, exists),
-                    Some(through_proxy)
+                    gateway_at_start(GatewayAtStart::Route { to }, exists),
+                    Some(to)
                 );
             }
-            let keep = GatewayAtStart::Keep {
-                plan_through_proxy: through_proxy,
-            };
+            let keep = GatewayAtStart::Keep { plan: to };
             assert_eq!(gateway_at_start(keep, true), None);
-            assert_eq!(gateway_at_start(keep, false), Some(through_proxy));
+            assert_eq!(gateway_at_start(keep, false), Some(to));
         }
     }
 
     /// Under pasta the gateway chain accepts the guest subnet, so gateway TCP is not
-    /// redirected; under the TUN stack it is empty. Either way one transaction declares
+    /// redirected; under the TUN stack it is empty, or accepts every destination where fcvm
+    /// takes guest TCP from the namespace. Every way one transaction declares
     /// and empties the chain first, so a restore that switches stacks replaces the rule.
     #[test]
     fn the_gateway_chain_accepts_the_guest_subnet_only_under_pasta() {
         assert_eq!(
-            nat_transaction(&gateway_rules(Family::V4, false)),
+            nat_transaction(&gateway_rules(Family::V4, GatewayRoute::Pasta)),
             "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
              -A FCVM-GATEWAY -p tcp -d 10.0.2.0/24 -j ACCEPT\nCOMMIT\n"
         );
         assert_eq!(
-            nat_transaction(&gateway_rules(Family::V6, false)),
+            nat_transaction(&gateway_rules(Family::V6, GatewayRoute::Pasta)),
             "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
              -A FCVM-GATEWAY -p tcp -d fd00::/64 -j ACCEPT\nCOMMIT\n"
         );
         for family in [Family::V4, Family::V6] {
             assert_eq!(
-                nat_transaction(&gateway_rules(family, true)),
+                nat_transaction(&gateway_rules(family, GatewayRoute::EgressProxy)),
                 "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\nCOMMIT\n"
+            );
+            assert_eq!(
+                nat_transaction(&gateway_rules(family, GatewayRoute::Direct)),
+                "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
+                 -A FCVM-GATEWAY -p tcp -j ACCEPT\nCOMMIT\n"
             );
         }
     }
@@ -1408,27 +1437,43 @@ mod tests {
     /// and is only a warning when the guest has no IPv6 jump to it.
     #[test]
     fn an_ipv6_rewrite_failure_fails_the_route_only_where_ipv6_uses_the_chain() {
-        let v6_fails = |family: Family, _: bool| match family {
+        let v6_fails = |family: Family, _: GatewayRoute| match family {
             Family::V4 => Ok(()),
             Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
         };
-        let error = route_gateway_with(true, &mut [None, None], || true, v6_fails).unwrap_err();
+        let error = route_gateway_with(
+            GatewayRoute::EgressProxy,
+            &mut [None, None],
+            || true,
+            v6_fails,
+        )
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("ip6tables-restore failed"),
             "{error:#}"
         );
-        route_gateway_with(true, &mut [None, None], || false, v6_fails).unwrap();
-        route_gateway_with(true, &mut [None, None], || true, |_, _| Ok(())).unwrap();
+        route_gateway_with(
+            GatewayRoute::EgressProxy,
+            &mut [None, None],
+            || false,
+            v6_fails,
+        )
+        .unwrap();
+        route_gateway_with(
+            GatewayRoute::EgressProxy,
+            &mut [None, None],
+            || true,
+            |_, _| Ok(()),
+        )
+        .unwrap();
     }
 
     /// Every write and every IPv6 probe [`route_gateway_with`] makes, in order.
     fn counting_route(
         calls: &std::cell::RefCell<Vec<String>>,
-    ) -> impl Fn(Family, bool) -> anyhow::Result<()> + '_ {
-        move |family, through_proxy| {
-            calls
-                .borrow_mut()
-                .push(format!("write {family:?} through_proxy={through_proxy}"));
+    ) -> impl Fn(Family, GatewayRoute) -> anyhow::Result<()> + '_ {
+        move |family, to| {
+            calls.borrow_mut().push(format!("write {family:?} {to:?}"));
             Ok(())
         }
     }
@@ -1438,11 +1483,12 @@ mod tests {
     /// exit, about 45 ms per family at 4 vCPUs.
     #[test]
     fn a_restore_that_wants_the_route_last_written_spawns_nothing() {
-        for through_proxy in [false, true] {
+        use GatewayRoute::{Direct, EgressProxy, Pasta};
+        for to in [Pasta, EgressProxy, Direct] {
             let calls = std::cell::RefCell::new(Vec::new());
-            let mut written = [Some(through_proxy), Some(through_proxy)];
+            let mut written = [Some(to), Some(to)];
             let wrote = route_gateway_with(
-                through_proxy,
+                to,
                 &mut written,
                 || {
                     calls.borrow_mut().push("probe V6".into());
@@ -1453,7 +1499,7 @@ mod tests {
             .unwrap();
             assert!(!wrote);
             assert_eq!(calls.into_inner(), Vec::<String>::new());
-            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+            assert_eq!(written, [Some(to), Some(to)]);
         }
     }
 
@@ -1462,49 +1508,43 @@ mod tests {
     /// differs is written even when the other one is current.
     #[test]
     fn a_restore_that_changes_the_route_writes_it() {
-        for (before, through_proxy, expected) in [
+        use GatewayRoute::{Direct, EgressProxy, Pasta};
+        for (before, to, expected) in [
             (
-                [Some(false), Some(false)],
-                true,
-                vec![
-                    "write V4 through_proxy=true",
-                    "probe V6",
-                    "write V6 through_proxy=true",
-                ],
+                [Some(Pasta), Some(Pasta)],
+                EgressProxy,
+                vec!["write V4 EgressProxy", "probe V6", "write V6 EgressProxy"],
             ),
             (
-                [Some(true), Some(true)],
-                false,
-                vec![
-                    "write V4 through_proxy=false",
-                    "probe V6",
-                    "write V6 through_proxy=false",
-                ],
+                [Some(EgressProxy), Some(EgressProxy)],
+                Pasta,
+                vec!["write V4 Pasta", "probe V6", "write V6 Pasta"],
             ),
             (
                 [None, None],
-                false,
-                vec![
-                    "write V4 through_proxy=false",
-                    "probe V6",
-                    "write V6 through_proxy=false",
-                ],
+                Pasta,
+                vec!["write V4 Pasta", "probe V6", "write V6 Pasta"],
             ),
             (
-                [Some(false), None],
-                false,
-                vec!["probe V6", "write V6 through_proxy=false"],
+                [Some(Pasta), None],
+                Pasta,
+                vec!["probe V6", "write V6 Pasta"],
             ),
             (
-                [None, Some(true)],
-                true,
-                vec!["write V4 through_proxy=true"],
+                [None, Some(EgressProxy)],
+                EgressProxy,
+                vec!["write V4 EgressProxy"],
+            ),
+            (
+                [Some(EgressProxy), Some(EgressProxy)],
+                Direct,
+                vec!["write V4 Direct", "probe V6", "write V6 Direct"],
             ),
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             let mut written = before;
             let wrote = route_gateway_with(
-                through_proxy,
+                to,
                 &mut written,
                 || {
                     calls.borrow_mut().push("probe V6".into());
@@ -1513,13 +1553,9 @@ mod tests {
                 counting_route(&calls),
             )
             .unwrap();
-            assert!(wrote, "{before:?} -> {through_proxy}");
-            assert_eq!(
-                calls.into_inner(),
-                expected,
-                "{before:?} -> {through_proxy}"
-            );
-            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+            assert!(wrote, "{before:?} -> {to:?}");
+            assert_eq!(calls.into_inner(), expected, "{before:?} -> {to:?}");
+            assert_eq!(written, [Some(to), Some(to)]);
         }
     }
 
@@ -1527,17 +1563,23 @@ mod tests {
     /// rather than trusting a chain it could not write.
     #[test]
     fn a_failed_write_is_written_again_by_the_next_restore() {
-        let mut written = [Some(false), Some(false)];
-        let v6_fails = |family: Family, _: bool| match family {
+        let mut written = [Some(GatewayRoute::Pasta); 2];
+        let v6_fails = |family: Family, _: GatewayRoute| match family {
             Family::V4 => Ok(()),
             Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
         };
-        route_gateway_with(true, &mut written, || false, v6_fails).unwrap();
-        assert_eq!(written, [Some(true), None]);
+        route_gateway_with(GatewayRoute::EgressProxy, &mut written, || false, v6_fails).unwrap();
+        assert_eq!(written, [Some(GatewayRoute::EgressProxy), None]);
         let calls = std::cell::RefCell::new(Vec::new());
-        assert!(route_gateway_with(true, &mut written, || false, counting_route(&calls)).unwrap());
-        assert_eq!(calls.into_inner(), vec!["write V6 through_proxy=true"]);
-        assert_eq!(written, [Some(true), Some(true)]);
+        assert!(route_gateway_with(
+            GatewayRoute::EgressProxy,
+            &mut written,
+            || false,
+            counting_route(&calls)
+        )
+        .unwrap());
+        assert_eq!(calls.into_inner(), vec!["write V6 EgressProxy"]);
+        assert_eq!(written, [Some(GatewayRoute::EgressProxy); 2]);
     }
 
     /// Only an answer that the jump is absent skips the IPv6 check: a probe that failed for
@@ -1779,7 +1821,7 @@ mod tests {
         let empty =
             "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n";
         let boot = GatewayAtStart::Route {
-            through_proxy: false,
+            to: GatewayRoute::Pasta,
         };
         for (family, read, write) in [
             (
@@ -1798,7 +1840,7 @@ mod tests {
             assert_eq!(programs, [read, write]);
             let expected = nat_transaction(&format!(
                 "{}{}",
-                gateway_rules(family, false),
+                gateway_rules(family, GatewayRoute::Pasta),
                 redirect_rules(family)
             ));
             assert_eq!(ran[1].1, expected);
@@ -1811,7 +1853,7 @@ mod tests {
     #[test]
     fn a_takeover_adds_only_the_rules_the_kernel_does_not_hold() {
         let keep = GatewayAtStart::Keep {
-            plan_through_proxy: false,
+            plan: GatewayRoute::Pasta,
         };
         let chain = "-P OUTPUT ACCEPT\n-N FCVM-GATEWAY\n";
         let rules = "-A OUTPUT -d 127.0.0.0/8 -p tcp -j RETURN\n\

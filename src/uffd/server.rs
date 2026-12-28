@@ -2458,7 +2458,24 @@ fn copy_page(
         error = ?e,
         "UFFD copy failed"
     );
-    Err(e.into())
+    Err(copy_failed(&e, page_size))
+}
+
+/// Why a page could not be copied into a clone, for the error the clone ends with. The crate's
+/// own text is "Copy failed", with no errno.
+fn copy_failed(e: &userfaultfd::Error, page_size: usize) -> anyhow::Error {
+    let Some(errno) = prefetch::errno_of(e) else {
+        return anyhow!("{e}");
+    };
+    let cause = std::io::Error::from_raw_os_error(errno);
+    if errno == libc::ENOMEM && page_size == HUGE_PAGE_2M {
+        return anyhow!(
+            "copying a page failed: the host's pool of 2 MiB pages is used up ({cause}). Raise vm.nr_hugepages, run \
+             fewer clones, or use a memory server in minor mode, which refuses a clone that the \
+             pool cannot hold before it starts"
+        );
+    }
+    anyhow!("copying a page failed: {cause}")
 }
 
 /// Registers a probe clone's regions for write-protect faults as well as missing ones, when
@@ -14727,6 +14744,22 @@ mod tests {
         assert_eq!(gate.generation(), 0, "the generation never moved");
         drop(async_uffd);
         clone.unmap();
+    }
+
+    /// fcvm#3108: a clone that the pool of 2 MiB pages could not hold ended with "Copy failed".
+    #[test]
+    fn a_failed_copy_names_its_cause() {
+        let failed = |errno: i32, page_size| {
+            let error = userfaultfd::Error::PartiallyCopied(-(errno as isize) as usize);
+            copy_failed(&error, page_size).to_string()
+        };
+        let short = failed(libc::ENOMEM, HUGE_PAGE_2M);
+        assert!(short.contains("vm.nr_hugepages"), "{short}");
+        for (errno, page_size) in [(libc::ENOMEM, 4096), (libc::EFAULT, HUGE_PAGE_2M)] {
+            let other = failed(errno, page_size);
+            assert!(!other.contains("vm.nr_hugepages"), "{other}");
+            assert!(other.contains(&format!("os error {errno}")), "{other}");
+        }
     }
 
     /// A hugetlb clone's page is 2 MiB, and `UFFDIO_COPY` takes a destination and a length
