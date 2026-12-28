@@ -1739,7 +1739,13 @@ mod tests {
     #[test]
     fn a_servers_sandboxes_use_the_tun_stack() {
         use crate::cli::RootlessStack;
-        let stack = |extra: &[&str]| parse_serve(extra).unwrap().rootless_stack;
+        // Without the variable that sets it, which the environment of a test run may hold.
+        let stack = |extra: &[&str]| {
+            let serve = <ServeArgs as clap::Args>::augment_args(clap::Command::new("serve"))
+                .mut_arg("rootless_stack", |arg| arg.env(None::<&str>));
+            let matches = serve.get_matches_from([&["serve"], extra].concat());
+            *matches.get_one::<RootlessStack>("rootless_stack").unwrap()
+        };
         assert_eq!(stack(&[]), RootlessStack::Tun);
         assert_eq!(stack(&["--rootless-stack", "pasta"]), RootlessStack::Pasta);
     }

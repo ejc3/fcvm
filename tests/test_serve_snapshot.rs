@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// Start `fcvm serve --port 0` and return the child and the base URL it listens on.
 ///
 /// `snapshots_enabled` drops an inherited `FCVM_NO_SNAPSHOT` (the CI SnapshotDisabled lane
-/// sets it) from the server and so from every sandbox it starts.
+/// sets it) from the server and so from every sandbox it starts, and `FCVM_ROOTLESS_STACK` too,
+/// so that the server runs on its own default stack.
 async fn start_serve(
     extra: &[&str],
     snapshots_enabled: bool,
@@ -22,7 +23,12 @@ async fn start_serve(
     let mut args = vec!["serve", "--port", "0"];
     args.extend_from_slice(extra);
     let (child, _pid, log_path) = if snapshots_enabled {
-        common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(&args, &[]).await?
+        common::spawn_fcvm_snapshots_enabled_with_env_removed_and_log_path(
+            &args,
+            &[],
+            &["FCVM_ROOTLESS_STACK"],
+        )
+        .await?
     } else {
         common::spawn_fcvm_with_env_and_log_path(&args, &[]).await?
     };
@@ -232,7 +238,8 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
             .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nhost-ok")
             .await
     });
-    let fetch = format!("wget -q -T 30 -O - http://10.0.2.2:{port}/");
+    let wget = common::DIRECT_WGET.join(" ");
+    let fetch = format!("{wget} -q -T 30 -O - http://10.0.2.2:{port}/");
     let out = run_command(&client, &base, &second, &fetch).await?;
     assert_eq!(out.trim(), "host-ok");
     answer.await??;
