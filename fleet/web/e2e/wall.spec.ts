@@ -605,6 +605,19 @@ test("an opened VM zooms to fill the screen at its detail height, with the tiles
   await expect.poll(() => page.evaluate(() => window.__fleet!.view().zoom)).toBeNull();
 });
 
+test("on a phone the page's messages stay on screen while a VM is opened", async ({ browser }) => {
+  const ctx = await browser.newContext({ ...devices["iPhone 13"], deviceScaleFactor: 1 });
+  const phone = await ctx.newPage();
+  await openWall(phone, 3);
+  const t = await phone.evaluate(() => window.__fleet!.view().tiles.find((x) => x.id === "fcvm:3")!.box!);
+  await phone.mouse.click(t.x + t.w / 2, t.y + t.h / 2);
+  await expect(phone.getByTestId("focus")).toBeVisible();
+  await admin("/mock/offline", { ms: 5000 });
+  await expect(phone.getByTestId("banner-offline")).toBeVisible();
+  await expect(phone.getByTestId("banner-offline")).toHaveCount(0, { timeout: 15_000 });
+  await ctx.close();
+});
+
 test("an opened VM shows its details, GPU graph and restart timeline on screen without a click, on a desktop and on a phone", async ({ page, browser }) => {
   // `fits`: the whole sheet is on screen without scrolling (a laptop-sized window). A phone's sheet scrolls.
   const check = async (p: Page, fits: boolean) => {

@@ -9591,6 +9591,163 @@ async fn the_aws_tile_driver_waits_for_a_ready_renderer_and_refuses_a_failed_one
     assert!(format!("{e:#}").contains("CUDA init failed"), "{e:#}");
 }
 
+/// An instance that never serves is given up after 180 s, not 600 s (#3105: a tile stayed
+/// black for ten minutes; the slowest healthy launch measured took 84 s). Each one in a row
+/// doubles the wait up to 600 s, so a region where every instance is slow is not relaunched
+/// every 180 s for ever.
+#[tokio::test]
+async fn an_instance_that_never_serves_is_given_up_sooner_and_a_slow_region_gets_longer() {
+    use fcvm::fleet::coord::ec2::Ec2Driver;
+    use fcvm::fleet::coord::ec2_aws::AwsEc2;
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDFORTESTS");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-for-tests");
+    let app = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { axum::Json(json!({"ready": false})) }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut d = AwsEc2::new(
+        vec!["us-east-1".to_string()],
+        "fcvm-fleet-tile-x86_64".into(),
+        None,
+        "fcvm.example".into(),
+    )
+    .unwrap();
+    assert_eq!(d.ready_timeout, Duration::from_secs(180));
+    assert_eq!(d.ready_timeout_max, Duration::from_secs(600));
+    let base = fake_ec2_api(FakeEc2Api::default()).await;
+    d.endpoints.insert("us-east-1".into(), base);
+    d.health_scheme = "http".into();
+    d.health_port = port;
+    // The same 180 to 600, in milliseconds.
+    d.ready_timeout = Duration::from_millis(180);
+    d.ready_timeout_max = Duration::from_millis(600);
+    let launched = ec2::Launched {
+        instance: "us-east-1/i-0123456789abcdef0".into(),
+        frame_url: None,
+        ipv6: None,
+        ipv4: None,
+    };
+    for (timed_out, want) in [(0, 180), (1, 360), (2, 600), (3, 600), (u32::MAX, 600)] {
+        let e = d
+            .ready_after("ec2-1", &launched, timed_out)
+            .await
+            .expect_err("it never serves");
+        let e = e.downcast::<ec2::NotServed>().expect("a timeout");
+        assert_eq!(e.waited, Duration::from_millis(want), "after {timed_out}");
+    }
+}
+
+/// Serves according to a script, and records what each launch was told of the tile's
+/// timeouts in a row.
+struct ScriptedReadyEc2 {
+    launches: std::sync::atomic::AtomicUsize,
+    told: tokio::sync::mpsc::UnboundedSender<u32>,
+}
+
+#[async_trait::async_trait]
+impl ec2::Ec2Driver for ScriptedReadyEc2 {
+    async fn launch(&self, _tile: &str) -> Result<ec2::Launched, ec2::LaunchError> {
+        let n = self
+            .launches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ec2::Launched {
+            instance: format!("i-test-{n}"),
+            frame_url: None,
+            ipv6: None,
+            ipv4: None,
+        })
+    }
+    async fn ready(&self, _tile: &str, _l: &ec2::Launched) -> anyhow::Result<ec2::Launched> {
+        unreachable!("the tile task tells the driver its timeouts")
+    }
+    async fn ready_after(
+        &self,
+        _tile: &str,
+        l: &ec2::Launched,
+        timed_out: u32,
+    ) -> anyhow::Result<ec2::Launched> {
+        let _ = self.told.send(timed_out);
+        match l.instance.as_str() {
+            "i-test-0" => Err(ec2::NotServed {
+                instance: l.instance.clone(),
+                waited: Duration::from_secs(180),
+            }
+            .into()),
+            "i-test-1" => anyhow::bail!("i-test-1's renderer failed"),
+            _ => Ok(l.clone()),
+        }
+    }
+    async fn alive(&self, _tile: &str, l: &ec2::Launched) -> anyhow::Result<ec2::Liveness> {
+        Ok(match l.instance.as_str() {
+            "i-test-2" => ec2::Liveness::Dead("reclaimed".into()),
+            _ => ec2::Liveness::Alive,
+        })
+    }
+    fn liveness_every(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    async fn terminate(&self, _instance: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn post_scene(
+        &self,
+        _tile: &str,
+        _l: &ec2::Launched,
+        _body: &fleet_core::protocol::RendererScene,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn post_budget(
+        &self,
+        _tile: &str,
+        _l: &ec2::Launched,
+        _body: &fleet_core::protocol::BudgetBody,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn health(&self, _tile: &str, _l: &ec2::Launched) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("no renderer")
+    }
+}
+
+/// The tile task counts its own instances that did not serve in time and tells the driver: a
+/// failed renderer does not count, and one that serves starts the count over.
+#[tokio::test]
+async fn a_tile_tells_the_driver_how_many_instances_in_a_row_did_not_serve() {
+    let config = Config {
+        ec2_max: 1,
+        max_tiles: 1,
+        ..Config::default()
+    };
+    let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let driver: Arc<dyn ec2::Ec2Driver> = Arc::new(ScriptedReadyEc2 {
+        launches: Default::default(),
+        told: tx,
+    });
+    let (handle, _actor) = start(
+        State::new(config, now_ms()),
+        None,
+        Some(driver),
+        None,
+        None,
+        None,
+    );
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 1);
+    agent.assign().await;
+    agent.report("slot-1", "running", 1);
+    // Timed out, failed, served and reclaimed, served.
+    for (launch, want) in [0, 1, 1, 0].into_iter().enumerate() {
+        let got = tokio::time::timeout(Duration::from_secs(120), told.recv())
+            .await
+            .expect("the tile is launched again")
+            .unwrap();
+        assert_eq!(got, want, "launch {launch}");
+    }
+}
+
 /// A starting tile's renderer is asked for `/health` every 250 ms, not every describe
 /// (3 s): the coordinator saw tiles ready up to 3 s late. EC2 is described once per `poll`
 /// all the same, so an instance reclaimed while it boots is still noticed.
