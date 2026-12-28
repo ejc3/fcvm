@@ -53,7 +53,8 @@
 /* In the page's flow under the top bar, so the stage is laid out below it. */
 .win-banner { position: static; transform: none; align-self: center; flex: none; margin: 0 16px 8px; }
 .win-empty { top: 40%; font-size: 17px; }
-.win-sleep { position: fixed; z-index: 4; left: 50%; bottom: 72px; transform: translateX(-50%); width: max-content; max-width: 92vw; }
+/* Asleep or waking: the wall's card, in the page's flow above the caption, which it would otherwise cover. */
+.win-sleep { align-self: center; flex: none; width: max-content; max-width: calc(100% - 32px); margin: 0 16px 12px; }
 /* Above the panel (z-index 5), which on a narrow screen covers the bottom. */
 .win-notice { bottom: 24px; z-index: 6; border-color: var(--refused); color: var(--refused); }
 
