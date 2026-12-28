@@ -1215,6 +1215,12 @@ async fn settle_balloon_check(ctx: &mut VmContext) -> Result<()> {
     Ok(())
 }
 
+/// The words of a `--cmd` string. `fcvm serve` checks a sandbox's `command` with it too, so
+/// the two refuse the same strings.
+pub(crate) fn split_cmd(cmd: &str) -> Result<Vec<String>, shell_words::ParseError> {
+    shell_words::split(cmd)
+}
+
 /// `--label KEY=VALUE` flags as the state's label map. A flag without `=` is dropped.
 pub(crate) fn parse_labels(labels: &[String]) -> std::collections::HashMap<String, String> {
     labels
@@ -2098,7 +2104,7 @@ async fn prepare_vm_for_lifecycle(
         Some(args.command_args.clone())
     } else if let Some(cmd) = &args.cmd {
         // Fall back to --cmd flag with shell parsing
-        Some(shell_words::split(cmd).with_context(|| format!("parsing --cmd argument: {}", cmd))?)
+        Some(split_cmd(cmd).with_context(|| format!("parsing --cmd argument: {}", cmd))?)
     } else {
         None
     };
