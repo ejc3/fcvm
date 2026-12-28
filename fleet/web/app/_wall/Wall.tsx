@@ -959,7 +959,8 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             </div>
           ) : null}
           {view.sleep ? <WakeCard sleep={view.sleep} onWake={wake} /> : null}
-          <Banners view={view} />
+          {/* An opened VM hides this column, and Overlays draws them over it. */}
+          {covered ? null : <Banners view={view} />}
           {view.race?.end ? (
             <p className="end-line" data-testid="end-card">
               {view.race.end}
@@ -1053,7 +1054,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           {view.hint}
         </div>
       ) : null}
-      <Overlays view={view} phone={phone} onWake={wake} />
+      <Overlays view={view} phone={phone} covered={covered} onWake={wake} />
       {keyGrid}
       {state.ui.drawer && view.play && !covered ? <PlayDrawer client={client} view={view} onClose={closeDrawer} panel={drawerPanel} word={wordDraft} setWord={setWordDraft} /> : null}
       {needsVerifyPrompt ? (

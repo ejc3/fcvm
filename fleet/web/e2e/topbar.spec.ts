@@ -183,6 +183,13 @@ async function crowded(page: Page): Promise<string[]> {
     boxes.forEach((a, i) => {
       if (a.r.left < -0.5 || a.r.right > window.innerWidth + 0.5) out.push(`${a.name} leaves the screen sideways`);
       if (a.el.scrollHeight > a.el.clientHeight + 1 && getComputedStyle(a.el).overflowY !== "visible") out.push(`${a.name} scrolls inside itself`);
+      // Below the fold is fine only where the viewer can scroll to it.
+      let scrolls = false;
+      for (let up: HTMLElement | null = a.el.parentElement; up !== null; up = up.parentElement) {
+        const o = getComputedStyle(up).overflowY;
+        if (up.scrollHeight > up.clientHeight + 1 && (o === "auto" || o === "scroll" || (up === document.documentElement && o === "visible" && getComputedStyle(document.body).overflowY !== "hidden"))) scrolls = true;
+      }
+      if (!scrolls && (a.r.top < -0.5 || a.r.bottom > window.innerHeight + 0.5)) out.push(`${a.name} is off the screen: y ${Math.round(a.r.top)}..${Math.round(a.r.bottom)} of ${window.innerHeight}`);
       for (let up = a.el.parentElement; up !== null && up !== document.body; up = up.parentElement) {
         // A box that scrolls can still be read; one that hides its overflow cuts it.
         if (!["hidden", "clip"].includes(getComputedStyle(up).overflowY)) continue;

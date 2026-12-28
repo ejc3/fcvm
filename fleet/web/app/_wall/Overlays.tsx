@@ -175,7 +175,7 @@ export function Banners({ view }: { view: WallView }) {
   ) : null;
 }
 
-export function Overlays({ view, phone, onWake }: { view: WallView; phone: boolean; onWake: () => void }) {
+export function Overlays({ view, phone, covered, onWake }: { view: WallView; phone: boolean; covered: boolean; onWake: () => void }) {
   const L = view.layout;
   const showMosaic = L !== null && view.focus === null && view.own === null;
   const img = L?.image;
@@ -295,7 +295,7 @@ export function Overlays({ view, phone, onWake }: { view: WallView; phone: boole
         </>
       ) : null}
       {view.sleep && img && !phone ? <WakeCard sleep={view.sleep} style={{ left: img.x + img.w / 2, top: img.y + img.h * 0.74 }} onWake={onWake} /> : null}
-      {phone ? null : <Banners view={view} />}
+      {phone && !covered ? null : <Banners view={view} />}
       {view.notices.length > 0 ? (
         <div className="notices" role="status">
           {view.notices.map((n) => (
