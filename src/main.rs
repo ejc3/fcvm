@@ -78,6 +78,7 @@ fn main() -> Result<()> {
     // A parent that spawned this process without a pre_exec hook (so with posix_spawn) asks
     // for its parent-death signal here, while the process has one thread.
     fcvm::utils::exit_with_parent_from_env();
+    fcvm::ready_notice::take_from_env();
 
     // Everything that mutates PROCESS-WIDE state runs here, on the one thread
     // that exists, before the tokio runtime is built.
