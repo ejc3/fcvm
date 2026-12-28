@@ -29,7 +29,7 @@
 //! `/health` again, so a renderer that crashed on a running instance is noticed.
 
 use super::aws::{set_items, signed, xml_tag, CredentialChain};
-use super::ec2::{Ec2Driver, LaunchError, Launched, Liveness};
+use super::ec2::{Ec2Driver, LaunchError, Launched, Liveness, NotServed};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use fleet_core::protocol::{BudgetBody, RendererScene};
@@ -64,8 +64,6 @@ pub struct AwsEc2 {
     /// The first wait for an instance's `/health` ([`READY_TIMEOUT`]), and the longest.
     pub ready_timeout: Duration,
     pub ready_timeout_max: Duration,
-    /// Per tile: its instances in a row that did not serve in time.
-    timed_out: std::sync::Mutex<HashMap<String, u32>>,
     /// How often a starting instance is described (its state and addresses).
     pub poll: Duration,
     /// How often its renderer's `/health` is asked once the instance runs with an address.
@@ -442,7 +440,6 @@ impl AwsEc2 {
             health_port: 443,
             ready_timeout: READY_TIMEOUT,
             ready_timeout_max: READY_TIMEOUT_MAX,
-            timed_out: std::sync::Mutex::new(HashMap::new()),
             poll: Duration::from_secs(3),
             // A local HTTP request to the instance, not an EC2 API call: a ready renderer
             // is seen within 250 ms instead of up to `poll` (3 s) later.
@@ -973,11 +970,6 @@ fn split(instance: &str) -> Result<(&str, &str)> {
 
 #[async_trait]
 impl Ec2Driver for AwsEc2 {
-    /// A tile that joins the assignment starts from the first wait again.
-    async fn claim(&self, tile: &str, _owner: u64) {
-        self.timed_out.lock().unwrap().remove(tile);
-    }
-
     async fn launch(&self, tile: &str) -> Result<Launched, LaunchError> {
         let mut refusals = Vec::new();
         // With the pool on, cold launches come from the pool template so the instance can
@@ -1091,17 +1083,19 @@ impl Ec2Driver for AwsEc2 {
     }
 
     async fn ready(&self, tile: &str, launched: &Launched) -> Result<Launched> {
+        self.ready_after(tile, launched, 0).await
+    }
+
+    async fn ready_after(
+        &self,
+        tile: &str,
+        launched: &Launched,
+        timed_out: u32,
+    ) -> Result<Launched> {
         let (region, id) = split(&launched.instance)?;
-        let before = self
-            .timed_out
-            .lock()
-            .unwrap()
-            .get(tile)
-            .copied()
-            .unwrap_or(0);
         let patience = self
             .ready_timeout
-            .saturating_mul(2u32.saturating_pow(before))
+            .saturating_mul(2u32.saturating_pow(timed_out))
             .min(self.ready_timeout_max);
         let deadline = Instant::now() + patience;
         let mut up = launched.clone();
@@ -1117,13 +1111,11 @@ impl Ec2Driver for AwsEc2 {
         let mut next_describe = Instant::now();
         loop {
             if Instant::now() >= deadline {
-                *self
-                    .timed_out
-                    .lock()
-                    .unwrap()
-                    .entry(tile.to_string())
-                    .or_insert(0) += 1;
-                bail!("{id} did not serve /health within {patience:?}");
+                return Err(NotServed {
+                    instance: id.to_string(),
+                    waited: patience,
+                }
+                .into());
             }
             if Instant::now() >= next_describe {
                 next_describe = Instant::now() + self.poll;
@@ -1157,7 +1149,6 @@ impl Ec2Driver for AwsEc2 {
                 match self.probe(tile, &ip).await {
                     Health::Ready => {
                         health_ms.get_or_insert(t0.elapsed().as_millis());
-                        self.timed_out.lock().unwrap().remove(tile);
                         tracing::info!(
                             %tile, instance = %id,
                             running_ms = running_ms.unwrap_or_default() as u64,

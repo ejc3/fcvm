@@ -77,6 +77,25 @@ pub enum Backing {
     Lambda,
 }
 
+/// [`Ec2Driver::ready_after`] gave up on an instance that did not serve in time.
+#[derive(Debug)]
+pub struct NotServed {
+    pub instance: String,
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for NotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} did not serve /health within {:?}",
+            self.instance, self.waited
+        )
+    }
+}
+
+impl std::error::Error for NotServed {}
+
 #[async_trait]
 pub trait Ec2Driver: Send + Sync {
     /// Which tiles these are. EC2 unless the driver says otherwise.
@@ -143,6 +162,16 @@ pub trait Ec2Driver: Send + Sync {
     /// Resolves when the instance's renderer answers its health check, with what is known
     /// of the instance by then (its addresses and frame URL).
     async fn ready(&self, tile: &str, launched: &Launched) -> Result<Launched>;
+    /// [`Ec2Driver::ready`] for a tile whose last `timed_out` instances in a row were given up
+    /// with [`NotServed`]: a driver may wait longer for this one.
+    async fn ready_after(
+        &self,
+        tile: &str,
+        launched: &Launched,
+        _timed_out: u32,
+    ) -> Result<Launched> {
+        self.ready(tile, launched).await
+    }
     async fn terminate(&self, instance: &str) -> Result<()>;
     /// Post the renderer's scene body (its rectangle and the shared scene) to the tile.
     async fn post_scene(&self, tile: &str, launched: &Launched, body: &RendererScene)
@@ -578,6 +607,8 @@ async fn tile(
     driver.claim(&id, token).await;
     let mut current: Option<(Launched, u64)> = None;
     let mut retry = Duration::from_secs(1);
+    // This tile's instances in a row that did not serve in time.
+    let mut timed_out: u32 = 0;
     // The generation that is waiting for capacity, and since when.
     let mut waiting: Option<(u64, Instant)> = None;
     loop {
@@ -649,7 +680,7 @@ async fn tile(
                     let accepted = Instant::now();
                     // Ready means the renderer answers and has its scene: a viewer streams
                     // a running tile at once.
-                    let up = match driver.ready(&id, &l).await {
+                    let up = match driver.ready_after(&id, &l, timed_out).await {
                         Ok(up) if want.has_changed().is_ok() => {
                             give_scene(&*driver, &id, &up, &want, &assign, &scene)
                                 .await
@@ -693,6 +724,7 @@ async fn tile(
                             )
                             .await;
                             retry = Duration::from_secs(1);
+                            timed_out = 0;
                             l
                         }
                         // The tile left while its instance started: only terminate it. A
@@ -706,6 +738,9 @@ async fn tile(
                         Err(e) => {
                             // The instance never served: terminate it and launch the
                             // generation again after the backoff.
+                            if e.is::<NotServed>() {
+                                timed_out = timed_out.saturating_add(1);
+                            }
                             let wait = retry;
                             retry = (retry * 2).min(Duration::from_secs(30));
                             report(
