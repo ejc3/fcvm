@@ -106,9 +106,11 @@ echo "before=$before after=$(count)"
 echo "new-podman:$new"
 "#;
 
-/// Run in the guest: what `podman ps` and `podman inspect` say about the container.
-const PODMANS_VIEW: &str = "podman ps --format '{{.Status}}'; \
-    podman inspect fcvm-container --format '{{json .State.Health}}'";
+/// Run in the guest: what `podman ps` says about the container.
+const PODMANS_STATUS: &str = "podman ps --format '{{.Status}}'";
+
+/// Run in the guest: the health `podman inspect` records for the container, as JSON.
+const PODMANS_HEALTH: &str = "podman inspect fcvm-container --format '{{json .State.Health}}'";
 
 /// A clone of a snapshot of a healthy container becomes healthy, its HEALTHCHECK keeps
 /// running, and no podman process is started in it to run or read the check.
@@ -161,8 +163,9 @@ async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
         let watched = async {
             common::poll_health_by_pid(clone_pid, 120).await?;
             let watched = common::exec_in_vm(clone_pid, &[WATCH_CHECKS_AND_PODMAN]).await?;
-            let view = common::exec_in_vm(clone_pid, &[PODMANS_VIEW]).await?;
-            anyhow::Ok((watched, view))
+            let status = common::exec_in_vm(clone_pid, &[PODMANS_STATUS]).await?;
+            let health = common::exec_in_vm(clone_pid, &[PODMANS_HEALTH]).await?;
+            anyhow::Ok((watched, status, health))
         }
         .await;
         common::kill_process(clone_pid).await;
@@ -171,19 +174,21 @@ async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
     }
     .await;
     common::delete_snapshot(&tag).await?;
-    let (watched, view) = result?;
+    let (watched, status, health) = result?;
     println!("{watched}");
-    println!("{view}");
+    println!("{status}{health}");
 
     // fcvm has the clone healthy, so podman must not say its health is still unknown
     // (#3087): it runs no check, and would say `starting` for ever.
     anyhow::ensure!(
-        view.contains("Up "),
-        "podman ps shows no running container: {view}"
+        status.contains("Up ") && !status.contains("starting"),
+        "podman ps does not show a running container with no health: {status}"
     );
+    let health: serde_json::Value =
+        serde_json::from_str(health.trim()).context("parsing podman's health")?;
     anyhow::ensure!(
-        !view.contains("starting"),
-        "podman in the guest reports a health it never updates: {view}"
+        health.is_null(),
+        "podman in the guest records a health it never updates: {health}"
     );
 
     let new_podman = watched
