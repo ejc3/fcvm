@@ -148,6 +148,12 @@ pub fn spawn_health_monitor_full(
                 }
             }
 
+            // This check sees whatever was notified before it. Left queued, that notification
+            // would start a second check as soon as this one is done.
+            if let Some(notify) = &container_started {
+                let _ = futures_util::FutureExt::now_or_never(notify.notified());
+            }
+
             let check_start = Instant::now();
             let checked = check_health_once(
                 &state_manager,
