@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::source_limit::{is_relay_address, Counts, Source};
+use super::splice_relay;
 use super::PortMapping;
 
 /// Port the proxy relay listens on: inside the VM's network namespace in routed mode, on the
@@ -116,9 +117,11 @@ impl Drop for Relay {
 }
 
 /// How many connections the relays of one call may hold at once: those relaying and
-/// those whose upstream dial is still in progress. Each holds two descriptors (fcvm
-/// raises RLIMIT_NOFILE to the hard limit, at least 65536, at startup) and a task. At the limit a relay stops
-/// accepting, so a new client waits in its listener's accept queue (capped by
+/// those whose upstream dial is still in progress. Each holds a task and two descriptors,
+/// and up to four more while it moves bulk data: a pipe per direction (`splice_relay`,
+/// which states the memory they can hold). fcvm raises RLIMIT_NOFILE to the hard
+/// limit, at least 65536, at startup, and a connection that cannot get a pipe copies
+/// instead. At the limit a relay stops accepting, so a new client waits in its listener's accept queue (capped by
 /// net.core.somaxconn), and once that is full the kernel stops answering its SYN and
 /// the client retries. A relay accepts again as soon as one of its connections ends.
 pub const RELAY_CONNECTION_LIMIT: usize = 4096;
@@ -203,6 +206,48 @@ where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<tokio::net::TcpStream>> + Send,
 {
+    let connect = move |_: &tokio::net::TcpStream| connect();
+    spawn_relay_loop_by_client(listener, limit, sources, connect, OnFailure::Close, label)
+}
+
+/// What a relay does with the client's connection when its upstream cannot be dialed or
+/// the relay between them fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnFailure {
+    /// Close it.
+    Close,
+    /// Reset it, as the guest's own connection to the destination would have been. A dial
+    /// is also abandoned when the client resets while it is in progress.
+    Reset,
+}
+
+/// Close `stream` with a reset rather than an orderly end.
+fn reset_on_close(stream: &tokio::net::TcpStream) {
+    let now = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    if let Err(error) =
+        nix::sys::socket::setsockopt(stream, nix::sys::socket::sockopt::Linger, &now)
+    {
+        debug!(%error, "setting a relayed connection to reset on close");
+    }
+}
+
+/// [`spawn_limited_relay_loop`] for a relay whose upstream depends on the accepted client.
+/// `connect` is called with each one, and returns its dial.
+pub(crate) fn spawn_relay_loop_by_client<F, Fut>(
+    listener: tokio::net::TcpListener,
+    limit: RelayLimit,
+    sources: Option<SourceCap>,
+    connect: F,
+    on_failure: OnFailure,
+    label: &'static str,
+) -> Relay
+where
+    F: Fn(&tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<tokio::net::TcpStream>> + Send,
+{
     let connect = Arc::new(connect);
     let stop = CancellationToken::new();
     let stopped = stop.clone();
@@ -282,7 +327,17 @@ where
             connections.spawn(async move {
                 let _permit = permit;
                 let _source_place = source_place;
-                match connect().await {
+                let dial = connect(&client);
+                let dialed = match on_failure {
+                    OnFailure::Close => dial.await,
+                    // The client's end of stream is not an abandonment: it may still wait
+                    // for an answer. Its reset is.
+                    OnFailure::Reset => tokio::select! {
+                        dialed = dial => dialed,
+                        _ = client.ready(tokio::io::Interest::ERROR) => return,
+                    },
+                };
+                match dialed {
                     Ok(mut upstream) => {
                         let mut client = client;
                         for (side, stream) in [("client", &client), ("upstream", &upstream)] {
@@ -291,7 +346,7 @@ where
                                 format_args!("{label} relay, {side} socket of {peer}"),
                             );
                         }
-                        match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+                        match splice_relay::copy_bidirectional(&mut client, &mut upstream).await {
                             Ok((c2u, u2c)) => {
                                 debug!(
                                     client_to_upstream = c2u,
@@ -302,11 +357,18 @@ where
                             }
                             Err(e) => {
                                 debug!(error = %e, %peer, "{label} relay error");
+                                if on_failure == OnFailure::Reset {
+                                    reset_on_close(&client);
+                                    reset_on_close(&upstream);
+                                }
                             }
                         }
                     }
                     Err(e) => {
                         debug!(error = %e, %peer, "{label} connect failed");
+                        if on_failure == OnFailure::Reset {
+                            reset_on_close(&client);
+                        }
                     }
                 }
             });

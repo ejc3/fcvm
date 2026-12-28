@@ -1465,6 +1465,7 @@ impl NetworkManager for RoutedNetwork {
             namespace_name: self.namespace_id.clone(),
             guest_mtu: None,
             gateway_through_egress_proxy: None,
+            guest_tcp_direct: Default::default(),
         })
     }
 

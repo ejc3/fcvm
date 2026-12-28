@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// Start `fcvm serve --port 0` and return the child and the base URL it listens on.
 ///
 /// `snapshots_enabled` drops an inherited `FCVM_NO_SNAPSHOT` (the CI SnapshotDisabled lane
-/// sets it) from the server and so from every sandbox it starts.
+/// sets it) from the server and so from every sandbox it starts, and `FCVM_ROOTLESS_STACK` too,
+/// so that the server runs on its own default stack.
 async fn start_serve(
     extra: &[&str],
     snapshots_enabled: bool,
@@ -22,7 +23,12 @@ async fn start_serve(
     let mut args = vec!["serve", "--port", "0"];
     args.extend_from_slice(extra);
     let (child, _pid, log_path) = if snapshots_enabled {
-        common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(&args, &[]).await?
+        common::spawn_fcvm_snapshots_enabled_with_env_removed_and_log_path(
+            &args,
+            &[],
+            &["FCVM_ROOTLESS_STACK"],
+        )
+        .await?
     } else {
         common::spawn_fcvm_with_env_and_log_path(&args, &[]).await?
     };
@@ -194,6 +200,10 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
         state.config.snapshot_name
     );
     assert!(state.config.snapshot_name.is_some());
+    assert!(
+        state.netpool.is_some(),
+        "a restored sandbox built its own network instead of taking one of the server's"
+    );
     assert_eq!(
         state.config.labels.get("suite").map(String::as_str),
         Some("serve-cache"),
@@ -204,6 +214,36 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     let out = run_command(&client, &base, &second, "echo serve-ok").await?;
     assert_eq!(out.trim(), "serve-ok");
 
+    // The sandboxes and the pool's namespaces run without pasta, and a sandbox reaches the
+    // host's loopback at the gateway.
+    let names: Vec<String> = common::descendants_of(serve.id().context("serve pid")?)
+        .into_iter()
+        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+        .collect();
+    assert!(
+        names.iter().any(|name| name.starts_with("firecracker")),
+        "the VM is not below the server: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("pasta")),
+        "the server runs pasta: {names:?}"
+    );
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = service.local_addr()?.port();
+    let answer = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = service.accept().await?;
+        let _ = stream.read(&mut [0u8; 1024]).await?;
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nhost-ok")
+            .await
+    });
+    let wget = common::DIRECT_WGET.join(" ");
+    let fetch = format!("{wget} -q -T 30 -O - http://10.0.2.2:{port}/");
+    let out = run_command(&client, &base, &second, &fetch).await?;
+    assert_eq!(out.trim(), "host-ok");
+    answer.await??;
+
     let child = Proc::of(state.pid.context("sandbox state has no pid")?)
         .context("the sandbox's fcvm process is not running")?;
     destroy(&client, &base, &second).await?;
@@ -211,6 +251,77 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
         !child.alive(),
         "destroy returned while the sandbox's fcvm process {child:?} was still running"
     );
+
+    // A second server's sandbox takes nothing from the first one's pool: it outlives it.
+    let (mut other, other_base) = start_serve(&[], true).await?;
+    let id = create(&client, &other_base).await?;
+    let pool = common::children_of(serve.id().context("serve pid")?);
+    let tree = descendants(serve.id().context("serve pid")?);
+    anyhow::ensure!(!pool.is_empty(), "the server has no pool process");
+    // SIGTERM, which stops the pool after the sandboxes.
+    // SAFETY: kill takes no pointers, and the server is not reaped yet.
+    unsafe { libc::kill(serve.id().context("serve pid")? as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(120), serve.wait())
+        .await
+        .context("the server did not stop")??;
+    assert!(status.success(), "{status}");
+    let left = wait_gone(&tree, Duration::ZERO).await;
+    assert!(
+        left.is_empty(),
+        "the server left its pool running: {left:?}"
+    );
+    let out = run_command(&client, &other_base, &id, "echo still-here").await?;
+    assert_eq!(out.trim(), "still-here");
+    destroy(&client, &other_base, &id).await?;
+    common::kill_process(other.id().context("serve pid")?).await;
+    let _ = other.wait().await;
+    Ok(())
+}
+
+/// A create can name the command its container runs and the health check that says it is
+/// ready. The first sandbox starts the command; the next is restored with it already
+/// running.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_restores_a_sandbox_with_its_command_already_running() -> Result<()> {
+    let (mut serve, base) = start_serve(&[], true).await?;
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
+    let request = serde_json::json!({
+        "image": common::TEST_IMAGE,
+        "command": "sh -c 'echo started >> /tmp/starts; exec nginx -g \"daemon off;\"'",
+        "healthCheck": "http://localhost/",
+    });
+
+    let first = create_with(&client, &base, request.clone()).await?;
+    destroy(&client, &base, &first).await?;
+    let second = create_with(&client, &base, request).await?;
+    let state = state_of(&second).await?;
+    assert_eq!(
+        state.config.process_type,
+        Some(ProcessType::Clone),
+        "the second sandbox was not restored: snapshot {:?}",
+        state.config.snapshot_name
+    );
+    let page = run_command(
+        &client,
+        &base,
+        &second,
+        "wget -q -O - http://127.0.0.1/ && cat /tmp/starts",
+    )
+    .await?;
+    assert!(page.contains("Welcome to nginx"), "{page}");
+    assert_eq!(page.matches("started").count(), 1, "{page}");
+    destroy(&client, &base, &second).await?;
+
+    let refused = client
+        .post(format!("{base}/v1/sandboxes"))
+        .json(&serde_json::json!({
+            "image": common::TEST_IMAGE, "health_check": "https://localhost/",
+        }))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), 400);
 
     common::kill_process(serve.id().context("serve pid")?).await;
     let _ = serve.wait().await;
@@ -260,15 +371,19 @@ async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     // still pending.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut children = Vec::new();
+    // The healthy sandbox, the pending one and the server's network pool, which it runs only
+    // where sandboxes restore from snapshots.
+    let no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
+    let expected = if no_snapshot { 2 } else { 3 };
     while Instant::now() < deadline {
         children = common::children_of(serve_pid);
-        if children.len() >= 2 {
+        if children.len() >= expected {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     anyhow::ensure!(
-        children.len() >= 2,
+        children.len() >= expected,
         "the second create never started a process"
     );
     let tree = descendants(serve_pid);

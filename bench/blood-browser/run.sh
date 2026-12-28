@@ -96,12 +96,12 @@ serve() { # ENGINE CPUS PAGES STACK MODE KEY -> pid. One recorded working set pe
     for i in $(seq 600); do grep -q 'Waiting for VMs' "$l" && return; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: no memory server for $tag" >&2; tail -5 "$l" >&2; exit 3
 }
-hold() { # ENGINE CPUS PAGES STACK -> pid, base: the snapshot's memory in one shared file, and no list of pages yet
+hold() { # ENGINE CPUS PAGES STACK -> pid, base: the snapshot's memory in one shared file, and no list of pages yet: neither an earlier run's nor one that the hold made
     local tag="bb-$1-$2-$3-$4" l="$WORK/log/hold-$1-$2-$3-$4" i store; store="$("$FCVM" paths --json | jq -er .data_dir)"
-    rm -f "$l.out" "$store/snapshots/$tag/memory.bin.prefault"
+    rm -f "$l.out"
     setsid "$FCVM" snapshot hold "$tag" > "$l.out" 2> "$l.log" < /dev/null 9>&- & pid=$!
     serves+=("$pid"); echo "$pid" >> "$WORK/serves"
-    for i in $(seq 600); do [ -s "$l.out" ] && { base="$(jq -r .memory_base "$l.out")"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    for i in $(seq 600); do [ -s "$l.out" ] && { base="$(jq -r .memory_base "$l.out")"; rm -f "$store/snapshots/$tag/memory.bin.prefault"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: the memory of $tag is not held" >&2; tail -5 "$l.log" >&2; exit 3
 }
 unserve() { local p; for p in "${serves[@]}"; do kill -TERM "$p" 2>/dev/null || true; done; for p in "${serves[@]}"; do wait "$p" 2>/dev/null || true; done; serves=(); }

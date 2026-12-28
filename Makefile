@@ -969,7 +969,7 @@ test-fc-mock: show-notes check-disk build build-fc-mock setup-fcvm _test-fc-mock
 # fc-mock in container (subset — networking tests excluded)
 # Rootless podman containers can't create nested user namespaces or TAP devices,
 # so only fc-mock unit tests run here. Full fc-mock tests run on bare metal (test-fc-mock).
-FC_MOCK_CONTAINER_FILTER := package(fcvm) & (test(/fc_mock/) | test(/state_manager/) | test(/health_monitor/) | test(/no_sudo/)) & not test(=test_fc_mock_sanity) & not test(=test_fc_mock_container_launch)
+FC_MOCK_CONTAINER_FILTER := package(fcvm) & (test(/fc_mock/) | test(/state_manager/) | test(/health_monitor/) | test(/no_sudo/)) & not test(=test_fc_mock_sanity) & not test(=test_fc_mock_container_launch) & not test(/fc_mock_leftover/)
 container-test-fc-mock: check-disk container-build setup-btrfs
 	@echo "==> Running fc-mock tests in container (unit tests only)..."
 	$(CONTAINER_RUN) $(CONTAINER_TAG) bash -c 'make build build-fc-mock && exec make _test-container-fc-mock "$$@"' -- \
@@ -1651,7 +1651,7 @@ test-playwright:
 	cd $(PLAYWRIGHT_SDK)/js && npm install --silent --no-package-lock
 	python3 -m venv $(PLAYWRIGHT_SDK)/python/.venv
 	$(PLAYWRIGHT_SDK)/python/.venv/bin/pip install --quiet playwright==1.66.1 pytest
-	cd $(PLAYWRIGHT_SDK)/js && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm node --test test/vm.test.js
+	cd $(PLAYWRIGHT_SDK)/js && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm node --test test/missing.test.js test/vm.test.js
 	cd $(PLAYWRIGHT_SDK)/python && FCVM_BIN=$(MAKEFILE_DIR)target/release/fcvm .venv/bin/python -m pytest -q tests
 
 test-potatobench:
@@ -2063,7 +2063,11 @@ kernel-patch-validate:
 	./scripts/kernel-patch.sh validate $(PROFILE)
 
 # ---- Formal models (verify/): the vCPU wake-up path, the snapshot network boundary, arm64 resume ----
-# Lean 4, toolchain pinned in verify/lean-toolchain. elan installs lake under ~/.elan/bin.
+# Lean 4, toolchain pinned in verify/lean-toolchain (slean). elan installs lake under ~/.elan/bin;
+# verify/install-lean.sh installs the toolchain, holding slean to its checksum. To check with the
+# official Lean instead: rm -rf verify/.lake && ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 make verify
+# SLEAN_CDN=0: slean builds every proof here and takes none ready-built from its CDN.
+export SLEAN_CDN := 0
 VERIFY_LAKE ?= $(shell command -v lake 2>/dev/null || echo $(HOME)/.elan/bin/lake)
 
 .PHONY: verify verify-search verify-harness verify-lake verify-gate-search verify-gate-drift verify-resume-search verify-counter-probe
@@ -2071,6 +2075,7 @@ verify-lake:
 	@test -x "$(VERIFY_LAKE)" || { \
 		echo "BLOCKED: lake not found. Install elan (https://github.com/leanprover/elan); it reads verify/lean-toolchain." >&2; \
 		exit 2; }
+	@verify/install-lean.sh
 
 # What the CI job (.github/workflows/verify.yml) runs, in the same order. check-imports.sh and
 # check-sweep.sh are what `lake build` cannot check about itself; the two test scripts and the

@@ -37,6 +37,9 @@ pub struct Plan {
     pub loopback_client_guest_ports: Vec<String>,
     #[serde(default)]
     pub privileged: bool,
+    /// Keep a `crun exec` waiting in the container for the next command (`ready.rs`).
+    #[serde(default)]
+    pub ready_exec: bool,
     #[serde(default)]
     pub interactive: bool,
     #[serde(default)]
@@ -82,6 +85,10 @@ pub struct Plan {
     /// (`proxy::route_gateway`): true with fcvm's TUN stack, which has no pasta to carry it.
     #[serde(default)]
     pub gateway_through_egress_proxy: bool,
+    /// The host takes the guest's TCP from its namespace, so none of it is redirected to
+    /// the egress proxy. Absent from a host that does not.
+    #[serde(default)]
+    pub guest_tcp_direct: bool,
     /// The host's NTP servers, already resolved to addresses by fcvm. Configured
     /// into the guest's chronyd at boot; empty means the host had none to give.
     #[serde(default)]
@@ -192,6 +199,10 @@ pub struct LatestMetadata {
     /// the snapshot's guest had.
     #[serde(rename = "gateway-through-egress-proxy", default)]
     pub gateway_through_egress_proxy: Option<bool>,
+    /// Whether the guest redirects none of its TCP (`Plan::guest_tcp_direct`). Absent is
+    /// false.
+    #[serde(rename = "guest-tcp-direct", default)]
+    pub guest_tcp_direct: bool,
     /// The restoring fcvm takes fc-agent's own lines on the output connection (the `agent`
     /// stream) and logs them. Absent, as from an fcvm older than the stream, means the
     /// host would print them as the container's stderr, so this restore's lines all go
@@ -336,6 +347,14 @@ mod tests {
         assert_eq!(metadata.gateway_through_egress_proxy, Some(false));
         let metadata: LatestMetadata = serde_json::from_str(r#"{"host-time-ns": "1"}"#).unwrap();
         assert_eq!(metadata.gateway_through_egress_proxy, None);
+        assert!(!metadata.guest_tcp_direct);
+
+        let plan: Plan =
+            serde_json::from_str(r#"{"image": "i", "guest_tcp_direct": true}"#).unwrap();
+        assert!(plan.guest_tcp_direct);
+        let metadata: LatestMetadata =
+            serde_json::from_str(r#"{"host-time-ns": "1", "guest-tcp-direct": true}"#).unwrap();
+        assert!(metadata.guest_tcp_direct);
     }
 
     /// `agent-log` as fcvm's `RestoreIdentity::write_into` writes it, and absent, which is

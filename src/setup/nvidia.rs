@@ -298,6 +298,8 @@ for module in nvidia nvidia-uvm; do
         exit 1
     fi
     install -m 0644 "$ko" "$MODDIR/$module.ko"
+    # The tree has debug info for BTF, so the module does too; .BTF is not a debug section.
+    strip --strip-debug "$MODDIR/$module.ko"
 done
 # The parameters fc-agent loads nvidia.ko with, one line, possibly empty.
 printf '%s\n' "$NV_MODULE_PARAMS" > "$MODDIR/nvidia.params"

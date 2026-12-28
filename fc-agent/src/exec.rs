@@ -454,6 +454,16 @@ fn refusal_frame() -> Vec<u8> {
     .encode()
 }
 
+/// What a client is sent whose command went to the ready session and may or may not have
+/// run.
+fn lost_frame(reason: &str) -> Vec<u8> {
+    exec_proto::Message::Error(format!(
+        "the command was sent to the ready exec session and whether it ran is not known \
+         ({reason}); it was not run again"
+    ))
+    .encode()
+}
+
 /// Whether `request` is the host's `fc-agent --resume-snapshot-network`, run in the guest.
 fn is_the_boundary_resume(request: &ExecRequest) -> bool {
     !request.in_container
@@ -492,16 +502,206 @@ async fn handle_connection(client_fd: OwnedFd) {
         return;
     }
 
+    if crate::ready::enabled() && needs_no_podman(&request) {
+        let id = direct_container().await.map(|(_, id)| id);
+        let env = container_env(&request);
+        match crate::ready::claim(&request, id.as_deref(), &env).await {
+            crate::ready::Claim::Started(spawned) => {
+                let mut spec = session_spec(&request);
+                // crun is the command's parent, and no monitor: as for a direct exec.
+                spec.kill_on_disconnect = false;
+                spec.record_in = None;
+                crate::tty::run_started(conn, spec, *spawned).await;
+                return;
+            }
+            crate::ready::Claim::Lost(reason) => {
+                eprintln!("[fc-agent] exec: the ready session is lost: {reason}");
+                use std::io::Write;
+                let _ = std::fs::File::from(conn).write_all(&lost_frame(&reason));
+                return;
+            }
+            crate::ready::Claim::AsUsual => {}
+        }
+    }
+
+    // Kept until the session ends: it removes the files crun reads.
+    let direct = direct_exec(&request).await;
+    let mut spec = session_spec(&request);
+    if let Some(direct) = &direct {
+        spec.argv = direct.argv(spec.argv);
+        spec.kill_on_disconnect = false;
+    }
     let _running = is_the_boundary_resume(&request).then(ResumeRunning::start);
-    crate::tty::run_session(conn, session_spec(&request)).await;
+    crate::tty::run_session(conn, spec).await;
+}
+
+/// Whether `request` can run as `crun exec` without a podman client: a plain command, with
+/// or without stdin. podman keeps what it does itself, a terminal, a session that outlives
+/// its client, looking a user up in the image and `--privileged`'s capabilities, and an
+/// environment entry with no value, which it resolves.
+fn needs_no_podman(request: &ExecRequest) -> bool {
+    request.in_container
+        && !request.command.is_empty()
+        && !request.tty
+        && !request.detach
+        && !request.privileged
+        && request.user.is_none()
+        && request.env.iter().all(|entry| entry.contains('='))
+}
+
+/// Whether `id` is the container `podman exec --latest` would pick, when that is known
+/// without asking podman: no other is in podman's storage, which has a directory for each
+/// container, started or not, with its bundle inside.
+fn only_container(crun_root: &std::path::Path, id: &str) -> bool {
+    let others = || -> Option<bool> {
+        let status = std::fs::read(crun_root.join(id).join("status")).ok()?;
+        let status: serde_json::Value = serde_json::from_slice(&status).ok()?;
+        let own = std::path::Path::new(status["bundle"].as_str()?).parent()?;
+        if own.file_name()? != id {
+            return None;
+        }
+        let mut names = std::fs::read_dir(own.parent()?).ok()?;
+        Some(names.any(|entry| {
+            entry.map_or(true, |entry| {
+                let name = entry.file_name();
+                name != id && name.to_str().is_some_and(crate::container::is_container_id)
+            })
+        }))
+    };
+    others() == Some(false)
+}
+
+/// Whether the container's user is still who it was at its start, which is when crun's config
+/// took the ids and groups a direct exec gives its command. podman looks them up in the
+/// container's own files for each exec, so a file that has changed since keeps podman. The
+/// change time is compared because a process in the container cannot set it.
+fn users_unchanged(crun_root: &std::path::Path, id: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let unchanged = || -> Option<bool> {
+        let path = crun_root.join(id).join("config.json");
+        let started = std::fs::metadata(&path).ok()?;
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        let etc = std::path::Path::new(config["root"]["path"].as_str()?).join("etc");
+        // A link would lead out of the container's files.
+        if !std::fs::symlink_metadata(&etc).ok()?.is_dir() {
+            return None;
+        }
+        for name in ["passwd", "group"] {
+            let file = std::fs::symlink_metadata(etc.join(name)).ok()?;
+            if !file.is_file()
+                || (file.ctime(), file.ctime_nsec()) >= (started.mtime(), started.mtime_nsec())
+            {
+                return None;
+            }
+        }
+        Some(true)
+    };
+    unchanged() == Some(true)
+}
+
+/// Runs `crun exec`: $1 is crun's log, $2 its state root, $3 the process file, $4 the
+/// container, and the rest is the `podman exec` of the same command. When crun cannot start
+/// the command it exits 255 with the reason in its log, and nothing of the command has run,
+/// so podman is asked instead and its error text and status are the answer. A command that
+/// itself exits 255 leaves the log empty.
+const DIRECT_EXEC_SCRIPT: &str = r#"log=$1 root=$2 process=$3 id=$4; shift 4
+crun --log "$log" --log-level error --root "$root" exec --process "$process" "$id"
+status=$?
+[ $status = 255 ] && [ -s "$log" ] && exec "$@"
+exit $status"#;
+
+/// A container command that runs as `crun exec`, which is the last step of `podman exec`,
+/// and the files that takes. They are removed when this is dropped.
+///
+/// podman's client, its database and its monitor process take 90 ms around a 3 ms
+/// `crun exec` (`echo` in a 2 vCPU guest). crun is given the process podman makes for a
+/// session ([`crate::snapshot_network::write_session_process`]).
+struct DirectExec {
+    crun_root: std::path::PathBuf,
+    id: String,
+    process: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+impl DirectExec {
+    fn argv(&self, podman: Vec<String>) -> Vec<String> {
+        let path = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let mut argv = ["sh", "-c", DIRECT_EXEC_SCRIPT, "sh"]
+            .map(str::to_string)
+            .to_vec();
+        argv.extend([path(&self.log), path(&self.crun_root), path(&self.process)]);
+        argv.push(self.id.clone());
+        argv.extend(podman);
+        argv
+    }
+}
+
+impl Drop for DirectExec {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.process);
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+/// The container crun may run a plain command in as `podman exec` would: root's, the only
+/// one, its users unchanged since its start.
+async fn direct_container() -> Option<(&'static crate::container::ContainerRuntime, String)> {
+    if !crate::container::podman_cmd_prefix().is_empty() {
+        return None;
+    }
+    let (runtime, id) = crate::healthcheck::container_id().await.ok()?;
+    (only_container(&runtime.crun_root, &id) && users_unchanged(&runtime.crun_root, &id))
+        .then_some((runtime, id))
+}
+
+/// `request` as a `crun exec`, or None when podman has to run it: the request needs podman,
+/// the container is another user's or not the only one, its users have changed, or its state
+/// cannot be read.
+async fn direct_exec(request: &ExecRequest) -> Option<DirectExec> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !needs_no_podman(request) {
+        return None;
+    }
+    let (runtime, id) = direct_container().await?;
+    let name = format!("exec-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let process = crate::snapshot_network::write_session_process(
+        runtime,
+        &id,
+        &request.command,
+        request.workdir.as_deref(),
+        &container_env(request),
+        &format!("{name}.json"),
+    )
+    .await
+    .inspect_err(|e| eprintln!("[fc-agent] exec: podman runs this command: {e:#}"))
+    .ok()?;
+    let direct = DirectExec {
+        crun_root: runtime.crun_root.clone(),
+        id,
+        log: process.with_extension("log"),
+        process,
+    };
+    // An agent that died in a session of the same number leaves its log.
+    let _ = std::fs::remove_file(&direct.log);
+    Some(direct)
+}
+
+/// What a container command's environment gets on top of the container's, as `KEY=VALUE`.
+/// The request's entries come last, so they win over the proxy settings.
+fn container_env(request: &ExecRequest) -> Vec<String> {
+    crate::system::read_proxy_settings()
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .chain(request.env.iter().cloned())
+        .collect()
 }
 
 /// Turn a request into the command fc-agent runs for it.
 ///
 /// A container exec runs `podman exec` with the same -i and -t the client
-/// asked for, so podman attaches the container process the same way.
+/// asked for, so podman attaches the container process the same way. A plain one
+/// runs as `crun exec` instead ([`direct_exec`]), with this command behind it.
 fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
-    let proxy_settings = crate::system::read_proxy_settings();
     let (argv, env) = if request.in_container {
         let mut argv: Vec<String> = crate::container::podman_cmd_prefix().to_vec();
         argv.extend(["podman".to_string(), "exec".to_string()]);
@@ -510,6 +710,10 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         }
         if request.tty {
             argv.push("-t".to_string());
+        } else if request.interactive {
+            // Without a terminal stdin is data: podman's detach keys, Ctrl-P Ctrl-Q, would
+            // end the session there with exit 0 and drop the rest.
+            argv.extend(["--detach-keys".to_string(), String::new()]);
         }
         if request.detach {
             argv.push("-d".to_string());
@@ -523,18 +727,14 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         if let Some(user) = &request.user {
             argv.extend(["-u".to_string(), user.clone()]);
         }
-        // The request's entries come last, so they win over the proxy settings.
-        let proxy_env = proxy_settings
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"));
-        for entry in proxy_env.chain(request.env.iter().cloned()) {
+        for entry in container_env(request) {
             argv.extend(["-e".to_string(), entry]);
         }
         argv.push("--latest".to_string());
         argv.extend(request.command.iter().cloned());
         (argv, Vec::new())
     } else {
-        let mut env = proxy_settings;
+        let mut env = crate::system::read_proxy_settings();
         env.extend(request.env.iter().map(|entry| {
             let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
             (key.to_string(), value.to_string())
@@ -558,6 +758,7 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         user: request.user.clone().filter(|_| guest),
         detach: request.detach && guest,
         kill_on_disconnect: true,
+        log_end: true,
         cgroup: None,
         record_in: (!exec_proto::outlives_its_agent(request.in_container, &request.command))
             .then_some(crate::exec_record::DIR),
@@ -593,7 +794,7 @@ mod tests {
         assert!(
             squeezed.ends_with(
                 "let_running=is_the_boundary_resume(&request).then(ResumeRunning::start);\
-                 crate::tty::run_session(conn,session_spec(&request)).await;"
+                 crate::tty::run_session(conn,spec).await;"
             ),
             "handle_connection does not count the boundary's resume across its whole session, \
              as its last two statements"
@@ -712,6 +913,142 @@ mod tests {
         // podman applies these; fc-agent must not apply them to the podman client.
         assert!(spec.workdir.is_none() && spec.user.is_none() && !spec.detach);
         assert!(spec.tty && spec.interactive && spec.raw_pty);
+    }
+
+    /// The commands that skip podman, and each thing that keeps one on it.
+    #[test]
+    fn only_a_plain_container_command_skips_podman() {
+        let plain = request(&["echo", "ok"], true);
+        assert!(needs_no_podman(&plain));
+        let with = |change: fn(&mut ExecRequest)| {
+            let mut request = request(&["echo", "ok"], true);
+            change(&mut request);
+            needs_no_podman(&request)
+        };
+        assert!(with(|r| r.interactive = true));
+        assert!(with(|r| r.workdir = Some("/tmp".to_string())));
+        assert!(with(|r| r.env = vec!["A=1".to_string()]));
+        assert!(!with(|r| r.tty = true));
+        assert!(!with(|r| r.detach = true));
+        assert!(!with(|r| r.privileged = true));
+        assert!(!with(|r| r.user = Some("nobody".to_string())));
+        assert!(!with(|r| r.env = vec!["BARE".to_string()]));
+        assert!(!with(|r| r.command.clear()));
+        assert!(!with(|r| r.in_container = false));
+    }
+
+    /// `--latest` names the newest container, so with a second one podman has to choose, also
+    /// one that was created and never started, which crun knows nothing of.
+    #[test]
+    fn a_second_container_keeps_the_command_on_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crun, storage) = (
+            dir.path().join("crun"),
+            dir.path().join("overlay-containers"),
+        );
+        let (ours, other) = ("a".repeat(64), "b".repeat(64));
+        assert!(!only_container(&crun, &ours));
+        std::fs::create_dir_all(crun.join(&ours)).unwrap();
+        // crun's own, in the state root of every container it has started, and podman's.
+        std::fs::create_dir(crun.join(".cache")).unwrap();
+        std::fs::create_dir_all(storage.join(&ours)).unwrap();
+        std::fs::write(storage.join("containers.json"), "[]").unwrap();
+        assert!(!only_container(&crun, &ours), "without crun's status");
+        let status = serde_json::json!({ "bundle": storage.join(&ours).join("userdata") });
+        std::fs::write(crun.join(&ours).join("status"), status.to_string()).unwrap();
+        assert!(only_container(&crun, &ours));
+        assert!(!only_container(&crun, &other));
+        std::fs::create_dir(storage.join(&other)).unwrap();
+        assert!(!only_container(&crun, &ours), "with one never started");
+    }
+
+    /// podman takes the user's ids and groups from the container's files at each exec, and
+    /// crun's config has those of the start.
+    #[test]
+    fn a_change_to_the_users_keeps_the_command_on_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crun, id) = (dir.path().join("crun"), "a".repeat(64));
+        let (etc, config) = (dir.path().join("merged/etc"), crun.join(&id));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let start = |after: Duration| {
+            let root = serde_json::json!({"root": {"path": dir.path().join("merged")}});
+            std::fs::write(config.join("config.json"), root.to_string()).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(config.join("config.json"))
+                .unwrap();
+            let changed = std::fs::metadata(etc.join("group")).unwrap();
+            file.set_modified(changed.modified().unwrap() + after)
+                .unwrap();
+        };
+        std::fs::write(etc.join("passwd"), "app:x:1000:1000::/:/bin/sh\n").unwrap();
+        std::fs::write(etc.join("group"), "app:x:1000:\n").unwrap();
+        start(Duration::from_secs(1));
+        assert!(users_unchanged(&crun, &id));
+        start(Duration::ZERO);
+        assert!(!users_unchanged(&crun, &id), "changed since the start");
+        start(Duration::from_secs(1));
+        std::fs::remove_file(etc.join("passwd")).unwrap();
+        assert!(!users_unchanged(&crun, &id), "without a passwd");
+        std::os::unix::fs::symlink("group", etc.join("passwd")).unwrap();
+        assert!(!users_unchanged(&crun, &id), "a link");
+        assert!(!users_unchanged(&crun, &"b".repeat(64)));
+    }
+
+    /// The script with a stand-in crun: the command's own status and output pass through,
+    /// 255 included, and podman runs only when crun logged why nothing started.
+    #[test]
+    fn podman_answers_only_for_a_command_crun_could_not_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |crun: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("crun");
+            std::fs::write(&fake, format!("#!/bin/sh\n{crun}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let direct = DirectExec {
+                crun_root: "/run/crun".into(),
+                id: "abab".to_string(),
+                process: dir.path().join("exec-0.json"),
+                log: dir.path().join("exec-0.log"),
+            };
+            std::fs::write(&direct.process, "{}").unwrap();
+            let podman = [
+                "sh",
+                "-c",
+                "echo podman \"$1\"; exit 127",
+                "sh",
+                "two words",
+            ];
+            let argv = direct.argv(podman.map(str::to_string).to_vec());
+            let path = format!("{}:/usr/bin:/bin", dir.path().display());
+            let output = std::process::Command::new("/bin/sh")
+                .args(&argv[1..])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let files = [direct.process.clone(), direct.log.clone()];
+            drop(direct);
+            assert!(
+                files.iter().all(|file| !file.exists()),
+                "{files:?} are left"
+            );
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+            )
+        };
+        assert_eq!(run("echo out; exit 7"), (Some(7), "out\n".to_string()));
+        assert_eq!(run("exit 255"), (Some(255), String::new()));
+        // $2 is the log: crun is run as `crun --log LOG ...`.
+        assert_eq!(
+            run("echo 'executable file not found' > \"$2\"; exit 255"),
+            (Some(127), "podman two words\n".to_string())
+        );
+        assert_eq!(
+            run("echo warned > \"$2\"; exit 3"),
+            (Some(3), String::new())
+        );
     }
 
     #[test]

@@ -2066,7 +2066,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             (false, false, false, false, false);
         let (mut disk_arrival, mut save_base, mut prefault, mut mem_map) =
             (false, false, false, false);
-        let (mut prefault_list, mut prefault_map) = (false, false);
+        let (mut prefault_list, mut prefault_map, mut copy_ahead) = (false, false, false);
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2081,6 +2081,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "mem-map" => mem_map = true,
                     "prefault-list" => prefault_list = true,
                     "prefault-map" => prefault_map = true,
+                    "copy-ahead" => copy_ahead = true,
                     _ => {}
                 }
             }
@@ -2099,6 +2100,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             mem_map,
             prefault_list,
             prefault_map,
+            copy_ahead,
         });
     }
 
@@ -2141,6 +2143,8 @@ pub(crate) struct FirecrackerVersion {
     pub prefault_list: bool,
     /// Whether that load also takes `prefault_list_map` (`prefault-map` after `+fcvm.`).
     pub prefault_map: bool,
+    /// Whether there is `/snapshot/copy-ahead` (`copy-ahead` after `+fcvm.`).
+    pub copy_ahead: bool,
 }
 
 /// The pages that Firecracker puts in before a VM on held memory runs
@@ -4187,8 +4191,13 @@ impl RestoreIdentity {
 /// fc-agent's `LatestMetadata`). See [`crate::guest_protocols`] for when to raise it.
 pub const RESTORE_DOCUMENT_VERSION: u32 = 1;
 
+/// The restore document's key for `NetworkConfig::guest_tcp_direct`. It is not a field of
+/// [`RestoreDocument`], which is made before the restore's network has decided it. A guest
+/// that does not know the key, and a document without it, keep the guest's redirect.
+pub const GUEST_TCP_DIRECT_KEY: &str = "guest-tcp-direct";
+
 /// What the host tells a restored guest over the boot-plan port. The listener adds the host's
-/// clock when the guest connects.
+/// clock and [`GUEST_TCP_DIRECT_KEY`] when the guest connects.
 pub struct RestoreDocument<'a> {
     /// New for every restore: the guest does its restore work once per epoch.
     pub epoch: &'a str,
@@ -5843,6 +5852,10 @@ pub async fn restore_from_snapshot(
         if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
             mmds_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
         }
+        // Read after `post_start`, which is what decides it.
+        mmds_latest[GUEST_TCP_DIRECT_KEY] = serde_json::json!(network_config
+            .guest_tcp_direct
+            .load(std::sync::atomic::Ordering::Acquire));
         // The command the guest runs in the container before the restored VM is
         // published (`--on-restore`). The guest skips it when its container has not
         // started yet, which is every restore of a pre-start snapshot.
@@ -8015,7 +8028,7 @@ fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<Strin
 /// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`), and
 /// passes the per-VM lock as `vm_lock` for the source guard to hold.
 pub async fn create_disk_only_snapshot_core(
-    snapshot_config: crate::storage::snapshot::SnapshotConfig,
+    mut snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket: &Path,
     api_socket: &Path,
@@ -8064,6 +8077,12 @@ pub async fn create_disk_only_snapshot_core(
              of this disk would wipe its container storage on boot. The source must be \
              running a current fc-agent that completed provisioning."
         );
+    }
+
+    // The clone's boot arguments carry the order on (`run_args_from_snapshot_metadata`).
+    if snapshot_config.metadata.balloon_free_page_reporting {
+        snapshot_config.metadata.page_reporting_order =
+            read_guest_page_reporting_order(vsock_socket, &snapshot_config.vm_id).await;
     }
 
     // Quiesce so the reflink captures a crash-consistent filesystem. No vCPU pause.
@@ -9523,6 +9542,102 @@ pub(crate) fn snapshot_timeout_secs(memory_mib: impl Into<u64>) -> u64 {
     std::cmp::max(300, (memory_mib.into() / 1024) * 10)
 }
 
+/// Refuses `--copy-ahead` for a VM whose Firecracker cannot do it, before anything is changed.
+pub(crate) async fn ensure_can_copy_ahead(
+    client: &crate::firecracker::FirecrackerClient,
+    confined: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        !confined,
+        "--copy-ahead: the VM is confined, and its Firecracker cannot start the threads that copy"
+    );
+    let version = client.version().await?;
+    anyhow::ensure!(
+        parse_firecracker_version(&version)?.copy_ahead,
+        "--copy-ahead: the VM's Firecracker ({version}) cannot do it. A VM started with this \
+         fcvm's Firecracker can"
+    );
+    anyhow::ensure!(
+        client.memory_facts().await?.tracks_dirty_pages,
+        "--copy-ahead: the VM does not track dirty pages (it was started with --no-snapshot or \
+         restored with --no-dirty-tracking), so what changes during the copy would not be known"
+    );
+    Ok(())
+}
+
+/// Has Firecracker write the VM's memory to `memory_file` while the VM runs, and waits until
+/// only the pages that changed in the last round are left for the pause. Gives the bytes of the
+/// first round, which for a Diff are what the VM changed since its parent. After an error the
+/// caller cancels the copy.
+async fn copy_memory_ahead(
+    client: &crate::firecracker::FirecrackerClient,
+    snapshot: &str,
+    snapshot_type: &str,
+    memory_file: &Path,
+    limit: std::time::Duration,
+) -> Result<u64> {
+    use crate::firecracker::api::CopyAheadState;
+
+    let started = std::time::Instant::now();
+    // One that a killed create left.
+    client.cancel_copy_ahead().await?;
+    client
+        .start_copy_ahead(snapshot_type, &memory_file.display().to_string())
+        .await?;
+    let copy = loop {
+        let copy = client.copy_ahead().await?;
+        match copy.state {
+            CopyAheadState::Ready => break copy,
+            CopyAheadState::Copying => {}
+            CopyAheadState::Failed | CopyAheadState::None => anyhow::bail!(
+                "Firecracker ended the copy: {}",
+                copy.error.as_deref().unwrap_or("it was cancelled")
+            ),
+        }
+        anyhow::ensure!(
+            started.elapsed() < limit,
+            "the copy was not done after {} s",
+            limit.as_secs()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let ms = |us: u64| (us as f64 / 100.0).round() / 10.0;
+    let rounds: Vec<String> = copy
+        .rounds
+        .iter()
+        .map(|round| {
+            let (copy, pause) = (ms(round.copy_us), ms(round.pause_us));
+            format!(
+                "{} bytes in {copy} ms, vCPUs stopped {pause} ms",
+                round.bytes
+            )
+        })
+        .collect();
+    info!(
+        snapshot,
+        copy_ahead_ms = ms(started.elapsed().as_micros() as u64),
+        copied_bytes = copy.rounds.iter().map(|round| round.bytes).sum::<u64>(),
+        vcpu_stops_ms = ms(copy.rounds.iter().map(|round| round.pause_us).sum()),
+        rounds = %rounds.join("; "),
+        "memory copied ahead of the pause"
+    );
+    Ok(copy.rounds.first().map_or(0, |round| round.bytes))
+}
+
+/// Flushes the memory file and the state that a create with `--copy-ahead` did not flush in the
+/// pause.
+async fn flush_after_the_pause(files: [PathBuf; 2]) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        files.iter().try_for_each(|path| {
+            std::fs::File::open(path)
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("flushing {}", path.display()))
+        })
+    })
+    .await
+    .context("the thread that flushes the snapshot ended")?
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_snapshot_core(
     client: &crate::firecracker::FirecrackerClient,
@@ -9534,6 +9649,7 @@ pub async fn create_snapshot_core(
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
+    copy_ahead: bool,
     vm_lock: &std::fs::File,
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
 ) -> Result<Option<PublishedMemoryFile>> {
@@ -9859,9 +9975,14 @@ pub async fn create_snapshot_core(
     // Where Firecracker says where the VM's memory is, for a save over the parent's file.
     let memory_map_path = temp_snapshot_dir.join("memory.map");
     // The state of a snapshot whose memory is gone after a reboot needs no flush.
-    let sync_snapshot_files = in_place
-        .is_some()
-        .then(|| !memory_dir.is_some_and(crate::storage::in_place::is_lost_at_a_reboot));
+    // Memory copied ahead is flushed with the state after the resume.
+    let sync_snapshot_files = if copy_ahead {
+        Some(false)
+    } else {
+        in_place
+            .is_some()
+            .then(|| !memory_dir.is_some_and(crate::storage::in_place::is_lost_at_a_reboot))
+    };
     if !has_base && overlay_save.is_none() && in_place.is_none() {
         let created = match memory_dir {
             Some(dir) => {
@@ -9903,6 +10024,21 @@ pub async fn create_snapshot_core(
     if snapshot_config.metadata.balloon_free_page_reporting {
         snapshot_config.metadata.page_reporting_order =
             read_guest_page_reporting_order(vsock_socket_path, &snapshot_config.vm_id).await;
+    }
+
+    // While the guest still runs and its network is open.
+    let mut copied_ahead = None;
+    if copy_ahead {
+        let limit = std::time::Duration::from_secs(snapshot_timeout_secs);
+        let name = &snapshot_config.name;
+        let copied = copy_memory_ahead(client, name, snapshot_type, &temp_memory_path, limit);
+        match copied.await {
+            Ok(bytes) => copied_ahead = Some(bytes),
+            Err(error) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                return Err(error.context("copying the VM's memory ahead of the pause"));
+            }
+        }
     }
 
     // Close the guest's new-flow gate immediately before pausing. The manifest
@@ -10118,7 +10254,10 @@ pub async fn create_snapshot_core(
             // 0.1% of VM memory — a VM that started a container must dirty at least this much.
             // Empirically, pre-start → startup diffs are 36-43 MB for a 1 GB VM (3.5-4.1%).
             let min_diff_bytes = memory_bytes / 1024;
-            let measured = if diff_in_place {
+            let measured = if let Some(bytes) = copied_ahead.filter(|&it| it >= min_diff_bytes) {
+                // Firecracker counted the pages; the extents need not be flushed for it now.
+                Ok(bytes)
+            } else if diff_in_place {
                 std::fs::File::open(&temp_memory_path).and_then(|file| {
                     crate::storage::extents::unshared_bytes_up_to(&file, min_diff_bytes)
                 })
@@ -10348,6 +10487,18 @@ pub async fn create_snapshot_core(
             return Err(
                 anyhow::Error::new(e).context("removing the diff set aside for the Full retry")
             );
+        }
+    }
+
+    if copy_ahead {
+        let memory = if use_diff {
+            temp_memory_path.clone()
+        } else {
+            temp_snapshot_dir.join("memory.bin")
+        };
+        if let Err(error) = flush_after_the_pause([memory, temp_vmstate_path.clone()]).await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
         }
     }
 
@@ -17688,6 +17839,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 mem_map: build.first() == Some(&"fcvm") && build.contains(&"mem-map"),
                 prefault_list: build.first() == Some(&"fcvm") && build.contains(&"prefault-list"),
                 prefault_map: build.first() == Some(&"fcvm") && build.contains(&"prefault-map"),
+                copy_ahead: build.first() == Some(&"fcvm") && build.contains(&"copy-ahead"),
             })
         };
 
@@ -18282,6 +18434,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             mem_map: false,
             prefault_list: false,
             prefault_map: false,
+            copy_ahead: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];

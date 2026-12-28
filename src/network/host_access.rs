@@ -1,16 +1,17 @@
 //! `--host-loopback-ports`: the ports of this host a rootless guest may reach.
 //!
 //! On the TUN stack every packet a guest sends beyond its namespace becomes a host socket
-//! that this process opens: guest TCP in the egress proxy ([`super::egress_proxy`]), UDP and
-//! ICMP echo in the TUN forwarder ([`super::tun_forward`], which resets any TCP segment that
-//! reaches it). Both ask [`HostLoopbackPorts::check`] before they open one, so a guest whose
+//! that this process opens: guest TCP in the namespace's relays ([`super::tcp_forward`]) or
+//! the egress proxy ([`super::egress_proxy`]), which dial alike, and UDP and ICMP echo in the
+//! TUN forwarder ([`super::tun_forward`], which resets any TCP segment that reaches it). All
+//! ask [`HostLoopbackPorts::check`] before they open one, so a guest whose
 //! root sends its own packets, or its own frames to the proxy's vsock port, meets the same
 //! rule. pasta opens its sockets itself and takes no such rule, and the bridged and routed
 //! modes hand the guest's packets to the host's kernel, so [`require_enforceable`] refuses a
 //! limit there.
 //!
-//! `--allow-host-metadata`: without it, the egress proxy refuses a guest's connection to the
-//! host's instance metadata service, whatever the stack ([`HostReach`]).
+//! `--allow-host-metadata`: without it, the egress proxy and the TUN stack's TCP relays refuse
+//! a guest's connection to the host's instance metadata service ([`HostReach`]).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -31,7 +32,7 @@ const HOST_METADATA: [IpAddr; 2] = [
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
 ];
 
-/// What of the host a guest's connections through the egress proxy may reach. The default
+/// What of the host a guest's TCP connections that fcvm dials may reach. The default
 /// limits no port and refuses the metadata service.
 #[derive(Debug, Clone, Default)]
 pub struct HostReach {

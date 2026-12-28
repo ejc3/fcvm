@@ -16,7 +16,9 @@
 //! of them has delivered a frame at or after `from_frame` (or `swap_wait` has passed); then
 //! the new pipeline takes over at once, from a frame every tile has. Viewers get a new header
 //! and a keyframe at the swap, and never a frame mixing generations. A layout of the same
-//! generation (a renderer URL changed) replaces the pipeline at once.
+//! generation in which only renderer URLs changed (a tile restarted) moves those tiles'
+//! readers within the running pipeline: the stream goes on, the other tiles with it. Any
+//! other layout of the same generation replaces the pipeline at once.
 
 pub mod child;
 pub mod codec;
@@ -501,11 +503,35 @@ struct Live {
     finish: watch::Sender<bool>,
     /// The layout it composes, to start it again with.
     layout: Layout,
+    /// The layout's tiles' URLs, which its tile readers follow.
+    urls: watch::Sender<Vec<Option<String>>>,
     /// It warms to try again a layout whose pipeline stopped in the swap.
     retry: bool,
     started: Instant,
     /// Resolves when the pipeline's task has ended, for any reason.
     exited: oneshot::Receiver<()>,
+}
+
+impl Live {
+    /// Move the pipeline to `l` if only its tiles' URLs differ, and say whether it did. The
+    /// frame it starts at does not count: a retried layout has a later one of its own.
+    fn follow(&mut self, l: &Layout) -> bool {
+        let mut same = l.clone();
+        same.from_frame = self.layout.from_frame;
+        for (tile, own) in same.tiles.iter_mut().zip(&self.layout.tiles) {
+            tile.url.clone_from(&own.url);
+        }
+        if same != self.layout {
+            return false;
+        }
+        self.layout.tiles.clone_from(&l.tiles);
+        self.urls.send_replace(urls(l));
+        true
+    }
+}
+
+fn urls(l: &Layout) -> Vec<Option<String>> {
+    l.tiles.iter().map(|t| t.url.clone()).collect()
 }
 
 /// A pipeline's controls, for `layout`: the swap's end, the pipeline's end, what says the
@@ -515,11 +541,13 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
     let (publish_tx, publish_rx) = watch::channel(turn);
     let (until_tx, until_rx) = watch::channel(i64::MAX);
     let (finish_tx, finish_rx) = watch::channel(false);
+    let (urls_tx, urls_rx) = watch::channel(urls(&layout));
     let (ready_tx, ready_rx) = oneshot::channel();
     let gate = Gate {
         publish: publish_rx,
         until: until_rx,
         finish: finish_rx,
+        urls: urls_rx,
         ready: Some(ready_tx),
     };
     let (exit_tx, exit_rx) = oneshot::channel();
@@ -529,6 +557,7 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
         publish: publish_tx,
         until: until_tx,
         finish: finish_tx,
+        urls: urls_tx,
         layout,
         retry: false,
         started: Instant::now(),
@@ -633,6 +662,11 @@ pub async fn run(
         if fresh {
             fresh = false;
             if let Some(l) = layouts.borrow_and_update().clone() {
+                // Only URLs changed in the newest layout: its pipeline goes on.
+                let newest = warming.as_mut().map(|(w, _)| w).or(current.as_mut());
+                if newest.is_some_and(|p| p.follow(&l)) {
+                    continue;
+                }
                 // A newer layout supersedes one still warming.
                 if let Some((w, _)) = warming.take() {
                     w.token.cancel();
@@ -760,6 +794,9 @@ struct Gate {
     publish: watch::Receiver<u64>,
     until: watch::Receiver<i64>,
     finish: watch::Receiver<bool>,
+    /// The tiles' URLs, which change as tiles restart: what each reader reads, and which tiles
+    /// a warming pipeline waits for.
+    urls: watch::Receiver<Vec<Option<String>>>,
     /// Sent once every tile has a frame at or after `from_frame` (with no tile to wait for, at
     /// that frame's time), or `swap_wait` passed.
     ready: Option<oneshot::Sender<()>>,
@@ -930,24 +967,22 @@ async fn pipeline(
     };
     let (ev_tx, ev_rx) = mpsc::channel::<TileEvent>(256);
     for (i, t) in layout.tiles.iter().enumerate() {
-        if let Some(url) = &t.url {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            let mut full = format!("{url}{sep}h={}", tile_height(t.rect, g.full_height));
-            if !opts.tile_query.is_empty() {
-                full.push('&');
-                full.push_str(&opts.tile_query);
-            }
-            tokio::spawn(tile::read(
-                i,
-                full,
-                layout.admit_keys.clone(),
-                codec.clone(),
-                opts.fps,
-                g.full_height,
-                ev_tx.clone(),
-                cancel.clone(),
-            ));
+        let mut query = format!("h={}", tile_height(t.rect, g.full_height));
+        if !opts.tile_query.is_empty() {
+            query.push('&');
+            query.push_str(&opts.tile_query);
         }
+        tokio::spawn(tile::follow(
+            i,
+            gate.urls.clone(),
+            query,
+            layout.admit_keys.clone(),
+            codec.clone(),
+            opts.fps,
+            g.full_height,
+            ev_tx.clone(),
+            cancel.clone(),
+        ));
     }
     drop(ev_tx);
     let now = || now_ms() as f64;
@@ -1010,9 +1045,8 @@ async fn composite(
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     // A warming pipeline gives up waiting for a silent tile at this wall time.
     let swap_by = now().max(from) + opts.swap_wait.as_secs_f64() * 1000.0;
-    let streams: Vec<usize> = (0..n).filter(|i| layout.tiles[*i].url.is_some()).collect();
-    // With no tile streaming no reader holds a sender, and a closed channel is always
-    // ready: stop polling it, and let the timers pace the black region.
+    // Once every reader has ended the channel is closed, and a closed one is always ready:
+    // stop polling it, and let the timers pace the black region.
     let mut events_open = true;
     loop {
         tokio::select! {
@@ -1052,9 +1086,11 @@ async fn composite(
                     *f = f.split_off(&(newest - opts.warm_frames() as i64 + 1));
                 }
             }
-            let all = match streams.is_empty() {
-                true => now() >= from,
-                false => streams.iter().all(|i| !frames[*i].is_empty()),
+            // A tile that has lost its URL since the layout came is not waited for.
+            let streams: Vec<bool> = gate.urls.borrow().iter().map(Option::is_some).collect();
+            let all = match streams.contains(&true) {
+                false => now() >= from,
+                true => (0..n).all(|i| !streams[i] || !frames[i].is_empty()),
             };
             if !all && now() < swap_by {
                 continue;
@@ -1881,6 +1917,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A tile that loses its URL while a new generation warms up is not waited for: the new
+    /// composite is ready at its frame, on the other tile's.
+    #[tokio::test(start_paused = true)]
+    async fn a_warming_composite_does_not_wait_for_a_tile_that_lost_its_url() {
+        const FROM: i64 = 90;
+        let opts = broadcast_options()[1].clone();
+        let now = paused_clock();
+        let shared = Shared::new();
+        let (events, _) = tile_events(now, [Some((0.0, i64::MAX)), None]);
+        let enc = encoder(64, |_| Duration::ZERO);
+        let layout = halves(2, FROM, [true; 2]);
+        let (mut new, ready) = compose(&shared, &opts, layout, 0, enc, events, now);
+        until_slot(now, FROM - 30, 0.0).await;
+        assert!(new.follow(&halves(2, FROM, [true, false])));
+        ready.await.unwrap();
+        let late = now() - wall_of(EPOCH, FROM, 30);
+        assert!(late < 100.0, "ready {late} ms after its frame");
+        new.token.cancel();
     }
 
     /// A tile that stays connected and stops delivering holds each frame up for the wait at
@@ -2848,6 +2904,7 @@ mod tests {
             publish,
             until,
             finish: watch::channel(false).1,
+            urls: watch::channel(vec![None]).1,
             ready: None,
         };
         let cancel = CancellationToken::new();
@@ -3030,6 +3087,7 @@ mod tests {
             publish,
             until,
             finish: watch::channel(false).1,
+            urls: watch::channel(vec![None]).1,
             ready: None,
         };
         let cancel = CancellationToken::new();

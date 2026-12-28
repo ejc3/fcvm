@@ -95,9 +95,9 @@ destroyed the cell's namespaces, which it does after the driver has exited, and 
 that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by holder, with the
 `rcu_barrier()` time under it apart.
 
-`kernel.bt` uses fentry and fexit probes, which need the running kernel's BTF. fcvm's host kernels
-set no `CONFIG_DEBUG_INFO_BTF`, so on them `/sys/kernel/btf/vmlinux` is absent and `tracer.sh`
-(which `attribution.sh` and `netpool.sh` call, and which logs its choice) picks `kernel-kprobe.bt`
+`kernel.bt` uses fentry and fexit probes, which need the running kernel's BTF. On a kernel without
+`/sys/kernel/btf/vmlinux` (fcvm's host kernels built before they set `CONFIG_DEBUG_INFO_BTF`),
+`tracer.sh` (which `attribution.sh` and `netpool.sh` call, and which logs its choice) picks `kernel-kprobe.bt`
 instead. That file traces only the `rtnl_mutex` part, which is all `rtnl.py` reads; the RCU sync
 counts, namespace, KVM, fault and exec maps of `kernel.bt` are absent from its dumps. It matches an
 acquisition to its request by thread through a return probe, which the kernel can drop under load;
