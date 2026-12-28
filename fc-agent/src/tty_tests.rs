@@ -1165,6 +1165,7 @@ async fn the_end_line_counts_what_each_stream_forwarded() {
         let session = tokio::spawn(run_session_counted(
             OwnedFd::from(guest),
             sh(script, tty, false),
+            None,
         ));
         let mut host = AsyncFdStream::new(OwnedFd::from(host)).expect("register host end");
         let mut outcome = Outcome {
