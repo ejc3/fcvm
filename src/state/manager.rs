@@ -1352,6 +1352,14 @@ async fn scan_vm_buckets(
     .context("reading state directory")
 }
 
+/// Record a health observation: an observation without an exit code keeps the one there.
+fn set_health(state: &mut VmState, health_status: super::HealthStatus, exit_code: Option<i32>) {
+    state.health_status = health_status;
+    if exit_code.is_some() {
+        state.exit_code = exit_code;
+    }
+}
+
 impl StateManager {
     pub fn new(state_dir: PathBuf) -> Self {
         Self {
@@ -3202,13 +3210,24 @@ impl StateManager {
         let (previous, previous_status) = std::sync::mpsc::channel();
         self.update_state(vm_id, move |state| {
             let _ = previous.send(state.health_status);
-            state.health_status = health_status;
-            if exit_code.is_some() {
-                state.exit_code = exit_code;
-            }
+            set_health(state, health_status, exit_code);
         })
         .await?;
         Ok(previous_status.try_recv().ok())
+    }
+
+    /// [`Self::update_health_status`] that returns the state as written, or None if the
+    /// state file no longer exists.
+    pub async fn persist_health(
+        &self,
+        vm_id: &str,
+        health_status: super::HealthStatus,
+        exit_code: Option<i32>,
+    ) -> Result<Option<VmState>> {
+        self.update_state(vm_id, move |state| {
+            set_health(state, health_status, exit_code)
+        })
+        .await
     }
 
     /// Record a host-side vsock transport reset for this VM by bumping the

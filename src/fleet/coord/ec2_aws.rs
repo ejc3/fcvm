@@ -29,13 +29,26 @@
 //! `/health` again, so a renderer that crashed on a running instance is noticed.
 
 use super::aws::{set_items, signed, xml_tag, CredentialChain};
-use super::ec2::{Ec2Driver, LaunchError, Launched, Liveness};
+use super::ec2::{Ec2Driver, LaunchError, Launched, Liveness, NotServed};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use fleet_core::protocol::{BudgetBody, RendererScene};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long a launched or started instance has to serve `/health` before its tile gives up
+/// on it. Healthy ones, from the accepted launch (g4dn.xlarge, staging, 2026-10-25 to
+/// 2026-12-15): started from the pool 14 to 17.5 s; launched on spot 25 to 58 s in the wakes
+/// and 84.0 s at the slowest; launched on demand 17.7, 35.5 and 81.5 s. This is twice the
+/// slowest. It was 600 s, and a tile whose instance never served stayed black that long
+/// (#3105).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The most a tile waits for one instance. Each instance in a row that did not serve in time
+/// doubles the tile's next wait up to this, so where every instance is slow the tiles come up
+/// late instead of being replaced every [`READY_TIMEOUT`] for ever.
+pub const READY_TIMEOUT_MAX: Duration = Duration::from_secs(600);
 
 pub struct AwsEc2 {
     pub regions: Vec<String>,
@@ -48,7 +61,9 @@ pub struct AwsEc2 {
     /// How the renderer's health is reached (`https` on 443; tests use plain HTTP).
     pub health_scheme: String,
     pub health_port: u16,
+    /// The first wait for an instance's `/health` ([`READY_TIMEOUT`]), and the longest.
     pub ready_timeout: Duration,
+    pub ready_timeout_max: Duration,
     /// How often a starting instance is described (its state and addresses).
     pub poll: Duration,
     /// How often its renderer's `/health` is asked once the instance runs with an address.
@@ -423,7 +438,8 @@ impl AwsEc2 {
             endpoints: BTreeMap::new(),
             health_scheme: "https".into(),
             health_port: 443,
-            ready_timeout: Duration::from_secs(600),
+            ready_timeout: READY_TIMEOUT,
+            ready_timeout_max: READY_TIMEOUT_MAX,
             poll: Duration::from_secs(3),
             // A local HTTP request to the instance, not an EC2 API call: a ready renderer
             // is seen within 250 ms instead of up to `poll` (3 s) later.
@@ -1067,8 +1083,21 @@ impl Ec2Driver for AwsEc2 {
     }
 
     async fn ready(&self, tile: &str, launched: &Launched) -> Result<Launched> {
+        self.ready_after(tile, launched, 0).await
+    }
+
+    async fn ready_after(
+        &self,
+        tile: &str,
+        launched: &Launched,
+        timed_out: u32,
+    ) -> Result<Launched> {
         let (region, id) = split(&launched.instance)?;
-        let deadline = Instant::now() + self.ready_timeout;
+        let patience = self
+            .ready_timeout
+            .saturating_mul(2u32.saturating_pow(timed_out))
+            .min(self.ready_timeout_max);
+        let deadline = Instant::now() + patience;
         let mut up = launched.clone();
         // For the log: since this call, when the instance was first seen running with an
         // address, and when its renderer first answered /health.
@@ -1082,7 +1111,11 @@ impl Ec2Driver for AwsEc2 {
         let mut next_describe = Instant::now();
         loop {
             if Instant::now() >= deadline {
-                bail!("{id} did not serve /health within {:?}", self.ready_timeout);
+                return Err(NotServed {
+                    instance: id.to_string(),
+                    waited: patience,
+                }
+                .into());
             }
             if Instant::now() >= next_describe {
                 next_describe = Instant::now() + self.poll;

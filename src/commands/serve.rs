@@ -487,6 +487,24 @@ fn sandbox_command(
     command
 }
 
+/// Whether the state a child reported makes a sandbox. The child is looked at once more: it
+/// can have written Healthy and exited since, and a create would then answer `ready` for a
+/// sandbox the reaper drops at its next tick. It can still exit right after this.
+fn accept_notice(vm: &VmState, child: &mut ChildGuard) -> Result<(), String> {
+    if vm.health_status != HealthStatus::Healthy {
+        return Err(format!(
+            "the container stopped (exit code {:?})",
+            vm.exit_code
+        ));
+    }
+    if let Some(Ok(Some(status))) = child.child.as_mut().map(|child| child.try_wait()) {
+        return Err(format!(
+            "fcvm podman run exited before the sandbox was ready: {status}"
+        ));
+    }
+    Ok(())
+}
+
 async fn create_sandbox(
     State(state): State<SharedState>,
     Json(req): Json<CreateSandboxRequest>,
@@ -597,14 +615,11 @@ async fn create_sandbox(
             ),
         );
     };
-    if vm.health_status != HealthStatus::Healthy {
+    if let Err(detail) = accept_notice(&vm, &mut child) {
         let _ = child.stop().await;
         return gateway_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "Failed to create sandbox: the container stopped (exit code {:?})",
-                vm.exit_code
-            ),
+            format!("Failed to create sandbox: {detail}"),
         );
     }
     let Some(vsock_socket_path) = vm.config.vsock_socket_path.clone() else {
@@ -1772,6 +1787,32 @@ mod tests {
         };
         assert_eq!(stack(&[]), RootlessStack::Tun);
         assert_eq!(stack(&["--rootless-stack", "pasta"]), RootlessStack::Pasta);
+    }
+
+    /// A child that wrote Healthy and has exited since is no sandbox (#3109).
+    #[tokio::test]
+    async fn a_child_gone_after_its_notice_is_not_a_sandbox() {
+        let mut vm = VmState::new("vm-gone".into(), "alpine".into(), 1, 256);
+        vm.health_status = HealthStatus::Healthy;
+        let spawn = |program: &str, args: &[&str]| {
+            let child = tokio::process::Command::new(program).args(args).spawn();
+            ChildGuard::new(child.unwrap())
+        };
+
+        let mut running = spawn("sleep", &["600"]);
+        assert_eq!(accept_notice(&vm, &mut running), Ok(()));
+        running.stop().await.unwrap();
+
+        let mut gone = spawn("true", &[]);
+        gone.wait().await.unwrap();
+        let refused = accept_notice(&vm, &mut gone).unwrap_err();
+        assert!(refused.contains("exited before"), "{refused}");
+
+        // A container that stopped keeps its own answer, with its exit code.
+        vm.health_status = HealthStatus::Stopped;
+        vm.exit_code = Some(3);
+        let refused = accept_notice(&vm, &mut gone).unwrap_err();
+        assert!(refused.contains("exit code Some(3)"), "{refused}");
     }
 
     /// `--create-timeout` reaches the duration a create waits; without it the wait stays 120 s.

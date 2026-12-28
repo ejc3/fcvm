@@ -290,7 +290,7 @@ impl Drop for Settings {
         let name = &self.name;
         let mut restored = Vec::new();
         let failed = |what: String, e: &dyn std::fmt::Display| {
-            eprintln!("FAILPOINT {name} BURN RESTORE FAILED: {what}: {e}");
+            marker!("FAILPOINT {name} BURN RESTORE FAILED: {what}: {e}");
         };
         if let Some(policy) = self.caller_policy.take() {
             let what = format!("hitting thread policy {policy:?}");
@@ -327,7 +327,7 @@ impl Drop for Settings {
             }
         }
         if !restored.is_empty() {
-            eprintln!("FAILPOINT {name} BURN restored: {}", restored.join(", "));
+            marker!("FAILPOINT {name} BURN restored: {}", restored.join(", "));
         }
         // `_claim` drops after this body, so the settings are released only once restored.
     }
@@ -416,7 +416,7 @@ impl Drop for Burn {
     fn drop(&mut self) {
         let total = self.burners.handles.len();
         let (spun, panicked) = self.burners.stop_and_join();
-        eprintln!(
+        marker!(
             "FAILPOINT {} BURN ended after {} ms; {spun} of {total} burner(s) spun{}",
             self.settings.name,
             self.started.elapsed().as_millis(),
@@ -437,7 +437,7 @@ impl Drop for Burn {
 /// because nothing may print once the burners spin.
 pub(crate) fn start(name: &str, dur: Duration) -> Option<Burn> {
     let Some(claim) = Claim::take() else {
-        eprintln!(
+        marker!(
             "FAILPOINT {name} BURN ABORTED: another burn still holds the scheduler settings, \
              so their current values are not the ones to restore"
         );
@@ -461,7 +461,7 @@ pub(crate) fn start(name: &str, dur: Duration) -> Option<Burn> {
                     format!("{FAIR_SERVER}/cpu{cpu}/runtime {old} -> {FAIR_SERVER_OFF}")
                 })
                 .collect();
-            eprintln!(
+            marker!(
                 "FAILPOINT {name} BURN started: {} SCHED_FIFO {BURNER_PRIO} burner(s) on CPU(s) \
                  {cpus:?} for {} ms; fair server off ({}); {SCHED_RT_RUNTIME_US} {} -> \
                  {RT_RUNTIME_OFF}; hitting thread {:?} -> {CALLER_FIFO:?}",
@@ -478,7 +478,7 @@ pub(crate) fn start(name: &str, dur: Duration) -> Option<Burn> {
             })
         }
         Err(cause) => {
-            eprintln!("FAILPOINT {name} BURN ABORTED: {cause}");
+            marker!("FAILPOINT {name} BURN ABORTED: {cause}");
             drop(settings);
             None
         }

@@ -65,11 +65,20 @@ enum Check {
     Returned,
     /// Returned within `QUICK`.
     Quick,
+    /// fcvm's stderr is one line: why the command could not start, once.
+    OneReason,
 }
 
 const ALL: &[Check] = &[Check::Stdout, Check::Stderr, Check::Exit, Check::Returned];
 /// podman's error text names its own runtime, so only the rest is comparable.
 const NO_STDERR: &[Check] = &[Check::Stdout, Check::Exit, Check::Returned];
+/// A command that cannot start. The wording differs from podman's too.
+const CANNOT_START: &[Check] = &[
+    Check::Stdout,
+    Check::Exit,
+    Check::Returned,
+    Check::OneReason,
+];
 const QUICK: Duration = Duration::from_secs(10);
 /// Stop after this many differences. A systematic break then reports itself
 /// in a minute instead of spending a timeout on every remaining case.
@@ -217,8 +226,8 @@ fn cases(env_file: &str) -> Vec<Case> {
             &[],
             &["definitely-not-a-command-xyz"],
         )
-        .checks(NO_STDERR),
-        case("plain_command_not_executable", &[], &["/etc/passwd"]).checks(NO_STDERR),
+        .checks(CANNOT_START),
+        case("plain_command_not_executable", &[], &["/etc/passwd"]).checks(CANNOT_START),
         case("plain_stdin_not_forwarded", &[], &["cat"])
             .input(Input::Bytes(b"must not arrive\n".to_vec())),
         sh(
@@ -302,7 +311,7 @@ fn cases(env_file: &str) -> Vec<Case> {
             &["-w", "/definitely/not/a/dir"],
             &["pwd"],
         )
-        .checks(NO_STDERR),
+        .checks(CANNOT_START),
         sh("user_by_name", &["-u", "nobody"], "id -u; id -g; id -G"),
         sh(
             "user_and_group_by_number",
@@ -369,7 +378,7 @@ fn cases(env_file: &str) -> Vec<Case> {
             &["definitely-not-a-command-xyz"],
         )
         .input(Input::Bytes(Vec::new()))
-        .checks(NO_STDERR),
+        .checks(CANNOT_START),
         // ---- -t and -it, client on a PTY ----
         case("t_newline_translation", &["-t"], &["printf", "a\\nb"]).pty(),
         sh("t_stderr_merged", &["-t"], "echo out; echo err >&2").pty(),
@@ -766,6 +775,10 @@ fn differences(case: &Case, podman: &Outcome, fcvm: &Outcome) -> Vec<String> {
                     show(&podman.stderr),
                     show(&fcvm.stderr)
                 ),
+            ),
+            Check::OneReason => (
+                fcvm.stderr.iter().filter(|byte| **byte == b'\n').count() == 1,
+                format!("stderr is not one line: fcvm {}", show(&fcvm.stderr)),
             ),
             Check::Exit => (
                 podman.exit == fcvm.exit,
