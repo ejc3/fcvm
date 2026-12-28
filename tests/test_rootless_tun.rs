@@ -642,14 +642,17 @@ async fn test_tun_stack_relays_guest_tcp_from_the_namespace() -> Result<()> {
             chain == [ACCEPT_ALL, ACCEPT_ALL].join("\n"),
             "the guest still redirects TCP: {chain:?}"
         );
-        for (url, expected) in [
+        // Where the host is a container its address can be the guest's own, and the guest's
+        // kernel answers for it.
+        let own_url =
+            (own != "10.0.2.100").then(|| (format!("http://{own}:{elsewhere_port}/"), "own rc=0"));
+        for (url, expected) in own_url.into_iter().chain([
             (format!("http://10.0.2.2:{tcp_port}/"), "direct-ok rc=0"),
             (format!("http://[fd00::2]:{v6_port}/"), "six-6 rc=0"),
-            (format!("http://{own}:{elsewhere_port}/"), "own rc=0"),
             // The namespace's own addresses are not relayed, and nothing listens on them.
             (format!("http://10.0.2.1:{}/", tcp_forward::PORT), "rc=7"),
             (format!("http://[fd00::1]:{}/", tcp_forward::PORT), "rc=7"),
-        ] {
+        ]) {
             let said = guest_curl(pid, &url).await?;
             anyhow::ensure!(
                 said == expected,
