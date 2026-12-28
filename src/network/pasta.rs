@@ -5340,7 +5340,7 @@ mod tests {
     #[cfg(feature = "integration-fast")]
     mod pinned_pasta {
         use super::super::{
-            PastaNetwork, GUEST_GATEWAY, GUEST_IP, NAMESPACE_IP, PASTA_DEVICE_NAME,
+            PastaNetwork, GUEST_GATEWAY, GUEST_IP, GUEST_MTU, NAMESPACE_IP, PASTA_DEVICE_NAME,
         };
         use crate::test_child::{die_with_the_spawning_thread, TestChild};
         use std::io::BufRead;
@@ -6110,9 +6110,10 @@ mod tests {
         ///
         /// Here the guest's timers for both wait 100 s, so an upload that needs one of them
         /// stops, and on a slow machine none of them runs out by itself. The service hashes
-        /// what it reads, which is what makes it slower than the guest.
+        /// what it reads, which is what makes it slower than the guest. The MTU is a VM's: with
+        /// 1500 bytes a window is more packets than the TAP's queue holds, and it drops some.
         ///
-        /// RED without the two patches: "after 2964992 bytes no more came for 60s".
+        /// RED without the two patches: "after 258048 bytes no more came for 60s".
         #[test]
         fn an_upload_to_a_slow_reader_does_not_wait_for_the_guests_timers() {
             use sha2::Digest;
@@ -6152,7 +6153,7 @@ mod tests {
                 "sh",
                 "-ec",
                 &format!(
-                    "ip link set {PASTA_DEVICE_NAME} up
+                    "ip link set {PASTA_DEVICE_NAME} mtu {GUEST_MTU} up
                      ip addr add {GUEST_IP}/24 dev {PASTA_DEVICE_NAME} noprefixroute
                      ip route add {GUEST_GATEWAY} dev {PASTA_DEVICE_NAME} rto_min 100s
                      echo 0 > /proc/sys/net/ipv4/tcp_early_retrans"
