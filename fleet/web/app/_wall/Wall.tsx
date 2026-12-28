@@ -51,7 +51,7 @@ import { canDecodeH264, newClaimToken, WallClient } from "./wall-client.ts";
 import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
 import { FocusPanel } from "./FocusPanel.tsx";
 import { OwnGpu } from "./OwnGpu.tsx";
-import { HalfClockView, Overlays, WakeCard } from "./Overlays.tsx";
+import { Banners, HalfClockView, Overlays, WakeCard } from "./Overlays.tsx";
 import { PlayDrawer, VerifyBox, type DrawerPanel } from "./PlayDrawer.tsx";
 import { Reel } from "./Reel.tsx";
 import { Broadcast, type BroadcastZoom } from "./Broadcast.tsx";
@@ -959,6 +959,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             </div>
           ) : null}
           {view.sleep ? <WakeCard sleep={view.sleep} onWake={wake} /> : null}
+          <Banners view={view} />
           {view.race?.end ? (
             <p className="end-line" data-testid="end-card">
               {view.race.end}
