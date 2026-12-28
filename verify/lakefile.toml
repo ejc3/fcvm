@@ -1,5 +1,5 @@
 name = "WakeVerify"
-defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks"]
+defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks", "PoolVerify"]
 
 # A warning fails the build: `sorry` is a warning, and so is a `#guard_msgs` that Lean could
 # only partly check.
@@ -48,3 +48,8 @@ globs = ["ResumeVerify.*"]
 [[lean_exe]]
 name = "resume-breaks"
 root = "ResumeSearch"
+
+# The `fcvm netpool serve` pool's bookkeeping (namespace `Pool`).
+[[lean_lib]]
+name = "PoolVerify"
+globs = ["PoolVerify.*"]
