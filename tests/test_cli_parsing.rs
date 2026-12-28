@@ -625,3 +625,17 @@ fn no_printed_error_shows_a_urls_query() {
         assert!(!said.contains("TOKEN"), "{args:?}: {said}");
     }
 }
+
+/// Help whose text holds a URL query (`fleet --help` names `?mode=starts`) is no refusal: it goes
+/// to stdout.
+#[test]
+fn help_that_names_a_url_query_goes_to_stdout() {
+    let fcvm_path = common::find_fcvm_binary().expect("fcvm binary");
+    let output = Command::new(&fcvm_path)
+        .args(["fleet", "--help"])
+        .output()
+        .expect("run fcvm");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("starts-demo"), "stdout: {stdout:?}");
+}

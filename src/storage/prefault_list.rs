@@ -80,6 +80,7 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
         these.map(|entry| entry.len).sum()
     };
     let (read, written): (u64, u64) = (bytes(false), bytes(true));
+    let _lock = lock(dir)?;
     install(dir, memory.len(), written, &entries, |new, list| {
         std::fs::rename(new, list)
     })?;
@@ -94,6 +95,7 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
 /// `memory` bytes of memory, that a VM wrote. For a snapshot without a list: one that is there, as
 /// [`record`] makes, stays.
 pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    let _lock = lock(dir)?;
     install(
         dir,
         memory,
@@ -109,6 +111,7 @@ pub fn install_written(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<
 /// [`install_written`] of a set that came with the snapshot or that its create gave it. Such a set
 /// lists more pages than a VM of the snapshot writes, so [`replace_provisional`] can replace it.
 pub fn install_provisional(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
+    let _lock = lock(dir)?;
     install(
         dir,
         memory,
@@ -123,30 +126,36 @@ pub fn install_provisional(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Res
 }
 
 /// Put a list of `pages`, which a VM of the snapshot wrote, in place of the one that
-/// [`install_provisional`] made. Any other list stays, also one that [`record`] puts there
-/// meanwhile.
+/// [`install_provisional`] made. Any other list stays. The new list is renamed over the old one,
+/// so a VM that starts meanwhile finds one of the two.
 pub fn replace_provisional(dir: &Path, memory: u64, pages: &[(u64, u64)]) -> Result<()> {
-    let list = dir.join(FILE);
+    let _lock = lock(dir)?;
     let kept = dir.join(PROVISIONAL);
     let Ok(provisional) = std::fs::read(&kept) else {
         return Ok(());
     };
-    let is_it = |path: &Path| std::fs::read(path).is_ok_and(|bytes| bytes == provisional);
-    if !is_it(&list) {
+    if !std::fs::read(dir.join(FILE)).is_ok_and(|bytes| bytes == provisional) {
         return Ok(());
     }
-    let old = dir.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::rename(&list, &old).with_context(|| format!("moving {}", list.display()))?;
-    let replaced = if is_it(&old) {
-        install_written(dir, memory, pages)
-    } else {
-        Ok(())
-    };
-    // What was taken goes back unless a list is there: the new one, or one recorded meanwhile.
-    link_unless_there(&old, &list).with_context(|| format!("restoring {}", list.display()))?;
-    std::fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
-    replaced?;
+    install(
+        dir,
+        memory,
+        written_bytes(pages),
+        &written_entries(pages),
+        |new, list| std::fs::rename(new, list),
+    )?;
     std::fs::remove_file(&kept).with_context(|| format!("removing {}", kept.display()))
+}
+
+/// Held by whoever writes the list. Holds and `prefault-list` share the snapshot's lock, so
+/// without this one a list could be installed between a look at the old one and its replacement.
+fn lock(dir: &Path) -> Result<File> {
+    let path = dir.join(format!("{FILE}.lock"));
+    let file = crate::utils::open_shared_lock_file(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
 }
 
 fn link_unless_there(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -296,6 +305,44 @@ mod tests {
         // SAFETY: nothing else changes the file.
         let memory = unsafe { memmap2::MmapOptions::new().map_copy(&base) };
         (dir, memory.unwrap())
+    }
+
+    /// A VM that starts while a hold replaces the list finds one, and no other writer finds the
+    /// list gone: it is never moved away or removed.
+    #[test]
+    fn a_provisional_list_is_replaced_without_being_taken_away() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, _) = a_vm();
+        install_provisional(dir.path(), 64 * P, &[(0, P)]).unwrap();
+        let path = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        // SAFETY: takes no pointers, and nothing else owns the descriptor it returns.
+        let watch = unsafe {
+            OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC))
+        };
+        let taken = libc::IN_MOVED_FROM | libc::IN_DELETE;
+        // SAFETY: `path` is a C string that outlives the call.
+        let added = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), taken) };
+        assert!(added >= 0, "{}", std::io::Error::last_os_error());
+
+        replace_provisional(dir.path(), 64 * P, &[(P, P)]).unwrap();
+
+        assert_eq!(pages(&dir.path().join(FILE)).unwrap(), [(P, P)]);
+        let mut events = [0u8; 4096];
+        // SAFETY: reads no more than the buffer takes.
+        let got =
+            unsafe { libc::read(watch.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
+        // Each event is 16 bytes, the last 4 of them the length of the name that follows.
+        let mut rest = &events[..got.max(0) as usize];
+        let mut names = Vec::new();
+        while rest.len() >= 16 {
+            let len = u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
+            let name = rest[16..16 + len].split(|&b| b == 0).next().unwrap();
+            names.push(String::from_utf8_lossy(name).into_owned());
+            rest = &rest[16 + len..];
+        }
+        assert!(!names.is_empty(), "the watch saw nothing");
+        assert!(!names.iter().any(|name| name == FILE), "{names:?}");
     }
 
     /// `snapshot prefault-list` can install a recording after a hold looked for one.

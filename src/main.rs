@@ -101,6 +101,10 @@ fn main() -> Result<()> {
 
     // Parsed before the runtime exists, because the command decides the runtime's size.
     let cli = cli::Cli::try_parse().unwrap_or_else(|error| {
+        // Help and the version go to stdout as they are: they repeat no argument.
+        if !error.use_stderr() {
+            error.exit();
+        }
         // The parser repeats an argument that it refuses, which may be a URL.
         let said = error.render().to_string();
         match without_queries(&said) {
