@@ -186,7 +186,7 @@ async fn test_a_vm_starts_from_a_store() -> Result<()> {
         anyhow::bail!("{error:#}: {}", std::fs::read_to_string(&log)?);
     }
     // A VM may read all of ext4's own blocks whenever it likes, and not wait for what is held.
-    let metadata = ["echo 1 > /proc/sys/vm/drop_caches && dumpe2fs /dev/vda 2>&1 | tail -n 1"];
+    let metadata = ["echo 1 > /proc/sys/vm/drop_caches && /usr/sbin/dumpe2fs /dev/vda > /dev/null"];
     let read = common::exec_in_vm(pid, &metadata);
     let read = tokio::time::timeout(Duration::from_secs(30), read).await;
     read.context("the VM waits for the chunk that is held")??;
