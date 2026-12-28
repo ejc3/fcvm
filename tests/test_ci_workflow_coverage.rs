@@ -3850,15 +3850,32 @@ fn ci_apt_get_waits_less_for_a_lock_on_a_hosted_runner() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PATH whose `timeout` runs the command with `LIMITED` set and ends nothing itself, so a fake
+/// apt-get knows that it has a limit and plays the end of it.
+fn path_with_a_fake_timeout(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("timeout");
+    std::fs::write(
+        &fake,
+        "#!/bin/bash\n[[ $1 == --kill-after=* && $2 =~ ^[0-9]+$ ]] || exit 125\nshift 2\n\
+         LIMITED=1 exec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
 /// `scripts/ci-apt-get.sh` moves the job to the primary Ubuntu archive when a fetch is too slow,
 /// not only when it is refused, and never kills an install after its unpack began.
 ///
 /// On 2026-12-22 two hosted jobs spent their 20 minutes in the downloads of an `apt-get install`
 /// from azure.archive.ubuntu.com at about 50 kB/s. The fake apt-get plays one outcome per call:
-/// `slow` prints a `Get:` line and then never ends (the script's limit, a fraction of a second
-/// here, ends it), `hang` does the same without a `Get:` line, anything else exits 0. No test
-/// reads the clock: a call that is not killed fails the test because the fake would sleep for
-/// a minute, and the limits are the script's own inputs.
+/// `slow` prints a `Get:` line and ends as `timeout` ends a command at its limit, `hang` does the
+/// same without a `Get:` line, anything else exits 0. A `slow` or `hang` call that the script
+/// gave no limit sleeps for a minute instead (`path_with_a_fake_timeout`). No limit runs on
+/// the clock here: one of 0.3 s also killed healthy calls on a busy host.
 #[test]
 fn ci_apt_get_moves_to_the_primary_archive_when_a_fetch_is_too_slow() {
     use std::os::unix::fs::PermissionsExt;
@@ -3877,8 +3894,11 @@ step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
 case "$step" in
   slow)
     echo 'Get:9 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libcodec2-1.2 amd64 1.2.0-2build1 [8998 kB]'
+    [ -z "${LIMITED:-}" ] || exit 124
     exec sleep 60 ;;
-  hang) exec sleep 60 ;;
+  hang)
+    [ -z "${LIMITED:-}" ] || { sleep 0.3; exit 124; }
+    exec sleep 60 ;;
   stop) exit 137 ;;
   *) exit 0 ;;
 esac
@@ -3925,8 +3945,7 @@ esac
             .env("APT_ETC", etc)
             .env("APT_LOCK_WAIT", lock_wait)
             .env("APT_ARCH", "amd64")
-            .env("APT_UPDATE_LIMIT_S", "0.3")
-            .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+            .env("PATH", path_with_a_fake_timeout(&dir))
             .env("RUNNER_TEMP", &job)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_FETCH_RETRY_S", "0")
@@ -4094,7 +4113,7 @@ esac
         .env("SUDO", "")
         .env("APT_ETC", &etc)
         .env("APT_ARCH", "arm64")
-        .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+        .env("PATH", path_with_a_fake_timeout(&dir))
         .env("RUNNER_TEMP", &job)
         .env("APT_LOCK_RETRY_S", "0")
         .output()
@@ -5637,7 +5656,8 @@ step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
 case "$step" in
   slow)
     echo 'Get:9 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libcodec2-1.2 amd64 1.2.0-2build1 [8998 kB]'
-    exec sleep 5 ;;
+    [ -z "${LIMITED:-}" ] || exit 124
+    exec sleep 60 ;;
   *) exit 0 ;;
 esac
 "#,
@@ -5669,8 +5689,7 @@ fn run_follow_up(dir: &std::path::Path, plan: &[&str], args: &[&str]) -> Vec<Str
         .env("APT_ETC", dir.join("etc-apt"))
         .env("APT_LOCK_WAIT", "600")
         .env("APT_ARCH", "amd64")
-        .env("APT_UPDATE_LIMIT_S", "0.3")
-        .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+        .env("PATH", path_with_a_fake_timeout(dir))
         .env("RUNNER_TEMP", &job)
         .env("APT_LOCK_RETRY_S", "0")
         .env("APT_FETCH_RETRY_S", "0")
