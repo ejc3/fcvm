@@ -607,11 +607,17 @@ fn users_unchanged(crun_root: &std::path::Path, id: &str) -> bool {
 ///
 /// crun also writes that reason to stderr, the command's own, where it cannot be held back:
 /// so what is dropped is podman's `Error: crun: <reason>: OCI ...` line, which repeats it.
-/// Everything else podman and the command write is passed on.
+/// The filter works a line at a time, so it is applied only for the reasons crun gives when
+/// the program or directory is not usable, which podman cannot start either. For any other
+/// reason podman may start the command, and its stderr is left as it is.
 const DIRECT_EXEC_SCRIPT: &str = r#"log=$1 root=$2 process=$3 id=$4; shift 4
 crun --log "$log" --log-level error --root "$root" exec --process "$process" "$id"
 status=$?
 [ $status = 255 ] && [ -s "$log" ] || exit $status
+case $(cat "$log") in
+*'executable file `'*|*'exists but it is not'*|*'chdir to `'*|*'chdir `'*) ;;
+*) exec "$@" ;;
+esac
 exec 3>&1
 status=$({ { "$@" 2>&1 >&3 3>&- 4>&-; echo $? >&4; } |
     grep -a --line-buffered -v '^Error: crun: .*: OCI ' >&2 3>&- 4>&-; } 4>&1)
@@ -1064,43 +1070,58 @@ mod tests {
     #[test]
     fn the_reason_a_command_cannot_start_reaches_stderr_once() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("crun");
-        // $2 is the log.
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho 'no such thing' >&2\necho 'no such thing' > \"$2\"\nexit 255\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let direct = DirectExec {
-            crun_root: "/run/crun".into(),
-            id: "abab".to_string(),
-            process: dir.path().join("exec-0.json"),
-            log: dir.path().join("exec-0.log"),
-        };
-        let podman = [
-            "sh",
-            "-c",
-            "echo 'level=warning msg=kept' >&2; echo out; \
-             echo 'Error: crun: no such thing: OCI runtime error' >&2; exit 126",
-        ];
-        let argv = direct.argv(podman.map(str::to_string).to_vec());
-        let output = std::process::Command::new("/bin/sh")
-            .args(&argv[1..])
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-            .output()
+        let run = |reason: &str, podman: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("crun");
+            // $2 is the log.
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\necho '{reason}' >&2\necho '{reason}' > \"$2\"\nexit 255\n"),
+            )
             .unwrap();
-        assert_eq!(
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let direct = DirectExec {
+                crun_root: "/run/crun".into(),
+                id: "abab".to_string(),
+                process: dir.path().join("exec-0.json"),
+                log: dir.path().join("exec-0.log"),
+            };
+            let argv = direct.argv(["sh", "-c", podman].map(str::to_string).to_vec());
+            let output = std::process::Command::new("/bin/sh")
+                .args(&argv[1..])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
             (
                 output.status.code(),
                 String::from_utf8(output.stdout).unwrap(),
                 String::from_utf8(output.stderr).unwrap(),
-            ),
+            )
+        };
+        for reason in [
+            "executable file `x` not found in $PATH",
+            "the path `/etc/passwd` exists but it is not executable",
+            "chdir to `/nope`: No such file or directory",
+        ] {
+            let podman = "echo 'level=warning msg=kept' >&2; echo out; \
+                          echo 'Error: crun: repeated: OCI runtime error' >&2; exit 126";
+            assert_eq!(
+                run(reason, podman),
+                (
+                    Some(126),
+                    "out\n".to_string(),
+                    format!("{reason}\nlevel=warning msg=kept\n")
+                )
+            );
+        }
+        // Any other reason: podman may well start the command, so its stderr is its own,
+        // an unfinished line included.
+        assert_eq!(
+            run("cannot join the cgroup", "printf 'prompt> ' >&2; exit 0"),
             (
-                Some(126),
-                "out\n".to_string(),
-                "no such thing\nlevel=warning msg=kept\n".to_string()
+                Some(0),
+                String::new(),
+                "cannot join the cgroup\nprompt> ".to_string()
             )
         );
     }
