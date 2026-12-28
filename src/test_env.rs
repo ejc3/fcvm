@@ -79,7 +79,9 @@ mod tests {
         // before any thread exists, and another one deserves to be read before
         // it is added. The second takes `FCVM_EXIT_WITH_PARENT` out of the
         // environment, so an fcvm this one starts does not arm its own
-        // parent-death signal against the wrong parent and exit.
+        // parent-death signal against the wrong parent and exit. The third takes
+        // `FCVM_READY_NOTICE_ON_STDIN` out, so such a child does not take its own
+        // stdin for the pipe.
         let mut permitted = vec![
             (
                 "utils.rs",
@@ -88,6 +90,10 @@ mod tests {
             (
                 "utils.rs",
                 format!("std::env::{}_var(EXIT_WITH_PARENT_ENV);", "remove"),
+            ),
+            (
+                "ready_notice.rs",
+                format!("std::env::{}_var(NOTICE_ENV);", "remove"),
             ),
         ];
 
