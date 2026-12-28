@@ -386,6 +386,13 @@ curl -s -X POST localhost:8090/s/<id>/run/code -H 'Content-Type: application/jso
 curl -s -X DELETE localhost:8090/v1/sandboxes/<id> | jq .
 ```
 
+A sandbox's container idles until it is used. To have a program running in it instead, name its `command`, and a `health_check` URL that answers once it is ready. The first sandbox starts it and is saved as a snapshot; later ones are restored with it already running:
+
+```bash
+curl -s -X POST localhost:8090/v1/sandboxes -H 'Content-Type: application/json' \
+  -d '{"image":"nginx:alpine","command":"nginx -g \"daemon off;\"","health_check":"http://localhost/"}' | jq .
+```
+
 Runtimes: `python` (python:3.12-slim), `node` (node:22-slim), `ruby` (ruby:3.3-slim), `go` (golang:1.23-alpine), or any other image name, which is used as given.
 
 </details>

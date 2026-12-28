@@ -278,6 +278,56 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     Ok(())
 }
 
+/// A create can name the command its container runs and the health check that says it is
+/// ready. The first sandbox starts the command; the next is restored with it already
+/// running.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_restores_a_sandbox_with_its_command_already_running() -> Result<()> {
+    let (mut serve, base) = start_serve(&[], true).await?;
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
+    let request = serde_json::json!({
+        "image": common::TEST_IMAGE,
+        "command": "sh -c 'echo started >> /tmp/starts; exec nginx -g \"daemon off;\"'",
+        "healthCheck": "http://localhost/",
+    });
+
+    let first = create_with(&client, &base, request.clone()).await?;
+    destroy(&client, &base, &first).await?;
+    let second = create_with(&client, &base, request).await?;
+    let state = state_of(&second).await?;
+    assert_eq!(
+        state.config.process_type,
+        Some(ProcessType::Clone),
+        "the second sandbox was not restored: snapshot {:?}",
+        state.config.snapshot_name
+    );
+    let page = run_command(
+        &client,
+        &base,
+        &second,
+        "wget -q -O - http://127.0.0.1/ && cat /tmp/starts",
+    )
+    .await?;
+    assert!(page.contains("Welcome to nginx"), "{page}");
+    assert_eq!(page.matches("started").count(), 1, "{page}");
+    destroy(&client, &base, &second).await?;
+
+    let refused = client
+        .post(format!("{base}/v1/sandboxes"))
+        .json(&serde_json::json!({
+            "image": common::TEST_IMAGE, "health_check": "https://localhost/",
+        }))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), 400);
+
+    common::kill_process(serve.id().context("serve pid")?).await;
+    let _ = serve.wait().await;
+    Ok(())
+}
+
 /// With `--no-snapshot` a sandbox boots cold and takes nothing from the cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {

@@ -179,6 +179,13 @@ struct CreateSandboxRequest {
     timeout_ms: Option<u64>,
     env: Option<HashMap<String, String>>,
     labels: Option<HashMap<String, String>>,
+    /// What the container runs, in place of an idle loop. It is running, with what it has
+    /// loaded in memory, in the startup snapshot later sandboxes are restored from.
+    command: Option<String>,
+    /// The URL that says the command is ready, as `podman run --health-check` takes it. The
+    /// startup snapshot is taken once it answers.
+    #[serde(alias = "healthCheck")]
+    health_check: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -394,7 +401,11 @@ fn key_value_flags(map: HashMap<String, String>) -> Vec<String> {
         .collect()
 }
 
+/// What a sandbox runs when its request names no command: nothing, until it is used by exec.
+const IDLE_COMMAND: &str = "sh -c 'while :; do sleep 3600; done'";
+
 /// The `fcvm podman run` arguments for one sandbox.
+#[allow(clippy::too_many_arguments)]
 fn podman_run_args(
     name: &str,
     image: &str,
@@ -402,6 +413,8 @@ fn podman_run_args(
     mem_mib: u32,
     env: &[String],
     labels: &[String],
+    command: Option<&str>,
+    health_check: Option<&str>,
     no_snapshot: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -432,8 +445,12 @@ fn podman_run_args(
         args.push("--label".into());
         args.push(l.clone());
     }
-    args.push("--cmd".into());
-    args.push("sh -c 'while :; do sleep 3600; done'".into());
+    if let Some(url) = health_check {
+        args.push("--health-check".into());
+        args.push(url.into());
+    }
+    // One argument, so that a command that starts with a dash is not read as a flag.
+    args.push(format!("--cmd={}", command.unwrap_or(IDLE_COMMAND)));
     args.push(image.into());
     args
 }
@@ -498,6 +515,11 @@ async fn create_sandbox(
             );
         }
     }
+    if let Some(url) = &req.health_check {
+        if let Err(e) = crate::health::parse_health_check_url(url) {
+            return gateway_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        }
+    }
     let env = key_value_flags(env_map);
     let labels = key_value_flags(req.labels.unwrap_or_default());
     let args = podman_run_args(
@@ -507,6 +529,8 @@ async fn create_sandbox(
         req.memory_mib.unwrap_or(2048),
         &env,
         &labels,
+        req.command.as_deref(),
+        req.health_check.as_deref(),
         state.no_snapshot,
     );
 
@@ -1836,7 +1860,7 @@ mod tests {
     #[test]
     fn sandboxes_take_the_startup_snapshot() {
         use clap::Parser;
-        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], false);
+        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], None, None, false);
         let cli = crate::cli::Cli::try_parse_from(
             std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
         )
