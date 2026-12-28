@@ -495,9 +495,9 @@ fn run_with_nproc(
     (status, stderr)
 }
 
-/// A command the system refuses a worker thread exits with an error. Tokio panics there, and
-/// the process then waited for ever for the workers it had started, so `fcvm snapshot create`
-/// never came back to its caller.
+/// A command the system refuses a worker thread exits with an error that says so. Tokio's
+/// builder returns the system's bare error; before 1.55 it panicked and waited for ever for the
+/// workers it had started, so `fcvm snapshot create` never came back to its caller.
 #[test]
 fn a_command_that_cannot_start_its_threads_exits() {
     let (status, stderr) = run_with_nproc(
@@ -506,7 +506,7 @@ fn a_command_that_cannot_start_its_threads_exits() {
         4,
     );
     assert!(
-        stderr.contains("spawn worker thread"),
+        stderr.contains("(os error 11)"),
         "the limit was not reached: {stderr}"
     );
     let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
