@@ -490,6 +490,23 @@ mod tests {
             .stdin(Stdio::from(theirs))
             .stdout(Stdio::from(helper_fd().unwrap().try_clone().unwrap()))
             .kill_on_drop(true);
+        // Signal 32, which the C library keeps for itself, ignored too: only the system call
+        // can set it. SAFETY: a system call on a `struct sigaction` of SIG_IGN.
+        unsafe {
+            command.pre_exec(|| {
+                let ignore = [libc::SIG_IGN as u64, 0, 0, 0];
+                let set = libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    32i64,
+                    ignore.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    8usize,
+                );
+                (set == 0)
+                    .then_some(())
+                    .ok_or_else(std::io::Error::last_os_error)
+            });
+        }
         let child = command.spawn().unwrap();
         drop(command);
         assert_eq!(receive(&socket).await.unwrap(), [helper::READY]);

@@ -3368,18 +3368,41 @@ pub fn ready_sessions(log: &std::path::Path) -> (usize, usize) {
     )
 }
 
-/// Wait until more sessions have started to wait than commands have been given to one.
-/// Blocks the thread.
+/// Whether a session waits, by an fcvm log: since the agent last started, more have started to
+/// wait than commands were sent to one. A session is used up when its command is sent, whatever
+/// comes back, and a restarted agent has none of the sessions of the one before it.
+fn a_session_waits(text: &str) -> bool {
+    let since = text.rfind("[fc-agent] run_agent starting").unwrap_or(0);
+    let count = |needle: &str| text[since..].matches(needle).count();
+    count("[fc-agent] ready session: waiting for a command")
+        > count("[fc-agent] exec: sent a command to the ready session")
+}
+
+#[test]
+fn a_session_is_used_up_by_the_command_sent_to_it() {
+    const WAITS: &str = "[fc-agent] ready session: waiting for a command\n";
+    const SENT: &str = "[fc-agent] exec: sent a command to the ready session\n";
+    const AGENT: &str = "[fc-agent] run_agent starting\n";
+    assert!(!a_session_waits(AGENT));
+    assert!(a_session_waits(&[AGENT, WAITS].concat()));
+    // Nothing said that the command ran: the helper ended without an answer.
+    assert!(!a_session_waits(&[AGENT, WAITS, SENT].concat()));
+    assert!(a_session_waits(&[AGENT, WAITS, SENT, WAITS].concat()));
+    // The session of the agent before is not one of this agent's.
+    assert!(!a_session_waits(&[AGENT, WAITS, AGENT].concat()));
+}
+
+/// Wait until a session waits for a command. Blocks the thread.
 pub fn wait_for_ready_session(log: &std::path::Path) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let (waiting, taken) = ready_sessions(log);
-        if waiting > taken {
+        if a_session_waits(&std::fs::read_to_string(log).unwrap_or_default()) {
             return Ok(());
         }
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
-            "no ready session in 120 s ({waiting} waited, {taken} taken): {}",
+            "no ready session in 120 s ((waited, answered) = {:?}): {}",
+            ready_sessions(log),
             log.display()
         );
         std::thread::sleep(Duration::from_millis(10));

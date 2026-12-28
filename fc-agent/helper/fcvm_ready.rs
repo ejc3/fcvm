@@ -150,6 +150,10 @@ const FD_CLOEXEC: i32 = 1;
 const PR_SET_DUMPABLE: i32 = 4;
 const PR_SET_NAME: i32 = 15;
 const SIG_SETMASK: i32 = 2;
+#[cfg(target_arch = "x86_64")]
+const SYS_RT_SIGACTION: i64 = 13;
+#[cfg(target_arch = "aarch64")]
+const SYS_RT_SIGACTION: i64 = 134;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
 /// The same number on x86_64 and aarch64.
 const SYS_CLOSE_RANGE: i64 = 436;
@@ -170,7 +174,6 @@ mod sys {
         pub fn chdir(path: *const u8) -> i32;
         pub fn access(path: *const u8, mode: i32) -> i32;
         pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
-        pub fn signal(signal: i32, handler: usize) -> usize;
         pub fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
         pub fn syscall(number: i64, ...) -> i64;
     }
@@ -322,11 +325,20 @@ fn main() {
             fail(Step::Setup, errno());
         }
     }
-    // SAFETY: the default disposition is valid for every signal, and SIGKILL, SIGSTOP and
-    // the C library's own refuse it. The mask is a zeroed sigset_t.
+    // SAFETY: a zeroed `struct sigaction` of the kernel (at most 32 bytes on both
+    // architectures) is the default disposition, with an 8-byte mask. SIGKILL and SIGSTOP
+    // refuse it. The system call is used because the C library's function refuses the signals
+    // it keeps for itself, which can be inherited as ignored. The mask is a zeroed sigset_t.
     unsafe {
-        for signal in 1..=64 {
-            sys::signal(signal, 0);
+        let default = [0u64; 4];
+        for signal in 1..=64i64 {
+            sys::syscall(
+                SYS_RT_SIGACTION,
+                signal,
+                default.as_ptr(),
+                std::ptr::null_mut::<u64>(),
+                8usize,
+            );
         }
         sys::sigprocmask(SIG_SETMASK, &[0; 16], std::ptr::null_mut());
         if sys::syscall(SYS_CLOSE_RANGE, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
