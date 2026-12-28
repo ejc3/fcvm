@@ -315,12 +315,15 @@ pub fn this_process_is_fcvm() {
 /// running executable is the binary that wrote the state files the exec
 /// subcommand reads. Prefer it over install or build locations to avoid
 /// exec'ing a different (possibly stale) fcvm binary. `main` says that this
-/// process is fcvm ([`this_process_is_fcvm`]); the file may have any name.
+/// process is fcvm ([`this_process_is_fcvm`]). It is named by its link in /proc, which a child
+/// follows to the same file whatever that is called, also after an upgrade has replaced it.
 fn find_fcvm_binary() -> Option<std::path::PathBuf> {
-    if THIS_PROCESS_IS_FCVM.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Ok(exe) = std::env::current_exe() {
-            return Some(exe);
-        }
+    fcvm_binary(THIS_PROCESS_IS_FCVM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn fcvm_binary(this_process_is_fcvm: bool) -> Option<std::path::PathBuf> {
+    if this_process_is_fcvm {
+        return Some("/proc/self/exe".into());
     }
 
     // Fallbacks for callers that are not fcvm (test binaries):
@@ -1679,6 +1682,22 @@ fn build_netns_curl_args(
 
 #[cfg(test)]
 mod tests {
+
+    /// The path that `current_exe` gives has " (deleted)" at its end once an upgrade has
+    /// replaced the file, and an installed copy must not stand in for the running one.
+    #[test]
+    fn fcvm_runs_its_own_executable_by_its_link_in_proc() {
+        assert_eq!(
+            fcvm_binary(true).unwrap(),
+            std::path::Path::new("/proc/self/exe")
+        );
+        assert!(std::process::Command::new(fcvm_binary(true).unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
 
     /// A health-check exec dies with the thread that spawned it, without its
     /// handle being dropped, as when fcvm is SIGKILLed. The handle is leaked so
