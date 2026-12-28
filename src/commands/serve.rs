@@ -59,6 +59,8 @@ struct AppState {
     /// The name of the server's own namespace pool. Without one, a sandbox looks for the
     /// user's shared pool, as any clone does.
     pool: Option<String>,
+    /// The pool's namespaces are built for it too.
+    rootless_stack: crate::cli::RootlessStack,
 }
 
 type SharedState = Arc<AppState>;
@@ -446,6 +448,7 @@ fn podman_run_args(
 fn sandbox_command(
     fcvm_bin: &std::path::Path,
     pool: Option<&str>,
+    rootless_stack: crate::cli::RootlessStack,
     args: &[String],
     ready_notice: std::process::Stdio,
 ) -> tokio::process::Command {
@@ -460,6 +463,7 @@ fn sandbox_command(
             crate::utils::kill_with_parent(),
         )
         .env(crate::ready_notice::NOTICE_ENV, "1")
+        .env("FCVM_ROOTLESS_STACK", rootless_stack.name())
         .stdin(ready_notice)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
@@ -509,9 +513,15 @@ async fn create_sandbox(
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
     let started = crate::ready_notice::channel().and_then(|(notice, stdin)| {
-        let child = sandbox_command(&state.fcvm_bin, state.pool.as_deref(), &args, stdin)
-            .spawn()
-            .context("starting fcvm podman run")?;
+        let child = sandbox_command(
+            &state.fcvm_bin,
+            state.pool.as_deref(),
+            state.rootless_stack,
+            &args,
+            stdin,
+        )
+        .spawn()
+        .context("starting fcvm podman run")?;
         Ok((ChildGuard::new(child), notice))
     });
     let (mut child, notice) = match started {
@@ -1577,10 +1587,12 @@ impl NetworkPool {
         fcvm_bin: &std::path::Path,
         port: u16,
         size: crate::netpool::server::Size,
+        rootless_stack: crate::cli::RootlessStack,
     ) -> Result<Self> {
         let mut command = crate::netpool::command(fcvm_bin, size);
         command
             .args(["--stop-budget-secs", &POOL_STOP_SECS.to_string()])
+            .args(["--rootless-stack", rootless_stack.name()])
             .env(crate::netpool::proto::NAME_ENV, pool_name(port))
             .env(
                 crate::utils::EXIT_WITH_PARENT_ENV,
@@ -1625,7 +1637,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
     let env_no_snapshot = std::env::var_os("FCVM_NO_SNAPSHOT").is_some_and(|v| !v.is_empty());
     let mut pool = pool_size(&args, cpus, env_no_snapshot).and_then(|size| {
-        NetworkPool::start(&fcvm_bin, bound.port(), size)
+        NetworkPool::start(&fcvm_bin, bound.port(), size, args.rootless_stack)
             .inspect_err(|e| warn!(error = %format!("{e:#}"), "sandboxes build their own networks"))
             .ok()
     });
@@ -1636,6 +1648,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         no_snapshot: args.no_snapshot,
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
+        rootless_stack: args.rootless_stack,
     });
 
     // Spawn idle timeout reaper
@@ -1722,6 +1735,21 @@ mod tests {
         }
     }
 
+    /// A server's sandboxes run without pasta unless it is asked for; `podman run` keeps it.
+    #[test]
+    fn a_servers_sandboxes_use_the_tun_stack() {
+        use crate::cli::RootlessStack;
+        // Without the variable that sets it, which the environment of a test run may hold.
+        let stack = |extra: &[&str]| {
+            let serve = <ServeArgs as clap::Args>::augment_args(clap::Command::new("serve"))
+                .mut_arg("rootless_stack", |arg| arg.env(None::<&str>));
+            let matches = serve.get_matches_from([&["serve"], extra].concat());
+            *matches.get_one::<RootlessStack>("rootless_stack").unwrap()
+        };
+        assert_eq!(stack(&[]), RootlessStack::Tun);
+        assert_eq!(stack(&["--rootless-stack", "pasta"]), RootlessStack::Pasta);
+    }
+
     /// `--create-timeout` reaches the duration a create waits; without it the wait stays 120 s.
     #[test]
     fn create_timeout_flag_sets_the_ready_wait() {
@@ -1766,6 +1794,7 @@ mod tests {
         let command = sandbox_command(
             std::path::Path::new("/bin/true"),
             Some("s1"),
+            crate::cli::RootlessStack::Tun,
             &["podman".to_string()],
             std::process::Stdio::null(),
         );
@@ -1779,6 +1808,7 @@ mod tests {
             format!("{}:kill", std::process::id())
         );
         assert_eq!(env[crate::ready_notice::NOTICE_ENV], "1");
+        assert_eq!(env["FCVM_ROOTLESS_STACK"], "tun");
         assert_eq!(env[crate::netpool::proto::NAME_ENV], "s1");
     }
 

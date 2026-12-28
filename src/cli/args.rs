@@ -1621,6 +1621,11 @@ pub struct ServeArgs {
     /// since only a restored sandbox takes one.
     #[arg(long)]
     pub ready_networks: Option<usize>,
+
+    /// What carries the sandboxes' traffic out of their namespaces (`RootlessStack`): tun
+    /// (default), fcvm's own forwarder with no pasta process, or pasta.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -3244,6 +3249,16 @@ fn parse_reporting_block(value: &str) -> Result<u32, String> {
 /// Whether a guest can report free pages in blocks of `kib` KiB: one 4 KiB page up to 2 MiB.
 pub(crate) fn is_reporting_block_kib(kib: u32) -> bool {
     kib.is_power_of_two() && (4..=2048).contains(&kib)
+}
+
+impl RootlessStack {
+    /// What names it on the command line and in `FCVM_ROOTLESS_STACK`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RootlessStack::Pasta => "pasta",
+            RootlessStack::Tun => "tun",
+        }
+    }
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

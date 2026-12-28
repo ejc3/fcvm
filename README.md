@@ -337,7 +337,7 @@ L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results]
 ./fcvm serve --port 8090
 ```
 
-The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)).
+The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
 
 The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
 
@@ -599,7 +599,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `FCVM_CGROUP_JOIN` | unset | Existing cgroup, below the cgroup2 root, that a VM's fcvm joins instead of making one; not used with `--no-swap` |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix`: routed mode's prefix |
 | `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes |
-| `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack`: `pasta` or `tun` |
+| `FCVM_ROOTLESS_STACK` | `pasta`, and `tun` for `fcvm serve` | `--rootless-stack`: `pasta` or `tun` |
 | `FCVM_FIRECRACKER_BIN` | unset | A Firecracker for the setup VM and for a config that names none |
 | `FCVM_CLOUD_HYPERVISOR_BIN` | unset | Path to a `cloud-hypervisor` binary to run instead of the build `[cloud_hypervisor]` pins |
 | `FCVM_FIRECRACKER_LOG_LEVEL` | `Info` | Level of Firecracker's own per-VM `firecracker.log` |
