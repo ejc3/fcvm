@@ -30,7 +30,31 @@ def table(rs):
     return arms, pages
 
 
+def density(out):
+    f = pathlib.Path(out, "load", "rows.jsonl")
+    if f.exists():
+        rs = rows(f)
+        print(f"\n== load (a fresh browser for every page, N pages at a time)\n{'arm':22}{'N':>5}{'pages/s':>9}{'failed':>8}{'median ms':>11}{'p90':>8}{'peak GiB':>10}{'CPU':>6}{'replay cores':>14}{'loop':>6}")
+        for r in (r for r in rs if "loaded" in r):
+            parts = [p for p in rs if p.get("load_part") == r["loaded"] and p["n"] == r["n"]]
+            done = [d for p in parts for d in p["done"]]
+            ms = sorted(d["ms"] for d in done if "ms" in d)
+            print(f"{r['loaded']:22}{r['n']:5}{len(ms) / r['secs']:9.1f}{len(done) - len(ms):8}{st.median(ms) if ms else 0:11.0f}{ms[int(.9 * (len(ms) - 1))] if ms else 0:8.0f}{r['peak'] / 1024:10.1f}{r['cpu']:6.0%}{r['replay']:14.1f}{max(p['loop'] for p in parts):6.0%}")
+    for name in ("fill-huge", "fill"):
+        f = pathlib.Path(out, name, "rows.jsonl")
+        if f.exists():
+            rs = rows(f)
+            print(f"\n== {name} (browsers open at the same time, within the budget; opened and peak are before some were closed to fit)")
+            print(f"{'arm':22}{'open':>6}{'GiB':>8}{'MiB each':>10}{'shared MiB':>12}{'opened':>8}{'peak GiB':>10}{'all drew again':>16}{'retried':>9}{'median ms':>11}")
+            for r in (r for r in rs if "filled" in r):
+                last = [x for x in rs if x.get("fill") == r["filled"]][-1]
+                now, top = r["mib"] + r["huge"], r["peak"]["mib"] + r["peak"]["huge"]
+                again = sum(x.get("retried") == r["filled"] for x in rs)
+                print(f"{r['filled']:22}{r['n']:6}{now / 1024:8.1f}{(now - last['shared']) / r['n']:10.0f}{last['shared']:12.0f}{r['all']:8}{top / 1024:10.1f}{str(r['drew']) + ' of ' + str(r['all']):>16}{again:9}{r.get('ms') or 0:11.0f}" + (f"  stopped: {last['failed']}" if last.get("failed") else ""))
+
+
 def main(out):
+    density(out)
     for name in ("tune", "sites", "blood"):
         f = pathlib.Path(out, name, "rows.jsonl")
         if not f.exists():

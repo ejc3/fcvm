@@ -7,6 +7,7 @@
 #   run.sh tune OUT     short runs over fcvm's settings, to choose TUNED
 #   run.sh run OUT      the measured runs, both page sets
 #   run.sh memory OUT   memory of each browser and of each added clone
+#   run.sh density OUT  how many pages a second, then how many open browsers in FILL GiB (start with SLOTS=1400 REPLAYS=32)
 #   run.sh report OUT   tables from the records
 #   run.sh stop         ends what start started
 #
@@ -54,13 +55,13 @@ setup() {
     log "setup done"
 }
 
-replay() { # guests resolve every name to 10.0.2.2, the host arms to 127.0.0.1; eight processes share the ports
-    local c=(sudo setsid python3 "$ROOT/bench/chromium/corpus_serve.py" --root "$ROOT/bench/chromium/corpus-live" --http-addr 127.0.0.1 --http11 --reuse-port --tls-cert-dir "$WORK/certs") i
+replay() { # guests resolve every name to 10.0.2.2, the host arms to 127.0.0.1. The two name servers serve no pages; eight processes share those
+    local c=(sudo setsid python3 "$ROOT/bench/chromium/corpus_serve.py" --root "$ROOT/bench/chromium/corpus-live" --http11 --reuse-port --tls-cert-dir "$WORK/certs") i
     mkdir -p "$WORK/log"
-    "${c[@]}" --dns-addr 127.0.0.1 --answer-ip 10.0.2.2 > "$WORK/log/replay-0.log" 2>&1 < /dev/null 9>&- &
+    "${c[@]}" --http-addr 127.0.0.3 --dns-addr 127.0.0.1 --answer-ip 10.0.2.2 > "$WORK/log/replay-0.log" 2>&1 < /dev/null 9>&- &
     for i in $(seq 200); do sudo test -s "$WORK/certs/ca.pem" && break; sleep .1; done
-    "${c[@]}" --dns-addr 127.0.0.2 --answer-ip 127.0.0.1 > "$WORK/log/replay-1.log" 2>&1 < /dev/null 9>&- &
-    for i in 2 3 4 5 6 7; do "${c[@]}" --dns-addr 127.0.0.2 --dns-port 0 > "$WORK/log/replay-$i.log" 2>&1 < /dev/null 9>&- & done
+    "${c[@]}" --http-addr 127.0.0.3 --dns-addr 127.0.0.2 --answer-ip 127.0.0.1 > "$WORK/log/replay-1.log" 2>&1 < /dev/null 9>&- &
+    for i in $(seq 2 $((${REPLAYS:-8} + 1))); do "${c[@]}" --http-addr 127.0.0.1 --dns-addr 127.0.0.2 --dns-port 0 > "$WORK/log/replay-$i.log" 2>&1 < /dev/null 9>&- & done
     sudo install -m 644 "$WORK/certs/ca.pem" "$WORK/ca.crt"
     for i in $(seq 200); do
         [ "$(curl -s --noproxy '*' --cacert "$WORK/ca.crt" --resolve example.com:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://example.com/)" = 200 ] && return; sleep .1
@@ -123,9 +124,12 @@ harness() { # ARMS-LINES SUITE OUT [more]: with the replay's resolver, in a moun
 }
 quiet() { local i; for i in $(seq 60); do awk '{exit !($1 < 1)}' /proc/loadavg && return; sleep 5; done; echo "BLOCKED: this machine is busy ($(cat /proc/loadavg))" >&2; exit 3; }
 
+# Set the 2 MiB pages aside. The kernel gives fewer without an error when memory is in pieces, and clones that run out of them stall.
+pool() { sudo sysctl -qw vm.drop_caches=3 vm.compact_memory=1 "vm.nr_hugepages=$1"
+    [ "$(cat /proc/sys/vm/nr_hugepages)" = "$1" ] || { echo "BLOCKED: the kernel gave $(cat /proc/sys/vm/nr_hugepages) of $1 2 MiB pages" >&2; exit 3; }; }
+
 start() {
-    stop; mkdir -p "$WORK/log"; sudo sysctl -qw "vm.nr_hugepages=$POOL_PAGES"
-    [ "$(cat /proc/sys/vm/nr_hugepages)" = "$POOL_PAGES" ] || { echo "BLOCKED: the kernel gave $(cat /proc/sys/vm/nr_hugepages) of $POOL_PAGES 2 MiB pages" >&2; exit 3; }
+    stop; mkdir -p "$WORK/log"; pool "$POOL_PAGES"
     replay; images; rm -f "$WORK"/bb-*.json
     # Namespaces built ahead of time. A clone on the TUN stack takes one; one on pasta builds its own.
     setsid "$FCVM" netpool serve --slots "${SLOTS:-24}" --rootless-stack tun > "$WORK/log/netpool.log" 2>&1 < /dev/null 9>&- & echo "$!" >> "$WORK/serves"
@@ -147,6 +151,17 @@ memory() { local t e n; read -r -a t <<< "$TUNED"
     for e in shell blood; do n="${e/shell/chromium}"; arm "$n-fcvm" "$e" "${t[@]}" sites >> "$WORK/arms.tmp"; arm "$n-fcvm-4k-shared" "$e" "${t[0]}" 4k minor "${t[3]}" mem4k >> "$WORK/arms.tmp"
         arm "$n-fcvm-4k-held" "$e" "${t[0]}" 4k held "${t[3]}" - >> "$WORK/arms.tmp"; done
     harness "$(cat "$WORK/arms.tmp")" sites "$1/memory" --memory; unserve; rm -f "$WORK/arms.tmp"; }
+density() { local e o="$1" x; read -r -a x <<< "$TUNED"; ulimit -n "$(ulimit -Hn)"
+    hosts='{"name":"blood-host","kind":"blood-cold"}
+{"name":"chromium-host","kind":"shell-cold"}'
+    printf '%s\n' "$hosts" > "$WORK/arms.tmp"; arm chromium-fcvm shell "${x[@]}" load >> "$WORK/arms.tmp"
+    for e in shell blood; do arm "${e/shell/chromium}-fcvm-held" "$e" "${x[0]}" 4k held "${x[3]}" - >> "$WORK/arms.tmp"; done
+    pool "$POOL_PAGES"; quiet; harness "$(cat "$WORK/arms.tmp")" sites "$o/load" --load "${LOAD:-1,16,48,96,144}" --secs "${SECS:-15}"; unserve
+    # The 2 MiB pages are set aside, so each kind of memory is filled with the other given back.
+    arm chromium-fcvm shell "${x[@]}" load > "$WORK/arms.tmp"; pool $((${FILL:-128} * 576))
+    harness "$(cat "$WORK/arms.tmp")" sites "$o/fill-huge" --fill "${FILL:-128}"; unserve; sudo sysctl -qw vm.nr_hugepages=0
+    printf '%s\n' "$hosts" > "$WORK/arms.tmp"; for e in shell blood; do arm "${e/shell/chromium}-fcvm-held" "$e" "${x[0]}" 4k held "${x[3]}" - >> "$WORK/arms.tmp"; done
+    harness "$(cat "$WORK/arms.tmp")" sites "$o/fill" --fill "${FILL:-128}"; unserve; rm -f "$WORK/arms.tmp"; }
 stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(snapshot|netpool)$' "/proc/$p/cmdline" 2>/dev/null && kill -TERM "$p" && while [ -e "/proc/$p" ]; do sleep .1; done; done < "$WORK/serves" || true
     rm -f "$WORK/serves"; sudo pkill -f "corpus_serv[e].py .*$WORK/certs" || true
     while pgrep -f "corpus_serv[e].py .*$WORK/certs" >/dev/null; do sleep .1; done   # its ports are the next start's
@@ -156,8 +171,8 @@ stop() { local p; [ ! -f "$WORK/serves" ] || while read -r p; do grep -qzE '^(sn
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 for t in jq podman sudo curl git python3 flock; do command -v "$t" >/dev/null || { echo "BLOCKED: '$t' missing" >&2; exit 2; }; done
 # One of these at a time: they share the servers, the snapshots and the files under $WORK. The servers do not hold the lock.
-case "$cmd" in setup|start|tune|run|memory|all) mkdir -p "$WORK"; exec 9> "$WORK/lock"; flock -n 9 || { echo "BLOCKED: another run.sh is using $WORK" >&2; exit 3; };; esac
-case "$cmd" in setup|start|stop) "$cmd";; tune|memory) "$cmd" "$(realpath -m "${1:?OUT}")";; run) measure "$(realpath -m "${1:?OUT}")";;
+case "$cmd" in setup|start|tune|run|memory|density|all) mkdir -p "$WORK"; exec 9> "$WORK/lock"; flock -n 9 || { echo "BLOCKED: another run.sh is using $WORK" >&2; exit 3; };; esac
+case "$cmd" in setup|start|stop) "$cmd";; tune|memory|density) "$cmd" "$(realpath -m "${1:?OUT}")";; run) measure "$(realpath -m "${1:?OUT}")";;
     report) python3 -I "$HERE/report.py" "${1:?OUT}";;
     all) o="$(realpath -m "${1:?OUT}")"; trap stop EXIT; setup; start; tune "$o"; measure "$o"; memory "$o"; python3 -I "$HERE/report.py" "$o" | tee "$o/report.txt";;
     *) sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2;; esac

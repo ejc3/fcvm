@@ -1,10 +1,13 @@
 // Time from starting a fresh browser to holding its screenshot (a complete PNG), one page at a
 // time, the arms interleaved. See README.md; run.sh writes the arms file and calls this.
 //   node bench.mjs --suite blood|sites --arms FILE --out DIR --reps N [--memory] [--pictures]
+//   node bench.mjs ... --fill GIB      open browsers, each on a page, until they hold GIB of memory
+//   node bench.mjs ... --load 16,48    that many pages at a time, a fresh browser for each
 import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import { parseArgs } from 'node:util';
 
 const { values: opt } = parseArgs({ options: { suite: { type: 'string' }, arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
-  warm: { type: 'string', default: '2' }, pictures: { type: 'boolean' }, memory: { type: 'boolean' } } });
+  warm: { type: 'string', default: '2' }, pictures: { type: 'boolean' }, memory: { type: 'boolean' },
+  fill: { type: 'string' }, load: { type: 'string' }, secs: { type: 'string', default: '15' }, part: { type: 'string' } } });
 const cfg = JSON.parse(fs.readFileSync(opt.arms)), ARMS = cfg.arms, OUT = opt.out, REPO = cfg.repo;
 const pool = () => JSON.parse(execFileSync(cfg.fcvm, ['netpool', 'stats'])), before = pool(); let tuns = 0;
 const { visual } = await import(REPO + '/tests/lab/score.mjs'), { flags, pngOK } = await import(REPO + '/bench/browsers.mjs');
@@ -67,7 +70,9 @@ async function blood(p, url, port) {
   return { png: Buffer.from(await r.arrayBuffer()), ready };
 }
 
-let port = cfg.first_port; const ports = () => { port = port >= cfg.first_port + 5000 ? cfg.first_port : port + 1; return port; };
+// Under --load, PARTS processes drive the browsers, each with ports of its own.
+const PARTS = 6, [part, share, until] = (opt.part || '0,0,0').split(',').map(Number), span = opt.load ? 800 : 5000, low = cfg.first_port + (opt.load ? part * (span + 1) : 0);
+let port = low; const ports = () => { port = port >= low + span ? low : port + 1; return port; };
 const targets = new Map();
 function clone(a) { if (a.stack === 'tun') tuns++; const pt = ports(), t0 = now(), log = fs.openSync(OUT + '/vm.log', 'a');
   const proc = spawn(cfg.fcvm, ['snapshot', 'run', ...(a.base ? ['--snapshot', a.tag, '--memory-base', a.base] : ['--pid', String(a.serve)]), '--name', `bb-${process.pid}-${pt}`, '--rootless-stack', a.stack, '--publish', `127.0.0.1:${pt}:9222`], { stdio: ['ignore', log, log], env });
@@ -113,7 +118,10 @@ const size = (p) => ['--width', String(p.width), '--height', String(p.height), '
 const bloodArgs = (p, wait) => [cfg.blood, 'screenshot', ...size(p), '--timeout', '60000', ...(wait ? ['--wait-until', wait] : []), '-o', '$OUT', p.host];
 const shellArgs = [cfg.shell, ...flags, '--ignore-certificate-errors'], time = opt.memory ? ['/usr/bin/time', '-f', 'RSS %M'] : [];
 const run = (a, p) => a.kind === 'vm' ? vm(a, p) : a.kind === 'kitesurf' ? kitesurf(a, p) : a.kind === 'blood-cold' ? command([...time, ...bloodArgs(p, 'load')], p)
-  : command([...time, ...shellArgs, '--incognito', `--user-data-dir=${tmp}/prof`, `--window-size=${p.width},${p.height}`, '--screenshot=$OUT', p.host], p);
+  : shot(p, opt.load ? `${tmp}/prof/${ports()}` : tmp + '/prof');
+async function shot(p, prof) {
+  try { return await command([...time, ...shellArgs, '--incognito', `--user-data-dir=${prof}`, `--window-size=${p.width},${p.height}`, '--screenshot=$OUT', p.host], p); }
+  finally { if (opt.load) fs.rmSync(prof, { recursive: true, force: true }); } }
 async function reference(p) { const pt = ports(), proc = spawn(cfg.shell, [...shellArgs.slice(1), `--user-data-dir=${tmp}/ref`, `--remote-debugging-port=${pt}`, 'about:blank'], { stdio: 'ignore', env }), exit = once(proc, 'exit');
   try { return (await chromium(p, p.host, pt, await first(() => target(pt), () => {}))).png; } finally { proc.kill('SIGKILL'); await exit; } }
 
@@ -121,10 +129,70 @@ async function reference(p) { const pt = ports(), proc = spawn(cfg.shell, [...sh
 function host() { const m = Object.fromEntries(fs.readFileSync('/proc/meminfo', 'utf8').split('\n').filter(Boolean).map((l) => { const [k, v] = l.split(':'); return [k, parseInt(v)]; }));
   return { mib: (m.MemTotal - m.MemAvailable) / 1024, huge: (m.HugePages_Total - m.HugePages_Free) * 2, reserved: m.HugePages_Rsvd * 2 }; }
 
+// Memory before an arm starts: sampled until what the last arm held has come back.
+async function settled() { let last = host(); for (let same = 0, i = 0; same < 4; i++) { if (i > 120) throw Error('the memory of the last arm does not settle'); await sleep(1000); const h = host();
+  same = Math.abs(h.mib - last.mib) < 64 && h.huge === last.huge ? same + 1 : 0; last = h; } return last; }
+// --fill: a browser that stays open on its page. A Blood Browser service draws a page and drops it; Chromium keeps it.
+function open(a) { if (a.kind === 'vm') return clone(a);
+  const pt = ports(), t0 = now(), argv = a.kind === 'blood-cold' ? [cfg.blood, 'serve', '--port', String(pt), '--workers', '1']
+    : [...shellArgs, `--user-data-dir=${tmp}/prof/${pt}`, `--remote-debugging-port=${pt}`, 'about:blank'];
+  const proc = spawn(argv[0], argv.slice(1), { stdio: 'ignore', env }); return { proc, pt, t0, exit: once(proc, 'exit') }; }
+async function redraw(a, p, c) { if (a.kind === 'vm') return draw(a, p, c.pt); if (a.kind === 'blood-cold') return blood(p, p.host, c.pt);
+  c.id ||= await first(() => target(c.pt), () => {}); return chromium(p, p.host, c.pt, c.id); }
+async function each(n, width, f) { let i = 0; await Promise.all(Array.from({ length: width }, async () => { while (i < n) await f(i++); })); }
+// One page of --fill. A page that fails is recorded and drawn once more; a second failure ends the filling.
+async function again(a, p, c) { const t = now(); try { return await redraw(a, p, c); } catch (e) { row({ retried: a.name, page: p.id, ms: now() - t, error: String(e.cause?.message || e.message).slice(0, 200) }); await sleep(1000); return redraw(a, p, c); } }
+async function fill(a) {
+  const shared = a.base ? fs.statSync(a.base).blocks / 2048 : 0, base = await settled(), opened = [], budget = +opt.fill * 1024, total = os.totalmem() / 2 ** 20; let failed = '';
+  const used = () => { const h = host(); return { mib: h.mib - base.mib + shared, huge: h.huge - base.huge }; };
+  try {
+    for (let u = used(); u.mib + u.huge < budget && !failed;) {
+      // by the last sample's memory per browser, do not go past the budget
+      const per = opened.length ? (u.mib + u.huge) / opened.length : 1024, more = Math.min(opened.length ? 64 : 16, Math.max(1, Math.floor((budget - u.mib - u.huge) / per))), at = opened.length;
+      // five pages each: a browser holds more after its second page than after its first
+      await each(more, 16, async (i) => { const c = open(a); opened.push(c); try { for (const k of [0, 3, 6, 9, 12]) await again(a, pages[(at + i + k) % pages.length], c); } catch (e) { failed ||= e.message; } });
+      if (failed && at === 0) throw Error(`${a.name} does not draw: ${failed}`);
+      await sleep(2000); u = used(); row({ fill: a.name, n: opened.length, shared, ...u, failed: failed || undefined });
+    }
+    const ms = [], bad = []; // every one of them draws another page, 16 at a time
+    await each(opened.length, 16, async (i) => { const t = now(); try { if (host().mib > total - 6144) throw Error('the machine is out of memory'); const p = pages[(i + 8) % pages.length], x = await again(a, p, opened[i]); if (!pngOK(x.png, p)) throw Error('not a complete picture'); ms.push(now() - t); } catch (e) { bad.push(e.message); } });
+    const all = opened.length, peak = used(); let u = peak; // then close some until the rest are within the budget
+    while (u.mib + u.huge > budget && opened.length > 1) {
+      const out = opened.splice(-Math.min(opened.length - 1, Math.ceil((u.mib + u.huge - budget) / ((u.mib + u.huge) / opened.length))));
+      await Promise.all(out.map((c) => { c.proc.kill('SIGTERM'); return c.exit; })); await sleep(3000); u = used();
+    }
+    row({ filled: a.name, n: opened.length, all, peak, drew: ms.length, bad: bad.slice(0, 3), ms: ms.sort((x, y) => x - y)[ms.length >> 1], ...u });
+  } finally { await Promise.all(opened.map((c) => { c.proc.kill('SIGTERM'); return c.exit; })); fs.rmSync(tmp + '/prof', { recursive: true, force: true }); }
+}
+// CPU time in jiffies: all that the machine was busy, and the replay servers' part of it.
+function cpu() { const f = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].split(/\s+/).slice(1).map(Number); let replay = 0;
+  for (const d of fs.readdirSync('/proc')) if (+d) try { if (fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').includes('corpus_serve.py')) { const t = fs.readFileSync(`/proc/${d}/stat`, 'utf8').split(') ')[1].split(' '); replay += +t[11] + +t[12]; } } catch { /* gone */ }
+  return { busy: f[0] + f[1] + f[2] + f[5] + f[6], total: f.slice(0, 8).reduce((x, y) => x + y), replay }; }
+async function load(a, n) {
+  const base = await settled(), start = Date.now() + 5000, end = start + +opt.secs * 1000; let peak = 0;
+  const watch = setInterval(() => { const h = host(); peak = Math.max(peak, h.mib - base.mib + h.huge - base.huge); }, 250), i = ARMS.indexOf(a);
+  const parts = Array.from({ length: PARTS }, (_, k) => spawn(process.execPath, [...process.argv.slice(1), '--part', [k, Math.floor(n / PARTS) + (k < n % PARTS), end].join(',')], { env: { ...process.env, ARM: String(i), LEVEL: String(n), FROM: String(start) }, stdio: 'inherit' }));
+  const exits = parts.map((c) => once(c, 'exit')); await sleep(start - Date.now()); const c0 = cpu(); await sleep(end - Date.now()); const c1 = cpu();
+  for (const [code] of await Promise.all(exits)) if (code) throw Error(`a part of ${a.name} at ${n} ended with ${code}`);
+  clearInterval(watch); row({ loaded: a.name, n, secs: +opt.secs, peak, cpu: (c1.busy - c0.busy) / (c1.total - c0.total), replay: (c1.replay - c0.replay) / 100 / +opt.secs }); await sleep(3000);
+}
+if (opt.part) { // a part of load(): `share` pages at a time until the end; counts the pages finished in the window
+  const a = ARMS[+process.env.ARM], from = +process.env.FROM, done = []; let busy = performance.eventLoopUtilization(), j = part * 5;
+  await Promise.all(Array.from({ length: share }, async () => { while (Date.now() < until) { const p = pages[j++ % pages.length]; let o;
+    try { const x = await run(a, p); if (!pngOK(x.png, p)) throw Error('not a complete picture'); o = { ms: x.ms }; } catch (e) { o = { error: String(e.message).slice(0, 200) }; }
+    const t = Date.now(); if (t >= from && t < until) done.push(o); } }));
+  row({ part, load_part: a.name, n: +process.env.LEVEL, tuns, loop: performance.eventLoopUtilization(busy).utilization, done });
+  fs.rmSync(tmp, { recursive: true, force: true }); process.exit(0);
+}
 row({ meta: 1, suite: opt.suite, date: new Date().toISOString(), kernel: os.release(), cpus: os.cpus().length, pages: pages.length, arms: ARMS, load: os.loadavg() });
 for (const a of ARMS) if (a.kind === 'kitesurf') await engine(a);
 for (const a of ARMS) if (a.base) await list(a);
-if (opt.memory) {
+if (opt.fill) for (const a of ARMS) await fill(a);
+else if (opt.load) {
+  for (let w = 0; w < +opt.warm; w++) for (const p of pages) for (const a of ARMS) await run(a, p).catch(() => {});
+  for (const n of opt.load.split(',')) for (const a of ARMS) await load(a, +n);
+  tuns += fs.readFileSync(OUT + '/rows.jsonl', 'utf8').trim().split('\n').map((l) => JSON.parse(l).load_part ? JSON.parse(l).tuns : 0).reduce((x, y) => x + y);
+} else if (opt.memory) {
   for (const a of ARMS.filter((x) => x.kind !== 'vm')) for (const p of pages) { const x = await run(a, p).catch((e) => ({ error: e.message })); row({ peak: a.name, page: p.id, rss: x.rss, error: x.error }); }
   // Clones held after one page each. The first draws the page the others draw, so what is left to grow with N is each clone's own.
   for (const a of ARMS.filter((x) => x.kind === 'vm')) { const held = [], p = pages.find((x) => x.id.includes('wikipedia')) || pages[0]; await vm(a, p); await sleep(3000); const base = host();

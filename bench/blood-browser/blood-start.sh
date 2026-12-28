@@ -1,6 +1,6 @@
 #!/bin/bash
 # the HTTP service, warmed with one picture, then the snapshot
-blood-browser serve --port 9222 --workers 4 & P=$!
+blood-browser serve --port 9222 --workers 1 & P=$!
 body='{"html":"<h1>warm</h1><p>text","width":1280,"height":800}'
 for i in $(seq 1 100); do
   if exec 3<>/dev/tcp/127.0.0.1/9222; then
