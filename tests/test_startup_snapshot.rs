@@ -502,11 +502,11 @@ echo 'ACTION=="add", SUBSYSTEM=="mem", KERNEL=="null", PROGRAM=="/bin/sh /run/ud
 echo add > /sys/class/mem/null/uevent
 while [ ! -e /run/udev-busy ]; do sleep 0.05; done
 /usr/bin/udevadm trigger --settle --action=change /sys/class/tty/tty1 /sys/class/tty/tty2 /sys/class/tty/tty3 /sys/class/tty/tty4
-for pid in $(cat /proc/$(/usr/bin/systemctl show -p MainPID --value systemd-udevd)/task/*/children); do
-  if [ -n "$(cat /proc/$pid/task/$pid/children)" ]; then echo "busy $pid"; else echo "idle $pid"; fi
+for pid in $(/usr/bin/ps -o pid= --ppid $(/usr/bin/systemctl show -p MainPID --value systemd-udevd)); do
+  if /usr/bin/ps -o pid= --ppid $pid > /dev/null; then echo "busy $pid"; else echo "idle $pid"; fi
 done"#;
     const WORKERS: &str =
-        "cat /proc/$(/usr/bin/systemctl show -p MainPID --value systemd-udevd)/task/*/children";
+        "/usr/bin/ps -o pid= --ppid $(/usr/bin/systemctl show -p MainPID --value systemd-udevd)";
     const HOTPLUG: &str = "/usr/sbin/ip link add udevhot0 type veth peer name udevhot1 && \
         /usr/bin/udevadm wait --timeout=60 --initialized=true /sys/class/net/udevhot0 && echo hotplugged";
     const FINISH: &str = "touch /run/udev-go && /usr/bin/udevadm settle --timeout=60 && \
