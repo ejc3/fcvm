@@ -2854,6 +2854,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
+                        super::common::SourceGuest::InUse,
                     )
                 };
                 if args.gpu_warm {

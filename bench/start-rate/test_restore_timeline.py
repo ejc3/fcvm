@@ -268,6 +268,11 @@ class Wake(unittest.TestCase):
         self.assertAlmostEqual(c["t"]["epoch"] - c["t"]["resume"], 15.0)
         self.assertEqual(c["wake"], "reset")
 
+    def test_a_clone_has_a_chronyd_mark_whether_its_daemon_was_kept_or_replaced(self):
+        for line in ("chronyd kept across the restore (epoch=b) with 4 NTP sources",
+                     "chronyd restarted after restore (epoch=b) with 4 NTP source(s)"):
+            self.assertIn("chronyd", self.parse(restore_log(line))["t"], line)
+
     def test_the_wake_whose_fetch_read_the_epoch_dispatched_it(self):
         self.assertEqual(self.parse(restore_log(RESET, read_after("e"), "detected restore-epoch: e"))["wake"], "reset")
         self.assertEqual(self.parse(restore_log(NUDGE, read_after("e"), "detected restore-epoch: e"))["wake"], "nudge")
