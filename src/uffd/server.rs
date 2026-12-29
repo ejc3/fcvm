@@ -14997,7 +14997,7 @@ mod tests {
     #[test]
     fn a_page_that_is_there_takes_no_poison_marker() {
         const PAGE: usize = 4096;
-        let (addr, uffd) = missing_guest_memory(2 * PAGE, userfaultfd::FeatureFlags::empty());
+        let (addr, uffd) = missing_guest_memory(3 * PAGE, userfaultfd::FeatureFlags::empty());
         let snapshot = vec![0xA5u8; PAGE];
         // SAFETY: `snapshot` outlives the ioctl; `addr` is a registered page.
         unsafe { uffd.copy(snapshot.as_ptr().cast(), addr as *mut _, PAGE, false) }
@@ -15011,6 +15011,14 @@ mod tests {
         assert!(looking
             .is_there(&uffd, addr, PAGE)
             .expect("the filled page"));
+        // The page map says that a hole is missing, and nothing is put there: a marker, which
+        // goes only where there is nothing, can still be.
+        let hole = addr + 2 * PAGE;
+        assert!(!looking
+            .is_there(&uffd, hole, PAGE)
+            .expect("the second hole"));
+        crate::uffd::protect::poison_without_waking(&uffd, hole, PAGE)
+            .expect("a marker was left on the hole");
     }
 
     /// A hugetlb clone's page is 2 MiB, and `UFFDIO_COPY` takes a destination and a length
