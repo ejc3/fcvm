@@ -3525,6 +3525,10 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 - **Encrypt snapshots**: Option to encrypt at rest (future)
 - **Access control**: Snapshots stored in user-owned directories
 
+### `fcvm serve`
+
+`fcvm serve` checks no credentials and listens on 127.0.0.1, so to keep web pages in a browser on the same host from using it, it answers 403 to any request whose `Host` is not a loopback name or address or whose `Origin` is not the server's own.
+
 ### Confining the VMM (`--confine`)
 
 `--confine` on `podman run` or `snapshot run` (or, for every start on a host,
