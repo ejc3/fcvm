@@ -3,7 +3,8 @@
 #
 #   min.sh setup                       browsers, fonts and pages at pinned versions (bench/blood-browser/run.sh setup)
 #   min.sh start                       the replay of the recorded sites, the namespace pool, the images' base
-#   min.sh variant NAME [k=v ...]      names a Chromium: shell=DIR flags="..." drop="--a --b" env="A=1 B=2" snaps=3 cpus=8 run="fcvm prepare arguments"
+#   min.sh variant NAME [k=v ...]      names a Chromium: shell=DIR flags="..." env="A=1 B=2" snaps=3 cpus=8 run="fcvm prepare arguments"
+#                                      drop="--a --b" leaves out switches the harness gives, in host arms only
 #   min.sh MODE OUT ARM... [-- ARGS]   guard | clones | alone | stack | isolation | dump; ARM is host:NAME, vm:NAME, blood or bloodvm
 #   min.sh image NAME                  the container image that holds a variant's browser, for touched.sh
 #   min.sh stop
@@ -29,33 +30,41 @@ variant() {
     log "variant $name"
 }
 image() { # DIR -> the image that holds that browser
-    local tag d="$1" i="$WORK/img-cm"; tag="localhost/cm-$( { (cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum); cat "$HERE/Containerfile" "$HERE/chromium.sh"; } | sha256sum | cut -c1-12)"
-    podman image exists "$tag" || { rm -rf "$i"; mkdir -p "$i/shell"; cp -r "$d/." "$i/shell/"; cp "$HERE/chromium.sh" "$i/"; podman build --format docker -q -t "$tag" -f "$HERE/Containerfile" "$i" >/dev/null; rm -rf "$i"; }
+    local tag d="$1" i; tag="localhost/cm-$( { (cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum); cat "$HERE/Containerfile" "$HERE/chromium.sh"; } | sha256sum | cut -c1-12)"
+    # A directory of its own for each build: two at once must not read each other's browser.
+    podman image exists "$tag" || ( i="$(mktemp -d "$WORK/img-cm.XXXXXX")" && trap 'rm -rf "$i"' EXIT && mkdir "$i/shell" && cp -r "$d/." "$i/shell/" && cp "$HERE/chromium.sh" "$i/" && podman build --format docker -q -t "$tag" -f "$HERE/Containerfile" "$i" >/dev/null ) || exit 3
     echo "$tag"
 }
 BASE_FLAGS="--force-color-profile=srgb --disable-lcd-text --font-render-hinting=slight --force-device-scale-factor=1 --lang=en-US"
+locked() { local f="$WORK/$1.lock"; shift; ( flock 9 && "$@" ) 9> "$f"; } # TAG COMMAND...: one at a time for each snapshot; what the command leaves running must close 9
+prepared() { # TAG KEY ARGS...: the snapshot, made again when KEY is not the one it was made with; what held the old one's memory ends first
+    local tag="$1" key="$2"; shift 2; [ "$(cat "$WORK/$tag.ok" 2>/dev/null)" != "$key" ] || return 0
+    rm -f "$WORK/$tag.ok"; unhold "$tag"; log "snapshot $tag"
+    "$FCVM" podman prepare --tag "$tag" --force --no-record-working-set --name "prep-$tag" "$@" > "$WORK/log/$tag.json" 2> "$WORK/log/$tag.log" 9>&- || { tail -5 "$WORK/log/$tag.log" >&2; exit 3; }
+    echo "$key" > "$WORK/$tag.ok"
+}
 snapshots() { # NAME: independent snapshots of the variant, the browser started and warm, no test page loaded
-    local n="$1" k j="$V/$1.json" img tag e cpus="$CPUS"; local -a more=()
-    if [ "$n" = blood ]; then img=localhost/bb-blood; else cpus="$(jq -r --arg d "$CPUS" '.cpus // $d' "$j")"; img="$(image "$(jq -r .dir "$j")")"; read -r -a more <<< "$(jq -r .run "$j")"
+    local n="$1" k j="$V/$1.json" img key e cpus="$CPUS"; local -a more=()
+    if [ "$n" = blood ]; then img=localhost/bb-blood; else cpus="$(jq -r --arg d "$CPUS" '.cpus // $d' "$j")"; img="$(image "$(jq -r .dir "$j")")" || exit 3; read -r -a more <<< "$(jq -r .run "$j")"
         while read -r e; do more+=(--env "$e"); done < <(jq -r '.env|to_entries[]|"\(.key)=\(.value)"' "$j"); more+=(--env "CHROMIUM_EXTRA_FLAGS=$BASE_FLAGS $(jq -r '.flags|join(" ")' "$j")"); fi
-    for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; [ -e "$WORK/$tag.ok" ] && continue; log "snapshot $tag"
-        "$FCVM" podman prepare --tag "$tag" --force --no-record-working-set --name "prep-$tag" --cpu "$cpus" --mem "$MEM" --network rootless --rootless-stack tun --dns 10.0.2.2 \
-            --publish 9222:9222 "${more[@]}" "$img" > "$WORK/log/$tag.json" 2> "$WORK/log/$tag.log" || { tail -5 "$WORK/log/$tag.log" >&2; exit 3; }
-        touch "$WORK/$tag.ok"; done
+    more=(--cpu "$cpus" --mem "$MEM" --network rootless --rootless-stack tun --dns 10.0.2.2 --publish 9222:9222 "${more[@]}" "$img"); key="$(printf '%s\0' "${more[@]}" | sha256sum | cut -d' ' -f1)"
+    mkdir -p "$WORK/log"; for k in $(seq "$(count "$n")"); do locked "cm-$n-$k" prepared "cm-$n-$k" "$key" "${more[@]}" || exit 3; done
 }
 count() { [ "$1" = blood ] && echo 3 || jq -r .snaps "$V/$1.json"; }
-hold() { # TAG -> the file that holds the snapshot's memory, which its clones share
+hold() { # TAG -> the file that holds the snapshot's memory, which its clones share; called under the snapshot's lock
     local l="$WORK/log/hold-$1" i pid; mkdir -p "$H"
     if [ -s "$H/$1" ] && kill -0 "$(cut -d' ' -f1 "$H/$1")" 2>/dev/null; then cut -d' ' -f2 "$H/$1"; return; fi
-    rm -f "$l.out"; setsid "$FCVM" snapshot hold "$1" > "$l.out" 2> "$l.log" < /dev/null & pid=$!
+    rm -f "$l.out"; setsid "$FCVM" snapshot hold "$1" > "$l.out" 2> "$l.log" < /dev/null 9>&- & pid=$!
     for i in $(seq 600); do [ -s "$l.out" ] && { rm -f "$("$FCVM" paths --json | jq -er .data_dir)/snapshots/$1/memory.bin.prefault"; echo "$pid $(jq -r .memory_base "$l.out")" > "$H/$1"; cut -d' ' -f2 "$H/$1"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     echo "BLOCKED: the memory of $1 is not held" >&2; tail -5 "$l.log" >&2; exit 3
 }
-drop() { local f p; for f in "$H"/*; do [ -s "$f" ] || continue; p="$(cut -d' ' -f1 "$f")"; kill -TERM "$p" 2>/dev/null || true; while [ -e "/proc/$p" ]; do sleep .1; done; rm -f "$f"; done; }
-arm() { local n="${1#*:}" k tag snaps="" kind="${1%%:*}"
+unhold() { local f="$H/$1" p; [ -s "$f" ] || return 0; p="$(cut -d' ' -f1 "$f")"; kill -TERM "$p" 2>/dev/null || true; while [ -e "/proc/$p" ]; do sleep .1; done; rm -f "$f"; }
+drop() { local f; for f in "$H"/*; do [ ! -e "$f" ] || locked "${f##*/}" unhold "${f##*/}"; done; }
+arm() { local n="${1#*:}" k tag base snaps="" kind="${1%%:*}"
     case "$1" in blood) echo '{"name":"blood","kind":"blood"}'; return;; bloodvm) kind=vm; n=blood;; esac
     [ "$n" = blood ] || [ -f "$V/$n.json" ] || { echo "BLOCKED: no variant $n" >&2; exit 2; }
-    if [ "$kind" = vm ]; then snapshots "$n"; for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; snaps+="$(jq -nc --arg tag "$tag" --arg base "$(hold "$tag")" '{tag:$tag,base:$base}')"$'\n'; done
+    [ "$kind" != vm ] || [ "$n" = blood ] || [ "$(jq -r '.drop|length' "$V/$n.json")" = 0 ] || { echo "BLOCKED: variant $n has drop=, which a VM arm does not apply" >&2; exit 2; }
+    if [ "$kind" = vm ]; then snapshots "$n"; for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; base="$(locked "$tag" hold "$tag")" || exit 3; snaps+="$(jq -nc --arg tag "$tag" --arg base "$base" '{tag:$tag,base:$base}')"$'\n'; done
         jq -nc --arg name "$1" --slurpfile s <(printf '%s' "$snaps") '{name:$name,kind:"vm",http:($name=="bloodvm"),snaps:$s}'
     else jq -c --arg name "$1" '{name:$name,kind:"host",shell,flags,drop,env}' "$V/$n.json"; fi; }
 # How a program's file got into the page cache decides the size of its pages there, and that is worth 4% of the CPU time of a small page.
@@ -78,5 +87,5 @@ start() {
     variant stock
 }
 cmd="${1:-}"; [ $# -gt 0 ] && shift
-case "$cmd" in setup) bash "$BB/run.sh" setup;; start) start;; variant) variant "$@";; image) image "$(jq -r .dir "$V/$1.json")";; hold) hold "$1";; drop) drop;; stop) drop; bash "$BB/run.sh" stop;;
-    guard|clones|alone|stack|isolation|dump) measure "$cmd" "$@";; *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2;; esac
+case "$cmd" in setup) bash "$BB/run.sh" setup;; start) start;; variant) variant "$@";; image) image "$(jq -r .dir "$V/$1.json")";; hold) mkdir -p "$WORK/log"; locked "$1" hold "$1";; drop) drop;; stop) drop; bash "$BB/run.sh" stop;;
+    guard|clones|alone|stack|isolation|dump) measure "$cmd" "$@";; *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2;; esac

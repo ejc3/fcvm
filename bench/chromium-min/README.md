@@ -32,7 +32,7 @@ Each added clone's own memory, MiB: the slope over 1, 4 and 8 open clones, 8 s a
 | www.elmundo.es | 312.6 | 256.2 | 270.0 | 299.6 | 255.3 | 313.5 |
 
 - The settings give most of the memory saved in clones, and the build most of the time.
-- On www.elmundo.es the three builds with a function order took 14 to 17 MiB more than the settings alone, in both campaigns that compared them. One possible reason: in a probe, a clone of the final build held 15 MiB of the browser's file as its own, against 4 MiB with stock's. The probe's totals did not show the difference (251 MiB against 247 and 253), so it is not explained.
+- On www.elmundo.es the three builds with a function order took 14 to 17 MiB more than the settings alone, in both campaigns that compared them. It is not explained.
 - "Settings only" used a preload list that had seen these pages. Compare it with "final build", not with "pages not seen".
 - "Single process" is the final build with the switches given below, from a later run in the same boot. The final build read 66.6, 124.0, 139.9 and 272.0 there.
 
@@ -101,7 +101,7 @@ Everything below is bash, from `bench/chromium-min`. It is put together from the
 FOUR='en.wikipedia|www.elmundo|www.theguardian|example'; SEMI=--js-flags=--max-semi-space-size=1
 VM=(env="CM_PRELOAD=touched" cpus=4 run="--balloon 0 --free-page-reporting --free-page-reporting-kib 4")
 listed() { # VARIANT DIR: a copy of the variant's browser in DIR, with the preload list of that very binary
-  ./touched.sh "$(./min.sh image "$1")" "$2.lists"; cp -r "$(jq -r .dir ~/bb/variants/"$1".json)" "$2"
+  ./touched.sh "$(./min.sh image "$1")" "$2.lists"; cp -r "$(jq -r .dir "${WORK:-$HOME/bb}/variants/$1.json")" "$2"
   python3 -I touched.py join "$2".lists/*.list > "$2/touched.list"; }
 listed stock ~/stock-vm
 ./min.sh variant small flags="$SEMI"

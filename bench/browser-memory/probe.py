@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Which guest pages one clone wrote, how much of each changed, and what in the guest has them.
 
-    probe.py --fcvm BIN --tag SNAPSHOT --out DIR [--url URL] [--hold SECONDS]
+    probe.py --fcvm BIN --tag SNAPSHOT --out DIR [--render COMMAND] [--hold SECONDS]
 
 The clone is restored on Firecracker's File backend, which maps the snapshot's memory.bin privately: a page the
-clone wrote is one that /proc/PID/pagemap no longer calls a file page. The host's list is taken first, so what the
-collection in the guest writes is not in it."""
+clone wrote is one that /proc/PID/pagemap no longer calls a file page. Memory the guest gave back (free page
+reporting) is anonymous in the VMM from then on; what the guest writes there again is the clone's own too. The host's
+list is taken first, so what the collection in the guest writes is not in it."""
 import argparse, array, base64, bisect, collections, json, os, re, subprocess, sys, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,16 +36,22 @@ def firecracker_of(pid):
 
 
 def regions_of(fc, image):
+    """The guest's memory in the VMM, as [(start, end, offset in memory.bin)].
+
+    Free page reporting puts anonymous memory over parts of the one mapping, so the pieces that still name the file
+    only say where it starts; its length is the file's."""
     want = os.stat(image)
-    regions = []
+    starts = set()
     for l in open(f"/proc/{fc}/maps"):
         p = l.split(None, 5)
         if len(p) > 5 and int(p[4]) == want.st_ino:
-            a, b = (int(x, 16) for x in p[0].split("-"))
-            regions.append((a, b, int(p[2], 16)))
-    if not regions:
+            starts.add(int(p[0].split("-")[0], 16) - int(p[2], 16))
+    if not starts:
         sys.exit(f"BLOCKED: {image} is not mapped by the VMM: not a File-backend restore")
-    return regions
+    if len(starts) > 1:
+        sys.exit(f"BLOCKED: the VMM maps {image} at {len(starts)} places")
+    a = starts.pop()
+    return [(a, a + want.st_size, 0)]
 
 
 def page_at(fc, image, off):
@@ -170,7 +177,7 @@ END { clear(@v); clear(@pc); clear(@esr); }""" % (sp, linear, comm)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fcvm", required=True); ap.add_argument("--tag", required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--url"); ap.add_argument("--hold", type=float, default=2); ap.add_argument("--render", help="command to run with the clone's address in $CDP")
+    ap.add_argument("--hold", type=float, default=2); ap.add_argument("--render", help="command to run with the clone's address in $CDP")
     ap.add_argument("--port", default="9222"); ap.add_argument("--snapshots", default="/mnt/fcvm-btrfs/snapshots")
     ap.add_argument("--writers", action="store_true", help="name the code that first wrote each page (needs sudo and bpftrace)")
     ap.add_argument("--clone-args", default="", help="more arguments for `fcvm snapshot run`")

@@ -1,8 +1,8 @@
 """Tables from the records of min.sh.
 
     table.py guard DIR [--base ARM]     ms, CPU, pages written and pictures by arm, and each arm against --base, page by page
-    table.py pages DIR ARM [--base ARM] one arm of a guard run page by page, slowest against the base first
-    table.py alone|clones|stack DIR     memory by arm
+    table.py pages DIR ARM [--base ARM] one arm of a guard run page by page, slowest against the base first, pages without samples last
+    table.py alone|clones|stack DIR     memory by arm; alone leaves out renders that failed and counts them
     table.py isolation DIR              each arm's processes and what confines them
     table.py kinds DIR ARM              one browser's private dirty and Pss by process and kind of mapping, page drawn
     table.py dump FILE                  Chromium's own account of its allocators, by process, beside the kernel's"""
@@ -59,28 +59,37 @@ def guard():
 
 
 def pages():
-    r = rows(); base = a.base or r[0]["arms"][0]["name"]; by = collections.defaultdict(list); vis = collections.defaultdict(list); body = []
+    r = rows(); base = a.base or r[0]["arms"][0]["name"]; by = collections.defaultdict(list); failed = collections.Counter(); body, none = [], []
+    if a.arm not in [x["name"] for x in r[0]["arms"]]: sys.exit(f"BLOCKED: no arm {a.arm} in {a.dir}")
     for x in r:
         if "arm" in x and x["ok"]: by[x["arm"], x["page"]].append(x)
-        if x.get("picture", "").rsplit("/", 1)[0] == a.arm: vis[x.get("page")].append(x["visual"])
+        elif "arm" in x: failed[x["arm"], x["page"]] += 1
     rnd = random.Random(1)
-    for page in dict.fromkeys(p for _, p in by):
-        c = []
+    for page in dict.fromkeys(x["page"] for x in r if "arm" in x):
+        c = []; bad = [failed[base, page], failed[a.arm, page]]
+        if not (by[a.arm, page] and by[base, page]):
+            for k in ("ms", "cpu"): c += [f"{med(x[k] for x in by[n, page]):.1f}" if by[n, page] else "-" for n in (base, a.arm)] + ["no samples"]
+            none.append([page, *c, *bad]); continue
         for k in ("ms", "cpu"):
             m, b = ([x[k] for x in by[n, page]] for n in (a.arm, base)); q = sorted(med(rnd.choices(m, k=len(m))) / med(rnd.choices(b, k=len(b))) for _ in range(1000))
             c += [med(m) / med(b), f"{med(b):.1f}", f"{med(m):.1f}", f"{100 * med(m) / med(b) - 100:+.1f}% [{100 * q[25] - 100:+.1f}, {100 * q[974] - 100:+.1f}]"]
-        body.append([c[0], page, *c[1:4], *c[5:]])
-    table(["page", base + " ms", "ms", "change", base + " CPU", "CPU", "change"], [x[1:] for x in sorted(body, reverse=True)])
+        body.append([c[0], page, *c[1:4], *c[5:], *bad])
+    table(["page", base + " ms", "ms", "change", base + " CPU", "CPU", "change", base + " failed", "failed"], [x[1:] for x in sorted(body, reverse=True)] + none)
+
+
+def drawn(x): return bool(x.get("ok")) and not x.get("error")
 
 
 def alone():
-    r = [x for x in rows() if "alone" in x]; g = collections.defaultdict(list); body = []
+    r = [x for x in rows() if "alone" in x]; g = collections.defaultdict(list); failed = collections.Counter(); body = []
     for x in r:
-        if x.get("error"): print("FAILED", x["alone"], x["page"], x["error"]); continue
-        g[x["page"], x["alone"]].append(x)
+        v = g[x["page"], x["alone"]]
+        if drawn(x): v.append(x)
+        else: failed[x["page"], x["alone"]] += 1; print("FAILED", x["alone"], x["page"], x.get("error", "not a complete picture"))
     for (p, arm), v in g.items():
-        body.append([p, arm, len(v)] + [f"{med(x[t][f] for x in v) / MB:.1f}" for t in ("idle", "drawn", "closed") for f in ("Pss", "Private_Dirty")] + [f"{med(x['drawn']['Pss'] - x['drawn']['Pss_Dirty'] for x in v) / MB:.1f}" if "Pss_Dirty" in v[0]["drawn"] else "-", f"{med(x['drawn']['Shared_Dirty'] for x in v) / MB:.1f}", f"{med(x['anon_top'] for x in v) / MB:.1f}", len(v[0]["drawn"]["procs"])])
-    table(["page", "arm", "n", "idle PSS", "dirty", "drawn PSS", "dirty", "closed PSS", "dirty", "drawn clean", "drawn sh.dirty", "top anon+shm", "procs"], body)
+        if not v: body.append([p, arm, 0, failed[p, arm]] + ["-"] * 10); continue
+        body.append([p, arm, len(v), failed[p, arm]] + [f"{med(x[t][f] for x in v) / MB:.1f}" for t in ("idle", "drawn", "closed") for f in ("Pss", "Private_Dirty")] + [f"{med(x['drawn']['Pss'] - x['drawn']['Pss_Dirty'] for x in v) / MB:.1f}" if "Pss_Dirty" in v[0]["drawn"] else "-", f"{med(x['drawn']['Shared_Dirty'] for x in v) / MB:.1f}", f"{med(x['anon_top'] for x in v) / MB:.1f}", len(v[0]["drawn"]["procs"])])
+    table(["page", "arm", "n", "failed", "idle PSS", "dirty", "drawn PSS", "dirty", "closed PSS", "dirty", "drawn clean", "drawn sh.dirty", "top anon+shm", "procs"], body)
 
 
 def slopes(name, cols):
@@ -102,7 +111,7 @@ def isolation():
 
 
 def kinds():
-    r = [x for x in rows() if x.get("alone") == a.arm and not x.get("error")]
+    r = [x for x in rows() if x.get("alone") == a.arm and drawn(x)]
     for page in dict.fromkeys(x["page"] for x in r):
         mine = [x for x in r if x["page"] == page]; g = collections.defaultdict(lambda: [0, 0, 0, 0])
         for x in mine:

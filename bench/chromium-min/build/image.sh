@@ -1,7 +1,7 @@
 #!/bin/bash
 # image.sh DIR: the build container, localhost/cm-build in a store under DIR. Packages are fetched on the host into DIR and nothing is installed there; the image build has no network.
 set -euo pipefail
-B=$1; HERE=$(cd "$(dirname "$0")" && pwd); P=(podman --root "$B/podman" --runroot "$B/podman-run" --cgroup-manager cgroupfs); A=$B/apt; BASE=docker.io/library/ubuntu:24.04
+B="$(realpath "$1")"; HERE=$(cd "$(dirname "$0")" && pwd); P=(podman --root "$B/podman" --runroot "$B/podman-run" --cgroup-manager cgroupfs); A=$B/apt; BASE=docker.io/library/ubuntu:24.04
 podman image exists $BASE || podman pull -q $BASE; "${P[@]}" image exists $BASE || podman save $BASE | "${P[@]}" load -q
 mkdir -p "$A"/{state/lists/partial,cache/archives/partial,etc/preferences.d,etc/apt.conf.d} "$B/debs"
 "${P[@]}" run --rm --network none --cgroups=disabled $BASE cat /var/lib/dpkg/status > "$A/state/status"

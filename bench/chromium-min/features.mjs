@@ -32,19 +32,35 @@ async function ask() {
 const files = { '/': ['text/html', '<!doctype html><meta charset=utf-8><body>'], '/frame.html': ['text/html', '<script>parent.postMessage("from "+location.hostname,"*")</script>'],
   '/sw.js': ['text/javascript', 'onactivate=e=>e.waitUntil(clients.claim());onfetch=e=>{if(e.request.url.endsWith("from-sw"))e.respondWith(new Response("served by the worker"))}'], '/2x2-green.mp4': ['video/mp4', fs.readFileSync(media + '/2x2-green.mp4')], '/2x2-green.webm': ['video/webm', fs.readFileSync(media + '/2x2-green.webm')] };
 const srv = http.createServer((q, r) => { const f = files[q.url]; r.writeHead(f ? 200 : 404, { 'content-type': f?.[0] || 'text/plain' }); r.end(f?.[1]); }).listen(0); await new Promise((r) => srv.on('listening', r));
-const got = [];
-for (const a of arms) {
-  const [name, spec] = [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1).split(';')], dir = fs.mkdtempSync('/dev/shm/feat-');
-  const p = spawn(spec[0], ['--remote-debugging-port=0', `--user-data-dir=${dir}`, '--mute-audio', '--autoplay-policy=no-user-gesture-required', ...spec.slice(1), 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:' } });
-  const gone = new Promise((_, no) => p.on('exit', (c, s) => no(Error(`${name} ended by itself: ${c ?? s}`)))); gone.catch(() => {});
-  const port = await Promise.race([gone, new Promise((ok) => { let b = ''; p.stderr.on('data', (d) => { b += d; const m = /DevTools listening on ws:\/\/[^:]+:(\d+)/.exec(b); if (m) ok(m[1]); }); })]);
-  let page; while (!page) { page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); if (!page) await sleep(50); }
-  const ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise((r) => { ws.onopen = r; }); let n = 0; const wait = new Map(); let loaded; const load = new Promise((r) => { loaded = r; });
-  ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.method === 'Page.loadEventFired') loaded(); wait.get(d.id)?.(d); }; const send = (method, params = {}) => new Promise((r) => { wait.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
-  await send('Page.enable'); await send('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/` }); await load;
-  const r = await Promise.race([gone, send('Runtime.evaluate', { expression: `(${ask})()`, awaitPromise: true, returnByValue: true })]);
-  got.push([name, r.result.result.value || { error: JSON.stringify(r).slice(0, 300) }]); p.removeAllListeners('exit'); p.kill('SIGKILL'); await sleep(300); fs.rmSync(dir, { recursive: true, force: true });
+// One browser's answers, or an error within DEADLINE seconds (the page itself allows each probe 15); its processes, socket and profile go either way.
+const DEADLINE = +(process.env.DEADLINE || 600);
+async function answers(name, spec) {
+  const dir = fs.mkdtempSync('/dev/shm/feat-'); let p, ws, timer, over = false;
+  try {
+    p = spawn(spec[0], ['--remote-debugging-port=0', `--user-data-dir=${dir}`, '--mute-audio', '--autoplay-policy=no-user-gesture-required', ...spec.slice(1), 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:' } });
+    const gone = new Promise((_, no) => { p.on('error', no); p.on('exit', (c, s) => no(Error(`${name} ended by itself: ${c ?? s}`))); timer = setTimeout(() => no(Error(`${name} gave no answers in ${DEADLINE} s`)), DEADLINE * 1000); });
+    const asked = async () => {
+      const port = await new Promise((ok) => { let b = ''; p.stderr.on('data', (d) => { b += d; const m = /DevTools listening on ws:\/\/[^:]+:(\d+)/.exec(b); if (m) ok(m[1]); }); });
+      let page; while (!page && !over) { page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); if (!page) await sleep(50); }
+      ws = new WebSocket(page.webSocketDebuggerUrl); let n = 0; const wait = new Map(); let loaded, lost; const load = new Promise((r) => { loaded = r; }), closed = new Promise((_, no) => { lost = no; });
+      ws.onerror = ws.onclose = () => lost(Error(`${name}'s DevTools connection ended`));
+      const talk = async () => {
+        await new Promise((r) => { ws.onopen = r; });
+        ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.method === 'Page.loadEventFired') loaded(); wait.get(d.id)?.(d); }; const send = (method, params = {}) => new Promise((r) => { wait.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+        await send('Page.enable'); await send('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/` }); await load;
+        return send('Runtime.evaluate', { expression: `(${ask})()`, awaitPromise: true, returnByValue: true });
+      };
+      const r = await Promise.race([closed, talk()]); return r.result?.result?.value || { error: JSON.stringify(r).slice(0, 300) };
+    };
+    return await Promise.race([gone, asked()]);
+  } finally {
+    over = true; clearTimeout(timer); ws?.close();
+    if (p?.pid && p.exitCode === null && p.signalCode === null) { const end = new Promise((r) => p.once('exit', r)); p.kill('SIGKILL'); await end; }
+    await sleep(300); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); // its helper processes end after it
+  }
 }
+const got = [];
+for (const a of arms) { const name = a.slice(0, a.indexOf('=')); got.push([name, await answers(name, a.slice(a.indexOf('=') + 1).split(';'))]); }
 srv.close(); const [first, ref] = got[0]; let bad = 0;
 console.log(`${first}:`); for (const [k, v] of Object.entries(ref)) console.log(`  ${k}: ${v}`);
 for (const [name, r] of got.slice(1)) { const d = [...new Set([...Object.keys(ref), ...Object.keys(r)])].filter((k) => String(r[k]) !== String(ref[k])); bad += d.length; console.log(`${name}: ${Object.keys(r).length} answers, ${d.length} differ from ${first}`); for (const k of d) console.log(`  ${k}: ${r[k]}   (${first}: ${ref[k]})`); }
