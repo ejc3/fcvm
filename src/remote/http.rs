@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
-/// Without a byte for this long a connection is given up.
 const SILENCE: Duration = Duration::from_secs(10);
 /// What one read of the socket takes. rustls by itself asks for 4 KiB at a time.
 const READ: usize = 256 << 10;
@@ -73,6 +72,8 @@ pub struct Object {
     addresses: Mutex<Arc<Addresses>>,
     target: String,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Without a byte for this long a connection is given up.
+    silence: Duration,
 }
 
 impl Object {
@@ -99,6 +100,7 @@ impl Object {
             host,
             target: format!("{}{}", url.path(), query.unwrap_or_default()),
             tls,
+            silence: SILENCE,
         })
     }
 
@@ -126,8 +128,8 @@ impl Object {
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to {name}"))?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(SILENCE))?;
-        stream.set_write_timeout(Some(SILENCE))?;
+        stream.set_read_timeout(Some(self.silence))?;
+        stream.set_write_timeout(Some(self.silence))?;
         let stream = Tcp(BufReader::with_capacity(READ, stream));
         let stream: Box<dyn ReadWrite> = match &self.tls {
             None => Box::new(stream),
@@ -188,6 +190,16 @@ impl Object {
         }
         let head = String::from_utf8_lossy(&head);
         let status = head.split(' ').nth(1).unwrap_or_default();
+        ensure!(
+            !status.starts_with('3'),
+            "the store answered {status} and fcvm follows no redirect, so give the URL that answers \
+             with the object itself"
+        );
+        ensure!(
+            range.is_none() || status != "200",
+            "the store answered 200 to a request for a part of the object, so put the objects into \
+             a store that answers range requests with 206"
+        );
         let length = head.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("content-length")
@@ -229,15 +241,36 @@ impl<T: Read + Write + Send> ReadWrite for T {}
 
 struct Tcp(BufReader<TcpStream>);
 
+/// A socket's timeout comes as EAGAIN, "Resource temporarily unavailable", which does not say
+/// that the store is what gave nothing.
+fn silent(error: std::io::Error, silence: Option<Duration>, did: &str) -> std::io::Error {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match silence {
+        Some(silence) if matches!(error.kind(), WouldBlock | TimedOut) => std::io::Error::new(
+            TimedOut,
+            format!(
+                "the store {did} nothing for {silence:?}, so check that it is up and reachable \
+                 and run the command again"
+            ),
+        ),
+        _ => error,
+    }
+}
+
 impl Read for Tcp {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(bytes)
+        let silence = self.0.get_ref().read_timeout()?;
+        self.0
+            .read(bytes)
+            .map_err(|error| silent(error, silence, "sent"))
     }
 }
 
 impl Write for Tcp {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.get_mut().write(bytes)
+        let silence = self.0.get_ref().write_timeout()?;
+        let written = self.0.get_mut().write(bytes);
+        written.map_err(|error| silent(error, silence, "took"))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -281,6 +314,40 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("TOKEN"), "{said}");
+        drop(store.join());
+    }
+
+    /// A store that takes the connection and never answers is named as that, not as the
+    /// socket's EAGAIN.
+    #[test]
+    fn a_store_that_does_not_answer_is_said_to_be_silent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest", listener.local_addr().unwrap());
+        let mut object = Object::parse(&url).unwrap();
+        object.silence = Duration::from_millis(100);
+        let error = object.get(1 << 20).unwrap_err();
+        let said = format!("{error:#}");
+        assert!(said.contains("the store sent nothing for"), "{said}");
+        drop(listener);
+    }
+
+    #[test]
+    fn a_store_without_ranges_is_told_what_it_lacks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/data", listener.local_addr().unwrap());
+        let store = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n01234567";
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+        });
+        let object = Object::parse(&url).unwrap();
+        let mut connection = object.connect(0).unwrap();
+        let error = object
+            .get_range(&mut connection, 0, &mut [0; 4])
+            .unwrap_err();
+        let said = format!("{error:#}");
+        assert!(said.contains("answers range requests with 206"), "{said}");
         drop(store.join());
     }
 

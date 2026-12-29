@@ -2585,7 +2585,11 @@ fcvm at the same time.
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
-  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. `snapshot pack` puts that set into the
+  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. A list made of
+  a set that no VM of this snapshot recorded (the provisional one of a create, or the one that came in a
+  manifest) lists more than its VMs write, so a later hold replaces it once a File-backend VM of the snapshot
+  has recorded one. `memory.bin.prefault.provisional` holds the bytes of such a list; a list that differs
+  from it, as `prefault-list` records, stays. `snapshot pack` puts that set into the
   manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
   the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
@@ -2859,9 +2863,10 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
 The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
 is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
 snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
-carry a signature that lets anybody read the object, so the URLs come from a file and no message
-shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
-maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+carry a signature that lets anybody read the object, so the URLs come from a file and no error that
+fcvm prints shows a URL's query (`utils::without_queries`). A snapshot is trusted as an archive is
+(`fcvm snapshot import`): start only those whose maker you would let create snapshots on this host.
+The restrictions of `--memory-from` hold.
 
 With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
 and the disks were there, in milliseconds from the start, and how many requests that took.
