@@ -558,6 +558,18 @@ async fn the_poster_refuses_a_region_with_a_black_tile() {
 /// want of its first frame, and a stream that changes height at that frame is followed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_generation_replaces_the_old_composite_all_at_once() {
+    new_generation(false).await;
+}
+
+/// The same in the broadcast, whose old composite goes on past the generation's frame until the
+/// new one is ready: the new one follows at the next slot, and the place the moved tile left
+/// keeps its last picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_broadcasts_old_composite_goes_on_until_the_new_one_is_ready() {
+    new_generation(true).await;
+}
+
+async fn new_generation(old_until_ready: bool) {
     let epoch = now_ms() - 10_000;
     let queries = Arc::new(Mutex::new(Vec::new()));
     let head = |y0: u32, h: u32| Header {
@@ -618,6 +630,7 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
     let cancel = CancellationToken::new();
     let opts = Options {
         image_height: 72,
+        old_until_ready,
         encode: EncodeParams {
             keyint: 15,
             ..Default::default()
@@ -659,7 +672,22 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
     let mut old_ts = Vec::new();
     loop {
         match next_msg(&mut ws).await {
-            Message::Binary(bytes) => old_ts.push(Frame::parse(&bytes).unwrap().t),
+            Message::Binary(bytes) => {
+                let frame = Frame::parse(&bytes).unwrap();
+                old_ts.push(frame.t);
+                let pic = Picture {
+                    width: 64,
+                    height: 72,
+                    data: frame.au,
+                };
+                // Before the generation's frame its tile may not have connected yet.
+                for y in [10, 50] {
+                    if (frame.t * FPS as f64).round() < f as f64 {
+                        break;
+                    }
+                    assert_eq!(pic.get(10, y)[1], 60, "the old composite at {}", frame.t);
+                }
+            }
             m => {
                 assert_eq!(header(m)["tiles"], serde_json::json!(["slot-a", "slot-c"]));
                 break;
@@ -668,16 +696,19 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
     }
     let k_of = |t: f64| (t * FPS as f64).round() as i64;
     assert!(
-        old_ts.iter().all(|t| k_of(*t) < f),
+        old_until_ready || old_ts.iter().all(|t| k_of(*t) < f),
         "the old generation ran past its last frame {}: {:?}",
         f - 1,
         old_ts
     );
-    assert_eq!(
-        old_ts.last().map(|t| k_of(*t)),
-        Some(f - 1),
-        "the old composite is kept up to the new generation's frame"
-    );
+    let last_old = old_ts.last().map(|t| k_of(*t));
+    if !old_until_ready {
+        assert_eq!(
+            last_old,
+            Some(f - 1),
+            "the old composite is kept up to the new generation's frame"
+        );
+    }
     let Message::Binary(bytes) = next_msg(&mut ws).await else {
         panic!("a frame after the new header")
     };
@@ -688,6 +719,9 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
         k_of(first.t),
         f + 15
     );
+    if old_until_ready {
+        assert_eq!(last_old, Some(k_of(first.t) - 1), "a slot is missing");
+    }
     assert!(first.key, "the new generation starts at a keyframe");
     let pic = Picture {
         width: 64,

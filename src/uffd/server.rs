@@ -2388,7 +2388,9 @@ fn continue_page(uffd: &Uffd, vm_id: &str, page: usize, page_size: usize) -> Res
 ///   (<https://docs.kernel.org/admin-guide/mm/userfaultfd.html>: "the kernel must cope with
 ///   it returning -EEXIST from ioctl(UFFDIO_COPY) as expected"), and resolved once this
 ///   event's faulter has been woken. Reported as [`FaultOutcome::AlreadyPresent`], so the
-///   caller can tell a page it installed from one that another populator owns.
+///   caller can tell a page it installed from one that another populator owns. On hugetlb
+///   memory the kernel also says `EEXIST` when the pool has no page left, which
+///   [`ReplayGate::is_there`] tells apart and is reported as the `ENOMEM` it is.
 /// * `EAGAIN` with nothing copied: `mmap_changing` is raised, which for a COPY clone means a
 ///   balloon REMOVE event. The flag drops only when the thread inside `madvise` runs again,
 ///   and it can do that once the handler has read the event. The fault is NOT resolved and
@@ -2402,9 +2404,11 @@ fn continue_page(uffd: &Uffd, vm_id: &str, page: usize, page_size: usize) -> Res
 ///
 /// `protect` installs the granule write-protected (`UFFDIO_COPY_MODE_WP`), for a probe clone
 /// whose writes are tracked ([`WriteTracker`]): the guest's first write to it then faults.
+#[allow(clippy::too_many_arguments)]
 fn copy_page(
     uffd: &Uffd,
     vm_id: &str,
+    gate: &ReplayGate,
     mmap: &[u8],
     page: usize,
     offset_in_file: usize,
@@ -2443,9 +2447,16 @@ fn copy_page(
         }
     };
     drop(call);
-    let Err(e) = result else {
+    let Err(mut e) = result else {
         return Ok(FaultOutcome::Resolved);
     };
+    if page_size as u64 > host_page_size() && prefetch::errno_of(&e) == Some(libc::EEXIST) {
+        match gate.is_there(uffd, page, page_size) {
+            Ok(true) => {}
+            Ok(false) => e = userfaultfd::Error::PartiallyCopied(-(libc::ENOMEM as isize) as usize),
+            Err(error) => e = error,
+        }
+    }
     if let Some(outcome) = missing_fill_refused(uffd, vm_id, "UFFDIO_COPY", page, page_size, &e)? {
         return Ok(outcome);
     }
@@ -3565,7 +3576,14 @@ fn answer_fault(lane: &FaultLane, mmap: &[u8], job: FaultJob) -> Option<WorkerRe
         if lane.gate.generation() != job.generation {
             None
         } else {
-            let filled = fill_on_worker(&lane.uffd, &lane.vm_id, mmap, &job, lane.page_size);
+            let filled = fill_on_worker(
+                &lane.uffd,
+                &lane.vm_id,
+                &lane.gate,
+                mmap,
+                &job,
+                lane.page_size,
+            );
             Some(filled.and_then(|(outcome, refused)| {
                 let gate = &lane.gate;
                 let outcome =
@@ -3615,14 +3633,28 @@ fn answer_fault(lane: &FaultLane, mmap: &[u8], job: FaultJob) -> Option<WorkerRe
 fn fill_on_worker(
     uffd: &Uffd,
     vm_id: &str,
+    gate: &ReplayGate,
     mmap: &[u8],
     job: &FaultJob,
     page_size: usize,
 ) -> Result<(FaultOutcome, bool)> {
-    let copy_zeros = || copy_page(uffd, vm_id, zero_granule()?, job.page, 0, page_size, false);
+    let copy_zeros = || {
+        copy_page(
+            uffd,
+            vm_id,
+            gate,
+            zero_granule()?,
+            job.page,
+            0,
+            page_size,
+            false,
+        )
+    };
     Ok(match job.answer {
         WorkerAnswer::Snapshot => (
-            copy_page(uffd, vm_id, mmap, job.page, job.offset, page_size, false)?,
+            copy_page(
+                uffd, vm_id, gate, mmap, job.page, job.offset, page_size, false,
+            )?,
             false,
         ),
         WorkerAnswer::Hole(ZeroFill::PrivateCopy) => (copy_zeros()?, false),
@@ -4396,6 +4428,8 @@ pub(crate) struct ReplayGate {
     /// The holes that are handed to the kernel, set before the first of them is
     /// ([`super::handover`]). A page of these can turn out not to be in the userfaultfd.
     handed_over: std::sync::OnceLock<Arc<Holes>>,
+    /// Whether [`Self::is_there`] found a page missing, which ends the clone.
+    pool_empty: std::sync::Mutex<bool>,
 }
 
 impl ReplayGate {
@@ -4412,6 +4446,40 @@ impl ReplayGate {
         match self.handed_over.get() {
             Some(holes) => holes.run_at(offset, len),
             None => (false, len),
+        }
+    }
+
+    /// Whether the hugetlb page at `page`, whose copy was refused with `EEXIST`, is there.
+    ///
+    /// The kernel refuses with `EEXIST` also when the pool has no page to copy into
+    /// (`hugetlb_mfill_atomic_pte`, which takes the page table entry it has just made for
+    /// another thread's page). Taken for a page that is there, the vCPU was woken, faulted
+    /// again and got the same answer, 70,000 times a second and without end (#3108).
+    ///
+    /// A poison marker needs no page, and the kernel refuses to put one over anything. So
+    /// `EEXIST` for the marker means the page is there, and a marker that went in means it
+    /// was not. That clone has to end. The marker wakes nobody, and once one is in, no copy
+    /// of this clone counts as there: a vCPU that was woken would meet the marker and end the
+    /// VMM before the reason is recorded.
+    fn is_there(&self, uffd: &Uffd, page: usize, page_size: usize) -> userfaultfd::Result<bool> {
+        let mut pool_empty = self
+            .pool_empty
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *pool_empty {
+            return Ok(false);
+        }
+        match crate::uffd::protect::poison_without_waking(uffd, page, page_size) {
+            Ok(()) => {
+                *pool_empty = true;
+                Ok(false)
+            }
+            Err(error) => match prefetch::errno_of(&error) {
+                // A kernel before 6.6 has no poison markers. There the refused copy is taken
+                // at its word.
+                Some(libc::EEXIST | libc::EINVAL | libc::ENOTTY) => Ok(true),
+                _ => Err(error),
+            },
         }
     }
 
@@ -6294,6 +6362,7 @@ fn resolve_fault_with(
         copy_page(
             uffd,
             ctx.vm_id,
+            ctx.gate,
             zero_granule()?,
             page,
             0,
@@ -6307,6 +6376,7 @@ fn resolve_fault_with(
         Resolution::CopySnapshot(mmap) => copy_page(
             uffd,
             ctx.vm_id,
+            ctx.gate,
             mmap,
             page,
             offset_in_file,
@@ -11252,6 +11322,7 @@ mod tests {
         let outcome = copy_page(
             &uffd,
             "eexist-copy-wake-test",
+            &ReplayGate::default(),
             &snapshot,
             addr,
             0,
@@ -13305,6 +13376,7 @@ mod tests {
             let outcome = copy_page(
                 &clone.uffd,
                 "held",
+                &gate,
                 mmap,
                 clone.guest_addr(page),
                 page * PAGE,
@@ -14760,6 +14832,112 @@ mod tests {
             assert!(!other.contains("vm.nr_hugepages"), "{other}");
             assert!(other.contains(&format!("os error {errno}")), "{other}");
         }
+    }
+
+    /// fcvm#3108: eight clones on 2 MiB pages used up the pool, and each then faulted on one
+    /// page 70,000 times a second for as long as it ran. The kernel answers a copy that finds
+    /// no free page with EEXIST, which was taken for a page that is there.
+    ///
+    /// Every page size of this host whose pool has no free page is tried, so the test sets up
+    /// no pool and takes no page from another test. The kernel's answer depends on the size.
+    /// On arm64 (7.0) it is EEXIST for 32 MiB pages, as it was for the clones' 2 MiB ones, and
+    /// ENOMEM for 64 KiB and 1 GiB ones. So where only the 1 GiB pool is empty, as on an
+    /// x86_64 host with 2 MiB pages set aside, this passes without the check too.
+    ///
+    /// RED without the check: "an empty pool of 33554432 byte pages was reported as
+    /// AlreadyPresent".
+    #[test]
+    fn a_copy_that_finds_the_page_pool_empty_fails_and_does_not_count_as_there() {
+        let read = |path: std::path::PathBuf| -> usize {
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+                .trim()
+                .parse()
+                .expect("a number of pages")
+        };
+        let mut sizes: Vec<usize> = std::fs::read_dir("/sys/kernel/mm/hugepages")
+            .expect("this host has no hugetlb pages")
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let empty = read(entry.path().join("free_hugepages")) == 0
+                    && read(entry.path().join("nr_overcommit_hugepages")) == 0;
+                let name = entry.file_name().into_string().unwrap();
+                let kib = name.strip_prefix("hugepages-")?.strip_suffix("kB")?;
+                empty.then(|| kib.parse::<usize>().unwrap() << 10)
+            })
+            .collect();
+        sizes.sort();
+        assert!(!sizes.is_empty(), "every hugetlb pool here has free pages");
+        for page_size in sizes {
+            a_copy_into_an_empty_pool_fails(page_size);
+        }
+    }
+
+    fn a_copy_into_an_empty_pool_fails(page_size: usize) {
+        let map = |flags: libc::c_int| {
+            // SAFETY: a fresh anonymous mapping, unmapped with the process.
+            let at = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | flags,
+                    -1,
+                    0,
+                )
+            };
+            let error = std::io::Error::last_os_error();
+            assert_ne!(at, libc::MAP_FAILED, "mapping {page_size} bytes: {error}");
+            at
+        };
+        let guest = map(libc::MAP_HUGETLB
+            | ((page_size.trailing_zeros() as libc::c_int) << libc::MAP_HUGE_SHIFT));
+        // SAFETY: `page_size` bytes mapped above, which nothing writes.
+        let source = unsafe { std::slice::from_raw_parts(map(0) as *const u8, page_size) };
+        let uffd = userfaultfd::UffdBuilder::new()
+            .user_mode_only(true)
+            .non_blocking(true)
+            .create()
+            .expect("creating a userfaultfd");
+        uffd.register(guest, page_size).expect("registering");
+
+        let gate = ReplayGate::default();
+        // The second is another vCPU's fault on the page, which must not be woken either.
+        for fault in ["first", "second"] {
+            match copy_page(
+                &uffd,
+                "empty-pool",
+                &gate,
+                source,
+                guest as usize,
+                0,
+                page_size,
+                false,
+            ) {
+                Err(error) => assert!(
+                    format!("{error:#}").contains(&format!("os error {}", libc::ENOMEM)),
+                    "{page_size} bytes, the {fault} fault: {error:#}"
+                ),
+                Ok(FaultOutcome::AlreadyPresent) => {
+                    panic!("an empty pool of {page_size} byte pages was reported as AlreadyPresent")
+                }
+                Ok(_) => panic!("the {fault} copy found a page in an empty pool"),
+            }
+        }
+    }
+
+    /// A page that is there is still told from one that is not: only a hole takes the marker.
+    #[test]
+    fn a_page_that_is_there_takes_no_poison_marker() {
+        const PAGE: usize = 4096;
+        let (addr, uffd) = missing_guest_memory(2 * PAGE, userfaultfd::FeatureFlags::empty());
+        let snapshot = vec![0xA5u8; PAGE];
+        // SAFETY: `snapshot` outlives the ioctl; `addr` is a registered page.
+        unsafe { uffd.copy(snapshot.as_ptr().cast(), addr as *mut _, PAGE, false) }
+            .expect("filling the first page");
+        let gate = ReplayGate::default();
+        assert!(gate.is_there(&uffd, addr, PAGE).expect("the filled page"));
+        assert!(!gate.is_there(&uffd, addr + PAGE, PAGE).expect("the hole"));
     }
 
     /// A hugetlb clone's page is 2 MiB, and `UFFDIO_COPY` takes a destination and a length

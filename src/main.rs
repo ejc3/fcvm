@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use fcvm::cli::Commands;
+use fcvm::utils::without_queries;
 use fcvm::{cli, commands, paths};
 use tracing::error;
 use tracing_log::LogTracer;
@@ -99,7 +100,21 @@ fn main() -> Result<()> {
     fcvm::utils::ensure_sbin_on_path();
 
     // Parsed before the runtime exists, because the command decides the runtime's size.
-    let cli = cli::Cli::parse();
+    let cli = cli::Cli::try_parse().unwrap_or_else(|error| {
+        // Help and the version go to stdout as they are: they repeat no argument.
+        if !error.use_stderr() {
+            error.exit();
+        }
+        // The parser repeats an argument that it refuses, which may be a URL.
+        let said = error.render().to_string();
+        match without_queries(&said) {
+            std::borrow::Cow::Borrowed(_) => error.exit(),
+            std::borrow::Cow::Owned(shown) => {
+                eprint!("{shown}");
+                std::process::exit(error.exit_code())
+            }
+        }
+    });
 
     fcvm::cli::build_runtime(&cli.cmd)?.block_on(run(cli))
 }
@@ -165,7 +180,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
     let scope = match scope {
         Ok(scope) => scope,
         Err(e) => {
-            error!("Error: {:#}", e);
+            error!("Error: {}", without_queries(&format!("{e:#}")));
             std::process::exit(1);
         }
     };
@@ -211,7 +226,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
 
     // Handle errors
     if let Err(e) = &result {
-        error!("Error: {:#}", e);
+        error!("Error: {}", without_queries(&format!("{e:#}")));
         std::process::exit(commands::podman::process_exit_status(e));
     }
 
