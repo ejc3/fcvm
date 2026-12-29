@@ -153,7 +153,7 @@ async function main() {
     console.log('--- Sandbox Lifecycle ---');
     let sandbox: Awaited<ReturnType<typeof compute.instances.create>>;
     try {
-      sandbox = await compute.instances.create();
+      sandbox = await compute.instances.create({ envs: { CREATE_VAR: 'from_create' }, timeout: 600000 });
       assert(!!sandbox.sandboxId, 'sandboxId should be set');
       pass(`create sandbox (id=${sandbox.sandboxId})`);
     } catch (err) {
@@ -248,6 +248,26 @@ async function main() {
       pass('runCommand (env vars)');
     } catch (err) {
       fail('runCommand (env vars)', err);
+    }
+
+    // Test: an environment variable given at create
+    try {
+      const result = await sandbox.runCommand('echo $CREATE_VAR');
+      assertEqual(result.stdout.trim(), 'from_create', 'env var from create');
+      pass('create (envs)');
+    } catch (err) {
+      fail('create (envs)', err);
+    }
+
+    // Test: what serve cannot do is refused, not done some other way
+    for (const [name, options] of [['background', { background: true }], ['timeout', { timeout: 1000 }]] as const) {
+      try {
+        const refusal = await sandbox.runCommand('true', options).then(() => 'none', (err) => String(err));
+        assert(refusal.includes('fcvm serve cannot'), `expected a refusal, got ${refusal}`);
+        pass(`runCommand (${name} refused)`);
+      } catch (err) {
+        fail(`runCommand (${name} refused)`, err);
+      }
     }
 
     // Test: Run command with cwd
@@ -428,6 +448,14 @@ async function main() {
       pass('verify sandbox destroyed');
     } catch (err) {
       fail('verify sandbox destroyed', err);
+    }
+
+    try {
+      const refusal = await sandbox.getInfo().then((info) => info.status, (err) => String(err));
+      assert(refusal.includes('404'), `expected a 404, got ${refusal}`);
+      pass('getInfo of a destroyed sandbox');
+    } catch (err) {
+      fail('getInfo of a destroyed sandbox', err);
     }
 
     // =====================================================================
