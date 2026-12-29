@@ -40,7 +40,16 @@ Speed over 14 recorded sites against stock in the same boot, geometric mean of t
 | Blood Browser | host | 140 | 0 | -56.8% | -79.8% | | 24 of 28 |
 | Blood Browser | clones | 112 | 0 | -41.8% | -64.9% | -43.1% | 24 of 28 |
 
-In a later campaign all kept steps matched 26 of 28 on the host. Both others were rtp.pt, at .987 and .989, where stock against itself goes down to .993. The function order was recorded on these same 14 sites. With an order that had not seen the four memory pages the host figures are -5.3% ms and -9.1% CPU.
+In a later campaign all kept steps matched 26 of 28 on the host. Both others were rtp.pt, at .987 and .989, where stock against itself goes down to .993. The function order and the preload list were recorded on these same 14 sites, so the table above describes pages the build was made for. A second build and list were recorded without the four pages of the memory tables. On those four pages, against stock:
+
+| arm | where | ms | CPU | own memory at the picture |
+|---|---|---|---|---|
+| all kept steps, pages not seen | host | -4.7% [-8.7, -3.1] | -7.6% [-8.9, -7.2] | |
+| all kept steps, pages not seen | clones | -8.7% [-11.4, -6.5] | -23.7% [-25.2, -22.7] | -8.2% [-9.2, -6.7] |
+| all kept steps, pages seen | clones | -10.1% [-12.7, -8.7] | -26.7% [-27.8, -25.9] | -19.4% [-20.3, -18.2] |
+| settings only, pages seen | clones | +0.1% [-2.8, +2.9] | -18.6% [-20.3, -17.7] | -16.0% [-17.4, -15.0] |
+
+For a page outside the recording, expect these. In a clone most of the memory saved depends on the preload list having seen the page, or one like it. The settings alone were not measured with a list that had not seen the pages.
 
 ## The steps
 
