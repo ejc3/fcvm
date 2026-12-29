@@ -576,12 +576,16 @@ fn check_dir(path: &Path, owners: &[u32]) -> Result<()> {
         } else {
             "Remove it if no fcvm uses it".to_string()
         };
+        let mut named = owners.to_vec();
+        // The store's owner and the user running fcvm are usually one uid.
+        named.sort_unstable();
+        named.dedup();
         bail!(
             "refusing the runtime directory {}: it must be a directory owned by uid {} that \
              no one else can write (found uid {}, mode {:o}{}). {fix}, or set \
              FCVM_RUNTIME_DIR (paths.runtime_dir) to a directory that is",
             path.display(),
-            owners
+            named
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
@@ -2610,5 +2614,21 @@ mod tests {
                 "{dir:?}"
             );
         }
+    }
+
+    /// The owner of a store and the user running fcvm are usually the same uid.
+    #[test]
+    fn the_refusal_names_each_owner_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let other = me + 1;
+        let refusal = check_dir(dir.path(), &[me, other, me])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains(&format!("owned by uid {me} or {other} that")),
+            "{refusal}"
+        );
     }
 }
