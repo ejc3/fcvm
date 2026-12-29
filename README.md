@@ -330,14 +330,15 @@ sudo ./fcvm podman run --name outer --network bridged \
 
 # Inner VM (inside outer), from another terminal
 sudo ./fcvm exec --name outer --vm -- /bin/sh -c '
-    export FCVM_DATA_DIR=/mnt/fcvm-btrfs/nd/inner
-    mkdir -p "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
+    mkdir -p /mnt/fcvm-btrfs/nd
+    FCVM_DATA_DIR=$(mktemp -d /mnt/fcvm-btrfs/nd/XXXXXXXX) || exit 1
+    export FCVM_DATA_DIR
     exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
 ```
 
 Give the fcvm in each outer VM a data directory of its own, as here. File locks do not reach
-from a guest to the host through `--map`, so an inner fcvm that used the host's data directory
-could take the host's running VMs for abandoned ones and clean them up.
+from a guest to the host through `--map`, so an inner fcvm that shared one with the host or with
+another outer VM could take their running VMs for abandoned ones and clean them up.
 
 A `--kernel-profile nested` VM started with no `--mem` gets 2048 MiB (the profile's
 `default_mem_mib`): an inner VM of the default 1024 MiB is anonymous memory in the outer one,

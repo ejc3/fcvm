@@ -95,14 +95,15 @@ sudo "$FCVM" exec --name outer-vm --vm -- dmesg | grep -i kvm
 
 # Run inner VM
 sudo "$FCVM" exec --name outer-vm --vm -- /bin/sh -c '
-    export FCVM_DATA_DIR=/mnt/fcvm-btrfs/nd/inner
-    mkdir -p "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
+    mkdir -p /mnt/fcvm-btrfs/nd
+    FCVM_DATA_DIR=$(mktemp -d /mnt/fcvm-btrfs/nd/XXXXXXXX) || exit 1
+    export FCVM_DATA_DIR
     exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
 ```
 
-The inner fcvm needs a data directory of its own. File locks do not reach from a guest to the host
-through `--map`, so an inner fcvm that used the host's data directory could take the host's running
-VMs for abandoned ones and clean them up (#1393).
+The fcvm in each outer VM needs a data directory of its own. File locks do not reach from a guest to
+the host through `--map`, so an inner fcvm that shared one with the host or with another outer VM
+could take their running VMs for abandoned ones and clean them up (#1393).
 
 ## How It Works
 
