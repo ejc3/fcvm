@@ -14879,10 +14879,43 @@ mod tests {
         }
     }
 
-    /// A page of guest memory registered with a userfaultfd, of the first page size of this
-    /// host that has no free page in its pool: the userfaultfd, the page's address and size,
-    /// and bytes to copy into it.
-    fn page_of_an_empty_pool() -> (Uffd, usize, usize, &'static [u8]) {
+    /// fcvm#3108: eight clones on 2 MiB pages used up the pool, and each then faulted on one
+    /// page 70,000 times a second for as long as it ran. The kernel answers a copy that finds
+    /// no free page with EEXIST, which was taken for a page that is there.
+    ///
+    /// Every page size of this host whose pool has no free page is tried, so the test sets up
+    /// no pool and takes no page from another test. The kernel's answer depends on the size.
+    /// On arm64 (7.0) it is EEXIST for 32 MiB pages, as it was for the clones' 2 MiB ones, and
+    /// ENOMEM for 64 KiB and 1 GiB ones. So where only the 1 GiB pool is empty, as on an
+    /// x86_64 host with 2 MiB pages set aside, this passes without the check too.
+    ///
+    /// RED without the check: "an empty pool of 33554432 byte pages was reported as
+    /// AlreadyPresent".
+    #[test]
+    fn a_copy_that_finds_the_page_pool_empty_fails_and_does_not_count_as_there() {
+        for page_size in empty_pool_page_sizes() {
+            a_copy_into_an_empty_pool_fails(page_size, &ReplayGate::default());
+        }
+    }
+
+    /// #3137: a marker on the page can end the VMM before the memory server has recorded why
+    /// it ends the clone. With the VMM's page map to look in, the page is left as it was.
+    ///
+    /// RED with the marker: "a marker was left on the page".
+    #[test]
+    fn an_empty_page_pool_leaves_no_marker_where_the_page_map_tells() {
+        for page_size in empty_pool_page_sizes() {
+            let gate = ReplayGate::default();
+            gate.watch_vmm(std::process::id());
+            let (uffd, guest) = a_copy_into_an_empty_pool_fails(page_size, &gate);
+            // A marker goes only where there is nothing, a marker included.
+            crate::uffd::protect::poison_without_waking(&uffd, guest, page_size)
+                .unwrap_or_else(|e| panic!("a marker was left on the page of {page_size}: {e}"));
+        }
+    }
+
+    /// The page sizes of this host that have no free page in their pool.
+    fn empty_pool_page_sizes() -> Vec<usize> {
         let read = |path: std::path::PathBuf| -> usize {
             std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
@@ -14903,12 +14936,12 @@ mod tests {
             .collect();
         sizes.sort();
         assert!(!sizes.is_empty(), "every hugetlb pool here has free pages");
-        for page_size in sizes {
-            a_copy_into_an_empty_pool_fails(page_size);
-        }
+        sizes
     }
 
-    fn a_copy_into_an_empty_pool_fails(page_size: usize) {
+    /// Two faults on a page of `page_size`, the second another vCPU's, which must not be woken
+    /// either. Returns the userfaultfd and the page's address.
+    fn a_copy_into_an_empty_pool_fails(page_size: usize, gate: &ReplayGate) -> (Uffd, usize) {
         let map = |flags: libc::c_int| {
             // SAFETY: a fresh anonymous mapping, unmapped with the process.
             let at = unsafe {
@@ -14936,62 +14969,28 @@ mod tests {
             .expect("creating a userfaultfd");
         uffd.register(guest, page_size).expect("registering");
 
-        (uffd, guest as usize, page_size, source)
-    }
-
-    /// Two faults on the page: the second is another vCPU's, which must not be woken either.
-    fn both_faults_find_the_pool_empty(
-        gate: &ReplayGate,
-        uffd: &Uffd,
-        guest: usize,
-        page_size: usize,
-        source: &[u8],
-    ) {
         for fault in ["first", "second"] {
-            match copy_page(uffd, "empty-pool", gate, source, guest, 0, page_size, false) {
+            match copy_page(
+                &uffd,
+                "empty-pool",
+                gate,
+                source,
+                guest as usize,
+                0,
+                page_size,
+                false,
+            ) {
                 Err(error) => assert!(
                     format!("{error:#}").contains(&format!("os error {}", libc::ENOMEM)),
-                    "the {fault} fault: {error:#}"
+                    "{page_size} bytes, the {fault} fault: {error:#}"
                 ),
                 Ok(FaultOutcome::AlreadyPresent) => {
-                    panic!("an empty pool was reported as AlreadyPresent")
+                    panic!("an empty pool of {page_size} byte pages was reported as AlreadyPresent")
                 }
                 Ok(_) => panic!("the {fault} copy found a page in an empty pool"),
             }
         }
-    }
-
-    /// fcvm#3108: eight clones on 2 MiB pages used up the pool, and each then faulted on one
-    /// page 70,000 times a second for as long as it ran. The kernel answers a copy that finds
-    /// no free page with EEXIST, which was taken for a page that is there.
-    ///
-    /// Every page size of this host whose pool has no free page is tried, so the test sets up
-    /// no pool and takes no page from another test. The kernel's answer depends on the size.
-    /// On arm64 (7.0) it is EEXIST for 32 MiB pages, as it was for the clones' 2 MiB ones, and
-    /// ENOMEM for 64 KiB and 1 GiB ones. So where only the 1 GiB pool is empty, as on an
-    /// x86_64 host with 2 MiB pages set aside, this passes without the check too.
-    ///
-    /// RED without the check: "an empty pool of 33554432 byte pages was reported as
-    /// AlreadyPresent".
-    #[test]
-    fn a_copy_that_finds_the_page_pool_empty_fails_and_does_not_count_as_there() {
-        let (uffd, guest, page_size, source) = page_of_an_empty_pool();
-        both_faults_find_the_pool_empty(&ReplayGate::default(), &uffd, guest, page_size, source);
-    }
-
-    /// #3137: a marker on the page can end the VMM before the memory server has recorded why
-    /// it ends the clone. With the VMM's page map to look in, the page is left as it was.
-    ///
-    /// RED with the marker: "a marker was left on the page".
-    #[test]
-    fn an_empty_page_pool_leaves_no_marker_where_the_page_map_tells() {
-        let (uffd, guest, page_size, source) = page_of_an_empty_pool();
-        let gate = ReplayGate::default();
-        gate.watch_vmm(std::process::id());
-        both_faults_find_the_pool_empty(&gate, &uffd, guest, page_size, source);
-        // A marker goes only where there is nothing, a marker included.
-        crate::uffd::protect::poison_without_waking(&uffd, guest, page_size)
-            .expect("a marker was left on the page");
+        (uffd, guest as usize)
     }
 
     /// A page that is there is still told from one that is not: only a hole takes the marker.
