@@ -328,6 +328,37 @@ async fn serve_restores_a_sandbox_with_its_command_already_running() -> Result<(
     Ok(())
 }
 
+/// The bytes in the write set the server records for snapshot `name`, once it has.
+async fn recorded_write_set(name: &str) -> Result<u64> {
+    let dir = fcvm::paths::snapshot_dir().join(name);
+    let find = || {
+        std::fs::read_dir(&dir).ok()?.flatten().find_map(|entry| {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let (_, key) = file.split_once(".write-set-")?;
+            (!key.contains('.')).then(|| entry.path())
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let path = loop {
+        if let Some(path) = find() {
+            break path;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the server did not record a write set for snapshot {name}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // A line a run: its offset in the memory image and its length.
+    std::fs::read_to_string(&path)?
+        .lines()
+        .map(|line| {
+            let (_, length) = line.split_once(' ').context("a line without a length")?;
+            anyhow::Ok(length.parse::<u64>()?)
+        })
+        .sum()
+}
+
 /// After the first sandbox of a kind, the server records the write set of the snapshot it saved,
 /// with no other sandbox started, and leaves the snapshot itself as it was. The sandboxes on both
 /// sides of the recording run the container that was started once.
@@ -350,24 +381,7 @@ async fn serve_records_the_write_set_of_the_snapshot_its_sandboxes_start_from() 
     let name = config
         .snapshot_name
         .context("the first sandbox saved no snapshot")?;
-    let dir = fcvm::paths::snapshot_dir().join(&name);
-    let write_set = || {
-        std::fs::read_dir(&dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let file = entry.file_name().to_string_lossy().into_owned();
-                file.split_once(".write-set-")
-                    .is_some_and(|(_, key)| !key.contains('.'))
-            })
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !write_set() {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the server did not record a write set for snapshot {name}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    recorded_write_set(&name).await?;
 
     let second = create_with(&client, &base, request).await?;
     assert_eq!(
@@ -386,6 +400,50 @@ async fn serve_records_the_write_set_of_the_snapshot_its_sandboxes_start_from() 
         assert_eq!(starts.trim(), mark);
         destroy(&client, &base, id).await?;
     }
+
+    common::kill_process(serve.id().context("serve pid")?).await;
+    let _ = serve.wait().await;
+    Ok(())
+}
+
+/// What the guest writes in the first two seconds after a restore stays within a budget. Every
+/// sandbox of the snapshot is given those pages as private memory before it runs, so they are
+/// both start time and memory, and a daemon or a timer added to the guest shows here.
+///
+/// An idle container recorded 7.4 MiB when this was written (arm64, three runs).
+///
+/// RED BEFORE THE FIX: with the podman exec back in the clone that records (e67b6552), it was
+/// 25.5 MiB.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_sandbox_writes_little_after_its_restore() -> Result<()> {
+    const BUDGET_MIB: u64 = 16;
+    let (mut serve, base) = start_serve(&[], true).await?;
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
+    let (mark, ..) = common::unique_names("write-budget");
+    // Its own snapshot key, so no other test's sandbox records it.
+    let request = serde_json::json!({
+        "image": common::TEST_IMAGE,
+        "command": format!("sh -c 'exec sleep 100000 # {mark}'"),
+    });
+
+    let sandbox = create_with(&client, &base, request).await?;
+    let name = state_of(&sandbox)
+        .await?
+        .config
+        .snapshot_name
+        .context("the sandbox saved no snapshot")?;
+    let bytes = recorded_write_set(&name).await?;
+    println!("an idle sandbox wrote {} KiB", bytes >> 10);
+    assert!(
+        (1 << 20..=BUDGET_MIB << 20).contains(&bytes),
+        "an idle sandbox wrote {} KiB in its first seconds, over the budget of {BUDGET_MIB} MiB \
+         (or almost nothing, which is no recording of a guest): find what the guest runs after \
+         a restore",
+        bytes >> 10
+    );
+    destroy(&client, &base, &sandbox).await?;
 
     common::kill_process(serve.id().context("serve pid")?).await;
     let _ = serve.wait().await;
