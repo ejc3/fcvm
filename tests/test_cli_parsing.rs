@@ -639,3 +639,54 @@ fn help_that_names_a_url_query_goes_to_stdout() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("starts-demo"), "stdout: {stdout:?}");
 }
+
+/// `fcvm serve` says at every start that its sandboxes keep their states on the store, where
+/// starts are slower, and how to change that. fcvm also warns once per boot, from whichever
+/// command first uses the data directory, and that one can be a command whose output is dropped.
+#[test]
+fn serve_warns_at_each_start_that_its_states_are_on_the_store() {
+    use std::io::BufRead;
+    let fcvm_path = common::find_fcvm_binary().expect("fcvm binary not found");
+    let data = tempfile::tempdir().expect("temporary data directory");
+    // This boot's directory on the store, in use: then it is the runtime directory whatever
+    // the host has under /run.
+    let boot: String = fcvm::runtime_dir::Host::current()
+        .expect("this host's boot id and uid")
+        .boot_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    let runtime = data.path().join("run").join(format!("boot-{boot}"));
+    std::fs::create_dir_all(&runtime).expect("the store's runtime directory");
+    std::fs::write(runtime.join("store"), "").expect("its record");
+
+    let mut serve = Command::new(&fcvm_path);
+    serve
+        .args(["serve", "--port", "0", "--ready-networks", "0"])
+        .env("FCVM_DATA_DIR", data.path())
+        .env_remove("FCVM_RUNTIME_DIR")
+        .env("RUST_LOG", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    common::set_test_pdeathsig_std(&mut serve);
+    let mut serve = serve.spawn().expect("starting fcvm serve");
+    let stderr = std::io::BufReader::new(serve.stderr.take().expect("piped stderr"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            if line.contains("slow path") {
+                let _ = tx.send(line);
+            }
+        }
+    });
+    let warning = rx.recv_timeout(std::time::Duration::from_secs(60));
+    serve.kill().expect("stopping fcvm serve");
+    serve.wait().expect("reaping fcvm serve");
+    reader.join().expect("the stderr reader");
+    let warning = warning.expect("serve did not warn that its states are on the store");
+    assert!(
+        warning.contains("sudo fcvm setup --runtime-dir"),
+        "{warning}"
+    );
+}

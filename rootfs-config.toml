@@ -472,6 +472,18 @@ disable = [
     # udisks2 and more). A snapshot taken before then carried that wait into every clone, which
     # then ran all of those jobs together about 120 s after the guest booted.
     "systemd-networkd-wait-online.service",
+    # Daemons and a login prompt that nothing in the guest uses. The containers do not see them
+    # either: their sockets are in the guest's /run, which no container has. Every one that
+    # wakes after a restore costs each clone the pages it writes. polkitd ran only because
+    # these ask for it over D-Bus. The journal keeps what rsyslog copied to /var/log/syslog.
+    "ModemManager.service",
+    "networkd-dispatcher.service",
+    "udisks2.service",
+    "unattended-upgrades.service",
+    "rsyslog.service",
+    # rsyslog's alias, which syslog.socket would start it by.
+    "syslog.service",
+    "getty@tty1.service",
 ]
 
 [files]

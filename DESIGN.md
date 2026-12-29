@@ -893,6 +893,8 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 - Where the namespace cannot take guest TCP (no `nft`, no `nft_tproxy`), fcvm logs one warning and guest TCP goes over vsock to the egress proxy, as under pasta. There the gateway connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection).
 - Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. Each packet leaves with the TTL it had when fcvm read it, and an ICMP error the host gets for one goes to the guest from the host that sent it, so path MTU discovery and traceroute work in the guest. It drops and counts every other protocol and fragments, as pasta does.
 - The namespace's kernel answers ARP and neighbour solicitations for the gateways with the bridge's pinned MAC, and forwards between the bridge and the TUN. The bridge has a fixed link-local address, `fe80::fc:ff:fe00:201`, added without duplicate detection: a reply from the TUN carries an address the namespace does not have, and the kernel sources its solicitation for the guest from the link-local address, or sends none without one. Nothing outside the VM's user and network namespaces changes: no host netfilter rule, no host sysctl, no root.
+- It also works where `/proc/sys` is mounted read-only, as in a rootless container. fcvm makes the IPv4 settings over netlink everywhere. IPv6 forwarding and `proxy_ndp` have no netlink request, so where fcvm may not write them it carries the guest's IPv6 UDP and echo itself. The namespace holder opens a packet socket on the bridge, and over it fcvm answers solicitations for `fd00::2`, counts the hop limit down and sends the replies (`src/network/packet6.rs`). Guest TCP and published ports work as elsewhere, and a snapshot made on either kind of host restores on the other. fcvm uses the socket only there, because a kernel that forwards IPv6 also ignores the router advertisements and redirects a guest sends. Where it does not forward, a rule beside the TCP ones drops them. Without `nft` nothing does, which fcvm's warning also says, and a guest can change the IPv6 settings of its own namespace; the pool then destroys that namespace instead of lending it again.
+- The container needs `/dev/kvm` and `/dev/net/tun`. Without `nft` in its image, or without the kernel's `nft_tproxy`, guest TCP uses the egress proxy, with the warning above. So it does where the host has `br_netfilter` loaded: a new namespace starts with `net.bridge.bridge-nf-call-iptables` on, which takes the guest's TCP away from the rules, and a container cannot turn it off.
 - The gateways stand for the host's loopback, as under pasta: TCP to `10.0.2.2` reaches 127.0.0.1, or ::1 when 127.0.0.1 refuses; `fd00::2` reaches ::1, for UDP as well. An open TCP connection of the guest survives `snapshot create`, because both its ends are sockets of the host's kernel; a clone destroys the sockets it restored, as under pasta.
 - The guest's addresses, routes and MTU are the same under both stacks, so a snapshot made under one restores under the other, and the stack is not part of the snapshot key.
 - The guest's echo requests go out through unprivileged ping sockets, which the host's `net.ipv4.ping_group_range` must allow for the user running fcvm (it covers IPv6 too). A host whose range excludes that user drops them, and fcvm logs one warning naming the sysctl; `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"` allows every group.
@@ -2219,7 +2221,9 @@ snapshot's address on restore. The address is in no snapshot key.
 A clone also takes the restoring host's identity before its `--on-restore` hook runs.
 `snapshot run --host-ipv6 <ADDR>` (also read from `FCVM_HOST_IPV6`) replaces the host
 identity address the guest was booted with (`podman run --env HOST_IPV6=<ADDR>`) on lo,
-and on eth0 outside routed mode; without it the guest holds none. A disk-only snapshot's
+and on eth0 outside routed mode; without it the guest holds none. The address is there for
+services that look their host up. On eth0 it is deprecated, so the guest's outbound IPv6
+still leaves from the guest's own address, the only one the TUN stack carries. A disk-only snapshot's
 cold boot, and the relaunch of a clone whose guest reboots, get the same address as their
 `HOST_IPV6`. A `podman run` cache hit passes its own `HOST_IPV6`, which is not in the
 pre-start snapshot key, and the container the clone launches is given that value too. A
@@ -2229,6 +2233,26 @@ boot on the restoring host would give it, unless the snapshot was made with `--d
 restore that cannot write it fails. A running container that has the guest's list gets the
 new one too. A container with a resolv.conf of its own, or with other name servers in it,
 keeps what it has.
+
+#### A server's write sets (`fcvm serve`)
+
+A snapshot's write set lists the memory pages a VM writes in the 2 s after it is restored. It holds their locations, not what was written. For a VM restored from the snapshot's memory file, a Firecracker build that supports write sets copies those pages from the snapshot before the VM runs, so the VM does not take a copy-on-write fault for each (`src/storage/write_set.rs`).
+
+A VM records the set only if it is still running 2 s after its restore, and the VM that does so is itself restored without a set. A server whose sandboxes all end sooner would never have one. So the first time a running server creates a sandbox from a snapshot generation, it checks whether that generation has a set. If it has none, and is not marked as getting none, the server restores the snapshot in a VM of its own in the background (`snapshot run --record-write-set --publish none`, a hidden option). If a sandbox is already recording, that restore waits for it, and records only if the sandbox did not. The VM stops once it is healthy and the recording is over. Sandboxes created before the set is there start without it.
+
+- The extra VM resumes the snapshot's container, with outbound network and no published ports. A workload that calls out when it resumes does so from this VM as well.
+- The server makes one recording at a time, and one attempt for each generation until the server restarts. A failure is logged as a warning, and sandboxes keep starting as before. The attempt is stopped after `--create-timeout` plus 60 s, or when the server shuts down.
+- When the VM wrote more than a quarter of the memory image, or nothing, the generation is marked as getting no set. Nothing records it again, and its sandboxes start without one.
+- `--no-record-write-sets` turns the server's recording off. Sets already recorded are still used, and a sandbox that lives 2 s after its restore can still record a set. With `--no-snapshot` no sandbox is restored from a snapshot, so there is no set.
+
+Measured on 2026-12-28 on one x86 host with 96 hardware threads, in one boot: 512 MiB VMs, 100 created at once, timed until all 100 had answered their first command. Each snapshot was measured without a set and then with one, taking the median of four rounds each. The table gives the median over six snapshots of each kind:
+
+| Container | Without a set | With a set |
+|---|---|---|
+| idle | 247 ms, 20.1 MiB per VM | 209 ms, 21.9 MiB per VM |
+| a Python server | 356 ms, 34.2 MiB per VM | 318 ms, 36.5 MiB per VM |
+
+The set made all six idle snapshots faster (by 30 to 49 ms), and five of the six with the Python server (by 27 to 66 ms; the sixth was 12 ms slower). Memory is higher because each VM holds its own copy of every page in the set.
 
 #### `fcvm snapshot ls`
 
@@ -3017,7 +3041,7 @@ prune:
 | `FCVM_KEEP_FIRECRACKER_LOG` | unset | Set to anything but empty or `0`, teardown copies the last 16 MiB of the VM's `firecracker.log` to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix` of `podman run` and `snapshot run`: routed mode's prefix, for a host whose own addresses are not a routable /64 |
 | `FCVM_NETPOOL_NAME` | none | The namespace pool a clone takes its namespace from and `fcvm netpool` runs or reports on. Without it, the user's shared one |
-| `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack` of `podman run`, `snapshot run` and `netpool serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
+| `FCVM_ROOTLESS_STACK` | `pasta`, and `tun` for `fcvm serve` | `--rootless-stack` of `podman run`, `podman prepare`, `snapshot run`, `netpool serve` and `serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
 | `FCVM_UFFD_MODE` | `copy` | `--uffd-mode` of `snapshot serve`, and the mode of the memory server `snapshot run --snapshot` starts for itself: `copy` or `minor`. An NV2 snapshot is always served in copy mode |
 | `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own instead of the snapshot's memory file (for debugging and tests, and for `--consume-parent`) |
 | `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes before its `--on-restore` hook |
@@ -3509,6 +3533,10 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 - **Snapshot contains full VM state**: Including memory (may have secrets)
 - **Encrypt snapshots**: Option to encrypt at rest (future)
 - **Access control**: Snapshots stored in user-owned directories
+
+### `fcvm serve`
+
+`fcvm serve` checks no credentials and listens on 127.0.0.1, so to keep web pages in a browser on the same host from using it, it answers 403 to any request whose `Host` is not a loopback name or address or whose `Origin` is not the server's own.
 
 ### Confining the VMM (`--confine`)
 
