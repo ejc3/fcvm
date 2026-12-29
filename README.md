@@ -579,7 +579,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | Command | Description |
 |---------|-------------|
 | `fcvm setup` | Download the kernel, install the pinned Firecracker and pasta, and create the rootfs (5 to 10 minutes the first run, then cached) |
-| `sudo fcvm setup --runtime-dir` | Only make the directory in memory where running VMs keep their state (`/run/fcvm-<uid>`), now and at every boot. Used from the next boot if a VM has already started in this one. A full setup run as root does this too |
+| `sudo fcvm setup --runtime-dir` | Create only the directory in memory where running VMs keep their state (`/run/fcvm-<uid>`), now and at every boot. Used from the next boot if a VM has already started in this one. A full setup run as root does this too |
 | `fcvm setup --cloud-hypervisor` | Install the Cloud Hypervisor backend binary, from a published build or from source (content-addressed, on demand) |
 | `fcvm podman run` | Run container in a microVM (backend selected with `--hypervisor`, default `firecracker`) |
 | `fcvm podman prepare` | Build and verify a startup snapshot, then reap the VM that produced it (`--tag`, `--force`) |
