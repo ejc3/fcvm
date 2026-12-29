@@ -15,6 +15,10 @@
 //! event, and lets a busy one finish. An event that arrives later gets a new worker. The
 //! property sent is an empty one, which udevd drops from its table, where it never was.
 //!
+//! An exited worker's memory is freed by RCU callbacks tens of milliseconds later. In a
+//! snapshot taken before they ran, every clone runs them, at about 1.1 MiB each, so the
+//! prepare also waits for the callbacks that are queued ([`wait_for_the_frees`]).
+//!
 //! The command goes to this guest's own udevd over [`CONTROL`]; a udevd in a container is
 //! not asked anything.
 
@@ -38,6 +42,11 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(1);
 /// One that is handling an event for longer than this is left to finish it, and exits then.
 const EXIT_LIMIT: Duration = Duration::from_millis(250);
 
+/// Written, it returns once every RCU callback queued before has run (`rcu_barrier`).
+const RCU_BARRIER: &str = "/sys/module/rcutree/parameters/do_rcu_barrier";
+/// How long the prepare waits for it. It took 31 to 38 ms.
+const RCU_LIMIT: Duration = Duration::from_millis(500);
+
 /// Retire udevd's idle workers and wait for them to be gone, for [`COMMAND_LIMIT`] and
 /// [`EXIT_LIMIT`] at most. A failure is logged and costs the clones the memory above,
 /// nothing else.
@@ -58,6 +67,21 @@ pub fn retire_idle_workers() {
         ),
         Err(error) => {
             eprintln!("[fc-agent] WARNING: udevd's idle workers were not retired: {error:#}")
+        }
+    }
+}
+
+/// Wait for the queued RCU callbacks, the exited workers' frees among them, for
+/// [`RCU_LIMIT`] at most. It changes nothing in the guest. A failure is only logged.
+pub fn wait_for_the_frees() {
+    let (done, waited) = std::sync::mpsc::channel();
+    // On a thread of its own: the write cannot be interrupted.
+    std::thread::spawn(move || done.send(std::fs::write(RCU_BARRIER, "1")));
+    match waited.recv_timeout(RCU_LIMIT) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("[fc-agent] WARNING: writing {RCU_BARRIER}: {error}"),
+        Err(_) => {
+            eprintln!("[fc-agent] WARNING: RCU callbacks were still running after {RCU_LIMIT:?}")
         }
     }
 }
@@ -192,16 +216,24 @@ mod tests {
         let main = include_str!("main.rs");
         let main = &main[..main.find("#[cfg(test)]\nmod tests {").unwrap()];
         let squeezed: String = main.split_whitespace().collect();
-        let asked = "ifargs.iter().any(|arg|arg==udev::RETIRE_UDEV_WORKERS_ARG){\
+        let asked = "letretire_workers=args.iter().any(|arg|arg==udev::RETIRE_UDEV_WORKERS_ARG);\
+                     ifretire_workers{\
                      ifletErr(error)=tokio::task::spawn_blocking(udev::retire_idle_workers).await{";
         let at = squeezed
             .find(asked)
             .expect("the prepare does not retire the workers");
         assert_eq!(squeezed.matches("retire_idle_workers").count(), 1);
-        assert!(
-            at < squeezed
-                .find("snapshot_network::prepare_snapshot_network(token,")
-                .unwrap()
-        );
+        // Their frees are waited for as late as the open network allows: what the warm-up
+        // leaves is freed too.
+        let warm = squeezed
+            .find("restore_warmup::warm_restore_files).await")
+            .unwrap();
+        let frees = squeezed
+            .find("ifretire_workers{ifletErr(error)=tokio::task::spawn_blocking(udev::wait_for_the_frees).await{")
+            .expect("the prepare does not wait for the workers' frees");
+        let network = squeezed
+            .find("snapshot_network::prepare_snapshot_network(token,")
+            .unwrap();
+        assert!(at < warm && warm < frees && frees < network);
     }
 }

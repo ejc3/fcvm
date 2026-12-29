@@ -199,7 +199,9 @@ async fn main() {
                 Ok(token) => {
                     prepare_steps::begin();
                     // While the guest's network is still open, and bounded (udev).
-                    if args.iter().any(|arg| arg == udev::RETIRE_UDEV_WORKERS_ARG) {
+                    let retire_workers =
+                        args.iter().any(|arg| arg == udev::RETIRE_UDEV_WORKERS_ARG);
+                    if retire_workers {
                         if let Err(error) =
                             tokio::task::spawn_blocking(udev::retire_idle_workers).await
                         {
@@ -216,6 +218,14 @@ async fn main() {
                         eprintln!("[fc-agent] restore warm-up did not finish: {error}");
                     }
                     prepare_steps::done("warm_up");
+                    if retire_workers {
+                        if let Err(error) =
+                            tokio::task::spawn_blocking(udev::wait_for_the_frees).await
+                        {
+                            eprintln!("[fc-agent] waiting for RCU callbacks panicked: {error}");
+                        }
+                        prepare_steps::done("rcu_callbacks");
+                    }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {
