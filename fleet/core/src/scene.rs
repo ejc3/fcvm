@@ -103,12 +103,44 @@ impl WeatherKey {
     }
 }
 
+/// The time of day at scene time `t` (PROTOCOL.md, "Time of day keys"). Between two keys the
+/// renderer moves evenly and always forward through the day (0.815 to 0.185 passes
+/// midnight); before the first key and after the last it holds the nearest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimeOfDayKey {
+    pub t: f64,
+    /// Fraction of the day in [0, 1], as [`Scene::time_of_day`].
+    pub time_of_day: f64,
+}
+
+/// The time of day at scene time `t` as the renderer computes it (fleet/renderer/src/scene.cpp
+/// `time_of_day_at`). None without keys.
+pub fn time_of_day_at(keys: &[TimeOfDayKey], t: f64) -> Option<f64> {
+    let (first, last) = (keys.first()?, keys.last()?);
+    if t <= first.t {
+        return Some(first.time_of_day);
+    }
+    if t >= last.t {
+        return Some(last.time_of_day);
+    }
+    let i = keys.partition_point(|k| k.t <= t) - 1;
+    let (a, b) = (keys[i], keys[i + 1]);
+    let ahead = (b.time_of_day - a.time_of_day).rem_euclid(1.0);
+    Some((a.time_of_day + ahead * (t - a.t) / (b.t - a.t)).rem_euclid(1.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub epoch_unix_ms: u64,
     pub camera: Vec<Keyframe>,
-    /// Fraction of the day in [0, 1]: 0.25 sunrise, 0.5 noon, 0.75 sunset.
+    /// Fraction of the day in [0, 1]: 0.25 sunrise, 0.5 noon, 0.75 sunset. The value now: a
+    /// renderer that has `time_of_day_keys` draws those instead.
     pub time_of_day: f64,
+    /// The time of day by scene time, sorted by `t` (the renderer takes at most 64), so that
+    /// every renderer draws the same light in the same frame whenever its scene arrived.
+    /// Empty means `time_of_day` throughout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_of_day_keys: Vec<TimeOfDayKey>,
     pub words: Vec<Word>,
     pub lights: Vec<Light>,
     /// Weather keys, sorted by `t` (the renderer takes at most 64); empty means the renderer's
@@ -141,6 +173,7 @@ impl Scene {
                 intent: None,
             }],
             time_of_day: 0.30,
+            time_of_day_keys: Vec::new(),
             words: Vec::new(),
             lights: Vec::new(),
             weather: Vec::new(),
@@ -330,6 +363,52 @@ mod tests {
         assert!((m.pos[2] + 5.0).abs() < 1e-9 && m.pos[0].abs() < 1e-9);
         let turned = drag(&k, 90.0, 0.0, 0.0);
         assert!((turned.look[0] - 10.0).abs() < 1e-9, "{turned:?}");
+    }
+
+    #[test]
+    fn time_of_day_keys_go_forward_past_midnight_and_hold_outside_themselves() {
+        let key = |t: f64, time_of_day: f64| TimeOfDayKey { t, time_of_day };
+        let keys = [key(10.0, 0.8), key(20.0, 0.2), key(30.0, 0.2)];
+        let at = |t: f64| time_of_day_at(&keys, t).unwrap();
+        assert_eq!(
+            (at(-5.0), at(10.0), at(20.0), at(99.0)),
+            (0.8, 0.8, 0.2, 0.2)
+        );
+        assert!((at(12.5) - 0.9).abs() < 1e-9, "{}", at(12.5));
+        assert!((at(17.5) - 0.1).abs() < 1e-9, "{}", at(17.5));
+        assert_eq!(at(25.0), 0.2, "two equal keys are a still light, not a day");
+        assert_eq!(time_of_day_at(&[], 3.0), None);
+    }
+
+    /// Coordinators, agents and renderers are deployed hours apart.
+    #[test]
+    fn a_scene_with_and_without_time_of_day_keys_passes_both_ways() {
+        use crate::protocol::SharedScene;
+        let whole = crate::tiling::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        // From a coordinator without the keys: the renderer is sent none, and time_of_day.
+        let mut s = Scene::new(0);
+        let old = serde_json::to_value(SharedScene::new(&s, 2.0)).unwrap();
+        assert!(old.get("time_of_day_keys").is_none(), "{old}");
+        let old: SharedScene = serde_json::from_value(old).unwrap();
+        let body = serde_json::to_value(old.for_renderer(whole)).unwrap();
+        assert!(body.get("time_of_day_keys").is_none(), "{body}");
+        assert_eq!(body["time_of_day"], 0.3);
+        // With them: the renderer gets both, so one from before the keys has time_of_day.
+        let director = crate::director::Director::new(1, 0.0);
+        s.time_of_day_keys = director.time_of_day_keys();
+        let new = serde_json::to_value(SharedScene::new(&s, 2.0)).unwrap();
+        let new: SharedScene = serde_json::from_value(new).unwrap();
+        let body = serde_json::to_value(new.for_renderer(whole)).unwrap();
+        assert_eq!(
+            body["time_of_day_keys"],
+            serde_json::json!([{"t": 0.0, "time_of_day": 0.71}])
+        );
+        assert_eq!(body["time_of_day"], 0.3);
     }
 
     #[test]

@@ -34,6 +34,12 @@ struct WeatherKey {
   double rays = 0;             // crepuscular rays: haze lit by the sun through the gaps between clouds
   double snow_line_km = 1.6;   // altitude where snow starts on flatter ground
 };
+// The time of day at scene time t (PROTOCOL.md, "Time of day keys"): between two keys it
+// moves evenly and forward through the day, before the first and after the last it holds.
+struct TimeOfDayKey {
+  double t;
+  double time_of_day;
+};
 struct Rect {
   double x = 0, y = 0, w = 1, h = 1;
 };
@@ -43,7 +49,8 @@ struct Scene {
   Rect rect;
   double image_aspect = 16.0 / 9.0;
   std::vector<Keyframe> camera;  // sorted by t
-  double time_of_day = 0.35;
+  double time_of_day = 0.35;                // where time_of_day_keys is empty
+  std::vector<TimeOfDayKey> time_of_day_keys;  // sorted by t
   std::vector<SceneWord> words;    // sorted by t
   std::vector<SceneLight> lights;  // sorted by t
   std::vector<WeatherKey> weather; // sorted by t; empty: WeatherKey's defaults
@@ -90,6 +97,9 @@ CamPose camera_at(const std::vector<Keyframe>& kf, double t);
 Scene held_reference(const Scene& s, double t);
 // The weather at scene time t (eased between keys).
 WeatherKey weather_at(const std::vector<WeatherKey>& keys, double t);
+// The time of day at scene time t: the keys', or without any the scene's one value.
+// `moving` (optional): whether it changes at t.
+double time_of_day_at(const Scene& s, double t, bool* moving = nullptr);
 // Scene time that drives the camera and animation (wraps for the demo loop).
 double scene_time(const Scene& s, double t);
 // The tile height that gives a whole image full_h pixels tall for rect r (the
