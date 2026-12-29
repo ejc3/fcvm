@@ -3357,10 +3357,14 @@ async fn a_poster_reads_the_whole_image_from_the_running_broadcast() {
 /// A broadcast that gives no picture costs one stop its poster: the next reads the regions.
 #[tokio::test]
 async fn a_poster_is_read_from_the_regions_after_the_broadcast_failed() {
-    // Taken from the kernel and closed again: nothing listens there.
+    // Keeps its port, so nothing else can answer there, and closes every connection at once.
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = format!("ws://{}/frames", l.local_addr().unwrap());
-    drop(l);
+    tokio::spawn(async move {
+        loop {
+            drop(l.accept().await);
+        }
+    });
     let ends = poster_beside_a_broadcast(now_ms(), dead).await;
     assert_eq!(ends, [rgb(RED), rgb(BLUE)]);
 }
