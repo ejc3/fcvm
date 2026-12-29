@@ -16,6 +16,12 @@ use crate::storage::pmem::PMEM_ALIGNMENT;
 /// The block size a DAX mount needs: the guest's page size.
 const DAX_BLOCK_SIZE: u64 = 4096;
 
+/// The longest file attached as virtio-pmem, as a multiple of the VM's memory. The guest keeps
+/// a `struct page` for each 4 KiB of the device in its own memory for as long as it runs: an
+/// 8 GiB image took 150 MiB of a 512 MiB VM. At this limit it is 1/16 of the memory or a
+/// little more.
+const MAX_LEN_PER_GUEST_MEMORY: u64 = 4;
+
 /// What decides how one image disk is attached.
 #[derive(Debug, Clone)]
 pub(crate) struct ImageDiskFacts {
@@ -32,6 +38,8 @@ pub(crate) struct ImageDiskFacts {
     pub filesystem_refusal: Option<&'static str>,
     /// The file's length.
     pub len: u64,
+    /// The VM's memory in bytes.
+    pub guest_memory: u64,
     /// The file is an ext4 filesystem that mounts with DAX ([`dax_capable_ext4`]).
     pub dax_ext4: bool,
 }
@@ -44,6 +52,7 @@ impl ImageDiskFacts {
         overlay: bool,
         fcvm_kernel: bool,
         gpu_profile: bool,
+        guest_memory: u64,
     ) -> Result<Self> {
         let len = std::fs::metadata(path)
             .with_context(|| format!("reading the length of {}", path.display()))?
@@ -55,6 +64,7 @@ impl ImageDiskFacts {
             gpu_profile,
             filesystem_refusal: filesystem_refusal(path)?,
             len,
+            guest_memory,
             dax_ext4: dax_capable_ext4(path)?,
         })
     }
@@ -69,6 +79,7 @@ pub(crate) enum DriveReason {
     GpuProfile,
     Filesystem(&'static str),
     Unaligned,
+    TooLargeForMemory,
     NotDaxExt4,
 }
 
@@ -83,6 +94,10 @@ impl fmt::Display for DriveReason {
                 write!(f, "the image cache is on {name}, which --pmem refuses")
             }
             Self::Unaligned => f.write_str("the file's length is not a multiple of 2 MiB"),
+            Self::TooLargeForMemory => write!(
+                f,
+                "the file is more than {MAX_LEN_PER_GUEST_MEMORY} times the VM's memory"
+            ),
             Self::NotDaxExt4 => f.write_str("the file is not an ext4 that mounts with DAX"),
         }
     }
@@ -102,6 +117,8 @@ pub(crate) fn drive_reason(facts: &ImageDiskFacts) -> Option<DriveReason> {
         Some(DriveReason::Filesystem(name))
     } else if facts.len == 0 || !facts.len.is_multiple_of(PMEM_ALIGNMENT) {
         Some(DriveReason::Unaligned)
+    } else if facts.len > facts.guest_memory.saturating_mul(MAX_LEN_PER_GUEST_MEMORY) {
+        Some(DriveReason::TooLargeForMemory)
     } else if !facts.dax_ext4 {
         Some(DriveReason::NotDaxExt4)
     } else {
@@ -172,6 +189,7 @@ mod tests {
             gpu_profile: false,
             filesystem_refusal: None,
             len: 3 * PMEM_ALIGNMENT,
+            guest_memory: 512 << 20,
             dax_ext4: true,
         }
     }
@@ -223,6 +241,14 @@ mod tests {
             let reason = reason_when(|facts| facts.len = len);
             assert_eq!(reason, Some(DriveReason::Unaligned), "{len} bytes");
         }
+    }
+
+    #[test]
+    fn an_image_of_more_than_4_times_the_memory_gets_a_drive() {
+        let of_len = |len| reason_when(|facts| facts.len = len);
+        assert_eq!(of_len(2 << 30), None);
+        let larger = (2 << 30) + PMEM_ALIGNMENT;
+        assert_eq!(of_len(larger), Some(DriveReason::TooLargeForMemory));
     }
 
     #[test]

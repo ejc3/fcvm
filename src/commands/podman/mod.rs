@@ -2197,6 +2197,7 @@ async fn prepare_vm_for_lifecycle(
                 args.kernel.is_none()
                     && crate::setup::profile_kernel_is_fcvms(kernel_profile_name)?,
                 runtime_config.gpu_driver_image.is_some(),
+                u64::from(args.mem_mib()) << 20,
             )?;
             let reason = image_delivery::drive_reason(&facts);
             match reason {
