@@ -110,6 +110,18 @@ Scene parse_scene(const std::string& body) {
 
   s.time_of_day = j.at("time_of_day").number("time_of_day");
   if (!(s.time_of_day >= 0 && s.time_of_day <= 1)) throw std::runtime_error("'time_of_day' must be in 0..1");
+  if (j.has("time_of_day_keys") && j.at("time_of_day_keys").type != Json::Null) {
+    const auto& ks = j.at("time_of_day_keys").array("time_of_day_keys");
+    if (ks.size() > 64) throw std::runtime_error("'time_of_day_keys' has more than 64 keys");
+    for (const Json& k : ks) {
+      TimeOfDayKey d{k.at("t").number("time_of_day_keys[].t"), k.at("time_of_day").number("time_of_day_keys[].time_of_day")};
+      if (!std::isfinite(d.t)) throw std::runtime_error("'time_of_day_keys[].t' must be finite");
+      if (!(d.time_of_day >= 0 && d.time_of_day <= 1)) throw std::runtime_error("'time_of_day_keys[].time_of_day' must be in 0..1");
+      s.time_of_day_keys.push_back(d);
+    }
+    std::stable_sort(s.time_of_day_keys.begin(), s.time_of_day_keys.end(),
+                     [](const TimeOfDayKey& a, const TimeOfDayKey& b) { return a.t < b.t; });
+  }
 
   if (j.has("words")) {
     for (const Json& w : j.at("words").array("words")) {
@@ -272,6 +284,9 @@ Scene held_reference(const Scene& s, double t) {
   // on, and a hold draws its layer at its start
   Scene h = s;
   h.camera = {Keyframe{pose.held ? pose.hold_start : st, {pose.pos[0], pose.pos[1], pose.pos[2]}, {pose.look[0], pose.look[1], pose.look[2]}, pose.fov_deg}};
+  // and the light is the frame's own, held
+  h.time_of_day = time_of_day_at(s, st);
+  h.time_of_day_keys.clear();
   return h;
 }
 
@@ -790,6 +805,23 @@ WeatherKey weather_at(const std::vector<WeatherKey>& k, double t) {
   return k.back();
 }
 
+double time_of_day_at(const Scene& s, double t, bool* moving) {
+  const std::vector<TimeOfDayKey>& k = s.time_of_day_keys;
+  if (moving) *moving = false;
+  if (k.empty()) return s.time_of_day;
+  if (t <= k.front().t) return k.front().time_of_day;
+  if (t >= k.back().t) return k.back().time_of_day;
+  size_t i = 1;
+  while (k[i].t <= t) i++;
+  const TimeOfDayKey &a = k[i - 1], &b = k[i];
+  double ahead = b.time_of_day - a.time_of_day;
+  if (ahead == 0) return a.time_of_day;
+  if (moving) *moving = true;
+  ahead -= std::floor(ahead);  // forward: 0.815 to 0.185 passes midnight
+  double tod = a.time_of_day + ahead * (t - a.t) / (b.t - a.t);
+  return tod - std::floor(tod);
+}
+
 FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* hold_key, bool* held) {
   FrameParams p;
   memset(&p, 0, sizeof p);
@@ -811,7 +843,12 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
 
   double layer_t = pose.held ? pose.hold_start : st;
   p.layer_t = (float)std::fmod(layer_t, 100000.0);
-  p.sun_dir = sun_direction(s.time_of_day);
+  // The light is the frame's own, also while the camera holds: a hold accumulates one light,
+  // so while the light moves its frames are drawn as a moving camera's are.
+  bool light_moves;
+  const double tod = time_of_day_at(s, st, &light_moves);
+  const bool hold = pose.held && !light_moves;
+  p.sun_dir = sun_direction(tod);
   p.sun_e = v3(1.0f, 0.97f, 0.92f) * 22.0f;
   float se = p.sun_dir.y;
   float day = smoothstepf(-0.12f, 0.3f, se);
@@ -843,12 +880,12 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
   }
   text_layout(s, p, st, t, aspect);
 
-  *held = pose.held;
-  if (pose.held) {
+  *held = hold;
+  if (hold) {
     key = mix64(key, dbits(pose.hold_start));
     for (int i = 0; i < 3; i++) { key = mix64(key, dbits(pose.pos[i])); key = mix64(key, dbits(pose.look[i])); }
     key = mix64(key, dbits(pose.fov_deg));
-    key = mix64(key, dbits(s.time_of_day));
+    key = mix64(key, dbits(tod));
     key = mix64(key, dbits(wk.cover));
     key = mix64(key, dbits(wk.towers));
     key = mix64(key, dbits(wk.rays));
@@ -871,7 +908,7 @@ FrameParams build_frame(const Scene& s, const Tile& tile, double t, uint64_t* ho
     uint64_t tb = dbits(st);
     p.seed = hash_u32((uint32_t)tb ^ hash_u32((uint32_t)(tb >> 32)));
   }
-  p.hold = pose.held ? 1 : 0;
+  p.hold = hold ? 1 : 0;
   *hold_key = key;
   return p;
 }

@@ -1854,6 +1854,7 @@ fn intent_effect(
                 epoch_unix_ms: 0,
                 camera: claim.camera.clone(),
                 time_of_day: 0.0,
+                time_of_day_keys: vec![],
                 words: vec![],
                 lights: vec![],
                 weather: vec![],
@@ -2244,6 +2245,10 @@ fn tick(state: &mut State, at: u64) {
     let now_t = f.scene.t_at(at);
     f.director.tick(now_t);
     f.scene.time_of_day = f.director.time_of_day(now_t);
+    let keys = f.director.time_of_day_keys();
+    if f.scene.time_of_day_keys != keys {
+        f.scene.time_of_day_keys = keys;
+    }
     let weather = f.director.weather();
     if f.scene.weather != weather {
         f.scene.weather = weather;

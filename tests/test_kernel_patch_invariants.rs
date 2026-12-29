@@ -4,6 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/source_walk.rs"]
+mod source_walk;
+
 /// The excerpts in `fixtures/vncr/nested.c` stand in for the pinned kernel's
 /// source. When the pin moved without them, the test below kept applying the
 /// patch to a file the build never sees, and stayed green while the patch no
@@ -2347,20 +2350,12 @@ impl SanitizedHarness {
 #[test]
 fn every_sanitizer_harness_is_built_by_sanitized_harness() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut stack = vec![tests];
     let mut sites = Vec::new();
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let text = fs::read_to_string(&path).unwrap();
-                for (n, line) in text.lines().enumerate() {
-                    if line.contains(concat!("\"-f", "sanitize=")) {
-                        sites.push(format!("{}:{}", path.display(), n + 1));
-                    }
-                }
+    for path in source_walk::rust_files(&tests) {
+        let text = fs::read_to_string(&path).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            if line.contains(concat!("\"-f", "sanitize=")) {
+                sites.push(format!("{}:{}", path.display(), n + 1));
             }
         }
     }
