@@ -1909,9 +1909,44 @@ mod tests {
             .await;
     }
 
+    /// A child process stopped with SIGSTOP. Dropping this continues it, on a panic too.
+    struct Stopped(libc::pid_t);
+
+    impl Stopped {
+        /// Stop `pid`, a child of this process that has not been waited for, and return once
+        /// it has stopped.
+        fn child(pid: u32) -> Self {
+            let pid = pid as libc::pid_t;
+            // SAFETY: the PID is an unreaped child's, so it is no other process's.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            let stopped = Self(pid);
+            // SAFETY: an all-zero siginfo_t is valid, and waitid fills it in. WNOWAIT leaves
+            // the state to the runtime, which reaps the child when it exits.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let options = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+            assert_eq!(
+                unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(info.si_code, libc::CLD_STOPPED, "the child exited");
+            stopped
+        }
+    }
+
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            // SAFETY: as in `child`; the test keeps the child unreaped while this lives.
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+
     /// A claim that is being adopted when the host changes is refused: the grant is not
     /// sent, the claimer's connection closes (it builds its own namespace) and the
-    /// namespace is given up. The rekey lands while `grant` waits for the holder.
+    /// namespace is given up. The rekey lands while `grant` waits for the holder, which is
+    /// stopped until then: it is a process of its own, and could answer within the one poll
+    /// that asks it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_claim_adopted_while_the_host_changes_is_refused_not_granted() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1929,6 +1964,7 @@ mod tests {
         let (claimer, pools_end) = netns_agent::channel().unwrap();
         claimer.set_nonblocking(true).unwrap();
         let claimer = proto::watch(claimer).unwrap();
+        let holder_pid = namespace.holder_pid;
         let reason = {
             let lending = lend(&pool, 0, &mut namespace);
             tokio::pin!(lending);
@@ -1948,6 +1984,7 @@ mod tests {
                 .borrow_mut()
                 .remove(&claimed.slot)
                 .expect("the namespace's offer");
+            let holder = Stopped::child(holder_pid);
             assert!(offer
                 .send(Offer {
                     connection: pools_end,
@@ -1955,7 +1992,7 @@ mod tests {
                 })
                 .is_ok());
             // One poll: `lend` takes the offer, passes its checks and waits in `grant`
-            // for the holder to answer, which the holder cannot do before this task yields.
+            // for the holder to answer, which the holder does not do while it is stopped.
             tokio::select! {
                 biased;
                 reason = &mut lending => panic!("lend ended before the rekey: {reason}"),
@@ -1965,6 +2002,7 @@ mod tests {
                 ipv6: None,
                 key: "rekey-grant-after".to_string(),
             });
+            drop(holder);
             tokio::select! {
                 biased;
                 reason = &mut lending => reason,

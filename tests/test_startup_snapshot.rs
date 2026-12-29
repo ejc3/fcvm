@@ -613,6 +613,56 @@ done"#;
     deleted
 }
 
+/// The guest runs none of the daemons its image leaves out, whatever else would start them (a
+/// systemd generator, D-Bus, another unit), it reached multi-user.target without them, and
+/// ext4 does not read its block bitmaps ahead.
+#[tokio::test]
+async fn the_guest_runs_no_service_it_has_no_use_for() -> Result<()> {
+    let name = common::unique_names("guest-services").0;
+    let args = ["podman", "run", "--name", &name, TEST_IMAGE];
+    let (mut child, pid) = common::spawn_fcvm(&args).await?;
+    let checked = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        // Waits for the boot's last job: a unit could still be about to start.
+        let state = common::exec_in_vm(
+            pid,
+            &["/usr/bin/systemctl is-system-running --wait; /usr/bin/systemctl is-active multi-user.target"],
+        )
+        .await?;
+        anyhow::ensure!(
+            state.lines().last() == Some("active"),
+            "the guest did not finish booting: {state:?}"
+        );
+        let running = common::exec_in_vm(pid, &["/usr/bin/ps -e -o args="]).await?;
+        for daemon in [
+            "ModemManager",
+            "networkd-dispatcher",
+            "udisksd",
+            "unattended-upgrade",
+            "polkitd",
+            "rsyslogd",
+            "agetty",
+        ] {
+            anyhow::ensure!(!running.contains(daemon), "{daemon} runs:\n{running}");
+        }
+        anyhow::ensure!(running.contains("systemd-journald"), "ps listed: {running}");
+        let mounts = common::exec_in_vm(pid, &["cat /proc/mounts"]).await?;
+        let root = mounts
+            .lines()
+            .find(|line| line.split(' ').nth(1) == Some("/"))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            !root.contains(" ext4 ") || root.contains("no_prefetch_block_bitmaps"),
+            "the root is mounted as {root}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    checked
+}
+
 /// Test that startup snapshot works with bridged networking
 #[cfg(feature = "privileged-tests")]
 #[tokio::test]
