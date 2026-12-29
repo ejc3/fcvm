@@ -2100,7 +2100,7 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     /// of one that leaves on `lo`), and the input hook drops a datagram from a peer
     /// that is not in it. The set holds
     /// `(peer address, peer port, local port)` for 120 s after the guest's last
-    /// datagram to the peer, counted in guest run time, and at most 8192 peers.
+    /// datagram to the peer, counted in guest run time, and at most 65535 peers.
     /// Nothing in the gate attaches connection tracking to the guest, so a restore
     /// leaves its tracking table as it found it.
     ///
@@ -6665,7 +6665,7 @@ mod tests {
 
         // A datagram the guest sends on `lo` takes no place in the set: the input
         // chain passes `lo` without asking it, and a guest busy with local UDP would
-        // otherwise fill the 8192 places and leave a real peer's reply no room.
+        // otherwise fill the set and leave a real peer's reply no room.
         let mut local = Guest::default();
         local.sends(Datagram {
             on_lo: true,
