@@ -2677,6 +2677,11 @@ async fn a_claim_borrows_a_tile_and_only_its_viewer_gets_the_frames() {
 
 /// A fake aggregator: the given picture, as raw FCVF frames on the scene clock.
 async fn fake_aggregate(epoch: u64, x0: u32, yuv: [u8; 3]) -> String {
+    fake_region(epoch, x0, 4, yuv).await
+}
+
+/// [`fake_aggregate`] for a region `width` pixels wide of the 8.
+async fn fake_region(epoch: u64, x0: u32, width: u16, yuv: [u8; 3]) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/frames", l.local_addr().unwrap());
     tokio::spawn(async move {
@@ -2688,20 +2693,20 @@ async fn fake_aggregate(epoch: u64, x0: u32, yuv: [u8; 3]) -> String {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
                     return;
                 };
-                let h = json!({"codec": "raw", "width": 4, "height": 2, "full_width": 8,
+                let h = json!({"codec": "raw", "width": width, "height": 2, "full_width": 8,
                     "full_height": 2, "x0": x0, "y0": 0, "fps": 30});
                 if ws.send(Message::Text(h.to_string().into())).await.is_err() {
                     return;
                 }
                 let mut au = Vec::new();
                 for v in yuv {
-                    au.extend(std::iter::repeat_n(v, 8));
+                    au.extend(std::iter::repeat_n(v, width as usize * 2));
                 }
                 for number in 0u32.. {
                     let t = (now_ms() - epoch) as f64 / 1000.0;
                     let f = Frame {
                         key: true,
-                        width: 4,
+                        width,
                         height: 2,
                         t,
                         number,
@@ -2881,6 +2886,7 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
         poster.clone(),
         Arc::new(Raw),
         poster::StillEncoder::Ppm,
+        None,
     ));
     let cfg = live::LiveConfig {
         checker: allow_all(),
@@ -3054,6 +3060,7 @@ async fn the_poster_reads_the_tiles_when_no_aggregator_runs() {
         poster.clone(),
         Arc::new(Raw),
         poster::StillEncoder::Ppm,
+        None,
     ));
     let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
     agent.assign().await;
@@ -3145,6 +3152,7 @@ async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
         poster.clone(),
         Arc::new(Raw),
         poster::StillEncoder::Ppm,
+        None,
     ));
     let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
     agent.assign().await;
@@ -3270,6 +3278,91 @@ async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
         still.t
     );
     drop(agent);
+}
+
+/// The first poster of a fleet whose two halves are red and blue, with a broadcast at
+/// `broadcast`: its two pixels at the ends of the first row.
+async fn poster_beside_a_broadcast(epoch: u64, broadcast: String) -> [[u8; 3]; 2] {
+    let host_agg = fake_aggregate(epoch, 0, RED).await;
+    let ec2_agg = fake_aggregate(epoch, 4, BLUE).await;
+    let config = Config {
+        fcvm_tiles: 1,
+        ec2_max: 1,
+        ..Config::default()
+    };
+    let ec2: Arc<dyn ec2::Ec2Driver> = Arc::new(ec2::FakeEc2::new(
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+    ));
+    let (handle, _actor) = start(
+        State::new(config, epoch),
+        None,
+        Some(ec2),
+        Some(ec2_agg),
+        None,
+        None,
+    );
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+        Some(broadcast),
+    ));
+    let agent = FakeAgent::connect(&handle, "gpu-a", 1);
+    agent
+        .to_coord
+        .send(AgentMsg::Aggregate {
+            frame_url: host_agg,
+            ipv6: None,
+            ipv4: None,
+            v4_port: None,
+        })
+        .unwrap();
+    agent.report("slot-1", "running", 1);
+    let still = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Some(s) = poster.latest() {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no poster");
+    drop(agent);
+    let body = &still.bytes[still.bytes.len() - 8 * 2 * 3..];
+    [0, 7].map(|x| [body[x * 3], body[x * 3 + 1], body[x * 3 + 2]])
+}
+
+const RED: [u8; 3] = [63, 102, 240];
+const BLUE: [u8; 3] = [32, 240, 118];
+
+fn rgb([y, u, v]: [u8; 3]) -> [u8; 3] {
+    poster::rgb_of(y, u, v)
+}
+
+/// The broadcast's aggregator has the whole image composed already: the poster reads that one
+/// stream, not a decoder for every tile on the CPUs the broadcast is encoded on (#3155).
+#[tokio::test]
+async fn a_poster_reads_the_whole_image_from_the_running_broadcast() {
+    let epoch = now_ms();
+    let green = [173, 42, 26];
+    let broadcast = fake_region(epoch, 0, 8, green).await;
+    let ends = poster_beside_a_broadcast(epoch, broadcast).await;
+    assert_eq!(ends, [rgb(green), rgb(green)]);
+}
+
+/// A broadcast that gives no picture costs one stop its poster: the next reads the regions.
+#[tokio::test]
+async fn a_poster_is_read_from_the_regions_after_the_broadcast_failed() {
+    // Taken from the kernel and closed again: nothing listens there.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("ws://{}/frames", l.local_addr().unwrap());
+    drop(l);
+    let ends = poster_beside_a_broadcast(now_ms(), dead).await;
+    assert_eq!(ends, [rgb(RED), rgb(BLUE)]);
 }
 
 /// Waits until the director is past stop `step`.
@@ -3497,6 +3590,7 @@ async fn a_source_that_changes_during_the_capture_is_no_poster() {
         poster.clone(),
         Arc::new(Raw),
         poster::StillEncoder::Ppm,
+        None,
     ));
     let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
     agent.assign().await;
@@ -3625,6 +3719,7 @@ async fn a_lent_tile_behind_an_aggregator_keeps_the_previous_poster() {
         poster.clone(),
         Arc::new(Raw),
         poster::StillEncoder::Ppm,
+        None,
     ));
     past_stop(&handle, first.step).await;
     assert!(

@@ -871,7 +871,10 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A source whose first read fails, or has no header within half the
+(through the `ffmpeg` CLI). While the broadcast runs and draws a 1080-line image, the one source
+is its aggregator's stream of the whole image instead: a decoder for every tile takes the CPUs
+the broadcast's encoder needs. A stop after a capture that failed on it reads the regions and
+tiles again. A source whose first read fails, or has no header within half the
 time left to the capture time, is read once more; the second read has until the stop's capture
 ends. A frame more than 5 frames past the capture time is refused. A capture that can start
 only with less than 1 s left to that time, or after it (a place filled late), takes the frame
