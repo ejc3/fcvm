@@ -1293,7 +1293,7 @@ pub(super) struct IpPacket<'a> {
     /// The TTL, or IPv6's hop limit.
     ttl: u8,
     /// The transport header and data, cut to the length the IP header gives.
-    payload: &'a [u8],
+    pub(super) payload: &'a [u8],
 }
 
 pub(super) fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {

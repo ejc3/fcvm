@@ -196,18 +196,20 @@ fn take(packet: &mut [u8], to_bridge: bool, addresses: &Addresses) -> Taken {
         || destination.is_unspecified()
         || destination == addresses.bridge
         || destination == addresses.guest;
+    // What the packet carries, past any extension headers.
+    let (protocol, kind) = parse_ip(packet)
+        .map(|packet| (packet.protocol, packet.payload.first().copied()))
+        .unwrap_or_default();
     // The rules take TCP behind extension headers too, which the filter of [`open`] does not
-    // look past. The forwarder would reset the connection they are serving.
-    let hidden_tcp = packet[NEXT_HEADER] != PROTO_TCP
-        && parse_ip(packet).is_ok_and(|packet| packet.protocol == PROTO_TCP);
+    // look past. The forwarder would reset the connection they are serving. Where they did not
+    // load, such a segment gets no reset, as plain TCP would.
+    let hidden_tcp = protocol == PROTO_TCP && packet[NEXT_HEADER] != PROTO_TCP;
     if !to_bridge || stays || hidden_tcp {
         return Taken::Leave;
     }
     if packet[HOP_LIMIT] <= 1 {
-        let about_an_error = packet[NEXT_HEADER] == PROTO_ICMPV6
-            && packet
-                .get(IPV6_HEADER)
-                .is_none_or(|kind| *kind < FIRST_INFORMATIONAL);
+        let about_an_error =
+            protocol == PROTO_ICMPV6 && kind.is_none_or(|kind| kind < FIRST_INFORMATIONAL);
         if source != addresses.guest || about_an_error {
             return Taken::Leave;
         }
@@ -472,6 +474,7 @@ mod tests {
     const GUEST_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 100);
     const GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
     const PROTO_UDP: u8 = 17;
+    const DESTINATION_OPTIONS: u8 = 60;
     const ETHERTYPE_ARP: u16 = libc::ETH_P_ARP as u16;
     const ETHERTYPE_IPV4: u16 = libc::ETH_P_IP as u16;
     const ETHERTYPE_IPV6: u16 = libc::ETH_P_IPV6 as u16;
@@ -550,7 +553,6 @@ mod tests {
     /// it gets: the namespace's rules relay the same segment. UDP behind one does.
     #[test]
     fn tcp_behind_an_extension_header_is_left_to_the_rules() {
-        const DESTINATION_OPTIONS: u8 = 60;
         for (protocol, expected) in [(PROTO_TCP, Taken::Leave), (PROTO_UDP, Taken::Forward)] {
             let mut message = vec![protocol, 0, 1, 4, 0, 0, 0, 0];
             message.extend_from_slice(&[0; 20]);
@@ -575,24 +577,35 @@ mod tests {
             assert_eq!(answer[IPV6_HEADER..][..2], [TIME_EXCEEDED, 0]);
             assert_eq!(answer[IPV6_HEADER + 8..], packet[..], "the quoted packet");
         }
-        let mut error = from_guest(v6("2001:db8::1"), PROTO_ICMPV6, &[1, 4, 0, 0, 0, 0, 0, 0]);
-        error[HOP_LIMIT] = 1;
-        assert_eq!(take(&mut error, true, &addresses), Taken::Leave);
+        let error = [1, 4, 0, 0, 0, 0, 0, 0];
+        let behind_options = [[PROTO_ICMPV6, 0, 1, 4, 0, 0, 0, 0], error].concat();
+        for (header, message) in [
+            (PROTO_ICMPV6, &error[..]),
+            (DESTINATION_OPTIONS, &behind_options),
+        ] {
+            let mut packet = from_guest(v6("2001:db8::1"), header, message);
+            packet[HOP_LIMIT] = 1;
+            assert_eq!(take(&mut packet, true, &addresses), Taken::Leave);
+        }
     }
 
-    /// Tells the helper it runs in namespaces of its own, and whether the TPROXY rules load
-    /// there ("yes" or "no").
-    const HELPER_ENV: &str = "FCVM_READ_ONLY_SYSCTL_HELPER_TPROXY";
+    /// Tells the helper it runs in namespaces of its own, and which rules load there: "all",
+    /// "no tproxy" or "none".
+    const HELPER_ENV: &str = "FCVM_READ_ONLY_SYSCTL_HELPER_RULES";
 
     /// Run [`read_only_sysctl_helper`] in namespaces of its own, with `/proc/sys` read-only and
-    /// `path` as its `PATH`.
-    fn run_helper(tproxy: &str, path: &str) {
+    /// `path` as its `PATH`. On a host with `br_netfilter` loaded, the bridge's calls into the
+    /// rules are turned off first: that they cannot be afterwards is another test's subject
+    /// (`tcp_forward`).
+    fn run_helper(rules: &str, path: &str) {
         let exe = std::env::current_exe().expect("this test binary");
         let mut command = std::process::Command::new("unshare");
         command
             .args(["--user", "--map-root-user", "--net", "--mount", "sh", "-c"])
             .arg(
-                "mount --rbind /proc/sys /proc/sys && \
+                "for call in /proc/sys/net/bridge/bridge-nf-call-ip*tables; do \
+                 [ ! -e \"$call\" ] || echo 0 > \"$call\"; done; \
+                 mount --rbind /proc/sys /proc/sys && \
                  mount -o remount,bind,ro,nosuid,nodev,noexec /proc/sys && exec \"$@\"",
             )
             .arg("sh")
@@ -604,7 +617,7 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(HELPER_ENV, tproxy)
+            .env(HELPER_ENV, rules)
             .env("PATH", path);
         crate::test_child::die_with_the_spawning_thread(&mut command);
         let output = command.output().expect("running unshare");
@@ -623,7 +636,7 @@ mod tests {
     /// system (os error 30)".
     #[test]
     fn a_tun_namespace_works_with_a_read_only_proc_sys() {
-        run_helper("yes", &std::env::var("PATH").unwrap());
+        run_helper("all", &std::env::var("PATH").unwrap());
     }
 
     /// The same where the kernel refuses the TPROXY rules (here an `nft` that does): guest TCP
@@ -645,7 +658,22 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
-        run_helper("no", &format!("{}:{path}", stubs.path().display()));
+        run_helper("no tproxy", &format!("{}:{path}", stubs.path().display()));
+    }
+
+    /// Without a working `nft` nothing drops a guest's router advertisement. fcvm says so, and
+    /// what the guest changed is in the namespace's fingerprint, so the pool does not lend the
+    /// namespace again: here the timers alone, which leave no route, address or
+    /// `net.ipv6.conf` value behind.
+    #[test]
+    fn a_read_only_namespace_without_nft_shows_what_its_guest_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let stubs = tempfile::tempdir().unwrap();
+        let nft = stubs.path().join("nft");
+        std::fs::write(&nft, "#!/bin/sh\necho 'no nft here' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        run_helper("none", &format!("{}:{path}", stubs.path().display()));
     }
 
     /// The guest's side of the VMM's TAP, one Ethernet frame at a time.
@@ -772,7 +800,7 @@ mod tests {
     #[test]
     #[ignore = "run by run_helper, in namespaces of its own"]
     fn read_only_sysctl_helper() {
-        let Ok(tproxy) = std::env::var(HELPER_ENV) else {
+        let Ok(rules) = std::env::var(HELPER_ENV) else {
             return;
         };
         let forwarding = "/proc/sys/net/ipv6/conf/all/forwarding";
@@ -787,13 +815,12 @@ mod tests {
         };
         let built = build(&shape).expect("building the namespace");
         assert_eq!(std::fs::read_to_string(forwarding).unwrap().trim(), "0");
-        match (tproxy.as_str(), &built.tcp_forward) {
-            ("yes", Some(Ok(()))) => {}
-            ("no", Some(Err(why))) => {
-                assert!(why.contains("no tproxy here"), "{why}");
-                assert!(!why.contains("router advertisements"), "{why}");
-            }
-            (tproxy, taken) => panic!("with TPROXY {tproxy}, taking guest TCP: {taken:?}"),
+        match (rules.as_str(), &built.tcp_forward) {
+            ("all", Some(Ok(()))) => {}
+            ("no tproxy", Some(Err(why)))
+                if why == "nft failed (exit status: 1): no tproxy here" => {}
+            ("none", Some(Err(why))) if why.contains("nothing drops the guest's IPv6 router") => {}
+            (rules, taken) => panic!("with rules {rules:?}, taking guest TCP: {taken:?}"),
         }
         let packet6 = built.packet6.expect("a packet socket for IPv6");
         let guest = Guest {
@@ -881,21 +908,40 @@ mod tests {
         });
         assert_eq!(address_at(&exceeded, 8), addresses.bridge);
 
-        // The namespace takes no route, address or setting from a guest that says it is a
-        // router: a hop limit of 1, an MTU of 1280 and a prefix to make an address from.
-        let before = crate::network::fingerprint::fingerprint("tap-fc").unwrap();
-        let mut message = vec![134, 0, 0, 0, 1, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
-        message.extend_from_slice(&[5, 1, 0, 0, 0, 0, 5, 0]);
-        message.extend_from_slice(&[
+        // A guest that says it is a router. First two timers alone, with no lifetime: how long
+        // a neighbour counts as reachable, and an hour between solicitations. Then a hop limit
+        // of 1, an MTU of 1280 and a prefix to make an address from.
+        let gained_from = |message: Vec<u8>| {
+            let before = crate::network::fingerprint::fingerprint("tap-fc").unwrap();
+            let advertisement = icmpv6(v6("fe80::aa"), v6("ff02::1"), message);
+            guest.send([0x33, 0x33, 0, 0, 0, 1], ETHERTYPE_IPV6, &advertisement);
+            guest.exchange(none, &six, b"six");
+            let after = crate::network::fingerprint::fingerprint("tap-fc").unwrap();
+            let gained = after
+                .lines()
+                .filter(|line| !before.lines().any(|had| had == *line));
+            gained.map(str::to_string).collect::<Vec<_>>()
+        };
+        let mut timers = vec![134, 0, 0, 0, 0, 0, 0, 0];
+        timers.extend_from_slice(&60_000u32.to_be_bytes());
+        timers.extend_from_slice(&3_600_000u32.to_be_bytes());
+        let mut settings = vec![134, 0, 0, 0, 1, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
+        settings.extend_from_slice(&[5, 1, 0, 0, 0, 0, 5, 0]);
+        let prefix = [
             3, 4, 64, 0xc0, 0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0,
-        ]);
-        message.extend_from_slice(&v6("2001:db8:1::").octets());
-        let advertisement = icmpv6(v6("fe80::aa"), v6("ff02::1"), message);
-        guest.send([0x33, 0x33, 0, 0, 0, 1], ETHERTYPE_IPV6, &advertisement);
-        guest.exchange(none, &six, b"six");
-        let after = crate::network::fingerprint::fingerprint("tap-fc").unwrap();
-        let (before, after): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
-        let gained: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
-        assert!(gained.is_empty(), "the namespace took {gained:?}");
+        ];
+        settings.extend_from_slice(&prefix);
+        settings.extend_from_slice(&v6("2001:db8:1::").octets());
+        for (what, message) in [("timers", timers), ("settings", settings)] {
+            let gained = gained_from(message);
+            if rules == "none" {
+                assert!(
+                    !gained.is_empty(),
+                    "the fingerprint does not show the {what}"
+                );
+            } else {
+                assert!(gained.is_empty(), "the namespace took {what}: {gained:?}");
+            }
+        }
     }
 }

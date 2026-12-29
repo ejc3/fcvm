@@ -1,10 +1,11 @@
 //! What a rootless namespace holds, as text: one line per link, address, route, policy
 //! rule, neighbour, bridge forwarding entry, extra queueing discipline, per-link network
 //! setting (forwarding, reverse-path filter, proxy neighbour, routes on a link without
-//! carrier, and every IPv6 one, some of which a router advertisement changes) and cached route that holds a path MTU or a redirect, plus counts of nftables
-//! tables and of sockets in use by protocol. Two namespaces built the same way read the
-//! same, and a namespace a VM has left reads as it did when it was built, or it is not
-//! reused.
+//! carrier, and what a router advertisement can change: every `net.ipv6.conf` one and the
+//! IPv6 neighbour timers) and cached route that holds a path MTU or a redirect, plus counts
+//! of nftables tables and of sockets in use by protocol. Two namespaces built the same way
+//! read the same, and a namespace a VM has left reads as it did when it was built, or it is
+//! not reused.
 //!
 //! The pool does not clean a namespace between VMs by walking a list of what a VM might
 //! have changed. The only writers inside a namespace are its holder, pasta and the guest's
@@ -49,8 +50,8 @@
 //!   again from its next frame.
 
 use super::rtnl::{
-    Message, Rtnl, RTM_GETADDR, RTM_GETLINK, RTM_GETNEIGH, RTM_GETNETCONF, RTM_GETQDISC,
-    RTM_GETROUTE, RTM_GETRULE,
+    Message, Rtnl, NDTA_PARMS, NDTPA_IFINDEX, RTM_GETADDR, RTM_GETLINK, RTM_GETNEIGH,
+    RTM_GETNEIGHTBL, RTM_GETNETCONF, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
 };
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -297,6 +298,29 @@ pub fn fingerprint(tap: &str) -> Result<String> {
                 address(family as u8, dst)
             ));
         }
+    }
+
+    // The two timers of IPv6 neighbour discovery an advertisement sets, for each link. The
+    // table's own parameters, in a message with no link, are the host's.
+    const NDTPA_BASE_REACHABLE_TIME: u16 = 4;
+    const NDTPA_RETRANS_TIME: u16 = 5;
+    for table in rtnl
+        .dump(RTM_GETNEIGHTBL, &[libc::AF_INET6 as u8, 0, 0, 0])
+        .context("listing neighbour parameters")?
+    {
+        let Some(parameters) = attr(&table, 4, NDTA_PARMS) else {
+            continue;
+        };
+        let Some(link) = nested(parameters, NDTPA_IFINDEX) else {
+            continue;
+        };
+        let timer = |kind| nested(parameters, kind).map(|value| hex(&value));
+        lines.push(format!(
+            "ipv6 neighbour timers {} reachable={:?} retransmit={:?}",
+            name(u32_at(&link, 0)),
+            timer(NDTPA_BASE_REACHABLE_TIME),
+            timer(NDTPA_RETRANS_TIME),
+        ));
     }
 
     for qdisc in rtnl

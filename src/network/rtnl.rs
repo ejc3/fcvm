@@ -32,6 +32,7 @@ pub const RTM_DELNEIGH: u16 = 29;
 pub const RTM_GETNEIGH: u16 = 30;
 pub const RTM_GETRULE: u16 = 34;
 pub const RTM_GETQDISC: u16 = 38;
+pub const RTM_GETNEIGHTBL: u16 = 66;
 const RTM_SETNEIGHTBL: u16 = 67;
 pub const RTM_GETNETCONF: u16 = 82;
 
@@ -45,6 +46,10 @@ const IFLA_AF_SPEC: u16 = 26;
 const IFLA_INET6_ADDR_GEN_MODE: u16 = 8;
 const IN6_ADDR_GEN_MODE_NONE: u8 = 1;
 const IFLA_INET_CONF: u16 = 1;
+
+/// In a neighbour table's message, one link's parameters, and in those the link's index.
+pub const NDTA_PARMS: u16 = 6;
+pub const NDTPA_IFINDEX: u16 = 1;
 
 /// Per-link IPv4 settings (`IPV4_DEVCONF_*`), for [`Rtnl::set_ipv4_conf`].
 pub const IPV4_FORWARDING: u16 = 1;
@@ -382,8 +387,6 @@ impl Rtnl {
     /// `net.{ipv4,ipv6}.neigh.LINK.proxy_delay = 0`.
     pub fn clear_proxy_delay(&mut self, index: u32) -> io::Result<()> {
         const NDTA_NAME: u16 = 1;
-        const NDTA_PARMS: u16 = 6;
-        const NDTPA_IFINDEX: u16 = 1;
         const NDTPA_PROXY_DELAY: u16 = 13;
         for (family, table) in [
             (libc::AF_INET, &b"arp_cache\0"[..]),
