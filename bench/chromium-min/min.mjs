@@ -68,8 +68,11 @@ function hostBrowser(a) {
   const pt = ports();
   if (a.kind === 'blood') return Object.assign(start([cfg.blood, 'serve', '--cdp', '--port', String(pt)], NOBUS), { pt });
   const prof = `${tmp}/p${pt}`;
-  return Object.assign(start([a.shell, ...flags.filter((f) => !(a.drop || []).includes(f)), '--ignore-certificate-errors', `--user-data-dir=${prof}`, '--window-size=1280,800', '--remote-allow-origins=*', `--remote-debugging-port=${pt}`, ...a.flags, 'about:blank'], { ...NOBUS, ...a.env }), { pt, prof });
+  return Object.assign(start(merged([a.shell, ...flags.filter((f) => !(a.drop || []).includes(f)), '--ignore-certificate-errors', `--user-data-dir=${prof}`, '--window-size=1280,800', '--remote-allow-origins=*', `--remote-debugging-port=${pt}`, ...a.flags, 'about:blank']), { ...NOBUS, ...a.env }), { pt, prof });
 }
+// The last --disable-features or --enable-features on a command line is the only one Chromium reads.
+function merged(argv) { const got = {}, out = argv.filter((f) => { const m = /^--(disable|enable)-features=(.*)$/.exec(f); if (m) (got[m[1]] ||= []).push(m[2]); return !m; });
+  for (const [k, v] of Object.entries(got)) out.splice(1, 0, `--${k}-features=${v.join(',')}`); return out; }
 const uses = new Map();
 function clone(a, k) {
   const pt = ports(), n = k ?? (uses.get(a.name) || 0), s = a.snaps[n % a.snaps.length]; uses.set(a.name, n + 1);

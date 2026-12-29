@@ -28,8 +28,8 @@ variant() {
     log "variant $name"
 }
 image() { # DIR -> the image that holds that browser
-    local tag d="$1"; tag="localhost/cm-$(cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
-    podman image exists "$tag" || { rm -rf "$WORK/img-cm"; mkdir -p "$WORK/img-cm/shell"; cp -r "$d/." "$WORK/img-cm/shell/"; podman build --format docker -q -t "$tag" -f "$BB/Containerfile.shell" "$WORK/img-cm" >/dev/null; rm -rf "$WORK/img-cm"; }
+    local tag d="$1" i="$WORK/img-cm"; tag="localhost/cm-$( { (cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum); cat "$HERE/Containerfile" "$HERE/chromium.sh"; } | sha256sum | cut -c1-12)"
+    podman image exists "$tag" || { rm -rf "$i"; mkdir -p "$i/shell"; cp -r "$d/." "$i/shell/"; cp "$HERE/chromium.sh" "$i/"; podman build --format docker -q -t "$tag" -f "$HERE/Containerfile" "$i" >/dev/null; rm -rf "$i"; }
     echo "$tag"
 }
 BASE_FLAGS="--force-color-profile=srgb --disable-lcd-text --font-render-hinting=slight --force-device-scale-factor=1 --lang=en-US"
