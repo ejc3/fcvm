@@ -1,6 +1,7 @@
 """Tables from the records of min.sh.
 
     table.py guard DIR [--base ARM]     ms, CPU, pages written and pictures by arm, and each arm against --base, page by page
+    table.py pages DIR ARM [--base ARM] one arm of a guard run page by page, slowest against the base first
     table.py alone|clones|stack DIR     memory by arm
     table.py kinds DIR ARM              one browser's private dirty and Pss by process and kind of mapping, page drawn
     table.py dump FILE                  Chromium's own account of its allocators, by process, beside the kernel's"""
@@ -56,6 +57,21 @@ def guard():
     if body: table(["arm", *keys], body)
 
 
+def pages():
+    r = rows(); base = a.base or r[0]["arms"][0]["name"]; by = collections.defaultdict(list); vis = collections.defaultdict(list); body = []
+    for x in r:
+        if "arm" in x and x["ok"]: by[x["arm"], x["page"]].append(x)
+        if x.get("picture", "").rsplit("/", 1)[0] == a.arm: vis[x.get("page")].append(x["visual"])
+    rnd = random.Random(1)
+    for page in dict.fromkeys(p for _, p in by):
+        c = []
+        for k in ("ms", "cpu"):
+            m, b = ([x[k] for x in by[n, page]] for n in (a.arm, base)); q = sorted(med(rnd.choices(m, k=len(m))) / med(rnd.choices(b, k=len(b))) for _ in range(1000))
+            c += [med(m) / med(b), f"{med(b):.1f}", f"{med(m):.1f}", f"{100 * med(m) / med(b) - 100:+.1f}% [{100 * q[25] - 100:+.1f}, {100 * q[974] - 100:+.1f}]"]
+        body.append([c[0], page, *c[1:4], *c[5:]])
+    table(["page", base + " ms", "ms", "change", base + " CPU", "CPU", "change"], [x[1:] for x in sorted(body, reverse=True)])
+
+
 def alone():
     r = [x for x in rows() if "alone" in x]; g = collections.defaultdict(list); body = []
     for x in r:
@@ -103,4 +119,4 @@ def dump():
         table(["allocator", "MiB", "live objects"], sorted(body))
 
 
-{"guard": guard, "alone": alone, "kinds": kinds, "dump": dump, "clones": lambda: slopes("clones", ["each", "own_each"]), "stack": lambda: slopes("stack", ["each", "dirty_each", "mib_each"])}[a.mode]()
+{"guard": guard, "pages": pages, "alone": alone, "kinds": kinds, "dump": dump, "clones": lambda: slopes("clones", ["each", "own_each"]), "stack": lambda: slopes("stack", ["each", "dirty_each", "mib_each"])}[a.mode]()

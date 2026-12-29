@@ -13,6 +13,6 @@ O=(-o Dir::Etc="$A/etc" -o Dir::Etc::sourcelist="$A/etc/sources.list" -o Dir::Et
 apt-get "${O[@]}" update -q > "$B/logs/apt.log" 2>&1 || { tail "$B/logs/apt.log"; exit 1; }
 apt-get "${O[@]}" install -y -q --download-only --no-install-recommends python3 git perl gperf bison flex file pkg-config xz-utils zstd unzip patch make binutils ca-certificates procps \
   clang-18 lld-18 llvm-18 cmake ninja-build zlib1g-dev libzstd-dev libstdc++-13-dev libc6-dev \
-  libc6:amd64 libstdc++6:amd64 libgcc-s1:amd64 zlib1g:amd64 libzstd1:amd64 libexpat1:amd64 libglib2.0-0t64:amd64 libnss3:amd64 libdbus-1-3:amd64 libudev1:amd64 libdrm2:amd64 libffi8:amd64 >> "$B/logs/apt.log" 2>&1 || { tail -20 "$B/logs/apt.log"; exit 1; }
+  libc6:amd64 libstdc++6:amd64 libgcc-s1:amd64 zlib1g:amd64 libzstd1:amd64 libexpat1:amd64 libglib2.0-0t64:amd64 libnss3:amd64 libdbus-1-3:amd64 libudev1:amd64 libdrm2:amd64 libffi8:amd64 libxcb1:amd64 libx11-6:amd64 libxcomposite1:amd64 libxdamage1:amd64 libxext6:amd64 libxfixes3:amd64 libxrandr2:amd64 libxkbcommon0:amd64 libgbm1:amd64 libasound2t64:amd64 libatk1.0-0t64:amd64 libatk-bridge2.0-0t64:amd64 libatspi2.0-0t64:amd64 libcups2t64:amd64 libpango-1.0-0:amd64 libcairo2:amd64 >> "$B/logs/apt.log" 2>&1 || { tail -20 "$B/logs/apt.log"; exit 1; }
 rm -rf "$B/image"; mkdir -p "$B/image/debs"; cp "$A"/cache/archives/*.deb "$B/image/debs/"; cp "$HERE/Containerfile" "$B/image/"
 "${P[@]}" build --network none --cgroupns private --format docker -q -t localhost/cm-build -f "$B/image/Containerfile" "$B/image"
