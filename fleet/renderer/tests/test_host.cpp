@@ -6,6 +6,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -1121,6 +1122,79 @@ int main() {
     FrameParams p2 = build_frame(mv, tl, 10, &k2, &held);
     CHECK(!held && p2.cloud_cover == 1.0f && std::fabs(p2.cloud_top - 9.6f) < 1e-5f && p2.rays == 1.0f && p2.snow_line == 0.5f,
           "a moving frame draws the weather at its own time");
+  }
+
+  // --- time of day keys: the light of a frame depends on its scene time, not on when a scene arrived
+  {
+    // A tile's scene as the coordinator posts it during a night flight from t=100 to t=120:
+    // `time_of_day` is the value at the post, the keys are the flight's.
+    auto posted = [&](double tod, const char* keys, const char* cam_to) {
+      return parse_scene(R"({"epoch_unix_ms":0,"rect":{"x":0,"y":0,"w":1,"h":1},"image_aspect":1.7778,
+          "camera":[{"t":0,"pos":[0,1,0],"look":[0,1,1],"fov_deg":60},{"t":200,"pos":)" + std::string(cam_to) +
+                         R"(,"look":[0,1,1],"fov_deg":60}],"time_of_day":)" + std::to_string(tod) + keys + "}");
+    };
+    const char* flight = R"(,"time_of_day_keys":[{"t":120,"time_of_day":0.205},{"t":100,"time_of_day":0.797},
+        {"t":107,"time_of_day":0.815},{"t":113,"time_of_day":0.185}])";
+    const char* arrived = R"(,"time_of_day_keys":[{"t":120,"time_of_day":0.205}])";
+    const char* moving = "[5,1,0]";
+    Tile tl = tile_geometry(Rect{}, 16.0 / 9.0, 90);
+    uint64_t k1, k2;
+    bool held;
+    auto light = [&](const Scene& s, double t) {
+      FrameParams p = build_frame(s, tl, t, &k1, &held);
+      return std::array<float, 4>{p.sun_dir.x, p.sun_dir.y, p.sun_dir.z, p.exposure};
+    };
+    // Tiles that took the flight's scene at different seconds of it.
+    Scene early = posted(0.797, flight, moving), late = posted(0.92, flight, moving);
+    CHECK(early.time_of_day_keys.size() == 4 && early.time_of_day_keys[0].t == 100, "time of day keys sorted by t");
+    bool same = true, forward = true;
+    double last = 0;
+    for (int f = 98 * 30; f <= 122 * 30; f++) {
+      double t = f / 30.0;
+      same = same && light(early, t) == light(late, t);
+      double tod = time_of_day_at(early, t), on = tod < 0.5 ? tod + 1 : tod;
+      forward = forward && on >= last && (last == 0 || on - last < 0.0021);
+      last = on;
+    }
+    CHECK(same, "every frame of a night flight has one sun and one exposure whichever post a tile has");
+    CHECK(forward, "the day moves forward through midnight, no step over 0.0021 of a day a frame");
+    // The scalar's value at the frame, as a renderer without the keys is posted it.
+    CHECK(std::fabs(time_of_day_at(early, 110) - 0.0) < 1e-9 || std::fabs(time_of_day_at(early, 110) - 1.0) < 1e-9,
+          "halfway through the dark is midnight (%g)", time_of_day_at(early, 110));
+    // A late or lost post: past the last key the arrival's light holds, which is also what
+    // the scene posted on arrival gives.
+    Scene stay = posted(0.205, arrived, moving);
+    CHECK(light(early, 120) == light(stay, 120) && light(early, 170) == light(stay, 170) && time_of_day_at(early, 170) == 0.205,
+          "past the last key the light holds");
+    CHECK(time_of_day_at(early, 3) == 0.797, "before the first key it holds the first");
+    // An old coordinator sends no keys (or null, or none): time_of_day as before.
+    CHECK(light(posted(0.4, "", moving), 110) == light(posted(0.4, R"(,"time_of_day_keys":[])", moving), 110) &&
+              light(posted(0.4, R"(,"time_of_day_keys":null)", moving), 110) == light(posted(0.4, "", moving), 7) &&
+              time_of_day_at(posted(0.4, "", moving), 110) == 0.4,
+          "without keys time_of_day is the light of every frame");
+    // A held camera (a borrowed tile): the light goes on through the flight, and the hold
+    // accumulates again once it stands still.
+    const char* still = "[0,1,0]";
+    Scene h = posted(0.797, flight, still);
+    build_frame(h, tl, 50, &k1, &held);
+    CHECK(held && k1 != 0, "a hold under a still light is a hold");
+    FrameParams p1 = build_frame(h, tl, 110, &k2, &held);
+    CHECK(!held && k2 == 0 && p1.hold == 0 && p1.layer_t == 0, "a hold under a moving light accumulates nothing");
+    CHECK(light(h, 110) == light(early, 110), "and its light is the other tiles'");
+    build_frame(h, tl, 130, &k2, &held);
+    CHECK(held && k2 != 0 && k2 != k1, "after the flight the hold starts again");
+    build_frame(posted(0.205, arrived, still), tl, 130, &k1, &held);
+    CHECK(k1 == k2, "the scene posted on arrival does not start it over");
+    Scene ref = held_reference(early, 110);
+    FrameParams pr = build_frame(ref, tl, 500, &k1, &held);
+    CHECK(held && pr.sun_dir.y == light(early, 110)[1], "a frame's held reference keeps the frame's light");
+    auto bad = [&](const char* k) {
+      try { posted(0.5, k, moving); } catch (const std::exception&) { return true; }
+      return false;
+    };
+    CHECK(bad(R"(,"time_of_day_keys":[{"t":0,"time_of_day":1.2}])") && bad(R"(,"time_of_day_keys":[{"t":0}])") &&
+              bad(R"(,"time_of_day_keys":[{"time_of_day":0.2}])") && bad(R"(,"time_of_day_keys":{"t":0})"),
+          "an out-of-range time of day, a missing field and a non-array are refused");
   }
 
   // --- camera: keyframes are hit exactly, outside the range the nearest holds, holds detected

@@ -156,9 +156,9 @@ pub(crate) mod tests {
         for e in walkdir(&root) {
             let text = std::fs::read_to_string(&e).unwrap();
             // The file's code, without its test module (a test-only item before it stays).
-            let code = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+            let code = ["mod ", "pub(super) mod ", "pub(crate) mod "]
                 .iter()
-                .filter_map(|m| text.find(m))
+                .filter_map(|m| text.find(&format!("\n#[cfg(test)]\n{m}")))
                 .min()
                 .map_or(&text[..], |end| &text[..end]);
             let file = e.strip_prefix(&root).unwrap().display().to_string();

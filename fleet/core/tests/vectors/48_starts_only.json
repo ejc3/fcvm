@@ -1083,6 +1083,16 @@
       "epoch_unix_ms": 1000000,
       "lights": [],
       "time_of_day": 0.755,
+      "time_of_day_keys": [
+        {
+          "t": 71.0,
+          "time_of_day": 0.755
+        },
+        {
+          "t": 95.0,
+          "time_of_day": 0.77
+        }
+      ],
       "weather": [
         {
           "cover": 0.6,
