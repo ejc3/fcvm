@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cm <cm@example.com>
 Date: Tue, 29 Dec 2026 06:07:56 +0000
-Subject: [PATCH 2/2] Read a picture of a software-composited page straight
- into shared memory
+Subject: [PATCH] Read a picture of a software-composited page straight into
+ shared memory
 
 The readback went into a heap bitmap that the serializer then copied into a
 shared memory region of the same size, 3.9 MiB each for a 1280x800 page.

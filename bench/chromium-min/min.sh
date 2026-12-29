@@ -58,12 +58,15 @@ arm() { local n="${1#*:}" k tag snaps="" kind="${1%%:*}"
     if [ "$kind" = vm ]; then snapshots "$n"; for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; snaps+="$(jq -nc --arg tag "$tag" --arg base "$(hold "$tag")" '{tag:$tag,base:$base}')"$'\n'; done
         jq -nc --arg name "$1" --slurpfile s <(printf '%s' "$snaps") '{name:$name,kind:"vm",http:($name=="bloodvm"),snaps:$s}'
     else jq -c --arg name "$1" '{name:$name,kind:"host",shell,flags,drop,env}' "$V/$n.json"; fi; }
+# How a program's file got into the page cache decides the size of its pages there, and that is worth 4% of the CPU time of a small page.
+# So every browser's files are dropped and read again by the same reader before a run.
+reread() { local d; sync; echo 1 | sudo tee /proc/sys/vm/drop_caches >/dev/null; for d in $(jq -r '.arms[]|select(.kind=="host")|.shell' "$1" | xargs -r -n1 dirname | sort -u) "$WORK/blood-browser"; do find "$d" -maxdepth 1 -type f -exec cat {} + > /dev/null; done; }
 quiet() { local i; for i in $(seq 60); do awk '{exit !($1 < 1)}' /proc/loadavg && return; sleep 5; done; echo "BLOCKED: this machine is busy ($(cat /proc/loadavg))" >&2; exit 3; }
 measure() {
     local mode="$1" out a lines=""; out="$(realpath -m "$2")"; shift 2; [ ! -e "$out/rows.jsonl" ] || { echo "BLOCKED: $out already holds a run" >&2; exit 2; }; mkdir -p "$out"
     while [ $# -gt 0 ] && [ "$1" != -- ]; do a="$(arm "$1")"; lines+="$a"$'\n'; shift; done; [ "${1:-}" != -- ] || shift
     printf '%s' "$lines" | jq -s --arg fcvm "$FCVM" --arg blood "$WORK/blood-browser" --arg repo "$WORK/repo" --arg sites "$SITES" --arg cg "$CGROUP" --argjson port 21000 '{arms:.,fcvm:$fcvm,blood:$blood,repo:$repo,sites:($sites|split(",")),first_port:$port,cgroup:$cg}' > "$out/arms.json"
-    echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"; quiet
+    echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"; reread "$out/arms.json"; quiet
     # The replay's resolver in a mount namespace of its own; the harness inside the cgroup its browsers' cgroups are made in.
     sudo -E env "PATH=$PATH" "BB_LAB=$BB_LAB" unshare -m bash -c 'echo $$ > "$1/harness/cgroup.procs"; mount --bind "$2" /etc/resolv.conf && exec setpriv --reuid "$3" --regid "$4" --init-groups "${@:5}"' _ \
         "$CGROUP" "$WORK/resolv.conf" "$(id -u)" "$(id -g)" node "$HERE/min.mjs" "$mode" --arms "$out/arms.json" --out "$out" "$@"
