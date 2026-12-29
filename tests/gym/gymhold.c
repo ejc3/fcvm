@@ -13,6 +13,8 @@
  * append file       fd open O_APPEND                       one line appended
  * mmap   file       MAP_SHARED read-only mapping           the block's pattern byte
  * flock  file       an exclusive flock                     a second open cannot take it
+ * locked file       fd open O_RDWR                         an exclusive flock is refused,
+ *                                                          because another machine holds it
  * notify dir        an inotify watch for IN_CREATE         creating a file is reported
  *                                                          within 5 s
  * listen port       a listening TCP socket                 a connection to it is accepted
@@ -136,6 +138,8 @@ int main(int argc, char **argv)
 			line(0, "BAD flock: %s", strerror(errno));
 			return 1;
 		}
+	} else if (!strcmp(kind, "locked")) {
+		fd = open(arg, O_RDWR);
 	} else if (!strcmp(kind, "notify")) {
 		fd = inotify_init1(IN_NONBLOCK);
 		if (fd >= 0 && inotify_add_watch(fd, arg, IN_CREATE) < 0) {
@@ -259,6 +263,15 @@ int main(int argc, char **argv)
 				line(n, "BAD flock: %s", strerror(errno));
 			else
 				line(n, "ok");
+		} else if (!strcmp(kind, "locked")) {
+			if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+				line(n, "BAD took the lock another machine holds");
+				flock(fd, LOCK_UN);
+			} else if (errno != EWOULDBLOCK) {
+				line(n, "BAD flock: %s", strerror(errno));
+			} else {
+				line(n, "ok");
+			}
 		} else if (!strcmp(kind, "notify")) {
 			/* A clone restored from a snapshot runs the same check numbers again
 			 * (even the same random name, when the snapshot caught it between the
