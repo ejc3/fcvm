@@ -261,7 +261,7 @@ impl ImportHost {
 
 /// An import's tag names a snapshot that is on this host. `--from` says something else about it.
 #[derive(Debug)]
-pub(crate) struct TagTaken {
+pub struct TagTaken {
     pub tag: String,
     pub dir: PathBuf,
 }
