@@ -2423,6 +2423,9 @@ whose memory waits for a VM. Until the disk is whole:
   later. The snapshot has no disk for a second clone.
 - a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
   read zeros.
+- an image disk that the VM has as virtio-pmem (`image_disk_pmem`) is a mapping of the file, so
+  no request of the VM can be held back for a piece: the restore waits until the whole image disk
+  is present before it loads the VM.
 - the VM is not snapshotted, also when only its image disk is unfinished. The snapshot is not
   exported, and no VM boots on the disk without a memory image.
 - nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
