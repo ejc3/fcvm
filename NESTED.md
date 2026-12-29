@@ -90,13 +90,19 @@ sudo "$FCVM" podman run \
     nginx:alpine
 
 # Verify nested KVM works
-sudo "$FCVM" exec --pid <outer_pid> --vm -- dmesg | grep -i kvm
+sudo "$FCVM" exec --name outer-vm --vm -- dmesg | grep -i kvm
 # Should show a line ending in "mode initialized successfully"
 
 # Run inner VM
-sudo "$FCVM" exec --pid <outer_pid> --vm -- \
-    /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
+sudo "$FCVM" exec --name outer-vm --vm -- /bin/sh -c '
+    export FCVM_DATA_DIR=/mnt/fcvm-btrfs/nd/inner
+    mkdir -p "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
+    exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
 ```
+
+The inner fcvm needs a data directory of its own. File locks do not reach from a guest to the host
+through `--map`, so an inner fcvm that used the host's data directory could take the host's running
+VMs for abandoned ones and clean them up (#1393).
 
 ## How It Works
 

@@ -3032,7 +3032,7 @@ prune:
 | `FCVM_KEEP_FIRECRACKER_LOG` | unset | Set to anything but empty or `0`, teardown copies the last 16 MiB of the VM's `firecracker.log` to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix` of `podman run` and `snapshot run`: routed mode's prefix, for a host whose own addresses are not a routable /64 |
 | `FCVM_NETPOOL_NAME` | none | The namespace pool a clone takes its namespace from and `fcvm netpool` runs or reports on. Without it, the user's shared one |
-| `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack` of `podman run`, `snapshot run` and `netpool serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
+| `FCVM_ROOTLESS_STACK` | `pasta`, and `tun` for `fcvm serve` | `--rootless-stack` of `podman run`, `podman prepare`, `snapshot run`, `netpool serve` and `serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
 | `FCVM_UFFD_MODE` | `copy` | `--uffd-mode` of `snapshot serve`, and the mode of the memory server `snapshot run --snapshot` starts for itself: `copy` or `minor`. An NV2 snapshot is always served in copy mode |
 | `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own instead of the snapshot's memory file (for debugging and tests, and for `--consume-parent`) |
 | `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes before its `--on-restore` hook |
