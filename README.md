@@ -714,7 +714,7 @@ make test-root       # + privileged tests (bridged, pjdfstest, sudo)
 make test-fc-mock    # Tests on fc-mock instead of Firecracker (sudo)
 ```
 
-A pull request runs every arm64 job and one x64 job (`Host-Root-x64-SnapshotEnabled`); a push to main runs the jobs not already proven for its tree (`.github/workflows/ci.yml`). The host suites run in two modes: SnapshotDisabled (`FCVM_NO_SNAPSHOT=1`) and SnapshotEnabled, which runs the suite twice on one runner so the second run restores the snapshots the first made. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
+A pull request runs `Host-arm64`, `Container-arm64` and `Host-Root` in SnapshotEnabled mode on arm64 and x64. A push to main adds `Host-x64` and `Host-Root` in SnapshotDisabled mode on arm64, less the jobs already proven for its tree (`.github/workflows/ci.yml`). The host suites run in two modes: SnapshotDisabled (`FCVM_NO_SNAPSHOT=1`) and SnapshotEnabled, which runs the suite twice on one runner so the second run restores the snapshots the first made. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
 
 **Pooled CI:** pull requests are tested together as a pool read from their bases: `scripts/ci-pool/ci_pool.py` builds and publishes pools, finds what broke a red one, lands a tested one and accounts for CI cost. See [docs/ci-pool.md](docs/ci-pool.md).
 

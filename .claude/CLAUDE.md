@@ -1397,7 +1397,10 @@ when the top PR is closed and a lower PR becomes the top, since nothing re-trigg
 Which self-hosted lanes a run takes, and which lanes a push to `main` may skip because an
 earlier run proved them for the same tree, is decided by `scripts/ci-pool/ci_pool.py plan`
 (`docs/ci-pool.md`, "What main runs after a landing"). A landing that changes the workflow, the
-Makefile or a script runs every lane on `main`.
+Makefile or a script proves none of `main`'s lanes, so they all run there.
+Of two lanes whose failures come together only one runs (same page, "Lanes that fail together").
+`Host-Root-x64-SnapshotDisabled` and `Container-x64` run only on a dispatch and after a kernel
+build: name them in `lanes` when a change is about them.
 
 Enforcement: `scripts/test-ci-stack-scope.py` (`make test-ci-scope`, run by the `actionlint`
 job) drives both scripts against a fake `gh` and evaluates every job's `if:` for a deferred run.
