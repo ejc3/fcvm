@@ -76,6 +76,17 @@ pub fn default_args(cpus: usize) -> &'static [&'static str] {
     }
 }
 
+/// The height of the image an aggregator with these arguments draws, when they name it.
+pub fn image_height(argv: &[String]) -> Option<u32> {
+    let at = argv.iter().rposition(|a| a.starts_with("--image-height"))?;
+    match argv[at].strip_prefix("--image-height=") {
+        Some(h) => h,
+        None => argv.get(at + 1)?,
+    }
+    .parse()
+    .ok()
+}
+
 /// The whole image.
 pub const WHOLE: Rect = Rect {
     x: 0.0,
@@ -187,6 +198,22 @@ fn tile(state: &State, s: &fleet_core::state::Slot) -> Option<TileSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_height_is_the_last_one_named() {
+        let of = |more: &[&str]| {
+            let argv: Vec<String> = DEFAULT_ARGS_FULL_HD
+                .iter()
+                .chain(more)
+                .map(|a| a.to_string())
+                .collect();
+            image_height(&argv)
+        };
+        assert_eq!(of(&[]), Some(1080));
+        assert_eq!(of(&["--image-height", "720"]), Some(720));
+        assert_eq!(of(&["--image-height=720"]), Some(720));
+        assert_eq!(image_height(&[]), None);
+    }
 
     #[test]
     fn the_secret_needs_an_rtmp_ingest() {

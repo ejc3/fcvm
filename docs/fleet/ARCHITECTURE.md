@@ -733,6 +733,10 @@ slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
 wait).
 
+A re-tile whose new tile is late does not stop the broadcast: the old composite goes on until the
+new one is ready, at most 2 s (fleet/PROTOCOL.md, "Aggregator"). Each composite has an encoder of
+its own, as in any re-tile, and the new one encodes nothing until it is ready.
+
 A re-tile runs two composites at once, 40 decodes and two encodes, until the new one takes over,
 and that is more than 4 CPUs do in real time: the output came up to 1.2 s after its slot and the
 longest wait between two frames was 241 to 328 ms. On 8 CPUs the same build drew every tile at
