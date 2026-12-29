@@ -7641,13 +7641,15 @@ fn test_binary_source(tests: &Path, name: &str) -> String {
 }
 
 /// Whether a test binary with this source starts VMs: it uses the shared helpers that spawn
-/// fcvm, or finds the fcvm binary and passes it a command that runs one.
+/// fcvm, calls the library's `start_vm`, or finds the fcvm binary and passes it a command
+/// that runs one.
 fn starts_vms(source: &str) -> bool {
     let compact: String = source.split_whitespace().collect();
     let helpers = source.contains("spawn_fcvm") || source.contains("VmFixture");
+    let library = compact.contains("start_vm(");
     let finds = source.contains("find_fcvm_binary") || source.contains("CARGO_BIN_EXE_fcvm");
     let runs = [r#""podman","run""#, r#""snapshot","run""#, r#""serve","#];
-    helpers || (finds && runs.iter().any(|command| compact.contains(command)))
+    helpers || library || (finds && runs.iter().any(|command| compact.contains(command)))
 }
 
 /// `.config/nextest.toml` puts a test in a VM test group by its name, and a VM test with
