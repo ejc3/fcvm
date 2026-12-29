@@ -771,7 +771,8 @@ fn unix_ms() -> u64 {
 /// the instances while a wake's hosts come
 /// up, and terminate every host while the fleet sleeps. `draining` carries the host of each
 /// spot interruption notice an agent reported, `hellos` the host of each agent hello, and
-/// `owned` whether this coordinator owns the state object (the agent deadline runs only then).
+/// `owned` whether this coordinator owns the state object (no host is listed, launched or
+/// terminated before it does).
 pub async fn run(
     cfg: HostConfig,
     power: watch::Receiver<String>,
@@ -826,10 +827,19 @@ pub async fn run_from(
     mut power: watch::Receiver<String>,
     mut draining: tokio::sync::mpsc::UnboundedReceiver<HostNotice>,
     mut hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
-    owned: watch::Receiver<bool>,
+    mut owned: watch::Receiver<bool>,
     mut recent: HashMap<String, Recent>,
     handle: Handle,
 ) {
+    // Read before the wait below: a wake that arrives during it is one this process saw begin.
+    let awake_at_start = *power.borrow() != "asleep";
+    // As the tiles' drivers: nothing before this coordinator's first write is stored, since
+    // one that lost the state object to another coordinator would terminate that one's hosts.
+    // The agent deadline's clocks start no earlier either: until then agents may be
+    // connected to another coordinator.
+    if !super::wait_owned(&mut owned).await {
+        return;
+    }
     let mut watch = Watch::default();
     // Each region's serving hosts as its last successful list counted them, less those
     // terminated since: a region that cannot be listed counts these, and the hosts launched
@@ -901,7 +911,7 @@ pub async fn run_from(
         if changed {
             // A process that starts while the fleet is awake cannot know how many early
             // replacements the wake has spent, so it allows none until the next wake.
-            let started_awake = last_want.is_none() && want > 0;
+            let started_awake = last_want.is_none() && want > 0 && awake_at_start;
             if started_awake && cfg.console_probe.is_some() {
                 tracing::info!(class = cfg.class.noun(),
                     "the fleet was awake when this process started: no host is replaced before its hello deadline until the next wake");
@@ -952,14 +962,8 @@ pub async fn run_from(
                 }
             }
         }
-        // The agent deadline's clocks run only once this coordinator owns the state object:
-        // before that, agents may be connected to another coordinator. Until then every
-        // clock starts again, which only delays a termination. A region whose list fails is
-        // skipped below, so its hosts' clocks are neither started nor acted on in that pass.
-        let clocks = *owned.borrow();
-        if !clocks {
-            unheard.clear();
-        }
+        // A region whose list fails is skipped below, so its hosts' clocks are neither
+        // started nor acted on in that pass.
         if listed.iter().all(Option::is_some) {
             // The coordinator tells each notice once, so one stays while its host may still
             // serve a wake that comes before the host has gone.
@@ -1093,7 +1097,7 @@ pub async fn run_from(
             unheard.retain(|id, u| {
                 u.region != *region || hosts.iter().any(|h| h.id == *id && h.state == "running")
             });
-            for h in hosts.iter().filter(|h| clocks && h.state == "running") {
+            for h in hosts.iter().filter(|h| h.state == "running") {
                 unheard.entry(h.id.clone()).or_insert_with(|| {
                     Unheard::new(region.clone(), listed_at[i], cfg.console_probe)
                 });
@@ -1382,7 +1386,7 @@ pub async fn run_from(
                 cached.retain(|id| !gone(id));
             }
             recent.retain(|id, _| !gone(id));
-            if let (true, true, Some(every)) = (want > 0, clocks, cfg.console_probe) {
+            if let (true, Some(every)) = (want > 0, cfg.console_probe) {
                 start_reads(&cfg, every, &mut unheard, &heard, &drained, &read_tx);
             }
         }
@@ -1493,7 +1497,6 @@ pub async fn run_from(
                 .iter()
                 .filter(|(id, u)| {
                     cfg.console_probe.is_some()
-                        && clocks
                         && !u.terminated
                         && !u.no_nic
                         && !u.probing
@@ -5526,6 +5529,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
         r._power.send("awake".into()).unwrap();
         r
+    }
+
+    /// A wake that arrives before this coordinator owns the state object is still a wake this
+    /// process saw begin, so its hosts can be replaced before their hello deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_before_the_state_is_owned_is_a_wake_this_process_saw() {
+        let fake = Arc::new(FakeHosts::default());
+        let r = DeadlineRun::start_cfg(fake, "asleep", &["r"], false, |c| {
+            c.console_probe = Some(Duration::from_secs(30))
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        r._power.send("awake".into()).unwrap();
+        r.owned.send(true).unwrap();
+        r.until(10).await;
+        r.first_host();
+        let logs = r.logs.text();
+        assert!(!logs.contains("when this process started"), "{logs}");
     }
 
     /// A console as the hosts of #2766 printed it: the boot, cloud-init finding no network

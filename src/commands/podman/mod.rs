@@ -9377,7 +9377,7 @@ mod container_exit_status_tests {
             "run_vm_loop does not fail an unreported exit through container_exit_status"
         );
         assert!(
-            include_str!("../../main.rs").contains("process_exit_status(e)"),
+            include_str!("../../main.rs").contains("process_exit_status(&error)"),
             "main does not exit with the container's code"
         );
     }

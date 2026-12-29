@@ -23,7 +23,9 @@ use std::process::Stdio;
 use anyhow::{Context, Result};
 
 use super::rtnl::{link_index, Rtnl};
-use super::tcp_proxy::{spawn_relay_loop_by_client, OnFailure, Relay, RELAY_CONNECTION_LIMIT};
+use super::tcp_proxy::{
+    relay_limit, spawn_relay_loop_by_client, OnFailure, Relay, RELAY_CONNECTION_LIMIT,
+};
 use super::HostReach;
 
 /// The port of the two listeners, on the namespace's own 127.0.0.1 and ::1. The guest
@@ -32,6 +34,14 @@ pub const PORT: u16 = 31482;
 /// The mark the rules set, and the routing table a marked packet is looked up in.
 const MARK: u32 = 1;
 const TABLE: u8 = 100;
+
+/// The most guest connections a VM's relays hold at once, however many descriptors fcvm may
+/// have.
+const MOST_CONNECTIONS: usize = 32768;
+/// The descriptors guest connections leave to the rest of fcvm: the published ports' relays
+/// (two for each of [`RELAY_CONNECTION_LIMIT`] connections), the relays' pipes (two for each
+/// of [`super::splice_relay::PIPES`]), and 8192 for everything else.
+const OTHER_DESCRIPTORS: usize = 2 * RELAY_CONNECTION_LIMIT + 2 * super::splice_relay::PIPES + 8192;
 
 /// The rules for a namespace whose guest is on `bridge`.
 fn ruleset(bridge: &str) -> String {
@@ -223,43 +233,78 @@ pub fn listener(v6: bool) -> std::io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// How many guest connections, at two descriptors each, a VM's relays may hold at once when
+/// fcvm may have `open_files` descriptors: 16384 with 65536, which fcvm asks for at startup
+/// where the host does not allow more.
+///
+/// A connection above the limit looks open to the guest and gets no answer until another one
+/// ends, so the limit has to be above what a guest opens. A large web server guest holds 8,000
+/// to 13,000 connections to its backends.
+fn connection_limit(open_files: u64) -> usize {
+    let open_files = usize::try_from(open_files).unwrap_or(usize::MAX);
+    (open_files.saturating_sub(OTHER_DESCRIPTORS) / 2)
+        .clamp(RELAY_CONNECTION_LIMIT, MOST_CONNECTIONS)
+}
+
+/// How many descriptors this process may have open.
+fn open_files() -> std::io::Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit.rlim_cur)
+}
+
 /// Relay the guest's connections arriving on `listeners`, the two of [`listener`], to
-/// where the guest addressed them, as far as `reach` allows. The two share one limit of
-/// [`RELAY_CONNECTION_LIMIT`] connections. `keep` is held for as long as a relay runs
-/// (a pooled namespace's lease).
+/// where the guest addressed them, as far as `reach` allows. The two share one limit
+/// ([`connection_limit`]). `keep` is held for as long as a relay runs (a pooled namespace's
+/// lease).
 pub(crate) fn start(
     listeners: [std::net::TcpListener; 2],
     reach: HostReach,
     keep: Option<OwnedFd>,
 ) -> Result<Vec<Relay>> {
-    let limit = super::tcp_proxy::relay_limit(RELAY_CONNECTION_LIMIT);
     let reach = std::sync::Arc::new(reach);
     let keep = std::sync::Arc::new(keep);
+    relay(listeners, move |client| {
+        let _ = &keep;
+        // A TPROXY'd connection's own address is the one the guest dialed.
+        let destination = client.local_addr();
+        let reach = reach.clone();
+        async move {
+            let destination = destination.context("reading the destination")?;
+            // Without the incoming link's scope id, which would name a link of
+            // this host in the dial.
+            let destination = SocketAddr::new(destination.ip(), destination.port());
+            super::egress_proxy::connect_destination(destination, &reach)
+                .await
+                .with_context(|| format!("connecting to {destination}"))
+        }
+    })
+}
+
+/// Relay every connection `listeners` accept to where `connect` connects it.
+fn relay<F, Fut>(listeners: [std::net::TcpListener; 2], connect: F) -> Result<Vec<Relay>>
+where
+    F: Fn(&tokio::net::TcpStream) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<tokio::net::TcpStream>> + Send,
+{
+    let open_files = open_files().context("reading the open file limit")?;
+    let limit = relay_limit(connection_limit(open_files));
     listeners
         .into_iter()
         .map(|listener| {
             let listener = tokio::net::TcpListener::from_std(listener)
                 .context("registering a transparent listener")?;
-            let (reach, keep) = (reach.clone(), keep.clone());
             Ok(spawn_relay_loop_by_client(
                 listener,
                 limit.clone(),
                 None,
-                move |client| {
-                    let _ = &keep;
-                    // A TPROXY'd connection's own address is the one the guest dialed.
-                    let destination = client.local_addr();
-                    let reach = reach.clone();
-                    async move {
-                        let destination = destination.context("reading the destination")?;
-                        // Without the incoming link's scope id, which would name a link of
-                        // this host in the dial.
-                        let destination = SocketAddr::new(destination.ip(), destination.port());
-                        super::egress_proxy::connect_destination(destination, &reach)
-                            .await
-                            .with_context(|| format!("connecting to {destination}"))
-                    }
-                },
+                connect.clone(),
                 OnFailure::Reset,
                 "guest TCP",
             ))
@@ -270,6 +315,78 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest connection above 4,096 open ones is answered. With the published ports' limit
+    /// a large web server guest's connections were accepted and then waited, past its calls'
+    /// timeouts, for another one to end.
+    #[tokio::test]
+    async fn a_guest_connection_above_the_published_ports_limit_is_answered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // As fcvm does at startup; this test holds four descriptors a connection.
+        let mut files = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls touch only the struct they are given.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut files), 0);
+            files.rlim_cur = files.rlim_max;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &files), 0);
+        }
+        assert!(files.rlim_cur >= 65536, "a hard limit of {files:?}");
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    tokio::io::copy(&mut read, &mut write).await
+                });
+            }
+        });
+        let listeners = [(); 2].map(|()| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        });
+        let address = listeners[0].local_addr().unwrap();
+        let relays = relay(listeners, move |_| async move {
+            Ok(tokio::net::TcpStream::connect(upstream_address).await?)
+        })
+        .unwrap();
+
+        let mut open = Vec::new();
+        for held in 0..=RELAY_CONNECTION_LIMIT {
+            let mut guest = tokio::net::TcpStream::connect(address).await.unwrap();
+            guest.write_all(b"?").await.unwrap();
+            let answer = guest.read_u8();
+            tokio::time::timeout(std::time::Duration::from_secs(10), answer)
+                .await
+                .unwrap_or_else(|_| panic!("no answer with {held} other connections open"))
+                .unwrap();
+            open.push(guest);
+        }
+        super::super::tcp_proxy::stop_relays(relays).await;
+    }
+
+    #[test]
+    fn the_connection_limit_follows_the_descriptor_limit_within_its_bounds() {
+        for (open_files, connections) in [
+            (0, 4096),
+            (1024, 4096),
+            (40960, 4096),
+            (65536, 16384),
+            (98304, 32768),
+            (524_288, 32768),
+            (libc::RLIM_INFINITY, 32768),
+        ] {
+            assert_eq!(connection_limit(open_files), connections, "{open_files}");
+        }
+        // Everything fits in the descriptors fcvm asks for at startup.
+        assert!(2 * connection_limit(65536) + OTHER_DESCRIPTORS <= 65536);
+    }
 
     /// A bridge setting that is on and cannot be cleared stops the namespace from taking
     /// guest TCP, so fcvm says so and uses the egress proxy: with it on, the kernel drops the
