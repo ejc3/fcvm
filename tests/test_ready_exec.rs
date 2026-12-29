@@ -97,6 +97,9 @@ async fn test_ready_exec_session() -> Result<()> {
         "run",
         "--name",
         &vm_name,
+        // For the check of the serial console: for 10 s after a restore every line of
+        // fc-agent's goes to the host, whatever it is.
+        "--no-snapshot",
         "--ready-exec",
         &image,
         "sh",
@@ -288,6 +291,25 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     );
     let ran = run(pid, &["-u", "0"], &["ls", "/tmp/ran"])?;
     ensure!(!ran.status.success(), "the lost command was run again");
+
+    // None of the lines a command logs went over the serial console, which would cost it an
+    // exit of the vCPU for each byte.
+    let logged = std::fs::read_to_string(log)?;
+    for line in [
+        "[fc-agent] exec server: accepted connection",
+        "[fc-agent] exec: sent a command to the ready session",
+        RAN,
+        "[fc-agent] exec: command exited",
+        "[fc-agent] ready session: waiting",
+    ] {
+        let mut lines = logged.lines().filter(|logged| logged.contains(line));
+        ensure!(lines.clone().next().is_some(), "nothing logged {line:?}");
+        let on_console = lines.find(|logged| !logged.contains("fcvm::agent"));
+        ensure!(
+            on_console.is_none(),
+            "on the serial console: {on_console:?}"
+        );
+    }
 
     // A restarted agent does not hold the socket: the helper ends, and one is started.
     common::wait_for_ready_session(log)?;

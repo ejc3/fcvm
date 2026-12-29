@@ -64,6 +64,9 @@
 //! that stops running inside the window without printing any such line takes its held
 //! progress lines with it; the host then has no acknowledgement for that restore.
 //!
+//! The lines that every `fcvm exec` logs go to the host on the output connection at any
+//! time, and to the console only when that takes none ([`line_for_host`]).
+//!
 //! Scope: this covers fc-agent's OWN console writes — the only userspace console
 //! writer at the cache-ready point in this rootfs (no getty on ttyS0; journald
 //! console forwarding is not enabled; systemd is idle between boot and the
@@ -185,6 +188,9 @@ struct LogCtl {
     acknowledged: bool,
     /// None until the agent registers its output connection; without it no window opens.
     sink: Option<Arc<dyn ProgressSink>>,
+    /// This guest was restored by a host that does not take the agent's lines on the
+    /// output connection ([`release_source_snapshot_hold`]).
+    host_takes_none: bool,
 }
 
 /// The writer thread's side of the restore log.
@@ -890,6 +896,7 @@ impl ConsoleShared {
 
     /// See [`release_source_snapshot_hold`].
     fn begin_restore(&self, host_takes_agent_lines: bool, window: Duration) {
+        self.ctl().host_takes_none = !host_takes_agent_lines;
         if host_takes_agent_lines {
             self.hold_restore_log(window);
         } else {
@@ -951,6 +958,32 @@ impl ConsoleShared {
         } else {
             -1
         }
+    }
+
+    /// See [`send_to_host`].
+    fn send_to_host(&self, line: &str) -> bool {
+        let sink = {
+            let ctl = self.ctl();
+            ctl.sink.clone().filter(|_| !ctl.host_takes_none)
+        };
+        sink.is_some_and(|sink| {
+            sink.connected()
+                && sink
+                    .send(&[ProgressLine {
+                        logged: Instant::now(),
+                        bytes: line.as_bytes().to_vec(),
+                    }])
+                    .is_ok()
+        })
+    }
+
+    /// See [`line_for_host`]. Whether the line went to the host. Behind a snapshot's
+    /// quiesce guard and in a restore log window it does not: the connection may still be
+    /// the source's, and the writer holds progress lines until it is known to be this
+    /// guest's.
+    fn offer_to_host(&self, line: &str) -> bool {
+        let held = self.ctl().window.is_some() || self.gate.load(Ordering::SeqCst) != 0;
+        !held && self.send_to_host(line)
     }
 
     /// See [`unsent`]. A line counts from the moment its write to the pipe returns: it
@@ -1093,20 +1126,20 @@ pub fn set_progress_sink(sink: Arc<dyn ProgressSink>) {
 /// the caller still has the line. For output whose bulk must stay off the serial console
 /// outside a restore log window too (`vitals::PileupOut`).
 pub fn send_to_host(line: &str) -> bool {
-    let Some(state) = CONSOLE.get() else {
-        return false;
-    };
-    let sink = state.ctl().sink.clone();
-    let Some(sink) = sink else {
-        return false;
-    };
-    sink.connected()
-        && sink
-            .send(&[ProgressLine {
-                logged: Instant::now(),
-                bytes: line.as_bytes().to_vec(),
-            }])
-            .is_ok()
+    CONSOLE.get().is_some_and(|state| state.send_to_host(line))
+}
+
+/// Log a line that every `fcvm exec` logs, `args` without its newline. The host gets it on
+/// the output connection, and the console only when that takes no line: each byte on the
+/// serial port is an exit of the vCPU, and the lines of an `echo` and a command after it
+/// were 500 to 850 of them, 1.0 to 1.4 ms of each command on an x86 host.
+pub fn line_for_host(args: std::fmt::Arguments<'_>) {
+    let taken = CONSOLE
+        .get()
+        .is_some_and(|state| state.offer_to_host(&args.to_string()));
+    if !taken {
+        eprint_line(args);
+    }
 }
 
 /// Bytes of this guest's console output that have not left for the UART: what is still in
@@ -2391,6 +2424,37 @@ mod tests {
             "[fc-agent] exec server: accepted connection on vsock port 4998\n"
         );
         assert_eq!(sink.lines().len(), RESTORE_LINES.len() + 1);
+    }
+
+    /// A line that every command logs costs no byte on the serial port while the host takes
+    /// it on the output connection. Everywhere else it is the console's like any line.
+    #[test]
+    fn a_commands_line_reaches_the_console_only_when_the_host_takes_none() {
+        let line = "[fc-agent] exec server: accepted connection on vsock port 4998";
+        let (state, mut console_rd, sink) = console_with_sink();
+        assert!(!state.offer_to_host(line), "no connection yet");
+        sink.connect(&state);
+        assert!(state.offer_to_host(line));
+        assert_eq!(settled_console(&state, &mut console_rd), "");
+        assert_eq!(sink.lines(), [line]);
+        sink.refuse.store(true, Ordering::SeqCst);
+        assert!(!state.offer_to_host(line), "the connection refused it");
+        sink.refuse.store(false, Ordering::SeqCst);
+
+        // Behind a snapshot's guard, and in a restore's window, the connection can be the
+        // source's.
+        let guard = state.quiesce().unwrap();
+        assert!(!state.offer_to_host(line), "a snapshot may be taken");
+        state.begin_restore(true, Duration::from_secs(60));
+        drop(guard);
+        assert!(!state.offer_to_host(line), "the restore may not be over");
+        state.end_restore_log();
+        assert!(state.offer_to_host(line));
+
+        // An fcvm that does not know the lines would print them as the container's.
+        state.begin_restore(false, Duration::from_secs(60));
+        assert!(!state.offer_to_host(line) && !state.send_to_host(line));
+        assert_eq!(sink.lines(), [line, line]);
     }
 
     /// A `[fcvm-vitals]` sample reaches the console inside a window and leaves it open.

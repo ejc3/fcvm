@@ -147,7 +147,8 @@ async fn run(conn: OwnedFd, spec: SessionSpec, started: Option<Spawned>) -> i32 
     let end = run_session_counted(conn, spec, started).await;
     if log_end {
         if let Some(forwarded) = end.forwarded {
-            eprintln!("{}", end_line(end.exit_code, forwarded));
+            let line = end_line(end.exit_code, forwarded);
+            crate::console::line_for_host(format_args!("{line}"));
         }
     }
     end.exit_code

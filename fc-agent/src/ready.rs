@@ -106,7 +106,9 @@ pub async fn prepare() {
     let parked = park().await;
     *slot() = match parked {
         Ok(parked) => {
-            eprintln!("[fc-agent] ready session: waiting for a command");
+            crate::console::line_for_host(format_args!(
+                "[fc-agent] ready session: waiting for a command"
+            ));
             Slot::Waiting(Box::new(parked))
         }
         Err(e) => {
@@ -215,17 +217,19 @@ pub async fn claim(request: &ExecRequest, id: Option<&str>, env: &[String]) -> C
     let claim = match started {
         Ok(Start::Running { stdin, outputs }) => match spawned(parked.child, stdin, outputs) {
             Ok(spawned) => {
-                eprintln!("[fc-agent] exec: the ready session runs the command");
+                crate::console::line_for_host(format_args!(
+                    "[fc-agent] exec: the ready session runs the command"
+                ));
                 Claim::Started(Box::new(spawned))
             }
             Err(e) => Claim::Lost(format!("its output could not be read: {e}")),
         },
         Ok(Start::Refused { step, errno }) => {
-            eprintln!(
+            crate::console::line_for_host(format_args!(
                 "[fc-agent] exec: the ready session could not start the command (step {step}, \
                  {}); running it as usual",
                 std::io::Error::from_raw_os_error(errno)
-            );
+            ));
             let _ = parked.child.wait().await;
             Claim::AsUsual
         }
@@ -282,7 +286,9 @@ fn take(request: &ExecRequest, id: Option<&str>) -> Option<Box<Parked>> {
         Some(parked)
     });
     if usable.is_none() {
-        eprintln!("[fc-agent] exec: no ready session ({why}); running it as usual");
+        crate::console::line_for_host(format_args!(
+            "[fc-agent] exec: no ready session ({why}); running it as usual"
+        ));
         if !starting {
             prepare_in_background();
         }
@@ -345,7 +351,9 @@ async fn start(
     if let Err(e) = sent {
         return Ok(Start::Unsent(e));
     }
-    eprintln!("[fc-agent] exec: sent a command to the ready session");
+    crate::console::line_for_host(format_args!(
+        "[fc-agent] exec: sent a command to the ready session"
+    ));
     // The command's ends are the helper's now.
     let stdin = stdin.map(|(_, ours)| ours);
     drop((stdout_theirs, stderr_theirs, status_theirs));
