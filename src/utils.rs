@@ -1223,8 +1223,9 @@ pub fn log_console_line_under_fcvm(clean: &str) -> bool {
 }
 
 /// The target of fc-agent's lines that reached fcvm on the output vsock connection and not
-/// on the serial console: a restore's progress lines. Apart from [`CONSOLE_TARGET`], so a
-/// line under that target is still proof that the guest's serial console works.
+/// on the serial console: a restore's progress lines, and those every `fcvm exec` logs.
+/// Apart from [`CONSOLE_TARGET`], so a line under that target is still proof that the
+/// guest's serial console works.
 pub const AGENT_TARGET: &str = "fcvm::agent";
 
 /// The target of the guest sampler's lines that reached fcvm on the output connection
