@@ -851,8 +851,12 @@ pub fn generate_setup_script(plan: &Plan) -> String {
         s.push('\n');
     }
 
-    // Also enable serial console
-    s.push_str("systemctl enable serial-getty@ttyS0\n\n");
+    // No login prompt: the console is output only (the VMM's stdin is /dev/null). systemd's
+    // generator starts a getty on every console= of the kernel command line, whatever is
+    // enabled, so the generator is masked.
+    s.push_str("# No login prompt on a console without input\n");
+    s.push_str("mkdir -p /etc/systemd/system-generators\n");
+    s.push_str("ln -sf /dev/null /etc/systemd/system-generators/systemd-getty-generator\n\n");
 
     // Disable services by removing symlinks from target.wants directories.
     // We run in chroot (no systemd), so `systemctl disable` fails silently.
@@ -4380,6 +4384,40 @@ branch = "agent/nv2"
                 "the setup script does not remove {unit}'s enablement"
             );
         }
+    }
+
+    /// The guest image starts no daemon that nothing in the guest uses, and no login prompt on
+    /// a console that has no input. Each one that wakes costs every clone the pages it writes.
+    ///
+    /// RED BEFORE THE FIX: the image kept the cloud image's daemons and enabled a getty on
+    /// ttyS0.
+    #[test]
+    fn the_guest_image_starts_no_service_it_has_no_use_for() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let script = generate_setup_script(&plan);
+        for unit in [
+            "ModemManager.service",
+            "networkd-dispatcher.service",
+            "udisks2.service",
+            "unattended-upgrades.service",
+            "rsyslog.service",
+            "syslog.service",
+            "getty@tty1.service",
+        ] {
+            assert!(
+                script.contains(&format!(
+                    "find /etc/systemd/system -name '{unit}' -type l -delete"
+                )),
+                "the setup script does not remove {unit}'s enablement"
+            );
+        }
+        assert!(!script.contains("systemctl enable serial-getty"));
+        assert!(
+            script.contains(
+                "ln -sf /dev/null /etc/systemd/system-generators/systemd-getty-generator"
+            ),
+            "systemd starts a getty on the kernel's console by itself"
+        );
     }
 
     /// The guest boot does not wait for network-online.target. fc-agent configures the
