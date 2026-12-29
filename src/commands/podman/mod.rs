@@ -1315,6 +1315,7 @@ fn snapshot_restore_args(
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
         write_set_probe: false,
+        record_write_set: false,
         memory_from: None,
         memory_base: None,
         prefault_map: false,
@@ -4620,7 +4621,7 @@ pub(crate) async fn run_recording(
             return Ok(());
         }
         _ = tokio::time::sleep(timeout) => format!("did not finish within {timeout:?}"),
-        _ = cancel.cancelled() => "was interrupted with the prepare".to_string(),
+        _ = cancel.cancelled() => "was interrupted with its parent".to_string(),
     };
     if let Some(pid) = child.id() {
         // SAFETY: kill(2) on the child this function spawned and has not reaped.

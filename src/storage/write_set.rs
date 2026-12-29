@@ -170,12 +170,36 @@ impl Target {
         }
     }
 
+    /// Whether a restore of this generation would still record its set.
+    pub fn unrecorded(&self) -> bool {
+        self.recorded().is_none() && !self.marked_unrecordable()
+    }
+
+    /// [`Self::reserve`], but behind a clone that holds the claim: it asks again until that one
+    /// has recorded or has gone. None when there is nothing left to record, or once `cancel` is.
+    pub async fn reserve_in_turn(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Claim>> {
+        while self.unrecorded() {
+            if let Some(claim) = self.reserve()? {
+                return Ok(Some(claim));
+            }
+            // Not a blocking flock, which a shutdown could not end.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(None),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Takes the recording's claim without waiting, before the restore. None when the
     /// generation has its own set, is marked as getting none, or another clone holds the claim.
     /// A provisional set does not stop it.
     pub fn reserve(&self) -> Result<Option<Claim>> {
         use std::os::fd::AsRawFd;
-        if self.recorded().is_some() || self.marked_unrecordable() {
+        if !self.unrecorded() {
             return Ok(None);
         }
         let path = self.with_suffix(".claim");
@@ -190,7 +214,7 @@ impl Target {
             return Err(error).with_context(|| format!("locking {}", path.display()));
         }
         // A clone that took the claim after another clone recorded and released it.
-        if self.recorded().is_some() || self.marked_unrecordable() {
+        if !self.unrecorded() {
             return Ok(None);
         }
         Ok(Some(Claim {
@@ -786,6 +810,32 @@ mod tests {
         );
         drop(first);
         assert!(target.claim(std::process::id()).unwrap().is_some());
+    }
+
+    /// `serve`'s recording clone waits behind a clone that holds the claim, takes it when that
+    /// one goes without having recorded, and stops waiting when it is shut down.
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_in_turn_waits_for_the_holder_or_a_shutdown() {
+        let (_dir, snapshot, memory, config) = generation(16);
+        let target = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let hour = std::time::Duration::from_secs(3600);
+        let held = target.reserve().unwrap().unwrap();
+        let mut waiting = std::pin::pin!(target.reserve_in_turn(&cancel));
+        assert!(
+            tokio::time::timeout(hour, &mut waiting).await.is_err(),
+            "it gave up instead of waiting"
+        );
+        drop(held);
+        let _held = waiting.await.unwrap().expect("the claim is free");
+
+        let waiting = target.reserve_in_turn(&cancel);
+        cancel.cancel();
+        let stopped = tokio::time::timeout(hour, waiting).await;
+        assert!(stopped
+            .expect("a shutdown did not end the wait")
+            .unwrap()
+            .is_none());
     }
 
     /// A clone killed while it holds the claim, without any cleanup, is taken over: the kernel

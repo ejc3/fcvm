@@ -24,7 +24,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +61,116 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
+    /// None with `--no-record-write-sets` or `--no-snapshot`.
+    write_sets: Option<WriteSetRecordings>,
+}
+
+/// The write sets this server records (`storage::write_set`), one at a time and for each
+/// snapshot generation once: a recording that failed is not tried again on the same generation.
+///
+/// A sandbox records its generation's set only when it lives
+/// [`crate::storage::write_set::RECORD_AFTER`], and each one that tries starts without a set, so
+/// a server of short-lived sandboxes would never have one.
+struct WriteSetRecordings {
+    seen: std::sync::Mutex<HashSet<(String, uuid::Uuid)>>,
+    one_at_a_time: tokio::sync::Semaphore,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// How much longer than its VM's budget to become healthy a recording may take: a hang guard.
+const RECORDING_GUARD: Duration = Duration::from_secs(60);
+
+impl WriteSetRecordings {
+    fn new() -> Self {
+        Self {
+            seen: Default::default(),
+            one_at_a_time: tokio::sync::Semaphore::new(1),
+            cancel: Default::default(),
+        }
+    }
+
+    /// Whether this is the first sandbox to start from the generation.
+    fn first_seen(&self, name: &str, generation: uuid::Uuid) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert((name.to_string(), generation))
+    }
+
+    /// Ends a recording that is running, and waits until it is gone.
+    async fn stop(&self) {
+        self.cancel.cancel();
+        let _ = self.one_at_a_time.acquire().await;
+    }
+}
+
+/// The write set of the installed generation of `name`.
+fn write_set_of(name: &str) -> Result<crate::storage::write_set::Target> {
+    let dir = crate::paths::snapshot_dir().join(name);
+    let path = dir.join("config.json");
+    let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let config: crate::storage::SnapshotConfig =
+        serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
+    crate::storage::write_set::Target::at_restore(&dir, &config.memory_path, &path)
+}
+
+/// The restore that records `snapshot`'s write set and stops.
+fn record_write_set_command(state: &AppState, snapshot: &str) -> tokio::process::Command {
+    let name = format!("write-set-{}", std::process::id());
+    let mut command = super::podman::restore_probe_command(&state.fcvm_bin, snapshot, &name);
+    if let Some(pool) = &state.pool {
+        command.env(crate::netpool::proto::NAME_ENV, pool);
+    }
+    command
+        .args(["--record-write-set", "--publish"])
+        .arg(super::snapshot::PUBLISH_NONE)
+        .args(["--rootless-stack", state.rootless_stack.name()]);
+    command
+}
+
+/// Records the write set of the snapshot a new sandbox started from, in the background. The
+/// sandbox is already answered for, and a failure changes nothing for later ones.
+fn record_write_set(state: &SharedState, vm: &VmState) {
+    let (Some(recordings), Some(name), Some(generation)) = (
+        &state.write_sets,
+        vm.config.snapshot_name.clone(),
+        vm.config.snapshot_generation,
+    ) else {
+        return;
+    };
+    if !recordings.first_seen(&name, generation) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(recordings) = &state.write_sets else {
+            return;
+        };
+        let Ok(_turn) = recordings.one_at_a_time.acquire().await else {
+            return;
+        };
+        if recordings.cancel.is_cancelled() {
+            return;
+        }
+        let recorded = async {
+            if !write_set_of(&name)?.unrecorded() {
+                return Ok(());
+            }
+            let guard = state.create_timeout + RECORDING_GUARD;
+            let mut command = record_write_set_command(&state, &name);
+            super::podman::run_recording(&mut command, guard, &recordings.cancel).await?;
+            let target = write_set_of(&name)?;
+            anyhow::ensure!(!target.unrecorded(), "the recording restore left none");
+            info!(snapshot = %name, recorded = target.recorded().is_some(),
+                "Recorded the write set of the sandboxes' snapshot");
+            Ok(())
+        };
+        match recorded.await {
+            Err(e) if !recordings.cancel.is_cancelled() => {
+                warn!(snapshot = %name, error = %format!("{e:#}"),
+                    "Could not record the write set of the sandboxes' snapshot")
+            }
+            _ => {}
+        }
+    });
 }
 
 type SharedState = Arc<AppState>;
@@ -656,6 +766,7 @@ async fn create_sandbox(
         snapshot = ?vm.config.snapshot_name,
         "Sandbox created"
     );
+    record_write_set(&state, &vm);
 
     let info = SandboxInfo {
         sandbox_id,
@@ -1688,6 +1799,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
+        write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
+            .then(WriteSetRecordings::new),
     });
 
     // Spawn idle timeout reaper
@@ -1730,6 +1843,10 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             }
 
             info!("Shutting down — stopping all sandboxes");
+            // First, so that no recording resumes a container while the sandboxes stop.
+            if let Some(recordings) = &shutdown_state.write_sets {
+                recordings.cancel.cancel();
+            }
             // Drain the map first to release the write lock, then stop handles
             // outside the lock so in-flight API requests aren't blocked.
             let entries: Vec<_> = shutdown_state.sandboxes.write().await.drain().collect();
@@ -1751,6 +1868,9 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             server.await
         }
     };
+    if let Some(recordings) = &state.write_sets {
+        recordings.stop().await;
+    }
     if let Some(pool) = pool {
         pool.stop().await;
     }
@@ -1763,6 +1883,30 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shutdown ends the recordings before it waits for the sandboxes to stop.
+    #[test]
+    fn a_shutdown_cancels_the_recordings_first() {
+        let source = include_str!("serve.rs");
+        let shutdown = &source[source.find("info!(\"Shutting down").unwrap()..];
+        let cancel = shutdown.find("recordings.cancel.cancel();");
+        let stop = shutdown.find("stop_all(entries, \"Stopping sandbox\")");
+        assert!(cancel.is_some() && cancel < stop, "{cancel:?} {stop:?}");
+    }
+
+    /// Each snapshot generation is recorded once, failed or not, and `--no-record-write-sets`
+    /// turns it off.
+    #[test]
+    fn a_generation_is_recorded_once() {
+        let recordings = WriteSetRecordings::new();
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(recordings.first_seen("example-startup", one));
+        assert!(!recordings.first_seen("example-startup", one));
+        assert!(recordings.first_seen("example-startup", two));
+        assert!(!parse_serve(&[]).unwrap().no_record_write_sets);
+        let off = parse_serve(&["--no-record-write-sets"]).unwrap();
+        assert!(off.no_record_write_sets);
+    }
 
     fn parse_serve(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
         use clap::Parser;

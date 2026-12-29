@@ -341,6 +341,8 @@ L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results]
 
 The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
 
+The first sandbox with a given image, command, environment and size boots and saves a startup snapshot, and later ones like it are restored from that. The first time a running server creates a sandbox from a snapshot, it also restores that snapshot in a short-lived VM of its own, in the background, to record which memory pages a starting VM writes. That VM resumes your container, so whatever the container does when it resumes happens there too. Later sandboxes get their own copies of those pages before they run. In our measurement, 100 sandboxes created at once were ready about 38 ms sooner, and each held about 2 MiB more ([details](DESIGN.md#a-servers-write-sets-fcvm-serve)). `--no-record-write-sets` turns the background recording off.
+
 The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
 
 ```typescript
@@ -557,7 +559,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot pack` | Write a snapshot as two objects for S3 or another HTTP store. `fcvm snapshot run --from` starts a VM of them while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
-| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--no-record-write-sets`) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
 | `fcvm vm run` | Boot a raw VM with no container from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only) |

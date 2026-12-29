@@ -328,6 +328,70 @@ async fn serve_restores_a_sandbox_with_its_command_already_running() -> Result<(
     Ok(())
 }
 
+/// After the first sandbox of a kind, the server records the write set of the snapshot it saved,
+/// with no other sandbox started, and leaves the snapshot itself as it was. The sandboxes on both
+/// sides of the recording run the container that was started once.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_records_the_write_set_of_the_snapshot_its_sandboxes_start_from() -> Result<()> {
+    let (mut serve, base) = start_serve(&[], true).await?;
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
+    let (mark, ..) = common::unique_names("write-set");
+    // Its own snapshot key, so no other test's sandbox records it.
+    let request = serde_json::json!({
+        "image": common::TEST_IMAGE,
+        "command": format!("sh -c 'echo {mark} >> /tmp/starts; exec nginx -g \"daemon off;\"'"),
+        "healthCheck": "http://localhost/",
+    });
+
+    let first = create_with(&client, &base, request.clone()).await?;
+    let config = state_of(&first).await?.config;
+    let name = config
+        .snapshot_name
+        .context("the first sandbox saved no snapshot")?;
+    let dir = fcvm::paths::snapshot_dir().join(&name);
+    let write_set = || {
+        std::fs::read_dir(&dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                file.split_once(".write-set-")
+                    .is_some_and(|(_, key)| !key.contains('.'))
+            })
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !write_set() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the server did not record a write set for snapshot {name}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let second = create_with(&client, &base, request).await?;
+    assert_eq!(
+        state_of(&second).await?.config.snapshot_generation,
+        config.snapshot_generation,
+        "the recording replaced the snapshot"
+    );
+    for id in [&first, &second] {
+        let starts = run_command(
+            &client,
+            &base,
+            id,
+            "wget -q -O /dev/null http://127.0.0.1/ && cat /tmp/starts",
+        )
+        .await?;
+        assert_eq!(starts.trim(), mark);
+        destroy(&client, &base, id).await?;
+    }
+
+    common::kill_process(serve.id().context("serve pid")?).await;
+    let _ = serve.wait().await;
+    Ok(())
+}
+
 /// With `--no-snapshot` a sandbox boots cold and takes nothing from the cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {

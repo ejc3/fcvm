@@ -2230,6 +2230,26 @@ restore that cannot write it fails. A running container that has the guest's lis
 new one too. A container with a resolv.conf of its own, or with other name servers in it,
 keeps what it has.
 
+#### A server's write sets (`fcvm serve`)
+
+A snapshot's write set lists the memory pages a VM writes in the 2 s after it is restored. It holds their locations, not what was written. For a VM restored from the snapshot's memory file, a Firecracker build that supports write sets copies those pages from the snapshot before the VM runs, so the VM does not take a copy-on-write fault for each (`src/storage/write_set.rs`).
+
+A VM records the set only if it is still running 2 s after its restore, and the VM that does so is itself restored without a set. A server whose sandboxes all end sooner would never have one. So the first time a running server creates a sandbox from a snapshot generation, it checks whether that generation has a set. If it has none, and is not marked as getting none, the server restores the snapshot in a VM of its own in the background (`snapshot run --record-write-set --publish none`, a hidden option). If a sandbox is already recording, that restore waits for it, and records only if the sandbox did not. The VM stops once it is healthy and the recording is over. Sandboxes created before the set is there start without it.
+
+- The extra VM resumes the snapshot's container, with outbound network and no published ports. A workload that calls out when it resumes does so from this VM as well.
+- The server makes one recording at a time, and one attempt for each generation until the server restarts. A failure is logged as a warning, and sandboxes keep starting as before. The attempt is stopped after `--create-timeout` plus 60 s, or when the server shuts down.
+- When the VM wrote more than a quarter of the memory image, or nothing, the generation is marked as getting no set. Nothing records it again, and its sandboxes start without one.
+- `--no-record-write-sets` turns the server's recording off. Sets already recorded are still used, and a sandbox that lives 2 s after its restore can still record a set. With `--no-snapshot` no sandbox is restored from a snapshot, so there is no set.
+
+Measured on 2026-12-28 on one x86 host with 96 hardware threads, in one boot: 512 MiB VMs, 100 created at once, timed until all 100 had answered their first command. Each snapshot was measured without a set and then with one, taking the median of four rounds each. The table gives the median over six snapshots of each kind:
+
+| Container | Without a set | With a set |
+|---|---|---|
+| idle | 247 ms, 20.1 MiB per VM | 209 ms, 21.9 MiB per VM |
+| a Python server | 356 ms, 34.2 MiB per VM | 318 ms, 36.5 MiB per VM |
+
+The set made all six idle snapshots faster (by 30 to 49 ms), and five of the six with the Python server (by 27 to 66 ms; the sixth was 12 ms slower). Memory is higher because each VM holds its own copy of every page in the set.
+
 #### `fcvm snapshot ls`
 
 **Purpose**: List running memory servers.
