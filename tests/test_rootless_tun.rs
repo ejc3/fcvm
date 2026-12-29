@@ -1202,3 +1202,87 @@ async fn test_tun_stack_works_where_proc_sys_is_read_only() -> Result<()> {
     }
     result
 }
+
+/// The guest sends outbound IPv6 from its own address, not from the host identity address
+/// it holds beside it (`HOST_IPV6`, `--host-ipv6`): in a booted VM, and in a clone that
+/// takes another host's identity.
+///
+/// RED before the identity address was deprecated: the kernel chose it for every global
+/// destination, and the TUN stack drops what does not come from the guest's own address,
+/// so such a guest resolved no name over IPv6 and opened no IPv6 connection.
+#[tokio::test]
+async fn test_tun_guest_does_not_send_from_its_host_identity_address() -> Result<()> {
+    let (vm_name, clone_name, snapshot_name, _) = common::unique_names("tun-ident");
+    let check = |pid: u32, identity: &'static str| async move {
+        let held = common::exec_in_vm(pid, &["ip", "-6", "-o", "addr", "show"]).await?;
+        for device in ["lo", "eth0"] {
+            anyhow::ensure!(
+                held.lines()
+                    .any(|line| line.contains(device) && line.contains(identity)),
+                "{device} does not hold {identity}:\n{held}"
+            );
+        }
+        let route = common::exec_in_vm(pid, &["ip", "-6", "route", "get", "2001:db8:c::1"]).await?;
+        anyhow::ensure!(
+            route.contains("src fd00::100"),
+            "the guest sends from another address than its own: {route}"
+        );
+        // A service that looks up its host's address still reaches itself there.
+        let own = common::exec_in_vm(pid, &["ip", "-6", "route", "get", identity]).await?;
+        anyhow::ensure!(
+            own.contains(&format!("src {identity}")),
+            "the guest does not reach the identity address as itself: {own}"
+        );
+        anyhow::Ok(())
+    };
+
+    let args = [
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--rootless-stack",
+        "tun",
+        "--env",
+        "HOST_IPV6=2001:db8:a::1",
+        common::TEST_IMAGE,
+    ];
+    let (mut child, pid) = common::spawn_fcvm(&args).await.context("spawn fcvm")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("VM never became healthy")?;
+        check(pid, "2001:db8:a::1").await.context("in the VM")?;
+        common::create_snapshot_by_pid(pid, &snapshot_name).await
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    result?;
+
+    let args = [
+        "snapshot",
+        "run",
+        "--snapshot",
+        &snapshot_name,
+        "--name",
+        &clone_name,
+        "--rootless-stack",
+        "tun",
+        "--host-ipv6",
+        "2001:db8:b::1",
+    ];
+    let (mut child, pid) = common::spawn_fcvm(&args).await.context("spawn the clone")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("the clone never became healthy")?;
+        check(pid, "2001:db8:b::1").await.context("in the clone")
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    result
+}

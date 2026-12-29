@@ -1201,10 +1201,13 @@ const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
+const IFA_CACHEINFO: u16 = 6;
 const IFA_F_NODAD: u8 = 0x02;
+/// An address the kernel picks as the source of a connection only when it has no other.
+const IFA_F_DEPRECATED: u8 = 0x20;
 /// Flags of an address the kernel does not use as it uses a new one: duplicate address
 /// detection failed (0x08) or is under way (0x40), or the address is deprecated (0x20).
-const IFA_F_NOT_IN_FULL_USE: u8 = 0x08 | 0x20 | 0x40;
+const IFA_F_NOT_IN_FULL_USE: u8 = 0x08 | IFA_F_DEPRECATED | 0x40;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 
 /// `struct ifaddrmsg`, the fixed part of every address message.
@@ -1484,6 +1487,8 @@ pub fn add_boot_host_identity(plan_address: &str) {
     for dev in host_identity_devices(&cmdline) {
         let result = std::process::Command::new("ip")
             .args(["addr", "add", &format!("{address}/128"), "dev", dev])
+            // As `swap_host_identity` adds it: never the source of outbound IPv6.
+            .args(["preferred_lft", "0"])
             .output();
         match result {
             Ok(o) if o.status.success() => {
@@ -1552,9 +1557,10 @@ fn reconcile_host_ipv6_env_in(
 }
 
 /// The interfaces that carry the host identity address under this kernel
-/// command line. A routed guest holds it on lo only: on eth0 the kernel would
-/// pick it as the source of outbound IPv6, and the namespace answers no NDP for
-/// it. The other modes hold it on lo and eth0.
+/// command line. A routed guest holds it on lo only, because the namespace answers
+/// no NDP for it. The other modes hold it on lo and eth0. It is deprecated on all of
+/// them: the guest's network carries what comes from the address it gave the guest, and
+/// the TUN stack drops the rest.
 pub fn host_identity_devices(cmdline: &str) -> &'static [&'static str] {
     let routed = cmdline
         .split_whitespace()
@@ -1620,7 +1626,7 @@ pub async fn apply_host_identity(new: Option<&str>) -> anyhow::Result<()> {
     .await
 }
 
-/// Add `new` as a /128 on every interface in `indices`, then delete `old` from
+/// Add `new` as a deprecated /128 on every interface in `indices`, then delete `old` from
 /// every one of them. An interface that already holds `new`, or no longer holds
 /// `old`, is the end state already and not an error.
 fn swap_host_identity<C: NetlinkChannel>(
@@ -1641,7 +1647,14 @@ fn swap_host_identity<C: NetlinkChannel>(
                 prefix_len: 128,
             };
             let flags = NLM_F_CREATE | NLM_F_EXCL;
-            match change_address(channel, RTM_NEWADDR, flags, *index, prefix, IFA_F_NODAD) {
+            match change_address(
+                channel,
+                RTM_NEWADDR,
+                flags,
+                *index,
+                prefix,
+                IFA_F_NODAD | IFA_F_DEPRECATED,
+            ) {
                 Ok(()) => eprintln!("[fc-agent] added host identity {address} to {device}"),
                 Err(error) if errno(&error) == Some(libc::EEXIST) => {
                     eprintln!("[fc-agent] host identity {address} already on {device}")
@@ -1860,7 +1873,9 @@ fn change_address<C: NetlinkChannel>(
 }
 
 /// The request `ip -6 addr add` or `del` sends for `address` on interface
-/// `index`: an ifaddrmsg, then IFA_LOCAL and IFA_ADDRESS, both the address.
+/// `index`: an ifaddrmsg, then IFA_LOCAL and IFA_ADDRESS, both the address. The kernel
+/// takes [`IFA_F_DEPRECATED`] from no request and sets it on an address whose preferred
+/// lifetime is 0, so for that flag the request also carries the lifetimes.
 fn address_request(
     message_type: u16,
     flags: u16,
@@ -1870,9 +1885,21 @@ fn address_request(
     address_flags: u8,
 ) -> Vec<u8> {
     const ATTRIBUTE_LEN: usize = 4 + 16;
+    /// `struct ifa_cacheinfo`: the preferred lifetime 0, the valid one without end, and two
+    /// times the kernel fills in.
+    const DEPRECATED_FOR_GOOD: [u32; 4] = [0, u32::MAX, 0, 0];
+    let address_bytes = address.address.octets();
+    let lifetimes = DEPRECATED_FOR_GOOD.map(u32::to_ne_bytes).concat();
+    let mut attributes = vec![
+        (IFA_LOCAL, &address_bytes[..]),
+        (IFA_ADDRESS, &address_bytes[..]),
+    ];
+    if address_flags & IFA_F_DEPRECATED != 0 {
+        attributes.push((IFA_CACHEINFO, &lifetimes));
+    }
     let length = std::mem::size_of::<NetlinkHeader>()
         + std::mem::size_of::<IfAddrMessage>()
-        + 2 * ATTRIBUTE_LEN;
+        + attributes.len() * ATTRIBUTE_LEN;
     let mut bytes = Vec::with_capacity(length);
     append_netlink_header(
         &mut bytes,
@@ -1894,10 +1921,10 @@ fn address_request(
             index,
         },
     );
-    for kind in [IFA_LOCAL, IFA_ADDRESS] {
+    for (kind, value) in attributes {
         bytes.extend_from_slice(&(ATTRIBUTE_LEN as u16).to_ne_bytes());
         bytes.extend_from_slice(&kind.to_ne_bytes());
-        bytes.extend_from_slice(&address.address.octets());
+        bytes.extend_from_slice(value);
     }
     bytes
 }
@@ -3145,7 +3172,6 @@ mod ipv6_swap_tests {
 
     const LINK_SCOPE: u8 = 253;
     const NLM_F_MULTI: u16 = 0x2;
-    const IFA_CACHEINFO: u16 = 6;
     const IFA_FLAGS: u16 = 8;
 
     /// `ip -6 addr del 2001:db8::5/128 dev lo` from the guest's iproute2 6.1,
@@ -3501,6 +3527,30 @@ mod ipv6_swap_tests {
             route.table,
             vec![identity(1, "2001:db8:b::1"), identity(2, "2001:db8:b::1")]
         );
+    }
+
+    /// The kernel must not send from the identity address: the guest's network carries what
+    /// comes from the guest's own one, and the TUN stack drops the rest. It leaves out an
+    /// address whose preferred lifetime is 0.
+    #[test]
+    fn the_host_identity_is_added_with_no_preferred_lifetime() {
+        let mut route = ModelRoute::default();
+        let address: Ipv6Addr = "2001:db8:b::1".parse().unwrap();
+        swap_host_identity(&mut route, &[("lo", 1), ("eth0", 2)], None, Some(address))
+            .expect("the swap succeeds");
+        assert_eq!(message_types(&route.sent), vec![RTM_NEWADDR, RTM_NEWADDR]);
+        for request in &route.sent {
+            let mut lifetimes = vec![20, 0, IFA_CACHEINFO as u8, 0];
+            lifetimes.extend([0u32, u32::MAX, 0, 0].map(u32::to_le_bytes).concat());
+            assert_eq!(request[request.len() - 20..], lifetimes[..]);
+        }
+        // The guest's own address keeps the lifetimes the kernel gives one without them.
+        let own = Ipv6Prefix {
+            address,
+            prefix_len: 64,
+        };
+        let request = address_request(RTM_NEWADDR, NLM_F_REQUEST, 1, 2, own, IFA_F_NODAD);
+        assert_eq!(request.len(), 16 + 8 + 2 * 20);
     }
 
     /// An add the kernel refuses fails the restore and deletes nothing: the
