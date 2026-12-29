@@ -150,10 +150,27 @@ def dispatch_wake(lines):
     return None
 
 
+# The epoch a chronyd line is about, and fcvm's acknowledgement of the restore it waited for.
+CHRONYD_EPOCH = re.compile(r"\(epoch=([^)\s]+)\)")
+ACKED = re.compile(r"acknowledged exact restore generation .*?\brestore_epoch=(\S+)")
+
+
+def restore_epoch(lines):
+    """The epoch of the restore a clone's log reports: the one fcvm acknowledged, else the
+    one the guest said it saw, else None."""
+    for pattern in (ACKED, EPOCH):
+        for line in lines:
+            m = pattern.search(line)
+            if m:
+                return m.group(1)
+    return None
+
+
 def parse_clone(path):
     t, wall, phases, fc_pid = {}, {}, None, None
     with open(path, errors="replace") as f:
         lines = f.readlines()
+    epoch = restore_epoch(lines)
     for line in lines:
         try:
             ms = float(line[:10])
@@ -170,6 +187,12 @@ def parse_clone(path):
                 continue
             if key == "tcp_done" and " complete " not in line:
                 continue
+            # chronyd is seen to after the restore is acknowledged, so a guest can still
+            # log one for an earlier restore.
+            if key.startswith("chronyd"):
+                m = CHRONYD_EPOCH.search(line)
+                if not m or m.group(1) != epoch:
+                    continue
             earlier = logged_before_receipt_ms(line)
             t[key] = ms - earlier
             m = STAMP.search(line)

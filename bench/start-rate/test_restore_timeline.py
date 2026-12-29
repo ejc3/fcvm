@@ -271,13 +271,23 @@ class Wake(unittest.TestCase):
     def test_a_clone_has_a_chronyd_mark_whether_its_daemon_was_kept_or_replaced(self):
         for line in ("chronyd kept across the restore (epoch=b) with 4 NTP sources",
                      "chronyd restarted after restore (epoch=b) with 4 NTP source(s)"):
-            self.assertIn("chronyd", self.parse(restore_log(line))["t"], line)
+            self.assertIn("chronyd", self.parse(restore_log("detected restore-epoch: b", line))["t"], line)
 
     def test_a_replaced_chronyd_without_a_source_has_a_mark_of_its_own(self):
         line = "ERROR: chronyd is not usable after restore (epoch=b): no source"
-        marks = self.parse(restore_log(line))["t"]
+        marks = self.parse(restore_log("detected restore-epoch: b", line))["t"]
         self.assertIn("chronyd_failed", marks)
         self.assertNotIn("chronyd", marks)
+
+    def test_a_chronyd_line_of_another_restore_is_not_a_mark(self):
+        epoch = "restore-epoch changed: a -> b"
+        for key, text in (("chronyd", "chronyd kept across the restore (epoch={}) with 4 NTP sources"),
+                          ("chronyd_failed", "chronyd is not usable after restore (epoch={}): no source")):
+            late = self.parse(restore_log(epoch, text.format("a")))["t"]
+            self.assertNotIn(key, late)
+            both = self.parse(restore_log(epoch, text.format("a"), text.format("b")))["t"]
+            # The third guest line, 10 ms after the first at 205.
+            self.assertAlmostEqual(both[key], 215.0)
 
     def test_the_wake_whose_fetch_read_the_epoch_dispatched_it(self):
         self.assertEqual(self.parse(restore_log(RESET, read_after("e"), "detected restore-epoch: e"))["wake"], "reset")
