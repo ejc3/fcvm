@@ -1508,7 +1508,8 @@ pub async fn prepare_vm(args: RunArgs) -> Result<Option<VmContext>> {
 /// Format version for overlay image cache. Bump when the build process
 /// changes in a way that invalidates previously-cached images.
 /// v2: host-side cleanup of podman state files before ext4 packaging
-const OVERLAY_CACHE_VERSION: u32 = 2;
+/// v3: the file's length is a multiple of 2 MiB, so it can be attached as virtio-pmem
+const OVERLAY_CACHE_VERSION: u32 = 3;
 
 /// What follows the image's digest in the name of its image-delivery disk in the image
 /// cache: the overlay storage image of this build's format, or the Docker archive.
@@ -5163,7 +5164,7 @@ mod tests {
         std::fs::create_dir(&cache).unwrap();
         let digest = crate::utils::given_file_digest(&given).unwrap();
         let key = digest.trim_start_matches("sha256:").to_string();
-        let stored = cache.join(format!("{key}.storage-v2.img"));
+        let stored = cache.join(format!("{key}.storage-v3.img"));
         std::fs::write(&stored, "a piece").unwrap();
         std::fs::write(table_of(&stored), [0; 8]).unwrap();
         assert_eq!(cached_podman_store(&given, &cache).await.unwrap().0, stored);
@@ -8752,7 +8753,7 @@ mod tests {
 
         // Not a name of the image cache: no image, a path, or a character no digest has.
         for name in [
-            ".storage-v2.img",
+            ".storage-v3.img",
             ".docker.tar",
             "layers.img",
             "0123456789abcdef.storage-v1.img",
@@ -8780,7 +8781,7 @@ mod tests {
     #[tokio::test]
     async fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
         let cache = tempfile::tempdir().unwrap();
-        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        let disk = cache.path().join("0123456789abcdef.storage-v3.img");
         std::fs::write(&disk, "pieces").unwrap();
         assert!(lock_incomplete_image_disk(&disk).await.unwrap().is_none());
         std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
@@ -8820,7 +8821,7 @@ mod tests {
     async fn a_command_that_waits_for_an_images_lock_can_be_stopped() {
         use crate::commands::common::unless_cancelled;
         let cache = tempfile::tempdir().unwrap();
-        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        let disk = cache.path().join("0123456789abcdef.storage-v3.img");
         std::fs::write(&disk, "pieces").unwrap();
         std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
         let held = lock_image_cache_entries(cache.path(), "0123456789abcdef").unwrap();

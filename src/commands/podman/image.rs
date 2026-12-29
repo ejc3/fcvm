@@ -421,6 +421,10 @@ async fn create_disk_from_dir_as(
         .args([
             "-q",
             "-F",
+            // The guest's page size, which a DAX mount needs, whatever the host's
+            // mke2fs.conf picks for a small filesystem.
+            "-b",
+            "4096",
             "-d",
             source_dir.to_str().unwrap(),
             output_path.to_str().unwrap(),
@@ -692,20 +696,54 @@ async fn build_storage_image_in(
         return Err(e).context("creating ext4 image from storage dir");
     }
 
-    // Atomic rename to final path
-    if let Err(e) = tokio::fs::rename(tmp_img, output_path).await {
-        // Clean up .tmp image file if rename fails
+    // Pad, then rename to the final path: the file has its final length from the
+    // moment anything can see it.
+    if let Err(e) = publish_storage_image(tmp_img, output_path).await {
+        // Clean up .tmp image file if publishing fails
         tokio::fs::remove_file(tmp_img).await.ok();
-        return Err(e).context("renaming storage image to final path");
+        return Err(e);
     }
 
     info!("Built storage image: {}", output_path.display());
     Ok(())
 }
 
+/// Give the finished storage image its name, with a length virtio-pmem can map: a
+/// multiple of 2 MiB ([`crate::storage::pmem::PMEM_ALIGNMENT`]). The added bytes are a
+/// hole after the end of the filesystem.
+async fn publish_storage_image(built: &Path, output: &Path) -> Result<()> {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(built)
+        .await
+        .with_context(|| format!("opening {} to pad it", built.display()))?;
+    let len = file.metadata().await?.len();
+    file.set_len(len.next_multiple_of(crate::storage::pmem::PMEM_ALIGNMENT))
+        .await
+        .with_context(|| format!("padding {}", built.display()))?;
+    tokio::fs::rename(built, output)
+        .await
+        .context("renaming storage image to final path")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_published_storage_image_is_a_multiple_of_2_mib() {
+        const TWO_MIB: u64 = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        for (len, padded) in [(TWO_MIB + 4096, 2 * TWO_MIB), (TWO_MIB, TWO_MIB)] {
+            let (built, output) = (dir.path().join("built"), dir.path().join("image"));
+            std::fs::write(&built, vec![7u8; len as usize]).unwrap();
+            publish_storage_image(&built, &output).await.unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            assert_eq!(bytes.len() as u64, padded, "from {len} bytes");
+            assert!(bytes[..len as usize].iter().all(|byte| *byte == 7));
+            assert!(bytes[len as usize..].iter().all(|byte| *byte == 0));
+        }
+    }
 
     #[test]
     fn empty_digest_falls_back_to_image_id() {
