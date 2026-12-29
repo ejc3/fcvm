@@ -962,19 +962,33 @@ impl ConsoleShared {
 
     /// See [`send_to_host`].
     fn send_to_host(&self, line: &str) -> bool {
-        let sink = {
-            let ctl = self.ctl();
-            ctl.sink.clone().filter(|_| !ctl.host_takes_none)
-        };
-        sink.is_some_and(|sink| {
-            sink.connected()
-                && sink
-                    .send(&[ProgressLine {
-                        logged: Instant::now(),
-                        bytes: line.as_bytes().to_vec(),
-                    }])
-                    .is_ok()
-        })
+        Self::send_under(&self.ctl(), line)
+    }
+
+    /// Queue `line` for the host with the lock held, so that none is queued once
+    /// [`Self::close_host_log`] has returned.
+    fn send_under(ctl: &LogCtl, line: &str) -> bool {
+        ctl.sink
+            .as_ref()
+            .filter(|sink| !ctl.host_takes_none && sink.connected())
+            .is_some_and(|sink| {
+                sink.send(&[ProgressLine {
+                    logged: Instant::now(),
+                    bytes: line.as_bytes().to_vec(),
+                }])
+                .is_ok()
+            })
+    }
+
+    /// See [`close_host_log`].
+    fn close_host_log(&self) {
+        {
+            let mut ctl = self.ctl();
+            ctl.sink = None;
+            ctl.window = None;
+            ctl.acknowledged = false;
+        }
+        self.wake_writer();
     }
 
     /// See [`line_for_host`]. Whether the line went to the host. Behind a snapshot's
@@ -982,8 +996,9 @@ impl ConsoleShared {
     /// the source's, and the writer holds progress lines until it is known to be this
     /// guest's.
     fn offer_to_host(&self, line: &str) -> bool {
-        let held = self.ctl().window.is_some() || self.gate.load(Ordering::SeqCst) != 0;
-        !held && self.send_to_host(line)
+        let ctl = self.ctl();
+        let held = ctl.window.is_some() || self.gate.load(Ordering::SeqCst) != 0;
+        !held && Self::send_under(&ctl, line)
     }
 
     /// See [`unsent`]. A line counts from the moment its write to the pipe returns: it
@@ -1168,8 +1183,16 @@ pub fn restore_log_acknowledged() {
     }
 }
 
+/// The output connection is about to be shut down: an open restore log window ends, and
+/// every line from here on goes to the console.
+pub fn close_host_log() {
+    if let Some(state) = CONSOLE.get() {
+        state.close_host_log();
+    }
+}
+
 /// End the restore log window, if one is open: the lines it holds, and every later line,
-/// go to the console. For a guest that turns out not to be restoring, and before a shutdown.
+/// go to the console. For a guest that turns out not to be restoring.
 pub fn end_restore_log() {
     if let Some(state) = CONSOLE.get() {
         state.end_restore_log();
@@ -2457,6 +2480,33 @@ mod tests {
         assert_eq!(sink.lines(), [line, line]);
     }
 
+    /// A line is queued for the host under the lock that a shutdown takes to close it.
+    /// Queued after the lock, it could land behind Shutdown and be lost.
+    #[test]
+    fn a_line_is_queued_for_the_host_under_the_lock() {
+        struct Locked(
+            std::sync::Weak<ConsoleShared>,
+            std::sync::atomic::AtomicBool,
+        );
+        impl ProgressSink for Locked {
+            fn connected(&self) -> bool {
+                true
+            }
+            fn send(&self, _: &[ProgressLine]) -> Result<(), Refused> {
+                let state = self.0.upgrade().unwrap();
+                self.1
+                    .store(state.write_lock.try_lock().is_err(), Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let (console_wr, _console_rd) = fake_console();
+        let state = setup(console_wr).unwrap();
+        let sink = Arc::new(Locked(Arc::downgrade(&state), false.into()));
+        state.ctl().sink = Some(sink.clone());
+        assert!(state.offer_to_host("line") && sink.1.swap(false, Ordering::SeqCst));
+        assert!(state.send_to_host("line") && sink.1.load(Ordering::SeqCst));
+    }
+
     /// A `[fcvm-vitals]` sample reaches the console inside a window and leaves it open.
     #[test]
     fn a_vitals_sample_reaches_the_console_inside_the_window() {
@@ -2885,7 +2935,8 @@ mod tests {
     /// down, and Shutdown is queued on the channel a restore's progress lines use. The
     /// window ends before that, so a line logged afterwards goes to the console. Queued
     /// behind Shutdown, the output writer would never write it, though the connection
-    /// had taken it.
+    /// had taken it. A command's line, which goes to the host outside a window too, is
+    /// refused from then on.
     ///
     /// RED WITHOUT THE WINDOW'S END IN `shutdown_with`: the late line was queued behind
     /// Shutdown and the console never got it. RED WITH THE END AFTER THE SEND: Shutdown
@@ -2926,9 +2977,13 @@ mod tests {
                     next().is_none(),
                     "Shutdown was queued before the window ended"
                 );
-                state.end_restore_log();
+                state.close_host_log();
             })
             .await;
+        assert!(
+            !state.offer_to_host("[fc-agent] exec: a command that ends now"),
+            "a command's line was queued behind Shutdown"
+        );
         write_lines(&state, &[RESTORE_LINES[2]]);
         let console = settled_console(&state, &mut console_rd);
         assert!(matches!(next(), Some(OutputMessage::Shutdown)));
@@ -2945,7 +3000,7 @@ mod tests {
         );
         // The agent's shutdown is this one, with the console's own end of the window.
         assert!(include_str!("output.rs")
-            .contains("self.shutdown_with(crate::console::end_restore_log)"));
+            .contains("self.shutdown_with(crate::console::close_host_log)"));
     }
 
     /// A restore opens the window before the hold that kept the console quiet across the
