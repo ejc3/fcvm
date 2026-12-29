@@ -3141,7 +3141,10 @@ async fn prepare_vm_for_lifecycle(
         paths::state_dir(),
         Some(health_cancel_token.clone()),
         Some(container_started.clone()),
-        startup_tx,
+        startup_tx.map(|signal| crate::health::FirstHealthy {
+            signal,
+            confirm_running: true,
+        }),
     );
 
     let disk_path = disk_dir.join("disks/rootfs.raw");

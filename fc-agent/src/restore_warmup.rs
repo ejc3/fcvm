@@ -1,9 +1,11 @@
 //! Reads into the guest's page cache, before a snapshot's prepare, the files a restored clone
-//! execs after its restore, so that every clone resumes with them cached.
+//! may exec after its restore, so that every clone resumes with them cached.
 //!
-//! A restore retires the chronyd it inherited, steps the clock, and starts a fresh chronyd,
-//! then waits on `chronyc -n sources` (`agent::spawn_chronyd`, `restore::FreshChronyd`). The
-//! fresh exec maps chronyd and its TLS stack, and chronyc maps its line-editing libraries.
+//! A restore keeps the chronyd it inherited. One that does not answer is killed and a new one
+//! started (`agent::ChronydLifecycle`), and the warm-up is for that clone.
+//!
+//! When every restore started a new chronyd and waited on `chronyc -n sources`, the
+//! exec mapped chronyd and its TLS stack, and chronyc its line-editing libraries.
 //! Those pages were not in the source guest's page cache, and a clone's root disk is a file
 //! of its own on the host, so every clone read them from the device: 557 to 569 reads and
 //! 3.83 to 3.88 MiB per clone, measured on three File-backend clones of one snapshot, over

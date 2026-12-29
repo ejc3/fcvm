@@ -59,7 +59,7 @@ MARKS = [
     ("ready", "exec server ready"),
     ("healthy", "VM healthy, switching to"),
     ("reset_wake", "vsock transport reset observed"),
-    ("chronyd", "chronyd restarted after restore"),
+    ("chronyd", "chronyd kept across the restore"),
     ("journald", "journald restarted after restore"),
 ]
 STEPS = [

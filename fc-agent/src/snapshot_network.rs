@@ -2100,7 +2100,7 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     /// of one that leaves on `lo`), and the input hook drops a datagram from a peer
     /// that is not in it. The set holds
     /// `(peer address, peer port, local port)` for 120 s after the guest's last
-    /// datagram to the peer, counted in guest run time, and at most 8192 peers.
+    /// datagram to the peer, counted in guest run time, and at most 65535 peers.
     /// Nothing in the gate attaches connection tracking to the guest, so a restore
     /// leaves its tracking table as it found it.
     ///
@@ -3621,8 +3621,8 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 ///
 /// The step is a restored clone's (`bootplan::set_system_clock`), forward only
 /// (`bootplan::advance_system_clock`), because the source's clock may not have stopped.
-/// A clone also replaces its chronyd, because the daemon it inherits may have
-/// measured a lag before the snapshot, and the source's daemon has not. A failed step
+/// A clone also has chronyd drop its measurements, because the daemon it inherits may
+/// have measured a lag before the snapshot, and the source's daemon has not. A failed step
 /// or chronyc call is logged and does not stop the reopen.
 ///
 /// A reopen that fails leaves the boundary owed (#2142): the manifest and `owed` stay
@@ -6236,6 +6236,8 @@ mod tests {
                     && ops.contains("ip6 add table fcvm_snapshot_udp"),
                 "{ops}"
             );
+            // A named size is allocated at once, and every clone writes it.
+            assert!(!ops.contains("with room allocated"), "{ops}");
             let udp = |kernel: &Kernel, family: Family| match family {
                 Family::Ipv4 => kernel.udp_ipv4.clone(),
                 Family::Ipv6 => kernel.udp_ipv6.clone(),
@@ -6665,7 +6667,7 @@ mod tests {
 
         // A datagram the guest sends on `lo` takes no place in the set: the input
         // chain passes `lo` without asking it, and a guest busy with local UDP would
-        // otherwise fill the 8192 places and leave a real peer's reply no room.
+        // otherwise fill the set and leave a real peer's reply no room.
         let mut local = Guest::default();
         local.sends(Datagram {
             on_lo: true,
