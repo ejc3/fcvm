@@ -108,7 +108,8 @@ fn retire() -> Result<usize> {
         .stdout(std::process::Stdio::null())
         .spawn()
         .context("spawning udevadm")?;
-    if !ended_by(udevadm.id(), Instant::now() + COMMAND_LIMIT) {
+    let answer_by = Instant::now() + COMMAND_LIMIT;
+    if !child_ended_by(&mut udevadm, answer_by, crate::exec_record::pidfd_open) {
         let _ = udevadm.kill();
         let _ = udevadm.wait();
         bail!("udevd did not answer udevadm within {COMMAND_LIMIT:?}");
@@ -148,6 +149,24 @@ fn parent_of(pid: u32) -> Option<u32> {
         .nth(1)?
         .parse()
         .ok()
+}
+
+/// [`ended_by`] for a child of this process. When `pidfd_open` fails the child is asked
+/// with `try_wait`, which needs no descriptor.
+fn child_ended_by(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    pidfd_open: fn(libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd>,
+) -> bool {
+    if pidfd_open(child.id() as libc::pid_t).is_ok() {
+        return ended_by(child.id(), deadline);
+    }
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            ended => return matches!(ended, Ok(Some(_))),
+        }
+    }
 }
 
 /// Whether process `pid` has ended by `deadline`. One that cannot be looked at, for want of a
@@ -198,6 +217,24 @@ mod tests {
             parent_of(std::process::id()),
             Some(std::os::unix::process::parent_id())
         );
+    }
+
+    /// udevadm is this process's child, so it can be waited for without a descriptor.
+    #[test]
+    fn a_child_is_waited_for_when_no_pidfd_can_be_opened() {
+        let full: fn(libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> =
+            |_| Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert!(!child_ended_by(&mut child, soon, full));
+        assert!(Instant::now() >= soon, "gave up before the deadline");
+        drop(child.stdin.take());
+        let late = Instant::now() + Duration::from_secs(120);
+        assert!(child_ended_by(&mut child, late, full));
+        assert!(child.wait().unwrap().success());
     }
 
     /// A worker that stays busy costs the prepare its limit and no more.
