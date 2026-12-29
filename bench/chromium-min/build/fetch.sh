@@ -28,4 +28,6 @@ curl -fsS "https://nodejs.org/dist/$V/SHASUMS256.txt" | grep " node-$V-linux-arm
 tar -C cr/src/third_party/node/linux/node-linux-x64 --strip-components=1 -xf "tmp/node-$V-linux-arm64.tar.xz" "node-$V-linux-arm64/bin/node"
 bash "$(dirname "$0")/fetch-llvm.sh" "$B"
 bash "$(dirname "$0")/fetch-qemu.sh" "$B"
+# vpython writes its environment, the proxy's address included, into its logs, and the container sees this directory.
+find home/vpython -path "*/logs/*" -type f -print0 | while IFS= read -r -d "" f; do chmod u+w "$(dirname "$f")"; rm -f "$f"; done
 echo FETCH_DONE
