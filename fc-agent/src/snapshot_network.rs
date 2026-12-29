@@ -3621,8 +3621,8 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 ///
 /// The step is a restored clone's (`bootplan::set_system_clock`), forward only
 /// (`bootplan::advance_system_clock`), because the source's clock may not have stopped.
-/// A clone also replaces its chronyd, because the daemon it inherits may have
-/// measured a lag before the snapshot, and the source's daemon has not. A failed step
+/// A clone also has chronyd drop its measurements, because the daemon it inherits may
+/// have measured a lag before the snapshot, and the source's daemon has not. A failed step
 /// or chronyc call is logged and does not stop the reopen.
 ///
 /// A reopen that fails leaves the boundary owed (#2142): the manifest and `owed` stay

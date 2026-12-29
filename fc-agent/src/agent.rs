@@ -2467,7 +2467,7 @@ mod tests {
             self.record(Step::Forget);
             use std::sync::atomic::Ordering::SeqCst;
             self.forgets
-                .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
                 .is_ok()
         }
 
