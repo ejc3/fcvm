@@ -12,6 +12,8 @@ macro_rules! eprintln {
 
 mod agent;
 mod bootplan;
+mod bounded_child;
+mod chronyd;
 mod console;
 mod container;
 mod container_dns;
@@ -45,6 +47,7 @@ mod system;
 mod thp;
 mod tty;
 mod types;
+mod udev;
 mod vitals;
 mod vsock;
 
@@ -196,6 +199,17 @@ async fn main() {
                 }
                 Ok(token) => {
                     prepare_steps::begin();
+                    // While the guest's network is still open, and bounded (udev).
+                    let retire_workers =
+                        args.iter().any(|arg| arg == udev::RETIRE_UDEV_WORKERS_ARG);
+                    if retire_workers {
+                        if let Err(error) =
+                            tokio::task::spawn_blocking(udev::retire_idle_workers).await
+                        {
+                            eprintln!("[fc-agent] retiring udevd's workers panicked: {error}");
+                        }
+                        prepare_steps::done("udev_workers");
+                    }
                     // Read the files a restored clone execs into the page cache first, and
                     // to the end, so the snapshot holds them and the gated period is not
                     // longer for it (restore_warmup). It cannot fail the prepare.
@@ -205,6 +219,10 @@ async fn main() {
                         eprintln!("[fc-agent] restore warm-up did not finish: {error}");
                     }
                     prepare_steps::done("warm_up");
+                    if retire_workers {
+                        udev::wait_for_the_frees().await;
+                        prepare_steps::done("rcu_callbacks");
+                    }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {

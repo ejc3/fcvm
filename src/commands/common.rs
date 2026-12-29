@@ -7814,6 +7814,29 @@ pub enum SnapshotSourceDisposition {
     LeavePaused,
 }
 
+/// Whose VM a memory snapshot is taken of, which decides what the guest's prepare may do
+/// besides closing the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceGuest {
+    /// A VM in use (`fcvm snapshot create`), or one whose container has not started. The
+    /// prepare does nothing to the guest that its resume does not undo.
+    InUse,
+    /// A VM that fcvm started and that is healthy for the first time: a startup snapshot.
+    /// The prepare also has udevd retire its idle workers, which udevd does itself 3 s
+    /// after the last device event. Snapshotted before that, their exits run in every clone.
+    JustStarted,
+}
+
+impl SourceGuest {
+    /// What the prepare one-shot is given for this source (fc-agent/src/udev.rs).
+    fn prepare_args(self) -> &'static [&'static str] {
+        match self {
+            SourceGuest::InUse => &[],
+            SourceGuest::JustStarted => &["--retire-udev-workers"],
+        }
+    }
+}
+
 /// The guest's podman container store: its own filesystem (a btrfs loopback backed by a
 /// file on the rootfs), frozen before the rootfs by a disk-only create.
 const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
@@ -8333,13 +8356,19 @@ pub(crate) fn recorded_vsock_socket_path(vm_state: &VmState) -> Result<&Path> {
 /// state first and then to the guest, which writes it into its `owed` mark (#2159). Every
 /// resume reads the token back from the state ([`ask_source_to_reopen`]), so the reopen
 /// after a prepare whose reply was lost carries it too.
-async fn run_snapshot_network_command(vsock_socket: &Path, vm_id: &str, flag: &str) -> Result<()> {
+async fn run_snapshot_network_command(
+    vsock_socket: &Path,
+    vm_id: &str,
+    flag: &str,
+    source: SourceGuest,
+) -> Result<()> {
     let state_manager = crate::state::StateManager::new(paths::state_dir());
     let token = begin_source_boundary(&state_manager, vm_id).await?;
     let mut args = vec![flag];
     if let Some(token) = &token {
         args.extend(["--boundary", token]);
     }
+    args.extend(source.prepare_args());
     let output = run_fc_agent_command(vsock_socket, vm_id, &args).await?;
     // The one-shot's own report (the prepare's page cache write-back, with its timing)
     // reaches no other log: the exec channel returns it here, and only a failure carried it
@@ -9652,6 +9681,7 @@ pub async fn create_snapshot_core(
     copy_ahead: bool,
     vm_lock: &std::fs::File,
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
+    source: SourceGuest,
 ) -> Result<Option<PublishedMemoryFile>> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -10061,6 +10091,7 @@ pub async fn create_snapshot_core(
         vsock_socket_path,
         &snapshot_config.vm_id,
         "--prepare-snapshot-network",
+        source,
     )
     .await
     {
@@ -10712,14 +10743,17 @@ pub const CH_SNAPSHOT_SUBDIR: &str = "ch";
 #[derive(Debug, Clone, Copy)]
 pub enum ChSnapshotGuest<'a> {
     /// fc-agent, reached over this vsock socket.
-    FcAgent { vsock_socket_path: &'a Path },
+    FcAgent {
+        vsock_socket_path: &'a Path,
+        source: SourceGuest,
+    },
     /// A guest that runs no fc-agent (`fcvm vm run`).
     Raw,
 }
 
 impl<'a> ChSnapshotGuest<'a> {
-    /// The guest of `vm_state`: fc-agent over `vsock_socket_path` for a Linux guest, none
-    /// for a raw one. A Linux guest without a vsock socket is refused.
+    /// The guest of `vm_state`, a VM in use: fc-agent over `vsock_socket_path` for a Linux
+    /// guest, none for a raw one. A Linux guest without a vsock socket is refused.
     pub fn of(
         vm_state: &VmState,
         vsock_socket_path: Option<&'a Path>,
@@ -10733,16 +10767,19 @@ impl<'a> ChSnapshotGuest<'a> {
                 vm_state.vm_id
             )
         })?;
-        Ok(ChSnapshotGuest::FcAgent { vsock_socket_path })
+        Ok(ChSnapshotGuest::FcAgent {
+            vsock_socket_path,
+            source: SourceGuest::InUse,
+        })
     }
 
     /// Refuse a source that an earlier create left gated and that still cannot be
     /// opened. Before, and outside, every step whose failure reopens the source.
     async fn refuse_if_left_gated(&self, vm_id: &str) -> Result<()> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
-                refuse_a_source_left_gated(vsock_socket_path, vm_id).await
-            }
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path, ..
+            } => refuse_a_source_left_gated(vsock_socket_path, vm_id).await,
             ChSnapshotGuest::Raw => Ok(()),
         }
     }
@@ -10750,9 +10787,17 @@ impl<'a> ChSnapshotGuest<'a> {
     /// Close the guest network boundary before the pause.
     async fn prepare(&self, vm_id: &str) -> Result<()> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
-                run_snapshot_network_command(vsock_socket_path, vm_id, "--prepare-snapshot-network")
-                    .await
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path,
+                source,
+            } => {
+                run_snapshot_network_command(
+                    vsock_socket_path,
+                    vm_id,
+                    "--prepare-snapshot-network",
+                    *source,
+                )
+                .await
             }
             ChSnapshotGuest::Raw => Ok(()),
         }
@@ -10766,9 +10811,9 @@ impl<'a> ChSnapshotGuest<'a> {
         prepare_error: &anyhow::Error,
     ) -> Result<()> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
-                reopen_source_after_failed_prepare(vsock_socket_path, vm_id, prepare_error).await
-            }
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path, ..
+            } => reopen_source_after_failed_prepare(vsock_socket_path, vm_id, prepare_error).await,
             ChSnapshotGuest::Raw => Ok(()),
         }
     }
@@ -10777,11 +10822,11 @@ impl<'a> ChSnapshotGuest<'a> {
     /// the pause: no pause preceded it, so the guest's clock is left alone.
     async fn reopen_after_lost_guard(&self, vm_id: &str) -> Result<()> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
-                reopen_source_network(vsock_socket_path, vm_id, false)
-                    .await
-                    .map(|_agent_restarted| ())
-            }
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path, ..
+            } => reopen_source_network(vsock_socket_path, vm_id, false)
+                .await
+                .map(|_agent_restarted| ()),
             ChSnapshotGuest::Raw => Ok(()),
         }
     }
@@ -10789,7 +10834,9 @@ impl<'a> ChSnapshotGuest<'a> {
     /// The exec vsock socket of a guest that runs fc-agent.
     fn vsock_socket(&self) -> Option<&'a Path> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => Some(vsock_socket_path),
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path, ..
+            } => Some(vsock_socket_path),
             ChSnapshotGuest::Raw => None,
         }
     }
@@ -10807,9 +10854,9 @@ impl<'a> ChSnapshotGuest<'a> {
     /// Reopen the guest network after the resume, and set the guest's clock.
     async fn resume(&self, vm_id: &str) -> Result<()> {
         match self {
-            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
-                resume_paused_source(vsock_socket_path, vm_id).await
-            }
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path, ..
+            } => resume_paused_source(vsock_socket_path, vm_id).await,
             ChSnapshotGuest::Raw => Ok(()),
         }
     }
@@ -16330,6 +16377,23 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// Only a startup snapshot's prepare has the guest's udevd retire its workers. A user's
+    /// `snapshot create` of a running VM, on either backend, and a pre-start snapshot leave
+    /// the guest's processes alone.
+    #[test]
+    fn only_a_startup_snapshot_retires_the_guests_udev_workers() {
+        assert!(SourceGuest::InUse.prepare_args().is_empty());
+        let [arg] = SourceGuest::JustStarted.prepare_args() else {
+            panic!("the startup snapshot's prepare is given one argument");
+        };
+        assert!(include_str!("../../fc-agent/src/udev.rs")
+            .contains(&format!("RETIRE_UDEV_WORKERS_ARG: &str = \"{arg}\";")));
+        let user = include_str!("snapshot.rs");
+        let user = &user[..user.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert!(user.contains("SourceGuest::InUse") && !user.contains("JustStarted"));
+        assert!(user.contains("ChSnapshotGuest::of(&vm_state"));
+    }
+
     /// Every reopen of the source's network after a pause has been invoked sets the
     /// source's clock to the host's (`resume_paused_source`), on both backends. Where
     /// the VMM freezes the guest's clock during the pause (the arm64 `nested` profile),
@@ -16818,7 +16882,10 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let vsock = Path::new("/srv/vm-raw/vsock.sock");
         assert!(matches!(
             ChSnapshotGuest::of(&state, Some(vsock)).unwrap(),
-            ChSnapshotGuest::FcAgent { vsock_socket_path } if vsock_socket_path == vsock
+            ChSnapshotGuest::FcAgent {
+                vsock_socket_path,
+                source: SourceGuest::InUse,
+            } if vsock_socket_path == vsock
         ));
         assert!(ChSnapshotGuest::of(&state, None).is_err());
         state.config.guest = crate::state::Guest::Windows;

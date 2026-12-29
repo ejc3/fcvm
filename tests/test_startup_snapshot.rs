@@ -481,6 +481,188 @@ async fn test_startup_snapshot_on_restored_vm() -> Result<()> {
     }
 }
 
+/// A startup snapshot holds none of udevd's idle workers, a worker that was handling an event
+/// when it was taken finishes that event, and a device that appears afterwards is handled, in
+/// the source and in a clone.
+///
+/// The event of `/dev/null` runs a program that ends only when the test says so, so its
+/// worker is busy through the snapshot. While an event is pending udevd does not start the
+/// 3 s after which it retires idle workers itself, so the idle ones the test leaves are
+/// there until something else retires them.
+///
+/// RED WITHOUT THE FIX: the idle workers are still there in the source and in the clone.
+#[tokio::test]
+async fn a_startup_snapshot_holds_no_idle_udev_worker_and_loses_no_event() -> Result<()> {
+    // Prints the busy worker, then the idle ones.
+    const LEAVE_WORKERS: &str = r#"set -e
+mkdir -p /run/udev/rules.d
+echo 'touch /run/udev-busy; while [ ! -e /run/udev-go ]; do sleep 0.05; done; echo handled' > /run/udev-busy.sh
+echo 'ACTION=="add", SUBSYSTEM=="mem", KERNEL=="null", PROGRAM=="/bin/sh /run/udev-busy.sh", ENV{FCVM_BUSY}="%c"' > /run/udev/rules.d/99-busy.rules
+/usr/bin/udevadm control --reload
+echo add > /sys/class/mem/null/uevent
+while [ ! -e /run/udev-busy ]; do sleep 0.05; done
+/usr/bin/udevadm trigger --settle --action=change /sys/class/tty/tty1 /sys/class/tty/tty2 /sys/class/tty/tty3 /sys/class/tty/tty4
+for pid in $(/usr/bin/ps -o pid= --ppid $(/usr/bin/systemctl show -p MainPID --value systemd-udevd)); do
+  if /usr/bin/ps -o pid= --ppid $pid > /dev/null; then echo "busy $pid"; else echo "idle $pid"; fi
+done"#;
+    const WORKERS: &str =
+        "/usr/bin/ps -o pid= --ppid $(/usr/bin/systemctl show -p MainPID --value systemd-udevd)";
+    const HOTPLUG: &str = "/usr/sbin/ip link add udevhot0 type veth peer name udevhot1 && \
+        /usr/bin/udevadm wait --timeout=60 --initialized=true /sys/class/net/udevhot0 && echo hotplugged";
+    const FINISH: &str = "touch /run/udev-go && /usr/bin/udevadm settle --timeout=60 && \
+        /usr/bin/udevadm info --query=property --property=FCVM_BUSY --value /sys/class/mem/null";
+
+    async fn workers(pid: u32) -> Result<Vec<String>> {
+        let listed = common::exec_in_vm(pid, &[WORKERS]).await?;
+        Ok(listed.split_whitespace().map(str::to_string).collect())
+    }
+    /// What the source and the clone each have to show, with the snapshot behind them.
+    async fn check(which: &str, pid: u32, busy: &str, idle: &[String]) -> Result<()> {
+        let now = workers(pid).await?;
+        println!("  {which}: workers {now:?}");
+        anyhow::ensure!(
+            !now.iter().any(|worker| idle.contains(worker)),
+            "{which}: idle workers {idle:?} are in the snapshot, udevd has {now:?}"
+        );
+        anyhow::ensure!(
+            now.iter().any(|worker| worker == busy),
+            "{which}: the worker {busy} that was handling an event is gone, udevd has {now:?}"
+        );
+        let hotplug = common::exec_in_vm(pid, &[HOTPLUG]).await?;
+        anyhow::ensure!(
+            hotplug.contains("hotplugged"),
+            "{which}: a new device was not handled: {hotplug:?}"
+        );
+        let handled = common::exec_in_vm(pid, &[FINISH]).await?;
+        anyhow::ensure!(
+            handled.trim() == "handled",
+            "{which}: the event the snapshot was taken in was lost: {handled:?}"
+        );
+        Ok(())
+    }
+
+    let env = unique_env("startup-udev")?;
+    let run = |name: String| {
+        let env = env.clone();
+        async move {
+            let args = [
+                "podman",
+                "run",
+                "--name",
+                &name,
+                "--env",
+                &env,
+                "--health-check",
+                "http://localhost/ready",
+                TEST_IMAGE,
+            ];
+            common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(&args, &[]).await
+        }
+    };
+
+    let (mut child, pid, _log) = run(common::unique_names("startup-udev-1").0).await?;
+    let source = async {
+        common::wait_for_nginx(pid, Duration::from_secs(300)).await?;
+        let left = common::exec_in_vm(pid, &[LEAVE_WORKERS]).await?;
+        println!(
+            "  left before the snapshot: {:?}",
+            left.lines().collect::<Vec<_>>()
+        );
+        let of = |kind: &str| -> Vec<String> {
+            left.lines()
+                .filter_map(|line| line.strip_prefix(kind))
+                .map(|worker| worker.trim().to_string())
+                .collect()
+        };
+        let (busy, idle) = (of("busy "), of("idle "));
+        anyhow::ensure!(
+            busy.len() == 1 && !idle.is_empty(),
+            "the test needs one busy worker and an idle one: {left:?}"
+        );
+        // Healthy only from here, so the startup snapshot is taken with those workers.
+        common::exec_in_container(pid, &["touch /usr/share/nginx/html/ready"]).await?;
+        common::poll_health_by_pid(pid, 120).await?;
+        let snapshot = snapshot_name(pid).await?;
+        check("source", pid, &busy[0], &idle).await?;
+        anyhow::Ok((snapshot, busy[0].clone(), idle))
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    let (snapshot, busy, idle) = source?;
+    anyhow::ensure!(
+        snapshot.ends_with("-startup"),
+        "no startup snapshot: {snapshot}"
+    );
+
+    let (mut child, pid, _log) = run(common::unique_names("startup-udev-2").0).await?;
+    let clone = async {
+        common::poll_health_by_pid(pid, 120).await?;
+        assert_eq!(
+            snapshot_name(pid).await?,
+            snapshot,
+            "not a clone of the snapshot"
+        );
+        check("clone", pid, &busy, &idle).await
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    let deleted = common::delete_snapshot(&snapshot).await;
+    clone?;
+    deleted
+}
+
+/// The guest runs none of the daemons its image leaves out, whatever else would start them (a
+/// systemd generator, D-Bus, another unit), it reached multi-user.target without them, and
+/// ext4 does not read its block bitmaps ahead.
+#[tokio::test]
+async fn the_guest_runs_no_service_it_has_no_use_for() -> Result<()> {
+    let name = common::unique_names("guest-services").0;
+    let args = ["podman", "run", "--name", &name, TEST_IMAGE];
+    let (mut child, pid) = common::spawn_fcvm(&args).await?;
+    let checked = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        // Waits for the boot's last job: a unit could still be about to start.
+        let state = common::exec_in_vm(
+            pid,
+            &["/usr/bin/systemctl is-system-running --wait; /usr/bin/systemctl is-active multi-user.target"],
+        )
+        .await?;
+        anyhow::ensure!(
+            state.lines().last() == Some("active"),
+            "the guest did not finish booting: {state:?}"
+        );
+        let running = common::exec_in_vm(pid, &["/usr/bin/ps -e -o args="]).await?;
+        for daemon in [
+            "ModemManager",
+            "networkd-dispatcher",
+            "udisksd",
+            "unattended-upgrade",
+            "polkitd",
+            "rsyslogd",
+            "agetty",
+        ] {
+            anyhow::ensure!(!running.contains(daemon), "{daemon} runs:\n{running}");
+        }
+        anyhow::ensure!(running.contains("systemd-journald"), "ps listed: {running}");
+        let mounts = common::exec_in_vm(pid, &["cat /proc/mounts"]).await?;
+        let root = mounts
+            .lines()
+            .find(|line| line.split(' ').nth(1) == Some("/"))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            !root.contains(" ext4 ") || root.contains("no_prefetch_block_bitmaps"),
+            "the root is mounted as {root}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    checked
+}
+
 /// Test that startup snapshot works with bridged networking
 #[cfg(feature = "privileged-tests")]
 #[tokio::test]
