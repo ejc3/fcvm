@@ -1780,6 +1780,11 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     // The bound address, so `--port 0` (a port the kernel picks) can be read back.
     let bound = listener.local_addr().context("reading the bound address")?;
     info!(addr = %bound, "Listening");
+    if let Some(warning) =
+        crate::runtime_dir::slow_starts(&crate::paths::data_dir(), &crate::paths::runtime())
+    {
+        warn!("{warning}");
+    }
 
     // Every sandbox is a child running this same binary.
     let fcvm_bin = std::env::current_exe().context("resolving the fcvm binary")?;
