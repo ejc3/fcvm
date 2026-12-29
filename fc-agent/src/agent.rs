@@ -1078,9 +1078,12 @@ const ROOTFS_CHRONY_CONF: &str = "/etc/chrony/chrony.conf";
 /// Used only if the rootfs config carries no `server`/`pool` directive at all.
 const FALLBACK_NTP_SOURCE: &str = "pool pool.ntp.org iburst";
 
-/// Bound on waiting for chronyd to answer chronyc AND report an NTP source.
+/// Where chronyd keeps the frequency it settled on.
+const CHRONY_DRIFT: &str = "/var/lib/chrony/drift";
+
+/// Bound on waiting for chronyd to answer a command AND report an NTP source.
 ///
-/// The wait ends when a real `chronyc` round trip reports a source, so this only
+/// The wait ends when a real command round trip reports a source, so this only
 /// bounds a daemon that never comes up — or one whose pool never resolves, which
 /// is equally worth an error. Generous because this runs off the critical path:
 /// nothing waits on it, so the only cost of patience is a later log line, while
@@ -1098,7 +1101,7 @@ const CHRONYD_TERM_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// Both waits inside are real signals, not delays. Replacing the daemon systemd
 /// may have started waits on a pidfd for that process to actually exit; the
-/// daemon's readiness waits on chronyc actually getting an answer. The previous
+/// daemon's readiness waits on its command socket actually answering. The previous
 /// fixed 500ms + 1s pair cost every cold boot 1.5s AND failed silently: when the
 /// command socket took longer than the guess, every configuration step was
 /// discarded with no error, leaving a VM with ZERO NTP sources and a clock free
@@ -1130,23 +1133,32 @@ async fn start_chronyd(host_servers: Vec<String>) {
 
     // `makestep 1 -1`: step the clock at ANY update, not just the first few. A
     // restored VM can resume hours off; slewing that back would take days.
+    let named_sources = sources.iter().any(|source| {
+        source
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|name| name.parse::<std::net::IpAddr>().is_err())
+    });
     let config = format!(
         "# Written by fc-agent at boot; chronyd is started with -f on this path.\n\
          # NTP sources from {origin}.\n\
          {}\n\
          makestep 1 -1\n\
-         driftfile /var/lib/chrony/drift\n\
+         driftfile {CHRONY_DRIFT}\n\
          cmdallow 127.0.0.1\n",
         sources.join("\n")
     );
 
     // The swap takes the lifecycle; the readiness wait below does not, because
     // a restore must never queue behind it.
-    if !CHRONYD_LIFECYCLE.boot_swap(&GuestChronyd, &config).await {
+    if !CHRONYD_LIFECYCLE
+        .boot_swap(&GuestChronyd, &config, named_sources)
+        .await
+    {
         return;
     }
 
-    // Positive verification. Waiting for chronyc to answer proves the daemon is
+    // Positive verification. Waiting for a command to be answered proves the daemon is
     // up; counting its sources proves the config we wrote was actually loaded.
     // Zero sources is a REAL failure — the clock will drift with nothing to
     // correct it — so it is reported as an error rather than passed over.
@@ -1193,6 +1205,12 @@ trait ChronydSystem: Sync {
     async fn kill_chronyds_for_restore(&self);
     /// Start chronyd on [`CHRONY_CONF`]. Returns whether it was spawned.
     async fn spawn_chronyd(&self) -> bool;
+    /// Make the running chronyd drop its measurements and the correction it was making.
+    /// Returns whether it did.
+    async fn forget_measurements(&self) -> bool;
+    /// Have the running chronyd measure its sources now, resolving their names again when
+    /// `named_sources`. Returns how many it has, None when that is none or it does not say.
+    async fn measure_again(&self, named_sources: bool) -> Option<usize>;
 }
 
 /// [`ChronydSystem`] on this guest.
@@ -1216,14 +1234,48 @@ impl ChronydSystem for GuestChronyd {
     async fn spawn_chronyd(&self) -> bool {
         spawn_chronyd().await
     }
+
+    async fn forget_measurements(&self) -> bool {
+        crate::chronyd::forget_measurements(
+            std::path::Path::new(crate::chronyd::COMMAND_SOCKET),
+            std::path::Path::new(CHRONY_DRIFT),
+        )
+        .await
+        .inspect_err(|e| eprintln!("[fc-agent] chronyd: not keeping the snapshot's daemon: {e:#}"))
+        .is_ok()
+    }
+
+    async fn measure_again(&self, named_sources: bool) -> Option<usize> {
+        let measure = async {
+            let commands = crate::chronyd::Commands::connect(std::path::Path::new(
+                crate::chronyd::COMMAND_SOCKET,
+            ))?;
+            let sources = commands.sources().await?;
+            anyhow::ensure!(sources > 0, "it has no NTP source with an address");
+            if named_sources {
+                commands.refresh().await?;
+            }
+            commands.measure().await?;
+            Ok::<_, anyhow::Error>(sources)
+        };
+        measure
+            .await
+            .inspect_err(|e| {
+                eprintln!("[fc-agent] chronyd: not keeping the snapshot's daemon: {e:#}")
+            })
+            .ok()
+    }
 }
 
 /// Serializes every change to which chronyd runs: the boot setup replacing
-/// systemd's daemon, and a restore replacing the snapshot's.
+/// systemd's daemon, and a restore keeping or replacing the snapshot's.
+///
+/// A restore keeps the daemon when it is one fc-agent started and it answers
+/// ([`crate::chronyd`]); every other daemon it kills, and starts one of its own.
 ///
 /// The lock is held only across steps that end in milliseconds: writing the
-/// config, killing with SIGKILL, starting chronyd, and from a restore's kill to
-/// its clock step. The boot's stop of systemd's chrony unit runs without it.
+/// config, killing with SIGKILL, starting chronyd, a command to it (bounded), and from
+/// a restore's reset or kill to its clock step. The boot's stop of systemd's chrony unit runs without it.
 /// That stop waits for systemd's chronyd to exit, and a chronyd waiting on a DNS
 /// lookup (its helper resolving the rootfs's pool name with no nameserver
 /// answering) took 20 s to exit after SIGTERM; with the lock held across it, the
@@ -1254,20 +1306,43 @@ struct LifecycleState {
     /// The boot setup has written [`CHRONY_CONF`]; until it has, a restore
     /// leaves starting the daemon to it.
     config_written: bool,
+    /// The config names a source rather than giving its address.
+    named_sources: bool,
     /// Restores this guest has gone through.
     restores: u64,
+    /// The chronyd that runs is the one fc-agent started, and the only one.
+    ours: bool,
 }
 
 static CHRONYD_LIFECYCLE: std::sync::LazyLock<ChronydLifecycle> =
     std::sync::LazyLock::new(ChronydLifecycle::new);
 
-/// The snapshot's chronyd, gone. Holds the lifecycle so no daemon can start
-/// between the kill and the restore's clock step;
-/// [`restart_chronyd_after_restore`] consumes it once the step is done.
+/// The snapshot's chronyd, gone or with nothing left of what it measured. Holds the
+/// lifecycle so no daemon can start between that and the restore's clock step;
+/// [`resume_chronyd_after_restore`] consumes it once the step is done.
 pub(crate) struct RetiredChronyd {
     state: tokio::sync::OwnedMutexGuard<LifecycleState>,
     /// This restore's number in [`LifecycleState::restores`].
     restore: u64,
+}
+
+impl RetiredChronyd {
+    /// The restore has stepped the clock. A daemon that was kept drops what it may have
+    /// measured across the step.
+    pub(crate) async fn clock_stepped(&mut self) {
+        CHRONYD_LIFECYCLE.clock_stepped(&GuestChronyd, self).await
+    }
+}
+
+/// How a restored clone came by its chronyd.
+#[derive(Debug, PartialEq, Eq)]
+enum Resumed {
+    /// The snapshot's daemon, measuring this many sources again.
+    Kept(usize),
+    /// A daemon started now.
+    Started,
+    /// Another step owns the start, or the start failed.
+    NotStarted,
 }
 
 /// A retired chronyd of a lifecycle of its own, for tests of what holds one.
@@ -1289,7 +1364,12 @@ impl ChronydLifecycle {
 
     /// The boot's half: write the config, replace systemd's chronyd with ours.
     /// Returns whether it started the daemon.
-    async fn boot_swap(&self, system: &impl ChronydSystem, config: &str) -> bool {
+    async fn boot_swap(
+        &self,
+        system: &impl ChronydSystem,
+        config: &str,
+        named_sources: bool,
+    ) -> bool {
         let restores = {
             let mut state = self.state.lock().await;
             if let Err(e) = system.write_config(config).await {
@@ -1297,6 +1377,7 @@ impl ChronydLifecycle {
                 return false;
             }
             state.config_written = true;
+            state.named_sources = named_sources;
             state.restores
         };
 
@@ -1306,7 +1387,7 @@ impl ChronydLifecycle {
         system.stop_systemd_chronyd().await;
         self.systemd_gone.send_replace(true);
 
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         if state.restores != restores {
             eprintln!(
                 "[fc-agent] chronyd: a restore landed while systemd's chronyd was being \
@@ -1314,34 +1395,56 @@ impl ChronydLifecycle {
             );
             return false;
         }
-        let spawned = system.spawn_chronyd().await;
-        drop(state);
-        spawned
+        state.ours = system.spawn_chronyd().await;
+        state.ours
     }
 
-    /// The restore's first half: end every chronyd before the clock step.
+    /// The restore's first half, before the clock step: our daemon drops what it knows of
+    /// the clock, or every chronyd is ended.
     async fn retire_for_restore(&self, system: &impl ChronydSystem) -> RetiredChronyd {
         let mut state = self.state.clone().lock_owned().await;
         state.restores += 1;
         let restore = state.restores;
-        system.kill_chronyds_for_restore().await;
-        RetiredChronyd { state, restore }
+        let mut retired = RetiredChronyd { state, restore };
+        Self::forget_or_kill(system, &mut retired).await;
+        retired
     }
 
-    /// The restore's second half, after the clock step. Returns whether it
-    /// started the daemon.
-    async fn restart_after_restore(
+    async fn forget_or_kill(system: &impl ChronydSystem, retired: &mut RetiredChronyd) {
+        if !(retired.state.ours && system.forget_measurements().await) {
+            retired.state.ours = false;
+            system.kill_chronyds_for_restore().await;
+        }
+    }
+
+    /// Between the restore's halves, right after the clock step.
+    async fn clock_stepped(&self, system: &impl ChronydSystem, retired: &mut RetiredChronyd) {
+        if retired.state.ours {
+            Self::forget_or_kill(system, retired).await;
+        }
+    }
+
+    /// The restore's second half, after the clock step: the kept daemon measures again,
+    /// or a new one is started.
+    async fn resume_after_restore(
         &self,
         system: &impl ChronydSystem,
         retired: RetiredChronyd,
         epoch: &str,
-    ) -> bool {
+    ) -> Resumed {
         let RetiredChronyd { mut state, restore } = retired;
+        if state.ours {
+            if let Some(sources) = system.measure_again(state.named_sources).await {
+                return Resumed::Kept(sources);
+            }
+            state.ours = false;
+            system.kill_chronyds_for_restore().await;
+        }
         if !state.config_written {
             eprintln!(
                 "[fc-agent] chronyd: the boot setup has not run yet in this clone; it starts the daemon"
             );
-            return false;
+            return Resumed::NotStarted;
         }
         if !*self.systemd_gone.borrow() {
             // The boot is still stopping systemd's unit. The restore's kill ended
@@ -1354,22 +1457,25 @@ impl ChronydLifecycle {
             );
             let mut gone = self.systemd_gone.subscribe();
             if gone.wait_for(|gone| *gone).await.is_err() {
-                return false;
+                return Resumed::NotStarted;
             }
             state = self.state.clone().lock_owned().await;
             if state.restores != restore {
                 eprintln!("[fc-agent] chronyd: a later restore starts the daemon (epoch={epoch})");
-                return false;
+                return Resumed::NotStarted;
             }
         }
-        let spawned = system.spawn_chronyd().await;
-        drop(state);
-        spawned
+        state.ours = system.spawn_chronyd().await;
+        if state.ours {
+            Resumed::Started
+        } else {
+            Resumed::NotStarted
+        }
     }
 }
 
-/// Kill the chronyd a restored clone inherited from its snapshot, before the
-/// restore steps the clock.
+/// Make the chronyd a restored clone inherited from its snapshot forget what it knew of the
+/// clock, before the restore steps it, or kill it.
 ///
 /// The step happens behind chronyd's back, and chronyd notices an unannounced
 /// forward jump only when it exceeds 10 s beyond what it expected
@@ -1382,6 +1488,11 @@ impl ChronydLifecycle {
 /// restore's `chronyc makestep` ran (+2.19 s seen on x86_64), otherwise as a
 /// slew at chronyd's maximum rate (+146 ms after 2 s on arm64).
 ///
+/// `reset sources` cancels that correction and drops the measurements behind it
+/// ([`crate::chronyd`]). It is sent before the step, because chronyd takes the step for
+/// time in which its correction ran, and again after it ([`RetiredChronyd::clock_stepped`]).
+///
+/// A daemon that cannot be told, or that fc-agent did not start, is killed.
 /// SIGKILL, not SIGTERM: on SIGTERM chronyd writes its frequency estimate to
 /// the drift file, which the next daemon loads, and that estimate comes from the
 /// measurements the step invalidated. A killed daemon also leaves the kernel's
@@ -1409,18 +1520,26 @@ async fn kill_chronyds_for_restore() {
     reset_kernel_frequency();
 }
 
-/// Start a fresh chronyd once the restore has stepped the clock. Its first
-/// measurements are all taken against the stepped clock.
+/// Have the clone's chronyd measure its sources, once the restore has stepped the clock, or
+/// start a fresh one. Either takes all its measurements against the stepped clock.
 ///
 /// The lines it logs name the restore's epoch: a snapshot taken while this task still
 /// waits for sources carries the task into every clone, where it finishes and logs for the
 /// restore that started it, not for the clone's own.
-pub(crate) async fn restart_chronyd_after_restore(retired: RetiredChronyd, epoch: String) {
-    if !CHRONYD_LIFECYCLE
-        .restart_after_restore(&GuestChronyd, retired, &epoch)
+pub(crate) async fn resume_chronyd_after_restore(retired: RetiredChronyd, epoch: String) {
+    match CHRONYD_LIFECYCLE
+        .resume_after_restore(&GuestChronyd, retired, &epoch)
         .await
     {
-        return;
+        Resumed::Started => {}
+        Resumed::NotStarted => return,
+        Resumed::Kept(count) => {
+            eprintln!(
+                "[fc-agent] chronyd kept across the restore (epoch={epoch}) with {count} NTP \
+                 source(s)"
+            );
+            return;
+        }
     }
     match wait_for_chrony_sources().await {
         Ok(count) => eprintln!(
@@ -1657,7 +1776,7 @@ impl PidFd {
 /// Wait for chronyd's command socket to answer, then report how many NTP
 /// sources it has configured.
 ///
-/// Each attempt is a real `chronyc` round trip, so the loop ends on the daemon
+/// Each attempt is a real command round trip, so the loop ends on the daemon
 /// being reachable — not on elapsed time. Sources are counted afterwards and
 /// re-checked until at least one appears, because a `pool` directive only
 /// materializes its sources once the pool name resolves.
@@ -1667,49 +1786,27 @@ async fn wait_for_chrony_sources() -> Result<usize> {
     loop {
         // Whatever went wrong on THIS attempt — reported if the deadline lands
         // next, so the error describes the state we actually gave up in.
-        let failure = match chronyc_sources().await {
+        let failure = match chronyd_sources().await {
             Ok(count) if count > 0 => return Ok(count),
             Ok(_) => "chronyd is running but has 0 NTP sources — its config was not \
                       loaded, or its pool did not resolve"
                 .to_string(),
-            Err(e) => e,
+            Err(e) => format!("{e:#}"),
         };
 
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("{failure} (after {CHRONYD_READY_TIMEOUT:?})");
         }
-        // chronyc is a fork+exec per attempt (~2ms); this keeps the retries from
-        // becoming a spin without materially delaying the answer.
+        // Keeps the retries from becoming a spin without materially delaying the answer.
         sleep(Duration::from_millis(20)).await;
     }
 }
 
-/// Number of NTP sources chronyd reports, or the reason chronyc could not ask.
-///
-/// `chronyc -n sources` prints a column header, a `=====` rule, then one line
-/// per source; it exits non-zero when the daemon cannot be reached. Counting
-/// from the rule rather than a fixed offset keeps this correct if the header
-/// ever gains a line.
-async fn chronyc_sources() -> std::result::Result<usize, String> {
-    let out = tokio::process::Command::new("/usr/bin/chronyc")
-        .args(["-n", "sources"])
-        .output()
+/// Number of NTP sources chronyd has an address for.
+async fn chronyd_sources() -> Result<usize> {
+    crate::chronyd::Commands::connect(std::path::Path::new(crate::chronyd::COMMAND_SOCKET))?
+        .sources()
         .await
-        .map_err(|e| format!("cannot exec chronyc: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "chronyc -n sources failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(stdout
-        .lines()
-        .skip_while(|line| !line.contains("====="))
-        .skip(1)
-        .filter(|line| !line.trim().is_empty())
-        .count())
 }
 
 #[cfg(test)]
@@ -2315,6 +2412,8 @@ mod tests {
         StopEnded,
         KillForRestore,
         Spawn,
+        Forget,
+        MeasureAgain,
     }
 
     /// A [`super::ChronydSystem`] that records its steps, and whose stop of
@@ -2326,6 +2425,10 @@ mod tests {
         steps: std::sync::Mutex<Vec<Step>>,
         stop_entered: tokio::sync::Notify,
         stop_released: tokio::sync::Notify,
+        /// How many more commands to drop its measurements the daemon answers.
+        forgets: std::sync::atomic::AtomicUsize,
+        /// The sources the daemon has an address for.
+        sources: Option<usize>,
     }
 
     impl FakeChronyd {
@@ -2359,6 +2462,19 @@ mod tests {
             self.record(Step::Spawn);
             true
         }
+
+        async fn forget_measurements(&self) -> bool {
+            self.record(Step::Forget);
+            use std::sync::atomic::Ordering::SeqCst;
+            self.forgets
+                .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .is_ok()
+        }
+
+        async fn measure_again(&self, _named_sources: bool) -> Option<usize> {
+            self.record(Step::MeasureAgain);
+            self.sources
+        }
     }
 
     /// A restore that lands while the boot is stopping systemd's chronyd retires
@@ -2372,7 +2488,7 @@ mod tests {
         let lifecycle = std::sync::Arc::new(super::ChronydLifecycle::new());
         let boot = tokio::spawn({
             let (system, lifecycle) = (system.clone(), lifecycle.clone());
-            async move { lifecycle.boot_swap(&*system, "config").await }
+            async move { lifecycle.boot_swap(&*system, "config", false).await }
         });
         system.stop_entered.notified().await;
 
@@ -2387,7 +2503,7 @@ mod tests {
             let (system, lifecycle) = (system.clone(), lifecycle.clone());
             async move {
                 lifecycle
-                    .restart_after_restore(&*system, retired, "test")
+                    .resume_after_restore(&*system, retired, "test")
                     .await
             }
         });
@@ -2403,7 +2519,11 @@ mod tests {
             !boot.await.unwrap(),
             "the boot started a daemon after a restore took the swap over"
         );
-        assert!(restart.await.unwrap(), "the restore started no daemon");
+        assert_eq!(
+            restart.await.unwrap(),
+            super::Resumed::Started,
+            "the restore started no daemon"
+        );
         assert_eq!(
             system.steps(),
             [
@@ -2416,6 +2536,61 @@ mod tests {
         );
     }
 
+    /// The steps of one restore, the clock's step marked by its place between the halves,
+    /// in a guest whose boot had started the daemon.
+    async fn steps_of_a_restore(
+        forgets: usize,
+        sources: Option<usize>,
+    ) -> (Vec<Step>, super::Resumed) {
+        let system = FakeChronyd {
+            forgets: forgets.into(),
+            sources,
+            ..Default::default()
+        };
+        system.stop_released.notify_one();
+        let lifecycle = super::ChronydLifecycle::new();
+        assert!(lifecycle.boot_swap(&system, "config", false).await);
+        system.steps.lock().unwrap().clear();
+        let mut retired = lifecycle.retire_for_restore(&system).await;
+        // The restore steps the clock here.
+        lifecycle.clock_stepped(&system, &mut retired).await;
+        let resumed = lifecycle
+            .resume_after_restore(&system, retired, "test")
+            .await;
+        (system.steps(), resumed)
+    }
+
+    /// A restore keeps the daemon the boot started, and has it drop what it measured on both
+    /// sides of the clock step: before, or chronyd takes the step for time in which its
+    /// correction ran; after, or a measurement that spans the step counts.
+    #[tokio::test]
+    async fn a_restore_keeps_the_agents_chronyd_and_resets_it_around_the_clock_step() {
+        assert_eq!(
+            steps_of_a_restore(2, Some(4)).await,
+            (
+                vec![Step::Forget, Step::Forget, Step::MeasureAgain],
+                super::Resumed::Kept(4)
+            )
+        );
+    }
+
+    /// A daemon that does not answer at any of the three points, or that has no source to
+    /// measure, is killed and a new one started.
+    #[tokio::test]
+    async fn a_chronyd_that_cannot_be_kept_is_replaced() {
+        use Step::{Forget, KillForRestore, MeasureAgain, Spawn};
+        for (forgets, steps) in [
+            (0, vec![Forget, KillForRestore, Spawn]),
+            (1, vec![Forget, Forget, KillForRestore, Spawn]),
+            (2, vec![Forget, Forget, MeasureAgain, KillForRestore, Spawn]),
+        ] {
+            assert_eq!(
+                steps_of_a_restore(forgets, None).await,
+                (steps, super::Resumed::Started)
+            );
+        }
+    }
+
     /// A clone of a clone taken while the first restore's restart waited for the
     /// boot's stop: both restarts wait, and only the later restore starts a
     /// daemon, so the clone ends with one.
@@ -2425,7 +2600,7 @@ mod tests {
         let lifecycle = std::sync::Arc::new(super::ChronydLifecycle::new());
         let boot = tokio::spawn({
             let (system, lifecycle) = (system.clone(), lifecycle.clone());
-            async move { lifecycle.boot_swap(&*system, "config").await }
+            async move { lifecycle.boot_swap(&*system, "config", false).await }
         });
         system.stop_entered.notified().await;
 
@@ -2441,7 +2616,7 @@ mod tests {
                 let (system, lifecycle) = (system.clone(), lifecycle.clone());
                 async move {
                     lifecycle
-                        .restart_after_restore(&*system, retired, "test")
+                        .resume_after_restore(&*system, retired, "test")
                         .await
                 }
             }));
@@ -2455,7 +2630,7 @@ mod tests {
         }
         assert_eq!(
             started,
-            [false, true],
+            [super::Resumed::NotStarted, super::Resumed::Started],
             "the earlier restore started a daemon"
         );
         assert_eq!(
