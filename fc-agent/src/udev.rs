@@ -44,7 +44,8 @@ const EXIT_LIMIT: Duration = Duration::from_millis(250);
 
 /// Written, it returns once every RCU callback queued before has run (`rcu_barrier`).
 const RCU_BARRIER: &str = "/sys/module/rcutree/parameters/do_rcu_barrier";
-/// How long the prepare waits for it. It took 31 to 38 ms.
+/// How long the prepare waits for it. It took 25 to 43 ms, the start of the
+/// process that waits included.
 const RCU_LIMIT: Duration = Duration::from_millis(500);
 
 /// Retire udevd's idle workers and wait for them to be gone, for [`COMMAND_LIMIT`] and
@@ -73,16 +74,27 @@ pub fn retire_idle_workers() {
 
 /// Wait for the queued RCU callbacks, the exited workers' frees among them, for
 /// [`RCU_LIMIT`] at most. It changes nothing in the guest. A failure is only logged.
-pub fn wait_for_the_frees() {
-    let (done, waited) = std::sync::mpsc::channel();
-    // On a thread of its own: the write cannot be interrupted.
-    std::thread::spawn(move || done.send(std::fs::write(RCU_BARRIER, "1")));
-    match waited.recv_timeout(RCU_LIMIT) {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => eprintln!("[fc-agent] WARNING: writing {RCU_BARRIER}: {error}"),
-        Err(_) => {
+pub async fn wait_for_the_frees() {
+    match write_or_leave(Path::new(RCU_BARRIER), RCU_LIMIT).await {
+        Ok(true) => {}
+        Ok(false) => {
             eprintln!("[fc-agent] WARNING: RCU callbacks were still running after {RCU_LIMIT:?}")
         }
+        Err(error) => eprintln!("[fc-agent] WARNING: writing {RCU_BARRIER}: {error:#}"),
+    }
+}
+
+/// Write `1` to `file`. False when that takes longer than `limit`: the write cannot be
+/// interrupted, so it runs in a process that is left behind ([`crate::bounded_child`]).
+async fn write_or_leave(file: &Path, limit: Duration) -> Result<bool> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "exec 2>&1; echo 1 > \"$1\"", "sh"])
+        .arg(file);
+    match crate::bounded_child::run_or_leave(limit, command).await? {
+        Some((status, _)) if status.success() => Ok(true),
+        Some((status, out)) => bail!("{status}: {}", out.trim()),
+        None => Ok(false),
     }
 }
 
@@ -209,6 +221,61 @@ mod tests {
         );
     }
 
+    /// A write that is still blocked at the limit is left to a process of its own, and no
+    /// thread of the prepare is in it: the prepare could not exit, and the host waits for
+    /// that. A FIFO without a reader stands in for the blocked write.
+    ///
+    /// RED BEFORE THE FIX: the write ran on a thread, which was still there.
+    #[test]
+    fn a_write_past_its_limit_is_left_to_a_process_of_its_own() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A thread takes the name of the one that starts it.
+        const NAME: &str = "blocked-write";
+        let body = || {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let done = runtime.block_on(write_or_leave(&fifo, Duration::from_millis(100)));
+            assert!(!done.unwrap(), "a write nobody reads was done");
+            let threads = std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .flatten()
+                .filter(|task| {
+                    std::fs::read_to_string(task.path().join("comm"))
+                        .is_ok_and(|name| name.trim() == NAME)
+                })
+                .count();
+            assert_eq!(threads, 1, "a thread of this process is still in the write");
+
+            // It was left, not killed: it finishes once it can.
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .unwrap();
+            let mut poll = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, valid for the call.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 120_000) }, 1);
+            assert_ne!(poll.revents & libc::POLLIN, 0, "the writer is gone");
+        };
+        std::thread::Builder::new()
+            .name(NAME.to_string())
+            .spawn(body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// The prepare retires the workers when the host asks for it and only then, before the
     /// guest's network closes. A `snapshot create` of a VM in use does not ask.
     #[test]
@@ -229,7 +296,7 @@ mod tests {
             .find("restore_warmup::warm_restore_files).await")
             .unwrap();
         let frees = squeezed
-            .find("ifretire_workers{ifletErr(error)=tokio::task::spawn_blocking(udev::wait_for_the_frees).await{")
+            .find("ifretire_workers{udev::wait_for_the_frees().await;")
             .expect("the prepare does not wait for the workers' frees");
         let network = squeezed
             .find("snapshot_network::prepare_snapshot_network(token,")

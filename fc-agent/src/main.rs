@@ -12,6 +12,7 @@ macro_rules! eprintln {
 
 mod agent;
 mod bootplan;
+mod bounded_child;
 mod chronyd;
 mod console;
 mod container;
@@ -219,11 +220,7 @@ async fn main() {
                     }
                     prepare_steps::done("warm_up");
                     if retire_workers {
-                        if let Err(error) =
-                            tokio::task::spawn_blocking(udev::wait_for_the_frees).await
-                        {
-                            eprintln!("[fc-agent] waiting for RCU callbacks panicked: {error}");
-                        }
+                        udev::wait_for_the_frees().await;
                         prepare_steps::done("rcu_callbacks");
                     }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
