@@ -607,9 +607,10 @@ fn users_unchanged(crun_root: &std::path::Path, id: &str) -> bool {
 ///
 /// crun also writes that reason to stderr, the command's own, where it cannot be held back:
 /// so what is dropped is podman's `Error: crun: <reason>: OCI ...` line, which repeats it.
-/// The filter works a line at a time, so it is applied only for the reasons crun gives when
-/// the program or directory is not usable, which podman cannot start either. For any other
-/// reason podman may start the command, and its stderr is left as it is.
+/// The filter runs only for the reasons crun gives when the program or directory is not
+/// usable. podman may still start the command then, if the container has changed since crun
+/// looked, so the filter holds nothing back: it writes what each read gives it at once, less
+/// that line. podman writes the line in one call, so it arrives whole.
 const DIRECT_EXEC_SCRIPT: &str = r#"log=$1 root=$2 process=$3 id=$4; shift 4
 crun --log "$log" --log-level error --root "$root" exec --process "$process" "$id"
 status=$?
@@ -620,7 +621,19 @@ case $(cat "$log") in
 esac
 exec 3>&1
 status=$({ { "$@" 2>&1 >&3 3>&- 4>&-; echo $? >&4; } |
-    grep -a --line-buffered -v '^Error: crun: .*: OCI ' >&2 3>&- 4>&-; } 4>&1)
+    perl -e '
+    my $start = 1;
+    while (sysread(STDIN, my $in, 65536)) {
+        # What is put in front says whether the read began a line, and is taken off again.
+        my $out = ($start ? "\n" : " ") . $in;
+        $start = substr($in, -1) eq "\n";
+        $out =~ s/(?<=\n)Error: crun: [^\n]*: OCI [^\n]*\n//g;
+        substr($out, 0, 1) = "";
+        while (length $out) {
+            my $n = syswrite(STDERR, $out) // exit 1;
+            substr($out, 0, $n) = "";
+        }
+    }' >&2 3>&- 4>&-; } 4>&1)
 exit $status"#;
 
 /// A container command that runs as `crun exec`, which is the last step of `podman exec`,
@@ -1124,6 +1137,57 @@ mod tests {
                 "cannot join the cgroup\nprompt> ".to_string()
             )
         );
+    }
+
+    /// podman can start what crun could not, when the container gets the program or directory
+    /// between the two attempts. A prompt it writes then arrives as written, while the command
+    /// waits for its answer.
+    #[test]
+    fn a_prompt_from_a_command_podman_starts_is_not_held() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("crun");
+        // $2 is the log.
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'executable file `x` not found in $PATH' > \"$2\"\nexit 255\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let direct = DirectExec {
+            crun_root: "/run/crun".into(),
+            id: "abab".to_string(),
+            process: dir.path().join("exec-0.json"),
+            log: dir.path().join("exec-0.log"),
+        };
+        let podman = "printf 'Error: not from crun\\nprompt> ' >&2; read x; printf 'got %s' \"$x\" >&2";
+        let argv = direct.argv(["sh", "-c", podman].map(str::to_string).to_vec());
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(&argv[1..])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (seen, prompt) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let expected = b"Error: not from crun\nprompt> ";
+            let mut start = vec![0; expected.len()];
+            stderr.read_exact(&mut start).unwrap();
+            seen.send(start).unwrap();
+            let mut rest = String::new();
+            stderr.read_to_string(&mut rest).unwrap();
+            rest
+        });
+        let start = prompt
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the unfinished stderr line never arrived while the command waited");
+        assert_eq!(start, b"Error: not from crun\nprompt> ");
+        child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        assert_eq!(reader.join().unwrap(), "got yes");
+        assert_eq!(child.wait().unwrap().code(), Some(0));
     }
 
     #[test]
