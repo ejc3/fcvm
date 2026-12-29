@@ -232,11 +232,11 @@ each lane.
 ## What main runs after a landing
 
 `ci_pool.py plan` is the `skip-check` job of `ci.yml`: it decides which self-hosted lanes
-a run takes. A pull request takes every arm64 lane and Host-Root-x64-SnapshotEnabled
-(and Host-x64 when it touches the VMM's confinement). A dispatch takes the lanes named
+a run takes. A pull request takes Host-arm64, Container-arm64 and Host-Root-SnapshotEnabled
+on both architectures (and Host-x64 when it touches the VMM's confinement). A dispatch takes the lanes named
 in its `lanes` input, by exact job name, all of them by default; a name that is not a
-lane fails the job. A push to `main` takes every lane that is not already proven for its
-tree, and anything the planner cannot look up counts as not proven.
+lane fails the job. A push to `main` adds Host-x64 and Host-Root-arm64-SnapshotDisabled,
+and takes each of these lanes that is not already proven for its tree; anything the planner cannot look up counts as not proven.
 
 A lane is proven for a pushed commit by a job of exactly that lane's name that succeeded
 on its first attempt, in a run of `.github/workflows/ci.yml`, when the lane never failed
@@ -308,6 +308,35 @@ In the week of 2026-11-19, 114 first-parent commits on `main` touched code. 17 o
 changed a file on the list (7 the Makefile, 6 `ci.yml`, 4 a listed script) and would run
 every lane on `main`. Counting everything under `.github/` and `scripts/` instead, it
 would be 31.
+
+## Lanes that fail together
+
+Two lanes whose failures come together are worth one run. Measured on 2026-12-29 from the
+failed, cancelled and rerun `ci.yml` runs of 2026-11-01 to 2026-12-29: 320 attempts with a
+failed test step, and the failed tests in their logs. "Only one to fail" counts the
+attempts where no other lane failed.
+
+| Lane | Only one to fail | Median minutes | Taken by |
+|---|---|---|---|
+| Host-Root-arm64-SnapshotEnabled | 20 | 37 | pull request |
+| Host-Root-arm64-SnapshotDisabled | 7 | 42 | `main` |
+| Host-Root-x64-SnapshotEnabled | 28 | 39 | pull request |
+| Host-Root-x64-SnapshotDisabled | 1 | 25 | dispatch, kernel build |
+| Container-arm64 | 21 | 18 | pull request |
+| Container-x64 | 2 | 19 | dispatch, kernel build |
+| Host-arm64 | 15 | 18 | pull request |
+| Host-x64 | 4 | 19 | `main`, a change to confinement |
+
+- `Host-Root-arm64-SnapshotDisabled` was the longest lane of a pull request's run. Its 7
+  are 6 commits. On 2 of them no other lane finished. On 3 the test was wrong, not fcvm:
+  2 expected what only a run with snapshots does, and 1 measured memory the shipped build
+  profile had optimised away. The last was a race in a network pool test that every lane
+  runs (#3047). It also found a defect no other lane showed on 2026-11-07 (a restored clone
+  kept file attributes from its source), in runs that were red anyway. So it still runs,
+  after the landing.
+- `Host-Root-x64-SnapshotDisabled` failed alone once, for a test that measured the wrong
+  rule on an older kernel. `Container-x64` failed alone twice, on one test of a kernel patch.
+- A defect that only a lane outside the pull request's run shows is found on `main`.
 
 ## Cost
 

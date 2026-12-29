@@ -56,9 +56,14 @@ LANES = (
     'Host-Root-x64-SnapshotDisabled', 'Host-Root-x64-SnapshotEnabled',
     'Container-arm64', 'Container-x64',
 )
-# What a pull request's run takes of them (the planner in ci.yml): every arm64 lane and
-# one x64 lane. Host-x64 joins when the change touches the VMM's confinement.
-PR_LANES = tuple(lane for lane in LANES if 'arm64' in lane) + ('Host-Root-x64-SnapshotEnabled',)
+# Two lanes that fail together are worth one run, so of each such pair only the lane that
+# caught more runs before the other (docs/ci-pool.md, "Lanes that fail together").
+# What a pull request's run takes: every arm64 lane but SnapshotDisabled, and one x64 lane.
+# Host-x64 joins when the change touches the VMM's confinement.
+PR_LANES = ('Host-arm64', 'Host-Root-arm64-SnapshotEnabled', 'Host-Root-x64-SnapshotEnabled', 'Container-arm64')
+# What a push to the default branch takes, less what is proven for its tree. The two lanes
+# left out run on a dispatch and after a kernel build.
+MAIN_LANES = tuple(lane for lane in LANES if lane not in ('Host-Root-x64-SnapshotDisabled', 'Container-x64'))
 
 # USD per instance hour, recorded constants: `cost` makes no pricing call.
 # The autoscaler (ejc3/aws runner-autoscale.tf) launches arm64 runners as c7gd.metal first
@@ -874,7 +879,7 @@ def plan_lanes(event, landing_tree=None, evidence=(), confine=False, lanes_input
     """(lanes, reasons): the self-hosted lanes this run takes, and why.
 
     A pull request takes PR_LANES (and Host-x64 for a change to confinement). A push takes
-    every lane not proven for exactly its tree. A dispatch takes the lanes it names, all by default. Evidence is
+    every lane of MAIN_LANES not proven for exactly its tree. A dispatch takes the lanes it names, all by default. Evidence is
     applied to a push and to nothing else."""
     if event == 'pull_request':
         return tuple(l for l in LANES if l in PR_LANES or (confine and l == 'Host-x64')), ['a pull request']
@@ -894,7 +899,7 @@ def plan_lanes(event, landing_tree=None, evidence=(), confine=False, lanes_input
             have.setdefault(lane, run)
     if have:
         reasons.append('already passed for this tree: ' + ', '.join(f'{lane} (run {run})' for lane, run in sorted(have.items())))
-    return tuple(l for l in LANES if l not in have), reasons or ['no run tested this tree']
+    return tuple(l for l in MAIN_LANES if l not in have), reasons or ['no run tested this tree']
 
 
 def matrix_outputs(lanes):
