@@ -19,6 +19,9 @@
 #[path = "common/hang_guard.rs"]
 mod hang_guard;
 
+#[path = "common/source_walk.rs"]
+mod source_walk;
+
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -4264,34 +4267,20 @@ fn workflow_jobs_reach_apt_only_through_the_script() {
 
 /// The Containerfiles a test builds: the string literals in `tests/` that name one.
 fn containerfiles_tests_build() -> BTreeSet<String> {
-    fn walk(dir: &std::path::Path, found: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, found);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for (at, _) in text.match_indices("\"Containerfile.") {
-                let name: String = text[at + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-                    .collect();
-                // This function's own pattern names no file.
-                if name.len() > "Containerfile.".len() {
-                    found.insert(name);
-                }
+    let mut found = BTreeSet::new();
+    for path in source_walk::rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")) {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (at, _) in text.match_indices("\"Containerfile.") {
+            let name: String = text[at + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                .collect();
+            // This function's own pattern names no file.
+            if name.len() > "Containerfile.".len() {
+                found.insert(name);
             }
         }
     }
-    let mut found = BTreeSet::new();
-    walk(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
-        &mut found,
-    );
     found
 }
 
