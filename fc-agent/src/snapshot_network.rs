@@ -6236,6 +6236,8 @@ mod tests {
                     && ops.contains("ip6 add table fcvm_snapshot_udp"),
                 "{ops}"
             );
+            // A named size is allocated at once, and every clone writes it.
+            assert!(!ops.contains("with room allocated"), "{ops}");
             let udp = |kernel: &Kernel, family: Family| match family {
                 Family::Ipv4 => kernel.udp_ipv4.clone(),
                 Family::Ipv6 => kernel.udp_ipv6.clone(),
