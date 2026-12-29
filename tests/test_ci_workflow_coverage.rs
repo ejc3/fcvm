@@ -7618,103 +7618,37 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// What a test file has to mention to start a VM: the harness's spawns and fixtures, a way
-/// to the fcvm binary, the library's `start_vm`, or the race gym's scenarios.
-const RUNS_FCVM: &[&str] = &[
-    "spawn_fcvm",
-    "find_fcvm_binary",
-    "CARGO_BIN_EXE_fcvm",
-    "SnapshotFixture::new",
-    "VmFixture::new",
-    "start_vm",
-    "mod race_gym",
-];
-
-/// Test binaries that mention one of [`RUNS_FCVM`] and boot nothing.
-const BOOTS_NO_VM: &[&str] = &[
-    // Reads the fixtures' source.
-    "test_bench_fixtures",
-    // Read the built binary or cargo's record of it.
-    "test_build_carries_no_directory",
-    "test_cargo_target_link",
-    // This file.
-    "test_ci_workflow_coverage",
-    // fcvm refuses the arguments, or only prints.
-    "test_cli_parsing",
-    "test_packaging",
-    // Fleet subcommands against a fake fcvm or none.
-    "test_fleet_agent",
-    "test_fleet_aggregate",
-    "test_fleet_coord",
-    "test_fleet_minecraft",
-    "test_guest_reach",
-    // Names a spawn helper in a comment.
-    "test_log_capture",
-    // Toy actors.
-    "test_race_gym_controller",
-];
-
-/// The binaries named by nextest overrides that give a whole binary a test group: a filter
-/// of the form `package(fcvm) & (binary(a) | binary(b) ...)` with a `test-group`. A filter
-/// that narrows a binary's tests further does not count.
-fn binaries_in_a_test_group(config: &str) -> BTreeSet<String> {
-    let config: toml::Table = toml::from_str(config).expect("nextest.toml is TOML");
-    let overrides = config["profile"]["default"]["overrides"]
-        .as_array()
-        .expect("nextest.toml has no default-profile overrides");
-    overrides
-        .iter()
-        .filter(|o| o.get("test-group").is_some())
-        .filter_map(|o| {
-            let filter: String = o["filter"].as_str()?.split_whitespace().collect();
-            let names = filter.strip_prefix("package(fcvm)&(")?.strip_suffix(')')?;
-            names
-                .split('|')
-                .map(|term| Some(term.strip_prefix("binary(")?.strip_suffix(')')?.to_string()))
-                .collect::<Option<Vec<_>>>()
-        })
-        .flatten()
-        .collect()
-}
-
-/// A VM test outside every group runs with no concurrency cap and the default 120 s limit
-/// (#3151). The name-based overrides miss tests, so every binary that starts a VM is also
-/// listed by name in a catch-all override.
+/// VM tests are put in groups by name, and one named otherwise ran with no concurrency cap
+/// and the default 120 s limit (#3151). The default profile's last override for this package
+/// takes every integration test, so none is left out. It is last because the first override
+/// that matches a test wins each setting.
 #[test]
-fn every_test_binary_that_starts_a_vm_is_in_a_nextest_group() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let config = std::fs::read_to_string(root.join(".config/nextest.toml")).unwrap();
-    let grouped = binaries_in_a_test_group(&config);
-
-    let mut starts_vms = BTreeSet::new();
-    let mut binaries = BTreeSet::new();
-    for entry in std::fs::read_dir(root.join("tests")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "rs") {
-            continue;
-        }
-        let name = path.file_stem().unwrap().to_str().unwrap().to_string();
-        let source = std::fs::read_to_string(&path).unwrap();
-        if !BOOTS_NO_VM.contains(&name.as_str()) && RUNS_FCVM.iter().any(|m| source.contains(m)) {
-            starts_vms.insert(name.clone());
-        }
-        binaries.insert(name);
-    }
-
-    let ungrouped: Vec<_> = starts_vms.difference(&grouped).collect();
-    assert!(
-        ungrouped.is_empty(),
-        "test binaries that start VMs and are in no catch-all override of \
-         .config/nextest.toml (or in BOOTS_NO_VM here, if they boot none): {ungrouped:?}"
-    );
-    let gone: Vec<_> = grouped
+fn the_last_fcvm_override_puts_every_integration_test_in_a_nextest_group() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".config/nextest.toml");
+    let config: toml::Table =
+        toml::from_str(&std::fs::read_to_string(path).unwrap()).expect("nextest.toml is TOML");
+    let last = config["profile"]["default"]["overrides"]
+        .as_array()
+        .expect("nextest.toml has no default-profile overrides")
         .iter()
-        .map(String::as_str)
-        .chain(BOOTS_NO_VM.iter().copied())
-        .filter(|name| !binaries.contains(*name))
-        .collect();
-    assert!(
-        gone.is_empty(),
-        "listed test binaries that do not exist: {gone:?}"
+        .rfind(|o| {
+            o["filter"]
+                .as_str()
+                .is_some_and(|f| f.contains("package(fcvm)"))
+        })
+        .expect("nextest.toml has no override for package(fcvm)");
+    assert_eq!(
+        last["filter"].as_str(),
+        Some("package(fcvm) & kind(test)"),
+        "the last package(fcvm) override must take every integration test"
+    );
+    assert_eq!(
+        last.get("test-group").and_then(|g| g.as_str()),
+        Some("vm-tests")
+    );
+    assert_eq!(
+        last["slow-timeout"]["period"].as_str(),
+        Some("600s"),
+        "the catch-all keeps the VM limit"
     );
 }
