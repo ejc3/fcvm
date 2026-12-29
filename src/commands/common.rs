@@ -574,7 +574,8 @@ fn holder_wait_diagnosis(holder_pid: u32, step: HolderStep, waited: std::time::D
 }
 
 /// How the attempts of one holder start that fail are logged. The error the start returns
-/// carries the last attempt's either way.
+/// carries the last attempt's either way, and beside one cut short by the deadline the last
+/// that ended by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailedAttempts {
     /// Each one as a warning: a VM's own start, which makes one holder.
@@ -584,14 +585,40 @@ enum FailedAttempts {
     Debug,
 }
 
+/// Why one attempt at a namespace holder failed.
+#[derive(Debug)]
+enum AttemptFailure {
+    /// The attempt failed before the deadline: its error says what is wrong.
+    Ended(anyhow::Error),
+    /// The deadline ran out while the holder was still starting. An attempt that began late
+    /// has had no time to fail for a reason of its own.
+    CutShort(anyhow::Error),
+}
+
+impl AttemptFailure {
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Ended(error) | Self::CutShort(error) => error,
+        }
+    }
+}
+
+impl From<anyhow::Error> for AttemptFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Ended(error)
+    }
+}
+
 /// One attempt at a namespace holder: the agent process, its PID, and this process's end of
-/// its channel once the agent has said it is ready.
+/// its channel once the agent has said it is ready. `within` is the whole start's budget,
+/// which `deadline` ends.
 async fn start_namespace_agent(
     executable: &Path,
     deadline: tokio::time::Instant,
+    within: std::time::Duration,
     attempt: u32,
     failed_attempts: FailedAttempts,
-) -> anyhow::Result<(tokio::process::Child, u32)> {
+) -> Result<(tokio::process::Child, u32), AttemptFailure> {
     use crate::network::netns_agent;
     use std::os::fd::AsRawFd;
 
@@ -664,7 +691,7 @@ async fn start_namespace_agent(
         client.mapped().await?;
         Ok::<_, anyhow::Error>(client)
     };
-    let started = match tokio::time::timeout_at(deadline, start).await {
+    let failure = match tokio::time::timeout_at(deadline, start).await {
         Ok(Ok(client)) => {
             ready.store(true, std::sync::atomic::Ordering::Relaxed);
             netns_agent::register(holder_pid, std::sync::Arc::new(client));
@@ -677,12 +704,12 @@ async fn start_namespace_agent(
             );
             return Ok((child, holder_pid));
         }
-        Ok(Err(error)) => error,
+        Ok(Err(error)) => AttemptFailure::Ended(error),
         // Before the kill below, which would leave nothing of the holder to read.
-        Err(_) => anyhow::anyhow!(
-            "namespace not ready within {HOLDER_RETRY_TIMEOUT:?}: {}",
+        Err(_) => AttemptFailure::CutShort(anyhow::anyhow!(
+            "namespace not ready within {within:?}: {}",
             holder_wait_diagnosis(holder_pid, step.get(), spawned.elapsed())
-        ),
+        )),
     };
     // The channel is closed by now (`start` owned it), which is the agent's order to exit;
     // the kill covers an agent that is not reading it.
@@ -690,7 +717,10 @@ async fn start_namespace_agent(
     let status = child.wait().await;
     let report =
         crate::companion::describe_registered("namespace holder", Some(holder_pid), status).await;
-    Err(started.context(report))
+    Err(match failure {
+        AttemptFailure::Ended(error) => AttemptFailure::Ended(error.context(report)),
+        AttemptFailure::CutShort(error) => AttemptFailure::CutShort(error.context(report)),
+    })
 }
 
 /// Spawn a namespace holder process and wait for it to be ready.
@@ -702,7 +732,7 @@ async fn start_namespace_agent(
 /// (`netns_agent::client`).
 ///
 /// A holder that fails before it is ready is replaced, every [`HOLDER_RETRY_INTERVAL`],
-/// until [`HOLDER_RETRY_TIMEOUT`] has passed since the first attempt.
+/// until [`HOLDER_RETRY_TIMEOUT`] has passed since the first attempt ([`retry_holder`]).
 pub async fn spawn_namespace_holder() -> anyhow::Result<(tokio::process::Child, u32)> {
     let executable = crate::network::netns_agent::executable()?;
     start_holder_within(&executable, HOLDER_RETRY_TIMEOUT, FailedAttempts::Warn).await
@@ -720,25 +750,54 @@ async fn start_holder_within(
     within: std::time::Duration,
     failed_attempts: FailedAttempts,
 ) -> anyhow::Result<(tokio::process::Child, u32)> {
+    retry_holder(within, failed_attempts, |attempt, deadline| {
+        start_namespace_agent(executable, deadline, within, attempt, failed_attempts)
+    })
+    .await
+}
+
+/// Make attempts until one succeeds or `within` has passed since the first. `start` is given
+/// the attempt's number, from 1, and the deadline.
+async fn retry_holder<T, F, Fut>(
+    within: std::time::Duration,
+    failed_attempts: FailedAttempts,
+    mut start: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut(u32, tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<T, AttemptFailure>>,
+{
     let deadline = tokio::time::Instant::now() + within;
     let mut attempt = 0u32;
+    // Why the last attempt that ended by itself failed.
+    let mut ended: Option<anyhow::Error> = None;
     loop {
         attempt += 1;
-        let error =
-            match start_namespace_agent(executable, deadline, attempt, failed_attempts).await {
-                Ok(holder) => return Ok(holder),
-                Err(error) => error,
-            };
+        let failed = match start(attempt, deadline).await {
+            Ok(holder) => return Ok(holder),
+            Err(failed) => failed,
+        };
         if tokio::time::Instant::now() + HOLDER_RETRY_INTERVAL >= deadline {
             let max_user_ns = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
                 .unwrap_or_else(|_| "unknown".to_string());
-            return Err(error.context(format!(
+            let summary = format!(
                 "no namespace holder after {attempt} attempt(s) \
                  (max_user_namespaces={})",
                 max_user_ns.trim()
-            )));
+            );
+            return Err(match (failed, ended) {
+                // The reason is in the earlier attempt; what the last one had reached by the
+                // deadline is kept beside it.
+                (AttemptFailure::CutShort(cut), Some(reason)) => reason.context(format!(
+                    "{summary}; the last attempt was cut short by the {within:?} deadline \
+                     ({cut:#}); an earlier attempt's error"
+                )),
+                (AttemptFailure::Ended(error) | AttemptFailure::CutShort(error), _) => {
+                    error.context(summary)
+                }
+            });
         }
-        let failure = format!("{error:#}");
+        let failure = format!("{:#}", failed.error());
         match failed_attempts {
             FailedAttempts::Warn => {
                 warn!(attempt, error = %failure, "namespace holder failed to start, retrying")
@@ -746,6 +805,9 @@ async fn start_holder_within(
             FailedAttempts::Debug => {
                 debug!(attempt, error = %failure, "namespace holder failed to start, retrying")
             }
+        }
+        if let AttemptFailure::Ended(error) = failed {
+            ended = Some(error);
         }
         tokio::time::sleep(HOLDER_RETRY_INTERVAL).await;
     }
@@ -18330,13 +18392,16 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let silent = scratch.path().join("silent-holder");
         std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
-        let error = start_namespace_agent(&silent, deadline, 1, FailedAttempts::Warn)
+        let within = std::time::Duration::from_millis(400);
+        let deadline = tokio::time::Instant::now() + within;
+        let failed = start_namespace_agent(&silent, deadline, within, 1, FailedAttempts::Warn)
             .await
             .expect_err("a holder that never speaks was called ready");
-        let text = format!("{error:#}");
+        assert!(matches!(failed, AttemptFailure::CutShort(_)), "{failed:?}");
+        let text = format!("{:#}", failed.error());
         for part in [
-            "namespace not ready within",
+            // The budget this start was given, not the default one.
+            "namespace not ready within 400ms",
             "waiting for the agent to exec and unshare",
             "loadavg [",
             "holder state ",
@@ -18368,6 +18433,51 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             gone.contains("holder state unreadable (entity not found)"),
             "{gone}"
         );
+    }
+
+    /// The last attempt can start at the deadline, with no time to fail for its own reason.
+    /// The start's error is then that of the last attempt that ended by itself (#3148).
+    /// The clock is paused, so the second attempt ends exactly at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_last_attempt_cut_short_does_not_hide_why_the_others_failed() {
+        let within = HOLDER_RETRY_INTERVAL * 3 / 2;
+        let mut attempts = 0;
+        let error = retry_holder(within, FailedAttempts::Debug, |attempt, deadline| {
+            attempts = attempt;
+            async move {
+                if attempt == 1 {
+                    return Err::<(), _>(AttemptFailure::Ended(anyhow::anyhow!("the real reason")));
+                }
+                tokio::time::sleep_until(deadline).await;
+                Err(AttemptFailure::CutShort(anyhow::anyhow!(
+                    "0 ms after its spawn"
+                )))
+            }
+        })
+        .await
+        .expect_err("no attempt succeeded");
+        assert_eq!(attempts, 2);
+        assert_eq!(error.root_cause().to_string(), "the real reason");
+        // What the cut-short attempt said is still there.
+        let text = format!("{error:#}");
+        assert!(text.contains("after 2 attempt(s)"), "{text}");
+        assert!(text.contains("0 ms after its spawn"), "{text}");
+    }
+
+    /// With no attempt that ended by itself, the cut-short one is all there is to report.
+    #[tokio::test(start_paused = true)]
+    async fn an_only_attempt_cut_short_is_reported() {
+        let error = retry_holder(
+            HOLDER_RETRY_TIMEOUT,
+            FailedAttempts::Debug,
+            |_, deadline| async move {
+                tokio::time::sleep_until(deadline).await;
+                Err::<(), _>(AttemptFailure::CutShort(anyhow::anyhow!("never ready")))
+            },
+        )
+        .await
+        .expect_err("no attempt succeeded");
+        assert_eq!(error.root_cause().to_string(), "never ready");
     }
 
     /// A holder that cannot start is warned about at every attempt in a VM's own start, and at

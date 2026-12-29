@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -10,6 +10,7 @@ use crate::cli::{SnapshotImportArgs, SnapshotPackArgs};
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
 use crate::remote::{pack, Fetch, Pack};
+use crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
 
 /// A directory on the store for a command that is as large as a snapshot. A launch after a
 /// killed command removes it.
@@ -141,6 +142,27 @@ impl Fetched {
     }
 }
 
+/// What `--from` says when the snapshot's tag is taken. An import of an archive can be told to
+/// delete it. Here the snapshot may be another command's, whose VMs run on it.
+pub(crate) fn explain_taken(error: anyhow::Error) -> anyhow::Error {
+    let Some(super::snapshot_import::TagTaken { tag, dir }) = error.downcast_ref() else {
+        return error;
+    };
+    if dir.join(SNAPSHOT_MEMORY_FILE).exists() {
+        anyhow!(
+            "snapshot '{tag}' is on this host already, so start VMs of it with \
+             `fcvm snapshot run --snapshot {tag}` instead of --from"
+        )
+    } else {
+        anyhow!(
+            "snapshot '{tag}' is here without its memory because another command runs it, so for \
+             several VMs run `fcvm snapshot hold --from FILE` once (after that command ends, unless \
+             it is a hold itself) and then `fcvm snapshot run --snapshot {tag} --memory-base PATH` \
+             with the PATH it prints for each"
+        )
+    }
+}
+
 /// Begin to fetch the snapshot that `from` has the URLs of, and install it. With `starts_vm` what a
 /// starting VM uses comes before the rest.
 pub(crate) async fn fetch(from: &Path, connections: usize, starts_vm: bool) -> Result<Fetched> {
@@ -174,7 +196,8 @@ async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool)
         throwaway: false,
         generation: Some(generation),
     })
-    .await?;
+    .await
+    .map_err(explain_taken)?;
     fetch.report();
     Ok(fetch)
 }

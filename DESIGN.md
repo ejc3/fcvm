@@ -889,7 +889,7 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 
 `--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted. It is the default for the sandboxes of `fcvm serve`, whose `--rootless-stack pasta` turns it off:
 
-- Guest TCP leaves the VM as packets and fcvm relays it. Two nftables rules in the namespace's prerouting hand every TCP connection that arrives from the bridge for an address beyond the namespace to a transparent listener on the namespace's loopback (TPROXY, with a policy route for the marked packets), which the namespace holder makes and passes to fcvm. fcvm reads the destination from the accepted socket, dials it as the egress proxy does (the gateway mapping, `--host-loopback-ports`, the metadata refusal and the dial turns), and relays with splice(2). The guest redirects no TCP. The rules take no connection for the namespace's own addresses, for link-local addresses or while no listener exists, and the TUN forwarder resets any TCP that reaches it. A VM relays at most 4,096 connections at once; further ones wait. The guest's handshake ends before the host dials, so a destination that refuses, or a limit that does, resets the connection.
+- Guest TCP leaves the VM as packets and fcvm relays it. Two nftables rules in the namespace's prerouting hand every TCP connection that arrives from the bridge for an address beyond the namespace to a transparent listener on the namespace's loopback (TPROXY, with a policy route for the marked packets), which the namespace holder makes and passes to fcvm. fcvm reads the destination from the accepted socket, dials it as the egress proxy does (the gateway mapping, `--host-loopback-ports`, the metadata refusal and the dial turns), and relays with splice(2). The guest redirects no TCP. The rules take no connection for the namespace's own addresses, for link-local addresses or while no listener exists, and the TUN forwarder resets any TCP that reaches it. A VM relays at most 16,384 connections at once where fcvm may have 65,536 descriptors open, and up to 32,768 where it may have more: two descriptors each, after 32,768 kept for the rest of fcvm. A connection above the limit is open to the guest but waits for another one to end, and fcvm logs a warning that names the limit. The guest's handshake ends before the host dials, so a destination that refuses, or a limit that does, resets the connection.
 - Where the namespace cannot take guest TCP (no `nft`, no `nft_tproxy`), fcvm logs one warning and guest TCP goes over vsock to the egress proxy, as under pasta. There the gateway connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection).
 - Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. Each packet leaves with the TTL it had when fcvm read it, and an ICMP error the host gets for one goes to the guest from the host that sent it, so path MTU discovery and traceroute work in the guest. It drops and counts every other protocol and fragments, as pasta does.
 - The namespace's kernel answers ARP and neighbour solicitations for the gateways with the bridge's pinned MAC, and forwards between the bridge and the TUN. The bridge has a fixed link-local address, `fe80::fc:ff:fe00:201`, added without duplicate detection: a reply from the TUN carries an address the namespace does not have, and the kernel sources its solicitation for the guest from the link-local address, or sends none without one. Nothing outside the VM's user and network namespaces changes: no host netfilter rule, no host sysctl, no root.
@@ -2585,7 +2585,11 @@ fcvm at the same time.
   VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
   the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
-  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. `snapshot pack` puts that set into the
+  set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. A list made of
+  a set that no VM of this snapshot recorded (the provisional one of a create, or the one that came in a
+  manifest) lists more than its VMs write, so a later hold replaces it once a File-backend VM of the snapshot
+  has recorded one. `memory.bin.prefault.provisional` holds the bytes of such a list; a list that differs
+  from it, as `prefault-list` records, stays. `snapshot pack` puts that set into the
   manifest, so a hold of a snapshot from an object store has it too. All of those pages were written, so
   the VM has its copies of them before it runs and maps the others itself.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
@@ -2859,9 +2863,10 @@ imports it, and starts the VM. Meanwhile each connection fetches chunks, one req
 The snapshot is installed under its tag for this one VM, because the VM takes the arriving disk, and
 is removed when the VM ends, or by the next launch after a killed fcvm. A host that already has a
 snapshot of that name refuses it. A snapshot with `--pmem` images cannot be packed. A URL can
-carry a signature that lets anybody read the object, so the URLs come from a file and no message
-shows them. A snapshot is trusted as an archive is (`fcvm snapshot import`): start only those whose
-maker you would let create snapshots on this host. The restrictions of `--memory-from` hold.
+carry a signature that lets anybody read the object, so the URLs come from a file and no error that
+fcvm prints shows a URL's query (`utils::without_queries`). A snapshot is trusted as an archive is
+(`fcvm snapshot import`): start only those whose maker you would let create snapshots on this host.
+The restrictions of `--memory-from` hold.
 
 With `RUST_LOG=fcvm=info` one line, `fetched snapshot`, says when the manifest, the front, the memory
 and the disks were there, in milliseconds from the start, and how many requests that took.
