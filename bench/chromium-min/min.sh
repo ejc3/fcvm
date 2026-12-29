@@ -55,7 +55,7 @@ arm() { local n="${1#*:}" k tag snaps="" kind="${1%%:*}"
     case "$1" in blood) echo '{"name":"blood","kind":"blood"}'; return;; bloodvm) kind=vm; n=blood;; esac
     [ "$n" = blood ] || [ -f "$V/$n.json" ] || { echo "BLOCKED: no variant $n" >&2; exit 2; }
     if [ "$kind" = vm ]; then snapshots "$n"; for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; snaps+="$(jq -nc --arg tag "$tag" --arg base "$(hold "$tag")" '{tag:$tag,base:$base}')"$'\n'; done
-        jq -nc --arg name "$1" --slurpfile s <(printf '%s' "$snaps") '{name:$name,kind:"vm",snaps:$s}'
+        jq -nc --arg name "$1" --slurpfile s <(printf '%s' "$snaps") '{name:$name,kind:"vm",http:($name=="bloodvm"),snaps:$s}'
     else jq -c --arg name "$1" '{name:$name,kind:"host",shell,flags,drop,env}' "$V/$n.json"; fi; }
 quiet() { local i; for i in $(seq 60); do awk '{exit !($1 < 1)}' /proc/loadavg && return; sleep 5; done; echo "BLOCKED: this machine is busy ($(cat /proc/loadavg))" >&2; exit 3; }
 measure() {

@@ -74,7 +74,14 @@ function clone(a, k) {
 }
 const open = (a, k) => (a.kind === 'vm' ? clone(a, k) : hostBrowser(a));
 const targets = new Map(); // a page's id is part of its snapshot
+async function blood(p, c) { // Blood Browser in a clone answers over HTTP
+  const at = `http://127.0.0.1:${c.pt}`; await first(async () => (await fetch(at + '/health', { signal: AbortSignal.timeout(60000) })).arrayBuffer()); c.ready = now() - c.t0;
+  const r = await fetch(at + '/v1/screenshot', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(60000), body: JSON.stringify({ url: p.url, width: p.width, height: p.height, scale: 1, wait_until: 'load', timeout_ms: 60000 }) });
+  if (!r.ok) throw Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+  return Buffer.from(await r.arrayBuffer());
+}
 async function draw(a, p, c) {
+  if (a.http) return blood(p, c);
   let id; if (a.kind === 'vm') { id = targets.get(c.snap.tag); if (!id) targets.set(c.snap.tag, id = await first(() => target(c.pt))); } else id = await first(() => target(c.pt));
   c.ws = await first(() => socket(`ws://127.0.0.1:${c.pt}/devtools/page/${id}`), (ws) => ws.close()); c.ready = now() - c.t0; c.cdp = new Cdp(c.ws);
   return picture(c.cdp, p);
