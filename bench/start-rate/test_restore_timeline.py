@@ -279,6 +279,17 @@ class Wake(unittest.TestCase):
         self.assertIn("chronyd_failed", marks)
         self.assertNotIn("chronyd", marks)
 
+    def test_a_chronyd_line_of_an_earlier_restore_is_not_the_clones_mark(self):
+        # A snapshot taken while the task still waited for sources carries it into the clone,
+        # where it logs for the restore that started it.
+        for key, line in (("chronyd", "chronyd restarted after restore (epoch=a) with 4 NTP source(s)"),
+                          ("chronyd_failed", "ERROR: chronyd is not usable after restore (epoch=a): no source")):
+            c = self.parse(restore_log("restore-epoch changed: a -> b", line))
+            self.assertNotIn(key, c["t"], line)
+            own = line.replace("(epoch=a)", "(epoch=b)")
+            c = self.parse(restore_log("restore-epoch changed: a -> b", line, own))
+            self.assertAlmostEqual(c["t"][key] - c["t"]["resume"], 15.0, msg=line)
+
     def test_the_wake_whose_fetch_read_the_epoch_dispatched_it(self):
         self.assertEqual(self.parse(restore_log(RESET, read_after("e"), "detected restore-epoch: e"))["wake"], "reset")
         self.assertEqual(self.parse(restore_log(NUDGE, read_after("e"), "detected restore-epoch: e"))["wake"], "nudge")
