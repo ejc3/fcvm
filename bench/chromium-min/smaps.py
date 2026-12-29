@@ -5,7 +5,7 @@
 Prints one JSON object, all sizes in KiB."""
 import collections, json, os, re, sys
 
-FIELDS = ("Rss", "Pss", "Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty", "AnonHugePages", "Swap")
+FIELDS = ("Rss", "Pss", "Pss_Dirty", "Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty", "AnonHugePages", "Swap")
 
 
 def kind(path, perm, binary):

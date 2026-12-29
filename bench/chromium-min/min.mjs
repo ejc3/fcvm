@@ -1,9 +1,10 @@
 // Memory and speed of builds and settings of one Chromium, on the host and in fcvm clones. See README.md; min.sh calls this.
-//   node min.mjs guard|clones|alone|stack|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures] [--settle MS]
+//   node min.mjs guard|clones|alone|stack|isolation|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures] [--settle MS] [--idle MS]
+//   guard --idle MS starts the clock MS after the browser answered: a page in a running browser, where guard alone counts from the start of the process or clone
 import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import { parseArgs } from 'node:util';
 
 const { values: opt, positionals: [mode] } = parseArgs({ allowPositionals: true, options: { arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
-  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' } } });
+  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' }, idle: { type: 'string', default: '0' } } });
 const cfg = JSON.parse(fs.readFileSync(opt.arms)), ARMS = cfg.arms, OUT = opt.out, CG = cfg.cgroup, HERE = import.meta.dirname;
 const { visual } = await import(cfg.repo + '/tests/lab/score.mjs'), { flags, pngOK } = await import(cfg.repo + '/bench/browsers.mjs');
 const now = () => performance.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -81,7 +82,7 @@ function clone(a, k) {
 const open = (a, k) => (a.kind === 'vm' ? clone(a, k) : hostBrowser(a));
 const targets = new Map(); // a page's id is part of its snapshot
 async function blood(p, c) { // Blood Browser in a clone answers over HTTP
-  const at = `http://127.0.0.1:${c.pt}`; await first(async () => (await fetch(at + '/health', { signal: AbortSignal.timeout(60000) })).arrayBuffer()); c.ready = now() - c.t0;
+  const at = `http://127.0.0.1:${c.pt}`; await first(async () => (await fetch(at + '/health', { signal: AbortSignal.timeout(60000) })).arrayBuffer()); await running(c);
   const r = await fetch(at + '/v1/screenshot', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(60000), body: JSON.stringify({ url: p.url, width: p.width, height: p.height, scale: 1, wait_until: 'load', timeout_ms: 60000 }) });
   if (!r.ok) throw Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
   return Buffer.from(await r.arrayBuffer());
@@ -93,11 +94,12 @@ async function host(c) {
 }
 async function attach(c, id) { const targetId = id || (await c.cdp.send('Target.createTarget', { url: 'about:blank' })).targetId;
   return { targetId, session: (await c.cdp.send('Target.attachToTarget', { targetId, flatten: true })).sessionId }; }
+async function running(c) { c.ready = now() - c.t0; if (+opt.idle) { await sleep(+opt.idle); c.cpu0 = cpu(c); c.t0 = now(); } }
 async function draw(a, p, c) {
   if (a.http) return blood(p, c);
-  if (a.kind !== 'vm') { const { session } = await host(c); c.ready = now() - c.t0; return picture(c.cdp, p, session); }
+  if (a.kind !== 'vm') { const { session } = await host(c); await running(c); return picture(c.cdp, p, session); }
   let id = targets.get(c.snap.tag); if (!id) targets.set(c.snap.tag, id = await first(() => target(c.pt)));
-  c.ws = await first(() => socket(`ws://127.0.0.1:${c.pt}/devtools/page/${id}`), (ws) => ws.close()); c.ready = now() - c.t0; c.cdp = new Cdp(c.ws);
+  c.ws = await first(() => socket(`ws://127.0.0.1:${c.pt}/devtools/page/${id}`), (ws) => ws.close()); c.cdp = new Cdp(c.ws); await running(c);
   return picture(c.cdp, p);
 }
 
@@ -125,7 +127,7 @@ const modes = {
   // a fresh browser for every page: ms, CPU, pictures, and what a clone wrote
   async guard() {
     const shots = {}; const file = (p, what) => `${OUT}/png/${p.id.replaceAll('/', '_')}.${what}.png`;
-    const one = async (a, p) => { const c = open(a); try { const png = await draw(a, p, c), ms = now() - c.t0; return { ms, ready: c.ready, cpu: cpu(c), png, ...(a.kind === 'vm' ? { ...own(c), snap: c.snap.tag } : {}) }; } finally { await end(c, a.kind === 'vm' ? 'SIGTERM' : 'SIGKILL'); } };
+    const one = async (a, p) => { const c = open(a); try { const png = await draw(a, p, c), ms = now() - c.t0; return { ms, ready: c.ready, cpu: cpu(c) - (c.cpu0 || 0), png, ...(a.kind === 'vm' ? { ...own(c), snap: c.snap.tag } : {}) }; } finally { await end(c, a.kind === 'vm' ? 'SIGTERM' : 'SIGKILL'); } };
     for (let w = 0; w < +opt.warm; w++) for (const p of pages) for (const a of ARMS) await one(a, p);
     for (let r = 0; r < +opt.reps; r++) for (const [i, p] of pages.entries()) for (let k = 0; k < ARMS.length; k++) {
       const a = ARMS[(k + i + r) % ARMS.length]; let o = { rep: r, page: p.id, arm: a.name };
@@ -159,9 +161,16 @@ const modes = {
   async stack() {
     const counts = opt.counts.split(',').map(Number);
     for (let r = 0; r < +opt.reps; r++) for (const p of pages) for (const [j] of ARMS.entries()) { const a = ARMS[(j + r) % ARMS.length], held = [], y = [], pss = [], dirty = [], base = await settled();
-      try { for (const n of counts) { while (held.length < n) { const c = hostBrowser(a); held.push(c); if (!pngOK(await draw(a, p, c), p)) throw Error('not a complete picture'); } await sleep(2000); y.push(used() - base); const s = held.map((c) => smaps(c)); pss.push(s.reduce((t, x) => t + x.Pss, 0) / 1024); dirty.push(s.reduce((t, x) => t + x.Private_Dirty, 0) / 1024); } }
+      try { for (const n of counts) { while (held.length < n) { const c = hostBrowser(a); held.push(c); if (!pngOK(await draw(a, p, c), p)) throw Error('not a complete picture'); } await sleep(+opt.settle); y.push(used() - base); const s = held.map((c) => smaps(c)); pss.push(s.reduce((t, x) => t + x.Pss, 0) / 1024); dirty.push(s.reduce((t, x) => t + x.Private_Dirty, 0) / 1024); } }
       finally { await Promise.all(held.map((c) => end(c, 'SIGKILL'))); }
       row({ stack: a.name, rep: r, page: p.id, counts, mib: y, pss, dirty, each: slope(counts, pss), dirty_each: slope(counts, dirty), mib_each: slope(counts, y) }); }
+  },
+  // the processes of each arm with a page drawn, and what confines them
+  async isolation() {
+    for (const a of ARMS) { const c = open(a);
+      try { await draw(a, pages[0], c); const py = fs.readFileSync(HERE + '/isolation.py', 'utf8');
+        const got = a.kind === 'vm' ? execFileSync(cfg.fcvm, ['exec', '--pid', String(c.proc.pid), '--vm', '--', '/usr/bin/python3', '-c', py]) : execFileSync('sudo', ['-n', 'python3', '-I', HERE + '/isolation.py', c.cg]);
+        row({ isolation: a.name, page: pages[0].id, ...JSON.parse(got) }); } finally { await end(c, a.kind === 'vm' ? 'SIGTERM' : 'SIGKILL'); } }
   },
   // Chromium's own account of its allocators, beside the kernel's of its mappings
   async dump() {

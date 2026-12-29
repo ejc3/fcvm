@@ -4,7 +4,7 @@
 #   min.sh setup                       browsers, fonts and pages at pinned versions (bench/blood-browser/run.sh setup)
 #   min.sh start                       the replay of the recorded sites, the namespace pool, the images' base
 #   min.sh variant NAME [k=v ...]      names a Chromium: shell=DIR flags="..." drop="--a --b" env="A=1 B=2" snaps=3 cpus=8 run="fcvm prepare arguments"
-#   min.sh MODE OUT ARM... [-- ARGS]   guard | clones | alone | stack | dump; ARM is host:NAME, vm:NAME, blood or bloodvm
+#   min.sh MODE OUT ARM... [-- ARGS]   guard | clones | alone | stack | isolation | dump; ARM is host:NAME, vm:NAME, blood or bloodvm
 #   min.sh image NAME                  the container image that holds a variant's browser, for touched.sh
 #   min.sh stop
 #
@@ -79,4 +79,4 @@ start() {
 }
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in setup) bash "$BB/run.sh" setup;; start) start;; variant) variant "$@";; image) image "$(jq -r .dir "$V/$1.json")";; hold) hold "$1";; drop) drop;; stop) drop; bash "$BB/run.sh" stop;;
-    guard|clones|alone|stack|dump) measure "$cmd" "$@";; *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2;; esac
+    guard|clones|alone|stack|isolation|dump) measure "$cmd" "$@";; *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2;; esac

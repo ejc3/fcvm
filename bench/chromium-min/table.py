@@ -3,6 +3,7 @@
     table.py guard DIR [--base ARM]     ms, CPU, pages written and pictures by arm, and each arm against --base, page by page
     table.py pages DIR ARM [--base ARM] one arm of a guard run page by page, slowest against the base first
     table.py alone|clones|stack DIR     memory by arm
+    table.py isolation DIR              each arm's processes and what confines them
     table.py kinds DIR ARM              one browser's private dirty and Pss by process and kind of mapping, page drawn
     table.py dump FILE                  Chromium's own account of its allocators, by process, beside the kernel's"""
 import argparse, collections, json, random, statistics as st, sys
@@ -78,8 +79,8 @@ def alone():
         if x.get("error"): print("FAILED", x["alone"], x["page"], x["error"]); continue
         g[x["page"], x["alone"]].append(x)
     for (p, arm), v in g.items():
-        body.append([p, arm, len(v)] + [f"{med(x[t][f] for x in v) / MB:.1f}" for t in ("idle", "drawn", "closed") for f in ("Pss", "Private_Dirty")] + [f"{med(x['drawn']['Shared_Dirty'] for x in v) / MB:.1f}", f"{med(x['anon_top'] for x in v) / MB:.1f}", len(v[0]["drawn"]["procs"])])
-    table(["page", "arm", "n", "idle PSS", "dirty", "drawn PSS", "dirty", "closed PSS", "dirty", "drawn sh.dirty", "top anon+shm", "procs"], body)
+        body.append([p, arm, len(v)] + [f"{med(x[t][f] for x in v) / MB:.1f}" for t in ("idle", "drawn", "closed") for f in ("Pss", "Private_Dirty")] + [f"{med(x['drawn']['Pss'] - x['drawn']['Pss_Dirty'] for x in v) / MB:.1f}" if "Pss_Dirty" in v[0]["drawn"] else "-", f"{med(x['drawn']['Shared_Dirty'] for x in v) / MB:.1f}", f"{med(x['anon_top'] for x in v) / MB:.1f}", len(v[0]["drawn"]["procs"])])
+    table(["page", "arm", "n", "idle PSS", "dirty", "drawn PSS", "dirty", "closed PSS", "dirty", "drawn clean", "drawn sh.dirty", "top anon+shm", "procs"], body)
 
 
 def slopes(name, cols):
@@ -89,6 +90,15 @@ def slopes(name, cols):
     for (p, arm), v in g.items():
         body.append([p, arm, len(v)] + [f"{med(x[c] for x in v):.1f} ({min(x[c] for x in v):.1f}-{max(x[c] for x in v):.1f})" for c in cols])
     table(["page", "arm", "n", *cols], body)
+
+
+def isolation():
+    body = []
+    for x in rows():
+        if "isolation" not in x: continue
+        g = collections.Counter((q["name"], q["seccomp_filters"], q["no_new_privs"], q["capabilities"], "+".join(q["own_namespaces"]) or "none", "off" if q["no_sandbox_flag"] else "-") for q in x["each"])
+        body += [[x["isolation"], x["processes"], f"{n} x {k[0]}", *k[1:]] for k, n in g.items()]
+    table(["arm", "processes", "process", "seccomp filters", "no new privileges", "capabilities", "namespaces of its own", "sandbox flag"], body)
 
 
 def kinds():
@@ -119,4 +129,4 @@ def dump():
         table(["allocator", "MiB", "live objects"], sorted(body))
 
 
-{"guard": guard, "pages": pages, "alone": alone, "kinds": kinds, "dump": dump, "clones": lambda: slopes("clones", ["each", "own_each"]), "stack": lambda: slopes("stack", ["each", "dirty_each", "mib_each"])}[a.mode]()
+{"guard": guard, "isolation": isolation, "pages": pages, "alone": alone, "kinds": kinds, "dump": dump, "clones": lambda: slopes("clones", ["each", "own_each"]), "stack": lambda: slopes("stack", ["each", "dirty_each", "mib_each"])}[a.mode]()
