@@ -61,13 +61,16 @@ MARKS = [
     ("reset_wake", "vsock transport reset observed"),
     # A restore keeps the snapshot's daemon, or replaces one it cannot command.
     ("chronyd", ("chronyd kept across the restore", "chronyd restarted after restore")),
+    # It was replaced and the new one found no source.
+    ("chronyd_failed", "chronyd is not usable after restore"),
     ("journald", "journald restarted after restore"),
 ]
 STEPS = [
     ("resume", "epoch"), ("epoch", "handling"), ("handling", "tcp_begin"),
     ("tcp_begin", "tcp_done"), ("tcp_done", "clock"), ("clock", "published"),
     ("published", "phases_done"), ("phases_done", "ack"), ("ack", "ready"),
-    ("resume", "ready"), ("ready", "healthy"), ("ready", "chronyd"), ("ready", "journald"),
+    ("resume", "ready"), ("ready", "healthy"), ("ready", "chronyd"), ("ready", "chronyd_failed"),
+    ("ready", "journald"),
 ]
 STAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z")
 # When the guest logged a line fcvm received later (see the module docstring).

@@ -150,11 +150,13 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
-/// Whether process `pid` has ended by `deadline`. One that cannot be opened has.
+/// Whether process `pid` has ended by `deadline`. One that cannot be looked at, for want of a
+/// descriptor say, has not.
 fn ended_by(pid: u32, deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
-    let Ok(pidfd) = crate::exec_record::pidfd_open(pid as libc::pid_t) else {
-        return true;
+    let pidfd = match crate::exec_record::pidfd_open(pid as libc::pid_t) {
+        Ok(pidfd) => pidfd,
+        Err(error) => return error.raw_os_error() == Some(libc::ESRCH),
     };
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -218,6 +220,11 @@ mod tests {
         assert!(
             ended_by(child.id(), Instant::now()),
             "a reaped process has ended"
+        );
+        // The kernel opens no PID 0 and answers EINVAL. That says nothing about a process.
+        assert!(
+            !ended_by(0, Instant::now()),
+            "a process that could not be looked at was taken for one that has ended"
         );
     }
 
