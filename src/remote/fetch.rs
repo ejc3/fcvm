@@ -24,6 +24,7 @@ use super::http::{Connection, Object};
 use super::manifest::{packed_file, sha256, Chunk, Manifest, Run, MAX_MANIFEST, PIECE};
 use crate::storage::arrival::{table_of, PRESENT, WANTED};
 use crate::storage::memory_runs::MEMORY_RUNS_FILE;
+use crate::utils::without_queries;
 
 const FAILED: u32 = 2;
 /// Memory chunks that wait for a sender, in bytes: what arrives before the VM is there.
@@ -562,8 +563,15 @@ impl Fetch {
     pub fn begin(source: &Path, connections: usize, starts_vm: bool, dir: &Path) -> Result<Self> {
         let start = Instant::now();
         ensure!(connections > 0, "a fetch takes a connection");
-        let text =
-            std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+        // A URL given here by mistake is not repeated whole.
+        let text = std::fs::read(source).with_context(|| {
+            let given = source.to_string_lossy();
+            format!(
+                "--from takes a file that holds {{\"manifest\":URL,\"data\":URL}}, and {} cannot be \
+                 read as one",
+                without_queries(&given)
+            )
+        })?;
         // The parser's error could show a part of a URL.
         let source: Source = serde_json::from_slice(&text).map_err(|error| {
             anyhow::anyhow!(
@@ -987,6 +995,70 @@ mod tests {
         }
         drop(ready);
         fetch
+    }
+
+    /// A URL's query can be a signature that lets anybody read the object, and what fcvm says
+    /// ends up in logs. No error of `--from` has it, whichever way the URL came.
+    #[test]
+    fn no_error_of_a_fetch_shows_a_urls_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let said = |from: &Path| {
+            let error = Fetch::begin(from, 1, false, &work).err().expect("fetched");
+            let said = format!("{error:#}");
+            assert!(!said.contains("TOKEN"), "{said}");
+            said
+        };
+        // Given where the file's path belongs, with a scheme and without one.
+        for url in [
+            "http://store.example/manifest?sig=TOKEN",
+            "store.example/manifest?sig=TOKEN",
+            // A query need not be a name and a value.
+            "http://store.example/manifest?TOKEN",
+            // A query can hold quotes.
+            "http://store.example/manifest?name=O'Reilly&sig=TOKEN",
+            "http://store.example/manifest?token='TOKEN'",
+        ] {
+            let said = said(Path::new(url));
+            assert!(said.contains(r#"{"manifest":URL,"data":URL}"#), "{said}");
+        }
+        // In the file: not as JSON, with a scheme that is not fetched, behind a redirect, and on a
+        // port where nothing listens.
+        let file = dir.path().join("urls.json");
+        let urls = |url: &str| format!(r#"{{"manifest":"{url}","data":"{url}"}}"#);
+        let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = moved.local_addr().unwrap();
+        // The fetch connects for the data while it asks for the manifest, so each connection has
+        // its own thread: one that has not asked yet holds up no other.
+        std::thread::spawn(move || {
+            for stream in moved.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let answer = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://e/x?sig=TOKEN\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+                });
+            }
+        });
+        let (_held, nobody) = crate::test_ports::refused_address();
+        for (text, says) in [
+            ("http://store.example/a?sig=TOKEN".to_string(), "is not"),
+            (urls("s3://bucket/a?sig=TOKEN"), "https or http"),
+            (urls("/a?sig=TOKEN"), "not a URL"),
+            (
+                urls(&format!("http://{at}/a?sig=TOKEN")),
+                "follows no redirect",
+            ),
+            (
+                urls(&format!("http://{nobody}/a?sig=TOKEN")),
+                "connecting to",
+            ),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let said = said(&file);
+            assert!(said.contains(says), "{said}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     /// The next VM of a snapshot on this host checks the image disk that a fetch left here. It
