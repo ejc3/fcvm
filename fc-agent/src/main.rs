@@ -12,6 +12,7 @@ macro_rules! eprintln {
 
 mod agent;
 mod bootplan;
+mod chronyd;
 mod console;
 mod container;
 mod container_dns;

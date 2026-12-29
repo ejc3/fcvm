@@ -78,9 +78,17 @@ async fn udp_echo(bind: &str) -> Result<(u16, tokio::task::JoinHandle<()>)> {
 
 /// A TCP service on host 127.0.0.1 that answers any request with a fixed HTTP response.
 async fn tcp_answer(body: &'static str) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    tcp_answer_on("127.0.0.1:0", body).await
+}
+
+/// The same on the host address `bind`.
+async fn tcp_answer_on(
+    bind: &str,
+    body: &'static str,
+) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .context("binding a TCP service on 127.0.0.1")?;
+        .with_context(|| format!("binding a TCP service on {bind}"))?;
     let port = listener.local_addr()?.port();
     let task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -965,5 +973,232 @@ async fn test_tun_stack_publishes_tcp_and_udp_ports() -> Result<()> {
     .await;
     common::kill_process(pid).await;
     let _ = child.wait().await;
+    result
+}
+
+/// A command line that starts the program after it with `/proc/sys` mounted read-only, as a
+/// rootless container has it. The shell becomes fcvm, so the spawned PID is fcvm's. The
+/// mount takes root, or a user namespace, in which fcvm keeps its own user ID.
+fn with_read_only_proc_sys() -> Vec<&'static str> {
+    let mut command = vec!["unshare", "--mount"];
+    if !nix::unistd::geteuid().is_root() {
+        command.extend(["--user", "--map-current-user", "--keep-caps"]);
+    }
+    command.extend([
+        "sh",
+        "-c",
+        "mount --rbind /proc/sys /proc/sys && \
+         mount -o remount,bind,ro,nosuid,nodev,noexec /proc/sys && exec \"$@\"",
+        "sh",
+    ]);
+    command
+}
+
+/// The host services the guest of [`reaches_everything`] talks to.
+struct HostServices {
+    udp4: u16,
+    udp6: u16,
+    tcp4: u16,
+    tcp6: u16,
+}
+
+/// Every way through the TUN stack, from a VM run where `/proc/sys` is read-only: TCP, UDP
+/// and echo to the gateways in both families, a DNS lookup, a hop limit that runs out at the
+/// namespace, and the guest's published ports.
+async fn reaches_everything(
+    pid: u32,
+    host: &HostServices,
+    [http, http6, udp]: [u16; 3],
+) -> Result<()> {
+    anyhow::ensure!(
+        children_named(pid, "pasta").is_empty(),
+        "pasta ran for a tun VM"
+    );
+    let forwarding = in_namespace(pid, "cat /proc/sys/net/ipv6/conf/all/forwarding").await?;
+    anyhow::ensure!(
+        forwarding.trim() == "0",
+        "the namespace's kernel forwards IPv6, so this is not the case under test"
+    );
+    // With br_netfilter loaded on the host, the namespace's bridge keeps guest TCP from the
+    // rules, which fcvm cannot turn off here, so guest TCP uses the egress proxy.
+    if !std::path::Path::new("/proc/sys/net/bridge").exists() {
+        let chain = gateway_chain(pid).await?;
+        anyhow::ensure!(
+            chain == [ACCEPT_ALL, ACCEPT_ALL].join("\n"),
+            "the guest still redirects TCP: {chain:?}"
+        );
+    }
+    for (address, udp, url, body) in [
+        (
+            "10.0.2.2",
+            host.udp4,
+            format!("http://10.0.2.2:{}/", host.tcp4),
+            "four",
+        ),
+        (
+            "fd00::2",
+            host.udp6,
+            format!("http://[fd00::2]:{}/", host.tcp6),
+            "six",
+        ),
+    ] {
+        let said = common::exec_in_vm(
+            pid,
+            &[&format!(
+                "bash -c \"exec 3<>/dev/udp/{address}/{udp}; printf hello >&3; \
+                 timeout 5 head -c 11 <&3; echo\"; \
+                 ping -c 1 -W 5 {address} >/dev/null && echo PING-OK || echo PING-FAILED"
+            )],
+        )
+        .await?;
+        anyhow::ensure!(
+            said.split_whitespace().eq(["reply:hello", "PING-OK"]),
+            "UDP and ping to {address}: {said:?}"
+        );
+        let said = guest_curl(pid, &url).await?;
+        anyhow::ensure!(said == format!("{body} rc=0"), "{url}: {said:?}");
+    }
+    let lookup = common::exec_in_vm(pid, &["getent ahosts facebook.com; true"]).await?;
+    anyhow::ensure!(
+        lookup
+            .split_whitespace()
+            .next()
+            .is_some_and(|address| address.parse::<std::net::IpAddr>().is_ok()),
+        "facebook.com did not resolve: {lookup:?}"
+    );
+    // The guest of a host with no IPv6 has no route beyond its gateway.
+    let hop = common::exec_in_vm(
+        pid,
+        &["ip -6 route replace 2001:db8::1/128 via fd00::2 dev eth0; \
+           ping -c 1 -t 1 -W 5 2001:db8::1 2>&1; true"],
+    )
+    .await?;
+    anyhow::ensure!(
+        hop.contains("fd00::1") && hop.contains("Time exceeded"),
+        "a hop limit of 1: {hop:?}"
+    );
+
+    let loopback = common::get_loopback_ip(pid).await?;
+    for address in [format!("{loopback}:{http}"), format!("[::1]:{http6}")] {
+        let page = http_get(&address).await?;
+        anyhow::ensure!(
+            page.contains("200 OK") && page.contains("nginx"),
+            "the published port {address}: {page:?}"
+        );
+    }
+    let answer = udp_exchange(&format!("{loopback}:{udp}")).await?;
+    anyhow::ensure!(
+        answer.trim() == "pong",
+        "the published UDP port: {answer:?}"
+    );
+    Ok(())
+}
+
+/// The TUN stack carries everything where fcvm may not write `/proc/sys`, as in a rootless
+/// container: a VM restored from its pre-start snapshot, and a clone of that VM. Neither the
+/// namespace's IPv6 forwarding nor its proxy neighbours can be turned on there, so fcvm
+/// carries the guest's IPv6 over a packet socket (`src/network/packet6.rs`).
+///
+/// RED before the packet socket: the run ends with "setting net.ipv4.conf.all.forwarding to
+/// 1: Read-only file system (os error 30)".
+#[tokio::test]
+async fn test_tun_stack_works_where_proc_sys_is_read_only() -> Result<()> {
+    let (vm_name, clone_name, snapshot_name, _) = common::unique_names("tun-ro");
+    let (_held, ports) = common::test_ports::reserved_ports_in_a_row(6);
+    let port = |index: u16| ports.port() + index;
+    let (udp4, udp4_service) = udp_echo("127.0.0.1:0").await?;
+    let (udp6, udp6_service) = udp_echo("[::1]:0").await?;
+    let (tcp4, tcp4_service) = tcp_answer_on("127.0.0.1:0", "four").await?;
+    let (tcp6, tcp6_service) = tcp_answer_on("[::1]:0", "six").await?;
+    let host = HostServices {
+        udp4,
+        udp6,
+        tcp4,
+        tcp6,
+    };
+    let unique = format!("TUN_TEST_RUN={vm_name}");
+    let publish = |first: u16| {
+        [
+            format!("{}:80", port(first)),
+            format!("[::1]:{}:80", port(first + 1)),
+            format!("{}:5000/udp", port(first + 2)),
+        ]
+    };
+
+    let published = publish(0);
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--rootless-stack",
+        "tun",
+        "--env",
+        &unique,
+        "--health-check",
+        "http://localhost:80",
+    ];
+    for mapping in &published {
+        args.extend(["--publish", mapping]);
+    }
+    // The image's nginx listens on IPv4 only.
+    let guest = format!(
+        "sed -i 's/listen  *80;/& listen [::]:80;/' /etc/nginx/conf.d/default.conf; \
+         {PUBLISH_GUEST}"
+    );
+    args.extend([common::TEST_IMAGE, "sh", "-c", &guest]);
+    let (mut child, pid, _log) =
+        common::spawn_fcvm_under_with_env_and_log_path(&with_read_only_proc_sys(), &args, &[])
+            .await
+            .context("spawn fcvm")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("VM never became healthy")?;
+        reaches_everything(pid, &host, [port(0), port(1), port(2)]).await?;
+        common::create_snapshot_by_pid(pid, &snapshot_name).await?;
+        reaches_everything(pid, &host, [port(0), port(1), port(2)])
+            .await
+            .context("after the snapshot")
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    result?;
+
+    let published = publish(3);
+    let mut args = vec![
+        "snapshot",
+        "run",
+        "--snapshot",
+        &snapshot_name,
+        "--name",
+        &clone_name,
+        "--rootless-stack",
+        "tun",
+    ];
+    for mapping in &published {
+        args.extend(["--publish", mapping]);
+    }
+    let (mut child, pid, _log) =
+        common::spawn_fcvm_under_with_env_and_log_path(&with_read_only_proc_sys(), &args, &[])
+            .await
+            .context("spawn the clone")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("the clone never became healthy")?;
+        reaches_everything(pid, &host, [port(3), port(4), port(5)])
+            .await
+            .context("in the clone")
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    for service in [udp4_service, udp6_service, tcp4_service, tcp6_service] {
+        service.abort();
+    }
     result
 }

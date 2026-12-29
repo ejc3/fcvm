@@ -440,9 +440,9 @@ pub async fn handle_clone_restore(
     .unwrap_or(0);
     eprintln!("[fc-agent] restore: dropped the cached attributes of {expired} mapped files");
 
-    // The chronyd inherited from the snapshot must be gone before the clock step
-    // below, which it would not notice (`agent::retire_chronyd_for_restore`).
-    // Started now so the kill overlaps the network phases; awaited at the step.
+    // The chronyd inherited from the snapshot must have dropped its correction, or be
+    // gone, before the clock step below, which it would not notice
+    // (`agent::retire_chronyd_for_restore`). Started now so that overlaps the network phases; awaited at the step.
     let chronyd_retired = tokio::spawn(crate::agent::retire_chronyd_for_restore());
 
     // GPUs the host attached before resuming: rescan, load the driver and
@@ -674,7 +674,11 @@ pub async fn handle_clone_restore(
         );
         crate::bootplan::set_system_clock(host_time, restore_started.elapsed());
     }
-    // A fresh chronyd is due from here and starts after the publication: see
+    let mut chronyd_retired = chronyd_retired;
+    if let Ok(retired) = &mut chronyd_retired {
+        retired.clock_stepped().await;
+    }
+    // A chronyd that measures is due from here and starts after the publication: see
     // `FreshChronyd`.
     let fresh_chronyd = FreshChronyd::after_the_clock_step(chronyd_retired, restore_epoch);
     phases.clock_ms = elapsed_ms(clock_started);
@@ -919,8 +923,8 @@ pub async fn handle_clone_restore(
     Ok(phases)
 }
 
-/// The fresh chronyd a restore owes once its clock is stepped, held until
-/// publication. Every measurement the daemon takes is against the stepped
+/// The measuring chronyd a restore owes once its clock is stepped, held until
+/// publication: the snapshot's with its measurements dropped, or a new one. Every measurement the daemon takes is against the stepped
 /// clock, and its convergence is not part of the readiness contract (the clock
 /// is already stepped), so neither the hook nor the publication waits for it.
 /// Started at the clock step, as it was, it ran beside the restore hook, and a
@@ -956,7 +960,7 @@ impl FreshChronyd {
         match self.retired.take() {
             None => {}
             Some(Ok(retired)) => {
-                spawn_restore_side_job(crate::agent::restart_chronyd_after_restore(
+                spawn_restore_side_job(crate::agent::resume_chronyd_after_restore(
                     retired,
                     std::mem::take(&mut self.epoch),
                 ))
@@ -1731,23 +1735,26 @@ mod tests {
         }
     }
 
-    /// The clone's chronyd is replaced around the clock step: the snapshot's
-    /// daemon is killed (and awaited) before the step and a fresh one starts
-    /// after it, and nothing asks the snapshot's daemon for its leftover
+    /// The clone's chronyd is reset or replaced around the clock step: the snapshot's
+    /// daemon has dropped its correction or is dead (and that is awaited) before the step,
+    /// is told of the step right after it, and measures or is replaced later. Nothing asks the snapshot's daemon for its leftover
     /// correction (`chronyc makestep`), which is what stepped a clone 2.19 s off
     /// the host after the restore had set it right.
     #[test]
-    fn the_snapshots_chronyd_is_gone_before_the_clock_step_and_a_fresh_one_starts_after() {
+    fn the_snapshots_chronyd_is_retired_before_the_clock_step_and_told_after() {
         let body = handle_clone_restore_source();
         let retire = body
             .find("tokio::spawn(crate::agent::retire_chronyd_for_restore())")
-            .expect("the restore no longer kills the snapshot's chronyd");
+            .expect("the restore no longer retires the snapshot's chronyd");
         let retired = body
             .find("let chronyd_retired = chronyd_retired.await;")
-            .expect("the restore no longer waits for the snapshot's chronyd to be gone");
+            .expect("the restore no longer waits for the snapshot's chronyd to be retired");
         let clock = body
             .find("crate::bootplan::sync_clock_from_host()")
             .expect("the restore path no longer steps the clock");
+        let told = body
+            .find("retired.clock_stepped().await;")
+            .expect("the restore no longer tells a kept chronyd that the clock moved");
         // The fresh chronyd is one of the side jobs, which take the retired daemon
         // and the restore's epoch after the step and start it.
         let restart = body
@@ -1755,12 +1762,12 @@ mod tests {
             .expect("the restore no longer starts a fresh chronyd that names its restore");
         assert!(
             include_str!("restore.rs")
-                .contains("crate::agent::restart_chronyd_after_restore(retired, "),
+                .contains("crate::agent::resume_chronyd_after_restore(retired, "),
             "the held chronyd is never started"
         );
         assert!(
-            retire < retired && retired < clock && clock < restart,
-            "retire={retire} retired={retired} clock={clock} restart={restart}"
+            retire < retired && retired < clock && clock < told && told < restart,
+            "retire={retire} retired={retired} clock={clock} told={told} restart={restart}"
         );
         assert!(
             !body.contains("\"makestep\""),
@@ -1796,7 +1803,7 @@ mod tests {
             "the restore restarts journald, which rotates the clone's journal (#2210)"
         );
         assert!(
-            !body.contains("restart_chronyd_after_restore("),
+            !body.contains("resume_chronyd_after_restore("),
             "the restore starts the chronyd itself, apart from `fresh_chronyd.start()`"
         );
         assert!(
