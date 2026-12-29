@@ -4837,6 +4837,7 @@ async fn cmd_snapshot_run_inner(
     vm_state.config.image_mode = snapshot_config.metadata.image_mode.clone();
     vm_state.config.image_disk_path = snapshot_config.metadata.image_disk_path.clone();
     vm_state.config.image_disk_identity = snapshot_config.metadata.image_disk_identity.clone();
+    vm_state.config.image_disk_pmem = snapshot_config.metadata.image_disk_pmem;
     // Refuse to restore against a REBUILT image disk before any side effects:
     // the snapshot's provisioned container references layer link IDs from one
     // specific build (see SnapshotMetadata::image_disk_identity). The error is
@@ -7736,6 +7737,7 @@ async fn build_clone_reboot_plan(
         // The captured store references THIS build's layer link IDs; attach
         // verifies it is still the same file.
         image_disk_identity: meta.image_disk_identity.clone(),
+        image_disk_pmem: meta.image_disk_pmem,
         vsock_socket_path: vsock_socket_path.to_path_buf(),
         bootplan_over_vsock,
     };
@@ -10316,6 +10318,7 @@ mod tests {
             image_mode: Some("overlay".to_string()),
             image_disk_path: Some(std::path::PathBuf::from("/cache/img.storage-v2.img")),
             image_disk_identity: None,
+            image_disk_pmem: false,
             hypervisor: Default::default(),
             firecracker_bin: None,
             firecracker_version: None,

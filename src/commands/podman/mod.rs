@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 mod image;
+mod image_delivery;
 mod listeners;
 pub use listeners::ContainerLogWriter;
 pub(crate) use listeners::{CONTAINER_LOG, CONTAINER_LOG_ROTATED, OUTPUT_DRAIN_BOUND};
@@ -2186,6 +2187,27 @@ async fn prepare_vm_for_lifecycle(
         })
         .transpose()?;
 
+    // virtio-pmem or a drive: different guest devices, so this is in the snapshot key.
+    let image_disk_pmem = match image_disk_path.as_deref() {
+        Some(disk) => {
+            let facts = image_delivery::ImageDiskFacts::of(
+                disk,
+                matches!(args.hypervisor, crate::cli::args::Hypervisor::Firecracker),
+                resolve_image_mode(&args) == crate::firecracker::ImageMode::Overlay,
+                args.kernel.is_none()
+                    && crate::setup::profile_kernel_is_fcvms(kernel_profile_name)?,
+                runtime_config.gpu_driver_image.is_some(),
+            )?;
+            let reason = image_delivery::drive_reason(&facts);
+            match reason {
+                Some(reason) => info!(%reason, "the image disk is a virtio-blk drive"),
+                None => info!("the image disk is a virtio-pmem device"),
+            }
+            reason.is_none()
+        }
+        None => false,
+    };
+
     // Copy each image into the pmem store, or find its generation there, once. This comes
     // after the arguments are checked and the kernel, rootfs, initrd and container image
     // are found, so a run refused by any of those copies nothing. The snapshot key and the
@@ -2310,7 +2332,8 @@ async fn prepare_vm_for_lifecycle(
             vm_config::effective_extra_boot_args(&runtime_config, &args),
             boot_inputs.clone(),
             &volume_mappings,
-        );
+        )
+        .with_pmem_image_disk(image_disk_pmem);
         let key = config.snapshot_key();
         // The startup snapshot's name also holds what decides when the run is Healthy
         // (the health-check URL); the pre-start key does not (#953).
@@ -2614,6 +2637,7 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.kernel_profile = args.kernel_profile.clone();
     vm_state.config.image_disk_path = image_disk_path.clone();
     vm_state.config.image_disk_identity = image_disk_identity.clone();
+    vm_state.config.image_disk_pmem = image_disk_pmem;
     vm_state.config.image_mode = image_disk_path
         .as_ref()
         .map(|_| resolve_image_mode(&args).to_string());
@@ -3067,6 +3091,7 @@ async fn prepare_vm_for_lifecycle(
             volume_mappings: &volume_mappings,
             vsock_socket_path: &vsock_socket_path,
             image_disk_path: image_disk_path.as_deref(),
+            image_disk_pmem,
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,

@@ -576,7 +576,8 @@ fn ensure_goes_with(config: &SnapshotConfig, base: &SnapshotConfig) -> Result<()
         (
             "the image disk",
             is.image_disk_path == was.image_disk_path
-                && is.image_disk_identity == was.image_disk_identity,
+                && is.image_disk_identity == was.image_disk_identity
+                && is.image_disk_pmem == was.image_disk_pmem,
         ),
         ("the disks", disks(is) == disks(was)),
     ] {
