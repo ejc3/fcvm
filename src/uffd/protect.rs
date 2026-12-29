@@ -79,6 +79,45 @@ pub(crate) unsafe fn copy_protected(
     ))
 }
 
+/// `_IOWR(0xAA, 0x08, struct uffdio_poison)`, the struct being 32 bytes.
+const UFFDIO_POISON: libc::c_ulong = 0xc020_aa08;
+const UFFDIO_POISON_MODE_DONTWAKE: u64 = 1 << 0;
+
+#[repr(C)]
+struct UffdioPoison {
+    start: u64,
+    len: u64,
+    mode: u64,
+    updated: i64,
+}
+
+/// Puts a poison marker where the `len` bytes at `start` have no page, and wakes nobody. An
+/// access to them then fails instead of faulting to the userfaultfd. Refused with `EEXIST`
+/// where there is a page, or a marker. It allocates no page. A failure is reported as in
+/// [`copy_protected`].
+pub(crate) fn poison_without_waking(
+    uffd: &impl AsRawFd,
+    start: usize,
+    len: usize,
+) -> userfaultfd::Result<()> {
+    let mut poison = UffdioPoison {
+        start: start as u64,
+        len: len as u64,
+        mode: UFFDIO_POISON_MODE_DONTWAKE,
+        updated: 0,
+    };
+    // SAFETY: `poison` outlives the call, which reads and writes nothing else of this process.
+    if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_POISON as _, &mut poison) } == 0 {
+        return Ok(());
+    }
+    let errno = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
+    Err(userfaultfd::Error::PartiallyCopied(
+        (-(errno as isize)) as usize,
+    ))
+}
+
 /// Clears the write-protection of `len` bytes at `start` and wakes the threads waiting on
 /// them.
 pub(crate) fn clear_protection(uffd: &Uffd, start: usize, len: usize) -> userfaultfd::Result<()> {
