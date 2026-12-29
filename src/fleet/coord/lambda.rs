@@ -845,7 +845,7 @@ impl Ec2Driver for LambdaDriver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::fleet::tunnel::{Dialer, Identity, Local, Stream};
     use tokio::sync::watch;
@@ -1201,7 +1201,8 @@ mod tests {
     }
 
     /// A handle whose actor only answers, for the reconciler's reports.
-    fn quiet_handle() -> super::super::Handle {
+    /// A handle whose commands are taken and answered with nothing.
+    pub(in crate::fleet::coord) fn quiet_handle() -> super::super::Handle {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<super::super::Cmd>(4096);
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
