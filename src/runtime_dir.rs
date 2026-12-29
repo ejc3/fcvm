@@ -1285,6 +1285,9 @@ pub fn bind(
 /// where each write joins a btrfs transaction and waits out the commits other starts force,
 /// and `sudo fcvm setup --runtime-dir` puts them on tmpfs from the next boot (or at once, when
 /// no VM of the store is running).
+///
+/// That command can be one whose output nobody reads, so a server says it again at each start
+/// ([`slow_starts`]).
 fn store_fallback_warning(data_dir: &Path, owner: u32) -> String {
     format!(
         "starts from {} are on the slow path until the next boot: their VM states, sockets and \
@@ -1292,6 +1295,15 @@ fn store_fallback_warning(data_dir: &Path, owner: u32) -> String {
          setup --runtime-dir` makes that directory and has it made at every boot",
         data_dir.display()
     )
+}
+
+/// The warning for a process whose starts from `data_dir` keep their states in `runtime`, when
+/// that is on the store. A data directory whose owner cannot be read gives none.
+pub fn slow_starts(data_dir: &Path, runtime: &RuntimeDir) -> Option<String> {
+    let owner = (runtime.place == Place::Store)
+        .then(|| store_owner(data_dir).ok())
+        .flatten()?;
+    Some(store_fallback_warning(data_dir, owner.0))
 }
 
 /// What `sudo fcvm setup` does for the owner of `data_dir`, so that the owner's VM states

@@ -477,9 +477,6 @@ pub(crate) const UDP_GATE_SET: &str = "peers";
 /// How long a peer stays in the set after the guest last sent to it. The
 /// kernel counts it in the guest's run time.
 const UDP_GATE_PEER_TIMEOUT_MS: u64 = 120_000;
-/// The most peers the set holds. A reply from a peer that did not fit is
-/// refused, as every datagram from outside is.
-const UDP_GATE_PEER_LIMIT: u32 = 8192;
 
 /// `NLM_F_APPEND`: a new rule goes after the last one.
 const NLM_F_APPEND: u16 = 0x800;
@@ -495,10 +492,8 @@ const NFTA_SET_NAME: u16 = 2;
 const NFTA_SET_FLAGS: u16 = 3;
 const NFTA_SET_KEY_TYPE: u16 = 4;
 const NFTA_SET_KEY_LEN: u16 = 5;
-const NFTA_SET_DESC: u16 = 9;
 const NFTA_SET_ID: u16 = 10;
 const NFTA_SET_TIMEOUT: u16 = 11;
-const NFTA_SET_DESC_SIZE: u16 = 1;
 /// `NFT_SET_TIMEOUT | NFT_SET_EVAL`: elements expire, and rules add them.
 const NFT_SET_TIMEOUT_AND_EVAL: u32 = 0x10 | 0x20;
 const NF_INET_LOCAL_IN: u32 = 1;
@@ -847,9 +842,12 @@ fn udp_gate_install_messages(family: Family) -> Vec<u8> {
     append_u32(&mut attrs, NFTA_SET_KEY_TYPE, udp_key_type(family));
     append_u32(&mut attrs, NFTA_SET_KEY_LEN, udp_key_length(family));
     append_u32(&mut attrs, NFTA_SET_ID, 1);
-    nested(&mut attrs, NFTA_SET_DESC, |desc| {
-        append_u32(desc, NFTA_SET_DESC_SIZE, UDP_GATE_PEER_LIMIT)
-    });
+    // No size (NFTA_SET_DESC). nf_tables allocates the hash table for the size a set names
+    // when it makes the set, and every clone wrote those pages: 0.5 MiB over both families
+    // for the 8192 peers this one named. Without a size the table starts at a few buckets
+    // and grows, and a set that rules add to holds at most 65535 elements
+    // (`nft_dynset_init`). A reply from a peer that did not fit is refused, as every
+    // datagram from outside is.
     append_attribute(
         &mut attrs,
         NFTA_SET_TIMEOUT,
@@ -1393,7 +1391,13 @@ pub(crate) mod model {
                     return Err(libc::EINVAL);
                 }
                 table.set = true;
-                Ok(format!("{label} add set {UDP_GATE_SET}"))
+                // The kernel allocates the hash table for the size a set names, NFTA_SET_DESC.
+                let sized = if attribute(list, 9).is_some() {
+                    " with room allocated for its size"
+                } else {
+                    ""
+                };
+                Ok(format!("{label} add set {UDP_GATE_SET}{sized}"))
             }
             NFT_MSG_NEWCHAIN => {
                 let table = table.as_mut().ok_or(libc::ENOENT)?;

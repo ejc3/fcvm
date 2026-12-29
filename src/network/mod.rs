@@ -5,6 +5,7 @@ pub mod host_access;
 pub mod names;
 pub mod namespace;
 pub mod netns_agent;
+pub mod packet6;
 pub mod pasta;
 pub mod pesto;
 pub mod portmap;
@@ -32,6 +33,15 @@ pub use types::*;
 
 use anyhow::{Context, Result};
 use std::net::IpAddr;
+
+/// Whether a write under `/proc/sys` failed because this process may not make it: the mount
+/// is read-only, as a container's is, or the file is not this user's to write.
+fn sysctl_refused(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EROFS | libc::EACCES | libc::EPERM)
+    )
+}
 
 /// Where the host network locks live. Under /run, like the routed address leases
 /// (`routed::ADDRESS_LEASE_DIR`), so the scope matches the routing table, veth addresses

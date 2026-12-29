@@ -201,6 +201,17 @@ pub struct CreateSnapshotParams<'a> {
     pub volume_tables: &'a [crate::volume::TableSource],
 }
 
+impl BalloonRequirement {
+    /// The guest the snapshot is taken of: a startup snapshot, the one kind that is good for
+    /// one target only, is taken of a VM that is healthy for the first time.
+    fn source(self) -> crate::commands::common::SourceGuest {
+        match self {
+            BalloonRequirement::Any => crate::commands::common::SourceGuest::InUse,
+            BalloonRequirement::StartedAt(_) => crate::commands::common::SourceGuest::JustStarted,
+        }
+    }
+}
+
 impl CreateSnapshotParams<'_> {
     /// The parameters `podman run` uses for its content-addressed cache entries: the name
     /// is the key, the entry is prunable cache, and another process winning the race is
@@ -476,6 +487,7 @@ pub async fn create_podman_snapshot(
                 false,
                 &_vm_lock,
                 None,
+                balloon.source(),
             )
             .await?
         }
@@ -490,6 +502,7 @@ pub async fn create_podman_snapshot(
                 disk_path,
                 crate::commands::common::ChSnapshotGuest::FcAgent {
                     vsock_socket_path: &vsock_socket_path,
+                    source: balloon.source(),
                 },
                 Some(&extra_files),
                 // As before: a Cloud Hypervisor source resumes even for a prepare.
