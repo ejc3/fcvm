@@ -2057,6 +2057,7 @@ mod tests {
             create_timeout: Duration::from_secs(1),
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
+            write_sets: None,
         });
         let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
         let response = create_sandbox(State(state), Json(request)).await;
