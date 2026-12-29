@@ -625,7 +625,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --cpu <N> --mem <MB>    vCPUs (default 2) and MiB (default 1024; 2048 with --kernel-profile nested)
 --health-check <URL>    Plain http:// URL that decides healthy; also takes a startup snapshot
 --startup-snapshot      Snapshot the running container at its first Healthy (off by default)
---ready-exec            Keep a crun exec waiting in the container for the next exec (off by default)
+--ready-exec            Keep two crun execs waiting in the container for the next commands (off by default)
 --no-snapshot           Disable automatic snapshot creation
 --hypervisor <VMM>      firecracker (default) or cloud-hypervisor
 --kernel-profile <P>    A kernel profile from rootfs-config.toml, such as nested, btrfs, gpu or phone
