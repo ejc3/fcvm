@@ -76,7 +76,7 @@ pub struct FirecrackerConfig {
     /// Affects container capabilities and MMDS plan.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub privileged: bool,
-    /// Whether fc-agent keeps a ready exec session (`--ready-exec`). In the key because
+    /// Whether fc-agent keeps ready exec sessions (`--ready-exec`). In the key because
     /// fc-agent reads it from the Plan at boot and the waiting process is in the
     /// snapshot, so a restore cannot add or remove it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

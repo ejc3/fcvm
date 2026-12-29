@@ -1092,7 +1092,7 @@ async fn exec_matches_podman_exec(ready: bool) -> Result<()> {
         let mut offered = 0usize;
         let mut offer = |flags: &[&str]| -> Result<()> {
             if ready && ready_session_takes(flags) {
-                common::wait_for_ready_session(&log)?;
+                common::wait_for_ready_sessions(&log)?;
                 offered += 1;
             }
             Ok(())

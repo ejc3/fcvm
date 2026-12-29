@@ -2343,7 +2343,9 @@ impl StartNotify {
                     .await
                     .is_err()
                 {
-                    eprintln!("[fc-agent] ready session: not started yet; reporting the start");
+                    eprintln!(
+                        "[fc-agent] ready sessions: not all started yet; reporting the start"
+                    );
                 }
             }
             if let Some(record) = record {
@@ -2373,7 +2375,7 @@ impl StartNotify {
     }
 }
 
-/// How long the report of the container's start waits for its first ready session.
+/// How long the report of the container's start waits for its ready sessions.
 const READY_SESSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Tell the host the container is running, off the runtime's worker threads: the send

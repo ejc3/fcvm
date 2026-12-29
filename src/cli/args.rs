@@ -2049,9 +2049,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub privileged: bool,
 
-    /// Keep a `crun exec` waiting in the container for the next command, so that a plain
+    /// Keep two `crun exec` waiting in the container for the next commands, so that a plain
     /// `fcvm exec` in it does not pay for starting one. For a root container. The waiting
-    /// process is in the container, and in the VM's snapshots. `fcvm serve` passes it.
+    /// processes are in the container, and in the VM's snapshots. `fcvm serve` passes it.
     #[arg(long, env = "FCVM_READY_EXEC")]
     pub ready_exec: bool,
 

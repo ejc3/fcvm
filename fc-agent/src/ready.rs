@@ -5,15 +5,16 @@
 //! own exec process, so it is what any exec of the container is. It waits for one command
 //! and execs it, with crun as its parent, whose exit status is then the command's.
 //!
-//! One session waits at a time. It is started when the container runs and again after it
-//! is taken. A command that finds none waiting runs as it does without the mode. It is
-//! also in every snapshot of the VM, so a clone's first command finds it.
+//! [`KEEP`] sessions wait. They are started when the container runs, and another each time
+//! one is taken. A command that finds none waiting runs as it does without the mode. They
+//! are also in every snapshot of the VM, so a clone's first commands find them.
 //!
 //! A command is sent to a session at most once. It runs some other way afterwards only
 //! when the session says that nothing of it has run.
 //!
 //! An agent that dies closes the session's socket, and the helper ends at the end of file.
 
+use std::collections::VecDeque;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,11 @@ const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fcvm-ready"));
 
 /// How long crun is given to start a session before it is given up.
 const PARK_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many sessions wait. Two, because a session takes longer to start than a short
+/// command to run: with one, the second of two commands back to back found none. A clone
+/// shares the memory of the ones in its snapshot, so the second costs it next to none.
+const KEEP: usize = 2;
 
 /// Starts `crun exec`: $1 is crun's log, $2 its state root, $3 the process file and $4 the
 /// container. The shell is given the helper's socket as stdin and the helper's binary as
@@ -71,17 +77,24 @@ fn readable(fd: RawFd) -> bool {
     unsafe { libc::poll(&mut poll, 1, 0) != 0 }
 }
 
-enum Slot {
-    Empty,
-    Preparing,
-    Waiting(Box<Parked>),
+/// The sessions of this VM's container.
+struct Sessions {
+    /// Those that wait for a command, the oldest first.
+    waiting: VecDeque<Parked>,
+    /// Whether a call of [`prepare`] is starting more.
+    starting: bool,
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static SLOT: Mutex<Slot> = Mutex::new(Slot::Empty);
+static SESSIONS: Mutex<Sessions> = Mutex::new(Sessions {
+    waiting: VecDeque::new(),
+    starting: false,
+});
 
-fn slot() -> std::sync::MutexGuard<'static, Slot> {
-    SLOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
+    SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Turn the mode on for this boot.
@@ -93,27 +106,34 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 
-/// Start a session, unless one waits or is being started. Returns when it waits or could
-/// not be started.
+/// Start sessions, one after another, until [`KEEP`] wait. Returns when they do, or when
+/// one could not be started; at once when a call before this one is still at it.
 pub async fn prepare() {
     {
-        let mut slot = slot();
-        if !enabled() || !matches!(*slot, Slot::Empty) {
+        let mut held = sessions();
+        if !enabled() || held.starting || held.waiting.len() >= KEEP {
             return;
         }
-        *slot = Slot::Preparing;
+        held.starting = true;
     }
-    let parked = park().await;
-    *slot() = match parked {
-        Ok(parked) => {
-            eprintln!("[fc-agent] ready session: waiting for a command");
-            Slot::Waiting(Box::new(parked))
+    loop {
+        let parked = park().await;
+        let mut held = sessions();
+        match parked {
+            Ok(parked) => {
+                crate::console::line_for_host(format_args!(
+                    "[fc-agent] ready session: waiting for a command"
+                ));
+                held.waiting.push_back(parked);
+                if held.waiting.len() < KEEP {
+                    continue;
+                }
+            }
+            Err(e) => eprintln!("[fc-agent] ready session: could not start one: {e:#}"),
         }
-        Err(e) => {
-            eprintln!("[fc-agent] ready session: could not start one: {e:#}");
-            Slot::Empty
-        }
-    };
+        held.starting = false;
+        return;
+    }
 }
 
 pub fn prepare_in_background() {
@@ -190,7 +210,7 @@ async fn park_in(
     })
 }
 
-/// What became of a command offered to the waiting session.
+/// What became of a command offered to a waiting session.
 pub enum Claim {
     /// The session runs it.
     Started(Box<crate::tty::Spawned>),
@@ -200,7 +220,7 @@ pub enum Claim {
     Lost(String),
 }
 
-/// Offer `request`, a plain container command, to the waiting session. `id` is the
+/// Offer `request`, a plain container command, to a waiting session. `id` is the
 /// container the command goes to, if crun may run it at all, and `env` what its
 /// environment gets on top of the container's. Never waits for a session to be started.
 pub async fn claim(request: &ExecRequest, id: Option<&str>, env: &[String]) -> Claim {
@@ -215,17 +235,19 @@ pub async fn claim(request: &ExecRequest, id: Option<&str>, env: &[String]) -> C
     let claim = match started {
         Ok(Start::Running { stdin, outputs }) => match spawned(parked.child, stdin, outputs) {
             Ok(spawned) => {
-                eprintln!("[fc-agent] exec: the ready session runs the command");
+                crate::console::line_for_host(format_args!(
+                    "[fc-agent] exec: the ready session runs the command"
+                ));
                 Claim::Started(Box::new(spawned))
             }
             Err(e) => Claim::Lost(format!("its output could not be read: {e}")),
         },
         Ok(Start::Refused { step, errno }) => {
-            eprintln!(
+            crate::console::line_for_host(format_args!(
                 "[fc-agent] exec: the ready session could not start the command (step {step}, \
                  {}); running it as usual",
                 std::io::Error::from_raw_os_error(errno)
-            );
+            ));
             let _ = parked.child.wait().await;
             Claim::AsUsual
         }
@@ -245,49 +267,37 @@ pub async fn claim(request: &ExecRequest, id: Option<&str>, env: &[String]) -> C
     claim
 }
 
-/// The waiting session, when there is one that can take `request`. Starts the next one when
-/// there is none, or the one there was is of no use.
-fn take(request: &ExecRequest, id: Option<&str>) -> Option<Box<Parked>> {
+/// The oldest waiting session that can take `request`, when there is one. Starts more when
+/// there is none.
+fn take(request: &ExecRequest, id: Option<&str>) -> Option<Parked> {
     // Without an id crun may not run the command in the container now, and crun refuses a
-    // relative directory; the usual path does what is right. The session keeps waiting.
+    // relative directory; the usual path does what is right. The sessions keep waiting.
     let relative = |dir: &String| !dir.starts_with('/');
     if request.workdir.as_ref().is_some_and(relative) {
         return None;
     }
     let id = id?;
-    let mut held = slot();
-    let waiting = match std::mem::replace(&mut *held, Slot::Empty) {
-        Slot::Waiting(parked) => Some(parked),
-        other => {
-            *held = other;
-            None
+    let mut why = "none is waiting";
+    {
+        let mut held = sessions();
+        while let Some(mut parked) = held.waiting.pop_front() {
+            if parked.id != id {
+                why = "it is in another container";
+            } else if !parked.alive() {
+                why = "the one that waited has ended";
+            } else {
+                return Some(parked);
+            }
         }
-    };
-    let starting = matches!(*held, Slot::Preparing);
-    drop(held);
-    let mut why = if starting {
-        "one is being started"
-    } else {
-        "none is waiting"
-    };
-    let usable = waiting.and_then(|mut parked| {
-        if id != parked.id {
-            why = "it is in another container";
-            return None;
-        }
-        if !parked.alive() {
-            why = "the one that waited has ended";
-            return None;
-        }
-        Some(parked)
-    });
-    if usable.is_none() {
-        eprintln!("[fc-agent] exec: no ready session ({why}); running it as usual");
-        if !starting {
-            prepare_in_background();
+        if held.starting {
+            why = "one is being started";
         }
     }
-    usable
+    crate::console::line_for_host(format_args!(
+        "[fc-agent] exec: no ready session ({why}); running it as usual"
+    ));
+    prepare_in_background();
+    None
 }
 
 /// How the helper answered a command.
@@ -345,7 +355,9 @@ async fn start(
     if let Err(e) = sent {
         return Ok(Start::Unsent(e));
     }
-    eprintln!("[fc-agent] exec: sent a command to the ready session");
+    crate::console::line_for_host(format_args!(
+        "[fc-agent] exec: sent a command to the ready session"
+    ));
     // The command's ends are the helper's now.
     let stdin = stdin.map(|(_, ours)| ours);
     drop((stdout_theirs, stderr_theirs, status_theirs));
@@ -735,42 +747,49 @@ mod tests {
             in_container: true,
             ..Default::default()
         };
-        *slot() = Slot::Preparing;
+        sessions().starting = true;
         assert!(take(&request, Some("a")).is_none());
-        assert!(matches!(*slot(), Slot::Preparing));
+        sessions().starting = false;
 
-        let parked = |(child, socket)| {
-            Slot::Waiting(Box::new(Parked {
-                child,
-                socket,
-                id: "a".to_string(),
-                cwd: "/".to_string(),
-                user: me(),
-            }))
+        let parked = |(child, socket), cwd: &str| Parked {
+            child,
+            socket,
+            id: "a".to_string(),
+            cwd: cwd.to_string(),
+            user: me(),
         };
-        *slot() = parked(waiting().await);
-        assert!(take(&request, Some("a")).is_some());
-        assert!(matches!(*slot(), Slot::Empty));
-        // Another container.
-        *slot() = parked(waiting().await);
+        let wait = |parked: Parked| sessions().waiting.push_back(parked);
+        let waiting_now = || sessions().waiting.len();
+        // Two commands back to back each take one, the oldest first.
+        wait(parked(waiting().await, "/first"));
+        wait(parked(waiting().await, "/second"));
+        assert_eq!(take(&request, Some("a")).unwrap().cwd, "/first");
+        assert_eq!(take(&request, Some("a")).unwrap().cwd, "/second");
+        assert!(take(&request, Some("a")).is_none());
+        // Those of another container are given up.
+        wait(parked(waiting().await, "/"));
+        wait(parked(waiting().await, "/"));
         assert!(take(&request, Some("b")).is_none());
-        assert!(!matches!(*slot(), Slot::Waiting(_)));
+        assert_eq!(waiting_now(), 0);
+        // One whose helper is dead is passed over.
         let (mut child, socket) = waiting().await;
         child.start_kill().unwrap();
         child.wait().await.unwrap();
-        *slot() = parked((child, socket));
-        assert!(take(&request, Some("a")).is_none(), "the helper is dead");
+        wait(parked((child, socket), "/dead"));
+        wait(parked(waiting().await, "/alive"));
+        assert_eq!(take(&request, Some("a")).unwrap().cwd, "/alive");
+        assert_eq!(waiting_now(), 0);
         // A relative directory is the usual path's to refuse, and keeps the session.
-        *slot() = parked(waiting().await);
+        wait(parked(waiting().await, "/"));
         let relative = ExecRequest {
             workdir: Some("tmp".to_string()),
             ..request.clone()
         };
         assert!(take(&relative, Some("a")).is_none());
-        assert!(matches!(*slot(), Slot::Waiting(_)));
+        assert_eq!(waiting_now(), 1);
         // No container crun may use now.
         assert!(take(&request, None).is_none());
-        assert!(matches!(*slot(), Slot::Waiting(_)));
+        assert_eq!(waiting_now(), 1);
     }
 
     #[test]
