@@ -53,7 +53,10 @@ function start(argv, extra = {}) {
   const proc = spawn('/bin/sh', ['-c', 'echo $$ > "$0/cgroup.procs"; exec "$@"', cg, ...argv], { stdio: ['ignore', log, log], env: { ...env, ...extra } }); fs.closeSync(log);
   return { proc, cg, t0, exit: once(proc, 'exit') };
 }
-const cpu = (c) => +/usage_usec (\d+)/.exec(fs.readFileSync(c.cg + '/cpu.stat', 'utf8'))[1] / 1000;
+// With a session bus Chromium has systemd move it to a scope of its own, out of the reach of everything measured here.
+const NOBUS = { DBUS_SESSION_BUS_ADDRESS: 'disabled:' };
+function inside(c) { const at = fs.readFileSync(`/proc/${c.proc.pid}/cgroup`, 'utf8').trim(); if (!c.cg.endsWith(at.slice(3))) throw Error('the browser left its cgroup for ' + at); }
+const cpu = (c) => (inside(c), +/usage_usec (\d+)/.exec(fs.readFileSync(c.cg + '/cpu.stat', 'utf8'))[1] / 1000);
 async function end(c, signal = 'SIGTERM') {
   try { c.ws?.close(); } catch { /* closed */ }
   c.proc.kill(signal); await c.exit;
@@ -63,9 +66,9 @@ async function end(c, signal = 'SIGTERM') {
 }
 function hostBrowser(a) {
   const pt = ports();
-  if (a.kind === 'blood') return Object.assign(start([cfg.blood, 'serve', '--cdp', '--port', String(pt)]), { pt });
+  if (a.kind === 'blood') return Object.assign(start([cfg.blood, 'serve', '--cdp', '--port', String(pt)], NOBUS), { pt });
   const prof = `${tmp}/p${pt}`;
-  return Object.assign(start([a.shell, ...flags.filter((f) => !(a.drop || []).includes(f)), '--ignore-certificate-errors', `--user-data-dir=${prof}`, '--window-size=1280,800', '--remote-allow-origins=*', `--remote-debugging-port=${pt}`, ...a.flags, 'about:blank'], a.env), { pt, prof });
+  return Object.assign(start([a.shell, ...flags.filter((f) => !(a.drop || []).includes(f)), '--ignore-certificate-errors', `--user-data-dir=${prof}`, '--window-size=1280,800', '--remote-allow-origins=*', `--remote-debugging-port=${pt}`, ...a.flags, 'about:blank'], { ...NOBUS, ...a.env }), { pt, prof });
 }
 const uses = new Map();
 function clone(a, k) {
@@ -80,9 +83,17 @@ async function blood(p, c) { // Blood Browser in a clone answers over HTTP
   if (!r.ok) throw Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
   return Buffer.from(await r.arrayBuffer());
 }
+// The page a browser on the host starts with; Blood Browser starts without one.
+async function host(c) {
+  const v = await first(() => json(c.pt, '/json/version')); c.ws = await first(() => socket(v.webSocketDebuggerUrl), (ws) => ws.close()); c.cdp = new Cdp(c.ws);
+  const old = (await c.cdp.send('Target.getTargets')).targetInfos.find((t) => t.type === 'page'); return attach(c, old?.targetId);
+}
+async function attach(c, id) { const targetId = id || (await c.cdp.send('Target.createTarget', { url: 'about:blank' })).targetId;
+  return { targetId, session: (await c.cdp.send('Target.attachToTarget', { targetId, flatten: true })).sessionId }; }
 async function draw(a, p, c) {
   if (a.http) return blood(p, c);
-  let id; if (a.kind === 'vm') { id = targets.get(c.snap.tag); if (!id) targets.set(c.snap.tag, id = await first(() => target(c.pt))); } else id = await first(() => target(c.pt));
+  if (a.kind !== 'vm') { const { session } = await host(c); c.ready = now() - c.t0; return picture(c.cdp, p, session); }
+  let id = targets.get(c.snap.tag); if (!id) targets.set(c.snap.tag, id = await first(() => target(c.pt)));
   c.ws = await first(() => socket(`ws://127.0.0.1:${c.pt}/devtools/page/${id}`), (ws) => ws.close()); c.ready = now() - c.t0; c.cdp = new Cdp(c.ws);
   return picture(c.cdp, p);
 }
@@ -100,7 +111,7 @@ function own(c) {
   if (!mapped) throw Error('the guest memory is not where it was expected in the VMM');
   return { own: mine / 256, present: present / 256 };
 }
-const smaps = (c, ...more) => JSON.parse(execFileSync('sudo', ['-n', 'python3', '-I', HERE + '/smaps.py', c.cg, ...more], { maxBuffer: 1 << 28 }));
+const smaps = (c, ...more) => (inside(c), JSON.parse(execFileSync('sudo', ['-n', 'python3', '-I', HERE + '/smaps.py', c.cg, ...more], { maxBuffer: 1 << 28 })));
 function used() { const m = Object.fromEntries(fs.readFileSync('/proc/meminfo', 'utf8').split('\n').filter(Boolean).map((l) => { const [k, v] = l.split(':'); return [k, parseInt(v)]; })); return (m.MemTotal - m.MemAvailable) / 1024; }
 async function settled() { let last = used(); for (let same = 0, i = 0; same < 3; i++) { if (i > 60) throw Error('memory in use does not settle'); await sleep(500); const u = used(); same = Math.abs(u - last) < 8 ? same + 1 : 0; last = u; } return last; }
 const slope = (x, y) => { const mx = x.reduce((a, b) => a + b) / x.length, my = y.reduce((a, b) => a + b) / y.length; return x.reduce((s, v, i) => s + (v - mx) * (y[i] - my), 0) / x.reduce((s, v) => s + (v - mx) ** 2, 0); };
@@ -133,12 +144,9 @@ const modes = {
     for (let r = 0; r < +opt.reps; r++) for (const p of pages) for (const [j] of ARMS.entries()) { const a = ARMS[(j + r) % ARMS.length], c = hostBrowser(a), o = { alone: a.name, rep: r, page: p.id };
       let top = 0; const watch = setInterval(() => { try { const s = fs.readFileSync(c.cg + '/memory.stat', 'utf8'); top = Math.max(top, +/^anon (\d+)/m.exec(s)[1] + +/^shmem (\d+)/m.exec(s)[1]); } catch { /* ended */ } }, 10);
       try {
-        const v = await first(() => json(c.pt, '/json/version')); c.ws = await first(() => socket(v.webSocketDebuggerUrl), (ws) => ws.close()); const b = c.cdp = new Cdp(c.ws);
-        const make = async () => { const { targetId } = await b.send('Target.createTarget', { url: 'about:blank' }); return { targetId, session: (await b.send('Target.attachToTarget', { targetId, flatten: true })).sessionId }; };
-        const { targetInfos } = await b.send('Target.getTargets'), old = targetInfos.find((t) => t.type === 'page');
-        const pg = old ? { targetId: old.targetId, session: (await b.send('Target.attachToTarget', { targetId: old.targetId, flatten: true })).sessionId } : await make();
+        const pg = await host(c), b = c.cdp;
         await sleep(3000); o.idle = smaps(c); const png = await picture(b, p, pg.session); o.ok = pngOK(png, p); await sleep(2000); o.drawn = smaps(c); o.cpu = cpu(c);
-        await make(); await b.send('Target.closeTarget', { targetId: pg.targetId }); await sleep(3000); o.closed = smaps(c); o.anon_top = top / 1024;
+        await attach(c); await b.send('Target.closeTarget', { targetId: pg.targetId }); await sleep(3000); o.closed = smaps(c); o.anon_top = top / 1024;
       } catch (e) { o.error = String(e.message).slice(0, 300); } finally { clearInterval(watch); await end(c, 'SIGKILL'); }
       row(o); }
   },
@@ -146,15 +154,14 @@ const modes = {
   async stack() {
     const counts = opt.counts.split(',').map(Number);
     for (let r = 0; r < +opt.reps; r++) for (const p of pages) for (const [j] of ARMS.entries()) { const a = ARMS[(j + r) % ARMS.length], held = [], y = [], pss = [], dirty = [], base = await settled();
-      try { for (const n of counts) { while (held.length < n) { const c = hostBrowser(a); held.push(c); await hold(c, p); } await sleep(2000); y.push(used() - base); const s = held.map((c) => smaps(c)); pss.push(s.reduce((t, x) => t + x.Pss, 0) / 1024); dirty.push(s.reduce((t, x) => t + x.Private_Dirty, 0) / 1024); } }
+      try { for (const n of counts) { while (held.length < n) { const c = hostBrowser(a); held.push(c); if (!pngOK(await draw(a, p, c), p)) throw Error('not a complete picture'); } await sleep(2000); y.push(used() - base); const s = held.map((c) => smaps(c)); pss.push(s.reduce((t, x) => t + x.Pss, 0) / 1024); dirty.push(s.reduce((t, x) => t + x.Private_Dirty, 0) / 1024); } }
       finally { await Promise.all(held.map((c) => end(c, 'SIGKILL'))); }
       row({ stack: a.name, rep: r, page: p.id, counts, mib: y, pss, dirty, each: slope(counts, pss), dirty_each: slope(counts, dirty), mib_each: slope(counts, y) }); }
   },
   // Chromium's own account of its allocators, beside the kernel's of its mappings
   async dump() {
     for (const p of pages) for (const a of ARMS.filter((x) => x.kind === 'host')) { const c = hostBrowser(a);
-      try { const v = await first(() => json(c.pt, '/json/version')); c.ws = await socket(v.webSocketDebuggerUrl); const b = c.cdp = new Cdp(c.ws), got = [], events = Promise.withResolvers();
-        const { targetInfos } = await b.send('Target.getTargets'), s = (await b.send('Target.attachToTarget', { targetId: targetInfos.find((t) => t.type === 'page').targetId, flatten: true })).sessionId;
+      try { const { session: s } = await host(c), b = c.cdp, got = [], events = Promise.withResolvers();
         await sleep(2000); await picture(b, p, s); await sleep(2000);
         const detail = smaps(c, '--detail'); // before tracing, which takes memory of its own
         b.on = (e) => { if (e.method === 'Tracing.dataCollected') got.push(...e.params.value); if (e.method === 'Tracing.tracingComplete') events.resolve(); };
@@ -164,11 +171,6 @@ const modes = {
       } finally { await end(c, 'SIGKILL'); } }
   },
 };
-async function hold(c, p) {
-  const v = await first(() => json(c.pt, '/json/version')); c.ws = await first(() => socket(v.webSocketDebuggerUrl), (ws) => ws.close()); const b = c.cdp = new Cdp(c.ws);
-  const old = (await b.send('Target.getTargets')).targetInfos.find((t) => t.type === 'page'), id = old ? old.targetId : (await b.send('Target.createTarget', { url: 'about:blank' })).targetId;
-  if (!pngOK(await picture(b, p, (await b.send('Target.attachToTarget', { targetId: id, flatten: true })).sessionId), p)) throw Error('not a complete picture');
-}
 row({ meta: 1, mode, date: new Date().toISOString(), kernel: os.release(), cpus: os.cpus().length, arms: ARMS, pages: pages.map((p) => p.id), load: os.loadavg() });
 await modes[mode]();
 row({ end: 1, load: os.loadavg() }); fs.rmSync(tmp, { recursive: true, force: true }); process.exit(0);
