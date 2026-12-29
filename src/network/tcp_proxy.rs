@@ -117,21 +117,27 @@ impl Drop for Relay {
 }
 
 /// How many connections the relays of one call may hold at once: those relaying and
-/// those whose upstream dial is still in progress. Each holds a task and two descriptors,
-/// and up to four more while it moves bulk data: a pipe per direction (`splice_relay`,
-/// which states the memory they can hold). fcvm raises RLIMIT_NOFILE to the hard
-/// limit, at least 65536, at startup, and a connection that cannot get a pipe copies
-/// instead. At the limit a relay stops accepting, so a new client waits in its listener's accept queue (capped by
+/// those whose upstream dial is still in progress. Guest TCP on the TUN stack has a higher
+/// limit of its own (`tcp_forward`). Each connection holds a task and two descriptors. The
+/// pipes it moves bulk data through come out of a limit for the whole process
+/// (`splice_relay`), and a connection that gets none copies instead. At the limit a relay stops accepting, so a new client waits in its listener's accept queue (capped by
 /// net.core.somaxconn), and once that is full the kernel stops answering its SYN and
 /// the client retries. A relay accepts again as soon as one of its connections ends.
 pub const RELAY_CONNECTION_LIMIT: usize = 4096;
 
 /// The connections a set of relays may hold at once, shared by every relay given it.
-pub type RelayLimit = Arc<tokio::sync::Semaphore>;
+#[derive(Clone)]
+pub struct RelayLimit {
+    connections: usize,
+    permits: Arc<tokio::sync::Semaphore>,
+}
 
 /// A limit of `connections` for the relays it is given.
 pub fn relay_limit(connections: usize) -> RelayLimit {
-    Arc::new(tokio::sync::Semaphore::new(connections))
+    RelayLimit {
+        connections,
+        permits: Arc::new(tokio::sync::Semaphore::new(connections)),
+    }
 }
 
 /// A cap on the connections one source may hold in a set of relays
@@ -293,7 +299,7 @@ where
             // holds none: the limit counts connections, not listeners. At the limit
             // this relay holds the one client it accepted until a permit frees, and
             // the clients after it wait in the listen queue.
-            let permit = match Arc::clone(&limit).try_acquire_owned() {
+            let permit = match Arc::clone(&limit.permits).try_acquire_owned() {
                 Ok(permit) => {
                     if at_limit {
                         at_limit = false;
@@ -305,6 +311,7 @@ where
                     if !at_limit {
                         at_limit = true;
                         warn!(
+                            limit = limit.connections,
                             held = connections.len(),
                             "{label} relay at its connection limit; new clients wait in the \
                              listen queue"
@@ -313,7 +320,7 @@ where
                     loop {
                         tokio::select! {
                             _ = stopped.cancelled() => break 'relay,
-                            permit = Arc::clone(&limit).acquire_owned() => match permit {
+                            permit = Arc::clone(&limit.permits).acquire_owned() => match permit {
                                 Ok(permit) => break permit,
                                 Err(_) => break 'relay,
                             },
@@ -656,7 +663,7 @@ where
             let dial = dial.clone();
             spawn_limited_relay_loop(
                 listener,
-                Arc::clone(&limit),
+                limit.clone(),
                 sources.clone(),
                 move || dial(target),
                 "port forward",
@@ -1045,7 +1052,7 @@ mod tests {
             let counter = Arc::clone(&dialled);
             relays.push(spawn_limited_relay_loop(
                 listener,
-                Arc::clone(&limit),
+                limit.clone(),
                 None,
                 move || {
                     let counter = Arc::clone(&counter);
@@ -1060,7 +1067,7 @@ mod tests {
         // Every relay has started and is waiting in accept, and none holds a permit.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(
-            limit.available_permits(),
+            limit.permits.available_permits(),
             2,
             "relays waiting for a client hold permits of their shared limit"
         );
