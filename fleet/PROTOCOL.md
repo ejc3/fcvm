@@ -3380,7 +3380,9 @@ until `q=hi` exists), decodes each frame, and for each slot `k` (t = k/30) waits
 every streaming tile has its frame for `k` or `--late-ms` past the slot's time (default 150;
 the broadcast's is 500). It then draws each tile's inner rectangle (crop margins dropped) at
 its place in the region: a tile without its frame for `k` at its newest older one, and one
-with no frame within the last 3 slots black (relaunching, dark, down). When the newest tile
+with no frame within the last 3 slots black (relaunching, dark, down). A tile whose frames keep
+coming, but all after their slots are drawn (a machine that has just started, its clock still
+slow), is drawn at its newest one, behind the others, until 100 ms pass without a frame. When the newest tile
 frame is more than the wait's slots and two more ahead of the next slot, it skips to 3 slots
 behind that frame. It encodes the region once (libx264, zero-latency tuning, no B-frames, a
 keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and encoding run in
