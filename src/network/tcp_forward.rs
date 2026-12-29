@@ -12,7 +12,8 @@
 //! What the rules do not take, the namespace routes as before, to the TUN forwarder, which
 //! resets TCP: a destination the namespace holds (delivered in the namespace, where nothing
 //! listens on an address the guest can name), link-local destinations, and every segment
-//! while no listener exists (the rule then does not match).
+//! while no listener exists (the rule then does not match). Where the namespace's kernel
+//! does not forward IPv6 ([`super::packet6`]) it drops those segments itself.
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -38,10 +39,14 @@ fn ruleset(bridge: &str) -> String {
     // broadcast and multicast.
     let from_guest = format!("iifname \"{bridge}\" meta l4proto tcp fib daddr type unicast");
     let take = format!("meta mark set {MARK} accept");
+    // The namespace takes no route or address from its guest. A kernel that forwards IPv6
+    // ignores both messages; one that may not ([`super::packet6`]) would act on them.
+    let configuration = "icmpv6 type { nd-router-advert, nd-redirect }";
     format!(
         "table inet fcvm {{\n\
          chain tcp_forward {{\n\
          type filter hook prerouting priority mangle; policy accept;\n\
+         iifname \"{bridge}\" {configuration} drop\n\
          {from_guest} ip daddr != 169.254.0.0/16 tproxy ip to 127.0.0.1:{PORT} {take}\n\
          {from_guest} ip6 daddr != fe80::/10 tproxy ip6 to [::1]:{PORT} {take}\n\
          }}\n\
@@ -95,17 +100,39 @@ impl Loading {
     }
 }
 
+/// Whether the bridge setting `name` is off after writing 0 to it: it is when the write
+/// succeeded, when there is no such setting, and when the write was refused and the setting
+/// reads 0 already.
+fn require_cleared(
+    name: &str,
+    written: std::io::Result<()>,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> Result<()> {
+    let Err(error) = written else {
+        return Ok(());
+    };
+    if error.kind() == std::io::ErrorKind::NotFound
+        || (super::sysctl_refused(&error) && read().is_ok_and(|value| value.trim() == "0"))
+    {
+        return Ok(());
+    }
+    Err(error).with_context(|| {
+        format!(
+            "clearing net.bridge.{name}, with which the bridge takes the guest's TCP away from \
+             the rules"
+        )
+    })
+}
+
 /// Deliver the packets the rules mark to the namespace itself.
 pub fn route_marked(rtnl: &mut Rtnl) -> Result<()> {
     // With br_netfilter loaded, a bridge runs the IP prerouting hooks itself, before the
     // packet reaches the IP layer, which then drops the socket TPROXY assigned. These are
     // this namespace's own settings; they are absent where the module is not loaded.
     for name in ["bridge-nf-call-iptables", "bridge-nf-call-ip6tables"] {
-        match std::fs::write(format!("/proc/sys/net/bridge/{name}"), "0") {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("clearing {name}")),
-        }
+        let path = format!("/proc/sys/net/bridge/{name}");
+        let written = std::fs::write(&path, "0");
+        require_cleared(name, written, || std::fs::read_to_string(&path))?;
     }
     let lo = link_index("lo").context("finding lo")?;
     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
@@ -210,4 +237,26 @@ pub(crate) fn start(
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bridge setting that is on and cannot be cleared stops the namespace from taking
+    /// guest TCP, so fcvm says so and uses the egress proxy: with it on, the kernel drops the
+    /// socket the rules assign and every guest connection is reset. One that is off already,
+    /// or absent, does not.
+    #[test]
+    fn a_bridge_setting_that_stays_on_is_an_error() {
+        let refused = || std::io::Error::from_raw_os_error(libc::EROFS);
+        let name = "bridge-nf-call-iptables";
+        let error = require_cleared(name, Err(refused()), || Ok("1\n".into())).unwrap_err();
+        assert!(format!("{error:#}").contains(name), "{error:#}");
+        require_cleared(name, Err(refused()), || Err(refused())).unwrap_err();
+        require_cleared(name, Err(refused()), || Ok("0\n".into())).unwrap();
+        require_cleared(name, Ok(()), || unreachable!()).unwrap();
+        let absent = std::io::Error::from_raw_os_error(libc::ENOENT);
+        require_cleared(name, Err(absent), || unreachable!()).unwrap();
+    }
 }

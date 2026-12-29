@@ -25,9 +25,10 @@
 //! | `udp4`, `udp6` | `ok` with a non-blocking, unbound UDP socket made in the namespace |
 //! | `proxy4`, `proxy6` | `ok` with a transparent listener for guest TCP ([`super::tcp_forward`]), or why the namespace cannot take guest TCP |
 //! | `build` and a [`Shape`] as JSON | `ok` once the namespace's links exist as the shape says |
-//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4`, `udp6`, `proxy4`, `proxy6` and `tun` on that socket |
+//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4`, `udp6`, `proxy4`, `proxy6`, `tun` and `packet6` on that socket |
 //! | `queue` | `ok` with the queue the VMM's TAP is attached by, when the shape made it attached |
 //! | `tun` | `ok` with the namespace's TUN, when the shape has one |
+//! | `packet6` | `ok`, with the packet socket that carries the guest's IPv6 ([`super::packet6`]) when the namespace's kernel does not forward it |
 //! | `reset` | `ok` once nothing a VM's use of the namespace left is in it ([`reset`]) |
 //! | `fingerprint` and the VMM's TAP | `ok` and the namespace's [`fingerprint`](super::fingerprint) |
 //!
@@ -72,6 +73,7 @@ const BUILD: &[u8] = b"build ";
 const ADOPT: &[u8] = b"adopt";
 const QUEUE: &[u8] = b"queue";
 const TUN: &[u8] = b"tun";
+const PACKET6: &[u8] = b"packet6";
 const RESET: &[u8] = b"reset";
 const FINGERPRINT: &[u8] = b"fingerprint ";
 
@@ -254,6 +256,9 @@ pub struct Shape {
 /// solicitations for `gateway_v6` (a proxy entry) with its pinned MAC, so the guest's
 /// neighbour entries for its gateways are the same in every namespace. Forwarding is on,
 /// and the TUN is the default route for both families.
+///
+/// Where the namespace may not write `/proc/sys`, its IPv6 forwarding stays off and the owner
+/// does that part itself, over a packet socket on the bridge ([`super::packet6`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TunShape {
     pub name: String,
@@ -275,6 +280,9 @@ pub struct TunShape {
 pub struct Built {
     pub queue: Option<OwnedFd>,
     pub tun: Option<OwnedFd>,
+    /// With a [`TunShape`] whose kernel may not forward IPv6: the socket that carries the
+    /// guest's IPv6 packets instead ([`super::packet6`]).
+    pub packet6: Option<OwnedFd>,
     /// With a [`TunShape`]: whether the namespace takes guest TCP for the owner
     /// ([`super::tcp_forward`]), or why it cannot.
     pub tcp_forward: Option<std::result::Result<(), String>>,
@@ -372,9 +380,12 @@ pub fn build(shape: &Shape) -> Result<Built> {
                 shape.bridge_address, shape.bridge_prefix
             )
         })?;
-    let tun = match &shape.tun {
-        Some(tun) => Some(build_tun(&mut rtnl, shape, tun, bridge_index)?),
-        None => None,
+    let (tun, forwards_ipv6) = match &shape.tun {
+        Some(tun) => {
+            let (device, forwards_ipv6) = build_tun(&mut rtnl, shape, tun, bridge_index)?;
+            (Some(device), forwards_ipv6)
+        }
+        None => (None, true),
     };
     // A namespace that cannot take guest TCP is built all the same: the guest's TCP then
     // goes through the egress proxy, and the owner is told why when it asks for a listener.
@@ -384,28 +395,36 @@ pub fn build(shape: &Shape) -> Result<Built> {
             .and_then(|()| super::tcp_forward::route_marked(&mut rtnl))
             .map_err(|error| format!("{error:#}"))
     });
+    let packet6 = if forwards_ipv6 {
+        None
+    } else {
+        let without_tcp = matches!(tcp_forward, Some(Ok(())));
+        Some(
+            super::packet6::open(bridge_index, without_tcp)
+                .with_context(|| format!("opening a packet socket on bridge {bridge}"))?,
+        )
+    };
     Ok(Built {
         queue,
         tun,
+        packet6,
         tcp_forward,
     })
 }
 
 /// The [`TunShape`] part of a build, after the bridge has its IPv4 address: the TUN up at
 /// the shape's MTU, forwarding and the proxies on, the bridge's IPv6 address, the host
-/// routes to the guest through the bridge and the default routes through the TUN.
-///
-/// The settings with no netlink request are written under `/proc/sys/net`, which is this
-/// namespace's. The seven writes took 0.25 ms together with 0, 250 or 1000 other network
-/// namespaces alive, each with a bridge (measured on a 192-CPU host), so a pool that
-/// builds TUN namespaces pays the same for each.
+/// routes to the guest through the bridge and the default routes through the TUN. Returns
+/// the TUN and whether the namespace forwards IPv6 ([`forward_ipv6`]).
 fn build_tun(
     rtnl: &mut super::rtnl::Rtnl,
     shape: &Shape,
     tun: &TunShape,
     bridge_index: u32,
-) -> Result<OwnedFd> {
-    use super::rtnl::{add_tun, link_index, LinkChange};
+) -> Result<(OwnedFd, bool)> {
+    use super::rtnl::{
+        add_tun, link_index, LinkChange, IPV4_ACCEPT_REDIRECTS, IPV4_FORWARDING, IPV4_PROXY_ARP,
+    };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let name = &tun.name;
     let device = add_tun(name).with_context(|| format!("creating TUN device {name}"))?;
@@ -421,22 +440,26 @@ fn build_tun(
     )
     .with_context(|| format!("bringing TUN device {name} up"))?;
     let bridge = &shape.bridge;
-    for (path, value) in [
-        ("ipv4/conf/all/forwarding".to_string(), "1"),
-        (format!("ipv4/conf/{bridge}/proxy_arp"), "1"),
-        ("ipv6/conf/all/forwarding".to_string(), "1"),
-        ("ipv6/conf/all/proxy_ndp".to_string(), "1"),
-        (format!("ipv6/conf/{bridge}/proxy_ndp"), "1"),
-        // A proxy answer to a broadcast ARP request or a multicast solicitation waits a
-        // random part of `proxy_delay` (0.8 s by default) unless it is 0. A restored guest
-        // flushes its neighbours and asks for the gateways again, and its first datagram
-        // waits for the answer; pasta answered at once.
-        (format!("ipv4/neigh/{bridge}/proxy_delay"), "0"),
-        (format!("ipv6/neigh/{bridge}/proxy_delay"), "0"),
-    ] {
-        std::fs::write(format!("/proc/sys/net/{path}"), value)
-            .with_context(|| format!("setting net.{} to {value}", path.replace('/', ".")))?;
-    }
+    // Redirects off, which is what forwarding for the whole namespace would set: a link that
+    // forwards by its own switch would still take one from the guest.
+    rtnl.set_ipv4_conf(tun_index, &[(IPV4_FORWARDING, 1)])
+        .with_context(|| format!("having {name} forward IPv4"))?;
+    rtnl.set_ipv4_conf(
+        bridge_index,
+        &[
+            (IPV4_FORWARDING, 1),
+            (IPV4_PROXY_ARP, 1),
+            (IPV4_ACCEPT_REDIRECTS, 0),
+        ],
+    )
+    .with_context(|| format!("having {bridge} forward IPv4 and answer ARP for the gateways"))?;
+    // A proxy answer to a broadcast ARP request or a multicast solicitation waits a random
+    // part of `proxy_delay` (0.8 s by default) unless it is 0. A restored guest flushes its
+    // neighbours and asks for the gateways again, and its first datagram waits for the
+    // answer; pasta answered at once.
+    rtnl.clear_proxy_delay(bridge_index)
+        .with_context(|| format!("clearing the proxy delay of {bridge}"))?;
+    let forwards_ipv6 = forward_ipv6(bridge)?;
     rtnl.add_address6(bridge_index, tun.bridge_v6, 128)
         .with_context(|| format!("adding {}/128 to bridge {bridge}", tun.bridge_v6))?;
     rtnl.add_address6(bridge_index, tun.bridge_link_local, 64)
@@ -457,7 +480,36 @@ fn build_tun(
     }
     rtnl.add_proxy_neighbour6(bridge_index, tun.gateway_v6)
         .with_context(|| format!("answering for {} on bridge {bridge}", tun.gateway_v6))?;
-    Ok(device)
+    Ok((device, forwards_ipv6))
+}
+
+/// Have the namespace forward IPv6 and answer solicitations for its proxy entries, and say
+/// whether it does. These settings have no netlink request, so they are written under
+/// `/proc/sys/net`, which is this namespace's. A container's `/proc/sys` is mounted read-only
+/// and its processes may not mount another: the packet socket is for that case alone, because
+/// a namespace that forwards also ignores the router advertisements and redirects a guest
+/// sends.
+///
+/// The writes took under 0.25 ms together with 0, 250 or 1000 other network namespaces
+/// alive, each with a bridge (measured on a 192-CPU host), so a pool that builds TUN
+/// namespaces pays the same for each.
+fn forward_ipv6(bridge: &str) -> Result<bool> {
+    for setting in [
+        "all/forwarding".to_string(),
+        "all/proxy_ndp".to_string(),
+        format!("{bridge}/proxy_ndp"),
+    ] {
+        match std::fs::write(format!("/proc/sys/net/ipv6/conf/{setting}"), "1") {
+            Ok(()) => {}
+            Err(error) if super::sysctl_refused(&error) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("setting net.ipv6.conf.{} to 1", setting.replace('/', "."))
+                })
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Remove what a VM's use of the namespace can leave in it, so the next VM starts from what
@@ -597,18 +649,19 @@ fn refuse(channel: &UnixStream, reason: &str) -> std::io::Result<()> {
     send(channel, &fitted(format!("err {reason}").into_bytes()))
 }
 
-/// Answer a request for a socket (`tcp4`, `tcp6`, `udp4`, `udp6`) or for the TUN (`tun`);
-/// anything else is refused.
-fn serve_socket(
-    channel: &UnixStream,
-    request: &[u8],
-    tun: Option<&OwnedFd>,
-    tcp_forward: Option<&std::result::Result<(), String>>,
-) -> std::io::Result<()> {
+/// Answer a request for a socket (`tcp4`, `tcp6`, `udp4`, `udp6`, `proxy4`, `proxy6`,
+/// `packet6`) or for the TUN (`tun`); anything else is refused.
+fn serve_socket(channel: &UnixStream, request: &[u8], built: &Built) -> std::io::Result<()> {
     let (family, kind) = match request {
-        TUN => return send_tun(channel, tun),
-        PROXY4 => return send_listener(channel, tcp_forward, false),
-        PROXY6 => return send_listener(channel, tcp_forward, true),
+        TUN => return send_tun(channel, built.tun.as_ref()),
+        PACKET6 => {
+            return match &built.packet6 {
+                Some(socket) => send_descriptor(channel, socket),
+                None => send(channel, OK),
+            }
+        }
+        PROXY4 => return send_listener(channel, built.tcp_forward.as_ref(), false),
+        PROXY6 => return send_listener(channel, built.tcp_forward.as_ref(), true),
         TCP4 => (libc::AF_INET, libc::SOCK_STREAM),
         TCP6 => (libc::AF_INET6, libc::SOCK_STREAM),
         UDP4 => (libc::AF_INET, libc::SOCK_DGRAM),
@@ -621,12 +674,17 @@ fn serve_socket(
         }
     };
     match new_socket(family, kind) {
-        Ok(socket) => channel
-            .send_with_fd(OK, socket.as_raw_fd())
-            .map(drop)
-            .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
+        Ok(socket) => send_descriptor(channel, &socket),
         Err(error) => send(channel, format!("err socket: {error}").as_bytes()),
     }
+}
+
+/// Answer `ok` with a copy of `descriptor`.
+fn send_descriptor(channel: &UnixStream, descriptor: &OwnedFd) -> std::io::Result<()> {
+    channel
+        .send_with_fd(OK, descriptor.as_raw_fd())
+        .map(drop)
+        .map_err(|error| std::io::Error::from_raw_os_error(error.errno()))
 }
 
 /// Send a new transparent listener for guest TCP on `channel`, or why there is none.
@@ -642,10 +700,7 @@ fn send_listener(
         None => Err("the namespace was not built with a TUN".to_string()),
     };
     match listener {
-        Ok(listener) => channel
-            .send_with_fd(OK, listener.as_raw_fd())
-            .map(drop)
-            .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
+        Ok(listener) => send_descriptor(channel, &listener),
         Err(why) => refuse(channel, &why),
     }
 }
@@ -653,10 +708,7 @@ fn send_listener(
 /// Send the namespace's TUN on `channel`, or say there is none.
 fn send_tun(channel: &UnixStream, tun: Option<&OwnedFd>) -> std::io::Result<()> {
     match tun {
-        Some(tun) => channel
-            .send_with_fd(OK, tun.as_raw_fd())
-            .map(drop)
-            .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
+        Some(tun) => send_descriptor(channel, tun),
         None => send(channel, b"err the namespace was not built with a TUN"),
     }
 }
@@ -669,10 +721,7 @@ fn send_tun(channel: &UnixStream, tun: Option<&OwnedFd>) -> std::io::Result<()> 
 /// fails or closes is dropped; only the owner's channel ends the agent.
 pub fn serve(owner: &UnixStream) -> Result<()> {
     let mut lessees: Vec<UnixStream> = Vec::new();
-    // The queue of the VMM's TAP, when the namespace was built with it attached.
-    let mut queue: Option<OwnedFd> = None;
-    let mut tun: Option<OwnedFd> = None;
-    let mut tcp_forward: Option<std::result::Result<(), String>> = None;
+    let mut built = Built::default();
     // With a TUN: the guest's IPv4 address and the bridge its host route goes through.
     let mut tun_route: Option<(std::net::Ipv4Addr, String)> = None;
     loop {
@@ -699,9 +748,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 continue;
             }
             let served = match receive(&lessees[at]) {
-                Ok(Some((request, _))) => {
-                    serve_socket(&lessees[at], &request, tun.as_ref(), tcp_forward.as_ref()).is_ok()
-                }
+                Ok(Some((request, _))) => serve_socket(&lessees[at], &request, &built).is_ok(),
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     refuse(&lessees[at], &error.to_string()).is_ok()
                 }
@@ -730,30 +777,23 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
         };
         match request.as_slice() {
             request if request.starts_with(BUILD) => {
-                let built = serde_json::from_slice::<Shape>(&request[BUILD.len()..])
+                let outcome = serde_json::from_slice::<Shape>(&request[BUILD.len()..])
                     .context("reading the shape")
                     .and_then(|shape| build(&shape).map(|made| (shape, made)))
                     .map(|(shape, made)| {
-                        queue = made.queue;
-                        tun = made.tun;
-                        tcp_forward = made.tcp_forward;
+                        built = made;
                         tun_route = shape.tun.map(|tun| (tun.guest_v4, shape.bridge));
                     });
-                answer(owner, built.map(|()| Vec::new())).context("answering a build")?;
+                answer(owner, outcome.map(|()| Vec::new())).context("answering a build")?;
             }
-            QUEUE => match &queue {
-                Some(queue) => owner
-                    .send_with_fd(OK, queue.as_raw_fd())
-                    .map(drop)
-                    .map_err(|error| std::io::Error::from_raw_os_error(error.errno()))
-                    .context("sending the queue")?,
+            QUEUE => match &built.queue {
+                Some(queue) => send_descriptor(owner, queue).context("sending the queue")?,
                 None => send(
                     owner,
                     b"err the namespace was not built with an attached TAP",
                 )
                 .context("answering a queue request")?,
             },
-            TUN => send_tun(owner, tun.as_ref()).context("answering a TUN request")?,
             ADOPT => {
                 // A lessee's channel is non-blocking on this side: a lessee that asks and
                 // never reads would otherwise fill its queue and hold the holder in a send,
@@ -763,16 +803,21 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 // A new lessee starts with an empty TAP queue. Whatever the namespace sent
                 // towards a VMM since the last one read it is still there: the kernel
                 // purges a queue when it is closed, and this one stays open. The same holds
-                // for the TUN: what the last guest sent towards the host after its lessee's
-                // forwarder stopped reading would otherwise go out from the next lessee's.
+                // for the TUN and the packet socket: what the last guest sent towards the host
+                // after its lessee's forwarder stopped reading would otherwise go out from the
+                // next lessee's.
                 let adopted = passed
                     .context("the request carried no socket")
                     .and_then(|socket| {
-                        if let Some(queue) = &queue {
-                            super::rtnl::drain_queue(queue).context("emptying the TAP's queue")?;
-                        }
-                        if let Some(tun) = &tun {
-                            super::rtnl::drain_queue(tun).context("emptying the TUN's queue")?;
+                        for (queue, what) in [
+                            (&built.queue, "the TAP's queue"),
+                            (&built.tun, "the TUN's queue"),
+                            (&built.packet6, "the packet socket"),
+                        ] {
+                            if let Some(queue) = queue {
+                                super::rtnl::drain_queue(queue)
+                                    .with_context(|| format!("emptying {what}"))?;
+                            }
                         }
                         let socket = UnixStream::from(socket);
                         socket
@@ -799,8 +844,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 });
                 answer(owner, text).context("answering a fingerprint")?;
             }
-            other => serve_socket(owner, other, tun.as_ref(), tcp_forward.as_ref())
-                .context("answering a socket request")?,
+            other => serve_socket(owner, other, &built).context("answering a socket request")?,
         }
     }
 }
@@ -1137,6 +1181,19 @@ impl Client {
         self.request(RESET, None, "a reset").await.map(drop)
     }
 
+    /// The packet socket that carries the guest's IPv6 ([`super::packet6`]), or `None` when
+    /// the namespace's kernel forwards it to the TUN. A copy: the agent keeps its own.
+    pub async fn packet6(&self) -> Result<Option<OwnedFd>> {
+        let (reply, socket) = self
+            .exchange(PACKET6, None)
+            .await
+            .context("asking the namespace agent for the IPv6 packet socket")?;
+        if let Some(reason) = reply.strip_prefix(b"err ") {
+            bail!("{}", String::from_utf8_lossy(reason));
+        }
+        Ok(socket)
+    }
+
     /// The namespace's fingerprint ([`super::fingerprint`]); `tap` is the VMM's TAP.
     pub async fn fingerprint(&self, tap: &str) -> Result<String> {
         let mut request = FINGERPRINT.to_vec();
@@ -1221,17 +1278,17 @@ mod tests {
     use super::*;
 
     /// Nothing the agent or its netlink code runs opens a path under /proc/sys, except
-    /// [`build_tun`]: the agent runs once per namespace on the start path, where a pool
+    /// [`forward_ipv6`]: the agent runs once per namespace on the start path, where a pool
     /// builds thousands, and every setting it can make over netlink is made there. IPv6
     /// forwarding and `proxy_ndp` have no netlink request, so a namespace with a TUN pays
-    /// for its few writes, which do not grow with the namespaces alive (see `build_tun`).
+    /// for its few writes, which do not grow with the namespaces alive.
     #[test]
     fn the_agent_opens_nothing_under_proc_sys() {
-        // The lines of `build_tun`, by number: a line elsewhere that copies one of them is
-        // still refused.
-        let (tun_body, tun_lines) = {
+        // The lines of `forward_ipv6`, by number: a line elsewhere that copies one of them
+        // is still refused.
+        let (allowed_body, allowed_lines) = {
             let source = include_str!("netns_agent.rs");
-            let start = source.find("fn build_tun(").unwrap();
+            let start = source.find("fn forward_ipv6(").unwrap();
             let end = start + source[start..].find("\n}\n").unwrap();
             let first = source[..start].lines().count();
             let last = first + source[start..end].lines().count();
@@ -1246,7 +1303,7 @@ mod tests {
             let code = source.split("#[cfg(test)]").next().unwrap();
             for (number, line) in code.lines().enumerate() {
                 let line = line.trim_start();
-                let allowed = file == "netns_agent.rs" && tun_lines.contains(&number);
+                let allowed = file == "netns_agent.rs" && allowed_lines.contains(&number);
                 assert!(
                     line.starts_with("//") || !line.contains("/proc/sys") || allowed,
                     "{file}:{}: {line}",
@@ -1255,9 +1312,9 @@ mod tests {
             }
         }
         assert_eq!(
-            tun_body.matches("/proc/sys").count(),
+            allowed_body.matches("/proc/sys").count(),
             1,
-            "build_tun opens /proc/sys in one place only"
+            "forward_ipv6 opens /proc/sys in one place only"
         );
     }
 

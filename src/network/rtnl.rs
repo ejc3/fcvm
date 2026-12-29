@@ -32,6 +32,7 @@ pub const RTM_DELNEIGH: u16 = 29;
 pub const RTM_GETNEIGH: u16 = 30;
 pub const RTM_GETRULE: u16 = 34;
 pub const RTM_GETQDISC: u16 = 38;
+const RTM_SETNEIGHTBL: u16 = 67;
 pub const RTM_GETNETCONF: u16 = 82;
 
 const IFLA_ADDRESS: u16 = 1;
@@ -43,6 +44,12 @@ const IFLA_INFO_KIND: u16 = 1;
 const IFLA_AF_SPEC: u16 = 26;
 const IFLA_INET6_ADDR_GEN_MODE: u16 = 8;
 const IN6_ADDR_GEN_MODE_NONE: u8 = 1;
+const IFLA_INET_CONF: u16 = 1;
+
+/// Per-link IPv4 settings (`IPV4_DEVCONF_*`), for [`Rtnl::set_ipv4_conf`].
+pub const IPV4_FORWARDING: u16 = 1;
+pub const IPV4_PROXY_ARP: u16 = 3;
+pub const IPV4_ACCEPT_REDIRECTS: u16 = 4;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -354,6 +361,44 @@ impl Rtnl {
             attr(&mut payload, IFLA_AF_SPEC, &inet6);
         }
         self.change(RTM_NEWLINK, 0, &payload)
+    }
+
+    /// Set the link's own `net.ipv4.conf.LINK.*` values, each named by its `IPV4_*` number.
+    pub fn set_ipv4_conf(&mut self, index: u32, settings: &[(u16, u32)]) -> io::Result<()> {
+        let mut conf = Vec::new();
+        for (setting, value) in settings {
+            attr(&mut conf, *setting, &value.to_ne_bytes());
+        }
+        let mut inet = Vec::new();
+        attr(&mut inet, IFLA_INET_CONF, &conf);
+        let mut families = Vec::new();
+        attr(&mut families, libc::AF_INET as u16, &inet);
+        let mut payload = ifinfomsg(index, 0, 0);
+        attr(&mut payload, IFLA_AF_SPEC, &families);
+        self.change(RTM_NEWLINK, 0, &payload)
+    }
+
+    /// Have the link answer at once for the addresses it proxies, in both families:
+    /// `net.{ipv4,ipv6}.neigh.LINK.proxy_delay = 0`.
+    pub fn clear_proxy_delay(&mut self, index: u32) -> io::Result<()> {
+        const NDTA_NAME: u16 = 1;
+        const NDTA_PARMS: u16 = 6;
+        const NDTPA_IFINDEX: u16 = 1;
+        const NDTPA_PROXY_DELAY: u16 = 13;
+        for (family, table) in [
+            (libc::AF_INET, &b"arp_cache\0"[..]),
+            (libc::AF_INET6, b"ndisc_cache\0"),
+        ] {
+            let mut parameters = Vec::new();
+            attr(&mut parameters, NDTPA_IFINDEX, &index.to_ne_bytes());
+            attr(&mut parameters, NDTPA_PROXY_DELAY, &0u64.to_ne_bytes());
+            // struct ndtmsg: family and three pad bytes.
+            let mut payload = vec![family as u8, 0, 0, 0];
+            attr(&mut payload, NDTA_NAME, table);
+            attr(&mut payload, NDTA_PARMS, &parameters);
+            self.change(RTM_SETNEIGHTBL, 0, &payload)?;
+        }
+        Ok(())
     }
 
     /// `ip addr add ADDRESS/PREFIX dev INDEX`.
@@ -1052,11 +1097,12 @@ pub fn add_tun(name: &str) -> io::Result<OwnedFd> {
     )
 }
 
-/// Read and discard every frame waiting in the TAP or TUN queue `queue`, and say how many
-/// there were. A TAP's queue holds frames the namespace sent towards the VMM that the VMM
-/// had not read, and a TUN's the packets routed towards the host that no forwarder read;
-/// with the queue kept open across lessees the kernel never purges them (it does at the
-/// close of a queue), so they would be the next lessee's first frames.
+/// Read and discard every frame waiting in the TAP or TUN queue `queue`, or in a packet
+/// socket, and say how many there were. A TAP's queue holds frames the namespace sent towards
+/// the VMM that the VMM had not read, and a TUN's or a packet socket's the packets for the
+/// host that no forwarder read; with the queue kept open across lessees the kernel never
+/// purges them (it does at the close of a queue), so they would be the next lessee's first
+/// frames.
 ///
 /// This never waits. Non-blocking mode is a flag of the open file description, which
 /// every VMM that inherited the queue shares with the holder: one that cleared it would
@@ -1105,6 +1151,9 @@ pub fn drain_queue(queue: &OwnedFd) -> io::Result<usize> {
         match error.kind() {
             io::ErrorKind::WouldBlock => return Ok(drained),
             io::ErrorKind::Interrupted => continue,
+            // A packet socket took the frame off its queue and could not describe its offload
+            // (`packet6::Port::try_read`).
+            io::ErrorKind::InvalidInput => drained += 1,
             _ => return Err(error),
         }
     }
