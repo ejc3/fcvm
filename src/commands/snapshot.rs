@@ -2875,6 +2875,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
+                        super::common::SourceGuest::InUse,
                     )
                 };
                 if args.gpu_warm {
@@ -4792,6 +4793,7 @@ async fn cmd_snapshot_run_inner(
     });
     let vm_name = args
         .name
+        .clone()
         .unwrap_or_else(|| default_clone_name(&snapshot_name, &vm_id));
 
     // Validate VM name (whether user-provided or auto-generated)
@@ -5395,14 +5397,8 @@ async fn cmd_snapshot_run_inner(
     );
     vm_state.config.health_check_url = health_check.url;
     vm_state.config.health_check_timeout = health_check.timeout_secs;
-    // The restore hook: this invocation's when it gave one, else the snapshot's
-    // for a command-line `snapshot run`, else none. The clone's restore runs it,
-    // and a snapshot taken from this clone records it.
-    vm_state.config.restore_hook = per_restore_setting(
-        args.on_restore.as_deref(),
-        args.inherit_recorded_hook,
-        snapshot_config.metadata.restore_hook.as_deref(),
-    );
+    // The clone's restore runs it, and a snapshot taken from this clone records it.
+    vm_state.config.restore_hook = clone_restore_hook(&args, &snapshot_config.metadata);
     // The huge page mode the same way. The restore sends it, `default` when none.
     vm_state.config.guest_thp = per_restore_setting(
         args.guest_thp.as_deref(),
@@ -5867,6 +5863,9 @@ async fn cmd_snapshot_run_inner(
                 std::env::var_os("FCVM_STRACE_FC").is_some(),
             );
             let (claim, write_set) = match &write_set_target {
+                Some(target) if records && args.record_write_set => {
+                    (setup_try!(target.reserve_in_turn(&cancel).await), None)
+                }
                 Some(target) if records => target.plan_restore(),
                 Some(target) => (None, target.for_restore()),
                 None => (None, None),
@@ -6500,10 +6499,7 @@ async fn cmd_snapshot_run_inner(
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
         Option<tokio::sync::oneshot::Receiver<crate::health::StartupSnapshotAck>>,
-    ) = if args.startup_snapshot_base_key.is_some()
-        || args.prepare.is_some()
-        || args.write_set_probe
-    {
+    ) = if snapshots_at_first_healthy(&args) || args.write_set_probe || args.record_write_set {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Some(tx), Some(rx))
     } else {
@@ -6511,12 +6507,13 @@ async fn cmd_snapshot_run_inner(
     };
     // `snapshot create`'s probe stops once its write set is published and it is healthy: the
     // first is sent when the publication is over, the second is the startup trigger above.
-    let (mut probe_write_set_done, mut probe_write_set_published) = if args.write_set_probe {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
+    let (mut probe_write_set_done, mut probe_write_set_published) =
+        if args.write_set_probe || args.record_write_set {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
     // Wait for fc-agent output connection before starting health monitor.
     // This ensures the deterministic handshake chain is complete:
@@ -6588,6 +6585,9 @@ async fn cmd_snapshot_run_inner(
         warn!("the write-set probe's output never connected; stopping it unrecorded");
         super::common::request_process_shutdown();
     }
+    if !output_connected {
+        drop(probe_write_set_done.take());
+    }
     if output_connected {
         if write_set_probe {
             // The probe's server tracked its writes; RECORD_AFTER after the restore completed,
@@ -6634,9 +6634,13 @@ async fn cmd_snapshot_run_inner(
                 ),
                 _ => None,
             };
+            // For `record_write_set`: dropped when the recording is over, which is now when
+            // this clone makes none.
+            let done = probe_write_set_done.take();
             if let Some(recording) = claimed {
                 let cancel = health_cancel_token.clone();
                 tokio::spawn(async move {
+                    let _done = done;
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
@@ -6778,7 +6782,10 @@ async fn cmd_snapshot_run_inner(
             paths::state_dir(),
             Some(health_cancel_token.clone()),
             Some(container_started.clone()),
-            startup_tx,
+            startup_tx.map(|signal| crate::health::FirstHealthy {
+                signal,
+                confirm_running: snapshots_at_first_healthy(&args),
+            }),
         ));
 
         // Get disk path for startup snapshot creation
@@ -8491,6 +8498,20 @@ pub(crate) fn per_restore_setting(
     }
 }
 
+/// The restore hook of a clone: this invocation's when it gave one, else the snapshot's for a
+/// command-line `snapshot run`, else none. `serve`'s recording clone is run from the command
+/// line but stands in for its sandboxes, which run no recorded hook: it may be another run's.
+fn clone_restore_hook(
+    args: &SnapshotRunArgs,
+    meta: &crate::storage::SnapshotMetadata,
+) -> Option<String> {
+    per_restore_setting(
+        args.on_restore.as_deref(),
+        args.inherit_recorded_hook && !args.record_write_set,
+        meta.restore_hook.as_deref(),
+    )
+}
+
 /// The `--host-loopback-ports` of a clone: the caller's own, else the snapshot's for a
 /// command-line `snapshot run` ([`per_restore_setting`]'s rule). A clone never gets more than
 /// its snapshot recorded unless its caller lists it. A list the clone's network cannot keep,
@@ -8563,6 +8584,12 @@ pub(crate) async fn record_diff_parent(
         })
         .await
         .map(|opt| opt.map(|_| ()))
+}
+
+/// Whether this clone may be snapshotted when it is first healthy. A clone that only records
+/// a write set or a working set waits for that moment too, and takes none.
+fn snapshots_at_first_healthy(args: &SnapshotRunArgs) -> bool {
+    args.startup_snapshot_base_key.is_some() || args.prepare.is_some()
 }
 
 /// Whether a clone may take its namespace from the pool (`crate::netpool`): its VMM must
@@ -8687,7 +8714,7 @@ mod tests {
         let claim = inner
             .find("Some(target) if records => target.plan_restore(),")
             .expect("the claim is taken only when the clone records");
-        assert!(records < claim && claim - records < 400);
+        assert!(records < claim && claim - records < 800);
         assert_eq!(inner.matches("plan_restore()").count(), 1);
     }
 
@@ -9662,6 +9689,26 @@ mod tests {
             |no_probe| create_records_write_set(true, false, false, false, false, false, no_probe);
         assert!(probes(false));
         assert!(!probes(true));
+    }
+
+    /// `serve`'s recording clone runs no hook another run left in the snapshot, and keeps the
+    /// snapshot's limit on what of the host it may reach.
+    #[test]
+    fn a_recording_clone_runs_no_recorded_hook_and_keeps_the_host_limit() {
+        let mut meta = metadata_fixture();
+        meta.network_mode = FcNetworkMode::Rootless;
+        meta.restore_hook = Some("true".to_string());
+        meta.host_loopback_ports = Some("80".parse().unwrap());
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.inherit_recorded_hook = true;
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        assert_eq!(clone_restore_hook(&args, &meta).as_deref(), Some("true"));
+        args.record_write_set = true;
+        assert_eq!(clone_restore_hook(&args, &meta), None);
+        assert_eq!(
+            clone_host_loopback_ports(&args, &meta).unwrap(),
+            meta.host_loopback_ports
+        );
     }
 
     /// A clone gets the snapshot's --host-loopback-ports unless its caller lists its own, so
@@ -11587,6 +11634,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            record_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,
@@ -12400,6 +12448,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            record_write_set: false,
             memory_from: None,
             memory_base: None,
             prefault_map: false,

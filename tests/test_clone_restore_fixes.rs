@@ -387,16 +387,21 @@ async fn test_source_clock_matches_the_host_after_snapshot_create() -> Result<()
     Ok(())
 }
 
-/// A restored clone runs a chronyd started after its restore, never the one in
-/// the snapshot. The restore steps the clock behind chronyd's back, and chronyd
-/// misses a forward step under 10 s, so the snapshot's daemon kept whatever
-/// correction it was making and applied it to the stepped clock: a clone of a
-/// source whose chronyd was still correcting a snapshot pause came up 0.42 to
-/// 2.19 s off the host. The source keeps its daemon (it is resumed, not
-/// restored), so its chronyd PID is the snapshot's.
+/// A restored clone keeps the snapshot's chronyd and none of the correction it was making.
+///
+/// The restore steps the clock behind chronyd's back, and chronyd misses a forward step under
+/// 10 s, so a daemon that is told nothing goes on correcting the stepped clock: a clone of a
+/// source whose chronyd was still correcting a snapshot pause came up 0.42 to 2.19 s off the
+/// host. The source here is given `LEFTOVER` seconds to correct right before its snapshot,
+/// which chronyd slews at its 83333 ppm limit for over 20 s, so the snapshot always holds a
+/// daemon in the middle of it.
+///
+/// Killing the daemon and starting another also ends the correction, and writes 3 MiB of
+/// every clone's memory, so the test wants the snapshot's process.
 #[tokio::test]
-async fn test_clone_runs_a_chronyd_started_after_the_restore() -> Result<()> {
-    let fixture = common::SnapshotFixture::new("chronydpid", "rootless").await?;
+async fn test_clone_keeps_chronyd_and_none_of_its_correction() -> Result<()> {
+    const LEFTOVER: &str = "2";
+    let (golden_name, clone_name, snapshot_name, _) = common::unique_names("chronydkept");
     // Every chronyd PID in the guest, from /proc/<pid>/comm. Not pidof: exec's
     // PATH is minimal and the probe must not depend on a tool being on it. The
     // helper already runs its words as one `sh -c` script.
@@ -409,82 +414,118 @@ async fn test_clone_runs_a_chronyd_started_after_the_restore() -> Result<()> {
             .collect();
         Ok::<_, anyhow::Error>(pids.join(" "))
     };
-    let snapshot_daemon = chronyd_pid(fixture.baseline_pid).await;
 
-    let (_, clone_name, _, _) = common::unique_names("chronydpid-c");
-    let (_clone_child, clone_pid, clone_log) = common::spawn_fcvm_with_log_path(
+    let (_golden_child, golden_pid, golden_log) = common::spawn_fcvm_with_log_path(
         &[
-            "snapshot",
+            "podman",
             "run",
-            "--pid",
-            &fixture.serve_pid.to_string(),
             "--name",
-            &clone_name,
+            &golden_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
         ],
-        &clone_name,
+        &golden_name,
     )
     .await?;
-    let clone_daemon: Result<String> = async {
-        common::poll_health_by_pid(clone_pid, 120).await?;
-        // The fresh daemon is started off the readiness path, after the restore ACK, and
-        // chronyd daemonizes: its foreground process waits until the daemon it forked is
-        // initialized, so for a moment two chronyd processes exist, and a count taken then
-        // reads two. fc-agent logs one of the lines below once the foreground process has
-        // exited, so the count waits for it. Both name the restore's epoch: a restart task
-        // the snapshot caught still waiting for sources finishes in the clone and logs for
-        // the restore that started it.
-        // fc-agent gives up on the new daemon's sources after 30 s (CHRONYD_READY_TIMEOUT).
-        let deadline = std::time::Instant::now() + Duration::from_secs(45);
-        loop {
-            let log = std::fs::read_to_string(&clone_log)
-                .with_context(|| format!("reading {}", clone_log.display()))?;
-            let epoch = log.lines().rev().find_map(|line| {
-                line.split("[fc-agent] handling restore (epoch=")
-                    .nth(1)?
-                    .split(')')
-                    .next()
-            });
-            if let Some(epoch) = epoch {
-                let started = [
-                    format!("[fc-agent] chronyd restarted after restore (epoch={epoch})"),
-                    format!(
-                        "[fc-agent] ERROR: chronyd is not usable after restore (epoch={epoch})"
-                    ),
-                ];
-                if started.iter().any(|line| log.contains(line.as_str())) {
-                    break;
-                }
-            }
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "fc-agent did not finish starting the clone's chronyd within 45 s of healthy; \
-                 log at {}",
-                clone_log.display()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        chronyd_pid(clone_pid).await
+    let created: Result<String> = async {
+        common::poll_health_by_pid(golden_pid, 180).await?;
+        // A daemon fc-agent is still starting is not one a restore can keep. The golden may
+        // itself be restored from a cached pre-start snapshot.
+        log_line_with(
+            &golden_log,
+            &[
+                "chronyd started with",
+                "chronyd kept across",
+                "chronyd restarted after",
+            ],
+        )
+        .await?;
+        let daemon = chronyd_pid(golden_pid).await?;
+        common::exec_in_vm(golden_pid, &["/usr/bin/chronyc", "doffset", LEFTOVER]).await?;
+        common::create_snapshot_by_pid(golden_pid, &snapshot_name).await?;
+        Ok(daemon)
     }
     .await;
-    common::kill_process(clone_pid).await;
-    fixture.cleanup().await;
+    common::kill_process(golden_pid).await;
 
-    let snapshot_daemon = snapshot_daemon?;
-    let clone_daemon = clone_daemon?;
-    println!("  snapshot's chronyd: {snapshot_daemon:?}, clone's chronyd: {clone_daemon:?}");
+    let cloned: Result<(String, f64, String)> = async {
+        created.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let (_clone_child, clone_pid, clone_log) = common::spawn_fcvm_with_log_path(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot_name,
+                "--name",
+                &clone_name,
+            ],
+            &clone_name,
+        )
+        .await?;
+        let measured = async {
+            common::poll_health_by_pid(clone_pid, 120).await?;
+            let line = log_line_with(
+                &clone_log,
+                &[
+                    "chronyd kept across",
+                    "chronyd restarted after",
+                    "chronyd is not usable",
+                ],
+            )
+            .await?;
+            let worst = worst_clock_offset(clone_pid).await?;
+            Ok((chronyd_pid(clone_pid).await?, worst, line))
+        }
+        .await;
+        common::kill_process(clone_pid).await;
+        measured
+    }
+    .await;
+    let _ = common::delete_snapshot(&snapshot_name).await;
+
+    let snapshot_daemon = created?;
+    let (clone_daemon, worst, line) = cloned?;
+    println!("  snapshot's chronyd: {snapshot_daemon:?}, clone's: {clone_daemon:?}; {line}");
+    assert!(
+        worst <= CLOCK_TOLERANCE.as_secs_f64(),
+        "the clone's clock was {:.1} ms off the host's (tolerance {} ms): it went on with the \
+         correction in its snapshot",
+        worst * 1000.0,
+        CLOCK_TOLERANCE.as_millis()
+    );
     assert!(
         !snapshot_daemon.is_empty() && !snapshot_daemon.contains(' '),
         "the source should run exactly one chronyd, got {snapshot_daemon:?}"
     );
-    assert!(
-        !clone_daemon.is_empty() && !clone_daemon.contains(' '),
-        "the clone should run exactly one chronyd once fc-agent has started it, got {clone_daemon:?}"
-    );
-    assert_ne!(
+    assert_eq!(
         clone_daemon, snapshot_daemon,
-        "the clone still runs the snapshot's chronyd"
+        "the clone does not run the snapshot's chronyd, and that one alone"
     );
     Ok(())
+}
+
+/// Wait for a line of the VM's log at `path` that holds one of `needles`, and return it.
+async fn log_line_with(path: &std::path::Path, needles: &[&str]) -> Result<String> {
+    // fc-agent gives up on a new daemon's sources after 30 s (CHRONYD_READY_TIMEOUT).
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let log =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        if let Some(line) = log
+            .lines()
+            .rev()
+            .find(|line| needles.iter().any(|needle| line.contains(needle)))
+        {
+            return Ok(line.to_string());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "none of {needles:?} in {} within 120 s",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// After snapshot restore, cookie-bound stale-socket cleanup must leave the

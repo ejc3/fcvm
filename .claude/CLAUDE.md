@@ -570,8 +570,17 @@ before publication; `the_clock_steps_after_the_egress_gate_opens_and_before_publ
 chronyd can step the clock too (fc-agent configures `makestep 1 -1`), so the gate's OUTPUT chain
 also rejects the guest's NTP requests (UDP to port 123, and no other UDP), from the snapshot until
 egress opens; `the_egress_gate_rejects_ntp_and_no_other_udp` pins it. The rejected send fails with EPERM,
-so a source VM's chronyd logs at most one failed poll per snapshot, and both the source and a
-restored clone ask chronyd for a burst (`chrony_burst`) once egress is open again.
+so a source VM's chronyd logs at most one failed poll per snapshot, and both the source
+(`chrony_burst`) and a restored clone (`chronyd::Commands::measure`) ask chronyd for a burst once
+egress is open again.
+
+A clone keeps the chronyd in its snapshot. A new daemon cost every clone 3.3 MiB of memory
+written. chronyd does not notice a step under 10 s, and one that was still correcting a lag went
+on with it after the restore's step (+2.19 s, +146 ms), so fc-agent sends it `reset sources`
+before the step and again after it (`agent::ChronydLifecycle`), and takes its frequency back to
+the drift file's. A daemon that does not answer, or that fc-agent did not start, is killed and
+replaced. `test_clone_keeps_chronyd_and_none_of_its_correction` snapshots a daemon with 2 s left to
+correct and measures the clone's clock.
 
 The host's identity moves before egress opens too. A clone restored on another host would otherwise keep
 the preparing host's identity address on `lo` (and `eth0` outside routed mode) and its resolvers, so its

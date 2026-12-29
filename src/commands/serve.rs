@@ -17,20 +17,21 @@ use crate::cli::ServeArgs;
 use crate::commands::exec::{run_exec_in_vm_captured, ExecOutput};
 use crate::state::{HealthStatus, StateManager, VmState};
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
 // ============================================================================
@@ -61,6 +62,116 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
+    /// None with `--no-record-write-sets` or `--no-snapshot`.
+    write_sets: Option<WriteSetRecordings>,
+}
+
+/// The write sets this server records (`storage::write_set`), one at a time and for each
+/// snapshot generation once: a recording that failed is not tried again on the same generation.
+///
+/// A sandbox records its generation's set only when it lives
+/// [`crate::storage::write_set::RECORD_AFTER`], and each one that tries starts without a set, so
+/// a server of short-lived sandboxes would never have one.
+struct WriteSetRecordings {
+    seen: std::sync::Mutex<HashSet<(String, uuid::Uuid)>>,
+    one_at_a_time: tokio::sync::Semaphore,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// How much longer than its VM's budget to become healthy a recording may take: a hang guard.
+const RECORDING_GUARD: Duration = Duration::from_secs(60);
+
+impl WriteSetRecordings {
+    fn new() -> Self {
+        Self {
+            seen: Default::default(),
+            one_at_a_time: tokio::sync::Semaphore::new(1),
+            cancel: Default::default(),
+        }
+    }
+
+    /// Whether this is the first sandbox to start from the generation.
+    fn first_seen(&self, name: &str, generation: uuid::Uuid) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert((name.to_string(), generation))
+    }
+
+    /// Ends a recording that is running, and waits until it is gone.
+    async fn stop(&self) {
+        self.cancel.cancel();
+        let _ = self.one_at_a_time.acquire().await;
+    }
+}
+
+/// The write set of the installed generation of `name`.
+fn write_set_of(name: &str) -> Result<crate::storage::write_set::Target> {
+    let dir = crate::paths::snapshot_dir().join(name);
+    let path = dir.join("config.json");
+    let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let config: crate::storage::SnapshotConfig =
+        serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
+    crate::storage::write_set::Target::at_restore(&dir, &config.memory_path, &path)
+}
+
+/// The restore that records `snapshot`'s write set and stops.
+fn record_write_set_command(state: &AppState, snapshot: &str) -> tokio::process::Command {
+    let name = format!("write-set-{}", std::process::id());
+    let mut command = super::podman::restore_probe_command(&state.fcvm_bin, snapshot, &name);
+    if let Some(pool) = &state.pool {
+        command.env(crate::netpool::proto::NAME_ENV, pool);
+    }
+    command
+        .args(["--record-write-set", "--publish"])
+        .arg(super::snapshot::PUBLISH_NONE)
+        .args(["--rootless-stack", state.rootless_stack.name()]);
+    command
+}
+
+/// Records the write set of the snapshot a new sandbox started from, in the background. The
+/// sandbox is already answered for, and a failure changes nothing for later ones.
+fn record_write_set(state: &SharedState, vm: &VmState) {
+    let (Some(recordings), Some(name), Some(generation)) = (
+        &state.write_sets,
+        vm.config.snapshot_name.clone(),
+        vm.config.snapshot_generation,
+    ) else {
+        return;
+    };
+    if !recordings.first_seen(&name, generation) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(recordings) = &state.write_sets else {
+            return;
+        };
+        let Ok(_turn) = recordings.one_at_a_time.acquire().await else {
+            return;
+        };
+        if recordings.cancel.is_cancelled() {
+            return;
+        }
+        let recorded = async {
+            if !write_set_of(&name)?.unrecorded() {
+                return Ok(());
+            }
+            let guard = state.create_timeout + RECORDING_GUARD;
+            let mut command = record_write_set_command(&state, &name);
+            super::podman::run_recording(&mut command, guard, &recordings.cancel).await?;
+            let target = write_set_of(&name)?;
+            anyhow::ensure!(!target.unrecorded(), "the recording restore left none");
+            info!(snapshot = %name, recorded = target.recorded().is_some(),
+                "Recorded the write set of the sandboxes' snapshot");
+            Ok(())
+        };
+        match recorded.await {
+            Err(e) if !recordings.cancel.is_cancelled() => {
+                warn!(snapshot = %name, error = %format!("{e:#}"),
+                    "Could not record the write set of the sandboxes' snapshot")
+            }
+            _ => {}
+        }
+    });
 }
 
 type SharedState = Arc<AppState>;
@@ -656,6 +767,7 @@ async fn create_sandbox(
         snapshot = ?vm.config.snapshot_name,
         "Sandbox created"
     );
+    record_write_set(&state, &vm);
 
     let info = SandboxInfo {
         sandbox_id,
@@ -1582,6 +1694,101 @@ async fn reaper_task(state: SharedState) {
 }
 
 // ============================================================================
+// Routes
+// ============================================================================
+
+/// Why a request is refused, or `None` to let it through.
+///
+/// The server checks no credentials, and a web page open in a browser on this host can reach
+/// 127.0.0.1. A browser sends `Origin` on a page's WebSocket upgrades and on its cross-origin
+/// requests that could change something or read the answer. The programs that call this API
+/// send none. So an `Origin` other than the server's own is refused. A page whose own name
+/// resolves to 127.0.0.1 (DNS rebinding) is same-origin to the browser, but its `Host` is that
+/// name, so a `Host` that is not loopback is refused too.
+fn refusal(headers: &HeaderMap) -> Option<&'static str> {
+    // The one value of a header, if there is exactly one and it is text.
+    let only = |name: HeaderName| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        }
+    };
+    let Some((host, port)) = only(header::HOST)
+        .and_then(host_and_port)
+        .filter(|(host, _)| is_loopback(host))
+    else {
+        return Some("the Host header does not name a loopback address");
+    };
+    if !headers.contains_key(header::ORIGIN) {
+        return None;
+    }
+    let own = only(header::ORIGIN)
+        .and_then(|origin| origin.strip_prefix("http://"))
+        .and_then(host_and_port)
+        .is_some_and(|(h, p)| h.eq_ignore_ascii_case(host) && p == port);
+    (!own).then_some("requests from another web origin are refused")
+}
+
+/// Splits `host[:port]`; no port means 80. An IPv6 host keeps its brackets.
+fn host_and_port(authority: &str) -> Option<(&str, u16)> {
+    let end = match authority.strip_prefix('[') {
+        Some(rest) => rest.find(']')? + 2,
+        None => authority.find(':').unwrap_or(authority.len()),
+    };
+    let (host, port) = authority.split_at(end);
+    if port.is_empty() {
+        return Some((host, 80));
+    }
+    let digits = port.strip_prefix(':')?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, digits.parse().ok()?))
+}
+
+fn is_loopback(host: &str) -> bool {
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
+        None => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        }
+    }
+}
+
+async fn refuse_web_pages(request: Request, next: Next) -> Response {
+    match refusal(request.headers()) {
+        Some(why) => gateway_error(StatusCode::FORBIDDEN, why),
+        None => next.run(request).await,
+    }
+}
+
+fn router(state: SharedState) -> Router {
+    Router::new()
+        // Gateway endpoints
+        .route("/v1/sandboxes", post(create_sandbox).get(list_sandboxes))
+        .route(
+            "/v1/sandboxes/{id}",
+            get(get_sandbox).delete(destroy_sandbox),
+        )
+        // Sandbox daemon endpoints
+        .route("/s/{id}/health", get(health))
+        .route("/s/{id}/ready", get(ready))
+        .route("/s/{id}/run/code", post(run_code))
+        .route("/s/{id}/run/command", post(run_command))
+        .route("/s/{id}/files", get(list_files).post(create_file))
+        .route(
+            "/s/{id}/files/{*path}",
+            get(read_file).head(file_exists).delete(delete_file),
+        )
+        .route("/s/{id}/terminals", post(create_terminal))
+        .route("/s/{id}", get(ws_terminal))
+        .layer(middleware::from_fn(refuse_web_pages))
+        .with_state(state)
+}
+
+// ============================================================================
 // Main entry point
 // ============================================================================
 
@@ -1669,6 +1876,11 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     // The bound address, so `--port 0` (a port the kernel picks) can be read back.
     let bound = listener.local_addr().context("reading the bound address")?;
     info!(addr = %bound, "Listening");
+    if let Some(warning) =
+        crate::runtime_dir::slow_starts(&crate::paths::data_dir(), &crate::paths::runtime())
+    {
+        warn!("{warning}");
+    }
 
     // Every sandbox is a child running this same binary.
     let fcvm_bin = std::env::current_exe().context("resolving the fcvm binary")?;
@@ -1688,32 +1900,14 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
+        write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
+            .then(WriteSetRecordings::new),
     });
 
     // Spawn idle timeout reaper
     tokio::spawn(reaper_task(state.clone()));
 
-    let app = Router::new()
-        // Gateway endpoints
-        .route("/v1/sandboxes", post(create_sandbox).get(list_sandboxes))
-        .route(
-            "/v1/sandboxes/{id}",
-            get(get_sandbox).delete(destroy_sandbox),
-        )
-        // Sandbox daemon endpoints
-        .route("/s/{id}/health", get(health))
-        .route("/s/{id}/ready", get(ready))
-        .route("/s/{id}/run/code", post(run_code))
-        .route("/s/{id}/run/command", post(run_command))
-        .route("/s/{id}/files", get(list_files).post(create_file))
-        .route(
-            "/s/{id}/files/{*path}",
-            get(read_file).head(file_exists).delete(delete_file),
-        )
-        .route("/s/{id}/terminals", post(create_terminal))
-        .route("/s/{id}", get(ws_terminal))
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+    let app = router(state.clone());
 
     // Graceful shutdown on SIGTERM/SIGINT
     let shutdown_state = state.clone();
@@ -1730,6 +1924,10 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             }
 
             info!("Shutting down — stopping all sandboxes");
+            // First, so that no recording resumes a container while the sandboxes stop.
+            if let Some(recordings) = &shutdown_state.write_sets {
+                recordings.cancel.cancel();
+            }
             // Drain the map first to release the write lock, then stop handles
             // outside the lock so in-flight API requests aren't blocked.
             let entries: Vec<_> = shutdown_state.sandboxes.write().await.drain().collect();
@@ -1751,6 +1949,9 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
             server.await
         }
     };
+    if let Some(recordings) = &state.write_sets {
+        recordings.stop().await;
+    }
     if let Some(pool) = pool {
         pool.stop().await;
     }
@@ -1763,6 +1964,30 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shutdown ends the recordings before it waits for the sandboxes to stop.
+    #[test]
+    fn a_shutdown_cancels_the_recordings_first() {
+        let source = include_str!("serve.rs");
+        let shutdown = &source[source.find("info!(\"Shutting down").unwrap()..];
+        let cancel = shutdown.find("recordings.cancel.cancel();");
+        let stop = shutdown.find("stop_all(entries, \"Stopping sandbox\")");
+        assert!(cancel.is_some() && cancel < stop, "{cancel:?} {stop:?}");
+    }
+
+    /// Each snapshot generation is recorded once, failed or not, and `--no-record-write-sets`
+    /// turns it off.
+    #[test]
+    fn a_generation_is_recorded_once() {
+        let recordings = WriteSetRecordings::new();
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(recordings.first_seen("example-startup", one));
+        assert!(!recordings.first_seen("example-startup", one));
+        assert!(recordings.first_seen("example-startup", two));
+        assert!(!parse_serve(&[]).unwrap().no_record_write_sets);
+        let off = parse_serve(&["--no-record-write-sets"]).unwrap();
+        assert!(off.no_record_write_sets);
+    }
 
     fn parse_serve(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
         use clap::Parser;
@@ -2001,5 +2226,205 @@ mod tests {
         let cmd = result.unwrap();
         assert_eq!(cmd[0], "sh");
         assert!(cmd[2].contains("export MY_VAR='hello'"));
+    }
+
+    fn headers(hosts: &[&str], origins: &[&str]) -> HeaderMap {
+        use axum::http::HeaderValue;
+        let mut headers = HeaderMap::new();
+        for (name, values) in [(header::HOST, hosts), (header::ORIGIN, origins)] {
+            for value in values {
+                headers.append(&name, HeaderValue::from_str(value).unwrap());
+            }
+        }
+        headers
+    }
+
+    #[test]
+    fn only_the_servers_own_origin_and_a_loopback_host_pass() {
+        let allowed: &[(&str, &[&str])] = &[
+            ("localhost:8090", &[]),
+            ("LocalHost:8090", &[]),
+            ("localhost", &[]),
+            ("127.0.0.1:8090", &[]),
+            ("127.200.3.4:1", &[]),
+            ("[::1]:8090", &[]),
+            ("[::1]", &[]),
+            ("localhost:8090", &["http://localhost:8090"]),
+            ("127.0.0.1:8090", &["http://127.0.0.1:8090"]),
+            ("[::1]:8090", &["http://[::1]:8090"]),
+            ("localhost:80", &["http://localhost"]),
+        ];
+        let refused: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&[""], &[]),
+            (&["example.com"], &[]),
+            (&["example.com:8090"], &[]),
+            (&["localhost.example.com:8090"], &[]),
+            (&["127.0.0.1.example.com"], &[]),
+            (&["192.0.2.1:8090"], &[]),
+            (&["0.0.0.0:8090"], &[]),
+            (&["[::]:8090"], &[]),
+            (&["[2001:db8::1]:8090"], &[]),
+            (&["::1"], &[]),
+            (&["[::1"], &[]),
+            (&["[::1]8090"], &[]),
+            (&["127.1:8090"], &[]),
+            (&["localhost:"], &[]),
+            (&["localhost:+80"], &[]),
+            (&["localhost:65536"], &[]),
+            (&["user@localhost:8090"], &[]),
+            (&["localhost/x"], &[]),
+            (&["localhost:8090", "example.com"], &[]),
+            (&["localhost:8090"], &["http://example.com"]),
+            (&["localhost:8090"], &["http://localhost:3000"]),
+            (&["localhost:8090"], &["https://localhost:8090"]),
+            (&["localhost:8090"], &["http://127.0.0.1:8090"]),
+            (&["localhost:8090"], &["http://localhost:8090/"]),
+            (&["localhost:8090"], &["localhost:8090"]),
+            (&["localhost:8090"], &["null"]),
+            (&["localhost:8090"], &[""]),
+            (
+                &["localhost:8090"],
+                &["http://localhost:8090", "http://example.com"],
+            ),
+            (&["example.com"], &["http://example.com"]),
+        ];
+        let mut wrong = Vec::new();
+        for (host, origins) in allowed {
+            if refusal(&headers(&[host], origins)).is_some() {
+                wrong.push(format!("refused Host {host:?} Origin {origins:?}"));
+            }
+        }
+        for (hosts, origins) in refused {
+            if refusal(&headers(hosts, origins)).is_none() {
+                wrong.push(format!("allowed Host {hosts:?} Origin {origins:?}"));
+            }
+        }
+        let mut opaque = headers(&["localhost:8090"], &[]);
+        opaque.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_bytes(b"http://\xff").unwrap(),
+        );
+        if refusal(&opaque).is_none() {
+            wrong.push("allowed an Origin that is not text".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One request on a connection of its own: the status and the body.
+    async fn send(addr: std::net::SocketAddr, request: String) -> (u16, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let (mut head, mut length) = (Vec::new(), 0);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0, "{head:?}");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push(line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let status = head[0].split(' ').nth(1).unwrap().parse().unwrap();
+            (status, String::from_utf8(body).unwrap())
+        };
+        tokio::time::timeout(Duration::from_secs(120), exchange)
+            .await
+            .expect("no response from the router")
+    }
+
+    #[tokio::test]
+    async fn a_web_page_cannot_use_the_api() {
+        // A sandbox with no VM behind it, so that the terminal route would upgrade.
+        let entry = SandboxEntry {
+            sandbox: SandboxProcess {
+                child: ChildGuard { child: None },
+                vm_id: "vm-test".into(),
+                name: "example".into(),
+                vsock_socket_path: "/nonexistent/vsock".into(),
+            },
+            runtime: None,
+            created_at: Timestamp::now(),
+            timeout_ms: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::from([("vm-test".to_string(), entry)])),
+            port: addr.port(),
+            // A create that got through fails here instead of starting a VM.
+            fcvm_bin: "/nonexistent/fcvm".into(),
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(1),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            write_sets: None,
+        });
+        let server = tokio::spawn(axum::serve(listener, router(state)).into_future());
+
+        let request = |line: &str, host: &str, extra: &str| {
+            format!("{line} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
+        };
+        let own = format!("127.0.0.1:{}", addr.port());
+        let page = "Origin: http://example.com\r\n";
+        let cross_post = request(
+            "POST /v1/sandboxes",
+            &own,
+            &format!("{page}Content-Type: application/json\r\nContent-Length: 2\r\n"),
+        ) + "{}";
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                       Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let requests = [
+            ("cross-origin POST", cross_post),
+            ("cross-origin GET", request("GET /v1/sandboxes", &own, page)),
+            (
+                "cross-origin WebSocket",
+                request("GET /s/vm-test", &own, &format!("{page}{upgrade}")),
+            ),
+            (
+                "foreign Host",
+                request("GET /v1/sandboxes", "example.com", ""),
+            ),
+            ("unknown path", request("GET /nothing", &own, page)),
+            ("plain GET", request("GET /v1/sandboxes", &own, "")),
+            (
+                "own-origin WebSocket",
+                request(
+                    "GET /s/unknown",
+                    &own,
+                    &format!("Origin: http://{own}\r\n{upgrade}"),
+                ),
+            ),
+        ];
+        let mut answers = Vec::new();
+        for (what, request) in requests {
+            let (status, body) = send(addr, request).await;
+            if status == 403 {
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["success"], false, "{what}: {body}");
+                assert!(body["error"].is_string(), "{what}: {body}");
+            }
+            answers.push((what, status));
+        }
+        server.abort();
+        assert_eq!(
+            answers,
+            [
+                ("cross-origin POST", 403),
+                ("cross-origin GET", 403),
+                ("cross-origin WebSocket", 403),
+                ("foreign Host", 403),
+                ("unknown path", 403),
+                ("plain GET", 200),
+                ("own-origin WebSocket", 404),
+            ]
+        );
     }
 }
