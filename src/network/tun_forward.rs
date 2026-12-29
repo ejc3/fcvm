@@ -1280,23 +1280,23 @@ fn open_ping_socket(dest: IpAddr) -> io::Result<OwnedFd> {
 // Packets
 
 #[derive(Debug, PartialEq, Eq)]
-enum ParseError {
+pub(super) enum ParseError {
     Malformed,
     Unsupported,
 }
 
 #[derive(Debug)]
-struct IpPacket<'a> {
+pub(super) struct IpPacket<'a> {
     src: IpAddr,
     dst: IpAddr,
-    protocol: u8,
+    pub(super) protocol: u8,
     /// The TTL, or IPv6's hop limit.
     ttl: u8,
     /// The transport header and data, cut to the length the IP header gives.
     payload: &'a [u8],
 }
 
-fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
+pub(super) fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
     let first = *packet.first().ok_or(ParseError::Malformed)?;
     match first >> 4 {
         4 => {

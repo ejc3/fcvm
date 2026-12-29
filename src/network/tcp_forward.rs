@@ -39,16 +39,27 @@ fn ruleset(bridge: &str) -> String {
     // broadcast and multicast.
     let from_guest = format!("iifname \"{bridge}\" meta l4proto tcp fib daddr type unicast");
     let take = format!("meta mark set {MARK} accept");
-    // The namespace takes no route or address from its guest. A kernel that forwards IPv6
-    // ignores both messages; one that may not ([`super::packet6`]) would act on them.
-    let configuration = "icmpv6 type { nd-router-advert, nd-redirect }";
+    table(&format!(
+        "{}\
+         {from_guest} ip daddr != 169.254.0.0/16 tproxy ip to 127.0.0.1:{PORT} {take}\n\
+         {from_guest} ip6 daddr != fe80::/10 tproxy ip6 to [::1]:{PORT} {take}\n",
+        no_configuration(bridge)
+    ))
+}
+
+/// The rule that keeps the namespace from taking a route, an address or a setting from its
+/// guest. A kernel that forwards IPv6 ignores router advertisements and redirects by itself;
+/// one that may not ([`super::packet6`]) would act on them.
+fn no_configuration(bridge: &str) -> String {
+    format!("iifname \"{bridge}\" icmpv6 type {{ nd-router-advert, nd-redirect }} drop\n")
+}
+
+fn table(rules: &str) -> String {
     format!(
         "table inet fcvm {{\n\
          chain tcp_forward {{\n\
          type filter hook prerouting priority mangle; policy accept;\n\
-         iifname \"{bridge}\" {configuration} drop\n\
-         {from_guest} ip daddr != 169.254.0.0/16 tproxy ip to 127.0.0.1:{PORT} {take}\n\
-         {from_guest} ip6 daddr != fe80::/10 tproxy ip6 to [::1]:{PORT} {take}\n\
+         {rules}\
          }}\n\
          }}\n"
     )
@@ -61,6 +72,23 @@ pub struct Loading(std::process::Child);
 
 /// Start loading the rules into the calling process's network namespace.
 pub fn start_loading(bridge: &str) -> Result<Loading> {
+    start_loading_table(&ruleset(bridge))
+}
+
+/// Load what is left of the rules after `error`, with which they were refused, in a namespace
+/// whose kernel does not forward IPv6: one rule that is refused, as TPROXY's are without
+/// `nft_tproxy`, takes the others with it. Returns `error`, and where this fails too, as
+/// without an `nft`, what a guest can then do: change the IPv6 settings of its own namespace.
+/// The pool finds that in the fingerprint and destroys the namespace.
+pub fn load_without_tproxy(bridge: &str, error: anyhow::Error) -> anyhow::Error {
+    let rules = table(&no_configuration(bridge));
+    match start_loading_table(&rules).and_then(Loading::finish) {
+        Ok(()) => error,
+        Err(_) => error.context("nothing drops the guest's IPv6 router advertisements either"),
+    }
+}
+
+fn start_loading_table(rules: &str) -> Result<Loading> {
     let mut nft = crate::utils::helper_command_std("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -73,7 +101,7 @@ pub fn start_loading(bridge: &str) -> Result<Loading> {
         .stdin
         .take()
         .expect("nft's stdin is piped")
-        .write_all(ruleset(bridge).as_bytes());
+        .write_all(rules.as_bytes());
     let loading = Loading(nft);
     if let Err(error) = written {
         // nft's own message says more than the broken pipe.

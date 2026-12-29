@@ -392,6 +392,13 @@ pub fn build(shape: &Shape) -> Result<Built> {
     let tcp_forward = rules.map(|loading| {
         loading
             .and_then(super::tcp_forward::Loading::finish)
+            .map_err(|error| {
+                if forwards_ipv6 {
+                    error
+                } else {
+                    super::tcp_forward::load_without_tproxy(bridge, error)
+                }
+            })
             .and_then(|()| super::tcp_forward::route_marked(&mut rtnl))
             .map_err(|error| format!("{error:#}"))
     });

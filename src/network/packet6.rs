@@ -26,8 +26,8 @@ use std::sync::Arc;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 use super::tun_forward::{
-    build_icmp_error, build_ip, transport_checksum, Counters, ForwarderConfig, PacketIo, TunIo,
-    PROTO_ICMPV6, PROTO_TCP,
+    build_icmp_error, build_ip, parse_ip, transport_checksum, Counters, ForwarderConfig, PacketIo,
+    TunIo, PROTO_ICMPV6, PROTO_TCP,
 };
 
 type Mac = [u8; 6];
@@ -196,7 +196,11 @@ fn take(packet: &mut [u8], to_bridge: bool, addresses: &Addresses) -> Taken {
         || destination.is_unspecified()
         || destination == addresses.bridge
         || destination == addresses.guest;
-    if !to_bridge || stays {
+    // The rules take TCP behind extension headers too, which the filter of [`open`] does not
+    // look past. The forwarder would reset the connection they are serving.
+    let hidden_tcp = packet[NEXT_HEADER] != PROTO_TCP
+        && parse_ip(packet).is_ok_and(|packet| packet.protocol == PROTO_TCP);
+    if !to_bridge || stays || hidden_tcp {
         return Taken::Leave;
     }
     if packet[HOP_LIMIT] <= 1 {
@@ -542,6 +546,19 @@ mod tests {
         }
     }
 
+    /// TCP behind an extension header does not reach the forwarder, which resets every segment
+    /// it gets: the namespace's rules relay the same segment. UDP behind one does.
+    #[test]
+    fn tcp_behind_an_extension_header_is_left_to_the_rules() {
+        const DESTINATION_OPTIONS: u8 = 60;
+        for (protocol, expected) in [(PROTO_TCP, Taken::Leave), (PROTO_UDP, Taken::Forward)] {
+            let mut message = vec![protocol, 0, 1, 4, 0, 0, 0, 0];
+            message.extend_from_slice(&[0; 20]);
+            let mut packet = from_guest(v6("2001:db8::1"), DESTINATION_OPTIONS, &message);
+            assert_eq!(take(&mut packet, true, &addresses()), expected);
+        }
+    }
+
     /// A packet whose hop limit runs out here is answered as the first router on its way, so
     /// a traceroute in the guest shows the namespace first. An ICMPv6 error is not.
     #[test]
@@ -563,15 +580,13 @@ mod tests {
         assert_eq!(take(&mut error, true, &addresses), Taken::Leave);
     }
 
-    const HELPER_ENV: &str = "FCVM_READ_ONLY_SYSCTL_HELPER";
+    /// Tells the helper it runs in namespaces of its own, and whether the TPROXY rules load
+    /// there ("yes" or "no").
+    const HELPER_ENV: &str = "FCVM_READ_ONLY_SYSCTL_HELPER_TPROXY";
 
-    /// Where `/proc/sys` is read-only, as in a rootless container, the TUN namespace is built
-    /// and carries the guest's IPv4 and IPv6.
-    ///
-    /// RED before the packet socket: "setting net.ipv4.conf.all.forwarding to 1: Read-only file
-    /// system (os error 30)".
-    #[test]
-    fn a_tun_namespace_works_with_a_read_only_proc_sys() {
+    /// Run [`read_only_sysctl_helper`] in namespaces of its own, with `/proc/sys` read-only and
+    /// `path` as its `PATH`.
+    fn run_helper(tproxy: &str, path: &str) {
         let exe = std::env::current_exe().expect("this test binary");
         let mut command = std::process::Command::new("unshare");
         command
@@ -589,7 +604,8 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(HELPER_ENV, "1");
+            .env(HELPER_ENV, tproxy)
+            .env("PATH", path);
         crate::test_child::die_with_the_spawning_thread(&mut command);
         let output = command.output().expect("running unshare");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -598,6 +614,38 @@ mod tests {
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Where `/proc/sys` is read-only, as in a rootless container, the TUN namespace is built
+    /// and carries the guest's IPv4 and IPv6.
+    ///
+    /// RED before the packet socket: "setting net.ipv4.conf.all.forwarding to 1: Read-only file
+    /// system (os error 30)".
+    #[test]
+    fn a_tun_namespace_works_with_a_read_only_proc_sys() {
+        run_helper("yes", &std::env::var("PATH").unwrap());
+    }
+
+    /// The same where the kernel refuses the TPROXY rules (here an `nft` that does): guest TCP
+    /// is not taken, and the namespace still takes no settings from its guest. The rule against
+    /// that was in the refused load, and is loaded again without the others.
+    #[test]
+    fn a_read_only_namespace_without_tproxy_takes_no_settings_from_its_guest() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var("PATH").unwrap();
+        let stubs = tempfile::tempdir().unwrap();
+        let nft = stubs.path().join("nft");
+        std::fs::write(
+            &nft,
+            format!(
+                "#!/bin/sh\nPATH='{path}'\nrules=$(cat)\ncase \"$rules\" in\n\
+                 *tproxy*) echo 'no tproxy here' >&2; exit 1;;\nesac\n\
+                 printf '%s\\n' \"$rules\" | nft \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_helper("no", &format!("{}:{path}", stubs.path().display()));
     }
 
     /// The guest's side of the VMM's TAP, one Ethernet frame at a time.
@@ -722,11 +770,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run by a_tun_namespace_works_with_a_read_only_proc_sys, in namespaces of its own"]
+    #[ignore = "run by run_helper, in namespaces of its own"]
     fn read_only_sysctl_helper() {
-        if std::env::var_os(HELPER_ENV).is_none() {
+        let Ok(tproxy) = std::env::var(HELPER_ENV) else {
             return;
-        }
+        };
         let forwarding = "/proc/sys/net/ipv6/conf/all/forwarding";
         let refused = std::fs::write(forwarding, "1").unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
@@ -739,7 +787,14 @@ mod tests {
         };
         let built = build(&shape).expect("building the namespace");
         assert_eq!(std::fs::read_to_string(forwarding).unwrap().trim(), "0");
-        assert_eq!(built.tcp_forward, Some(Ok(())), "taking guest TCP");
+        match (tproxy.as_str(), &built.tcp_forward) {
+            ("yes", Some(Ok(()))) => {}
+            ("no", Some(Err(why))) => {
+                assert!(why.contains("no tproxy here"), "{why}");
+                assert!(!why.contains("router advertisements"), "{why}");
+            }
+            (tproxy, taken) => panic!("with TPROXY {tproxy}, taking guest TCP: {taken:?}"),
+        }
         let packet6 = built.packet6.expect("a packet socket for IPv6");
         let guest = Guest {
             queue: built.queue.unwrap(),
