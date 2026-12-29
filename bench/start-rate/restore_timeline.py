@@ -59,7 +59,8 @@ MARKS = [
     ("ready", "exec server ready"),
     ("healthy", "VM healthy, switching to"),
     ("reset_wake", "vsock transport reset observed"),
-    ("chronyd", "chronyd kept across the restore"),
+    # A restore keeps the snapshot's daemon, or replaces one it cannot command.
+    ("chronyd", ("chronyd kept across the restore", "chronyd restarted after restore")),
     ("journald", "journald restarted after restore"),
 ]
 STEPS = [
