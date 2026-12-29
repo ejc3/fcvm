@@ -56,7 +56,7 @@ mod common;
 use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// How the VM that is snapshotted came to exist, and what the snapshot is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1837,10 +1837,11 @@ async fn scenario_body(
             let at = snapshot_holds(clone, active, &third, s.origin == Origin::DiskOnly).await?;
             let again = restore(started, s, &third, &format!("{clone_name}-g9")).await?;
             if s.origin == Origin::DiskOnly {
-                start_holds(again, s.storage, active).await?;
+                let beside = booted_beside_holds(s, active);
+                start_holds(again, s.storage, &beside).await?;
                 holds_keep_working(
                     again,
-                    active,
+                    &beside,
                     &zero,
                     10,
                     "a disk-only clone of the clone",
@@ -1853,12 +1854,16 @@ async fn scenario_body(
         }
         After::TwoClones => {
             let twin = restore(started, s, &snapshot, &format!("{clone_name}-twin")).await?;
-            if s.origin == Origin::DiskOnly {
-                start_holds(twin, s.storage, active).await?;
-            }
+            let beside = if s.origin == Origin::DiskOnly {
+                let beside = booted_beside_holds(s, active);
+                start_holds(twin, s.storage, &beside).await?;
+                beside
+            } else {
+                twin_holds(s, active)
+            };
             holds_keep_working(
                 twin,
-                &twin_holds(s, active),
+                &beside,
                 &marks,
                 10,
                 "a second clone of the snapshot",
@@ -1868,8 +1873,9 @@ async fn scenario_body(
         }
     }
     // The holds kept working through everything after the restore. With a twin on NFS
-    // either clone can be the one whose lock is lost.
-    let final_holds = if s.after == After::TwoClones {
+    // either clone of a memory snapshot can be the one whose lock is lost. A clone that
+    // booted took its lock itself, so it keeps it.
+    let final_holds = if s.after == After::TwoClones && s.origin != Origin::DiskOnly {
         twin_holds(s, active)
     } else {
         active.to_vec()
@@ -1896,6 +1902,88 @@ async fn scenario_body(
     )
     .await?;
     Ok(())
+}
+
+/// The holds started in a disk-only clone while an earlier clone of the scenario still
+/// runs with `active`. Both VMs booted, each took its holds itself, and on NFS the earlier
+/// one has the exclusive lock, so the server must refuse it to this one. A blocking flock
+/// here waits for as long as the earlier clone runs (#3152).
+fn booted_beside_holds(s: &Scenario, active: &[Hold]) -> Vec<Hold> {
+    active
+        .iter()
+        .cloned()
+        .map(|mut h| {
+            if s.storage == Storage::Nfs && h.kind == "flock" {
+                h.kind = "locked";
+            }
+            h
+        })
+        .collect()
+}
+
+/// #3152. A lock file on the host stands in for the NFS server's: this process holds its
+/// lock as the earlier clone does. The lock hold a second booted VM gets must log checks
+/// meanwhile, each a refusal, and must fail once the lock is given up and it can take it.
+#[tokio::test]
+async fn a_clone_booted_beside_the_lock_holder_checks_that_the_lock_is_refused() {
+    let gymhold = gymhold_binary().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let mut checked = 0;
+    for s in cross_product() {
+        if s.origin != Origin::DiskOnly
+            || s.storage != Storage::Nfs
+            || !matches!(s.after, After::SnapshotOfTheClone | After::TwoClones)
+        {
+            continue;
+        }
+        checked += 1;
+        held.lock().unwrap();
+        let hold = booted_beside_holds(&s, &holds(s.storage, false))
+            .into_iter()
+            .find(|h| h.label == "flock")
+            .expect("the lock is still checked");
+        assert_eq!(hold.expect, Expect::Works);
+        let mut child = tokio::process::Command::new(&gymhold)
+            .args(["/dev/stdout", hold.kind])
+            .arg(&lock)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        // A guard against a hang, not a timing: a check takes 200 ms.
+        let guard = Duration::from_secs(30);
+        for _ in 0..3 {
+            let line = tokio::time::timeout(guard, lines.next_line())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{s:?}: the {} hold logged no check while another process held the lock",
+                        hold.kind
+                    )
+                })
+                .unwrap()
+                .expect("gymhold exited");
+            assert!(line.ends_with(" ok"), "{s:?}: {line}");
+        }
+        held.unlock().unwrap();
+        tokio::time::timeout(guard, async {
+            loop {
+                let line = lines.next_line().await.unwrap().expect("gymhold exited");
+                if line.contains(" BAD took the lock") {
+                    break;
+                }
+                assert!(line.ends_with(" ok"), "{s:?}: {line}");
+            }
+        })
+        .await
+        .expect("the hold never reported a lock it could take");
+        child.kill().await.unwrap();
+    }
+    assert_eq!(checked, 2, "DiskOnly on NFS beside a running clone");
 }
 
 /// The holds of a scenario with two clones of one snapshot. Each clone gives the NFS clients
