@@ -1214,7 +1214,7 @@ async fn test_tun_stack_works_where_proc_sys_is_read_only() -> Result<()> {
 async fn test_tun_guest_does_not_send_from_its_host_identity_address() -> Result<()> {
     let (vm_name, clone_name, snapshot_name, _) = common::unique_names("tun-ident");
     let check = |pid: u32, identity: &'static str| async move {
-        let held = common::exec_in_vm(pid, &["ip", "-6", "-o", "addr", "show"]).await?;
+        let held = common::exec_in_vm(pid, &["/usr/sbin/ip -6 -o addr show"]).await?;
         for device in ["lo", "eth0"] {
             anyhow::ensure!(
                 held.lines()
@@ -1222,13 +1222,22 @@ async fn test_tun_guest_does_not_send_from_its_host_identity_address() -> Result
                 "{device} does not hold {identity}:\n{held}"
             );
         }
-        let route = common::exec_in_vm(pid, &["ip", "-6", "route", "get", "2001:db8:c::1"]).await?;
+        // The guest of a host with no IPv6 has no route beyond its gateway.
+        let route = common::exec_in_vm(
+            pid,
+            &[
+                "/usr/sbin/ip -6 route replace 2001:db8:c::1/128 via fd00::2 dev eth0 && \
+               /usr/sbin/ip -6 route get 2001:db8:c::1",
+            ],
+        )
+        .await?;
         anyhow::ensure!(
             route.contains("src fd00::100"),
             "the guest sends from another address than its own: {route}"
         );
         // A service that looks up its host's address still reaches itself there.
-        let own = common::exec_in_vm(pid, &["ip", "-6", "route", "get", identity]).await?;
+        let own =
+            common::exec_in_vm(pid, &[&format!("/usr/sbin/ip -6 route get {identity}")]).await?;
         anyhow::ensure!(
             own.contains(&format!("src {identity}")),
             "the guest does not reach the identity address as itself: {own}"

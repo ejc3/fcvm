@@ -1487,8 +1487,10 @@ pub fn add_boot_host_identity(plan_address: &str) {
     for dev in host_identity_devices(&cmdline) {
         let result = std::process::Command::new("ip")
             .args(["addr", "add", &format!("{address}/128"), "dev", dev])
-            // As `swap_host_identity` adds it: never the source of outbound IPv6.
-            .args(["preferred_lft", "0"])
+            .args(match host_identity_flags(dev) & IFA_F_DEPRECATED {
+                0 => &[][..],
+                _ => &["preferred_lft", "0"],
+            })
             .output();
         match result {
             Ok(o) if o.status.success() => {
@@ -1558,9 +1560,7 @@ fn reconcile_host_ipv6_env_in(
 
 /// The interfaces that carry the host identity address under this kernel
 /// command line. A routed guest holds it on lo only, because the namespace answers
-/// no NDP for it. The other modes hold it on lo and eth0. It is deprecated on all of
-/// them: the guest's network carries what comes from the address it gave the guest, and
-/// the TUN stack drops the rest.
+/// no NDP for it. The other modes hold it on lo and eth0.
 pub fn host_identity_devices(cmdline: &str) -> &'static [&'static str] {
     let routed = cmdline
         .split_whitespace()
@@ -1569,6 +1569,20 @@ pub fn host_identity_devices(cmdline: &str) -> &'static [&'static str] {
         &["lo"]
     } else {
         &["lo", "eth0"]
+    }
+}
+
+/// The flags of the host identity address on `device`.
+///
+/// On eth0 it is deprecated: the guest's network carries what comes from the address it
+/// gave the guest, and the TUN stack drops the rest, so the kernel must not send from this
+/// one. On lo it is not. The kernel prefers an address of the interface a packet leaves
+/// through, and a routed restore removes the deprecated addresses of lo
+/// (`retired_address::parse_retired_on_lo`).
+fn host_identity_flags(device: &str) -> u8 {
+    match device {
+        "lo" => IFA_F_NODAD,
+        _ => IFA_F_NODAD | IFA_F_DEPRECATED,
     }
 }
 
@@ -1626,7 +1640,7 @@ pub async fn apply_host_identity(new: Option<&str>) -> anyhow::Result<()> {
     .await
 }
 
-/// Add `new` as a deprecated /128 on every interface in `indices`, then delete `old` from
+/// Add `new` as a /128 on every interface in `indices`, then delete `old` from
 /// every one of them. An interface that already holds `new`, or no longer holds
 /// `old`, is the end state already and not an error.
 fn swap_host_identity<C: NetlinkChannel>(
@@ -1653,7 +1667,7 @@ fn swap_host_identity<C: NetlinkChannel>(
                 flags,
                 *index,
                 prefix,
-                IFA_F_NODAD | IFA_F_DEPRECATED,
+                host_identity_flags(device),
             ) {
                 Ok(()) => eprintln!("[fc-agent] added host identity {address} to {device}"),
                 Err(error) if errno(&error) == Some(libc::EEXIST) => {
@@ -3496,9 +3510,13 @@ mod ipv6_swap_tests {
         }
     }
 
+    /// The host identity address as a restore leaves it on lo (1) or eth0 (2).
     fn identity(index: u32, address: &str) -> Entry {
         Entry {
-            flags: IFA_F_NODAD,
+            flags: match index {
+                1 => IFA_F_NODAD,
+                _ => IFA_F_NODAD | IFA_F_DEPRECATED,
+            },
             ..entry(index, address, 128, RT_SCOPE_UNIVERSE)
         }
     }
@@ -3531,26 +3549,42 @@ mod ipv6_swap_tests {
 
     /// The kernel must not send from the identity address: the guest's network carries what
     /// comes from the guest's own one, and the TUN stack drops the rest. It leaves out an
-    /// address whose preferred lifetime is 0.
+    /// address of eth0 whose preferred lifetime is 0.
     #[test]
-    fn the_host_identity_is_added_with_no_preferred_lifetime() {
+    fn the_host_identity_is_added_to_eth0_with_no_preferred_lifetime() {
+        let mut route = ModelRoute::default();
+        let address = Some("2001:db8:b::1".parse().unwrap());
+        swap_host_identity(&mut route, &[("lo", 1), ("eth0", 2)], None, address)
+            .expect("the swap succeeds");
+        let [lo, eth0] = &route.sent[..] else {
+            panic!("two adds: {:?}", route.sent);
+        };
+        // lo's request has the two addresses and no lifetimes.
+        assert_eq!(lo.len(), 16 + 8 + 2 * 20);
+        let mut lifetimes = vec![20, 0, IFA_CACHEINFO as u8, 0];
+        lifetimes.extend([0u32, u32::MAX, 0, 0].map(u32::to_le_bytes).concat());
+        assert_eq!(eth0[lo.len()..], lifetimes[..]);
+    }
+
+    /// A routed restore adds the identity to lo and then removes the addresses earlier
+    /// restores retired there, which are the deprecated ones. The identity is none of them.
+    #[test]
+    fn a_routed_restore_does_not_retire_the_identity_it_added() {
         let mut route = ModelRoute::default();
         let address: Ipv6Addr = "2001:db8:b::1".parse().unwrap();
-        swap_host_identity(&mut route, &[("lo", 1), ("eth0", 2)], None, Some(address))
+        swap_host_identity(&mut route, &[("lo", 1)], None, Some(address))
             .expect("the swap succeeds");
-        assert_eq!(message_types(&route.sent), vec![RTM_NEWADDR, RTM_NEWADDR]);
-        for request in &route.sent {
-            let mut lifetimes = vec![20, 0, IFA_CACHEINFO as u8, 0];
-            lifetimes.extend([0u32, u32::MAX, 0, 0].map(u32::to_le_bytes).concat());
-            assert_eq!(request[request.len() - 20..], lifetimes[..]);
-        }
-        // The guest's own address keeps the lifetimes the kernel gives one without them.
-        let own = Ipv6Prefix {
-            address,
-            prefix_len: 64,
+        let line = |address: Ipv6Addr, flags: u8| {
+            let digits: String = address.octets().map(|b| format!("{b:02x}")).concat();
+            format!("{digits} 01 80 00 {flags:02x}       lo\n")
         };
-        let request = address_request(RTM_NEWADDR, NLM_F_REQUEST, 1, 2, own, IFA_F_NODAD);
-        assert_eq!(request.len(), 16 + 8 + 2 * 20);
+        let retired: Ipv6Addr = "2001:db8:c::1".parse().unwrap();
+        let table = line(route.table[0].address, route.table[0].flags)
+            + &line(retired, IFA_F_NODAD | IFA_F_DEPRECATED);
+        assert_eq!(
+            crate::retired_address::parse_retired_on_lo(&table),
+            vec![retired]
+        );
     }
 
     /// An add the kernel refuses fails the restore and deletes nothing: the

@@ -2222,8 +2222,8 @@ A clone also takes the restoring host's identity before its `--on-restore` hook 
 `snapshot run --host-ipv6 <ADDR>` (also read from `FCVM_HOST_IPV6`) replaces the host
 identity address the guest was booted with (`podman run --env HOST_IPV6=<ADDR>`) on lo,
 and on eth0 outside routed mode; without it the guest holds none. The address is there for
-services that look their host up, and is deprecated, so the guest's outbound IPv6 still
-leaves from the guest's own address, the only one the TUN stack carries. A disk-only snapshot's
+services that look their host up. On eth0 it is deprecated, so the guest's outbound IPv6
+still leaves from the guest's own address, the only one the TUN stack carries. A disk-only snapshot's
 cold boot, and the relaunch of a clone whose guest reboots, get the same address as their
 `HOST_IPV6`. A `podman run` cache hit passes its own `HOST_IPV6`, which is not in the
 pre-start snapshot key, and the container the clone launches is given that value too. A
