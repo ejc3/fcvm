@@ -408,7 +408,7 @@ help:
 	@echo "  kernel-patch-validate PROFILE=nested"
 	@echo ""
 	@echo "SDK:"
-	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires Node.js; starts VMs)"
+	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires Node.js 22+; starts VMs)"
 	@echo ""
 	@echo "Benchmarks:"
 	@echo "  bench              Run fuse-pipe benchmarks"
@@ -1266,7 +1266,7 @@ _setup-fcvm:
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile nested --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile btrfs --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 
-# SDK E2E test: requires Node.js. `npm ci` installs exactly what tests/package-lock.json
+# SDK E2E test: requires Node.js 22 or newer. `npm ci` installs exactly what tests/package-lock.json
 # names, and no package here needs an install script.
 test-serve-sdk: build
 	@echo "==> Running ComputeSDK E2E test..."

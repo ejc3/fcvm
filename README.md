@@ -385,7 +385,7 @@ console.log(result.stdout);
 await sandbox.destroy();
 ```
 
-`make test-serve-sdk` installs the pinned packages and runs the test, which starts VMs.
+`make test-serve-sdk` installs the pinned packages and runs the test, which starts VMs. It needs Node.js 22 or newer.
 
 <details>
 <summary>API endpoints and curl examples</summary>

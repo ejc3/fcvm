@@ -235,7 +235,7 @@ async function main() {
       const result = await sandbox.runCommand('echo hello world');
       assertEqual(result.stdout.trim(), 'hello world', 'runCommand stdout');
       assertEqual(result.exitCode, 0, 'runCommand exitCode');
-      assert((result.durationMs ?? 0) >= 0, 'durationMs should be >= 0');
+      assert(typeof result.durationMs === 'number' && result.durationMs >= 0, 'durationMs should be a number >= 0');
       pass('runCommand (echo)');
     } catch (err) {
       fail('runCommand (echo)', err);
