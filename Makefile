@@ -408,7 +408,7 @@ help:
 	@echo "  kernel-patch-validate PROFILE=nested"
 	@echo ""
 	@echo "SDK:"
-	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires computesdk sibling repo)"
+	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires Node.js; starts VMs)"
 	@echo ""
 	@echo "Benchmarks:"
 	@echo "  bench              Run fuse-pipe benchmarks"
@@ -1266,16 +1266,12 @@ _setup-fcvm:
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile nested --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile btrfs --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 
-# SDK E2E test — requires computesdk package as sibling repo and Node.js
+# SDK E2E test: requires Node.js. `npm ci` installs exactly what tests/package-lock.json
+# names, and no package here needs an install script.
 test-serve-sdk: build
 	@echo "==> Running ComputeSDK E2E test..."
-	@if [ ! -d "$(CURDIR)/../computesdk/packages/computesdk" ]; then \
-		echo "ERROR: computesdk not found at ../computesdk"; \
-		echo "Clone it: git clone <computesdk-repo> ../computesdk && cd ../computesdk && pnpm install && pnpm build"; \
-		exit 1; \
-	fi
-	cd tests && npm install --silent
-	npx tsx tests/test_serve_sdk.ts
+	cd tests && npm ci --ignore-scripts --no-audit --no-fund --silent
+	tests/node_modules/.bin/tsx tests/test_serve_sdk.ts
 
 # ComputeSDK Burst TTI (computesdk/benchmarks' sandbox TTI task at a pinned commit) against
 # `fcvm serve` on this host. Method and results: docs/benchmarks/computesdk-burst-tti.md.
