@@ -1,10 +1,11 @@
 // Memory and speed of builds and settings of one Chromium, on the host and in fcvm clones. See README.md; min.sh calls this.
-//   node min.mjs guard|clones|alone|stack|isolation|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures] [--settle MS] [--idle MS]
+//   node min.mjs guard|clones|alone|stack|isolation|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures] [--settle MS] [--idle MS] [--keep N]
+//   --keep N: the pictures of the first N rounds are kept, and compared by --pictures
 //   guard --idle MS starts the clock MS after the browser answered: a page in a running browser, where guard alone counts from the start of the process or clone
 import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import { parseArgs } from 'node:util';
 
 const { values: opt, positionals: [mode] } = parseArgs({ allowPositionals: true, options: { arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
-  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' }, idle: { type: 'string', default: '0' } } });
+  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' }, idle: { type: 'string', default: '0' }, keep: { type: 'string', default: '2' } } });
 const cfg = JSON.parse(fs.readFileSync(opt.arms)), ARMS = cfg.arms, OUT = opt.out, CG = cfg.cgroup, HERE = import.meta.dirname;
 const { visual } = await import(cfg.repo + '/tests/lab/score.mjs'), { flags, pngOK } = await import(cfg.repo + '/bench/browsers.mjs');
 const now = () => performance.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -131,7 +132,7 @@ const modes = {
     for (let w = 0; w < +opt.warm; w++) for (const p of pages) for (const a of ARMS) await one(a, p);
     for (let r = 0; r < +opt.reps; r++) for (const [i, p] of pages.entries()) for (let k = 0; k < ARMS.length; k++) {
       const a = ARMS[(k + i + r) % ARMS.length]; let o = { rep: r, page: p.id, arm: a.name };
-      try { const { png, ...x } = await one(a, p); if (!pngOK(png, p)) throw Error('not a complete picture of the asked size'); o = { ...o, ok: true, ...x }; if (r < 2) { (shots[p.id] ||= {})[a.name + '/' + r] = png; fs.writeFileSync(file(p, a.name + '.' + r), png); } }
+      try { const { png, ...x } = await one(a, p); if (!pngOK(png, p)) throw Error('not a complete picture of the asked size'); o = { ...o, ok: true, ...x }; if (r < +opt.keep) { (shots[p.id] ||= {})[a.name + '/' + r] = png; fs.writeFileSync(file(p, a.name + '.' + r), png); } }
       catch (e) { o.ok = false; o.error = String(e.message).slice(0, 300); }
       row(o); }
     if (opt.pictures) for (const p of pages) { const ref = shots[p.id]?.[ARMS[0].name + '/0']; if (!ref) continue; for (const [k, png] of Object.entries(shots[p.id])) if (k !== ARMS[0].name + '/0') row({ picture: k, page: p.id, visual: visual(ref, png).visual }); }
