@@ -898,3 +898,180 @@ async fn test_export_pins_immutable_content_across_tag_rebuild() -> Result<()> {
     println!("✅ export pinned v1 content across tag rebuild (#598)");
     Ok(())
 }
+
+/// podman on the host with `args`, which has to succeed. Its output.
+async fn host_podman(args: &[&str]) -> Result<String> {
+    let output = tokio::process::Command::new("podman")
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("running podman {args:?}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "podman {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The VM of `pid` runs its container from the image store the host built of image `id`:
+/// the store is a DAX mount, the guest's podman has no image of its own and nothing was
+/// pulled into it.
+async fn ensure_runs_from_the_store(pid: u32, id: &str) -> Result<()> {
+    ensure_dax_mount(pid, "/mnt/image-store", "/dev/pmem0").await?;
+    let images = common::exec_in_vm(pid, &["podman images --format '{{.ReadOnly}} {{.Id}}'"])
+        .await
+        .context("listing the guest's images")?;
+    anyhow::ensure!(
+        !images.trim().is_empty() && images.lines().all(|line| line.starts_with("true ")),
+        "the guest's podman has an image outside the store: {images:?}"
+    );
+    ensure_runs_image(pid, id).await
+}
+
+/// The container of the VM of `pid` runs image `id`.
+async fn ensure_runs_image(pid: u32, id: &str) -> Result<()> {
+    let ran = common::exec_in_vm(
+        pid,
+        &["podman inspect fcvm-container --format '{{.Image}}'"],
+    )
+    .await
+    .context("reading the container's image")?;
+    anyhow::ensure!(ran.trim() == id, "the container runs {ran:?}, not {id}");
+    Ok(())
+}
+
+/// Run `image` with `--pull host` in image mode `mode` and check the VM runs the host's
+/// image, from its store in overlay mode. With `clone`, snapshot the VM and check the same
+/// in a clone of the snapshot.
+async fn run_pulled_by_the_host(
+    image: &str,
+    mode: &str,
+    command: &[&str],
+    suffix: &str,
+    clone: bool,
+) -> Result<()> {
+    let (vm_name, clone_name, snapshot, _) = common::unique_names(suffix);
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--pull",
+        "host",
+        "--image-mode",
+        mode,
+        image,
+    ];
+    args.extend_from_slice(command);
+    let (mut child, pid) = common::spawn_fcvm_with_logs(&args, &vm_name)
+        .await
+        .context("spawning fcvm podman run")?;
+    let mut clone_pid = None;
+    let result = async {
+        common::poll_health_by_pid(pid, 300)
+            .await
+            .with_context(|| format!("{image} did not turn healthy"))?;
+        // The host has the image now, whether or not it had it before the run.
+        let id = podman_image_id(image).await?;
+        let id = id.trim_start_matches("sha256:");
+        if mode == "overlay" {
+            ensure_runs_from_the_store(pid, id).await?;
+        } else {
+            ensure_runs_image(pid, id).await?;
+        }
+        if !clone {
+            return Ok(());
+        }
+        let pid = pid.to_string();
+        let output = tokio::process::Command::new(common::find_fcvm_binary()?)
+            .args(["snapshot", "create", "--pid", &pid, "--tag", &snapshot])
+            .output()
+            .await
+            .context("running snapshot create")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "snapshot create: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_clone_child, cloned) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot,
+                "--name",
+                &clone_name,
+            ],
+            &clone_name,
+        )
+        .await
+        .context("spawning a clone")?;
+        clone_pid = Some(cloned);
+        common::poll_health_by_pid(cloned, 180)
+            .await
+            .context("the clone did not turn healthy")?;
+        ensure_runs_from_the_store(cloned, id).await
+    }
+    .await;
+    if let Some(cloned) = clone_pid {
+        common::kill_process(cloned).await;
+    }
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    if clone {
+        common::delete_snapshot(&snapshot).await.ok();
+    }
+    result
+}
+
+/// `--pull host` has the host's podman pull a registry image and attaches it as a
+/// `localhost/` image is attached. The guest runs it by its full name, by a digest
+/// reference and by a short name, and a clone runs it from the same store.
+#[tokio::test]
+async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<()> {
+    // Only this test uses the image, so removing it makes the first run pull it.
+    const REPOSITORY: &str = "ecr-public.aws.com/docker/library/busybox";
+    let pulled = format!("{REPOSITORY}:1.36");
+    host_podman(&["rmi", "--ignore", "--force", &pulled]).await?;
+    run_pulled_by_the_host(
+        &pulled,
+        "overlay",
+        &["sleep", "3600"],
+        "pull-host-full",
+        false,
+    )
+    .await?;
+
+    let digest = host_podman(&["image", "inspect", &pulled, "--format", "{{.Digest}}"]).await?;
+    let by_digest = format!("{REPOSITORY}@{digest}");
+    run_pulled_by_the_host(
+        &by_digest,
+        "overlay",
+        &["sleep", "3600"],
+        "pull-host-digest",
+        false,
+    )
+    .await?;
+    // Archive mode loads the image in the guest and runs what the plan names.
+    run_pulled_by_the_host(
+        &by_digest,
+        "archive",
+        &["sleep", "3600"],
+        "pull-host-archive",
+        false,
+    )
+    .await?;
+
+    // A short name no registry has: the run can only come from the host's image and the
+    // guest's store, and a pull anywhere would fail.
+    let suffix = "pull-host-short";
+    let built = image_name_for_suffix(suffix);
+    build_marker_image(&built, suffix).await?;
+    let short = format!("{}:1", common::unique_names("fcvm-pulled").0);
+    let registry_name = format!("docker.io/library/{short}");
+    host_podman(&["tag", &built, &registry_name]).await?;
+    let result = run_pulled_by_the_host(&short, "overlay", &[], suffix, true).await;
+    host_podman(&["untag", &registry_name]).await.ok();
+    result
+}

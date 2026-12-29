@@ -2106,11 +2106,20 @@ pub struct RunArgs {
     #[arg(long, value_enum, hide = true)]
     pub rootfs_type: Option<RootfsType>,
 
-    /// Image delivery mode for localhost images (default: auto-detect from kernel profile).
+    /// Image delivery mode for localhost and --pull host images (default: auto-detect from kernel profile).
     /// overlay: pre-built overlay storage (instant), btrfs: pre-built btrfs image (instant),
     /// archive: docker archive via podman load (slow).
     #[arg(long, value_enum)]
     pub image_mode: Option<ImageMode>,
+
+    /// Who pulls a registry image. guest: podman in the VM pulls it onto the VM's own disk.
+    /// host: the host's podman pulls it (only when it does not have it already) and the VM
+    /// gets it the way a localhost/ image arrives, so clones share its pages. host needs
+    /// podman on the host, keeps the image in the host's podman store and converts it once
+    /// per digest, which takes seconds for a large image. A localhost/ image, a
+    /// docker-archive: and a podman-store: have nothing to pull
+    #[arg(long, value_enum, default_value_t = PullSide::Guest)]
+    pub pull: PullSide,
 
     /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
     /// one saved to a file, or podman-store:FILE for an ext4 image of a podman store that holds
@@ -3311,6 +3320,16 @@ pub enum RootfsType {
     Ext4,
     /// btrfs rootfs (converted from ext4 via btrfs-convert)
     Btrfs,
+}
+
+/// Who pulls a registry image (`--pull`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
+pub enum PullSide {
+    /// podman on the host pulls it, and the VM gets it as it gets a localhost/ image
+    Host,
+    /// podman in the VM pulls it
+    #[default]
+    Guest,
 }
 
 /// Image delivery mode for localhost container images.
