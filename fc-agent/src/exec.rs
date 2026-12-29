@@ -1161,7 +1161,8 @@ mod tests {
             process: dir.path().join("exec-0.json"),
             log: dir.path().join("exec-0.log"),
         };
-        let podman = "printf 'Error: not from crun\\nprompt> ' >&2; read x; printf 'got %s' \"$x\" >&2";
+        let podman =
+            "printf 'Error: not from crun\\nprompt> ' >&2; read x; printf 'got %s' \"$x\" >&2";
         let argv = direct.argv(["sh", "-c", podman].map(str::to_string).to_vec());
         let mut child = std::process::Command::new("/bin/sh")
             .args(&argv[1..])
