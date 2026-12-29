@@ -109,7 +109,7 @@ Snapshot a running VM and restore clones from it. A clone's memory comes either 
 #    prints its PID; `./fcvm snapshot ls` lists running servers with theirs.
 ./fcvm snapshot serve nginx-warm
 
-# 4. Clone (each clone runs in the foreground too)
+# 4. Clone (each clone runs in the foreground too, so set this in every terminal you use)
 serve_pid=12345   # the PID step 3 printed
 ./fcvm snapshot run --pid "$serve_pid" --name clone1
 ./fcvm snapshot run --pid "$serve_pid" --name clone2
@@ -145,7 +145,10 @@ It prints:
 
 ```bash
 ./fcvm snapshot serve nginx-prepared
-./fcvm snapshot run --pid "$serve_pid" --name clone1   # in another terminal, with the PID serve printed
+
+# In another terminal
+serve_pid=12345   # the PID serve printed
+./fcvm snapshot run --pid "$serve_pid" --name clone1
 ```
 
 The snapshot is keyed by the content of the arguments. Change the image or the VM
@@ -334,7 +337,10 @@ sudo ./fcvm exec --name outer --vm -- /bin/sh -c '
     FCVM_DATA_DIR=$(mktemp -d /mnt/fcvm-btrfs/nd/XXXXXXXX) || exit 1
     mkdir "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
     export FCVM_DATA_DIR
-    exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
+    /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
+    status=$?
+    rm -rf "$FCVM_DATA_DIR"
+    exit "$status"'
 ```
 
 Give the fcvm in each outer VM a data directory of its own, as here. File locks do not reach

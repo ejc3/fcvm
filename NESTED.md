@@ -99,7 +99,10 @@ sudo "$FCVM" exec --name outer-vm --vm -- /bin/sh -c '
     FCVM_DATA_DIR=$(mktemp -d /mnt/fcvm-btrfs/nd/XXXXXXXX) || exit 1
     mkdir "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
     export FCVM_DATA_DIR
-    exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
+    /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
+    status=$?
+    rm -rf "$FCVM_DATA_DIR"
+    exit "$status"'
 ```
 
 The fcvm in each outer VM needs a data directory of its own. File locks do not reach from a guest to
