@@ -1,9 +1,9 @@
 // Memory and speed of builds and settings of one Chromium, on the host and in fcvm clones. See README.md; min.sh calls this.
-//   node min.mjs guard|clones|alone|stack|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures]
+//   node min.mjs guard|clones|alone|stack|dump --arms FILE --out DIR [--reps N] [--warm N] [--pages RE] [--pictures] [--settle MS]
 import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import { parseArgs } from 'node:util';
 
 const { values: opt, positionals: [mode] } = parseArgs({ allowPositionals: true, options: { arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
-  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' } } });
+  warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' } } });
 const cfg = JSON.parse(fs.readFileSync(opt.arms)), ARMS = cfg.arms, OUT = opt.out, CG = cfg.cgroup, HERE = import.meta.dirname;
 const { visual } = await import(cfg.repo + '/tests/lab/score.mjs'), { flags, pngOK } = await import(cfg.repo + '/bench/browsers.mjs');
 const now = () => performance.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -138,7 +138,7 @@ const modes = {
     for (let r = 0; r < +opt.reps; r++) for (const p of pages) for (const [j] of ARMS.entries()) { const a = ARMS[(j + r) % ARMS.length], held = [], y = [], mine = [], k = r;
       { const c = clone(a, k); try { await draw(a, p, c); await sleep(1000); } finally { await end(c); } } // the shared pages this page needs are in memory now
       const base = await settled();
-      try { for (const n of counts) { while (held.length < n) { const c = clone(a, k); held.push(c); await draw(a, p, c); } await sleep(2000); y.push(used() - base); mine.push(held.reduce((s, c) => s + own(c).own, 0)); } }
+      try { for (const n of counts) { while (held.length < n) { const c = clone(a, k); held.push(c); await draw(a, p, c); } await sleep(+opt.settle); y.push(used() - base); mine.push(held.reduce((s, c) => s + own(c).own, 0)); } }
       finally { await Promise.all(held.map((c) => end(c))); }
       row({ clones: a.name, rep: r, snap: a.snaps[k % a.snaps.length].tag, page: p.id, counts, mib: y, own: mine, each: slope(counts, y), own_each: slope(counts, mine) }); }
   },

@@ -3,7 +3,7 @@
 #
 #   min.sh setup                       browsers, fonts and pages at pinned versions (bench/blood-browser/run.sh setup)
 #   min.sh start                       the replay of the recorded sites, the namespace pool, the images' base
-#   min.sh variant NAME [k=v ...]      names a Chromium: shell=DIR flags="..." drop="--a --b" env="A=1 B=2" snaps=3 run="fcvm prepare arguments"
+#   min.sh variant NAME [k=v ...]      names a Chromium: shell=DIR flags="..." drop="--a --b" env="A=1 B=2" snaps=3 cpus=8 run="fcvm prepare arguments"
 #   min.sh MODE OUT ARM... [-- ARGS]   guard | clones | alone | stack | dump; ARM is host:NAME, vm:NAME, blood or bloodvm
 #   min.sh stop
 #
@@ -20,11 +20,11 @@ stock() { dirname "$(find "$WORK/pwb" -type f \( -name chrome-headless-shell -o 
 binary() { ls -d "$1/chrome-headless-shell" "$1/headless_shell" 2>/dev/null | head -1; }
 
 variant() {
-    local name="$1" x; shift; local shell flags="" drop="" env="" snaps=3 run=""; shell="$(stock)"
-    for x in "$@"; do case "${x%%=*}" in shell|flags|drop|env|snaps|run) printf -v "${x%%=*}" '%s' "${x#*=}";; *) echo "BLOCKED: $x" >&2; exit 2;; esac; done
+    local name="$1" x; shift; local shell flags="" drop="" env="" snaps=3 cpus="$CPUS" run=""; shell="$(stock)"
+    for x in "$@"; do case "${x%%=*}" in shell|flags|drop|env|snaps|cpus|run) printf -v "${x%%=*}" '%s' "${x#*=}";; *) echo "BLOCKED: $x" >&2; exit 2;; esac; done
     [ -x "$(binary "$shell")" ] || { echo "BLOCKED: no browser in $shell" >&2; exit 2; }
-    mkdir -p "$V"; jq -n --arg name "$name" --arg dir "$shell" --arg shell "$(binary "$shell")" --arg flags "$flags" --arg drop "$drop" --arg env "$env" --argjson snaps "$snaps" --arg run "$run" \
-        '{name:$name,dir:$dir,shell:$shell,flags:($flags|split(" ")|map(select(.!=""))),drop:($drop|split(" ")|map(select(.!=""))),env:($env|split(" ")|map(select(.!="")|split("=")|{(.[0]):(.[1:]|join("="))})|add // {}),snaps:$snaps,run:$run}' > "$V/$name.json"
+    mkdir -p "$V"; jq -n --arg name "$name" --arg dir "$shell" --arg shell "$(binary "$shell")" --arg flags "$flags" --arg drop "$drop" --arg env "$env" --argjson snaps "$snaps" --arg cpus "$cpus" --arg run "$run" \
+        '{name:$name,dir:$dir,shell:$shell,flags:($flags|split(" ")|map(select(.!=""))),drop:($drop|split(" ")|map(select(.!=""))),env:($env|split(" ")|map(select(.!="")|split("=")|{(.[0]):(.[1:]|join("="))})|add // {}),snaps:$snaps,cpus:$cpus,run:$run}' > "$V/$name.json"
     log "variant $name"
 }
 image() { # DIR -> the image that holds that browser
@@ -34,11 +34,11 @@ image() { # DIR -> the image that holds that browser
 }
 BASE_FLAGS="--force-color-profile=srgb --disable-lcd-text --font-render-hinting=slight --force-device-scale-factor=1 --lang=en-US"
 snapshots() { # NAME: independent snapshots of the variant, the browser started and warm, no test page loaded
-    local n="$1" k j="$V/$1.json" img tag e; local -a more=()
-    if [ "$n" = blood ]; then img=localhost/bb-blood; else img="$(image "$(jq -r .dir "$j")")"; read -r -a more <<< "$(jq -r .run "$j")"
+    local n="$1" k j="$V/$1.json" img tag e cpus="$CPUS"; local -a more=()
+    if [ "$n" = blood ]; then img=localhost/bb-blood; else cpus="$(jq -r --arg d "$CPUS" '.cpus // $d' "$j")"; img="$(image "$(jq -r .dir "$j")")"; read -r -a more <<< "$(jq -r .run "$j")"
         while read -r e; do more+=(--env "$e"); done < <(jq -r '.env|to_entries[]|"\(.key)=\(.value)"' "$j"); more+=(--env "CHROMIUM_EXTRA_FLAGS=$BASE_FLAGS $(jq -r '.flags|join(" ")' "$j")"); fi
     for k in $(seq "$(count "$n")"); do tag="cm-$n-$k"; [ -e "$WORK/$tag.ok" ] && continue; log "snapshot $tag"
-        "$FCVM" podman prepare --tag "$tag" --force --no-record-working-set --name "prep-$tag" --cpu "$CPUS" --mem "$MEM" --network rootless --rootless-stack tun --dns 10.0.2.2 \
+        "$FCVM" podman prepare --tag "$tag" --force --no-record-working-set --name "prep-$tag" --cpu "$cpus" --mem "$MEM" --network rootless --rootless-stack tun --dns 10.0.2.2 \
             --publish 9222:9222 "${more[@]}" "$img" > "$WORK/log/$tag.json" 2> "$WORK/log/$tag.log" || { tail -5 "$WORK/log/$tag.log" >&2; exit 3; }
         touch "$WORK/$tag.ok"; done
 }
