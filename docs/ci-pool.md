@@ -336,7 +336,9 @@ attempts where no other lane failed.
   after the landing.
 - `Host-Root-x64-SnapshotDisabled` failed alone once, for a test that measured the wrong
   rule on an older kernel. `Container-x64` failed alone twice, on one test of a kernel patch.
-- A defect that only a lane outside the pull request's run shows is found on `main`.
+- A defect that only `Host-x64` or `Host-Root-arm64-SnapshotDisabled` shows is found on
+  `main`. One that only `Host-Root-x64-SnapshotDisabled` or `Container-x64` shows is found at
+  the next dispatch that takes them or after a kernel build.
 
 ## Cost
 

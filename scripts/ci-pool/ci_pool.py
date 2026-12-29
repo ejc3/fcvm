@@ -2363,7 +2363,7 @@ def cmd_land(args, gh, default_branch):
         tested = gh.one(f"repos/{gh.repo}/git/commits/{top['sha']}", '.tree.sha')
         if tree != tested:
             note(f'NOTE: {default_branch} moved before the merge, so what landed is a tree no run tested. '
-                 f'Its run on {default_branch} takes every lane.')
+                 f'Its run on {default_branch} takes all {len(MAIN_LANES)} of its lanes.')
     except (Blocked, KeyError, TypeError) as why:
         note(f'could not compare the landed tree with the tested one: {why}')
     return 0
