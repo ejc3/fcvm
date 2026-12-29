@@ -614,7 +614,8 @@ done"#;
 }
 
 /// The guest runs none of the daemons its image leaves out, whatever else would start them (a
-/// systemd generator, D-Bus, another unit), and it reached multi-user.target without them.
+/// systemd generator, D-Bus, another unit), it reached multi-user.target without them, and
+/// ext4 does not read its block bitmaps ahead.
 #[tokio::test]
 async fn the_guest_runs_no_service_it_has_no_use_for() -> Result<()> {
     let name = common::unique_names("guest-services").0;
@@ -645,6 +646,15 @@ async fn the_guest_runs_no_service_it_has_no_use_for() -> Result<()> {
             anyhow::ensure!(!running.contains(daemon), "{daemon} runs:\n{running}");
         }
         anyhow::ensure!(running.contains("systemd-journald"), "ps listed: {running}");
+        let mounts = common::exec_in_vm(pid, &["cat /proc/mounts"]).await?;
+        let root = mounts
+            .lines()
+            .find(|line| line.split(' ').nth(1) == Some("/"))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            !root.contains(" ext4 ") || root.contains("no_prefetch_block_bitmaps"),
+            "the root is mounted as {root}"
+        );
         anyhow::Ok(())
     }
     .await;

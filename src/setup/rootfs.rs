@@ -2017,7 +2017,11 @@ esac
 
 # Mount the real root filesystem
 echo "Mounting $ROOT as real root..."
-mount -o rw "$ROOT" /newroot
+# ext4 reads all its block bitmaps ahead in the background after a mount. A startup snapshot
+# is taken meanwhile, and every clone then did the rest, writing about 0.9 MiB. The allocator
+# reads the ones it needs itself. A root that is not ext4 is mounted by the second command.
+mount -t ext4 -o rw,no_prefetch_block_bitmaps "$ROOT" /newroot 2>/dev/null ||
+    mount -o rw "$ROOT" /newroot
 
 if [ ! -d /newroot/usr ]; then
     echo "ERROR: Failed to mount root filesystem"
@@ -4418,6 +4422,22 @@ branch = "agent/nv2"
             ),
             "systemd starts a getty on the kernel's console by itself"
         );
+    }
+
+    /// ext4 does not read every block bitmap ahead after the mount: a startup snapshot is
+    /// taken while it does, and every clone would then do the rest.
+    ///
+    /// RED BEFORE THE FIX: the root was mounted with the default, which prefetches them.
+    #[test]
+    fn the_root_is_mounted_without_reading_the_block_bitmaps_ahead() {
+        let mount = INITRD_INIT_SCRIPT
+            .find("mount -t ext4 -o rw,no_prefetch_block_bitmaps \"$ROOT\" /newroot")
+            .expect("the initrd mounts the root with the default");
+        // A root that is not ext4 is mounted as before.
+        let other = INITRD_INIT_SCRIPT
+            .find("mount -o rw \"$ROOT\" /newroot")
+            .unwrap();
+        assert!(mount < other);
     }
 
     /// The guest boot does not wait for network-online.target. fc-agent configures the
