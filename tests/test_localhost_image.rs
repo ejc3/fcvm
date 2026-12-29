@@ -53,7 +53,7 @@ async fn test_localhost_overlay_mode_with_user_runs_on_the_store() -> Result<()>
     let suffix = "localhost-overlay-user-store";
     let image_name = image_name_for_suffix(suffix);
     build_marker_image(&image_name, suffix).await?;
-    run_on_the_store(&image_name, "1000:1000", suffix).await
+    run_on_the_store(&image_name, "1000:1000", suffix, true).await
 }
 
 /// A podman store given as a file runs as the image it holds, on a host whose podman does not
@@ -77,11 +77,12 @@ async fn test_podman_store_file_runs_without_the_image_on_the_host() -> Result<(
         .await?;
     anyhow::ensure!(untagged.status.success(), "podman untag: {untagged:?}");
     let image = format!("podman-store:{}", store.display());
-    run_on_the_store(&image, "1000:1000", suffix).await
+    run_on_the_store(&image, "1000:1000", suffix, false).await
 }
 
 /// Run `image` in overlay mode as `user` and check that its files are in the store alone.
-async fn run_on_the_store(image: &str, user: &str, suffix: &str) -> Result<()> {
+/// With `from_pmem`, the image store has to be a DAX mount of a pmem device.
+async fn run_on_the_store(image: &str, user: &str, suffix: &str, from_pmem: bool) -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names(suffix);
     let args = [
         "podman",
@@ -100,6 +101,11 @@ async fn run_on_the_store(image: &str, user: &str, suffix: &str) -> Result<()> {
         common::poll_health_by_pid(fcvm_pid, 180)
             .await
             .context("VM failed to become healthy")?;
+        if from_pmem {
+            for path in ["/run/fcvm-image-store-raw", "/mnt/image-store"] {
+                ensure_dax_mount(fcvm_pid, path, "/dev/pmem0").await?;
+            }
+        }
         let in_store = common::exec_in_vm(
             fcvm_pid,
             &[&format!(
@@ -442,6 +448,134 @@ async fn build_marker_image(image_name: &str, suffix: &str) -> Result<()> {
     .await
 }
 
+/// The guest's mount at `path` is of `device` and has DAX on.
+async fn ensure_dax_mount(pid: u32, path: &str, device: &str) -> Result<()> {
+    let mounts = common::exec_in_vm(pid, &["cat /proc/mounts"]).await?;
+    let line = mounts
+        .lines()
+        .rev()
+        .find(|line| line.split_whitespace().nth(1) == Some(path))
+        .with_context(|| format!("{path} is not mounted:\n{mounts}"))?;
+    let options = line.split_whitespace().nth(3).unwrap_or_default();
+    anyhow::ensure!(
+        line.split_whitespace().next() == Some(device)
+            && options.split(',').any(|option| option == "dax=always"),
+        "{path} is not {device} mounted with dax=always: {line}"
+    );
+    Ok(())
+}
+
+/// A localhost image's store reaches the guest as a virtio-pmem device mounted with DAX,
+/// after the `--pmem` image, which keeps /dev/pmem0. A clone of the run's startup snapshot
+/// reads a file of the image from the same mount.
+#[tokio::test]
+async fn test_localhost_overlay_image_store_is_a_dax_mount_also_in_a_clone() -> Result<()> {
+    let suffix = "overlay-dax";
+    let image_name = image_name_for_suffix(suffix);
+    build_marker_image(&image_name, suffix).await?;
+    let (vm_name, clone, _, _) = common::unique_names(suffix);
+
+    // The --pmem image, on the store: fcvm refuses one on tmpfs or overlayfs.
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").context("creating a directory")?;
+    let extra = dir.path().join("extra.ext4");
+    std::fs::File::create(&extra)?.set_len(16 << 20)?;
+    let made = tokio::process::Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096"])
+        .arg(&extra)
+        .output()
+        .await
+        .context("running mkfs.ext4")?;
+    anyhow::ensure!(made.status.success(), "mkfs.ext4 failed: {made:?}");
+    let spec = format!("{}:/mnt/extra:ro", extra.display());
+    // A key of this run's own, so the startup snapshot is one this run takes.
+    let unique = format!("OVERLAY_DAX_ID={vm_name}");
+
+    let (_child, pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--image-mode",
+            "overlay",
+            "--pmem",
+            &spec,
+            "--env",
+            &unique,
+            "--health-check",
+            "http://localhost/",
+            "--cmd",
+            "nginx -g 'daemon off;'",
+            &image_name,
+        ],
+        &vm_name,
+    )
+    .await
+    .context("spawning fcvm podman run")?;
+
+    let states = fcvm::state::StateManager::new(fcvm::paths::state_dir());
+    let mut clone_pid = None;
+    let mut startup = None;
+    let mut store_copy = None;
+    let result = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        ensure_dax_mount(pid, "/mnt/extra", "/dev/pmem0").await?;
+        ensure_dax_mount(pid, "/mnt/image-store", "/dev/pmem1").await?;
+
+        // The state names the startup snapshot once the run has saved it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let name = loop {
+            let state = states.load_state_by_pid(pid).await?;
+            store_copy = state.config.pmem_devices.first().map(|d| d.path.clone());
+            if let Some(name) = state.config.snapshot_name {
+                if name.contains("-startup") && common::snapshot_exists(&name) {
+                    break name;
+                }
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the run is healthy and its state names no startup snapshot after 180s"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        startup = Some(name.clone());
+        common::kill_process(pid).await;
+
+        let (_clone_child, cloned) = common::spawn_fcvm_with_logs(
+            &["snapshot", "run", "--snapshot", &name, "--name", &clone],
+            &clone,
+        )
+        .await
+        .context("spawning a clone of the startup snapshot")?;
+        clone_pid = Some(cloned);
+        common::poll_health_by_pid(cloned, 180)
+            .await
+            .context("the clone did not turn healthy")?;
+        ensure_dax_mount(cloned, "/mnt/image-store", "/dev/pmem1").await?;
+        let marker = common::exec_in_container(cloned, &[&format!("cat /{STORE_MARKER}")])
+            .await
+            .context("running a command from the image store in the clone")?;
+        anyhow::ensure!(
+            marker.trim() == suffix,
+            "the clone read {:?} from the image's marker file",
+            marker.trim()
+        );
+        Ok(())
+    }
+    .await;
+    if let Some(cloned) = clone_pid {
+        common::kill_process(cloned).await;
+    }
+    common::kill_process(pid).await;
+    if let Some(name) = startup {
+        common::delete_snapshot(&name).await.ok();
+    }
+    if let Some(copy) = store_copy {
+        std::fs::remove_file(copy).ok();
+    }
+    result
+}
+
 /// A VM that runs a localhost image in overlay mode attaches the image's storage image, a
 /// file of the host's image cache, and its snapshot records that path and the SHA-256 of
 /// the file. Exported, the snapshot comes back on a host that has neither it nor the
@@ -503,6 +637,10 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
             disk.parent() == Some(fcvm::paths::image_cache_dir().as_path()) && disk.is_file(),
             "the snapshot's image disk {} is not a file of the image cache",
             disk.display()
+        );
+        anyhow::ensure!(
+            exported.metadata.image_disk_pmem,
+            "the snapshot's image disk is not a virtio-pmem device"
         );
         image_disk = Some(disk.clone());
         let disk_len = std::fs::metadata(&disk)?.len();
