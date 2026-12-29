@@ -97,6 +97,7 @@ sudo "$FCVM" exec --name outer-vm --vm -- dmesg | grep -i kvm
 sudo "$FCVM" exec --name outer-vm --vm -- /bin/sh -c '
     mkdir -p /mnt/fcvm-btrfs/nd
     FCVM_DATA_DIR=$(mktemp -d /mnt/fcvm-btrfs/nd/XXXXXXXX) || exit 1
+    mkdir "$FCVM_DATA_DIR/state" "$FCVM_DATA_DIR/vm-disks"
     export FCVM_DATA_DIR
     exec /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"'
 ```
