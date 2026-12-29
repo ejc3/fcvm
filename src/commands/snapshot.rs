@@ -6477,11 +6477,7 @@ async fn cmd_snapshot_run_inner(
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
         Option<tokio::sync::oneshot::Receiver<crate::health::StartupSnapshotAck>>,
-    ) = if args.startup_snapshot_base_key.is_some()
-        || args.prepare.is_some()
-        || args.write_set_probe
-        || args.record_write_set
-    {
+    ) = if snapshots_at_first_healthy(&args) || args.write_set_probe || args.record_write_set {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Some(tx), Some(rx))
     } else {
@@ -6764,7 +6760,10 @@ async fn cmd_snapshot_run_inner(
             paths::state_dir(),
             Some(health_cancel_token.clone()),
             Some(container_started.clone()),
-            startup_tx,
+            startup_tx.map(|signal| crate::health::FirstHealthy {
+                signal,
+                confirm_running: snapshots_at_first_healthy(&args),
+            }),
         ));
 
         // Get disk path for startup snapshot creation
@@ -8563,6 +8562,12 @@ pub(crate) async fn record_diff_parent(
         })
         .await
         .map(|opt| opt.map(|_| ()))
+}
+
+/// Whether this clone may be snapshotted when it is first healthy. A clone that only records
+/// a write set or a working set waits for that moment too, and takes none.
+fn snapshots_at_first_healthy(args: &SnapshotRunArgs) -> bool {
+    args.startup_snapshot_base_key.is_some() || args.prepare.is_some()
 }
 
 /// Whether a clone may take its namespace from the pool (`crate::netpool`): its VMM must
