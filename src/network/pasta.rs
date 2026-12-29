@@ -775,7 +775,7 @@ fn guest_unanswered_error(
     }
 }
 
-/// Run the TUN forwarder over `tun` on a task of its own, until `cancel` fires or the TUN
+/// Run the TUN forwarder over `tun`, and `packet6` in a namespace that has one, on a task of its own, until `cancel` fires or the TUN
 /// fails. `lease`, for a namespace lent by the pool, is a descriptor of its lease, which the
 /// task keeps open for as long as it runs. The pool lends a namespace again only once every
 /// descriptor of its lease is closed, so a forwarder that outlives its network (dropped
@@ -783,6 +783,7 @@ fn guest_unanswered_error(
 /// TUN it reads.
 fn spawn_forwarder(
     tun: std::os::fd::OwnedFd,
+    packet6: Option<std::os::fd::OwnedFd>,
     cancel: tokio_util::sync::CancellationToken,
     lease: Option<std::os::fd::OwnedFd>,
     host_loopback_ports: Option<super::HostLoopbackPorts>,
@@ -793,7 +794,7 @@ fn spawn_forwarder(
     };
     tokio::spawn(async move {
         let _lease = lease;
-        super::tun_forward::run(tun, config, cancel).await
+        super::tun_forward::run(tun, packet6, config, cancel).await
     })
 }
 
@@ -2199,6 +2200,14 @@ impl PastaNetwork {
             .tun()
             .await
             .context("getting the namespace's TUN from its holder")?;
+        let packet6 = agent.packet6().await?;
+        if packet6.is_some() {
+            info!(
+                vm_id = %self.vm_id,
+                "the namespace may not write /proc/sys, so fcvm carries the guest's IPv6 over a \
+                 packet socket"
+            );
+        }
         // A leased namespace's forwarder holds the lease for as long as it runs.
         let lease = self
             .lease
@@ -2209,6 +2218,7 @@ impl PastaNetwork {
         let cancel = tokio_util::sync::CancellationToken::new();
         self.forwarder = Some(spawn_forwarder(
             tun,
+            packet6,
             cancel.clone(),
             lease,
             self.host_loopback_ports.clone(),
@@ -4050,7 +4060,7 @@ mod tests {
         let (tun, _guest_side) = UnixDatagram::pair().unwrap();
         let (lease, pools_end) = UnixStream::pair().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()), None);
+        let forwarder = spawn_forwarder(tun.into(), None, cancel.clone(), Some(lease.into()), None);
         drop(forwarder);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
@@ -4079,7 +4089,7 @@ mod tests {
             .find("Lease::try_clone_connection")
             .expect("the lease is not duplicated");
         let spawned = body
-            .find("spawn_forwarder(\n            tun,\n            cancel.clone(),\n            lease,")
+            .find("spawn_forwarder(\n            tun,\n            packet6,\n            cancel.clone(),\n            lease,")
             .expect("the forwarder is not spawned with the lease");
         assert!(cloned < spawned, "{body}");
     }
@@ -4934,11 +4944,16 @@ mod tests {
     }
 
     /// The gateway constants the egress proxy and the TUN forwarder map to host loopback
-    /// are the addresses the guest is given.
+    /// are the addresses the guest is given, and the forwarder speaks for the bridge under
+    /// the bridge's own address and MAC.
     #[test]
     fn the_gateway_addresses_agree_with_the_guest_configuration() {
         assert_eq!(GUEST_GATEWAY_V4.to_string(), GUEST_GATEWAY);
         assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
+        let forwarder = crate::network::tun_forward::ForwarderConfig::default();
+        assert_eq!(forwarder.gateway_v6, GUEST_GATEWAY_V6);
+        assert_eq!(forwarder.bridge_v6, NAMESPACE_IPV6);
+        assert_eq!(forwarder.bridge_mac, namespace_mac());
     }
 
     /// A restored clone with no published port may ask a pool for its namespace under

@@ -1,10 +1,11 @@
 //! What a rootless namespace holds, as text: one line per link, address, route, policy
 //! rule, neighbour, bridge forwarding entry, extra queueing discipline, per-link network
 //! setting (forwarding, reverse-path filter, proxy neighbour, routes on a link without
-//! carrier) and cached route that holds a path MTU or a redirect, plus counts of nftables
-//! tables and of sockets in use by protocol. Two namespaces built the same way read the
-//! same, and a namespace a VM has left reads as it did when it was built, or it is not
-//! reused.
+//! carrier, and what a router advertisement can change: every `net.ipv6.conf` one and the
+//! IPv6 neighbour timers) and cached route that holds a path MTU or a redirect, plus counts
+//! of nftables tables and of sockets in use by protocol. Two namespaces built the same way
+//! read the same, and a namespace a VM has left reads as it did when it was built, or it is
+//! not reused.
 //!
 //! The pool does not clean a namespace between VMs by walking a list of what a VM might
 //! have changed. The only writers inside a namespace are its holder, pasta and the guest's
@@ -49,8 +50,8 @@
 //!   again from its next frame.
 
 use super::rtnl::{
-    Message, Rtnl, RTM_GETADDR, RTM_GETLINK, RTM_GETNEIGH, RTM_GETNETCONF, RTM_GETQDISC,
-    RTM_GETROUTE, RTM_GETRULE,
+    Message, Rtnl, NDTA_PARMS, NDTPA_IFINDEX, RTM_GETADDR, RTM_GETLINK, RTM_GETNEIGH,
+    RTM_GETNEIGHTBL, RTM_GETNETCONF, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
 };
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -62,6 +63,9 @@ const IFLA_MTU: u16 = 4;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
+const IFLA_AF_SPEC: u16 = 26;
+/// Within `IFLA_AF_SPEC`, under the family: the link's `net.ipv6.conf.LINK.*` values.
+const IFLA_INET6_CONF: u16 = 2;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
@@ -148,6 +152,15 @@ fn attr(message: &Message, skip: usize, kind: u16) -> Option<&[u8]> {
         .map(|(_, value)| value)
 }
 
+/// The attribute `kind` of an attribute that holds others.
+fn nested(value: &[u8], kind: u16) -> Option<Vec<u8>> {
+    let message = Message {
+        kind: 0,
+        payload: value.to_vec(),
+    };
+    attr(&message, 0, kind).map(<[u8]>::to_vec)
+}
+
 fn cstr(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
 }
@@ -177,16 +190,8 @@ pub fn fingerprint(tap: &str) -> Result<String> {
     for link in &links {
         let index = u32_at(&link.payload, 4);
         let kind = attr(link, 16, IFLA_LINKINFO)
-            .and_then(|info| {
-                Message {
-                    kind: 0,
-                    payload: info.to_vec(),
-                }
-                .attrs(0)
-                .into_iter()
-                .find(|(k, _)| *k == IFLA_INFO_KIND)
-                .map(|(_, v)| cstr(v))
-            })
+            .and_then(|info| nested(info, IFLA_INFO_KIND))
+            .map(|kind| cstr(&kind))
             .unwrap_or_else(|| "-".into());
         lines.push(format!(
             "link {} flags={:#x} mtu={} mac={} master={} kind={kind}",
@@ -198,6 +203,12 @@ pub fn fingerprint(tap: &str) -> Result<String> {
                 .map(|v| name(u32_at(v, 0)))
                 .unwrap_or_else(|| "-".into()),
         ));
+        if let Some(conf) = attr(link, 16, IFLA_AF_SPEC)
+            .and_then(|families| nested(families, libc::AF_INET6 as u16))
+            .and_then(|inet6| nested(&inet6, IFLA_INET6_CONF))
+        {
+            lines.push(format!("ipv6 settings {} {}", name(index), hex(&conf)));
+        }
     }
 
     for entry in rtnl
@@ -287,6 +298,29 @@ pub fn fingerprint(tap: &str) -> Result<String> {
                 address(family as u8, dst)
             ));
         }
+    }
+
+    // The two timers of IPv6 neighbour discovery an advertisement sets, for each link. The
+    // table's own parameters, in a message with no link, are the host's.
+    const NDTPA_BASE_REACHABLE_TIME: u16 = 4;
+    const NDTPA_RETRANS_TIME: u16 = 5;
+    for table in rtnl
+        .dump(RTM_GETNEIGHTBL, &[libc::AF_INET6 as u8, 0, 0, 0])
+        .context("listing neighbour parameters")?
+    {
+        let Some(parameters) = attr(&table, 4, NDTA_PARMS) else {
+            continue;
+        };
+        let Some(link) = nested(parameters, NDTPA_IFINDEX) else {
+            continue;
+        };
+        let timer = |kind| nested(parameters, kind).map(|value| hex(&value));
+        lines.push(format!(
+            "ipv6 neighbour timers {} reachable={:?} retransmit={:?}",
+            name(u32_at(&link, 0)),
+            timer(NDTPA_BASE_REACHABLE_TIME),
+            timer(NDTPA_RETRANS_TIME),
+        ));
     }
 
     for qdisc in rtnl
