@@ -1632,6 +1632,10 @@ pub struct ServeArgs {
     /// (default), fcvm's own forwarder with no pasta process, or pasta.
     #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Who pulls each sandbox's registry image, as `podman run --pull` takes it
+    #[arg(long, value_enum, default_value_t = PullSide::Guest)]
+    pub pull: PullSide,
 }
 
 /// Default for `fcvm serve --create-timeout`.
