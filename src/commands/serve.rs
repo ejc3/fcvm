@@ -649,6 +649,11 @@ async fn create_sandbox(
             return gateway_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
         }
     }
+    if let Some(command) = &req.command {
+        if let Err(e) = crate::commands::podman::split_cmd(command) {
+            return gateway_error(StatusCode::BAD_REQUEST, format!("Invalid command: {e}"));
+        }
+    }
     let env = key_value_flags(env_map);
     let labels = key_value_flags(req.labels.unwrap_or_default());
     let args = podman_run_args(
@@ -2038,6 +2043,31 @@ mod tests {
         vm.exit_code = Some(3);
         let refused = accept_notice(&vm, &mut gone).unwrap_err();
         assert!(refused.contains("exit code Some(3)"), "{refused}");
+    }
+
+    /// A `command` that `podman run --cmd` could not split is the client's error, answered
+    /// before any child is started. The server here has no fcvm to start.
+    #[tokio::test]
+    async fn a_command_that_cannot_be_split_is_refused_before_a_vm_is_started() {
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin: PathBuf::from("/nonexistent/fcvm"),
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(1),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            write_sets: None,
+        });
+        let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
+        let response = create_sandbox(State(state), Json(request)).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing closing quote"), "{body}");
     }
 
     /// `--create-timeout` reaches the duration a create waits; without it the wait stays 120 s.

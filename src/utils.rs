@@ -1,6 +1,7 @@
 //! Utility functions for process management and system operations.
 
 use anyhow::Context as _;
+use std::borrow::Cow;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,6 +9,37 @@ use std::thread;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{info, warn};
+
+/// `text` with the query of every URL cut: a query can be a signature that lets anybody who
+/// reads it read the object, and what fcvm prints ends up in logs. A query is what follows a
+/// `?` up to the next space and holds a letter or a digit, with or without a scheme before it.
+/// It need not be a name and a value, and it can hold quotes, so only the punctuation at the
+/// very end of the word stays.
+pub fn without_queries(text: &str) -> Cow<'_, str> {
+    let ends = |c: char| c.is_whitespace() || c.is_control();
+    let query = |word: &str| {
+        word.find('?')
+            .filter(|at| word[at + 1..].contains(char::is_alphanumeric))
+    };
+    if !text.split(ends).any(|word| query(word).is_some()) {
+        return text.into();
+    }
+    let mut shown = String::new();
+    for part in text.split_inclusive(ends) {
+        let word = part.trim_end_matches(ends);
+        match query(word) {
+            Some(at) => {
+                let kept = word.trim_end_matches(|c| "\"'`<>()[]{},:;.".contains(c));
+                shown += &word[..=at];
+                shown += "...";
+                shown += &word[kept.len()..];
+            }
+            None => shown += word,
+        }
+        shown += &part[word.len()..];
+    }
+    shown.into()
+}
 
 /// Event-driven watch on a directory for "a file appeared / changed" conditions.
 ///

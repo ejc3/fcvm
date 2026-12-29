@@ -871,7 +871,10 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A source whose first read fails, or has no header within half the
+(through the `ffmpeg` CLI). While the broadcast runs and draws a 1080-line image, the one source
+is its aggregator's stream of the whole image instead: a decoder for every tile takes the CPUs
+the broadcast's encoder needs. A stop after a capture that failed on it reads the regions and
+tiles again. A source whose first read fails, or has no header within half the
 time left to the capture time, is read once more; the second read has until the stop's capture
 ends. A frame more than 5 frames past the capture time is refused. A capture that can start
 only with less than 1 s left to that time, or after it (a place filled late), takes the frame
@@ -3430,6 +3433,15 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   when a retry does not start), to take effect a second after that; a publishing pipeline that stops is
   started again after 1 s, doubling to 30 s. A viewer that falls behind the stream starts
   again from the newest keyframe.
+- In an aggregator that pushes (the broadcast) the old composite does not stop at
+  `from_frame`: it sends every slot until the new layout is ready, and the new one starts at
+  the slot after its last. The stream therefore goes on when a new tile's first frame is late.
+  At `from_frame` the old composite gives the new one 3 slots' time to be ready, so a re-tile
+  whose tiles are all on time still switches at that frame. From `from_frame` on it draws the
+  frames its tiles deliver where their headers put them, the newest on top, and leaves the last
+  picture where no tile draws any more. A layout with another `epoch_unix_ms` switches at
+  `from_frame`, as in a region's stream. The page takes a region's frames from `from_t` on for
+  the new generation's, so the aggregators it reads keep the rule above.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
   the fcvm half of a 1920 x 1080 image is 960 x 1080. `?h=` is accepted and ignored. A
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than
