@@ -1200,8 +1200,7 @@ pub(super) mod tests {
         assert!(fake.vars.lock().unwrap().contains_key("fcvm-lam-other-1"));
     }
 
-    /// A handle whose actor only answers, for the reconciler's reports.
-    /// A handle whose commands are taken and answered with nothing.
+    /// A handle whose actor only answers, for the reports of the code under test.
     pub(in crate::fleet::coord) fn quiet_handle() -> super::super::Handle {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<super::super::Cmd>(4096);
         tokio::spawn(async move {
