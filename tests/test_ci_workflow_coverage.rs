@@ -7606,3 +7606,113 @@ mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
+
+/// The source of the test binary `name`: its file, and the modules it declares other than the
+/// helpers every binary shares.
+fn test_binary_source(tests: &Path, name: &str) -> String {
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    let mut source = read(&tests.join(format!("{name}.rs"))).expect("read a test binary's source");
+    let modules: Vec<String> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(';'))
+        .filter(|module| !["common", "fleet_support"].contains(module))
+        .map(str::to_string)
+        .collect();
+    for module in modules {
+        let places = [
+            tests.join(name).join(format!("{module}.rs")),
+            tests.join(format!("{module}.rs")),
+            tests.join(&module).join("mod.rs"),
+        ];
+        source.extend(places.iter().find_map(|path| read(path)));
+    }
+    source
+}
+
+/// Whether a test binary with this source starts VMs: it uses the shared helpers that spawn
+/// fcvm, calls the library's `start_vm`, or finds the fcvm binary and passes it a command
+/// that runs one.
+fn starts_vms(source: &str) -> bool {
+    let compact: String = source.split_whitespace().collect();
+    let helpers = source.contains("spawn_fcvm") || source.contains("VmFixture");
+    let library = compact.contains("start_vm(");
+    let finds = source.contains("find_fcvm_binary") || source.contains("CARGO_BIN_EXE_fcvm");
+    let runs = [r#""podman","run""#, r#""snapshot","run""#, r#""serve","#];
+    helpers || library || (finds && runs.iter().any(|command| compact.contains(command)))
+}
+
+/// `.config/nextest.toml` puts a test in a VM test group by its name, and a VM test with
+/// another name got neither the group's cap nor its timeout (#3151). So every binary that
+/// starts VMs is also named by `binary()` in the filter of an override that has a group.
+#[test]
+fn every_binary_that_starts_vms_is_in_a_vm_test_group() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join(".config/nextest.toml"))
+        .expect("read .config/nextest.toml");
+    let config: toml::Table = text.parse().expect("parse .config/nextest.toml");
+    let grouped: Vec<String> = config["profile"]["default"]["overrides"]
+        .as_array()
+        .expect("the default profile's overrides")
+        .iter()
+        .filter(|entry| entry.get("test-group").is_some())
+        .map(|entry| {
+            let filter = entry["filter"].as_str().expect("a filter");
+            filter.split_whitespace().collect()
+        })
+        .collect();
+    let in_a_group = |name: &str| {
+        let term = format!("binary({name})");
+        grouped.iter().any(|filter: &String| {
+            filter
+                .match_indices(&term)
+                .any(|(at, _)| !filter[..at].ends_with('!'))
+        })
+    };
+
+    // These match what `starts_vms` looks for and start no VM.
+    const STARTS_NONE: [&str; 3] = [
+        // Holds the strings looked for.
+        "test_ci_workflow_coverage",
+        // Runs fcvm only to see it refuse its arguments or print help.
+        "test_cli_parsing",
+        // Gives the helper that captures a child's output children that are not fcvm.
+        "test_log_capture",
+    ];
+    // These start VMs through code that does not show it.
+    const STARTS_UNSEEN: [&str; 2] = ["test_image_bake", "test_race_gym"];
+
+    let tests = root.join("tests");
+    let mut binaries = BTreeSet::new();
+    for entry in std::fs::read_dir(&tests).expect("list tests/") {
+        let path = entry.expect("an entry of tests/").path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            let name = path.file_stem().unwrap().to_str().expect("a UTF-8 name");
+            binaries.insert(name.to_string());
+        }
+    }
+    for name in STARTS_NONE.iter().chain(&STARTS_UNSEEN) {
+        assert!(
+            binaries.contains(*name),
+            "tests/{name}.rs is gone: take it off the list"
+        );
+    }
+    for name in STARTS_NONE {
+        assert!(
+            starts_vms(&test_binary_source(&tests, name)),
+            "{name} no longer looks like a binary that starts VMs: take it off STARTS_NONE"
+        );
+    }
+    let missing: Vec<&String> = binaries
+        .iter()
+        .filter(|name| !STARTS_NONE.contains(&name.as_str()))
+        .filter(|name| {
+            STARTS_UNSEEN.contains(&name.as_str()) || starts_vms(&test_binary_source(&tests, name))
+        })
+        .filter(|name| !in_a_group(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these test binaries start VMs and no override with a test-group names them: {missing:?}. \
+         Add `binary(<name>)` to the snapshot-tests or vm-tests filter in .config/nextest.toml"
+    );
+}

@@ -261,7 +261,7 @@ mod runtime_workers_tests {
     fn main_sizes_its_runtime_from_the_command() {
         let main = include_str!("../main.rs");
         let parse = main
-            .find("let cli = cli::Cli::parse();")
+            .find("let cli = cli::Cli::try_parse()")
             .expect("main parses first");
         let built = main
             .find("fcvm::cli::build_runtime(&cli.cmd)")

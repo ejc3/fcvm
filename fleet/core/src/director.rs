@@ -22,7 +22,7 @@
 //! late vote or a renderer that gets the scene late never sees the path move under it.
 //! Times are scene seconds; legs last whole seconds so the timeline is exact.
 
-use crate::scene::{Keyframe, WeatherKey};
+use crate::scene::{time_of_day_at, Keyframe, TimeOfDayKey, WeatherKey};
 use crate::terrain::ground_h;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -280,6 +280,10 @@ pub const DAY_START: usize = 11;
 /// The time of day at the stop held at `step`.
 pub fn tod_of_step(step: u64) -> f64 {
     DAY_CYCLE[(step as usize + DAY_START) % DAY_CYCLE.len()]
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
 }
 
 /// Cloud cover by stop, a short cycle around the default 0.5.
@@ -956,38 +960,44 @@ impl Director {
             .map(|n| self.flight_to(self.step + 1, self.current, n).0)
     }
 
-    /// The time of day at scene time `now_t`: the current stop's, moving on toward the next
-    /// stop's (always forward through the day) while the camera flies there. Evenly, except
-    /// through the night, which passes quickly in the middle of its flight.
+    /// The time of day at scene time `now_t`, which `time_of_day_keys` give: what a renderer
+    /// that does not take the keys is posted, once a tick.
     pub fn time_of_day(&self, now_t: f64) -> f64 {
-        let here = tod_of_step(self.step);
-        let tod = match self.arrive_next_at() {
-            Some(at) if now_t >= self.hold_until() => {
-                let u = ((now_t - self.hold_until()) / (at - self.hold_until())).clamp(0.0, 1.0);
-                let ahead = (tod_of_step(self.step + 1) - here).rem_euclid(1.0);
-                if ahead > 0.2 {
-                    // through the night: the last of dusk over the first 35% of the
-                    // flight, the dark middle over 30%, the start of dawn over the rest
-                    let a = (DUSK_ENDS - here).max(0.0);
-                    let c = (tod_of_step(self.step + 1) - DAWN_STARTS)
-                        .rem_euclid(1.0)
-                        .min(ahead - a);
-                    let b = ahead - a - c;
-                    let f = if u < 0.35 {
-                        a * u / 0.35
-                    } else if u < 0.65 {
-                        a + b * (u - 0.35) / 0.3
-                    } else {
-                        a + b + c * (u - 0.65) / 0.35
-                    };
-                    (here + f).rem_euclid(1.0)
-                } else {
-                    (here + ahead * u).rem_euclid(1.0)
-                }
-            }
-            _ => here,
+        let tod = time_of_day_at(&self.time_of_day_keys(), now_t).expect("there is a key");
+        round4(tod)
+    }
+
+    /// The scene's time of day keys: the current stop's and, once the next stop is decided,
+    /// its own at its arrival (always forward through the day). It moves evenly while the
+    /// camera flies there, except through the night, which passes quickly in the middle of
+    /// its flight. Like the keyframes, they change only when a stop is decided or reached,
+    /// so every renderer has a flight's light before the flight starts.
+    pub fn time_of_day_keys(&self) -> Vec<TimeOfDayKey> {
+        let key = |t: f64, time_of_day: f64| TimeOfDayKey {
+            t,
+            time_of_day: round4(time_of_day),
         };
-        (tod * 1e4).round() / 1e4
+        let here = tod_of_step(self.step);
+        let Some(at) = self.arrive_next_at() else {
+            return vec![key(self.arrive_t, here)];
+        };
+        let next = tod_of_step(self.step + 1);
+        let from = self.hold_until();
+        let mut keys = vec![key(from, here)];
+        let ahead = (next - here).rem_euclid(1.0);
+        if ahead > 0.2 {
+            // through the night: the last of dusk over the first 35% of the flight, the
+            // dark middle over 30%, the start of dawn over the rest
+            let dusk = (DUSK_ENDS - here).max(0.0);
+            let dawn = (next - DAWN_STARTS).rem_euclid(1.0).min(ahead - dusk);
+            keys.push(key(from + 0.35 * (at - from), here + dusk));
+            keys.push(key(
+                from + 0.65 * (at - from),
+                (next - dawn).rem_euclid(1.0),
+            ));
+        }
+        keys.push(key(at, next));
+        keys
     }
 
     /// The scene's weather keys: the current stop's weather from its arrival and, once the
@@ -1364,6 +1374,34 @@ mod tests {
             );
             t += 0.1;
         }
+    }
+
+    /// Tiles went dark one after another because each took the time of day when its post
+    /// arrived (#3154). With the keys, what a tile draws depends on the frame alone: scenes
+    /// published up to `DECIDE_LEAD_SECS` apart give the same light in every frame, so a post
+    /// may be that late.
+    #[test]
+    fn a_scene_two_seconds_old_gives_the_light_of_the_newest_one() {
+        let mut d = Director::new(6, 0.0);
+        let mut published = vec![d.time_of_day_keys()];
+        let mut nights = 0;
+        for s in 1..=2400 {
+            d.tick(s as f64);
+            let keys = d.time_of_day_keys();
+            assert!(keys.windows(2).all(|k| k[0].t < k[1].t), "{keys:?}");
+            nights += (keys.len() == 4 && published.last() != Some(&keys)) as usize;
+            published.push(keys);
+        }
+        for s in DECIDE_LEAD_SECS as usize..published.len() {
+            let (old, newest) = (&published[s - DECIDE_LEAD_SECS as usize], &published[s]);
+            // The frames drawn while the scene of second `s` is the newest.
+            for f in 0..30 {
+                let t = s as f64 + f as f64 / 30.0;
+                let (a, b) = (time_of_day_at(old, t), time_of_day_at(newest, t));
+                assert_eq!(a, b, "at t={t} from {old:?} and {newest:?}");
+            }
+        }
+        assert!(nights >= 2, "the run passes through {nights} nights");
     }
 
     #[test]

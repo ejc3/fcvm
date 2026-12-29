@@ -259,6 +259,25 @@ impl ImportHost {
     }
 }
 
+/// An import's tag names a snapshot that is on this host. `--from` says something else about it.
+#[derive(Debug)]
+pub(crate) struct TagTaken {
+    pub tag: String,
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for TagTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (tag, dir) = (&self.tag, self.dir.display());
+        write!(
+            f,
+            "snapshot '{tag}' exists on this host ({dir}); delete it to import the archive"
+        )
+    }
+}
+
+impl std::error::Error for TagTaken {}
+
 /// What an import installed.
 #[derive(Debug)]
 pub(crate) struct Imported {
@@ -492,10 +511,11 @@ where
 /// Fail if anything has the name of the tag's directory.
 fn ensure_tag_is_free(dir: &Path, tag: &str) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => bail!(
-            "snapshot '{tag}' exists on this host ({}); delete it to import the archive",
-            dir.display()
-        ),
+        Ok(_) => Err(TagTaken {
+            tag: tag.to_string(),
+            dir: dir.to_path_buf(),
+        }
+        .into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("reading {}", dir.display())),
     }
@@ -5357,6 +5377,42 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(imported.working_set, ImportedWorkingSet::NotCarried);
+            remove_snapshot_dir(&fake.dir()).await.unwrap();
+        }
+    }
+
+    /// An import that `--from` makes and that finds its tag taken does not say to delete the
+    /// snapshot, which another command's VMs may run on.
+    #[tokio::test]
+    async fn a_fetch_of_a_snapshot_that_is_here_says_how_to_use_it() {
+        let (fake, archive) = exported().await;
+        for memory_here in [true, false] {
+            super::import_snapshot(
+                &host_of(&fake),
+                ArchiveInput::InOrder(Cursor::new(archive.clone())),
+            )
+            .await
+            .unwrap();
+            if !memory_here {
+                std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+            }
+            let taken = super::import_snapshot(
+                &host_of(&fake),
+                ArchiveInput::InOrder(Cursor::new(archive.clone())),
+            )
+            .await
+            .unwrap_err();
+            let said = format!(
+                "{:#}",
+                crate::commands::snapshot_remote::explain_taken(taken)
+            );
+            assert!(!said.contains("delete"), "{said}");
+            assert!(said.contains(&format!("--snapshot {TAG}")), "{said}");
+            assert_eq!(
+                said.contains("snapshot hold --from"),
+                !memory_here,
+                "{said}"
+            );
             remove_snapshot_dir(&fake.dir()).await.unwrap();
         }
     }

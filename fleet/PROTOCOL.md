@@ -292,7 +292,8 @@ configuration own those. Two names differ from what the page (#1143) assumed:
   towering cumulus every fifth stop in daylight, crepuscular rays when the sun is low, and
   a snow line between 0.7 and 2.3 km over 36 stops. The current stop's weather holds from
   its arrival; once the next stop is decided its weather is published at its arrival, and
-  the renderer eases into it over the flight.
+  the renderer eases into it over the flight. The time of day is published the same way
+  (`time_of_day_keys`), with the night's passage as two keys inside its flight.
 
 **Clients and limits.** Every limit counts per client address, not per connection: the
 `CF-Connecting-IP` header when the coordinator runs with `--trust-cf-connecting-ip`
@@ -871,7 +872,10 @@ that streams direct runs none), to each of its placed tiles' renderers at its he
 1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
 decodes the first frame at or after that scene time (every stream draws the same frame
 times, so the parts are one frame), places each in the whole image and encodes one JPEG
-(through the `ffmpeg` CLI). A source whose first read fails, or has no header within half the
+(through the `ffmpeg` CLI). While the broadcast runs and draws a 1080-line image, the one source
+is its aggregator's stream of the whole image instead: a decoder for every tile takes the CPUs
+the broadcast's encoder needs. A stop after a capture that failed on it reads the regions and
+tiles again. A source whose first read fails, or has no header within half the
 time left to the capture time, is read once more; the second read has until the stop's capture
 ends. A frame more than 5 frames past the capture time is refused. A capture that can start
 only with less than 1 s left to that time, or after it (a place filled late), takes the frame
@@ -2788,8 +2792,9 @@ agent posts `scene` plus the slot's `rect` to each running renderer as
 `POST http://<publish ip>:<port>/scene`, with the scene token as the bearer token
 (renderer, "Access"), and the body
 `{"epoch_unix_ms", "rect", "layout_generation", "rect_from_frame", "previous_rect",
-"image_aspect", "camera", "time_of_day", "words", "lights", "weather"}` (`weather` only when
-the scene has weather keys: renderer `POST /scene`, "Weather"). The
+"image_aspect", "camera", "time_of_day", "time_of_day_keys", "words", "lights", "weather"}`
+(`weather` and `time_of_day_keys` only when the scene has such keys: renderer `POST /scene`,
+"Weather" and "Time of day keys"). The
 coordinator posts the same body to each EC2 tile's renderer
 (`POST https://ec2-<n>.<zone>/scene`). A tile is reported `running` only after its
 renderer has taken the scene: a viewer streams a running tile at once, and a renderer
@@ -3430,6 +3435,15 @@ keyframe every 2 s, High profile 4:2:0, BT.709 limited range). Decoding and enco
   when a retry does not start), to take effect a second after that; a publishing pipeline that stops is
   started again after 1 s, doubling to 30 s. A viewer that falls behind the stream starts
   again from the newest keyframe.
+- In an aggregator that pushes (the broadcast) the old composite does not stop at
+  `from_frame`: it sends every slot until the new layout is ready, and the new one starts at
+  the slot after its last. The stream therefore goes on when a new tile's first frame is late.
+  At `from_frame` the old composite gives the new one 3 slots' time to be ready, so a re-tile
+  whose tiles are all on time still switches at that frame. From `from_frame` on it draws the
+  frames its tiles deliver where their headers put them, the newest on top, and leaves the last
+  picture where no tile draws any more. A layout with another `epoch_unix_ms` switches at
+  `from_frame`, as in a region's stream. The page takes a region's frames from `from_t` on for
+  the new generation's, so the aggregators it reads keep the rule above.
 - The region's size is its share of a whole image `--image-height` tall (default 1080):
   the fcvm half of a 1920 x 1080 image is 960 x 1080. `?h=` is accepted and ignored. A
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than
@@ -3661,6 +3675,7 @@ broadcast; they never appear in a browser's snapshot.
 | `image_aspect` | whole image width / height | 0.1 to 10 |
 | `camera` | keyframes; sorted by `t` on arrival | 1 to 4096 entries; `fov_deg` (vertical) 1 to 170 |
 | `time_of_day` | sun position: 0.25 sunrise, 0.5 noon, 0.75 sunset (the built-in scene uses 0.245, golden hour) | 0 to 1 |
+| `time_of_day_keys` | the same by scene time: `{"t", "time_of_day"}` (see "Time of day keys") | optional; at most 64; absent, null or empty means `time_of_day` in every frame |
 | `words` | viewer text: `{"text", "t", "text_style"}` (see "Words, the clock and lights") | optional; may be empty |
 | `lights` | viewer lights | optional; may be empty; `color` components 0 to 64 |
 | `weather` | weather keys: `{"t", "cover", "towers", "rays", "snow_line_km"}` (see "Weather") | optional; at most 64; absent, null or empty means the defaults throughout |
@@ -3798,6 +3813,29 @@ which is the sky through round 13.
 
 A field outside its range, or a key without `t`, is refused with `400` naming
 the field. A change of the weather a hold draws starts a new hold.
+
+#### Time of day keys
+
+`time_of_day` takes effect in the frame after its scene arrives, so while the day moves two
+tiles whose posts arrive apart draw different light in the same frame (#3154).
+`time_of_day_keys` is a list of `{"t", "time_of_day"}`, and with it a frame's light depends
+only on its scene time: between two keys the time of day moves evenly and always forward
+through the day (0.815 to 0.185 passes midnight); before the first key and after the last the
+nearest key holds. `time_of_day` is then not drawn, and stays required. `t` is a finite
+number, `time_of_day` is 0 to 1, both are required in a key, and keys are sorted by `t` on
+arrival.
+
+- **A late or lost post.** The coordinator publishes a flight's keys when it decides the next
+  stop, 2 s before the flight starts, the last one at the arrival. A tile that gets no scene
+  after that draws the whole flight's light and then holds the arrival's, which is the light
+  of the whole stay. A tile whose post of the flight itself is more than 2 s late holds the
+  light of the stop before until the post arrives, and then has the light of the others.
+- **A held camera** (a borrowed tile) draws each frame's own light, not its hold's start's as
+  the weather does. While the light moves its frames accumulate nothing, as with a moving
+  camera; its clouds and water stay the hold's.
+- **Mixed versions.** The coordinator goes on posting `time_of_day` once a second during a
+  flight. A renderer from before the keys ignores them and draws that; a renderer given no
+  keys draws `time_of_day`.
 
 ### `GET /frames?h=<height>&q=<quality>` (WebSocket)
 
@@ -4361,7 +4399,7 @@ The renderer's `POST /scene` body with `"type": "scene"`, plus the phone's field
 | `stamp` | write the frame number `k` (the `t = k / 60` grid) into the bottom 8 rows: 32 cells across the surface, most significant bit first, white for 1 and black for 0, for the phone streamer to read and crop. With `held`, the top bit is set and the app lifts its bars and info screen 8 rows above the screen's bottom, so the band shows below them (the bit stays set for 10 frames after `held` ends, while they come down) | optional boolean, default false |
 | `held` | a viewer holds this phone (the phone streamer sets it while the scene names a holder): the phone draws the whole image on its own, at its own aspect, with the held camera instead of `camera`, 5.5 m in front of the phone's own robot and following it along the lawn, until a scene without it arrives. The robot is a grown walker near the front of the lawn, the k-th of them for the phone in column k of `rect` | optional boolean, default false |
 | `layout_generation`, `rect_from_frame`, `previous_rect` | as the renderer's: frames before `rect_from_frame` (on the renderer's 1/30 s grid) use `previous_rect` | optional |
-| `time_of_day`, `weather`, `budget` | the renderer's; accepted and ignored | |
+| `time_of_day`, `time_of_day_keys`, `weather`, `budget` | the renderer's; accepted and ignored | |
 
 A scene replaces the previous one whole. Unknown fields are ignored.
 
