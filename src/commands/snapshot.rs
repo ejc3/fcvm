@@ -1658,7 +1658,8 @@ async fn hold_snapshot(
 /// Give a held snapshot without a list of the pages that its VMs use (`storage::prefault_list`) one
 /// of those they write, which its write set knows: `written`, that it came with, or its own. Each
 /// VM then has its copies of them before it runs. Without that every copy interrupts all
-/// processors, and on 96 arm64 cores no more than 84 VMs started in a second.
+/// processors, and on 96 arm64 cores no more than 84 VMs started in a second. A list made of a
+/// set that no VM of the snapshot recorded is replaced once one has.
 ///
 /// `of` is the generation that is held, of `memory` bytes. A snapshot that replaced it meanwhile gets
 /// no list.
@@ -1671,9 +1672,6 @@ async fn list_written_pages(
 ) -> Result<()> {
     use crate::storage::{prefault_list, write_set};
     let dir = snapshots.join(snapshot);
-    if dir.join(prefault_list::FILE).exists() {
-        return Ok(());
-    }
     let _generation = super::common::acquire_snapshot_dir_lock(&dir, false).await?;
     let now = SnapshotManager::new(snapshots)
         .load_snapshot_with_generation(snapshot)
@@ -1682,11 +1680,34 @@ async fn list_written_pages(
         return Ok(());
     }
     let image = &now.0.memory_path;
+    let target = match image.exists() {
+        true => Some(write_set::Target::at_restore(
+            &dir,
+            image,
+            &dir.join("config.json"),
+        )?),
+        false => None,
+    };
+    let listed = dir.join(prefault_list::FILE).exists();
+    // What a VM of this snapshot recorded, else what came with it or what its create gave it.
+    let recorded = target.as_ref().and_then(|target| target.recorded());
+    if let Some(recorded) = recorded {
+        let text = std::fs::read_to_string(recorded)
+            .with_context(|| format!("reading {}", recorded.display()))?;
+        let pages = write_set::parse(&text)?;
+        return match listed {
+            true => prefault_list::replace_provisional(&dir, memory, &pages),
+            false => prefault_list::install_written(&dir, memory, &pages),
+        };
+    }
+    if listed {
+        return Ok(());
+    }
     let written = match written {
-        None if image.exists() => {
-            let own = write_set::Target::at_restore(&dir, image, &dir.join("config.json"))?;
-            write_set::parent_set(&own)?
-        }
+        None => match &target {
+            Some(target) => write_set::parent_set(target)?,
+            None => None,
+        },
         written => written,
     };
     let Some(written) = written else {
@@ -1696,7 +1717,7 @@ async fn list_written_pages(
         );
         return Ok(());
     };
-    prefault_list::install_written(&dir, memory, &write_set::parse(&written)?)
+    prefault_list::install_provisional(&dir, memory, &write_set::parse(&written)?)
 }
 
 async fn hold_until(
@@ -2854,6 +2875,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
+                        super::common::SourceGuest::InUse,
                     )
                 };
                 if args.gpu_warm {
@@ -6477,11 +6499,7 @@ async fn cmd_snapshot_run_inner(
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
         Option<tokio::sync::oneshot::Receiver<crate::health::StartupSnapshotAck>>,
-    ) = if args.startup_snapshot_base_key.is_some()
-        || args.prepare.is_some()
-        || args.write_set_probe
-        || args.record_write_set
-    {
+    ) = if snapshots_at_first_healthy(&args) || args.write_set_probe || args.record_write_set {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Some(tx), Some(rx))
     } else {
@@ -6764,7 +6782,10 @@ async fn cmd_snapshot_run_inner(
             paths::state_dir(),
             Some(health_cancel_token.clone()),
             Some(container_started.clone()),
-            startup_tx,
+            startup_tx.map(|signal| crate::health::FirstHealthy {
+                signal,
+                confirm_running: snapshots_at_first_healthy(&args),
+            }),
         ));
 
         // Get disk path for startup snapshot creation
@@ -8563,6 +8584,12 @@ pub(crate) async fn record_diff_parent(
         })
         .await
         .map(|opt| opt.map(|_| ()))
+}
+
+/// Whether this clone may be snapshotted when it is first healthy. A clone that only records
+/// a write set or a working set waits for that moment too, and takes none.
+fn snapshots_at_first_healthy(args: &SnapshotRunArgs) -> bool {
+    args.startup_snapshot_base_key.is_some() || args.prepare.is_some()
 }
 
 /// Whether a clone may take its namespace from the pool (`crate::netpool`): its VMM must
@@ -11208,6 +11235,69 @@ mod tests {
             .unwrap();
         let list = dir.join(crate::storage::prefault_list::FILE);
         assert!(list.exists(), "the snapshot's write set was not read");
+    }
+
+    /// A list that was made from the set a create or a pack gave the snapshot is replaced once a
+    /// VM of the snapshot has recorded its own set: the first lists far more than VMs write.
+    #[tokio::test]
+    async fn a_hold_replaces_a_provisional_list_once_a_set_is_recorded() {
+        // The set is beside the memory, or came with the snapshot's manifest.
+        for came_with in [None, Some("0 65536\n".to_string())] {
+            let root = tempfile::tempdir().unwrap();
+            let snapshots = root.path().to_path_buf();
+            let config = a_snapshot(&snapshots);
+            let dir = snapshots.join("base");
+            let set = crate::storage::write_set::Target::at_restore(
+                &dir,
+                &config.memory_path,
+                &dir.join("config.json"),
+            )
+            .unwrap();
+            if came_with.is_none() {
+                std::fs::write(set.provisional(), "0 65536\n").unwrap();
+            }
+            let holds = |written| {
+                let snapshots = snapshots.clone();
+                list_written_pages(snapshots, "base", config.generation_id, 1 << 20, written)
+            };
+            let list = dir.join(crate::storage::prefault_list::FILE);
+            holds(came_with.clone()).await.unwrap();
+            let listed = || crate::storage::prefault_list::pages(&list).unwrap();
+            assert_eq!(listed(), [(0, 65536)]);
+
+            std::fs::write(set.sidecar(), "0 4096\n").unwrap();
+            holds(came_with).await.unwrap();
+            assert_eq!(listed(), [(0, 4096)], "the provisional list stayed");
+        }
+    }
+
+    /// `snapshot prefault-list` puts its list in place of the one that is there.
+    #[tokio::test]
+    async fn a_hold_keeps_a_recorded_list_when_a_set_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let config = a_snapshot(&snapshots);
+        let dir = snapshots.join("base");
+        let set = crate::storage::write_set::Target::at_restore(
+            &dir,
+            &config.memory_path,
+            &dir.join("config.json"),
+        )
+        .unwrap();
+        std::fs::write(set.provisional(), "0 65536\n").unwrap();
+        let holds = || {
+            let snapshots = snapshots.clone();
+            list_written_pages(snapshots, "base", config.generation_id, 1 << 20, None)
+        };
+        holds().await.unwrap();
+
+        let recorded = crate::storage::prefault_list::list_of(&[(65536, 4096)]);
+        std::fs::write(dir.join("new"), &recorded).unwrap();
+        let list = dir.join(crate::storage::prefault_list::FILE);
+        std::fs::rename(dir.join("new"), &list).unwrap();
+        std::fs::write(set.sidecar(), "0 4096\n").unwrap();
+        holds().await.unwrap();
+        assert_eq!(std::fs::read(&list).unwrap(), recorded, "it was replaced");
     }
 
     #[tokio::test]

@@ -17,8 +17,9 @@ use crate::cli::ServeArgs;
 use crate::commands::exec::{run_exec_in_vm_captured, ExecOutput};
 use crate::state::{HealthStatus, StateManager, VmState};
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -26,11 +27,11 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
 // ============================================================================
@@ -646,6 +647,11 @@ async fn create_sandbox(
     if let Some(url) = &req.health_check {
         if let Err(e) = crate::health::parse_health_check_url(url) {
             return gateway_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        }
+    }
+    if let Some(command) = &req.command {
+        if let Err(e) = crate::commands::podman::split_cmd(command) {
+            return gateway_error(StatusCode::BAD_REQUEST, format!("Invalid command: {e}"));
         }
     }
     let env = key_value_flags(env_map);
@@ -1693,6 +1699,101 @@ async fn reaper_task(state: SharedState) {
 }
 
 // ============================================================================
+// Routes
+// ============================================================================
+
+/// Why a request is refused, or `None` to let it through.
+///
+/// The server checks no credentials, and a web page open in a browser on this host can reach
+/// 127.0.0.1. A browser sends `Origin` on a page's WebSocket upgrades and on its cross-origin
+/// requests that could change something or read the answer. The programs that call this API
+/// send none. So an `Origin` other than the server's own is refused. A page whose own name
+/// resolves to 127.0.0.1 (DNS rebinding) is same-origin to the browser, but its `Host` is that
+/// name, so a `Host` that is not loopback is refused too.
+fn refusal(headers: &HeaderMap) -> Option<&'static str> {
+    // The one value of a header, if there is exactly one and it is text.
+    let only = |name: HeaderName| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        }
+    };
+    let Some((host, port)) = only(header::HOST)
+        .and_then(host_and_port)
+        .filter(|(host, _)| is_loopback(host))
+    else {
+        return Some("the Host header does not name a loopback address");
+    };
+    if !headers.contains_key(header::ORIGIN) {
+        return None;
+    }
+    let own = only(header::ORIGIN)
+        .and_then(|origin| origin.strip_prefix("http://"))
+        .and_then(host_and_port)
+        .is_some_and(|(h, p)| h.eq_ignore_ascii_case(host) && p == port);
+    (!own).then_some("requests from another web origin are refused")
+}
+
+/// Splits `host[:port]`; no port means 80. An IPv6 host keeps its brackets.
+fn host_and_port(authority: &str) -> Option<(&str, u16)> {
+    let end = match authority.strip_prefix('[') {
+        Some(rest) => rest.find(']')? + 2,
+        None => authority.find(':').unwrap_or(authority.len()),
+    };
+    let (host, port) = authority.split_at(end);
+    if port.is_empty() {
+        return Some((host, 80));
+    }
+    let digits = port.strip_prefix(':')?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, digits.parse().ok()?))
+}
+
+fn is_loopback(host: &str) -> bool {
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
+        None => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        }
+    }
+}
+
+async fn refuse_web_pages(request: Request, next: Next) -> Response {
+    match refusal(request.headers()) {
+        Some(why) => gateway_error(StatusCode::FORBIDDEN, why),
+        None => next.run(request).await,
+    }
+}
+
+fn router(state: SharedState) -> Router {
+    Router::new()
+        // Gateway endpoints
+        .route("/v1/sandboxes", post(create_sandbox).get(list_sandboxes))
+        .route(
+            "/v1/sandboxes/{id}",
+            get(get_sandbox).delete(destroy_sandbox),
+        )
+        // Sandbox daemon endpoints
+        .route("/s/{id}/health", get(health))
+        .route("/s/{id}/ready", get(ready))
+        .route("/s/{id}/run/code", post(run_code))
+        .route("/s/{id}/run/command", post(run_command))
+        .route("/s/{id}/files", get(list_files).post(create_file))
+        .route(
+            "/s/{id}/files/{*path}",
+            get(read_file).head(file_exists).delete(delete_file),
+        )
+        .route("/s/{id}/terminals", post(create_terminal))
+        .route("/s/{id}", get(ws_terminal))
+        .layer(middleware::from_fn(refuse_web_pages))
+        .with_state(state)
+}
+
+// ============================================================================
 // Main entry point
 // ============================================================================
 
@@ -1811,27 +1912,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
     // Spawn idle timeout reaper
     tokio::spawn(reaper_task(state.clone()));
 
-    let app = Router::new()
-        // Gateway endpoints
-        .route("/v1/sandboxes", post(create_sandbox).get(list_sandboxes))
-        .route(
-            "/v1/sandboxes/{id}",
-            get(get_sandbox).delete(destroy_sandbox),
-        )
-        // Sandbox daemon endpoints
-        .route("/s/{id}/health", get(health))
-        .route("/s/{id}/ready", get(ready))
-        .route("/s/{id}/run/code", post(run_code))
-        .route("/s/{id}/run/command", post(run_command))
-        .route("/s/{id}/files", get(list_files).post(create_file))
-        .route(
-            "/s/{id}/files/{*path}",
-            get(read_file).head(file_exists).delete(delete_file),
-        )
-        .route("/s/{id}/terminals", post(create_terminal))
-        .route("/s/{id}", get(ws_terminal))
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+    let app = router(state.clone());
 
     // Graceful shutdown on SIGTERM/SIGINT
     let shutdown_state = state.clone();
@@ -1962,6 +2043,31 @@ mod tests {
         vm.exit_code = Some(3);
         let refused = accept_notice(&vm, &mut gone).unwrap_err();
         assert!(refused.contains("exit code Some(3)"), "{refused}");
+    }
+
+    /// A `command` that `podman run --cmd` could not split is the client's error, answered
+    /// before any child is started. The server here has no fcvm to start.
+    #[tokio::test]
+    async fn a_command_that_cannot_be_split_is_refused_before_a_vm_is_started() {
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin: PathBuf::from("/nonexistent/fcvm"),
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(1),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            write_sets: None,
+        });
+        let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
+        let response = create_sandbox(State(state), Json(request)).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing closing quote"), "{body}");
     }
 
     /// `--create-timeout` reaches the duration a create waits; without it the wait stays 120 s.
@@ -2150,5 +2256,205 @@ mod tests {
         let cmd = result.unwrap();
         assert_eq!(cmd[0], "sh");
         assert!(cmd[2].contains("export MY_VAR='hello'"));
+    }
+
+    fn headers(hosts: &[&str], origins: &[&str]) -> HeaderMap {
+        use axum::http::HeaderValue;
+        let mut headers = HeaderMap::new();
+        for (name, values) in [(header::HOST, hosts), (header::ORIGIN, origins)] {
+            for value in values {
+                headers.append(&name, HeaderValue::from_str(value).unwrap());
+            }
+        }
+        headers
+    }
+
+    #[test]
+    fn only_the_servers_own_origin_and_a_loopback_host_pass() {
+        let allowed: &[(&str, &[&str])] = &[
+            ("localhost:8090", &[]),
+            ("LocalHost:8090", &[]),
+            ("localhost", &[]),
+            ("127.0.0.1:8090", &[]),
+            ("127.200.3.4:1", &[]),
+            ("[::1]:8090", &[]),
+            ("[::1]", &[]),
+            ("localhost:8090", &["http://localhost:8090"]),
+            ("127.0.0.1:8090", &["http://127.0.0.1:8090"]),
+            ("[::1]:8090", &["http://[::1]:8090"]),
+            ("localhost:80", &["http://localhost"]),
+        ];
+        let refused: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&[""], &[]),
+            (&["example.com"], &[]),
+            (&["example.com:8090"], &[]),
+            (&["localhost.example.com:8090"], &[]),
+            (&["127.0.0.1.example.com"], &[]),
+            (&["192.0.2.1:8090"], &[]),
+            (&["0.0.0.0:8090"], &[]),
+            (&["[::]:8090"], &[]),
+            (&["[2001:db8::1]:8090"], &[]),
+            (&["::1"], &[]),
+            (&["[::1"], &[]),
+            (&["[::1]8090"], &[]),
+            (&["127.1:8090"], &[]),
+            (&["localhost:"], &[]),
+            (&["localhost:+80"], &[]),
+            (&["localhost:65536"], &[]),
+            (&["user@localhost:8090"], &[]),
+            (&["localhost/x"], &[]),
+            (&["localhost:8090", "example.com"], &[]),
+            (&["localhost:8090"], &["http://example.com"]),
+            (&["localhost:8090"], &["http://localhost:3000"]),
+            (&["localhost:8090"], &["https://localhost:8090"]),
+            (&["localhost:8090"], &["http://127.0.0.1:8090"]),
+            (&["localhost:8090"], &["http://localhost:8090/"]),
+            (&["localhost:8090"], &["localhost:8090"]),
+            (&["localhost:8090"], &["null"]),
+            (&["localhost:8090"], &[""]),
+            (
+                &["localhost:8090"],
+                &["http://localhost:8090", "http://example.com"],
+            ),
+            (&["example.com"], &["http://example.com"]),
+        ];
+        let mut wrong = Vec::new();
+        for (host, origins) in allowed {
+            if refusal(&headers(&[host], origins)).is_some() {
+                wrong.push(format!("refused Host {host:?} Origin {origins:?}"));
+            }
+        }
+        for (hosts, origins) in refused {
+            if refusal(&headers(hosts, origins)).is_none() {
+                wrong.push(format!("allowed Host {hosts:?} Origin {origins:?}"));
+            }
+        }
+        let mut opaque = headers(&["localhost:8090"], &[]);
+        opaque.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_bytes(b"http://\xff").unwrap(),
+        );
+        if refusal(&opaque).is_none() {
+            wrong.push("allowed an Origin that is not text".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One request on a connection of its own: the status and the body.
+    async fn send(addr: std::net::SocketAddr, request: String) -> (u16, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let (mut head, mut length) = (Vec::new(), 0);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0, "{head:?}");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push(line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let status = head[0].split(' ').nth(1).unwrap().parse().unwrap();
+            (status, String::from_utf8(body).unwrap())
+        };
+        tokio::time::timeout(Duration::from_secs(120), exchange)
+            .await
+            .expect("no response from the router")
+    }
+
+    #[tokio::test]
+    async fn a_web_page_cannot_use_the_api() {
+        // A sandbox with no VM behind it, so that the terminal route would upgrade.
+        let entry = SandboxEntry {
+            sandbox: SandboxProcess {
+                child: ChildGuard { child: None },
+                vm_id: "vm-test".into(),
+                name: "example".into(),
+                vsock_socket_path: "/nonexistent/vsock".into(),
+            },
+            runtime: None,
+            created_at: Timestamp::now(),
+            timeout_ms: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::from([("vm-test".to_string(), entry)])),
+            port: addr.port(),
+            // A create that got through fails here instead of starting a VM.
+            fcvm_bin: "/nonexistent/fcvm".into(),
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(1),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            write_sets: None,
+        });
+        let server = tokio::spawn(axum::serve(listener, router(state)).into_future());
+
+        let request = |line: &str, host: &str, extra: &str| {
+            format!("{line} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
+        };
+        let own = format!("127.0.0.1:{}", addr.port());
+        let page = "Origin: http://example.com\r\n";
+        let cross_post = request(
+            "POST /v1/sandboxes",
+            &own,
+            &format!("{page}Content-Type: application/json\r\nContent-Length: 2\r\n"),
+        ) + "{}";
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                       Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let requests = [
+            ("cross-origin POST", cross_post),
+            ("cross-origin GET", request("GET /v1/sandboxes", &own, page)),
+            (
+                "cross-origin WebSocket",
+                request("GET /s/vm-test", &own, &format!("{page}{upgrade}")),
+            ),
+            (
+                "foreign Host",
+                request("GET /v1/sandboxes", "example.com", ""),
+            ),
+            ("unknown path", request("GET /nothing", &own, page)),
+            ("plain GET", request("GET /v1/sandboxes", &own, "")),
+            (
+                "own-origin WebSocket",
+                request(
+                    "GET /s/unknown",
+                    &own,
+                    &format!("Origin: http://{own}\r\n{upgrade}"),
+                ),
+            ),
+        ];
+        let mut answers = Vec::new();
+        for (what, request) in requests {
+            let (status, body) = send(addr, request).await;
+            if status == 403 {
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["success"], false, "{what}: {body}");
+                assert!(body["error"].is_string(), "{what}: {body}");
+            }
+            answers.push((what, status));
+        }
+        server.abort();
+        assert_eq!(
+            answers,
+            [
+                ("cross-origin POST", 403),
+                ("cross-origin GET", 403),
+                ("cross-origin WebSocket", 403),
+                ("foreign Host", 403),
+                ("unknown path", 403),
+                ("plain GET", 200),
+                ("own-origin WebSocket", 404),
+            ]
+        );
     }
 }

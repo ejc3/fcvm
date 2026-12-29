@@ -18,12 +18,8 @@
 //! [`FLUSH_BUDGET`] the prepare goes on without it, as the snapshot is correct either way
 //! and only its clones' writes depend on it.
 //!
-//! The writes run in a child process (`fc-agent --sync-filesystems`), not on a thread of
-//! the one-shot. The host learns that the prepare finished when the one-shot exits, and a
-//! process does not exit while one of its threads is inside `syncfs`: Tokio's runtime waits
-//! for a `spawn_blocking` task at shutdown, and the kernel does not reap a thread group
-//! while one of its threads is in an uninterruptible wait. A child that outlives the budget
-//! is left to finish on its own, and init reaps it.
+//! The writes run in a child process (`fc-agent --sync-filesystems`), which is left behind
+//! past the budget ([`crate::bounded_child`] says why it is not a thread).
 
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -140,35 +136,11 @@ pub async fn flush_dirty_page_cache(budget: Duration) {
 /// waiting at most `budget` for it, and log the result. Past the budget the child is left
 /// running and nothing here waits for it again. Returns the report of a write-back that
 /// finished in time.
-pub async fn flush_with(budget: Duration, mut command: tokio::process::Command) -> Option<Flushed> {
-    use tokio::io::AsyncReadExt;
+pub async fn flush_with(budget: Duration, command: tokio::process::Command) -> Option<Flushed> {
     let started = Instant::now();
     let before = read_dirty_kib();
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(false);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!(
-                "[fc-agent] snapshot prepare: the page cache write-back did not start: {error}"
-            );
-            return None;
-        }
-    };
-    let mut stdout = child.stdout.take();
-    let finished = async {
-        let mut out = String::new();
-        if let Some(stdout) = stdout.as_mut() {
-            stdout.read_to_string(&mut out).await?;
-        }
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>((out, status))
-    };
-    match tokio::time::timeout(budget, finished).await {
-        Ok(Ok((out, status))) => match parse_flushed(&out) {
+    match crate::bounded_child::run_or_leave(budget, command).await {
+        Ok(Some((status, out))) => match parse_flushed(&out) {
             Some(flushed) if status.success() => {
                 for (point, error) in &flushed.failed {
                     eprintln!("[fc-agent] snapshot prepare: syncfs {point}: {error}");
@@ -192,11 +164,11 @@ pub async fn flush_with(budget: Duration, mut command: tokio::process::Command) 
                 None
             }
         },
-        Ok(Err(error)) => {
+        Err(error) => {
             eprintln!("[fc-agent] snapshot prepare: the page cache write-back failed: {error}");
             None
         }
-        Err(_) => {
+        Ok(None) => {
             eprintln!(
                 "[fc-agent] snapshot prepare: the page cache write-back took longer than \
                  {budget:?}; snapshotting without waiting for it (dirty_kib_before={})",

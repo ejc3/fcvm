@@ -2,7 +2,9 @@
 //! tun`): fcvm's replacement for pasta's datagram paths.
 //!
 //! The VM's namespace routes everything it does not deliver locally into a TUN device whose
-//! descriptor this module holds. Each packet the guest sends there is one of:
+//! descriptor this module holds. Where the namespace may not forward IPv6, the guest's IPv6
+//! packets come from a packet socket on the bridge instead ([`super::packet6`]). Each packet
+//! is one of:
 //!
 //! - UDP: a flow, keyed by the guest's source and the destination, carried on a host UDP
 //!   socket connected to the destination. Replies come back as IP packets from the original
@@ -44,7 +46,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::unix::AsyncFd;
+use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -52,9 +54,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const PROTO_ICMP: u8 = 1;
-const PROTO_TCP: u8 = 6;
+pub(super) const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
-const PROTO_ICMPV6: u8 = 58;
+pub(super) const PROTO_ICMPV6: u8 = 58;
 
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_DEST_UNREACH: u8 = 3;
@@ -111,6 +113,10 @@ pub struct ForwarderConfig {
     pub reap_interval: Duration,
     /// The most flows open at once.
     pub max_flows: usize,
+    /// The bridge's IPv6 address and MAC, for the packets of [`super::packet6`] that come from
+    /// the namespace itself.
+    pub bridge_v6: Ipv6Addr,
+    pub bridge_mac: [u8; 6],
     /// The TUN's MTU: no packet longer than this is written to it.
     pub mtu: usize,
     /// The VM's `--host-loopback-ports`: a datagram or echo request it refuses opens no flow.
@@ -131,6 +137,8 @@ impl Default for ForwarderConfig {
             icmp_idle: Duration::from_secs(60),
             reap_interval: Duration::from_secs(5),
             max_flows: 4096,
+            bridge_v6: "fd00::1".parse().expect("a valid IPv6 address"),
+            bridge_mac: [0x02, 0xfc, 0x00, 0x00, 0x02, 0x01],
             mtu: 65520,
             host_loopback_ports: None,
         }
@@ -156,11 +164,12 @@ pub struct Counters {
     pub dropped_host_errors: AtomicU64,
     pub dropped_oversize: AtomicU64,
     pub dropped_stray_echo: AtomicU64,
+    pub dropped_to_guest: AtomicU64,
     pub refused_by_limit: AtomicU64,
 }
 
 impl Counters {
-    fn bump(counter: &AtomicU64) {
+    pub(super) fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -184,13 +193,15 @@ impl Counters {
             ("dropped_host_errors", read(&self.dropped_host_errors)),
             ("dropped_oversize", read(&self.dropped_oversize)),
             ("dropped_stray_echo", read(&self.dropped_stray_echo)),
+            ("dropped_to_guest", read(&self.dropped_to_guest)),
             ("refused_by_limit", read(&self.refused_by_limit)),
         ]
     }
 }
 
 /// Where the forwarder reads the guest's packets and writes packets for it. The TUN in
-/// production ([`TunIo`]); a pair of channels in tests.
+/// production ([`TunIo`]), with a packet socket for IPv6 where the namespace needs one
+/// ([`super::packet6::TunAndBridge`]); a pair of channels in tests.
 #[async_trait::async_trait]
 pub trait PacketIo: Send + Sync {
     /// Read one IP packet into `buf`, returning its length. Must be cancel safe: the
@@ -223,14 +234,19 @@ impl TunIo {
         let fd = unsafe { AsyncFd::register(tun) }.map_err(io::Error::from)?;
         Ok(Self { fd })
     }
-}
 
-#[async_trait::async_trait]
-impl PacketIo for TunIo {
-    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let mut guard = self.fd.readable().await?;
-            match guard.try_io(|fd| {
+    /// Wait until a packet can be read, for [`Self::try_recv`].
+    pub(super) async fn readable(&self) -> io::Result<AsyncFdReadyGuard<'_, OwnedFd>> {
+        self.fd.readable().await
+    }
+
+    /// Read one packet, or `None` when there is none after all.
+    pub(super) fn try_recv(
+        mut ready: AsyncFdReadyGuard<'_, OwnedFd>,
+        buf: &mut [u8],
+    ) -> Option<io::Result<usize>> {
+        ready
+            .try_io(|fd| {
                 // SAFETY: reading into a buffer this function borrows mutably.
                 let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n < 0 {
@@ -238,9 +254,17 @@ impl PacketIo for TunIo {
                 } else {
                     Ok(n as usize)
                 }
-            }) {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
+            })
+            .ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl PacketIo for TunIo {
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(read) = Self::try_recv(self.readable().await?, buf) {
+                return read;
             }
         }
     }
@@ -265,9 +289,15 @@ impl PacketIo for TunIo {
     }
 }
 
-/// Serve the TUN `tun` until `cancel` fires or the TUN fails.
-pub async fn run(tun: OwnedFd, config: ForwarderConfig, cancel: CancellationToken) -> Result<()> {
-    Forwarder::new(config).run(tun, cancel).await
+/// Serve the TUN `tun`, and `packet6` in a namespace that has one, until `cancel` fires or
+/// the TUN fails.
+pub async fn run(
+    tun: OwnedFd,
+    packet6: Option<OwnedFd>,
+    config: ForwarderConfig,
+    cancel: CancellationToken,
+) -> Result<()> {
+    Forwarder::new(config).run(tun, packet6, cancel).await
 }
 
 /// The forwarder, with its counters readable while it runs and after it ends.
@@ -288,10 +318,21 @@ impl Forwarder {
         self.counters.clone()
     }
 
-    /// Serve a TUN device.
-    pub async fn run(self, tun: OwnedFd, cancel: CancellationToken) -> Result<()> {
-        let io = TunIo::new(tun).context("registering the TUN with the runtime")?;
-        self.run_io(io, cancel).await
+    /// Serve a TUN device, and the packet socket for the guest's IPv6 when there is one.
+    pub async fn run(
+        self,
+        tun: OwnedFd,
+        packet6: Option<OwnedFd>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let tun = TunIo::new(tun).context("registering the TUN with the runtime")?;
+        let Some(socket) = packet6 else {
+            return self.run_io(tun, cancel).await;
+        };
+        let bridge = super::packet6::Port::new(socket, &self.config, self.counters())
+            .context("registering the IPv6 packet socket with the runtime")?;
+        self.run_io(super::packet6::TunAndBridge { tun, bridge }, cancel)
+            .await
     }
 
     /// Serve any packet source and sink.
@@ -1239,23 +1280,23 @@ fn open_ping_socket(dest: IpAddr) -> io::Result<OwnedFd> {
 // Packets
 
 #[derive(Debug, PartialEq, Eq)]
-enum ParseError {
+pub(super) enum ParseError {
     Malformed,
     Unsupported,
 }
 
 #[derive(Debug)]
-struct IpPacket<'a> {
+pub(super) struct IpPacket<'a> {
     src: IpAddr,
     dst: IpAddr,
-    protocol: u8,
+    pub(super) protocol: u8,
     /// The TTL, or IPv6's hop limit.
     ttl: u8,
     /// The transport header and data, cut to the length the IP header gives.
-    payload: &'a [u8],
+    pub(super) payload: &'a [u8],
 }
 
-fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
+pub(super) fn parse_ip(packet: &[u8]) -> std::result::Result<IpPacket<'_>, ParseError> {
     let first = *packet.first().ok_or(ParseError::Malformed)?;
     match first >> 4 {
         4 => {
@@ -1400,7 +1441,7 @@ fn checksum(data: &[u8]) -> u16 {
 }
 
 /// The checksum of a transport segment with its pseudo-header.
-fn transport_checksum(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> u16 {
+pub(super) fn transport_checksum(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> u16 {
     let mut sum = 0u32;
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -1424,7 +1465,7 @@ fn transport_checksum(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) ->
 
 /// An IP packet from `src` to `dst` carrying `segment` (whose checksum, if any, is already
 /// set). `None` when it would not fit an IP length field.
-fn build_ip(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn build_ip(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> Option<Vec<u8>> {
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
             let total = 20 + segment.len();
@@ -1486,7 +1527,7 @@ fn build_port_unreachable(offending: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The ICMP error `(type, code, rest of header)` from `from` to `to`, quoting `offending`.
-fn build_icmp_error(
+pub(super) fn build_icmp_error(
     from: IpAddr,
     to: IpAddr,
     (kind, code, rest): (u8, u8, u32),

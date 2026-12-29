@@ -326,6 +326,60 @@ async fn a_health_check_covers_the_notifications_that_came_before_it() {
     monitor.await.unwrap();
 }
 
+/// A VM without a health check URL is healthy at its container's start notification. Only a
+/// caller that snapshots it at that moment has podman asked in the guest first.
+///
+/// `fcvm serve`'s recording clone is told of its first Healthy as well. It used to ask, and
+/// the exec wrote 10 MiB into the write set every later clone was given. The guest here
+/// answers no exec, so a monitor that asks never says healthy.
+#[tokio::test]
+async fn only_a_snapshot_at_first_healthy_asks_podman_in_the_guest() {
+    let base_dir = create_unique_test_dir();
+    paths::init_with_paths(&base_dir, &base_dir);
+    let manager = StateManager::new(base_dir.join("state"));
+    manager.init().await.unwrap();
+    let mut told = Vec::new();
+    for confirm_running in [true, false] {
+        let vm_id = format!("first-healthy-{confirm_running}");
+        let runtime_dir = base_dir.join("vm-disks").join(&vm_id);
+        let mut state = vm_state(&vm_id, std::process::id(), NetworkConfig::default(), "");
+        state.config.health_check_url = None;
+        state.config.vm_runtime_dir = Some(runtime_dir.clone());
+        manager.save_state(&state).await.unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(runtime_dir.join("container-ready"), "ready\n").unwrap();
+
+        let (signal, first) = tokio::sync::oneshot::channel();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let monitor = fcvm::health::spawn_health_monitor_full(
+            vm_id,
+            Some(std::process::id()),
+            base_dir.join("state"),
+            Some(stop.clone()),
+            None,
+            Some(fcvm::health::FirstHealthy {
+                signal,
+                confirm_running,
+            }),
+        );
+        told.push((first, stop, monitor));
+    }
+    let (first, _, _) = &mut told[1];
+    let ack = tokio::time::timeout(Duration::from_secs(120), first)
+        .await
+        .expect("a monitor that takes no snapshot waited for podman in the guest")
+        .unwrap();
+    ack.send(()).unwrap();
+    assert!(
+        told[0].0.try_recv().is_err(),
+        "a snapshot would be taken of a container nobody confirmed running"
+    );
+    for (_, stop, monitor) in told {
+        stop.cancel();
+        monitor.await.unwrap();
+    }
+}
+
 /// Answer every request on `listener` with `status`, counting them in `hits`.
 fn answer_with(
     listener: tokio::net::TcpListener,

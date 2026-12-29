@@ -52,6 +52,18 @@ pub fn spawn_health_monitor_with_cancel(
 /// too, so an aborted snapshot path can never wedge health reporting.
 pub type StartupSnapshotAck = oneshot::Sender<()>;
 
+/// What a caller wants told when the VM is first healthy.
+pub struct FirstHealthy {
+    /// Takes the signal, with the ack that ends the monitor's hold on Healthy.
+    pub signal: oneshot::Sender<StartupSnapshotAck>,
+    /// Ask podman in the guest whether the container is running now before a start
+    /// notification counts as healthy. Only a snapshot taken at that moment needs it. The
+    /// exec of `fcvm exec` and podman writes about 10 MiB of guest memory, so a clone that
+    /// records what a restore writes must not ask: every later clone of its snapshot would
+    /// be given those pages.
+    pub confirm_running: bool,
+}
+
 /// Spawn a health monitor with full configuration options.
 ///
 /// Parameters:
@@ -62,7 +74,7 @@ pub type StartupSnapshotAck = oneshot::Sender<()>;
 /// - `container_started`: Optional wake-up the status listener fires when fc-agent reports
 ///   the container started. The state on disk is what the monitor checks; this only ends
 ///   its sleep early.
-/// - `startup_healthy_tx`: Optional channel to signal when health first becomes Healthy.
+/// - `first_healthy`: Optional signal for when health first becomes Healthy.
 ///   This triggers startup snapshot creation, which PAUSES the VM (the memory dump can
 ///   take tens of seconds under I/O load). A paused VM cannot answer forwarded ports or
 ///   execs, so the monitor sends an ack channel along with the signal and defers
@@ -74,7 +86,7 @@ pub fn spawn_health_monitor_full(
     state_dir: PathBuf,
     cancel_token: Option<CancellationToken>,
     container_started: Option<std::sync::Arc<tokio::sync::Notify>>,
-    startup_healthy_tx: Option<oneshot::Sender<StartupSnapshotAck>>,
+    first_healthy: Option<FirstHealthy>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let state_manager = StateManager::new(state_dir);
@@ -99,7 +111,7 @@ pub fn spawn_health_monitor_full(
         let mut is_healthy = false;
 
         // Oneshot channel for startup snapshot notification (can only fire once)
-        let mut startup_tx = startup_healthy_tx;
+        let mut first_healthy = first_healthy;
 
         // Throttle health check failure logs to once per second (simple local variable)
         let mut last_failure_log: Option<Instant> = None;
@@ -160,7 +172,7 @@ pub fn spawn_health_monitor_full(
                 &vm_id,
                 pid,
                 &mut last_failure_log,
-                startup_tx.is_some(),
+                first_healthy.as_ref().is_some_and(|h| h.confirm_running),
             )
             .await;
             let check_duration = check_start.elapsed();
@@ -178,9 +190,9 @@ pub fn spawn_health_monitor_full(
             // ls` poller) can observe Healthy while the vCPUs are paused. The snapshot
             // path acks when done; a dropped ack (abort/shutdown) unblocks us too.
             if health_status == HealthStatus::Healthy && !is_healthy {
-                if let Some(tx) = startup_tx.take() {
+                if let Some(first) = first_healthy.take() {
                     let (ack_tx, ack_rx) = oneshot::channel::<()>();
-                    if tx.send(ack_tx).is_ok() {
+                    if first.signal.send(ack_tx).is_ok() {
                         info!(target: "health-monitor",
                             "signaling startup snapshot trigger; deferring Healthy until its pause is over");
                         let acked = if let Some(ref token) = cancel_token {

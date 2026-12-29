@@ -367,13 +367,13 @@ pub(crate) struct Watch {
     /// Looks at this freeze that were not counted because its boundary was being worked
     /// on.
     uncounted: u32,
-    /// Looks at this freeze that were not counted because a source's boundary was owed
-    /// and its host could still be asking for the resume.
+    /// Looks past the deadline that did not thaw this freeze because a source's boundary
+    /// was owed and its host could still be asking for the resume.
     asked: u32,
 }
 
-/// How many looks at one freeze go uncounted while a source's boundary is owed and its
-/// gate is still installed (`snapshot_network::source_gate_is_owed`): the
+/// How many looks past the deadline leave a freeze alone while its source's boundary is
+/// owed and its gate is still installed (`snapshot_network::source_gate_is_owed`): the
 /// host's whole bound on asking for the resume (`SOURCE_REOPEN_BOUND`, 150 s, at one look
 /// a second). Between two of the host's tries nobody holds the boundary lock, so those
 /// looks used to count, and the thaw could land about 90 s into the 150: a container
@@ -418,7 +418,12 @@ pub(crate) fn watchdog_in(env: &Env, watch: &mut Watch) -> usize {
         };
     }
     let working = watch.uncounted < UNCOUNTED_LOOKS_CAP && (env.boundary_in_progress)();
-    let asking = !working && watch.asked < SOURCE_REOPEN_LOOKS && (env.source_owed)();
+    // Asked only once the deadline has come. Before it the answer changes nothing, and a
+    // clone, which wakes with its source's freeze and owed boundary and cannot tell itself
+    // from that source until it has read the host's restore document, would pay for the
+    // `iptables` in memory of its own.
+    let due = watch.looks + 1 >= DEADLINE_LOOKS;
+    let asking = !working && due && watch.asked < SOURCE_REOPEN_LOOKS && (env.source_owed)();
     let Ok(_held) = lock(env.lock) else {
         return 0;
     };
@@ -528,6 +533,8 @@ mod tests {
         in_progress: std::cell::Cell<bool>,
         owed: std::cell::Cell<bool>,
         asked_under_the_lock: std::cell::Cell<bool>,
+        /// How often the watchdog asked for the gate's state.
+        asks: std::cell::Cell<u32>,
     }
 
     impl Tree {
@@ -538,6 +545,7 @@ mod tests {
                 in_progress: std::cell::Cell::new(false),
                 owed: std::cell::Cell::new(false),
                 asked_under_the_lock: std::cell::Cell::new(false),
+                asks: std::cell::Cell::new(0),
             }
         }
 
@@ -561,6 +569,7 @@ mod tests {
                 froze,
                 boundary_in_progress: &|| self.in_progress.get(),
                 source_owed: &|| {
+                    self.asks.set(self.asks.get() + 1);
                     // Asked with the freeze lock free: a flock from another open file
                     // is refused while the watchdog holds it.
                     if let Ok(file) = std::fs::OpenOptions::new()
@@ -682,9 +691,9 @@ mod tests {
     #[test]
     fn the_watchdog_leaves_a_freeze_alone_while_its_boundary_is_in_progress() {
         // A source whose boundary is owed, with nobody holding the lock: between two of
-        // the host's tries at the resume. The host asks for SOURCE_REOPEN_LOOKS seconds;
-        // those looks are not counted, and the deadline runs from there, so a source whose
-        // host never returns is still thawed.
+        // the host's tries at the resume. The host asks for SOURCE_REOPEN_LOOKS seconds,
+        // and the freeze is left alone for that many looks past the deadline, so a source
+        // whose host never returns is still thawed.
         //
         // RED BEFORE THE FIX: the thaw came at DEADLINE_LOOKS, with the host still asking
         // and a snapshot create still in flight.
@@ -753,6 +762,37 @@ mod tests {
             u64::from(UNCOUNTED_LOOKS_CAP) * WATCHDOG_PERIOD.as_secs(),
             15 * 60
         );
+    }
+
+    /// A clone wakes with its source's freeze and its source's owed boundary, and until it
+    /// has read the host's restore document it cannot tell itself from that source. Its
+    /// watchdog's first look can land in that time. The gate's state is what `iptables`
+    /// prints, which costs a clone about 1.3 MiB of its memory, and before the deadline no
+    /// answer changes what the look does, so it is not asked for.
+    ///
+    /// RED BEFORE THE FIX: the first look asked.
+    #[test]
+    fn a_look_before_the_deadline_does_not_ask_for_the_gates_state() {
+        let tree = Tree::new();
+        let running = tree.cgroup("libpod-payload-a", false);
+        tree.run(freeze_in);
+        tree.owed.set(true);
+        assert_eq!(tree.watchdog(1), 0);
+        assert_eq!(
+            tree.asks.get(),
+            0,
+            "the first look asked for the gate's state"
+        );
+        assert_eq!(tree.watchdog(DEADLINE_LOOKS - 2), 0);
+        assert_eq!(tree.asks.get(), 0, "a look before the deadline asked");
+        // At the deadline the answer decides between a thaw and the host's allowance.
+        assert_eq!(tree.watchdog(1), 0);
+        assert_eq!(tree.asks.get(), 1);
+        assert!(frozen(&running));
+        // The gate was opened and nobody thawed: the deadline has passed already.
+        tree.owed.set(false);
+        assert_eq!(tree.watchdog(1), 1);
+        assert!(!frozen(&running));
     }
 
     /// fcvm was SIGKILLed between the prepare and the resume, and the snapshot it took is
