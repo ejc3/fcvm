@@ -845,8 +845,8 @@ pub fn source_boundary_is_owed() -> bool {
 /// its gate when a resume was killed after it opened the gate, and the container frozen
 /// behind that open gate is thawed at the watchdog's usual deadline. A gate that cannot
 /// be read is taken for installed, as the hold on the container's start takes it; the
-/// allowance is bounded either way. Runs `iptables`, so not on a runtime worker: the
-/// watchdog is a thread of its own.
+/// allowance is bounded either way. Runs `iptables`, so not on a runtime worker (the
+/// watchdog is a thread of its own), and only from the watchdog's deadline on.
 pub fn source_gate_is_owed() -> bool {
     source_gate_is_owed_with(&BoundaryMarks::system(), gate_is_installed_blocking)
 }
