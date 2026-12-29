@@ -11,10 +11,11 @@
 //! filled only when it is empty and then drained completely: on the way in EAGAIN can
 //! only be the socket, and on the way out, with bytes in the pipe, only the socket.
 //!
-//! Memory: a pipe keeps the default size, 16 pages, and a connection has at most two,
-//! so the relay's connection limit bounds them: 4096 connections x 2 x 64 KiB = 512 MiB
-//! with 4 KiB pages. A direction that has had nothing to read for [`QUIET`] closes its
-//! pipe and copies again.
+//! Memory: a pipe keeps the default size, 16 pages, and the relays of this process have at
+//! most [`PIPES`] open: 8192 x 64 KiB = 512 MiB with 4 KiB pages. A direction that gets none
+//! copies, and asks again at the next read that fills its buffer. A direction that has had
+//! nothing to read for [`QUIET`] closes its pipe and copies again. Each direction keeps its
+//! buffer for as long as the connection is open, so a quiet connection holds 2 x 8 KiB.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -25,6 +26,7 @@ use nix::sys::socket::{recv, MsgFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::debug;
 
 /// The size of `copy_bidirectional`'s buffers.
@@ -35,12 +37,19 @@ const QUIET: Duration = Duration::from_secs(10);
 const SPLICE_MAX: usize = 1 << 20;
 /// A direction yields to the runtime after moving this much by splice.
 const YIELD_BYTES: usize = 1 << 20;
+/// The most pipes the relays of this process have open, at two descriptors each.
+pub(super) const PIPES: usize = 8192;
+
+/// The pipes that may still be opened.
+static FREE_PIPES: Semaphore = Semaphore::const_new(PIPES);
 
 struct Pipe {
     /// The read end.
     output: OwnedFd,
     /// The write end.
     input: OwnedFd,
+    /// Given back after the two ends have closed, being declared after them.
+    _place: SemaphorePermit<'static>,
     /// Dropped after the two ends, being declared after them.
     #[cfg(test)]
     _open: tests::OpenPipe,
@@ -50,6 +59,7 @@ struct Pipe {
 #[derive(Clone)]
 struct Params {
     make_pipe: fn() -> io::Result<(OwnedFd, OwnedFd)>,
+    free_pipes: &'static Semaphore,
     quiet: Duration,
     /// Told when a socket is full while the pipe holds bytes for it.
     #[cfg(test)]
@@ -63,6 +73,7 @@ impl Default for Params {
     fn default() -> Params {
         Params {
             make_pipe,
+            free_pipes: &FREE_PIPES,
             quiet: QUIET,
             #[cfg(test)]
             full: Default::default(),
@@ -73,14 +84,19 @@ impl Default for Params {
 }
 
 impl Params {
-    fn pipe(&self) -> io::Result<Pipe> {
+    /// A new pipe, or `None` while as many are open as may be.
+    fn pipe(&self) -> io::Result<Option<Pipe>> {
+        let Ok(place) = self.free_pipes.try_acquire() else {
+            return Ok(None);
+        };
         let (output, input) = (self.make_pipe)()?;
-        Ok(Pipe {
+        Ok(Some(Pipe {
             output,
             input,
+            _place: place,
             #[cfg(test)]
             _open: tests::OpenPipe::count(&self.open),
-        })
+        }))
     }
 }
 
@@ -136,7 +152,7 @@ async fn one_way(
         moved.bytes += n as u64;
         if n == buf.len() && may_splice {
             match params.pipe() {
-                Ok(pipe) => {
+                Ok(Some(pipe)) => {
                     moved.pipes += 1;
                     let end = splice_until_quiet(
                         &from,
@@ -151,6 +167,7 @@ async fn one_way(
                         break;
                     }
                 }
+                Ok(None) => {}
                 Err(e) => {
                     debug!(error = %e, "relay: no pipe, copying");
                     may_splice = false;
@@ -526,6 +543,30 @@ mod tests {
         drop((client, server));
         let (ab, _) = finished(relay).await.unwrap();
         assert!(ab.pipes >= 2, "made {} pipes", ab.pipes);
+    }
+
+    #[tokio::test]
+    async fn a_direction_copies_while_no_pipe_is_free_and_splices_once_one_is() {
+        let free_pipes: &'static Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        let params = Params {
+            free_pipes,
+            ..Params::default()
+        };
+        let open = params.open.subscribe();
+        let taken = free_pipes.try_acquire().unwrap();
+        let Relayed {
+            mut client,
+            mut server,
+            relay,
+        } = relayed(params, false).await;
+        pass(&mut client, &mut server, 4 << 20, 11).await;
+        assert_eq!(*open.borrow(), 0, "a pipe beyond the limit");
+        drop(taken);
+        pass(&mut client, &mut server, 4 << 20, 12).await;
+        assert_eq!(*open.borrow(), 1, "the free pipe is used");
+        drop((client, server));
+        finished(relay).await.unwrap();
+        assert_eq!(free_pipes.available_permits(), 1, "the pipe is given back");
     }
 
     #[tokio::test]

@@ -345,116 +345,97 @@ fn remove_own(running: &Running, id: &str, token: u64) {
     }
 }
 
-/// Post every running tile its renderer body whenever its rectangle, the layout or the
-/// scene changes, and the grid budget after every scene and whenever it changes (retrying
-/// a failed post once a second). Once a second it also reads each tile's health for the
+/// A task that ends with the handle that owns it.
+struct Owned(tokio::task::JoinHandle<()>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run one [`post_tile`] per tile in the assignment, so a tile whose renderer is slow or
+/// gone holds up nobody else's scene. There are never more of them than tiles, and one tile
+/// has one, which posts one request at a time: its posts arrive in order. A tile that leaves
+/// the assignment has its poster ended.
+async fn post_scenes(
+    driver: Arc<dyn Ec2Driver>,
+    mut assign: watch::Receiver<Vec<AssignSlot>>,
+    scene: watch::Receiver<Option<SharedScene>>,
+    budget: watch::Receiver<Option<BudgetPlan>>,
+    running: Running,
+    handle: Handle,
+) {
+    let mut posters: HashMap<String, Owned> = HashMap::new();
+    loop {
+        let ids: Vec<String> = assign
+            .borrow_and_update()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        posters.retain(|id, _| ids.contains(id));
+        for id in ids {
+            posters.entry(id.clone()).or_insert_with(|| {
+                Owned(tokio::spawn(post_tile(
+                    driver.clone(),
+                    id,
+                    assign.clone(),
+                    scene.clone(),
+                    budget.clone(),
+                    running.clone(),
+                    handle.clone(),
+                )))
+            });
+        }
+        if assign.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Post tile `id` its renderer body whenever its rectangle, the layout or the scene
+/// changes, and the grid budget after every scene and whenever it changes (retrying a
+/// failed post once a second). A change that comes while a post is under way is posted when
+/// that one ends, and only the latest. Once a second it also reads the tile's health for the
 /// budget (`Event::Ec2Health`). A `/health` whose `boot_id` differs from the one read
 /// before means the renderer restarted on the same instance (its service restarts it) and
 /// has lost its scene: the scene and the budget are posted again. A new instance's first
 /// scene is posted by its tile task ([`give_scene`]), which read `/health` first, so a
 /// restart between that read and any later one is seen.
-async fn post_scenes(
+async fn post_tile(
     driver: Arc<dyn Ec2Driver>,
+    id: String,
     mut assign: watch::Receiver<Vec<AssignSlot>>,
     mut scene: watch::Receiver<Option<SharedScene>>,
     mut budget: watch::Receiver<Option<BudgetPlan>>,
     running: Running,
     handle: Handle,
 ) {
-    let mut posted: HashMap<String, (String, RendererScene)> = HashMap::new();
-    let mut budget_posted: HashMap<String, (String, BudgetBody)> = HashMap::new();
-    // Per tile: the instance and the renderer's boot id last read from its `/health`.
-    let mut boots: HashMap<String, (String, Option<String>)> = HashMap::new();
-    // Per tile: the running entry (task token and instance) whose `Given` was taken.
-    let mut taken: HashMap<String, (u64, String)> = HashMap::new();
+    let mut has = Has::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // A tile that took 5 s to answer is not asked five times at once for it.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut read_health = false;
     loop {
-        let list = assign.borrow_and_update().clone();
+        let slot = assign
+            .borrow_and_update()
+            .iter()
+            .find(|a| a.id == id)
+            .cloned();
         let shared = scene.borrow_and_update().clone();
         let grid = budget.borrow_and_update().clone();
-        let now: Vec<(AssignSlot, Launched, u64, Option<Given>)> = {
-            let r = running.lock().unwrap();
-            list.into_iter()
-                .filter_map(|a| r.get(&a.id).map(|(t, l, g)| (a, l.clone(), *t, g.clone())))
-                .collect()
-        };
-        if let Some(shared) = &shared {
-            for (a, l, token, given) in now {
-                // What the tile task gave this instance is what it has: start from it.
-                let entry = (token, l.instance.clone());
-                if taken.get(&a.id) != Some(&entry) {
-                    if let Some(g) = given {
-                        boots.insert(a.id.clone(), (l.instance.clone(), g.boot));
-                        posted.insert(a.id.clone(), (l.instance.clone(), g.body));
-                        budget_posted.remove(&a.id);
-                    }
-                    taken.insert(a.id.clone(), entry);
-                }
-                let Some(body) = renderer_body(&a, shared) else {
-                    continue;
-                };
-                let known = boots.get(&a.id).is_some_and(|(i, _)| *i == l.instance);
-                if read_health || !known {
-                    match driver.health(&a.id, &l).await {
-                        Ok(h) => {
-                            let boot = boot_id(&h);
-                            if known && boots[&a.id].1 != boot {
-                                tracing::info!(tile = %a.id, instance = %l.instance, boot = ?boot, "the tile's renderer restarted; posting its scene again");
-                                posted.remove(&a.id);
-                                budget_posted.remove(&a.id);
-                            }
-                            boots.insert(a.id.clone(), (l.instance.clone(), boot));
-                            if read_health {
-                                let report = HealthReport::from_renderer(&a.id, &h);
-                                let event = match driver.backing() {
-                                    Backing::Ec2 => Event::Ec2Health { at: 0, report },
-                                    Backing::Lambda => Event::LambdaHealth { at: 0, report },
-                                };
-                                handle.send(event).await;
-                            }
-                        }
-                        // Unknown until a read succeeds: that read then counts as a
-                        // restart, and the scene is posted again.
-                        Err(_) if !known => {
-                            boots.insert(a.id.clone(), (l.instance.clone(), None));
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if posted.get(&a.id) != Some(&(l.instance.clone(), body.clone())) {
-                    match driver.post_scene(&a.id, &l, &body).await {
-                        Ok(()) => {
-                            posted.insert(a.id.clone(), (l.instance.clone(), body));
-                            // A new scene clears the renderer's budget schedule.
-                            budget_posted.remove(&a.id);
-                        }
-                        Err(e) => {
-                            tracing::debug!(tile = %a.id, error = %format!("{e:#}"), "scene not posted yet");
-                            continue;
-                        }
-                    }
-                }
-                // This tile's body: the grid's budget, with its every-pixel grant.
-                // posted only to the renderer process the grant names: its boot id, last read
-                // from this instance's `/health`
-                let boot = boots
-                    .get(&a.id)
-                    .filter(|(i, _)| *i == l.instance)
-                    .and_then(|(_, b)| b.as_deref());
-                if let Some(b) = grid.as_ref().map(|p| p.for_tile(&a.id, boot)) {
-                    if budget_posted.get(&a.id) != Some(&(l.instance.clone(), b)) {
-                        match driver.post_budget(&a.id, &l, &b).await {
-                            Ok(()) => {
-                                budget_posted.insert(a.id.clone(), (l.instance.clone(), b));
-                            }
-                            Err(e) => {
-                                tracing::debug!(tile = %a.id, error = %format!("{e:#}"), "budget not posted yet")
-                            }
-                        }
-                    }
-                }
-            }
+        let now = running.lock().unwrap().get(&id).cloned();
+        if let (Some(a), Some(shared), Some(now)) = (slot, shared, now) {
+            has.bring_up_to_date(
+                &*driver,
+                &a,
+                &shared,
+                grid.as_ref(),
+                now,
+                read_health,
+                &handle,
+            )
+            .await;
         }
         read_health = false;
         tokio::select! {
@@ -462,6 +443,111 @@ async fn post_scenes(
             r = scene.changed() => if r.is_err() { return },
             r = budget.changed() => if r.is_err() { return },
             _ = tick.tick() => read_health = true,
+        }
+    }
+}
+
+/// What a tile's renderer has, each with the instance it was given to or read from.
+#[derive(Default)]
+struct Has {
+    scene: Option<(String, RendererScene)>,
+    budget: Option<(String, BudgetBody)>,
+    /// The renderer's boot id last read from its `/health`.
+    boot: Option<(String, Option<String>)>,
+    /// The running entry (task token and instance) whose `Given` was taken.
+    taken: Option<(u64, String)>,
+}
+
+impl Has {
+    /// One pass over the tile: its health if asked for, then the scene and the budget if
+    /// the renderer does not have them.
+    #[allow(clippy::too_many_arguments)]
+    async fn bring_up_to_date(
+        &mut self,
+        driver: &dyn Ec2Driver,
+        a: &AssignSlot,
+        shared: &SharedScene,
+        grid: Option<&BudgetPlan>,
+        (token, l, given): (u64, Launched, Option<Given>),
+        read_health: bool,
+        handle: &Handle,
+    ) {
+        // What the tile task gave this instance is what it has: start from it.
+        let entry = (token, l.instance.clone());
+        if self.taken.as_ref() != Some(&entry) {
+            if let Some(g) = given {
+                self.boot = Some((l.instance.clone(), g.boot));
+                self.scene = Some((l.instance.clone(), g.body));
+                self.budget = None;
+            }
+            self.taken = Some(entry);
+        }
+        let Some(body) = renderer_body(a, shared) else {
+            return;
+        };
+        let known = self
+            .boot
+            .as_ref()
+            .filter(|(i, _)| *i == l.instance)
+            .map(|(_, b)| b.clone());
+        if read_health || known.is_none() {
+            match driver.health(&a.id, &l).await {
+                Ok(h) => {
+                    let boot = boot_id(&h);
+                    if known.is_some_and(|b| b != boot) {
+                        tracing::info!(tile = %a.id, instance = %l.instance, boot = ?boot, "the tile's renderer restarted; posting its scene again");
+                        self.scene = None;
+                        self.budget = None;
+                    }
+                    self.boot = Some((l.instance.clone(), boot));
+                    if read_health {
+                        let report = HealthReport::from_renderer(&a.id, &h);
+                        let event = match driver.backing() {
+                            Backing::Ec2 => Event::Ec2Health { at: 0, report },
+                            Backing::Lambda => Event::LambdaHealth { at: 0, report },
+                        };
+                        handle.send(event).await;
+                    }
+                }
+                // Unknown until a read succeeds: that read then counts as a
+                // restart, and the scene is posted again.
+                Err(_) if known.is_none() => self.boot = Some((l.instance.clone(), None)),
+                Err(_) => {}
+            }
+        }
+        let scene = (l.instance.clone(), body);
+        if self.scene.as_ref() != Some(&scene) {
+            match driver.post_scene(&a.id, &l, &scene.1).await {
+                Ok(()) => {
+                    self.scene = Some(scene);
+                    // A new scene clears the renderer's budget schedule.
+                    self.budget = None;
+                }
+                Err(e) => {
+                    tracing::debug!(tile = %a.id, error = %format!("{e:#}"), "scene not posted yet");
+                    return;
+                }
+            }
+        }
+        // This tile's body: the grid's budget, with its every-pixel grant.
+        // posted only to the renderer process the grant names: its boot id, last read
+        // from this instance's `/health`
+        let boot = self
+            .boot
+            .as_ref()
+            .filter(|(i, _)| *i == l.instance)
+            .and_then(|(_, b)| b.as_deref());
+        let Some(b) = grid.map(|p| p.for_tile(&a.id, boot)) else {
+            return;
+        };
+        let budget = (l.instance.clone(), b);
+        if self.budget.as_ref() != Some(&budget) {
+            match driver.post_budget(&a.id, &l, &budget.1).await {
+                Ok(()) => self.budget = Some(budget),
+                Err(e) => {
+                    tracing::debug!(tile = %a.id, error = %format!("{e:#}"), "budget not posted yet")
+                }
+            }
         }
     }
 }
@@ -896,5 +982,200 @@ async fn wait_or_removed(want: &mut watch::Receiver<u64>, d: Duration) -> bool {
             _ = &mut sleep => return false,
             r = want.changed() => if r.is_err() { return true },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::coord::lambda::tests::quiet_handle;
+    use tokio::sync::{mpsc, Semaphore};
+
+    /// A wait that takes this long is a hang (the test runner ends a test at 120 s).
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// A post of a scene, named by its time of day: begun, or answered by the renderer.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Post {
+        Begun(String, f64),
+        Taken(String, f64),
+    }
+
+    /// Renderers that take a scene at once, but for one tile's, which takes one only for
+    /// each permit of `gate`.
+    struct OneSlow {
+        slow: &'static str,
+        gate: Semaphore,
+        posts: mpsc::UnboundedSender<Post>,
+    }
+
+    #[async_trait]
+    impl Ec2Driver for OneSlow {
+        async fn launch(&self, _tile: &str) -> Result<Launched, LaunchError> {
+            unreachable!("the poster launches nothing")
+        }
+        async fn ready(&self, _tile: &str, _l: &Launched) -> Result<Launched> {
+            unreachable!("the poster launches nothing")
+        }
+        async fn terminate(&self, _instance: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn post_scene(&self, tile: &str, _l: &Launched, body: &RendererScene) -> Result<()> {
+            let _ = self.posts.send(Post::Begun(tile.into(), body.time_of_day));
+            if tile == self.slow {
+                self.gate.acquire().await?.forget();
+            }
+            let _ = self.posts.send(Post::Taken(tile.into(), body.time_of_day));
+            Ok(())
+        }
+        async fn post_budget(&self, _tile: &str, _l: &Launched, _b: &BudgetBody) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self, _tile: &str, _l: &Launched) -> Result<serde_json::Value> {
+            anyhow::bail!("no health here")
+        }
+    }
+
+    fn scene_at(time_of_day: f64) -> Option<SharedScene> {
+        let mut s = fleet_core::scene::Scene::new(1_000);
+        s.time_of_day = time_of_day;
+        Some(SharedScene::new(&s, 16.0 / 9.0))
+    }
+
+    /// Read posts into `seen` until it holds `want`.
+    async fn until(rx: &mut mpsc::UnboundedReceiver<Post>, seen: &mut Vec<Post>, want: Post) {
+        while !seen.contains(&want) {
+            match tokio::time::timeout(HANG, rx.recv()).await {
+                Ok(Some(p)) => seen.push(p),
+                _ => panic!("waited for {want:?}; the posts were {seen:?}"),
+            }
+        }
+    }
+
+    /// The tiles went dark one after another because each tile's scene waited for the
+    /// answers of the tiles before it (#3154). A tile that does not answer must hold up only
+    /// itself, and its own posts must stay one at a time and in order.
+    #[tokio::test]
+    async fn a_tile_that_does_not_answer_holds_up_no_other_tiles_scene() {
+        let (posts, mut rx) = mpsc::unbounded_channel();
+        let driver = Arc::new(OneSlow {
+            slow: "ec2-1",
+            gate: Semaphore::new(0),
+            posts,
+        });
+        let tiles = ["ec2-1", "ec2-2", "ec2-3"];
+        let assigned: Vec<AssignSlot> = tiles
+            .iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "sbdf": "", "generation": 1,
+                    "rect": {"x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0}
+                }))
+                .unwrap()
+            })
+            .collect();
+        let running: Running = Arc::default();
+        for id in tiles {
+            let l = Launched {
+                instance: format!("i-{id}"),
+                frame_url: None,
+                ipv6: None,
+                ipv4: None,
+            };
+            running.lock().unwrap().insert(id.into(), (1, l, None));
+        }
+        let (_assign, assign) = watch::channel(assigned);
+        let (scene, scene_rx) = watch::channel(scene_at(0.7));
+        let (_budget, budget) = watch::channel(None);
+        let poster = tokio::spawn(post_scenes(
+            driver.clone(),
+            assign,
+            scene_rx,
+            budget,
+            running,
+            quiet_handle(),
+        ));
+        let mut seen = Vec::new();
+        until(&mut rx, &mut seen, Post::Begun("ec2-1".into(), 0.7)).await;
+        // ec2-1 answers nothing from here on; the others take three scenes meanwhile.
+        for t in [0.7, 0.8, 0.9] {
+            scene.send(scene_at(t)).unwrap();
+            for id in ["ec2-2", "ec2-3"] {
+                until(&mut rx, &mut seen, Post::Taken(id.into(), t)).await;
+            }
+        }
+        let of = |seen: &[Post], id: &str| -> Vec<Post> {
+            seen.iter()
+                .filter(|p| matches!(p, Post::Begun(i, _) | Post::Taken(i, _) if i == id))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            of(&seen, "ec2-1"),
+            [Post::Begun("ec2-1".into(), 0.7)],
+            "one post at a time to one tile"
+        );
+        // It answers again: the scene in force is posted next, not the one it missed.
+        driver.gate.add_permits(2);
+        until(&mut rx, &mut seen, Post::Taken("ec2-1".into(), 0.9)).await;
+        assert_eq!(
+            of(&seen, "ec2-1"),
+            [
+                Post::Begun("ec2-1".into(), 0.7),
+                Post::Taken("ec2-1".into(), 0.7),
+                Post::Begun("ec2-1".into(), 0.9),
+                Post::Taken("ec2-1".into(), 0.9),
+            ]
+        );
+        poster.abort();
+    }
+
+    /// A tile that leaves the assignment has its poster ended, so posters never outnumber
+    /// the tiles.
+    #[tokio::test]
+    async fn a_tile_that_leaves_ends_its_poster() {
+        let (posts, mut rx) = mpsc::unbounded_channel();
+        let driver = Arc::new(OneSlow {
+            slow: "none",
+            gate: Semaphore::new(0),
+            posts,
+        });
+        let l = Launched {
+            instance: "i-1".into(),
+            frame_url: None,
+            ipv6: None,
+            ipv4: None,
+        };
+        let running: Running = Arc::default();
+        running.lock().unwrap().insert("ec2-1".into(), (1, l, None));
+        let slot: AssignSlot = serde_json::from_value(serde_json::json!({
+            "id": "ec2-1", "sbdf": "", "generation": 1,
+            "rect": {"x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0}
+        }))
+        .unwrap();
+        let (assign, assign_rx) = watch::channel(vec![slot]);
+        let (scene, scene_rx) = watch::channel(scene_at(0.7));
+        let (_budget, budget) = watch::channel(None);
+        let poster = tokio::spawn(post_scenes(
+            driver,
+            assign_rx,
+            scene_rx,
+            budget,
+            running,
+            quiet_handle(),
+        ));
+        let mut seen = Vec::new();
+        until(&mut rx, &mut seen, Post::Taken("ec2-1".into(), 0.7)).await;
+        // The manager and the poster each hold a scene receiver.
+        assert_eq!(scene.receiver_count(), 2);
+        assign.send(Vec::new()).unwrap();
+        tokio::time::timeout(HANG, async {
+            while scene.receiver_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the poster of a tile that left goes on");
+        poster.abort();
     }
 }

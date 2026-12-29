@@ -160,6 +160,7 @@ fn path(c: &Claim) -> Scene {
         epoch_unix_ms: 0,
         camera: c.camera.clone(),
         time_of_day: 0.0,
+        time_of_day_keys: vec![],
         words: vec![],
         lights: vec![],
         weather: vec![],
