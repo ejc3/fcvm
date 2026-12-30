@@ -125,6 +125,26 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.drive(FakeBox(self.job), now=lambda: next(times)), "FAILED")
         self.assertEqual(self.machine.downs, ["i-0"])
 
+    def test_a_run_over_its_time_is_ended_and_its_results_kept(self):
+        machine, clock = FakeBox(self.job), [1000]
+        pulls = []
+        machine.pull = lambda: pulls.append(clock[0]) or True  # reachable, and never finished
+        self.job.conf["max_minutes"] = 5
+        def sleep(seconds):
+            clock[0] += seconds
+            self.assertLess(clock[0], 10**4, "the run was never ended")
+        self.assertEqual(box.Driver(self.job, machine, sleep, lambda: clock[0]).drive(), "FAILED")
+        self.assertEqual(machine.downs, ["i-0"])
+        self.assertLessEqual(clock[0], 1000 + 6 * 60)
+        self.assertIn("over the job's 5 minutes", self.job.state["why"])
+
+    def test_a_repaired_job_reaches_the_machine_before_the_run_is_tried_again(self):
+        machine, sent = FakeBox(self.job, {"result": 1}), []
+        machine.push = lambda source, target: sent.append((Path(source).name, tuple(machine.steps)))
+        self.assertEqual(self.drive(machine, repair=True), "DONE")
+        self.assertIn(("job.sh", tuple(machine.steps[:-1])), sent)
+        self.assertEqual(machine.steps[-2:], ["run", "run"])
+
     def test_a_restarted_driver_goes_on_with_the_same_machine(self):
         self.job.note(phase="store", slot=3, ip="192.0.2.1", instance="i-0", launched=1000)
         self.assertEqual(self.drive(FakeBox(self.job)), "DONE")

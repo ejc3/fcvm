@@ -48,7 +48,7 @@ setup)
   sudo sysctl -e -p /etc/sysctl.d/99-fcvm.conf
   export DEBIAN_FRONTEND=noninteractive
   sudo -E apt-get -o DPkg::Lock::Timeout=900 update -q
-  # The second line is what building fcvm's host kernel needs.
+  # The second line is what `make install-host-kernel` needs; scripts/check-host-kernel-build.sh has the list.
   sudo -E apt-get -o DPkg::Lock::Timeout=900 install -y -q build-essential git jq qemu-utils busybox-static pkg-config libssl-dev clang cmake make \
     bc bison flex libelf-dev libdw-dev dwarves debhelper rsync kmod cpio patch zstd \
     podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs xfsprogs libseccomp-dev musl-tools sysstat numactl bpftrace strace iptables autoconf automake libtool
@@ -68,9 +68,9 @@ build)
   sha256sum target/release/fcvm target/release/fc-agent > ~/bench/results/"$2".sha256
   echo BUILD-DONE ;;
 kernel)
-  cd ~/bench/src/"$2"; mkdir -p $STORE/kernel-build # /tmp is too small for it
-  sudo -E env FCVM_HOST_KERNEL_BUILD_DIR=$STORE/kernel-build TMPDIR=$STORE/kernel-build ./target/release/fcvm setup \
-    --kernel-profile nested --build-kernels --install-host-kernel --config "$PWD/rootfs-config.toml"
+  set +x; . ~/.cargo/env; set -x
+  cd ~/bench/src/"$2"
+  make install-host-kernel # it checks the packages first and builds on the store, not in /tmp
   ls /boot | grep -e '-fcvm-'
   echo KERNEL-DONE ;;
 store)

@@ -153,7 +153,8 @@ class Driver:
     def step(self, name, command, timeout, want):
         """Run a command on the machine. It worked if its output has the line `want`: silence is a failure."""
         self.box.push(HERE / "setup.sh", "bench/")  # each time, so that a repair reaches the machine
-        code, text = self.box.ssh(command, self.job.log(name), timeout)
+        code, text = self.box.ssh(command, self.job.log(name), max(1, min(timeout, self.left())))
+        self.in_time()
         if want not in text.splitlines():
             raise Failed(f"{name} (exit {code}): {tail(text)}")
 
@@ -187,19 +188,26 @@ class Driver:
     def store(self):
         self.step("store", "timeout 600 cloud-init status --wait > /dev/null 2>&1; bash bench/setup.sh store 2>&1", 900, "STORE-DONE")
 
-    def smoke(self):
+    def inputs(self):
         self.box.push(f"{self.job.dir}/job.sh", "bench/")
         if (self.job.dir / "files").is_dir():
             self.box.push(f"{self.job.dir}/files", "bench/")
+
+    def smoke(self):
+        self.inputs()
         self.step("smoke", "cd bench && bash job.sh smoke 2>&1", 1200, "SMOKE-DONE")
 
     def run(self):
-        # The job outlives this connection and this host. It is started once: a restart finds its mark.
+        # The job outlives this connection and this host. It is started once: a restart finds its mark, and
+        # leaves a running job's files alone.
+        if "STARTED" not in self.box.ssh("[ ! -e bench/results/started ] || echo STARTED")[1]:
+            self.inputs()
         self.box.ssh("cd bench && { [ -e results/started ] || { touch results/started; "
                      "nohup setsid bash -c 'bash job.sh run > results/run.log 2>&1; echo $? > results/exit' > /dev/null 2>&1 < /dev/null & }; }")
         lost = 0
         while not (self.job.dir / "results/exit").exists():
             self.sleep(60)
+            self.in_time()
             lost = 0 if self.box.pull() else lost + 1
             if lost >= 10:
                 raise Failed("no contact with the machine for 10 minutes")
@@ -218,8 +226,7 @@ class Driver:
         try:
             while phases:
                 self.job.note(status="RUNNING", phase=phases[0], why="")
-                if self.late():
-                    raise TimeoutError(f"over the job's {self.job.conf['max_minutes']} minutes")
+                self.in_time()
                 try:
                     getattr(self, phases[0])()
                     phases.pop(0)
@@ -243,13 +250,19 @@ class Driver:
         self.job.note(status=end, why=why)
         return end
 
-    def late(self):
-        return self.now() - self.job.state.get("launched", self.now()) > self.job.conf["max_minutes"] * 60
+    def left(self):
+        return self.job.state.get("launched", self.now()) + self.job.conf["max_minutes"] * 60 - self.now()
+
+    def in_time(self):
+        if self.left() < 0:
+            raise TimeoutError(f"over the job's {self.job.conf['max_minutes']} minutes")
 
     def hold(self, why):
         """Keep the machine for a repair. `resume` replaces this driver with one that tries the step again."""
         self.job.note(status="HELD", why=why)
         for _ in range(self.job.conf["hold_minutes"] * 6):
+            if self.left() < 0:
+                return
             self.sleep(10)
 
 
