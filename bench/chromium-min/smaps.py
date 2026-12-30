@@ -18,11 +18,11 @@ def kind(path, perm, binary):
     if path.startswith("["):
         return path
     base = os.path.basename(path.split(" (deleted)")[0])
+    seg = "text" if "x" in perm else "data" if "w" in perm else "read-only"
+    if path == binary:  # before the rule for /tmp: a build may sit there
+        return "browser " + seg
     if path.startswith(("/memfd:", "/dev/shm/", "/tmp/")) or "org.chromium" in path:
         return "shared memory"
-    seg = "text" if "x" in perm else "data" if "w" in perm else "read-only"
-    if path == binary:
-        return "browser " + seg
     if re.search(r"\.(ttf|otf|ttc|pfb)$", base):
         return "fonts"
     return ("libraries " + seg) if ".so" in base else "other files"

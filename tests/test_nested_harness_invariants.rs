@@ -57,6 +57,20 @@ fn shared_test_helpers_source() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
+/// #3227: a root `podman build` that inherits the invoking user's XDG_RUNTIME_DIR makes
+/// `crun` there owned by root, and the user's next rootless container fails.
+#[test]
+fn the_privileged_runner_does_not_pass_on_the_callers_runtime_dir() {
+    let runner = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/root-test-runner.sh");
+    let output = std::process::Command::new(&runner)
+        .args(["sh", "-c", "echo \"${XDG_RUNTIME_DIR-unset}\""])
+        .env("XDG_RUNTIME_DIR", "/run/user/12345")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", runner.display()));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "unset");
+}
+
 #[test]
 fn simple_nested_smoke_test_propagates_the_snapshot_mode_into_l2() {
     let source = nested_smoke_test_source();

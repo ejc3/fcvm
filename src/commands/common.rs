@@ -4176,6 +4176,8 @@ pub struct RestoreParams<'a> {
     pub gpus: &'a [String],
     /// The restoring host's identity, mirrored into MMDS with the restore epoch.
     pub identity: &'a RestoreIdentity,
+    /// The guest's resolvers when they were not known yet as `identity` was made.
+    pub late_dns: Option<LateGuestDns>,
     /// For a raw guest (no fc-agent): where the restore puts the clone's namespace helper
     /// (`commands::vm::NsHelper`: its rdp.sock relay and clock line), which it starts in the
     /// clone's namespace once the namespace has its address and before the guest resumes.
@@ -4229,6 +4231,19 @@ pub struct GuestProxy {
     pub no_proxy: Option<String>,
 }
 
+/// The restore document's key for the guest's resolvers, and what it holds.
+pub const GUEST_DNS_KEY: &str = "dns";
+
+pub fn guest_dns_field(dns: &crate::commands::podman::GuestDns) -> serde_json::Value {
+    serde_json::json!({ "servers": dns.servers, "search": dns.search })
+}
+
+/// A restored guest's resolvers while the host's name servers are still being asked which of
+/// them answer. What reads the restore document waits for them, and the restore does not.
+pub type LateGuestDns = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Option<crate::commands::podman::GuestDns>>,
+>;
+
 /// The restore document's key that says this host takes fc-agent's `agent` stream;
 /// fc-agent's `LatestMetadata::agent_log`.
 pub const RESTORE_AGENT_LOG_KEY: &str = "agent-log";
@@ -4242,10 +4257,7 @@ impl RestoreIdentity {
             None => serde_json::Value::Null,
         };
         if let Some(ref dns) = self.dns {
-            document["dns"] = serde_json::json!({
-                "servers": dns.servers,
-                "search": dns.search,
-            });
+            document[GUEST_DNS_KEY] = guest_dns_field(dns);
         }
         document["proxy"] = serde_json::json!({
             "http_proxy": self.proxy.http_proxy,
@@ -5443,6 +5455,7 @@ pub async fn restore_from_snapshot(
         balloon_target_mib,
         gpus,
         identity,
+        late_dns,
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -5930,6 +5943,11 @@ pub async fn restore_from_snapshot(
         // snapshot-old MMDS value until this acknowledgement arrives. MUST be
         // after VM resume — Firecracker accepts PUT /mmds while paused but the
         // guest-visible MMDS data isn't updated until after resume.
+        // First, so that the clock below is the one of the put.
+        let late_dns = match late_dns {
+            Some(late) => late.await,
+            None => None,
+        };
         let mut mmds_latest = serde_json::json!({
             "restore-epoch": restore_epoch
         });
@@ -5967,6 +5985,9 @@ pub async fn restore_from_snapshot(
         );
         // The same restoring-host identity the restore-only vsock document carries.
         identity.write_into(&mut mmds_latest);
+        if let Some(dns) = late_dns {
+            mmds_latest[GUEST_DNS_KEY] = guest_dns_field(&dns);
+        }
         client
             .put_mmds(serde_json::json!({ "latest": mmds_latest }))
             .await
@@ -6026,11 +6047,10 @@ pub async fn restore_from_snapshot(
         // in cmd_snapshot_run, --exec's vsock connect probe, and
         // verify_port_forwarding. Sleeping here bought nothing but 200ms per clone.
         if let Some(status) = vm_manager.try_wait()? {
-            bail!(
-                "VM crashed immediately after snapshot restore (exit status: {:?}). \
+            return Err(anyhow::Error::new(crate::uffd::failure::VmmExited(status)).context(
+                "VM crashed immediately after snapshot restore. \
                  This can happen under heavy I/O load due to memory corruption during restore.",
-                status
-            );
+            ));
         }
 
         // Persist process/network identity now; cmd_snapshot_run publishes the separate
@@ -6293,6 +6313,7 @@ pub async fn restore_from_snapshot_ch(
         balloon_target_mib,
         gpus,
         identity: _, // delivered by the caller's boot-plan vsock listener
+        late_dns: _, // the same
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -6602,38 +6623,28 @@ pub async fn restore_from_snapshot_ch(
 /// - If base exists: Diff snapshot, merge onto existing base
 /// - Result is always a complete memory.bin
 ///
-/// Copy a file using btrfs reflink (instant CoW copy).
+/// Make `dest`, which must not exist, a reflink of `source`. btrfs refuses a clone between a
+/// nodatacow file and a copy-on-write one, so `dest` takes the source's flag, whatever its
+/// directory gives new files.
 pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
-    let source_str = source
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", source.display()))?;
-    let dest_str = dest
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", dest.display()))?;
-    let result = crate::utils::helper_command("cp")
-        .args(["--reflink=always", source_str, dest_str])
-        .status()
-        .await
-        .with_context(|| format!("reflink copy {} -> {}", source.display(), dest.display()))?;
-
-    if !result.success() {
-        // cp fails the same way for a missing source as for a filesystem that cannot clone.
-        if let Err(error) = std::fs::symlink_metadata(source) {
-            return Err(error).with_context(|| {
-                format!(
-                    "Reflink copy failed ({} -> {}): reading its source",
-                    source.display(),
-                    dest.display()
-                )
-            });
-        }
-        anyhow::bail!(
-            "Reflink copy failed ({} -> {}) - btrfs filesystem required",
+    let (from, to) = (source.to_path_buf(), dest.to_path_buf());
+    // The ioctl walks every extent of the source.
+    let result =
+        tokio::task::spawn_blocking(move || crate::storage::disk::reflink_file(&from, &to))
+            .await
+            .context("reflink copy task panicked")?;
+    result.with_context(|| {
+        let why = if std::fs::symlink_metadata(source).is_err() {
+            ": reading its source"
+        } else {
+            " - a filesystem that can share blocks between files (btrfs) is required"
+        };
+        format!(
+            "Reflink copy failed ({} -> {}){why}",
             source.display(),
             dest.display()
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// The `disks` directory of the VM being snapshotted, from its rootfs path: the VM's own
@@ -18213,6 +18224,46 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!error.contains("btrfs"), "{error}");
         assert!(error.contains("No such file or directory"), "{error}");
         assert!(error.contains(&source.display().to_string()), "{error}");
+    }
+
+    /// A store under `chattr +C`, whose directories make every new file nodatacow, with a root
+    /// disk that is copy-on-write: `snapshot create` failed with "cp: failed to clone: Invalid
+    /// argument", because btrfs clones only between files of one kind. The other way round, a
+    /// file made under `chattr +c` has the flag for compression, which nodatacow is refused beside.
+    #[tokio::test]
+    async fn a_reflink_copy_takes_its_sources_nodatacow_flag() {
+        use crate::storage::inode_flags::{
+            is_nodatacow, make_nodatacow, set_inode_flags, FS_COMPR_FL,
+        };
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            (std::fs::File::open(&path).unwrap(), path)
+        };
+        let (_, ordinary) = folder("ordinary");
+        let (flagged, plain_store) = folder("plain");
+        assert!(make_nodatacow(&flagged));
+        let (flagged, compressed) = folder("compressed");
+        set_inode_flags(&flagged, FS_COMPR_FL).unwrap();
+        let open = |path: &Path| std::fs::File::open(path).unwrap();
+        let (cow, plain) = (dir.path().join("cow.raw"), dir.path().join("plain.raw"));
+        std::fs::write(&cow, [1u8; 8192]).unwrap();
+        assert!(make_nodatacow(&std::fs::File::create(&plain).unwrap()));
+        std::fs::write(&plain, [2u8; 8192]).unwrap();
+        for (source, into) in [
+            (&cow, &plain_store),
+            (&plain, &ordinary),
+            (&plain, &compressed),
+        ] {
+            let dest = into.join("disk.raw");
+            reflink_copy(source, &dest).await.unwrap();
+            assert_eq!(
+                std::fs::read(&dest).unwrap(),
+                std::fs::read(source).unwrap()
+            );
+            assert_eq!(is_nodatacow(&open(&dest)), is_nodatacow(&open(source)));
+        }
     }
 
     /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
