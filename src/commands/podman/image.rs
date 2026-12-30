@@ -356,6 +356,7 @@ impl HostImages {
                 "--format",
                 "{{.Store.GraphRoot}}\t{{.Store.GraphDriverName}}",
             ])
+            .kill_on_drop(true)
             .output()
             .await
             .ok()?;
