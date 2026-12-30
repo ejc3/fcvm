@@ -359,15 +359,42 @@ class BoxTest(unittest.TestCase):
         self.assertIn("HELD run", self.job.log("driver").read_text())
         self.assertLess(clock[0], 1000 + (self.job.conf["hold_minutes"] + 5) * 60)
 
-    def test_one_worker_runs_until_it_dies(self):
-        """The real commands, in a shell here instead of on the machine."""
+    def shell(self, job):
+        """A driver whose real commands run in a shell here instead of on the machine, and the home they run in."""
+        def hung(*_):
+            raise AssertionError("the worker never came to its gate")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, hung))
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(120)
         home = self.dir / "home"
         (home / "bench/results").mkdir(parents=True)
         os.mkfifo(home / "bench/gate")
-        (home / "bench/job.sh").write_text("echo $$ >> pids; read < gate\n")
+        (home / "bench/job.sh").write_text(job)
         machine = FakeBox(self.job)
         machine.ssh = lambda command, log=None, timeout=0: box.sh(["bash", "-c", f"cd '{home}'; {command}"], None, 20)
-        driver = box.Driver(self.job, machine)
+        return box.Driver(self.job, machine), home
+
+    def test_a_run_that_ends_while_it_is_asked_about_is_not_lost(self):
+        driver, home = self.shell("echo again > again; read < gate\n")
+        (home / "flock").write_text(f"#!/bin/sh\necho 0 > {home}/bench/results/exit\nPATH=/usr/bin:/bin exec flock \"$@\"\n")
+        (home / "flock").chmod(0o755)  # the worker ends just before each look at its lock
+        with patch.dict(os.environ, PATH=f"{home}:{os.environ['PATH']}"):
+            self.assertTrue(driver.going())
+            (home / "bench/results/exit").unlink()
+            driver.begin()
+        self.assertEqual(box.sh(["flock", "-n", str(home / "bench/run.lock"), "true"])[0], 0, "a second run was started")
+
+    def test_an_interrupted_runs_log_is_kept(self):
+        driver, home = self.shell("read < gate; echo second\n")
+        (home / "bench/results/run.log").write_text("first\n")
+        driver.begin()
+        with open(home / "bench/gate", "w"):
+            logs = [log.read_text() for log in (home / "bench/results").glob("run*.log")]
+        box.sh(["flock", str(home / "bench/run.lock"), "true"], None, 120)  # the worker has ended
+        self.assertIn("first\n", logs)
+
+    def test_one_worker_runs_until_it_dies(self):
+        driver, home = self.shell("echo $$ >> pids; read < gate\n")
         self.assertFalse(driver.going())
         driver.begin()
         with open(home / "bench/gate", "w"):  # opens when the worker reads it

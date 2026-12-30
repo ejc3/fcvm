@@ -221,8 +221,9 @@ class Driver:
         self.step("smoke", "cd bench && bash job.sh smoke 2>&1", 1200, "SMOKE-DONE")
 
     def going(self):
-        """Whether a run has a worker, or has ended and left its exit status. A worker holds the lock while it lives."""
-        code, text = self.box.ssh("[ -e bench/results/exit ] || { flock -n bench/run.lock true; [ $? = 1 ]; } && echo GOING; true")
+        """Whether a run has a worker, or has ended and left its exit status. A worker holds the lock while it lives,
+        and writes its status before it lets go: look at the lock first."""
+        code, text = self.box.ssh("{ flock -n bench/run.lock true; [ $? = 1 ]; } || [ -e bench/results/exit ] && echo GOING; true")
         if code:
             raise Failed(f"cannot tell whether the run is going: {tail(text)}")
         return "GOING" in text
@@ -230,7 +231,8 @@ class Driver:
     def begin(self):
         """Start a worker, unless one lives. It outlives this connection and this host, and what the job leaves behind
         does not hold its lock."""
-        code, text = self.box.ssh("cd bench && exec 9> run.lock && if flock -n 9; then nohup setsid bash -c "
+        code, text = self.box.ssh("cd bench && exec 9> run.lock && if flock -n 9 && [ ! -e results/exit ]; then "
+                                  "[ ! -e results/run.log ] || mv results/run.log results/run-$(date +%s).log; nohup setsid bash -c "
                                   "'bash job.sh run > results/run.log 2>&1 9>&-; echo $? > results/exit' > /dev/null 2>&1 < /dev/null & fi")
         if code:
             raise Failed(f"cannot start the run: {tail(text)}")
