@@ -37,7 +37,7 @@ static_assert(SC_LCONTROL == RDP_SCANCODE_LCONTROL, "scancode");
 static_assert(SC_LSHIFT == RDP_SCANCODE_LSHIFT, "scancode");
 static_assert(SC_LMENU == RDP_SCANCODE_LMENU, "scancode");
 static_assert(SC_SPACE == RDP_SCANCODE_SPACE, "scancode");
-static_assert(SC_F4 == RDP_SCANCODE_F4, "scancode");
+static_assert(SC_KEY_C == RDP_SCANCODE_KEY_C, "scancode");
 static_assert(SC_KEY_E == RDP_SCANCODE_KEY_E, "scancode");
 static_assert(SC_KEY_R == RDP_SCANCODE_KEY_R, "scancode");
 static_assert(SC_KEY_N == RDP_SCANCODE_KEY_N, "scancode");

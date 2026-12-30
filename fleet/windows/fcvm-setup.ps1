@@ -1,6 +1,6 @@
 # Runs once as SYSTEM at the end of Windows Setup (SetupComplete.cmd). Configures the image
 # for a disposable sandbox desktop reached over RDP, schedules one restart so the feature
-# removal finishes, and powers off at the end of the next boot.
+# removal finishes, and leaves the rest to fcvm-finish.ps1 at the boots that follow.
 $ErrorActionPreference = 'Continue'
 & {
 function Step($m) { Write-Output ("{0:o} {1}" -f (Get-Date), $m) }
@@ -79,48 +79,15 @@ bcdedit /ems '{current}' on
 bcdedit /bootems '{bootmgr}' on
 bcdedit /timeout 0
 
-Step 'activation (evaluation: online within 10 days of installation)'
-cscript //nologo C:\Windows\System32\slmgr.vbs /ato
-cscript //nologo C:\Windows\System32\slmgr.vbs /dli
-cscript //nologo C:\Windows\System32\slmgr.vbs /xpr
-
 Step 'the guest agent: network and clock, at every start'
 $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\fcvm\fcvm-agent.ps1'
 $t = New-ScheduledTaskTrigger -AtStartup
 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 0
 Register-ScheduledTask -Force -TaskName fcvm-agent -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
 
-Step 'at the next start: activate again if needed, close outbound traffic, power off'
-@'
-& {
-Start-Sleep 30
-# Compile the .NET native images now, while the image is being built, so no sandbox does.
-foreach ($fw in 'Framework64', 'Framework') {
-  $ngen = "$env:windir\Microsoft.NET\$fw\v4.0.30319\ngen.exe"
-  $t = Measure-Command { & $ngen executeQueuedItems /silent | Out-Null }
-  "ngen $fw executeQueuedItems: exit $LASTEXITCODE in $([int]$t.TotalSeconds) s"
-}
-cscript //nologo C:\Windows\System32\slmgr.vbs /ato
-cscript //nologo C:\Windows\System32\slmgr.vbs /dli
-cscript //nologo C:\Windows\System32\slmgr.vbs /xpr
-Get-WindowsFeature Windows-Defender | Format-List Name, InstallState
-Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block
-# An enabled allow rule overrides the default block: keep only ours.
-Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True | Disable-NetFirewallRule
-New-NetFirewallRule -DisplayName 'fcvm namespace' -Direction Outbound -RemoteAddress 10.0.2.1 -Action Allow | Out-Null
-Get-NetFirewallProfile | Format-Table Name, Enabled, DefaultInboundAction, DefaultOutboundAction
-Unregister-ScheduledTask -TaskName fcvm-finish -Confirm:$false
-Unregister-ScheduledTask -TaskName fcvm-restart -Confirm:$false
-Get-Date -Format o
-} *>&1 | Out-File -Encoding utf8 -Append C:\fcvm\setup.log
-# The image build reads this from COM2 (COM1 is EMS's).
-$p = New-Object System.IO.Ports.SerialPort COM2, 115200
-$p.Open()
-$p.Write("===FCVM-SETUP-LOG===`n" + (Get-Content -Raw -Encoding utf8 C:\fcvm\setup.log) + "`n===FCVM-SETUP-END===`n")
-$p.Close()
-Stop-Computer -Force
-'@ | Set-Content C:\fcvm\finish.ps1
-$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\fcvm\finish.ps1'
+Step 'at the next starts: fcvm-finish.ps1, one stage at a boot'
+Set-Content C:\fcvm\stage install
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\fcvm\fcvm-finish.ps1'
 Register-ScheduledTask -Force -TaskName fcvm-finish -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -User SYSTEM -RunLevel Highest | Out-Null
 # Setup has not finished while SetupComplete.cmd runs, and must not be rebooted from it: a
 # task two minutes later restarts the machine so the feature removal completes.

@@ -93,7 +93,7 @@ below is enforced by code with a test, not by convention:
   borrows is the only limit and it is the same for everyone.
 - **Rebuilt from fresh evaluation media well before expiry.** The evaluation runs 180 days
   from installation and must be activated online within 10 days of it, or it shuts down every
-  hour; the image build activates it while the builder has a network. The expiry is fixed by
+  hour; the image build activates it online, under Cloud Hypervisor ("The image", below). The expiry is fixed by
   the gold image's installation date, not by when a clone runs: an image installed on day D
   expires on D + 180, and every sandbox restored from it shows that date. The build records
   the installation date and `slmgr /xpr`'s expiry in the image's manifest. The agent raises an
@@ -144,7 +144,7 @@ keep an idle Windows from waking the vCPUs on every tick.
 
 ### The image
 
-QEMU builds the image and nothing else: an unattended install needs the installer's screen to
+QEMU installs the image and nothing else: an unattended install needs the installer's screen to
 be debuggable, and Cloud Hypervisor has none. `fleet/windows/build-image.sh` (stack PR 3)
 installs from the ISO into a 40 GiB raw disk under QEMU (q35, OVMF, the target disk on
 virtio-blk so the installed system boots with `viostor`, the two ISOs and a config ISO on
@@ -162,13 +162,31 @@ and of no administrative group. Setup injects every virtio-win driver offline, a
   hibernate;
 - no Windows Update, no Defender (the feature is removed), no diagnostics upload;
 - EMS on COM1, a boot menu timeout of 0;
-- online activation, then the guest firewall blocks outbound traffic except to the VM's
-  namespace;
-- the guest agent (below) as a task started at boot.
+- the guest agent (below) as a task started at boot;
+- `fcvm-finish.ps1` as a task started at boot, which does the rest in three stages, each a boot
+  that ends in a power off.
 
-Then it reboots once so the feature removal finishes and powers off. The disk boots unchanged
-under Cloud Hypervisor: the PCI functions are the same virtio-pci devices, Windows binds the
-same drivers to them, and the firmware finds `\EFI\Boot\bootx64.efi`. The build's output is
+The stages:
+
+1. **install**, in QEMU: the restart that finishes the feature removal, then the .NET native
+   images are compiled.
+2. **activate**, under Cloud Hypervisor with a way out: `slmgr /ato`, then the guest firewall
+   blocks outbound traffic except to the VM's namespace.
+3. **check**, under Cloud Hypervisor with no way out: the guest reports `slmgr /dli` and removes
+   the task. The build fails unless it reads `License Status: Licensed`.
+
+`fleet/windows/activate-image.sh` runs the last two with `fcvm vm run --guest windows`, 2 vCPUs
+and 4 GiB, so the VMM and the devices are a sandbox's. For the activate boot alone it joins pasta
+to the VM's namespace. The guest sends its setup log to a listener in that namespace, because
+Cloud Hypervisor has one serial port and EMS has it.
+
+Windows binds the activation to the hardware it is done on. Until 2026-12-30 the build activated
+in QEMU: the image read `Licensed` there, `Initial grace period` (10 days) in every sandbox, and
+`Notification`, reason 0xC004F00F, once those had passed, which the desktop shows as "Windows
+License is expired" (#3211).
+
+The disk boots unchanged under Cloud Hypervisor: the PCI functions are the same virtio-pci
+devices, Windows binds the same drivers to them, and the firmware finds `\EFI\Boot\bootx64.efi`. The build's output is
 content-addressed like fcvm's other assets: the hash of the ISO, virtio-win, the firmware and
 the build's own files names the image.
 

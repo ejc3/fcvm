@@ -30,7 +30,8 @@ variant() {
     log "variant $name"
 }
 image() { # DIR -> the image that holds that browser
-    local tag d="$1" i; tag="localhost/cm-$( { (cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum); cat "$HERE/Containerfile" "$HERE/chromium.sh"; } | sha256sum | cut -c1-12)"
+    local tag d="$1" i base; base="$(podman image inspect -f '{{.Id}}' localhost/bb-chromium)" || exit 3
+    tag="localhost/cm-$( { (cd "$d" && find . -type f -print0 | sort -z | xargs -0 sha256sum); cat "$HERE/Containerfile" "$HERE/chromium.sh"; echo "$base"; } | sha256sum | cut -c1-12)"
     # A directory of its own for each build: two at once must not read each other's browser.
     podman image exists "$tag" || ( i="$(mktemp -d "$WORK/img-cm.XXXXXX")" && trap 'rm -rf "$i"' EXIT && mkdir "$i/shell" && cp -r "$d/." "$i/shell/" && cp "$HERE/chromium.sh" "$i/" && podman build --format docker -q -t "$tag" -f "$HERE/Containerfile" "$i" >/dev/null ) || exit 3
     echo "$tag"
@@ -55,7 +56,9 @@ hold() { # TAG -> the file that holds the snapshot's memory, which its clones sh
     local l="$WORK/log/hold-$1" i pid; mkdir -p "$H"
     if [ -s "$H/$1" ] && kill -0 "$(cut -d' ' -f1 "$H/$1")" 2>/dev/null; then cut -d' ' -f2 "$H/$1"; return; fi
     rm -f "$l.out"; setsid "$FCVM" snapshot hold "$1" > "$l.out" 2> "$l.log" < /dev/null 9>&- & pid=$!
-    for i in $(seq 600); do [ -s "$l.out" ] && { rm -f "$("$FCVM" paths --json | jq -er .data_dir)/snapshots/$1/memory.bin.prefault"; echo "$pid $(jq -r .memory_base "$l.out")" > "$H/$1"; cut -d' ' -f2 "$H/$1"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    for i in $(seq "${HOLD_TRIES:-600}"); do [ -s "$l.out" ] && { rm -f "$("$FCVM" paths --json | jq -er .data_dir)/snapshots/$1/memory.bin.prefault"; echo "$pid $(jq -r .memory_base "$l.out")" > "$H/$1"; cut -d' ' -f2 "$H/$1"; return; }; kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    # A holder that is still starting would go on to hold the memory with nobody to end it.
+    kill -TERM "$pid" 2>/dev/null || true; for i in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done; kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
     echo "BLOCKED: the memory of $1 is not held" >&2; tail -5 "$l.log" >&2; exit 3
 }
 unhold() { local f="$H/$1" p; [ -s "$f" ] || return 0; p="$(cut -d' ' -f1 "$f")"; kill -TERM "$p" 2>/dev/null || true; while [ -e "/proc/$p" ]; do sleep .1; done; rm -f "$f"; }
@@ -74,7 +77,7 @@ quiet() { local i; for i in $(seq 60); do awk '{exit !($1 < 1)}' /proc/loadavg &
 measure() {
     local mode="$1" out a lines=""; out="$(realpath -m "$2")"; shift 2; [ ! -e "$out/rows.jsonl" ] || { echo "BLOCKED: $out already holds a run" >&2; exit 2; }; mkdir -p "$out"
     while [ $# -gt 0 ] && [ "$1" != -- ]; do a="$(arm "$1")"; lines+="$a"$'\n'; shift; done; [ "${1:-}" != -- ] || shift
-    printf '%s' "$lines" | jq -s --arg fcvm "$FCVM" --arg blood "$WORK/blood-browser" --arg repo "$WORK/repo" --arg sites "$SITES" --arg cg "$CGROUP" --argjson port 21000 '{arms:.,fcvm:$fcvm,blood:$blood,repo:$repo,sites:($sites|split(",")),first_port:$port,cgroup:$cg}' > "$out/arms.json"
+    printf '%s' "$lines" | jq -s --arg fcvm "$FCVM" --arg blood "$WORK/blood-browser" --arg repo "$WORK/repo" --arg sites "$SITES" --arg cg "$CGROUP" --argjson port 21000 --argjson mem "$MEM" '{arms:.,mem_mib:$mem,fcvm:$fcvm,blood:$blood,repo:$repo,sites:($sites|split(",")),first_port:$port,cgroup:$cg}' > "$out/arms.json"
     echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"; reread "$out/arms.json"; quiet
     # The replay's resolver in a mount namespace of its own; the harness inside the cgroup its browsers' cgroups are made in.
     sudo -E env "PATH=$PATH" "BB_LAB=$BB_LAB" unshare -m bash -c 'echo $$ > "$1/harness/cgroup.procs"; mount --bind "$2" /etc/resolv.conf && exec setpriv --reuid "$3" --regid "$4" --init-groups "${@:5}"' _ \

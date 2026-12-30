@@ -115,7 +115,7 @@ enum : uint16_t {
   SC_LSHIFT = 0x2A,
   SC_LMENU = 0x38,  // left Alt
   SC_SPACE = 0x39,
-  SC_F4 = 0x3E,
+  SC_KEY_C = 0x2E,
   SC_KEY_E = 0x12,
   SC_KEY_R = 0x13,
   SC_KEY_N = 0x31,
@@ -132,6 +132,7 @@ enum StepKind {
   STEP_CHORD,        // press keys[0..n) in order, release in reverse
   STEP_TEXT,         // type text on a US layout
   STEP_WAIT,         // wait ms
+  STEP_WAIT_RUN,     // wait until the Run dialog is drawn with its text box focused, at most ms
   STEP_WAIT_CHANGE,  // wait until the screen changes from what it showed before the last step, at most ms
   STEP_CLOSE_UNTIL_DESKTOP,  // rounds of kCloseRound until the screen is the desktop, at most ms rounds
 };
@@ -157,16 +158,38 @@ std::string action_names();
 std::string action_refusal(const std::string& name);
 // The action a POST /action body names ({"name": "<action>"}); null with a message otherwise.
 const Action* action_from_body(const std::string& body, std::string* err);
+// Windows keeps a Remote Desktop session's unread key events in a ring of 100, and a burst past
+// that writes over its own start: the 246 events terminal once sent at a time reached the Run
+// dialog as "p-Property ..", event 102 on in place of event 2 on (#3212). Nothing tells the
+// sender, so an action sends at most this many events between two waits for the screen.
+#define KEY_RING_EVENTS 100
+// The most key events an action sends between two waits for the screen.
+int action_burst(const Action& a);
+// Whether a BGRX surface shows the Run dialog drawn to its right edge, with the focused text
+// box's outline: from then on what is typed goes to it. It opens in the bottom left corner,
+// above the taskbar, at a size that does not depend on the desktop's.
+bool run_dialog_focused(const uint8_t* bgrx, int w, int h, size_t stride);
 // The key events of one chord or text step; false for a character the US map lacks.
 bool step_keys(const Step& s, std::vector<KeyEvent>* out);
-#define CLOSE_ALL_ROUNDS 5
-// close_all's round: Esc (the Start menu, a menu, a Save As dialog), Alt+F4 (the window in
-// front), N (a "save changes?" prompt's Don't Save, which the Notepad action's text raises).
-// The bridge looks for the desktop before every key and stops there, so a bare desktop never
-// gets the Alt+F4 that would open the Shut Down dialog.
-#define CLOSE_ROUND_KEYS 3
+// Whether a BGRX surface is Windows' sign-out screen: white text on black, without a taskbar.
+bool signing_out(const uint8_t* bgrx, int w, int h, size_t stride);
+#define CLOSE_ALL_ROUNDS 12
+// How long a round waits for the Esc that cancels a sign-out. Windows takes it about 5 s in, when
+// the screen lists the open windows.
+#define CANCEL_SIGN_OUT_MS 1000
+// close_all's round: Esc (the Start menu, a menu, a dialog), Alt+Space and C (Close in the front
+// window's menu), N (a "save changes?" prompt's Don't Save, which the Notepad action's text
+// raises), Alt+Tab (the next window comes to the front, also when the focus was on the
+// desktop). None of them closes or signs out anything from the desktop, so a round is safe
+// wherever the focus is. Alt+F4 is not: closing a dialog can leave the
+// focus on the desktop with windows still open, and there it signs the user out (#3212).
+// The bridge looks for the desktop before every key and stops there. On the sign-out screen a
+// round is Esc alone, which cancels it: Alt+Tab there takes the focus from its Cancel button,
+// and Esc then does nothing.
+#define CLOSE_ROUND_KEYS 5
 extern const Step kCloseRound[CLOSE_ROUND_KEYS];
-// How long close_all waits after each key of the round before it looks at the screen again.
+// How long close_all lets Windows act on each key of the round. A key that comes too early is
+// lost and costs a round.
 extern const int kCloseRoundWaitMs[CLOSE_ROUND_KEYS];
 // A screen differs from another (STEP_WAIT_CHANGE) past this thumbnail RMSE.
 #define CHANGE_RMSE 0.02
@@ -180,7 +203,8 @@ extern const int kCloseRoundWaitMs[CLOSE_ROUND_KEYS];
 class KeyQueue {
  public:
   enum Status { QUEUED, SENDING, SENT, FAILED };
-  // Queues ev under a new ticket; false with a message while another batch is pending.
+  // Queues ev under a new ticket; false with a message while another batch is pending, or for
+  // a batch of more than KEY_RING_EVENTS.
   bool submit(const std::vector<KeyEvent>& ev, uint64_t* ticket, std::string* err);
   // The link's thread takes the queued batch (SENDING until done()); false when none is queued.
   bool take(std::vector<KeyEvent>* out);
