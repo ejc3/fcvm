@@ -654,7 +654,8 @@ async fn dump_port_silence_forensics(pid: u32, ip: &str, port: u16) {
     }
 
     // Firecracker's device event loop starving its virtio queues after a
-    // pause/resume is a documented failure mode (AGENTS.md, NV2 section): one
+    // pause/resume is a documented failure mode
+    // (docs/reference/nested-virtualization.md, "NV2 Snapshot Lifecycle"): one
     // thread spins while every queue goes unserviced. Per-thread jiffies.
     probe(
         "firecracker-thread-cpu",

@@ -1739,7 +1739,7 @@ One async session per connection:
 
 - Without `-t` the command gets three pipes and its own process group. With `-t` it gets a PTY as controlling terminal in a new session.
 - A plain container exec (no `-t`, `-d`, `-u` or `--privileged`) is `crun exec`, the last step of `podman exec`, without podman's client, database and monitor process around it: in a 2 vCPU guest `podman exec` of `echo` took 93 ms and `crun exec` 3 ms. fc-agent gives crun the process podman would make for the session (`exec_process` in `fc-agent/src/snapshot_network.rs`, which the restore hook and health checks use too), with `-w` and `-e` applied. podman still runs the command when the container belongs to a guest user, when the guest holds more than one container, and when crun could not start it: nothing has run then, and the exit code is podman's. The error text is crun's line, which crun has already written, so podman's `Error: crun: ...` line that repeats it is dropped. Such an exec leaves no exec session or event in podman.
-- With `--ready-exec` (off by default, `fcvm serve` passes it) that `crun exec` is started before there is a command. It runs `fcvm-ready` (`fc-agent/helper/fcvm_ready.rs`, a static binary fc-agent holds in a sealed memfd), which waits in the container, with the namespaces, cgroup, user, capabilities, seccomp filter and limits of any exec, for the arguments, environment, directory and descriptors of one command, and execs it. crun stays its parent, so the exit status is the command's. One session waits: fc-agent starts it before reporting the container started, so a startup snapshot holds it, and starts the next after one is taken. A command that finds none runs as above. A command is sent to a session once, and runs another way only when the session answers that nothing of it ran; when that is not known the client gets an error. The waiting process shows in the container's process list and counts against its pids limit, and a `crun exec` waits in fc-agent's cgroup.
+- With `--ready-exec` (off by default, `fcvm serve` passes it) that `crun exec` is started before there is a command. It runs `fcvm-ready` (`fc-agent/helper/fcvm_ready.rs`, a static binary fc-agent holds in a sealed memfd), which waits in the container, with the namespaces, cgroup, user, capabilities, seccomp filter and limits of any exec, for the arguments, environment, directory and descriptors of one command, and execs it. crun stays its parent, so the exit status is the command's. Two sessions wait, so that two commands back to back each find one: fc-agent starts them before reporting the container started, so a startup snapshot holds them, and starts another after one is taken. A command that finds none runs as above. A command is sent to a session once, and runs another way only when the session answers that nothing of it ran; when that is not known the client gets an error. The waiting processes show in the container's process list and count against its pids limit, and a `crun exec` for each waits in fc-agent's cgroup.
 - For any other container exec the command is `podman exec` with the same `-i` and `-t`. Its PTY starts in raw mode: the container's own PTY does the echo, line editing and signal keys, and fc-agent's PTY only carries bytes to it.
 - The session ends when the command exits. Whatever it wrote is forwarded first: a pipe is drained of the bytes it held at exit, and a PTY is read until it hangs up, for at most a second. A background process that inherited the output does not hold the session open, and what it writes afterwards is dropped.
 - Frames from the host are read by one task and applied by another. A command that does not read its stdin blocks only the applier. The reader never stops, because the window bounds what the host may send, so it notices the host hanging up at once.
@@ -2098,8 +2098,8 @@ fcvm snapshot serve my-snapshot
 fcvm snapshot serve my-snapshot --uffd-prefetch off
 ```
 
-See "Fault-Around" in `AGENTS.md` for what `--uffd-fault-around` trades and when to use it.
-See "Working-Set Replay" in `AGENTS.md` for the fault-locality data behind the default and for
+See "Fault-Around" in `docs/reference/technical-reference.md` for what `--uffd-fault-around` trades and when to use it.
+See "Working-Set Replay" in `docs/reference/technical-reference.md` for the fault-locality data behind the default and for
 the invalidation/isolation rules.
 
 #### `fcvm snapshot run`
@@ -2423,6 +2423,9 @@ whose memory waits for a VM. Until the disk is whole:
   later. The snapshot has no disk for a second clone.
 - a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
   read zeros.
+- an image disk that the VM has as virtio-pmem (`image_disk_pmem`) is a mapping of the file, so
+  no request of the VM can be held back for a piece: the restore waits until the whole image disk
+  is present before it loads the VM.
 - the VM is not snapshotted, also when only its image disk is unfinished. The snapshot is not
   exported, and no VM boots on the disk without a memory image.
 - nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
@@ -4596,7 +4599,7 @@ What that changes for a read-only map:
 
 The guest's kernel refuses the write first. The host's VolumeServer refuses it too: the server of a read-only map answers every request that could change the volume (SETATTR, MKDIR, MKNOD, RMDIR, CREATE, WRITE, UNLINK, RENAME, SYMLINK, LINK, SETXATTR, REMOVEXATTR, FALLOCATE, COPY_FILE_RANGE, REMAP_FILE_RANGE, an OPEN for writing or truncation, and ACCESS with `W_OK`) with EROFS (`PassthroughFs::handle_request`). A guest that remounts the volume read-write, or an fc-agent that mounts it read-write, gets EROFS from every write and the host directory stays as it was.
 
-A mount point inside a read-only map cannot be created by the guest, so it has to be a directory of the map's host directory already. The mount points are those of another `--map`, of a `--disk`, `--disk-dir` or `--nfs` whose guest path lies under the map, and `/mnt/image-store`, where fc-agent mounts the image disk of a `localhost/` image in overlay image mode (the default mode). fcvm checks them on the host and fails with an error that names the map, what is mounted there and the directory the host lacks. The check runs:
+A mount point inside a read-only map cannot be created by the guest, so it has to be a directory of the map's host directory already. The mount points are those of another `--map`, of a `--disk`, `--disk-dir` or `--nfs` whose guest path lies under the map, and `/mnt/image-store`, where fc-agent mounts the image disk of a `localhost/` or `--pull host` image in overlay image mode (the default mode). fcvm checks them on the host and fails with an error that names the map, what is mounted there and the directory the host lacks. The check runs:
 
 - in every `fcvm podman run` and `fcvm podman prepare`, before the kernel, the rootfs and the image are looked up and before the snapshot cache is consulted, so a refused run sets up nothing and a run that would have been a cache hit is checked too;
 - in `fcvm snapshot run` of a disk-only snapshot, which cold-boots through the same code;
@@ -4639,7 +4642,7 @@ still load):
 - **Custom kernel profiles**: cold-boot clones and reboot plans resolve the
   recorded profile, so a btrfs/nested-profile disk boots with a kernel that can
   mount it. Snapshots created before these fields existed fall back to "default".
-- **Overlay/archive (localhost/) images**: the recorded image device
+- **Overlay/archive (localhost/ and `--pull host`) images**: the recorded image device
   (content-addressed cache file) is re-attached on cold-boot clones and reboot
   relaunches, and the MMDS plan carries the mode so fc-agent re-mounts the
   additionalImageStore on a provisioned boot. The image layers stay reachable.
