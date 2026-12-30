@@ -29,6 +29,12 @@ def read(*p):
         return f.read()
 
 
+def stages():
+    """fcvm-finish.ps1's stages by name."""
+    finish = read(HERE, "fcvm-finish.ps1")
+    return {name: body for name, body in re.findall(r"(?ms)^  '(\w+)' \{\n(.*?)^  \}\n", finish)}
+
+
 class Render(unittest.TestCase):
     def test_template_renders_to_xml_with_the_index_and_an_escaped_password(self):
         out = image_tool.render(read(HERE, "autounattend.xml.in"), "4", "a<b&c", "s>x")
@@ -85,12 +91,71 @@ class SetupLog(unittest.TestCase):
             image_tool.expiry("License Status: Licensed")
 
 
+class Activation(unittest.TestCase):
+    """Windows binds the activation to the machine it is done on. Done in QEMU, it read Licensed
+    there, "Initial grace period" in a sandbox, and expired 10 days later (#3211)."""
+
+    @staticmethod
+    def log(**states):
+        return "".join(f"===FCVM-STAGE {stage}=== 2026-12-30T12:00:00\nLicense Status: {state}\n    Timebased activation will expire "
+                       f"6/28/2027 {hour}:00:00 PM\n" for hour, (stage, state) in enumerate(states.items(), 1))
+
+    def test_each_stage_is_judged_by_its_own_answer(self):
+        image_tool.check_licensed(self.log(activate="Licensed", check="Licensed"), "check")
+        with self.assertRaisesRegex(ValueError, "check: License Status is Initial grace period"):
+            image_tool.check_licensed(self.log(activate="Licensed", check="Initial grace period"), "check")
+        with self.assertRaisesRegex(ValueError, "no check stage"):
+            image_tool.check_licensed(self.log(activate="Licensed"), "check")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            image_tool.check_licensed("===FCVM-STAGE check===\n", "check")
+
+    def test_the_expiry_is_the_last_boots(self):
+        self.assertEqual(image_tool.expiry(self.log(activate="Licensed", check="Licensed")), "2027-06-28T14:00:00+00:00")
+
+    def test_only_the_activate_stage_activates(self):
+        found = stages()
+        self.assertEqual(list(found), ["install", "activate", "check"])
+        self.assertNotIn("/ato", read(HERE, "fcvm-setup.ps1") + found["install"] + found["check"])
+        self.assertIn("Slmgr /ato", found["activate"])
+        self.assertLess(found["activate"].index("Slmgr /ato"), found["activate"].index("-DefaultOutboundAction Block"))
+        for stage in ("activate", "check"):
+            self.assertIn("Slmgr /dli", found[stage])
+        self.assertIn("Unregister-ScheduledTask -TaskName fcvm-finish", found["check"])
+
+    def test_the_image_boots_as_a_sandbox_does_and_must_read_licensed_twice(self):
+        script = read(HERE, "activate-image.sh")
+        agent = read(ROOT, "src", "fleet", "agent", "windows.rs")
+        for shell, rust in (("CPUS", "CPUS"), ("MEM_MIB", "MEM_MIB")):
+            value = re.search(rf'const {rust}: &str = "(\d+)";', agent).group(1)
+            self.assertRegex(script, rf"(?m)^{shell}={value}$")
+        self.assertIn('"$FCVM" vm run ', script)
+        self.assertIn("--guest windows", script)
+        steps = [script.index(s) for s in ("\nboot activate\n", 'licensed "$SETUP_LOG" activate ||', "\nboot check\n", 'licensed "$SETUP_LOG" check ||')]
+        self.assertEqual(steps, sorted(steps))
+        build = read(HERE, "build-image.sh")
+        self.assertLess(build.index('activate-image.sh" disk.raw'), build.index("manifest.json\"\n# Two builds"))
+
+    def test_the_report_is_the_first_whole_log(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def send():
+                for data in (b"", b"half " + image_tool.LOG_START.encode(), (image_tool.LOG_START + "whole" + image_tool.LOG_END).encode()):
+                    with socket.create_connection(listener.getsockname()) as c:
+                        c.sendall(data)
+            sender = threading.Thread(target=send)
+            sender.start()
+            self.assertEqual(image_tool.setup_log(image_tool.collect(listener)), "whole")
+            sender.join()
+
+
 class Build(unittest.TestCase):
+    def test_the_image_id_covers_every_file_the_image_is_built_from(self):
+        listed = re.search(r'cd "\$HERE" && sha256sum ([^;]+);', read(HERE, "build-image.sh")).group(1).split()
+        built = {f for f in os.listdir(HERE) if f.endswith((".in", ".ps1", ".cmd", ".sh")) or f == "image_tool.py"}
+        self.assertEqual(set(listed), built - {"measure-restore.sh"})
+
     def test_setup_complete_never_reboots_the_machine_itself(self):
         setup = read(HERE, "fcvm-setup.ps1")
-        # SetupComplete's own steps: the script without the finish script it writes out
-        body = re.sub(r"@'.*?'@", "", setup, flags=re.S)
-        self.assertNotRegex(body, r"(?m)^\s*(shutdown|Restart-Computer)\b")
+        self.assertNotRegex(setup, r"(?m)^\s*(shutdown|Restart-Computer)\b")
         self.assertIn("New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2)", setup)
 
     def test_the_build_is_private_and_caches_inputs_by_checksum(self):
@@ -171,7 +236,7 @@ class Quiet(unittest.TestCase):
 
     def test_the_build_drains_the_dotnet_queue_and_disables_maintenance(self):
         setup = read(HERE, "fcvm-setup.ps1")
-        finish = re.search(r"@'(.*?)'@", setup, flags=re.S).group(1)
+        finish = stages()["install"]
         self.assertIn("executeQueuedItems /silent", finish)
         self.assertIn("foreach ($fw in 'Framework64', 'Framework')", finish)
         self.assertIn("MaintenanceDisabled 1", setup)
@@ -234,7 +299,7 @@ class AgentAddresses(unittest.TestCase):
             self.assertFalse(line.match(bad), bad)
 
     def test_the_guest_firewall_lets_the_agent_reach_the_namespace(self):
-        setup = read(HERE, "fcvm-setup.ps1")
+        setup = stages()["activate"]
         self.assertIn("Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True | Disable-NetFirewallRule", setup)
         self.assertIn(f"-Direction Outbound -RemoteAddress {self.rust_const('NAMESPACE_IP')} -Action Allow", setup)
         self.assertIn("-DefaultOutboundAction Block", setup)
