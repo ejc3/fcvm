@@ -2376,8 +2376,9 @@ async fn prepare_vm_for_lifecycle(
             &volume_mappings,
         )
         .with_pmem_image_disk(image_disk_pmem)
-        .on_pci(crate::gpu::pci_transport_enabled(
-            runtime_config.effective_firecracker_args().as_deref(),
+        .on_pci(vm_config::keyed_on_pci(
+            args.hypervisor.into(),
+            &runtime_config,
         ));
         let key = config.snapshot_key();
         // The startup snapshot's name also holds what decides when the run is Healthy

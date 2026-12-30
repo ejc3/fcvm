@@ -71,14 +71,21 @@ impl RuntimeConfig {
     }
 }
 
-/// `configured`, then what `own` adds to it. Firecracker refuses an argument given twice.
+/// `configured`, then the options of `own` that it does not set. Firecracker refuses an option
+/// given twice, so one that both set keeps the configured value.
 fn joined_firecracker_args(configured: Option<&str>, own: Option<&str>) -> Option<String> {
-    let configured: Vec<&str> = configured.unwrap_or("").split_whitespace().collect();
-    let added = own
-        .unwrap_or("")
-        .split_whitespace()
-        .filter(|arg| !(arg.starts_with("--") && configured.contains(arg)));
-    let all: Vec<&str> = configured.iter().copied().chain(added).collect();
+    let mut all: Vec<&str> = configured.unwrap_or("").split_whitespace().collect();
+    let set = all.clone();
+    let mut repeated = false;
+    for arg in own.unwrap_or("").split_whitespace() {
+        if arg.starts_with("--") {
+            repeated = set.contains(&arg);
+        }
+        // A repeated option's value goes with it.
+        if !repeated {
+            all.push(arg);
+        }
+    }
     (!all.is_empty()).then(|| all.join(" "))
 }
 
@@ -11289,6 +11296,14 @@ mod tests {
             Some("--no-seccomp")
         );
         assert_eq!(joined(None, None), None);
+        assert_eq!(
+            joined(
+                Some("--enable-pci --seccomp-filter /opt/a.bpf"),
+                Some("--seccomp-filter /opt/b.bpf --level Debug")
+            )
+            .as_deref(),
+            Some("--enable-pci --seccomp-filter /opt/a.bpf --level Debug")
+        );
     }
 
     /// The namespace holder is not in fcvm's process group. In it, the Ctrl+C that fcvm
