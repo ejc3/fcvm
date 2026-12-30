@@ -1031,26 +1031,46 @@ async fn run_pulled_by_the_host(
 /// reference and by a short name, and a clone runs it from the same store.
 #[tokio::test]
 async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<()> {
-    // Only this test uses the image, so removing it makes the first run pull it.
+    // Only this test uses the image, so removing it, and what the image cache has of it,
+    // makes the first run pull it by its digest and export it without a tag.
     const REPOSITORY: &str = "ecr-public.aws.com/docker/library/busybox";
-    let pulled = format!("{REPOSITORY}:1.36");
-    host_podman(&["rmi", "--ignore", "--force", &pulled]).await?;
-    run_pulled_by_the_host(
-        &pulled,
-        "overlay",
-        &["sleep", "3600"],
-        "pull-host-full",
-        false,
-    )
-    .await?;
-
-    let digest = host_podman(&["image", "inspect", &pulled, "--format", "{{.Digest}}"]).await?;
+    let tagged = format!("{REPOSITORY}:1.36");
+    host_podman(&["pull", "--quiet", &tagged]).await?;
+    let digest = host_podman(&["image", "inspect", &tagged, "--format", "{{.Digest}}"]).await?;
+    host_podman(&["rmi", "--force", &tagged]).await?;
+    let key = digest.trim_start_matches("sha256:");
+    for entry in std::fs::read_dir(fcvm::paths::image_cache_dir())? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(key) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
     let by_digest = format!("{REPOSITORY}@{digest}");
     run_pulled_by_the_host(
         &by_digest,
         "overlay",
         &["sleep", "3600"],
         "pull-host-digest",
+        false,
+    )
+    .await?;
+    let archive = fcvm::paths::image_cache_dir().join(format!("{key}.docker.tar"));
+    let manifest = tokio::process::Command::new("tar")
+        .arg("-xOf")
+        .arg(&archive)
+        .arg("manifest.json")
+        .output()
+        .await
+        .context("reading the exported archive")?;
+    anyhow::ensure!(
+        String::from_utf8_lossy(&manifest.stdout).contains("\"localhost/fcvm-pull:"),
+        "the archive of a digest reference has no name of its own: {manifest:?}"
+    );
+    run_pulled_by_the_host(
+        &tagged,
+        "overlay",
+        &["sleep", "3600"],
+        "pull-host-full",
         false,
     )
     .await?;
@@ -1075,4 +1095,49 @@ async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<(
     let result = run_pulled_by_the_host(&short, "overlay", &[], suffix, true).await;
     host_podman(&["untag", &registry_name]).await.ok();
     result
+}
+
+/// podman clears its parent-death signal when it enters its user namespace, so the pull has
+/// to end by another way when fcvm is killed. The registry here takes podman's request and
+/// never answers, so only podman's end closes the connection.
+#[tokio::test]
+async fn a_sigkilled_run_ends_the_host_pull() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let registry = listener.local_addr()?.to_string();
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("registries.conf");
+    std::fs::write(
+        &config,
+        format!("[[registry]]\nlocation = \"{registry}\"\ninsecure = true\n"),
+    )?;
+    let (name, _, _, _) = common::unique_names("pull-host-killed");
+    let image = format!("{registry}/fcvm/none:1");
+    let (mut child, pid, _log) = common::spawn_fcvm_with_env_and_log_path(
+        &["podman", "run", "--name", &name, "--pull", "host", &image],
+        &[("CONTAINERS_REGISTRIES_CONF", config.to_str().unwrap())],
+    )
+    .await?;
+
+    let asked = async {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut first = [0u8; 1];
+            // podman tries TLS first. Closing that connection makes it ask over HTTP.
+            if stream.read(&mut first).await? == 1 && first[0] == b'G' {
+                return anyhow::Ok(stream);
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(120), asked).await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+    child.wait().await?;
+    let mut stream = asked.context("podman did not ask the registry")??;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut rest)).await;
+    anyhow::ensure!(ended.is_ok(), "the pull outlived the fcvm that started it");
+    Ok(())
 }

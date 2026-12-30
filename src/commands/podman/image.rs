@@ -125,10 +125,21 @@ pub(super) struct ImageCacheRef {
     pub archive_tag: String,
 }
 
+/// Runs podman as its child and passes a SIGTERM on to it, then exits as podman did. `$1` is
+/// podman and `$2` the image. The kernel sends the SIGTERM when fcvm dies (`PR_SET_PDEATHSIG`).
+/// podman cannot be given that signal itself, because entering its user namespace clears it.
+const PULL_UNDER_FCVM: &str = r#"p= stop=
+trap 'stop=1; [ -z "$p" ] || kill "$p"' TERM
+"$1" pull "$2" & p=$!
+[ -z "$stop" ] || kill "$p"
+wait "$p"; r=$?
+[ -z "$stop" ] || wait "$p"
+exit "$r""#;
+
 /// Have the host's podman pull `image` when it does not have it, which gives it the
 /// host's proxy settings, registry logins and short-name rules. An image the host has is
-/// used without asking the registry. `cancel` ends a pull with SIGTERM, which podman
-/// passes on to the process it re-executes in its user namespace.
+/// used without asking the registry. `cancel` ends a pull with SIGTERM, and so does the end of
+/// fcvm, however it comes ([`PULL_UNDER_FCVM`]).
 pub(super) async fn pull_host_image(
     podman: &str,
     image: &str,
@@ -150,8 +161,8 @@ pub(super) async fn pull_host_image(
     }
 
     info!(image = %image, "Pulling the image with the host's podman");
-    let child = tokio::process::Command::new(podman)
-        .args(["pull", image])
+    let child = crate::utils::helper_command_signalled("/bin/sh", libc::SIGTERM)
+        .args(["-c", PULL_UNDER_FCVM, "sh", podman, image])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
