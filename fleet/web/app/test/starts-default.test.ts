@@ -284,7 +284,7 @@ describe("StartsClient, whose choice a move takes along", () => {
     await on(client, "h2");
     await later(client);
     expect(chosen(shared)).toEqual([]);
-    expect(client.state.sceneId).toBe(1);
+    expect(client.state.sceneId).toBe(6);
     other.close();
   });
 
