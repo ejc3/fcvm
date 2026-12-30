@@ -33,9 +33,13 @@ fn allocated_mib(disk: &PathBuf) -> Result<u64> {
     Ok(file.metadata()?.blocks() * 512 / (1 << 20))
 }
 
-/// A file written and deleted in the guest leaves the host's file as large as it made it. An
-/// `fstrim` of the guest's root gives that space back, and what the guest still has reads the
-/// same afterwards, from the drive.
+/// With online discard off, a file written and deleted in the guest leaves the host's file as
+/// large as it made it. An `fstrim` of the guest's root gives that space back, and what the
+/// guest still has reads the same afterwards, from the drive.
+///
+/// The root is mounted with `discard`, with which ext4 gives a deleted file back by itself a
+/// moment after the commit. The first `fstrim` takes away what booting left behind, which
+/// would otherwise be counted as the file's.
 ///
 /// `confine` runs the same under the confined policy: the discard is served by the drive's
 /// worker thread, and a call its `blk_worker` category lacks stops the VMM.
@@ -62,7 +66,7 @@ async fn fstrim_gives_a_deleted_file_back(confine: bool) -> Result<()> {
         common::poll_health_by_pid(pid, 300).await?;
         let disk = root_disk_of(pid)?;
         let write = format!(
-            "set -e; cd /var/tmp; dd if=/dev/urandom of=kept bs=1M count=16 conv=fsync 2>/dev/null; \
+            "set -e; fstrim /; mount -o remount,nodiscard /; cd /var/tmp; dd if=/dev/urandom of=kept bs=1M count=16 conv=fsync 2>/dev/null; \
              sha256sum kept > sums; \
              dd if=/dev/urandom of=deleted bs=1M count={FILE_MIB} conv=fsync 2>/dev/null; \
              rm deleted; sync"
