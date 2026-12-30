@@ -5073,6 +5073,31 @@ mod tests {
     /// what `PortMapping::require_bindable` lets through for rootless networking.
     #[tokio::test]
     async fn a_tun_stack_ipv6_wildcard_mapping_leaves_the_ipv4_port_free() {
+        // The kernel picks the wildcard's port by what is taken on IPv6, so on a shared host
+        // another process can hold the same number on IPv4. This test runs again in a network
+        // namespace of its own, where nothing else holds a port.
+        const PART: &str = "FCVM_TEST_WILDCARD_NAMESPACE";
+        const BOUND: &str = "both mappings bound";
+        if std::env::var_os(PART).is_none() {
+            let test = std::env::current_exe().expect("finding this test binary");
+            let name = std::thread::current().name().expect("test name").to_owned();
+            let ran = std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net", "--", "sh", "-c"])
+                .args([r#"ip link set lo up && exec "$0" "$@""#])
+                .arg(test)
+                .args([&name, "--exact", "--nocapture"])
+                .env(PART, "inside")
+                .output()
+                .expect("running unshare");
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains(BOUND),
+                "in a network namespace of its own: {}\n{said}{}",
+                ran.status,
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
         let mut wildcard = PastaNetwork::new(
             "vm-test123".to_string(),
             "tap-fc".to_string(),
@@ -5101,6 +5126,7 @@ mod tests {
             .expect("the IPv4 port is free beside the [::] mapping");
         ipv4.cleanup().await.unwrap();
         wildcard.cleanup().await.unwrap();
+        println!("{BOUND}");
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC

@@ -20,11 +20,11 @@ C
 (cd cr && gclient sync --no-history --shallow -D --force --nohooks -j 24)
 cd cr
 for a in arm64 amd64; do python3 src/build/linux/sysroot_scripts/install-sysroot.py --arch=$a; done
-P=$(cat src/chrome/build/linux.pgo.txt); [ -s "src/chrome/build/pgo_profiles/$P" ] || { mkdir -p src/chrome/build/pgo_profiles; curl -fsS -o "src/chrome/build/pgo_profiles/$P" "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/$P"; }
+P=$(cat src/chrome/build/linux.pgo.txt); [ -s "src/chrome/build/pgo_profiles/$P" ] || { mkdir -p src/chrome/build/pgo_profiles; curl -fsS -o "src/chrome/build/pgo_profiles/$P.part" "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/$P"; mv "src/chrome/build/pgo_profiles/$P.part" "src/chrome/build/pgo_profiles/$P"; }
 python3 src/v8/tools/builtins-pgo/download_profiles.py download --depot-tools src/third_party/depot_tools --check-v8-revision
 cd ..
 # Chromium's scripts run node from this path; it only turns sources into the paks, so the arm64 one of the same version stands in.
-V=$(sed -nE 's/^NODE_VERSION="(.*)"/\1/p' cr/src/third_party/node/update_node_binaries); [ -s "tmp/node-$V-linux-arm64.tar.xz" ] || curl -fsS -o "tmp/node-$V-linux-arm64.tar.xz" "https://nodejs.org/dist/$V/node-$V-linux-arm64.tar.xz"
+V=$(sed -nE 's/^NODE_VERSION="(.*)"/\1/p' cr/src/third_party/node/update_node_binaries); [ -s "tmp/node-$V-linux-arm64.tar.xz" ] || { curl -fsS -o "tmp/node-$V-linux-arm64.tar.xz.part" "https://nodejs.org/dist/$V/node-$V-linux-arm64.tar.xz"; mv "tmp/node-$V-linux-arm64.tar.xz.part" "tmp/node-$V-linux-arm64.tar.xz"; }
 curl -fsS "https://nodejs.org/dist/$V/SHASUMS256.txt" | grep " node-$V-linux-arm64.tar.xz$" | sed 's#  #  tmp/#' | sha256sum -c
 tar -C cr/src/third_party/node/linux/node-linux-x64 --strip-components=1 -xf "tmp/node-$V-linux-arm64.tar.xz" "node-$V-linux-arm64/bin/node"
 bash "$HERE/fetch-llvm.sh" "$B"

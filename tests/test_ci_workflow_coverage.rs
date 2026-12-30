@@ -488,6 +488,14 @@ fn tree_wide_guards_run_on_every_pull_request() {
         guard.contains("unittest"),
         "the tree-wide guard step does not run the test: {guard:?}"
     );
+    // The other scans of bench/ sit here for the same reason. As Rust tests in the VM jobs they
+    // did not run for a change to bench/ alone (#3188, #3195).
+    for scan in ["tree_guard_state", "tree_guard_dirs"] {
+        assert!(
+            guard.split_whitespace().any(|word| word == scan),
+            "the tree-wide guard step does not run `{scan}`: {guard:?}"
+        );
+    }
 }
 
 /// A failing browser test leaves its Playwright trace (`trace: "retain-on-failure"` in
