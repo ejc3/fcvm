@@ -400,9 +400,9 @@ impl PeerVmm {
             return;
         }
         let recorded = tokio::time::timeout(RECORD_BOUND, async {
-            let (parent, parent_start) = self
-                .fcvm
-                .with_context(|| format!("the fcvm process of VMM PID {} is not known", self.pid))?;
+            let (parent, parent_start) = self.fcvm.with_context(|| {
+                format!("the fcvm process of VMM PID {} is not known", self.pid)
+            })?;
             anyhow::ensure!(
                 crate::utils::process_start_time(parent) == Some(parent_start),
                 "the clone's fcvm PID {parent} has exited"
@@ -15039,10 +15039,6 @@ mod tests {
                 Ok(_) => panic!("the {fault} copy found a page in an empty pool"),
             }
         }
-        // The clone has failed also when its VMM's exit is seen before these errors.
-        let failed = gate.pool_had_a_page(page_size).unwrap_err();
-        assert!(format!("{failed:#}").contains("copying a page failed"));
-        assert!(ReplayGate::default().pool_had_a_page(page_size).is_ok());
     }
 
     /// A page that is there is still told from one that is not: only a hole takes the marker.
@@ -15056,7 +15052,11 @@ mod tests {
             .expect("filling the first page");
         let gate = ReplayGate::default();
         assert!(gate.is_there(&uffd, addr, PAGE).expect("the filled page"));
+        assert!(gate.pool_had_a_page(PAGE).is_ok());
         assert!(!gate.is_there(&uffd, addr + PAGE, PAGE).expect("the hole"));
+        // The clone has failed also when its VMM's exit is seen before the refused copy.
+        let failed = gate.pool_had_a_page(PAGE).unwrap_err();
+        assert!(format!("{failed:#}").contains("copying a page failed"));
     }
 
     /// A hugetlb clone's page is 2 MiB, and `UFFDIO_COPY` takes a destination and a length
