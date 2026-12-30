@@ -279,10 +279,10 @@ pub(super) struct PeerVmm {
     /// cannot misdirect anything.
     pid: u32,
     pub(super) pidfd: OwnedFd,
-    /// PID and start time of the VMM's parent, the clone's fcvm process, read while the VMM
-    /// was alive: a VMM that has been reaped has no parent to read, and its clone can still be
-    /// told why it ended ([`PeerVmm::record_failure`]).
-    fcvm: Option<(u32, u64)>,
+    /// The clone this VMM belongs to, once [`PeerVmm::bind_clone`] has found it. It is looked
+    /// up while the VMM runs and never again: a record written later could find another VM of
+    /// the same fcvm process, which would then report a failure it did not have.
+    clone: Arc<std::sync::OnceLock<super::failure::BoundClone>>,
     /// Whether a failure was recorded already. One is enough, and after the kill the clone
     /// may be cleaning up.
     recorded: std::sync::atomic::AtomicBool,
@@ -350,20 +350,12 @@ impl PeerVmm {
     }
 
     fn new(pid: u32, pidfd: OwnedFd) -> Self {
-        let fcvm = super::failure::parent_pid(pid)
-            .and_then(|parent| Some((parent, crate::utils::process_start_time(parent)?)));
-        let mut peer = Self {
+        Self {
             pid,
             pidfd,
-            fcvm,
+            clone: Arc::default(),
             recorded: std::sync::atomic::AtomicBool::new(false),
-        };
-        // Both reads named a PID; the pidfd still pinning a live VMM means neither was reused
-        // under them.
-        if !peer.is_alive() {
-            peer.fcvm = None;
         }
-        peer
     }
 
     /// Whether the pinned process is still running — asked of the pidfd (signal 0), not of
@@ -382,47 +374,81 @@ impl PeerVmm {
         rc == 0
     }
 
+    /// Whether the process `pidfd` pins has not exited. A pidfd is readable from the exit on;
+    /// signal 0 still succeeds then, until the process is reaped.
+    fn still_runs(pidfd: &OwnedFd) -> bool {
+        let mut poll = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
+        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+    }
+
+    /// Look up the clone this VMM belongs to, for [`PeerVmm::record_failure`]. The state files
+    /// are read on a blocking thread, so neither the page faults this runtime serves nor a kill
+    /// waits for them; only a refusal waits for the returned handle, within its bound.
+    fn bind_clone(&self, state_dir: std::path::PathBuf) -> tokio::task::JoinHandle<()> {
+        let pid = self.pid;
+        let pidfd = self.pidfd.try_clone();
+        let clone = Arc::clone(&self.clone);
+        tokio::task::spawn_blocking(move || {
+            let found = pidfd
+                .context("duplicating the VMM's pidfd")
+                .and_then(|pidfd| {
+                    let found = tokio::runtime::Handle::current()
+                        .block_on(super::failure::clone_of_vmm(pid, state_dir))?;
+                    // A clone's state is there for as long as its VMM runs. So a VMM still alive
+                    // after the lookup means its own state was there to be found, and that no PID
+                    // was reused under the lookup.
+                    anyhow::ensure!(
+                        Self::still_runs(&pidfd),
+                        "the VMM exited before its clone was found"
+                    );
+                    Ok(found)
+                });
+            match found {
+                Ok(found) => {
+                    let _ = clone.set(found);
+                }
+                Err(error) => warn!(
+                    target: "uffd",
+                    peer_pid = pid,
+                    error = %format!("{error:#}"),
+                    "could not find the clone of this VMM; a failure to serve it will not be \
+                     recorded for it"
+                ),
+            }
+        })
+    }
+
     /// Write `reason` into the runtime directory of the clone this VMM belongs to, before the
     /// fail-closed kill, so that clone reports the kill as its memory server's even when its
     /// own power-off watchdog signalled the VMM too (#1007; see `uffd::failure`). Bounded and
     /// best effort: the kill that follows is the fail-closed contract, this only names it.
-    /// The VMM may have exited by itself; its fcvm process has to be running (#3137).
+    /// The VMM may have exited by itself (#3137). Reads no VM state: without a clone bound by
+    /// [`PeerVmm::bind_clone`] nothing is written.
     async fn record_failure(&self, reason: &str) {
-        self.record_failure_in(crate::paths::state_dir(), reason)
-            .await
-    }
-
-    async fn record_failure_in(&self, state_dir: std::path::PathBuf, reason: &str) {
         if self
             .recorded
             .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return;
         }
-        let recorded = tokio::time::timeout(RECORD_BOUND, async {
-            let (parent, parent_start) = self.fcvm.with_context(|| {
-                format!("the fcvm process of VMM PID {} is not known", self.pid)
-            })?;
-            anyhow::ensure!(
-                crate::utils::process_start_time(parent) == Some(parent_start),
-                "the clone's fcvm PID {parent} has exited"
+        let Some(clone) = self.clone.get() else {
+            warn!(
+                target: "uffd",
+                peer_pid = self.pid,
+                reason = %reason,
+                "the clone of this VMM is not known; its failure is not recorded for it"
             );
-            // Through the PID index: the clone's own state, not every VM's.
-            let manager = crate::state::StateManager::new(state_dir);
-            let (states, _) =
-                super::failure::states_of_parent(&manager, parent, parent_start).await?;
-            let vm_id = super::failure::clone_of_parent(&states, parent, parent_start)
-                .with_context(|| {
-                    format!("no single VM state names fcvm PID {parent} as its process")
-                })?;
+            return;
+        };
+        let recorded = tokio::time::timeout(RECORD_BOUND, async {
             // A blocking write on a thread of its own, so a filesystem that stops answering
             // cannot hold this task past the timeout and keep the kill below from running.
-            // The clone's runtime directory as its state recorded it.
-            let dir = states
-                .iter()
-                .find(|state| state.vm_id == vm_id)
-                .map(crate::state::VmState::vm_runtime_dir)
-                .with_context(|| format!("no VM state for {vm_id}"))?;
+            let dir = clone.runtime_dir.clone();
             let reason = reason.to_string();
             tokio::task::spawn_blocking(move || super::failure::write_failure(&dir, &reason))
                 .await
@@ -433,18 +459,21 @@ impl PeerVmm {
             Ok(Ok(path)) => info!(
                 target: "uffd",
                 peer_pid = self.pid,
+                clone = %clone.vm_id,
                 path = %path.display(),
                 "recorded the fail-closed kill for the clone"
             ),
             Ok(Err(error)) => warn!(
                 target: "uffd",
                 peer_pid = self.pid,
+                clone = %clone.vm_id,
                 error = %format!("{error:#}"),
                 "could not record the fail-closed kill for the clone; killing its VMM anyway"
             ),
             Err(_) => warn!(
                 target: "uffd",
                 peer_pid = self.pid,
+                clone = %clone.vm_id,
                 "recording the fail-closed kill for the clone took over 2 s; killing its VMM anyway"
             ),
         }
@@ -633,7 +662,21 @@ type RecordFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> +
 type RecordRefusal = Arc<dyn for<'a> Fn(&'a PeerVmm, &'a str) -> RecordFuture<'a> + Send + Sync>;
 
 fn record_for_the_clone<'a>(peer: &'a PeerVmm, reason: &'a str) -> RecordFuture<'a> {
-    Box::pin(peer.record_failure(reason))
+    Box::pin(async move {
+        // A refused clone is looked up in its turn, not when it connects: a burst of refusals
+        // reads `REFUSAL_RECORDS` states at a time.
+        let bound = async {
+            let _ = peer.bind_clone(crate::paths::state_dir()).await;
+            peer.record_failure(reason).await;
+        };
+        if tokio::time::timeout(RECORD_BOUND, bound).await.is_err() {
+            warn!(
+                target: "uffd",
+                peer_pid = peer.pid,
+                "recording the refusal took over 2 s; killing its VMM anyway"
+            );
+        }
+    })
 }
 
 /// Clones refused at the concurrent-clone cap, on their way to being killed.
@@ -2025,6 +2068,8 @@ impl UffdServer {
                                 continue;
                             }
                             admitted.fetch_add(1, Ordering::AcqRel);
+                            // Not waited for: the first page fault is.
+                            peer.bind_clone(crate::paths::state_dir());
 
                             // A long-lived serve's image is evicted as its clones grow, so
                             // the cache this clone is about to replay from may be cold
@@ -7774,8 +7819,8 @@ mod tests {
         // The record's timeout bounds it only if the blocking write runs off this task: a
         // write the filesystem never answers would otherwise hold the kill forever.
         let start = code
-            .find("async fn record_failure_in(")
-            .expect("no record_failure_in");
+            .find("async fn record_failure(")
+            .expect("no record_failure");
         let body = &code[start..start + code[start..].find("\n    }\n").unwrap()];
         assert!(
             body.contains("spawn_blocking(move || super::failure::write_failure("),
@@ -7785,41 +7830,76 @@ mod tests {
             !body.contains("\n            super::failure::write_failure("),
             "record_failure still writes the failure file inline"
         );
+        assert!(
+            !body.contains("state_dir") && !body.contains("StateManager"),
+            "record_failure looks a clone up when it writes: {body}"
+        );
     }
 
     /// #3137: a VMM that a poison marker ended has exited, and been reaped, by the time the
-    /// server records why. The clone's fcvm process is still there and gets the reason.
+    /// server records why. Its clone gets the reason. Once that clone is gone, a late record
+    /// must not land on the other VM of the same fcvm process.
     #[tokio::test]
-    async fn a_failure_is_recorded_for_a_clone_whose_vmm_has_exited() {
+    async fn a_late_failure_is_recorded_for_its_own_clone_or_for_none() {
+        use super::super::failure::read_failure;
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        let runtime_dir = dir.path().join("vm");
-        std::fs::create_dir(&runtime_dir).unwrap();
         let manager = crate::state::StateManager::new(state_dir.clone());
         manager.init().await.unwrap();
-        // This process stands for the clone's fcvm: it is the parent of the VMM.
-        let mut clone = crate::state::VmState::new("vm-clone".into(), "alpine".into(), 1, 128);
-        clone.pid = Some(std::process::id());
-        clone.config.vm_runtime_dir = Some(runtime_dir.clone());
-        manager.save_state(&clone).await.unwrap();
+        // This process stands for the clones' fcvm: it is the parent of each VMM.
+        let clone = |name: &str| {
+            let runtime_dir = dir.path().join(name);
+            std::fs::create_dir(&runtime_dir).unwrap();
+            let mut state = crate::state::VmState::new(name.into(), "alpine".into(), 1, 128);
+            state.pid = Some(std::process::id());
+            state.config.vm_runtime_dir = Some(runtime_dir.clone());
+            (state, runtime_dir)
+        };
+        let (first, first_dir) = clone("vm-first");
+        manager.save_state(&first).await.unwrap();
 
-        let mut vmm = spawn_victim();
-        let peer = PeerVmm::from_pid(vmm.id()).unwrap();
-        vmm.kill().unwrap();
-        vmm.wait().unwrap();
-        assert!(!peer.is_alive());
-        peer.record_failure_in(state_dir.clone(), "the pool is used up")
-            .await;
+        let exited_after_its_lookup = || async {
+            let mut vmm = spawn_victim();
+            let peer = PeerVmm::from_pid(vmm.id()).unwrap();
+            peer.bind_clone(state_dir.clone()).await.unwrap();
+            vmm.kill().unwrap();
+            vmm.wait().unwrap();
+            assert!(!peer.is_alive());
+            peer
+        };
+        let in_time = exited_after_its_lookup().await;
+        let late = exited_after_its_lookup().await;
+        in_time.record_failure("the pool is used up").await;
         assert_eq!(
-            super::super::failure::read_failure(&runtime_dir).as_deref(),
+            read_failure(&first_dir).as_deref(),
             Some("the pool is used up")
         );
         // The caller's record after the kill does not write a second one.
-        peer.record_failure_in(state_dir, "later").await;
+        in_time.record_failure("later").await;
         assert_eq!(
-            super::super::failure::read_failure(&runtime_dir).as_deref(),
+            read_failure(&first_dir).as_deref(),
             Some("the pool is used up")
         );
+
+        // The first clone is gone, and its fcvm process has another VM.
+        manager.delete_state("vm-first").await.unwrap();
+        std::fs::remove_dir_all(&first_dir).unwrap();
+        let (second, second_dir) = clone("vm-second");
+        manager.save_state(&second).await.unwrap();
+        late.record_failure("the first clone's failure").await;
+        assert_eq!(read_failure(&second_dir), None);
+        assert!(!first_dir.exists());
+
+        // A lookup that ends after its VMM did finds the second VM too, and binds nothing.
+        let mut vmm = spawn_victim();
+        let peer = PeerVmm::from_pid(vmm.id()).unwrap();
+        vmm.kill().unwrap();
+        // Not reaped, so `/proc` still names its parent.
+        eventually("the VMM has exited", || has_exited(vmm.id())).await;
+        peer.bind_clone(state_dir.clone()).await.unwrap();
+        peer.record_failure("the first clone's failure").await;
+        assert_eq!(read_failure(&second_dir), None);
+        vmm.wait().unwrap();
     }
 
     /// The userfaultfd a clone's VMM sends arrives close-on-exec, so no process this one

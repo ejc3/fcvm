@@ -14,9 +14,10 @@
 //!
 //! The server knows the VMM only by the pidfd its connection handed over. The VMM's parent
 //! is the clone's fcvm process, whose state names the clone's runtime directory: when the VMM
-//! connects, the server reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory)
-//! and checks the pidfd still pins a live VMM after that read, so the PID was not reused under
-//! it. To record, it picks the state whose `(pid, pid_start_time)` is that parent.
+//! connects, the server reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory),
+//! picks the state whose `(pid, pid_start_time)` is that parent ([`clone_of_vmm`]), and checks
+//! that the pidfd still pins a live VMM after those reads, so neither a reused PID nor another
+//! VM of that process was found. A record goes to that clone or nowhere.
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +80,33 @@ pub(crate) async fn states_of_parent(
     }
     let listed = manager.list_vms().await.context("listing VM states")?;
     Ok((listed, true))
+}
+
+/// The clone a VMM belongs to: where the reason for its end is written.
+#[derive(Debug)]
+pub(crate) struct BoundClone {
+    pub(crate) vm_id: String,
+    pub(crate) runtime_dir: PathBuf,
+}
+
+/// The clone whose VMM is `vmm`, from its fcvm process's saved state. The caller checks that
+/// the VMM still runs afterwards.
+pub(crate) async fn clone_of_vmm(vmm: u32, state_dir: PathBuf) -> Result<BoundClone> {
+    let parent = parent_pid(vmm).with_context(|| format!("reading the parent of VMM PID {vmm}"))?;
+    let parent_start = crate::utils::process_start_time(parent)
+        .with_context(|| format!("reading the start time of fcvm PID {parent}"))?;
+    // Through the PID index: the clone's own state, not every VM's.
+    let manager = crate::state::StateManager::new(state_dir);
+    let (states, _) = states_of_parent(&manager, parent, parent_start).await?;
+    let vm_id = clone_of_parent(&states, parent, parent_start)
+        .with_context(|| format!("no single VM state names fcvm PID {parent} as its process"))?;
+    // The clone's runtime directory as its state recorded it.
+    let runtime_dir = states
+        .iter()
+        .find(|state| state.vm_id == vm_id)
+        .map(crate::state::VmState::vm_runtime_dir)
+        .with_context(|| format!("no VM state for {vm_id}"))?;
+    Ok(BoundClone { vm_id, runtime_dir })
 }
 
 /// Write `reason` to `dir`'s failure file, atomically.
