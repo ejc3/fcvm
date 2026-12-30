@@ -780,7 +780,7 @@ default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "8b041847490c"
-kernel_artifact_sha256 = "0d5ba59088560808460f2395477ca9c96c7f0367fd2a4b197cbe8b9fd6cf7b44"
+kernel_artifact_sha256 = "fb85370791079bd3e18bfcdc691da252fcd0d818b2790e87154867c899f4d247"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -900,7 +900,7 @@ description = "Kernel with FUSE and btrfs support for efficient container storag
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "82763444730c"
-kernel_artifact_sha256 = "3550e1b9493624cdb467e866dbf2fbfca242b737766b1be49d5be67cf0c48afe"
+kernel_artifact_sha256 = "91012d3709eb8514fc15ac1e07b2d6190dbac75fca99abc6799184dcd507009e"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
