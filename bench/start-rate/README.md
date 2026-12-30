@@ -155,7 +155,7 @@ A published campaign's records are not in this repository. They are in
 [ejc3/fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records) at the same path, and
 `results/records-<campaign>.json` lists each file with its size and sha256
 (`bench/chromium/records.py`). `results/start-rate-20261214` there holds the evidence behind the
-start-rate numbers in `.claude/CLAUDE.md` ("Working-Set Replay") and `kernel/README.md` ("The LRU lock
+start-rate numbers in `docs/reference/technical-reference.md` ("Working-Set Replay") and `kernel/README.md` ("The LRU lock
 under dense clone starts"); its `recompute.py` computes them again from the samples and profiles.
 
 ## Restore timeline: resume to fc-agent ready

@@ -58,6 +58,7 @@ fn test_run_args(name: &str) -> RunArgs {
         hugepages: false,
         portable_volumes: false,
         image_mode: None,
+        pull: Default::default(),
         rootfs_type: None,
         label: vec![],
         non_blocking_output: false,

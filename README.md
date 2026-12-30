@@ -251,7 +251,7 @@ https://fcvm.dev is one page whose view is chosen by `?mode=`; the links at its 
 
 **Phones** (`?mode=phones`). Android phones that draw one scene together until "Zoom out" separates them into phones. Each phone is an fcvm VM on the `phone` kernel profile with one GPU passed through and KVM inside, running the Android Emulator (Android 15, x86_64) in a container; the emulator renders on the GPU and the phone's screen streams as H.264. Every phone is a clone of one warm GPU snapshot of a running phone (`fcvm snapshot create --gpu-warm`), on the x86 GPU hosts. A visitor can open a phone to see how long its restore took, or take one over for a fixed set of actions.
 
-**Starts** (`?mode=starts`). A 1,000-flap split-flap board in which every flip is a microVM that started and proved it ran. Each flap launches a fresh fcvm clone, sends it a nonce over vsock, checks the HMAC-SHA256 answer, then tears the VM down; the board shows verified starts per second and the start-to-answer latency, and a visitor can click a flap for its receipt. The board opens in Show mode on a Christmas scene, where only the flaps that change start a VM; its Full board scene changes all 1,000 at every frame. Ping mode flips flaps all the time, at the target rate. In Remember mode 36 VMs restore their snapshot, show their earlier state from a new Firecracker process, change it and snapshot again. The host agent runs the board (`fcvm fleet starts-demo`) while someone watches, at a target of 1,050 verified starts a second on a machine of its own, or 150 on a GPU host it shares with the other demos. In Remember mode at most 12 VMs run at once at the 150 target, and all 36 at 1,050.
+**Starts** (`?mode=starts`). A 1,000-flap split-flap board in which every flip is a microVM that started and proved it ran. Each flap launches a fresh fcvm clone, sends it a nonce over vsock, checks the HMAC-SHA256 answer, then tears the VM down; the board shows verified starts per second and the start-to-answer latency, and a visitor can click a flap for its receipt. The board opens in Show mode on a New Year scene, where only the flaps that change start a VM; its Full board scene changes all 1,000 at every frame. Ping mode flips flaps all the time, at the target rate. In Remember mode 36 VMs restore their snapshot, show their earlier state from a new Firecracker process, change it and snapshot again. The host agent runs the board (`fcvm fleet starts-demo`) while someone watches, at a target of 1,050 verified starts a second on a machine of its own, or 150 on a GPU host it shares with the other demos. In Remember mode at most 12 VMs run at once at the 150 target, and all 36 at 1,050.
 
 **Potato** (`?mode=potato`, "Hot potato"). A ring of players passing a ball. Each player is a CPU-only fcvm VM (one vCPU, 256 MiB) that keeps a colour, a counter and a hash chain in guest memory. After it throws, the host's agent saves it with `fcvm snapshot create --stop` and it holds no CPU; before the ball comes round, `fcvm snapshot run --snapshot` restores it, and the coordinator checks its colour, counter and chain to prove its memory survived. The hold gets a tenth shorter each lap until a player is still waking when the ball arrives, which measures how fast fcvm can put VMs to sleep and wake them.
 
@@ -371,6 +371,8 @@ Unless you ran the full setup with sudo, run `sudo ./fcvm setup --runtime-dir` b
 The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
 
 The first sandbox with a given image, command, environment and size boots and saves a startup snapshot, and later ones like it are restored from that. The first time a running server creates a sandbox from a snapshot with no such record, it also restores that snapshot in a short-lived VM of its own, in the background, to record which memory pages a starting VM writes. That VM resumes your container, so whatever the container does when it resumes happens there too. Later sandboxes get their own copies of those pages before they run. In our measurement, 100 sandboxes created at once were ready about 38 ms sooner, and each held about 2 MiB more ([details](DESIGN.md#a-servers-write-sets-fcvm-serve)). `--no-record-write-sets` turns the background recording off.
+
+`--pull host` runs every sandbox with [the host pulling its image](#image-delivery-modes). The first create of an image then has to pull it, convert it, boot and become healthy within `--create-timeout` (default 120 seconds). If it does not, the server stops that run and returns HTTP 500. For a large image, raise `--create-timeout`, or run `podman pull IMAGE` first as the user that runs the server. A failed pull also returns HTTP 500, and podman's error is in the server's own output.
 
 The client below is the form `tests/test_serve_sdk.ts` uses, with `computesdk` 4.2.2 (the version `tests/package.json` pins). The package's own providers do not include fcvm, so it takes the one in [`tests/fcvm_provider.ts`](tests/fcvm_provider.ts):
 
@@ -605,7 +607,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot pack` | Write a snapshot as two files, a manifest and its data, for S3 or another HTTP store. Put their URLs in a JSON file and `fcvm snapshot run --from FILE` starts a VM while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
-| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--no-record-write-sets`, `--rootless-stack`) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--create-timeout`, `--no-record-write-sets`, `--rootless-stack`, `--pull`) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
 | `fcvm vm run` | Boot a raw VM with no container from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only) |
@@ -624,11 +626,12 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --cpu <N> --mem <MB>    vCPUs (default 2) and MiB (default 1024; 2048 with --kernel-profile nested)
 --health-check <URL>    Plain http:// URL that decides healthy; also takes a startup snapshot
 --startup-snapshot      Snapshot the running container at its first Healthy (off by default)
---ready-exec            Keep a crun exec waiting in the container for the next exec (off by default)
+--ready-exec            Keep two crun execs waiting in the container for the next commands (off by default)
 --no-snapshot           Disable automatic snapshot creation
 --hypervisor <VMM>      firecracker (default) or cloud-hypervisor
 --kernel-profile <P>    A kernel profile from rootfs-config.toml, such as nested, btrfs, gpu or phone
 --image-mode <MODE>     overlay (default; btrfs with a btrfs kernel profile), btrfs, or archive
+--pull <WHO>            Who pulls a registry image: guest (default) or host. Not podman's --pull policy
 --disk <H:G[:ro]>       Extra raw disk image; read-write disks block snapshots
 --gpu <PCI_ADDRESS>     Pass a vfio-pci bound device, such as a GPU, through (needs --kernel-profile gpu)
 --balloon <MIB>         Balloon device target
@@ -676,6 +679,33 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | **Btrfs** | `--image-mode btrfs` | Native btrfs subvolumes, reflink-copied per VM |
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
 
+These modes deliver an image that the host's podman has: a `localhost/` image, or a registry image
+with `--pull host`.
+
+By default (`--pull guest`) podman in the VM pulls a registry image such as `python:3.12-slim` onto
+that VM's own disk. Image files that a clone reads after it is restored then go into its own memory.
+With `--pull host` the host's podman pulls the image, and every VM attaches the same read-only copy.
+In overlay mode on Firecracker with fcvm's own kernel, the image's files map from the host's page
+cache, so VMs share them. A VM gets the copy as an ordinary drive, without that sharing, when it
+uses the `gpu` kernel profile or when the image is more than 4 times its `--mem`.
+
+- **Updating a tag.** If the host's podman has the image, fcvm uses it and does not contact the
+  registry, also for `:latest`. Run `podman pull IMAGE` on the host to update it. A new digest is
+  converted again, and snapshots of the old one are not used for it.
+- **Whose podman.** It is the podman of the user that runs fcvm, with that user's images, registry
+  logins, proxy settings and short-name rules. Under `sudo` that is root's.
+- **Failures.** If the pull fails, the run fails with podman's error before a VM boots. The guest
+  does not try instead.
+- **Requirements and disk use.** The host needs podman and skopeo. fcvm converts each digest once,
+  which took about 8 seconds for a 1.15 GB image on an arm64 host. The image stays in podman's
+  store, and fcvm keeps its archive, and in overlay mode the converted copy too, in `image-cache/`.
+  `fcvm snapshots prune` removes neither.
+- **Names in the guest.** podman in the VM can show another name than the one you gave: another tag
+  of the same image, `localhost/fcvm-pull:<id>` for a digest reference, or the image id in btrfs and
+  archive modes.
+
+`--pull` has no effect on a `localhost/` image or on the files below.
+
 An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
 is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 image of
 a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one image; the guest
@@ -713,7 +743,7 @@ make test-root       # + privileged tests (bridged, pjdfstest, sudo)
 make test-fc-mock    # Tests on fc-mock instead of Firecracker (sudo)
 ```
 
-A pull request runs every arm64 job and one x64 job (`Host-Root-x64-SnapshotEnabled`); a push to main runs the jobs not already proven for its tree (`.github/workflows/ci.yml`). The host suites run in two modes: SnapshotDisabled (`FCVM_NO_SNAPSHOT=1`) and SnapshotEnabled, which runs the suite twice on one runner so the second run restores the snapshots the first made. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
+A pull request runs `Host-arm64`, `Container-arm64` and `Host-Root` in SnapshotEnabled mode on arm64 and x64. A push to main adds `Host-x64` and `Host-Root` in SnapshotDisabled mode on arm64, less the jobs already proven for its tree (`.github/workflows/ci.yml`). The host suites run in two modes: SnapshotDisabled (`FCVM_NO_SNAPSHOT=1`) and SnapshotEnabled, which runs the suite twice on one runner so the second run restores the snapshots the first made. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
 
 **Pooled CI:** pull requests are tested together as a pool read from their bases: `scripts/ci-pool/ci_pool.py` builds and publishes pools, finds what broke a red one, lands a tested one and accounts for CI cost. See [docs/ci-pool.md](docs/ci-pool.md).
 

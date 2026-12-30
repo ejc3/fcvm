@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cm <cm@example.com>
+Date: Tue, 29 Dec 2026 06:07:32 +0000
+Subject: [PATCH] Pack relative relocations as RELR on Linux
+
+---
+ build/config/compiler/BUILD.gn | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
+index 06836265a1..a32a18ef5d 100644
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -1176,6 +1176,15 @@ config("linker") {
+     ldflags += [ "-Wl,-z,keep-text-section-prefix" ]
+   }
+ 
++  # Relative relocations as a bitmap (DT_RELR). The loader reads every page of
++  # the relocation table in each process that is executed, and the table of
++  # headless_shell is 12.5 MB without this. The -z form also asks for the version
++  # glibc 2.36 and later check before they load such a file.
++  if (is_linux && !is_castos && use_lld &&
++      current_toolchain == default_toolchain) {
++    ldflags += [ "-Wl,-z,pack-relative-relocs" ]
++  }
++
+   # Pass flag to LLD so Android builds can allow pre-Android Q's debuggerd to
+   # properly symbolize stack crashes (http://crbug.com/919499).
+   if ((use_lld || use_mold) && is_android) {
