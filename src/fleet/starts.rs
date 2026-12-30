@@ -3491,6 +3491,77 @@ async fn ensure_base_snapshot(
     Ok(())
 }
 
+/// How long the recording restore may run: a hang guard, not a budget.
+const RECORD_GUARD: Duration = Duration::from_secs(60);
+
+/// Records the base snapshot's write set from a clone that answers PINGs, before the board starts
+/// VMs from it. `snapshot create`'s probe is asked nothing, so its set lacks the pages the guest
+/// writes for its first answer, and each start copies them on demand. The first clone that lives
+/// for `write_set::RECORD_AFTER` would replace that set, but no start here lives that long. Flat
+/// out on a c8gd.metal-48xl the recorded set gave 1,439 verified starts a second against
+/// 1,276 (four one-minute rounds each).
+///
+/// A set is a hint: without one the board runs as before, so a failure is logged.
+async fn record_base_write_set(
+    fcvm_bin: &Path,
+    store_dir: &Path,
+    tag: &str,
+    run_id: &str,
+    guest_key: &[u8; 32],
+) {
+    let recorded = async {
+        let dir = store_dir.join("snapshots").join(tag);
+        if !crate::storage::write_set::Target::installed(&dir)?.unrecorded() {
+            return Ok(None);
+        }
+        let vsock = tempfile::tempdir().context("create tempdir for the recording's vsock")?;
+        let name = format!("starts-record-{run_id}");
+        let mut cmd = crate::commands::podman::restore_probe_command(fcvm_bin, tag, &name);
+        cmd.args(["--record-write-set", "--publish"])
+            .arg(crate::commands::snapshot::PUBLISH_NONE)
+            .arg("--vsock-dir")
+            .arg(vsock.path())
+            .env("FCVM_DATA_DIR", store_dir);
+        let sock = vsock.path().join("vsock.sock");
+        let never = tokio_util::sync::CancellationToken::new();
+        let mut answers = 0u64;
+        {
+            let restore = crate::commands::podman::run_recording(&mut cmd, RECORD_GUARD, &never);
+            let ask = async {
+                loop {
+                    let req = GuestReq::ping(answers + 1, 0, 0x00FF_FFFF, b'*');
+                    let wait = Duration::from_millis(500);
+                    if let Ok(reply) = vsock_guest_rpc(&sock, GUEST_VSOCK_PORT, req, wait).await {
+                        answers += u64::from(reply.verify_mac(guest_key, answers + 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                done = restore => done?,
+                () = ask => unreachable!("asking never ends"),
+            }
+        }
+        anyhow::ensure!(
+            crate::storage::write_set::Target::installed(&dir)?
+                .recorded()
+                .is_some(),
+            "the recording restore left no set"
+        );
+        anyhow::ensure!(answers > 0, "the recording clone answered no PING");
+        Ok(Some(answers))
+    };
+    match recorded.await {
+        Ok(None) => {}
+        Ok(Some(answers)) => {
+            info!(store = %store_dir.display(), %tag, answers, "recorded the starts base write set")
+        }
+        Err(e) => {
+            warn!(store = %store_dir.display(), %tag, error = %format!("{e:#}"), "could not record the starts base write set")
+        }
+    }
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
         bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
@@ -3586,6 +3657,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
             )
             .await?;
         }
+        // Before any start: a start that holds a generation's recording runs without a set.
+        futures_util::future::join_all(seen.iter().map(|store_dir| {
+            record_base_write_set(&fcvm_bin, store_dir, &tag, &run_id, &DEFAULT_GUEST_KEY)
+        }))
+        .await;
         Some(tag)
     } else {
         args.snapshot
@@ -5948,6 +6024,88 @@ exec sleep 30
     fn the_base_vm_keeps_boot_args_given_to_the_demo() {
         let given = base_boot_args(Some("loglevel=7".into()));
         assert_eq!(given, format!("loglevel=7 {}", base_boot_args(None)));
+    }
+
+    /// The base's write set is recorded once, from a clone that has answered a PING. The probe of
+    /// `snapshot create` is asked nothing and no start lives long enough to record one, so the
+    /// board ran on a set without the pages of the guest's first answer.
+    #[tokio::test]
+    async fn the_base_write_set_is_recorded_from_a_clone_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let base = store.join("snapshots/starts-base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("memory.bin"), "m").unwrap();
+        let config = serde_json::json!({
+            "name": "starts-base",
+            "generation_id": uuid::Uuid::new_v4(),
+            "network_boundary_version":
+                crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+            "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "vm_id": "vm-1",
+            "memory_path": base.join("memory.bin"),
+            "vmstate_path": "/v",
+            "disk_path": "/d",
+            "created_at": "2024-01-15T10:30:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "localhost/fcvm-starts:test",
+                "vcpu": 1,
+                "memory_mib": BASE_MEMORY_MIB,
+                "network_mode": "rootless",
+                "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+            }
+        });
+        std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+        let set = crate::storage::write_set::Target::installed(&base).unwrap();
+        let (guest, front) = (dir.path().join("guest.sock"), dir.path().join("front.sock"));
+        let (answered, runs) = (dir.path().join("answered"), dir.path().join("runs"));
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            DEFAULT_GUEST_KEY,
+        ));
+        let listener = UnixListener::bind(&front).unwrap();
+        tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                while let Ok((mut host, _)) = listener.accept().await {
+                    let mut vm = UnixStream::connect(&guest).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut host, &mut vm).await;
+                    std::fs::write(&answered, "").unwrap();
+                }
+            }
+        });
+        // The clone records its set, and is gone, only after its guest has answered.
+        let fake = fake_fcvm(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$FCVM_DATA_DIR $*\" >> '{runs}'\n\
+                 while [ \"$1\" != --vsock-dir ]; do shift; done\nln -s '{front}' \"$2/vsock.sock\"\n\
+                 while [ ! -e '{answered}' ]; do sleep 0.02; done\necho '0 4096' > '{set}'\n",
+                runs = runs.display(),
+                front = front.display(),
+                answered = answered.display(),
+                set = set.sidecar().display(),
+            ),
+        );
+        for _ in 0..2 {
+            let record =
+                record_base_write_set(&fake, &store, "starts-base", "run1", &DEFAULT_GUEST_KEY);
+            tokio::time::timeout(HANG_GUARD, record).await.unwrap();
+        }
+        assert!(set.recorded().is_some());
+        let runs = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(runs.lines().count(), 1, "recorded once: {runs}");
+        assert!(runs.starts_with(&format!("{} snapshot run", store.display())));
+        assert!(runs.contains("--record-write-set") && runs.contains("--publish none"));
+        // Every store's, before the board takes a start.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..];
+        assert!(
+            body.find("record_base_write_set(").unwrap() < body.find("start_store_pools(").unwrap()
+        );
     }
 
     #[tokio::test]
