@@ -98,8 +98,8 @@ For each tile the coordinator's state lists, in each family, the smoke requires:
 
 A tile that is not running when the wait ends, a mode the coordinator reports nothing of,
 and a family without a URL each fail. One failure is checked a second time: a connection to a wall
-tile that was refused, lost or silent, when the coordinator then reports the instance probed as
-stopped or terminated, as a spot interruption leaves it. The tile is probed once more when its
+tile that was refused, unanswered or closed by the other end, when the coordinator then names the
+instance probed as stopping, stopped or terminated, as a spot interruption leaves it. The tile is probed once more when its
 replacement runs, within 180 s for all such tiles together. That second probe is the tile's result,
 and the summary line names the tile under `retried`; with no replacement by then, or any other
 cause or error, the first failure stands. A smoke that cannot check blocks: no ffmpeg, a runner

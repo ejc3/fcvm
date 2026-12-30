@@ -3277,7 +3277,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
             p.cause = replacements.found(p.mode, p.tile)
     # A wall tile whose instance the coordinator found gone is asked once more, on its replacement:
     # only a connection to that very instance that was refused, lost or silent, never another fault.
-    lost = [p for p in failed_tiles if p.mode == "wall" and p.step != "published URL" and p.error[0] in GONE_NAMES
+    lost = [p for p in failed_tiles if p.mode == "wall" and met_no_instance(p)
             and replacements.instance_gone(p.mode, p.tile, vm_of.get(p))]
     if lost:
         step("/live: wait for the replacement of each wall tile whose instance went away")
@@ -3352,8 +3352,14 @@ def starts_lists(state, host):
 # The errors, by a probe's `errorType`, of a stream whose other end went away.
 LOST_NAMES = ("WebSocketClosed", "ConnectionResetError", "BrokenPipeError", "SSLEOFError")
 
-# And those of a connection to an instance that has stopped: refused, unreachable or silent too.
-GONE_NAMES = LOST_NAMES + ("ConnectionRefusedError", "OSError", "TimeoutError")
+
+def met_no_instance(probe):
+    """Whether `probe` failed as a connection to an instance that has stopped does: refused,
+    unreachable or silent before the stream opened, or closed from the other end at any time. A
+    stream that opened and then brought no picture, or a fault of this machine, is neither."""
+    name, text = probe.error
+    return name in LOST_NAMES or (probe.step == "connect" and (
+        name in ("ConnectionRefusedError", "TimeoutError") or text in ("EHOSTUNREACH", "ENETUNREACH")))
 
 
 def starts_host_probe(entry, family, resolvers, until, admission, viewer):
@@ -3448,7 +3454,7 @@ REPLACEMENT_RUNS_WITHIN = 180
 
 # What the coordinator says of an EC2 tile it found gone (src/fleet/coord/ec2_aws.rs `alive`,
 # ec2.rs), as the fixed words the smoke prints.
-INSTANCE_GONE = re.compile(r"\bis (shutting-down|terminated|stopping|stopped)\b")
+INSTANCE_GONE = re.compile(r"(\S+) is (shutting-down|terminated|stopping|stopped)\b")
 
 
 class Replacements:
@@ -3470,10 +3476,10 @@ class Replacements:
         return self._found.get((mode, tile))
 
     def instance_gone(self, mode, tile, vm):
-        """Whether the coordinator said that `vm`, the tile's instance when it was probed, is
-        itself gone, as a spot interruption leaves it: not a renderer that failed or fell silent,
-        nor a tile that only moved."""
-        return vm is not None and self._gone.get((mode, tile)) == vm
+        """Whether the coordinator said by name that `vm` (region/instance id), the tile's
+        instance when it was probed, is gone, as a spot interruption leaves it: not a renderer
+        that failed or fell silent, a tile that only moved, nor another instance of the tile."""
+        return bool(vm) and self._gone.get((mode, tile)) == vm.rpartition("/")[2]
 
     def replaced(self, state, mode):
         """The ids of the probed tiles of `mode` that run in `state` on another instance."""
@@ -3498,8 +3504,8 @@ class Replacements:
                 if t.get("phase") == "failed" or failure:
                     gone = INSTANCE_GONE.search(message)
                     if gone:
-                        why = f"found its instance {gone[1]}"
-                        self._gone[key] = vm
+                        why = f"found its instance {gone[2]}"
+                        self._gone[key] = gone[1]
                     elif "renderer failed" in message:
                         why = "found its renderer failed"
                     elif "did not answer" in message:

@@ -1932,6 +1932,27 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual(self.wall_after(during_sweep=moved, refuse_probes=(2,), tick=0.1),
                          (1, ["wall", "wall std"], ["pass", "inconclusive"], None))
 
+    def test_only_the_instance_the_coordinator_names_excuses_a_probe(self):
+        # The first replacement was missed between two snapshots, and it is the one that stopped.
+        other = "instance i-0example0tile00c is stopping"
+        named = [{"phase": "failed", "error": other, "failure": {"kind": "relaunch_failed", "message": other}}]
+        self.assertEqual(self.wall_after(named, self.REPLACED, refuse_probes=(1,)), (1, ["wall"], ["inconclusive"], None))
+
+    def test_a_silent_stream_or_a_fault_of_the_smoke_is_not_the_interruption(self):
+        # A stream with no keyframe times out after its header; EMFILE is this machine's own.
+        for refusal in (("first keyframe", ("TimeoutError", "timed out")), ("connect", ("OSError", "EMFILE")),
+                        ("decode", ("OSError", "EMFILE"))):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,), refusal=refusal),
+                                 (1, ["wall"], ["inconclusive"], None))
+
+    def test_an_interrupted_tile_that_was_unreachable_or_closed_its_stream_is_probed_again(self):
+        for refusal in (("connect", ("TimeoutError", "timed out")), ("connect", ("OSError", "EHOSTUNREACH")),
+                        ("first keyframe", ("ConnectionResetError", "ECONNRESET"))):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,), refusal=refusal),
+                                 (0, ["wall", "wall", "wall std"], ["pass", "pass"], ["t:1"]))
+
     def test_a_take_over_claimed_on_a_new_connection_is_that_connections(self):
         # Greptile on #2003: a claim sent again on a new connection belongs to that connection's
         # viewer, so the take-over must look for that viewer and stream with that token.
