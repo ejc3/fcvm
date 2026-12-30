@@ -1,5 +1,5 @@
 """box.py against a machine that fails where told to. Each case is a way a real run was lost."""
-import json, os, sys, tempfile, threading, unittest
+import json, os, select, signal, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +12,7 @@ class FakeBox:
 
     def __init__(self, job, fails=(), owner=None, down=True, lose=False):
         self.job, self.fails, self.other, self.goes_down, self.lose = job, dict(fails), owner, down, lose
-        self.launches, self.downs, self.steps, self.boots = 0, [], [], 0
+        self.launches, self.downs, self.steps, self.boots, self.going = 0, [], [], 0, False
 
     def owner(self): return "bench-t"
 
@@ -39,6 +39,10 @@ class FakeBox:
     def ssh(self, command, log=None, timeout=0):
         if "bench/owner" in command:
             return 0, self.other or f"{self.owner()} {self.job.state['launched']}"
+        if "echo GOING" in command:
+            return 0, "GOING" if self.going else ""
+        if "rm -f bench/results" in command:
+            self.going = False
         if "uname -r" in command:
             return 0, "7.3.8-fcvm-0" if self.boots else "7.0.0-stock"
         if "boot_id" in command:
@@ -49,6 +53,7 @@ class FakeBox:
                             "smoke": "job.sh smoke", "run": "job.sh run"}.items():
             if words in command:
                 self.steps.append(step)
+                self.going = step == "run"
                 # A step that fails can still exit 0, and one that is not finished prints nothing.
                 return 0, "" if self.failing(step) else f"{step.upper()}-DONE"
         return 0, ""
@@ -203,7 +208,7 @@ class BoxTest(unittest.TestCase):
         machine, asked, sent = FakeBox(self.job), [], []
         real = machine.ssh
         def ssh(command, log=None, timeout=0):
-            if "echo STARTED" in command and not asked:
+            if "echo GOING" in command and not asked:
                 asked.append(1)
                 return 255, ""
             return real(command, log, timeout)
@@ -277,8 +282,8 @@ class BoxTest(unittest.TestCase):
             for word, said in answers.items():
                 if word in argv:
                     return said
-            return 0, "Linger=yes"
-        with patch.object(box, "sh", answer), patch.object(box, "preflight"), patch.dict(os.environ, HOME=str(self.dir)):
+            return 0, "Linger=yes\nCHECK-DONE"
+        with patch.object(box, "sh", answer), patch.dict(os.environ, HOME=str(self.dir)):
             with self.assertRaises(box.Failed) as refused:
                 box.start(self.job)
         return str(refused.exception)
@@ -307,14 +312,123 @@ class BoxTest(unittest.TestCase):
 
     def test_nothing_is_launched_when_the_check_fails(self):
         (self.dir / "job.sh").write_text("echo no such option\n")
-        with patch.object(box, "sh", wraps=box.sh) as ran:
+        real, ran = box.sh, []
+        def sh(argv, *rest):
+            ran.append(argv)
+            return (0, "Linger=yes") if argv[0] == "loginctl" else real(argv, *rest)
+        with patch.object(box, "sh", sh):
             self.assertEqual(box.main(["box.py", "start", str(self.dir)]), 1)
-        self.assertFalse([c for c in ran.call_args_list if c.args[0][0] in ("pbox", "systemctl")])
+        self.assertEqual(ran[-1], ["bash", str(self.dir / "job.sh"), "check"])
 
     def test_a_running_job_is_not_started_twice(self):
         self.job.note(status="RUNNING")
         self.assertEqual(box.main(["box.py", "start", str(self.dir)]), 1)
         self.assertEqual(self.job.state["status"], "RUNNING")
+
+    def test_the_check_refuses_what_would_fail_later(self):
+        toml = (self.dir / "job.toml").read_text()
+        for why, linger, text, name in (("enable-linger", "no", toml, "t"), ("revs", "yes", 'flavor = "kvm-192"\n[revs]\n', "t"),
+                                        ("path", "yes", toml, "a job")):
+            with self.subTest(why):
+                where = self.dir / name
+                where.mkdir(exist_ok=True)
+                (where / "job.toml").write_text(text)
+                (where / "job.sh").write_text("echo CHECK-DONE\n")
+                real = box.sh
+                with patch.object(box, "sh", lambda argv, *rest: (0, f"Linger={linger}") if argv[0] == "loginctl" else real(argv, *rest)):
+                    with self.assertRaisesRegex(box.Failed, why):
+                        box.preflight(box.Job(where))
+
+    def test_an_old_exit_status_does_not_end_a_new_run(self):
+        machine, pulls = FakeBox(self.job), []
+        (self.dir / "results/exit").write_text("1")  # the last driver died before it removed this
+        real = machine.pull
+        machine.pull = lambda: pulls.append(1) or (len(pulls) < 3 or real())
+        self.assertEqual(self.drive(machine), "DONE")
+        self.assertNotIn("HELD", self.job.log("driver").read_text())
+
+    def test_a_run_whose_worker_is_gone_is_held_at_once(self):
+        machine, clock = FakeBox(self.job), [1000]
+        def pull():
+            machine.going = False  # the machine restarted: no worker, and no exit status either
+            return True
+        machine.pull = pull
+        def sleep(seconds):
+            clock[0] += seconds
+        box.Driver(self.job, machine, sleep, lambda: clock[0]).drive()
+        self.assertIn("HELD run", self.job.log("driver").read_text())
+        self.assertLess(clock[0], 1000 + (self.job.conf["hold_minutes"] + 5) * 60)
+
+    def shell(self, job):
+        """A driver whose real commands run in a shell here instead of on the machine, and the home they run in."""
+        def hung(*_):
+            raise AssertionError("the worker never came to its gate")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, hung))
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(120)
+        home = self.dir / "home"
+        (home / "bench/results").mkdir(parents=True)
+        os.mkfifo(home / "bench/gate")
+        (home / "bench/job.sh").write_text(job)
+        machine = FakeBox(self.job)
+        machine.ssh = lambda command, log=None, timeout=0: box.sh(["bash", "-c", f"cd '{home}'; {command}"], None, 20)
+        return box.Driver(self.job, machine), home
+
+    def test_a_run_that_ends_while_it_is_asked_about_is_not_lost(self):
+        driver, home = self.shell("echo again > again; read < gate\n")
+        (home / "flock").write_text(f"#!/bin/sh\necho 0 > {home}/bench/results/exit\nPATH=/usr/bin:/bin exec flock \"$@\"\n")
+        (home / "flock").chmod(0o755)  # the worker ends just before each look at its lock
+        with patch.dict(os.environ, PATH=f"{home}:{os.environ['PATH']}"):
+            self.assertTrue(driver.going())
+            (home / "bench/results/exit").unlink()
+            driver.begin()
+        self.assertEqual(box.sh(["flock", "-n", str(home / "bench/run.lock"), "true"])[0], 0, "a second run was started")
+
+    def test_an_interrupted_runs_log_is_kept(self):
+        driver, home = self.shell("read < gate; echo second\n")
+        (home / "bench/results/run.log").write_text("first\n")
+        driver.begin()
+        with open(home / "bench/gate", "w"):
+            logs = [log.read_text() for log in (home / "bench/results").glob("run*.log")]
+        box.sh(["flock", str(home / "bench/run.lock"), "true"], None, 120)  # the worker has ended
+        self.assertIn("first\n", logs)
+
+    def test_one_worker_runs_until_it_dies(self):
+        driver, home = self.shell("echo $$ >> pids; read < gate\n")
+        self.assertFalse(driver.going())
+        driver.begin()
+        with open(home / "bench/gate", "w"):  # opens when the worker reads it
+            self.assertTrue(driver.going())
+            driver.begin()  # starts nothing beside a worker that lives
+            group = os.getpgid(int((home / "bench/pids").read_text()))
+            gone = os.pidfd_open(group)
+            self.addCleanup(os.close, gone)
+            os.killpg(group, signal.SIGKILL)
+            self.assertTrue(select.select([gone], [], [], 120)[0], "the worker did not die")
+            self.assertFalse(driver.going())
+        self.assertEqual(len((home / "bench/pids").read_text().split()), 1)
+        (home / "bench/results/exit").write_text("0")
+        self.assertTrue(driver.going())  # ended, and its status is there to be read
+
+    def test_a_driver_started_again_leaves_the_last_word(self):
+        for end in ("DONE", "FAILED", "BOX STILL UP"):
+            with self.subTest(end):
+                self.job.note(status=end, phase="launch", why="x")
+                self.assertEqual(self.drive(FakeBox(self.job)), end)
+                self.assertEqual((self.machine.launches, self.job.state["status"], self.job.state["why"]), (0, end, "x"))
+
+    def test_wait_ends_for_a_job_that_was_not_started(self):
+        with patch.object(box.time, "sleep", side_effect=AssertionError("it waits")):
+            self.assertEqual(box.wait(self.job), "NOT STARTED")
+
+    def test_a_start_waits_for_the_last_driver_to_end(self):
+        ran = []
+        def sh(argv, log=None, timeout=None):
+            ran.append(argv[2:])
+            return 0, "Linger=yes\nCHECK-DONE"
+        with patch.object(box, "sh", sh), patch.dict(os.environ, HOME=str(self.dir)):
+            box.start(self.job)
+        self.assertEqual(ran[-3:], [["daemon-reload"], ["stop", box.unit(self.job)], ["enable", "--now", box.unit(self.job)]])
 
 
 if __name__ == "__main__":

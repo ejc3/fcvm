@@ -220,18 +220,28 @@ class Driver:
         self.inputs()
         self.step("smoke", "cd bench && bash job.sh smoke 2>&1", 1200, "SMOKE-DONE")
 
-    def run(self):
-        # The job outlives this connection and this host. It is started once: a restart finds its mark, and
-        # leaves a running job's files alone.
-        code, text = self.box.ssh("[ ! -e bench/results/started ] || echo STARTED")
+    def going(self):
+        """Whether a run has a worker, or has ended and left its exit status. A worker holds the lock while it lives,
+        and writes its status before it lets go: look at the lock first."""
+        code, text = self.box.ssh("{ flock -n bench/run.lock true; [ $? = 1 ]; } || [ -e bench/results/exit ] && echo GOING; true")
         if code:
             raise Failed(f"cannot tell whether the run is going: {tail(text)}")
-        if "STARTED" not in text:
-            self.inputs()
-        code, text = self.box.ssh("cd bench && { [ -e results/started ] || { touch results/started; "
-                     "nohup setsid bash -c 'bash job.sh run > results/run.log 2>&1; echo $? > results/exit' > /dev/null 2>&1 < /dev/null & }; }")
+        return "GOING" in text
+
+    def begin(self):
+        """Start a worker, unless one lives. It outlives this connection and this host, and what the job leaves behind
+        does not hold its lock."""
+        code, text = self.box.ssh("cd bench && exec 9> run.lock && if flock -n 9 && [ ! -e results/exit ]; then "
+                                  "[ ! -e results/run.log ] || mv results/run.log results/run-$(date +%s).log; nohup setsid bash -c "
+                                  "'bash job.sh run > results/run.log 2>&1 9>&-; echo $? > results/exit' > /dev/null 2>&1 < /dev/null & fi")
         if code:
             raise Failed(f"cannot start the run: {tail(text)}")
+
+    def run(self):
+        if not self.going():  # a restart leaves a running job's files alone
+            (self.job.dir / "results/exit").unlink(missing_ok=True)  # an earlier run's would end this one
+            self.inputs()
+            self.begin()
         lost, ended = 0, False
         while not ended:  # only a whole copy says so: the exit status can arrive without its log
             self.sleep(60)
@@ -240,15 +250,19 @@ class Driver:
             ended = not lost and (self.job.dir / "results/exit").exists()
             if lost >= 10:
                 raise Failed("no contact with the machine for 10 minutes")
+            if not lost and not ended and not self.going():
+                raise Failed("the run's worker is gone and left no exit status; did the machine restart?")
         text = (self.job.dir / "results/run.log").read_text()
         if "RUN-DONE" not in text.splitlines():
-            self.box.ssh("rm -f bench/results/started bench/results/exit")
+            self.box.ssh("rm -f bench/results/exit")
             (self.job.dir / "results/exit").unlink()
             raise Failed(f"run: {tail(text)}")
 
     # What drives them.
 
     def drive(self):
+        if self.job.state.get("status") in ("DONE", "FAILED", "BOX STILL UP"):
+            return self.job.state["status"]  # started again before its unit was disabled
         self.job.note(status="RUNNING", driver=[os.getpid(), started(os.getpid())], why="")
         phases = PHASES[PHASES.index(self.job.state.get("phase", "launch")):]
         why, state = "", self.job.state
@@ -307,6 +321,12 @@ def preflight(job):
     for need in ("flavor", "revs"):
         if need not in job.conf:
             raise Failed(f"job.toml has no {need}")
+    if job.conf["kernel"] == "fcvm" and not job.conf["revs"]:
+        raise Failed("fcvm's kernel is built from a commit, and [revs] in job.toml is empty")
+    if re.search(r"""[\s"'%$\\]""", str(job.dir)):  # it goes into a systemd unit and into ssh's options
+        raise Failed(f"the path {str(job.dir)!r} has a space, a quote, %, $ or a backslash")
+    if "Linger=yes" not in sh(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"])[1]:
+        raise Failed("the driver would end with your login session; run `loginctl enable-linger` first")
     code, text = sh(["bash", "-n", str(job.dir / "job.sh")])
     if code:
         raise Failed(f"job.sh: {tail(text)}")
@@ -322,8 +342,8 @@ def wait(job, every=5):
     """Return when there is something to do: the job ended, it is held for a repair, or its driver is gone."""
     while True:
         state = job.state
-        if state.get("status") in ENDED:
-            return state["status"]
+        if state.get("status", "NOT STARTED") in ENDED:
+            return state.get("status", "NOT STARTED")
         pid, when = state.get("driver") or (None, None)
         if pid and started(pid) != when:
             time.sleep(every)  # a driver that has just ended has written its last word by now
@@ -348,8 +368,6 @@ def start_locked(job):
     """Drive the job from a systemd user unit, which outlives this session and a reboot of this host."""
     if job.state.get("status") in ("STARTING", "RUNNING", "HELD", "BOX STILL UP"):
         raise Failed(f"this job is {job.state['status']} already")
-    if "Linger=yes" not in sh(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"])[1]:
-        raise Failed("the driver would end with your login session; run `loginctl enable-linger` first")
     preflight(job)
     if job.state:  # an earlier run: keep it, and start clean
         old = job.dir / f"earlier-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -365,7 +383,8 @@ def start_locked(job):
                      f"ExecStart={sys.executable} {HERE / 'box.py'} drive {job.dir}\nRestart=on-failure\nRestartSec=30\n"
                      "[Install]\nWantedBy=default.target\n")
     job.note(status="STARTING", driver=None, why="")
-    for command in (["daemon-reload"], ["enable", "--now", unit(job)]):
+    # An earlier driver has written its last word but may not have ended, and starting its unit would do nothing.
+    for command in (["daemon-reload"], ["stop", unit(job)], ["enable", "--now", unit(job)]):
         code, text = sh(["systemctl", "--user", *command])
         if code:
             job.note(status="FAILED", why=f"systemctl {command[0]}: {tail(text)}")
