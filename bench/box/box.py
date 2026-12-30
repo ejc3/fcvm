@@ -56,7 +56,7 @@ class Job:
         self.name = self.dir.name
         # Two directories can have one name. This names the job's driver and its machine.
         self.key = re.sub(r"[^A-Za-z0-9-]", "-", self.name) + "-" + hashlib.sha256(str(self.dir).encode()).hexdigest()[:8]
-        self.conf = {"args": [], "lease_hours": 4, "max_minutes": 180, "hold_minutes": 20, "kernel": "fcvm"}
+        self.conf = {"args": [], "lease_hours": 4, "max_minutes": 180, "smoke_minutes": 20, "hold_minutes": 20, "kernel": "fcvm"}
         self.conf |= tomllib.loads((self.dir / "job.toml").read_text())
         for sub in ("logs", "results"):
             (self.dir / sub).mkdir(exist_ok=True)
@@ -218,7 +218,7 @@ class Driver:
 
     def smoke(self):
         self.inputs()
-        self.step("smoke", "cd bench && bash job.sh smoke 2>&1", 1200, "SMOKE-DONE")
+        self.step("smoke", "cd bench && bash job.sh smoke 2>&1", self.job.conf["smoke_minutes"] * 60, "SMOKE-DONE")
 
     def going(self):
         """Whether a run has a worker, or has ended and left its exit status. A worker holds the lock while it lives,

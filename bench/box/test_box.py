@@ -99,6 +99,17 @@ class BoxTest(unittest.TestCase):
                 self.assertEqual(self.drive(FakeBox(self.job, {step: 1}), repair=True), "DONE")
                 self.assertEqual((self.machine.launches, self.machine.downs), (1, ["i-0"]))
 
+    def test_a_job_can_give_its_smoke_test_more_time(self):
+        machine, given = FakeBox(self.job), {}
+        real = machine.ssh
+        def ssh(command, log=None, timeout=0):
+            given[command] = timeout
+            return real(command, log, timeout)
+        machine.ssh = ssh
+        self.job.conf["smoke_minutes"] = 45
+        self.assertEqual(self.drive(machine), "DONE")
+        self.assertEqual([t for c, t in given.items() if "job.sh smoke" in c], [45 * 60])
+
     def test_a_failure_nobody_repairs_takes_the_machine_down(self):
         self.assertEqual(self.drive(FakeBox(self.job, {"store": 9})), "FAILED")
         self.assertEqual(self.machine.downs, ["i-0"])
