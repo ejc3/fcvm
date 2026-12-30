@@ -97,7 +97,11 @@ For each tile the coordinator's state lists, in each family, the smoke requires:
   as its driver's, give it back.
 
 A tile that is not running when the wait ends, a mode the coordinator reports nothing of,
-and a family without a URL each fail. A smoke that cannot check blocks: no ffmpeg, a runner
+and a family without a URL each fail. One failure is checked a second time: a wall tile whose
+instance the coordinator then reports stopped or terminated, as a spot interruption leaves it, is
+probed once more when its replacement runs, within 180 s for all such tiles together. That second
+probe is the tile's result, and the summary line names the tile under `retried`; with no
+replacement by then, or any other cause, the first failure stands. A smoke that cannot check blocks: no ffmpeg, a runner
 without the family, or (for the IPv4 run) a runner that also reaches IPv6, since then its
 pass says nothing about IPv4-only viewers. Its output names tiles by id with fixed error text,
 never a URL, host name or token. It runs after every coordinator and web deploy to staging

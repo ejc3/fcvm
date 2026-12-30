@@ -3261,6 +3261,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         seq = (potato.get("round") or {}).get("seq")
         probes.append(potato_probe(family, seq is not None and seq != catches,
                                    watch.evidence(time.monotonic()), host=potato.get("host")))
+    retried = []
     failed_tiles = [p for p in probes if not p.ok and p.cause is None and replacements.probed(p.mode, p.tile)]
     if failed_tiles:
         # A tile can stop serving between the snapshot the sweep read and its probe; the
@@ -3272,6 +3273,25 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
               by=time.monotonic() + REPLACED_WITHIN)
         for p in failed_tiles:
             p.cause = replacements.found(p.mode, p.tile)
+    # A wall tile whose instance the coordinator found gone is asked once more, on its replacement.
+    lost = [p for p in failed_tiles if p.mode == "wall" and not p.image_failure and replacements.instance_gone(p.mode, p.tile)]
+    if lost:
+        step("/live: wait for the replacement of each wall tile whose instance went away")
+        waited = {p.tile for p in lost}
+        until(lambda s: waited <= replacements.replaced(s, "wall"), by=time.monotonic() + REPLACEMENT_RUNS_WITHIN)
+        later, granted, viewer_now = now()
+        running = waited & replacements.replaced(later, "wall")
+        again = [job for job in sweep_jobs(later, ("wall",), family, (granted.get("direct") or {}).get("value"), viewer_now, resolvers)[0]
+                 if job[0] == "wall" and job[2].get("id") in running]
+        step("viewer path")
+        # The plain request after the page's: a renderer keeps one stream a viewer.
+        for std in (False, True):
+            firsts = {p.tile: p for p in lost if (p.quality == "std") == std}
+            for second in probe_all([job for job in again if job[2].get("id") in firsts], **({"std": True} if std else {})):
+                first = firsts[second.tile]
+                print(json.dumps({**first.line(), "ok": None, "retried": True}), flush=True)
+                probes[probes.index(first)] = second
+                retried.append(second.tile)
     if watchers is not None:
         watchers.remove(replacements.see)
     for p in probes:
@@ -3280,6 +3300,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     # The smoke still fails for any failed probe. The release gate separately needs a
     # positive application failure before it can roll back the image serving the probe.
     print(json.dumps({"family": family, "modes": list(modes), "probes": len(probes), "failed": failed,
+                      **({"retried": sorted(set(retried))} if retried else {}),
                       "attribution": [p.attributed() for p in probes]}), flush=True)
     return failed
 
@@ -3409,6 +3430,11 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
 # and one more check.
 REPLACED_WITHIN = 60
 
+# How long the smoke then waits, once for all of them, until the replacement of every wall tile
+# whose instance went away runs. On 2026-12-29 two took 28 and 36 s (#3189); a launch can also
+# wait for EC2 to have capacity, and past this the tile's first failure stands.
+REPLACEMENT_RUNS_WITHIN = 180
+
 # What the coordinator says of an EC2 tile it found gone (src/fleet/coord/ec2_aws.rs `alive`,
 # ec2.rs), as the fixed words the smoke prints.
 INSTANCE_GONE = re.compile(r"\bis (shutting-down|terminated|stopping|stopped)\b")
@@ -3424,12 +3450,24 @@ class Replacements:
         # (mode, tile id) -> (vm, generation) the sweep probed.
         self._before = {(mode, t.get("id")): (t.get("vm"), t.get("generation")) for mode, t in probed}
         self._found = {}
+        self._gone = set()
 
     def probed(self, mode, tile):
         return (mode, tile) in self._before
 
     def found(self, mode, tile):
         return self._found.get((mode, tile))
+
+    def instance_gone(self, mode, tile):
+        """Whether the coordinator said that the instance itself is gone, as a spot interruption
+        leaves it: not a renderer that failed or fell silent, nor a tile that only moved."""
+        return (mode, tile) in self._gone
+
+    def replaced(self, state, mode):
+        """The ids of the probed tiles of `mode` that run in `state` on another instance."""
+        return {t.get("id") for _, t in tiles_of(state, mode) or []
+                if (mode, t.get("id")) in self._before and t.get("phase") == "running" and t.get("vm")
+                and t["vm"] != self._before[(mode, t.get("id"))][0]}
 
     def see(self, state):
         """Note what `state` says of every probed tile not yet accounted for; False, so it can
@@ -3449,6 +3487,7 @@ class Replacements:
                     gone = INSTANCE_GONE.search(message)
                     if gone:
                         why = f"found its instance {gone[1]}"
+                        self._gone.add(key)
                     elif "renderer failed" in message:
                         why = "found its renderer failed"
                     elif "did not answer" in message:

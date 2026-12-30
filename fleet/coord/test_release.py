@@ -1754,11 +1754,12 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
 
     def run_flow(self, refuses=None, during_sweep=None, std_seen=None, shape=None, tick=1, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
-                 refused=None, modes=smoke.MODES):
+                 refused=None, refuse_probes=None, modes=smoke.MODES):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
         claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
         wall tile's probe is refused, and the snapshots it names are sent next (before the
-        claim's receipt), each the wall tile's fields as the coordinator then reports them."""
+        claim's receipt), each the wall tile's fields as the coordinator then reports them.
+        `refuse_probes`: only that many of the wall's probes are refused; the rest pass."""
         clock, sent, probed, opened = [100.0], [], [], []
         claims = list(claims or [])
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
@@ -1828,9 +1829,10 @@ class ViewerPathFlowTests(unittest.TestCase):
                     return real(mode, half, t, family, admit, viewer, resolvers, std=std)
                 p.ok = True
                 return p
-            if refused is not None and mode == "wall":
+            walls = sum(m.startswith("wall") for m, *_ in probed)
+            if refused is not None and mode == "wall" and (refuse_probes is None or walls <= refuse_probes):
                 p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
-                for fields in refused:
+                for fields in refused if walls == 1 else ():
                     state["tiles"][0].update(fields)
                     opened[-1].queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
                 return p
@@ -1868,6 +1870,37 @@ class ViewerPathFlowTests(unittest.TestCase):
         # The verdict the release gate reads is unchanged.
         summary = next(l for l in lines if "attribution" in l)
         self.assertEqual([a["verdict"] for a in summary["attribution"] if a["tile"] == "t:1"], ["inconclusive"])
+
+    GONE = "instance i-0example0tile00a is stopping"
+    INTERRUPTED = [{"phase": "failed", "error": GONE, "failure": {"kind": "relaunch_failed", "message": GONE}},
+                   {"phase": "launching", "error": None, "failure": None, "vm": None}]
+    REPLACED = [{"phase": "running", "vm": "us-east-1/i-0example0tile00b"}]
+
+    def wall_after(self, **options):
+        """How many probes failed, how often the wall was probed, its verdicts and the tiles the
+        summary names as retried."""
+        failed, _, probed, lines = self.run_flow(**options)
+        summary = next(l for l in lines if "attribution" in l)
+        return (failed, sum(m.startswith("wall") for m, *_ in probed),
+                [a["verdict"] for a in summary["attribution"] if a["mode"] == "wall"], summary.get("retried"))
+
+    def test_a_tile_whose_instance_was_interrupted_is_probed_again_on_its_replacement(self):
+        # #3189: two of 40 probes on 2026-12-29 fell between a spot stop and the replacement.
+        self.assertEqual(self.wall_after(refused=self.INTERRUPTED + self.REPLACED, refuse_probes=1),
+                         (0, 2, ["pass"], ["t:1"]))
+
+    def test_a_replacement_that_does_not_answer_either_fails(self):
+        self.assertEqual(self.wall_after(refused=self.INTERRUPTED + self.REPLACED), (1, 2, ["inconclusive"], ["t:1"]))
+
+    def test_an_interrupted_tile_with_no_replacement_fails_unretried(self):
+        self.assertEqual(self.wall_after(refused=self.INTERRUPTED, refuse_probes=1), (1, 1, ["inconclusive"], None))
+
+    def test_a_tile_replaced_for_any_other_reason_is_not_probed_again(self):
+        silent = "the renderer on i-0example0tile00a did not answer 3 checks in a row: timed out"
+        for why in ([{"phase": "failed", "error": silent, "failure": {"kind": "relaunch_failed", "message": silent}}],
+                    [{"generation": 9}], [{}]):
+            with self.subTest(why=why):
+                self.assertEqual(self.wall_after(refused=why + self.REPLACED, refuse_probes=1), (1, 1, ["inconclusive"], None))
 
     def test_a_take_over_claimed_on_a_new_connection_is_that_connections(self):
         # Greptile on #2003: a claim sent again on a new connection belongs to that connection's
