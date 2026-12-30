@@ -69,6 +69,33 @@ fn toml_section<'a>(config: &'a str, name: &str) -> &'a str {
     &config[byte_start.min(config.len())..byte_end.min(config.len())]
 }
 
+/// The value a patch gives `FUSE_REMAP_FILE_RANGE`.
+fn remap_opcode(path: &str) -> u32 {
+    let patch = repo_file(path);
+    let line = patch
+        .lines()
+        .find(|line| line.starts_with("+\tFUSE_REMAP_FILE_RANGE") && line.contains('='))
+        .unwrap_or_else(|| panic!("{path} does not define FUSE_REMAP_FILE_RANGE"));
+    let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(',');
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => value.parse(),
+    }
+    .unwrap_or_else(|e| panic!("{path}: {value}: {e}"))
+}
+
+/// The opcode was 54 until Linux 7.5 gave that number to `FUSE_OPEN_ATOMIC` (#3246). A 7.5 guest
+/// could then not open a file with a name of 15 bytes or more on a volume: the server took the
+/// request for a remap. Mainline counts up from the last number and has its CUSE opcode at 4096,
+/// so ours stays far above both, and is the one that the fuser fork reads.
+#[test]
+fn remap_opcode_is_out_of_mainlines_reach() {
+    let kernel = remap_opcode("kernel/patches/0001-fuse-add-remap_file_range-support.patch");
+    let libfuse = remap_opcode("fuse-pipe/tests/libfuse_remap/libfuse-remap.patch");
+    assert_eq!(kernel, 0xfc54, "the kernel patch and the fuser fork differ");
+    assert_eq!(libfuse, kernel, "the libfuse patch and the kernel patch differ");
+}
+
 /// The clone length must be derived from the REQUEST, not from the 32-bit reply.
 #[test]
 fn remap_patch_derives_length_from_the_request_not_the_u32_reply() {

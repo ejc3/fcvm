@@ -779,7 +779,7 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "2c190b154f54"
+kernel_sha = "8b041847490c"
 kernel_artifact_sha256 = "0d5ba59088560808460f2395477ca9c96c7f0367fd2a4b197cbe8b9fd6cf7b44"
 
 # Build configuration - these files determine when kernel needs rebuilding
@@ -851,7 +851,7 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "5717231c6c6a"
+kernel_sha = "41b27bd16305"
 kernel_artifact_sha256 = "f2929367749afcc7006249a9b72e1beb6ef0f393f24ade74ea5480ae479f763a"
 
 # Build configuration - these files determine when kernel needs rebuilding
@@ -899,7 +899,7 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "e73e702713e2"
+kernel_sha = "82763444730c"
 kernel_artifact_sha256 = "3550e1b9493624cdb467e866dbf2fbfca242b737766b1be49d5be67cf0c48afe"
 
 # The patches are build inputs: the build applies them, so the tag has to
@@ -925,7 +925,7 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "f3a98bfd4b2b"
+kernel_sha = "e0ae0ea49109"
 kernel_artifact_sha256 = "1032b94ae7ce69cc99a67abcec973b0015ed7fbabb825c41ab7ac77cae3d76b8"
 
 # The patches are build inputs: the build applies them, so the tag has to
