@@ -926,7 +926,7 @@ description = "Kernel with FUSE and btrfs support for efficient container storag
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "e0ae0ea49109"
-kernel_artifact_sha256 = "1032b94ae7ce69cc99a67abcec973b0015ed7fbabb825c41ab7ac77cae3d76b8"
+kernel_artifact_sha256 = "0e428c28be756b75f5afd242dc5f173fd057b4efaba65830a57692d613b4e156"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
