@@ -372,13 +372,14 @@ struct Replacement {
 }
 
 /// Bring up another instance for a tile whose own was given an interruption notice, reporting
-/// nothing: the tile still runs on the old one. One that does not serve is terminated here.
+/// nothing: the tile still runs on the old one. One that does not serve is terminated here, and
+/// so is one the tile no longer needs (`want` changed: it left, or was relaunched), at once.
 async fn replace(
     driver: Arc<dyn Ec2Driver>,
     id: String,
     generation: u64,
     token: u64,
-    want: watch::Receiver<u64>,
+    mut want: watch::Receiver<u64>,
     assign: watch::Receiver<Vec<AssignSlot>>,
     scene: watch::Receiver<Option<SharedScene>>,
 ) -> Result<Replacement> {
@@ -389,6 +390,9 @@ async fn replace(
             timings.insert("resumed".into(), 1);
             l
         }
+        None if !matches!(want.has_changed(), Ok(false)) => {
+            anyhow::bail!("the tile needs no replacement any more")
+        }
         None => match driver.launch_owned(&id, generation, token).await {
             Ok(l) => l,
             Err(LaunchError::NoCapacity(why)) => anyhow::bail!("no capacity: {why}"),
@@ -397,11 +401,15 @@ async fn replace(
     };
     timings.insert("launch_ms".into(), t0.elapsed().as_millis() as u64);
     let accepted = Instant::now();
-    let up = match driver.ready(&id, &l).await {
-        Ok(up) => give_scene(&*driver, &id, &up, &want, &assign, &scene)
-            .await
-            .map(|given| (up, given)),
-        Err(e) => Err(e),
+    let needed = want.clone();
+    let serve = async {
+        let up = driver.ready(&id, &l).await?;
+        let given = give_scene(&*driver, &id, &up, &needed, &assign, &scene).await?;
+        anyhow::Ok((up, given))
+    };
+    let up = tokio::select! {
+        up = serve => up,
+        _ = want.changed() => Err(anyhow::anyhow!("the tile needs no replacement any more")),
     };
     match up {
         Ok((launched, given)) => {
@@ -515,6 +523,7 @@ async fn post_scenes(
 /// has lost its scene: the scene and the budget are posted again. A new instance's first
 /// scene is posted by its tile task ([`give_scene`]), which read `/health` first, so a
 /// restart between that read and any later one is seen.
+#[allow(clippy::too_many_arguments)]
 async fn post_tile(
     driver: Arc<dyn Ec2Driver>,
     id: String,
@@ -1055,6 +1064,8 @@ async fn tile(
         let gone = loop {
             let instance = current.as_ref().map(|(l, _)| l.instance.clone());
             tokio::select! {
+                // A tile that left or was relaunched takes up no replacement that is ready too.
+                biased;
                 r = want.changed() => {
                     if r.is_err() {
                         break None;
@@ -1156,12 +1167,14 @@ async fn tile(
                     Some((why, replacing.is_none().then_some(wait))),
                 )
                 .await;
-                terminate(&*driver, &l.instance).await;
                 // A replacement its notice started is waited for, not launched beside.
                 if let Some(mut task) = replacing {
+                    let d = driver.clone();
+                    tokio::spawn(async move { terminate(&*d, &l.instance).await });
                     let done = tokio::select! {
-                        r = &mut task => Some(r),
+                        biased;
                         _ = want.changed() => None,
+                        r = &mut task => Some(r),
                     };
                     match done {
                         Some(Ok(Ok(r))) => {
@@ -1183,6 +1196,8 @@ async fn tile(
                             continue;
                         }
                     }
+                } else {
+                    terminate(&*driver, &l.instance).await;
                 }
                 if wait_or_removed(&mut want, wait).await {
                     break;

@@ -3985,6 +3985,10 @@ struct InterruptedEc2 {
     started_again: std::sync::atomic::AtomicBool,
     /// The liveness checks of the first instance since then.
     checks: std::sync::atomic::AtomicU64,
+    /// The instances given a scene.
+    scenes: std::sync::Mutex<Vec<String>>,
+    /// EC2 does not answer the termination of the first instance.
+    termination_hangs: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -4021,14 +4025,19 @@ impl ec2::Ec2Driver for InterruptedEc2 {
     }
     async fn terminate(&self, instance: &str) -> anyhow::Result<()> {
         self.terminated.lock().unwrap().push(instance.to_string());
+        let hangs = &self.termination_hangs;
+        if instance == "i-test-0" && hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
     async fn post_scene(
         &self,
         _tile: &str,
-        _l: &ec2::Launched,
+        l: &ec2::Launched,
         _body: &fleet_core::protocol::RendererScene,
     ) -> anyhow::Result<()> {
+        self.scenes.lock().unwrap().push(l.instance.clone());
         Ok(())
     }
     async fn post_budget(
@@ -4146,17 +4155,21 @@ async fn an_interrupted_ec2_tile_runs_until_its_replacement_does() {
         since_running(&reports) == moved
     })
     .await;
+    assert!(driver.scenes.lock().unwrap().contains(&"i-test-1".into()));
     eventually("the old instance terminated", || {
         *driver.terminated.lock().unwrap() == ["i-test-0"]
     })
     .await;
 }
 
-/// The instance can stop before its replacement serves: that replacement is waited for, and no
-/// other is launched.
+/// The instance can stop before its replacement serves: that replacement is waited for, no other
+/// is launched, and a termination that EC2 is slow to answer holds nothing up.
 #[tokio::test]
 async fn an_interrupted_ec2_tile_that_stops_early_takes_the_replacement_under_way() {
     let (driver, reports, _assign, _log) = interrupted_tile().await;
+    driver
+        .termination_hangs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     driver
         .reclaimed
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4178,18 +4191,15 @@ async fn an_interrupted_ec2_tile_that_stops_early_takes_the_replacement_under_wa
 }
 
 /// A tile that leaves the wall (the fleet sleeps) while its replacement starts leaves neither
-/// instance running.
+/// instance running, and does not wait for the replacement to serve.
 #[tokio::test]
 async fn a_tile_that_leaves_while_it_is_replaced_leaves_no_instance() {
     let (driver, reports, assign, _log) = interrupted_tile().await;
     assign.send(Vec::new()).unwrap();
-    eventually("the old instance terminated", || {
-        *driver.terminated.lock().unwrap() == ["i-test-0"]
-    })
-    .await;
-    driver.gate.notify_one();
-    eventually("the replacement terminated", || {
-        *driver.terminated.lock().unwrap() == ["i-test-0", "i-test-1"]
+    eventually("both instances terminated", || {
+        let mut gone = driver.terminated.lock().unwrap().clone();
+        gone.sort();
+        gone == ["i-test-0", "i-test-1"]
     })
     .await;
     assert_eq!(since_running(&reports), pairs(&[("running", "i-test-0")]));
@@ -4202,7 +4212,6 @@ async fn a_pooled_ec2_tile_started_again_is_not_replaced_for_its_old_notice() {
     use std::sync::atomic::Ordering::SeqCst;
     let (driver, _reports, assign, _log) = interrupted_tile().await;
     assign.send(Vec::new()).unwrap();
-    driver.gate.notify_one();
     eventually("both instances given up", || {
         driver.terminated.lock().unwrap().len() == 2
     })
