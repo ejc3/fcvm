@@ -5395,7 +5395,7 @@ mod tests {
             .unwrap();
             if !memory_here {
                 // As a `snapshot run --from` that still runs left it.
-                std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+                take_memory_away(&fake.dir());
                 mark_fetch_of(&fake.dir(), true);
             }
             let taken = super::import_snapshot(
@@ -5417,6 +5417,39 @@ mod tests {
             );
             remove_snapshot_dir(&fake.dir()).await.unwrap();
         }
+    }
+
+    /// Leaves the snapshot in `dir` as `import --memory-arrives` does: the list of the
+    /// memory image's data in the image's place.
+    fn take_memory_away(dir: &Path) {
+        std::fs::remove_file(dir.join("memory.bin")).unwrap();
+        std::fs::write(dir.join(crate::storage::memory_runs::MEMORY_RUNS_FILE), "").unwrap();
+    }
+
+    /// A Cloud Hypervisor snapshot keeps its memory elsewhere, so it has neither memory.bin
+    /// nor the list, and it is run like any other.
+    #[tokio::test]
+    async fn a_fetch_of_an_installed_snapshot_with_no_memory_bin_says_to_run_it() {
+        let (fake, archive) = exported().await;
+        super::import_snapshot(
+            &host_of(&fake),
+            ArchiveInput::InOrder(Cursor::new(archive.clone())),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+        let taken =
+            super::import_snapshot(&host_of(&fake), ArchiveInput::InOrder(Cursor::new(archive)))
+                .await
+                .unwrap_err();
+        let said = format!(
+            "{:#}",
+            crate::commands::snapshot_remote::explain_taken(taken)
+        );
+        assert!(!said.contains("--memory-from"), "{said}");
+        assert!(!said.contains("delete"), "{said}");
+        assert!(said.contains(&format!("--snapshot {TAG}")), "{said}");
+        remove_snapshot_dir(&fake.dir()).await.unwrap();
     }
 
     /// Writes the file that `--from` writes beside the snapshot in `dir` that it installs.
@@ -5441,7 +5474,7 @@ mod tests {
             )
             .await
             .unwrap();
-            std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+            take_memory_away(&fake.dir());
             let taken = super::import_snapshot(
                 &host_of(&fake),
                 ArchiveInput::InOrder(Cursor::new(archive.clone())),

@@ -131,12 +131,16 @@ fn conventional_exec_socket(runtime_dir: &Path, error: anyhow::Error) -> Result<
 /// The guest VM takes several seconds to boot and start fc-agent with the exec server.
 /// This function retries the connection with exponential backoff to handle this startup delay.
 ///
-/// Returns a connected UnixStream on success. No attempt is retried once `until` has passed.
+/// Returns a connected UnixStream on success. No attempt starts at or after `until`, and the
+/// wait for the CONNECT reply ends there.
 fn connect_to_exec_server_with_retry(
     vsock_socket: &Path,
     until: Option<std::time::Instant>,
 ) -> Result<UnixStream> {
-    let may_retry = |attempt| attempt < MAX_EXEC_CONNECT_ATTEMPTS && !passed(until);
+    let may_retry = |attempt, delay_ms| {
+        attempt < MAX_EXEC_CONNECT_ATTEMPTS
+            && until.is_none_or(|until| Instant::now() + Duration::from_millis(delay_ms) < until)
+    };
     let mut attempt = 0;
     let mut delay_ms = INITIAL_RETRY_DELAY_MS;
     let mut waited_ms: u64 = 0;
@@ -147,7 +151,7 @@ fn connect_to_exec_server_with_retry(
         // Connect to the vsock Unix socket
         let mut stream = match UnixStream::connect(vsock_socket) {
             Ok(s) => s,
-            Err(_) if may_retry(attempt) => {
+            Err(_) if may_retry(attempt, delay_ms) => {
                 debug!(attempt, delay_ms, "vsock socket not ready, retrying");
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 waited_ms += delay_ms;
@@ -166,13 +170,13 @@ fn connect_to_exec_server_with_retry(
         };
 
         // Set timeouts for the CONNECT handshake
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(within(until, Duration::from_secs(5))))?;
+        stream.set_write_timeout(Some(within(until, Duration::from_secs(5))))?;
 
         // Send CONNECT command to Firecracker's vsock proxy
         let connect_cmd = format!("CONNECT {}\n", EXEC_VSOCK_PORT);
         if let Err(e) = stream.write_all(connect_cmd.as_bytes()) {
-            if may_retry(attempt) {
+            if may_retry(attempt, delay_ms) {
                 debug!(attempt, delay_ms, error = %e, "failed to send CONNECT, retrying");
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 waited_ms += delay_ms;
@@ -191,7 +195,7 @@ fn connect_to_exec_server_with_retry(
         let n = match stream.read(&mut response) {
             Ok(n) => n,
             Err(e) => {
-                if may_retry(attempt) {
+                if may_retry(attempt, delay_ms) {
                     debug!(attempt, delay_ms, error = %e, "failed to read CONNECT response, retrying");
                     std::thread::sleep(Duration::from_millis(delay_ms));
                     waited_ms += delay_ms;
@@ -209,7 +213,7 @@ fn connect_to_exec_server_with_retry(
         let response_str = String::from_utf8_lossy(&response[..n]);
 
         if !response_str.starts_with("OK ") {
-            if may_retry(attempt) {
+            if may_retry(attempt, delay_ms) {
                 // Exec server not ready yet, retry
                 if attempt == 1 || attempt % 10 == 0 {
                     // Log occasionally to avoid spam
@@ -250,6 +254,14 @@ fn connect_to_exec_server_with_retry(
 
 fn passed(until: Option<std::time::Instant>) -> bool {
     until.is_some_and(|until| std::time::Instant::now() >= until)
+}
+
+/// `wait`, cut short at `until`. Never zero, which a socket takes to mean no timeout.
+fn within(until: Option<std::time::Instant>, wait: Duration) -> Duration {
+    until.map_or(wait, |until| {
+        wait.min(until.saturating_duration_since(Instant::now()))
+            .max(Duration::from_millis(1))
+    })
 }
 
 /// Outcome of waiting for the agent's ACK line after sending a request.
@@ -471,8 +483,8 @@ impl EpochGuardedReader {
         }
     }
 
-    /// Fail a read that is still waiting at `deadline`. Checked on the socket's polling
-    /// clock, so it is late by at most `EXEC_EPOCH_POLL_INTERVAL`.
+    /// Fail a read that is still waiting at `deadline`. A read waits no longer than the
+    /// time left to it, or than `EXEC_EPOCH_POLL_INTERVAL` between epoch checks.
     pub(crate) fn ending_by(mut self, deadline: Option<std::time::Instant>) -> Self {
         self.deadline = deadline;
         self
@@ -482,6 +494,10 @@ impl EpochGuardedReader {
 impl Read for EpochGuardedReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
+            if self.deadline.is_some() {
+                self.stream
+                    .set_read_timeout(Some(within(self.deadline, EXEC_EPOCH_POLL_INTERVAL)))?;
+            }
             match self.stream.read(buf) {
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -526,7 +542,7 @@ pub fn connect_and_start_exec(
     connect_and_start_exec_until(vsock_socket, request, vm_id, None)
 }
 
-/// [`connect_and_start_exec`] that retries nothing once `until` has passed.
+/// [`connect_and_start_exec`] with `until` as the deadline for every attempt and wait.
 fn connect_and_start_exec_until(
     vsock_socket: &Path,
     request: &ExecRequest,
@@ -574,7 +590,7 @@ fn connect_and_start_exec_until(
         }
 
         // Phase 2: wait (bounded by an absolute deadline) for ACK.
-        match read_ack_line(&mut stream, ACK_TIMEOUT) {
+        match read_ack_line(&mut stream, within(until, ACK_TIMEOUT)) {
             AckOutcome::Acked => {
                 debug!(attempt, "exec handshake: ACK received, sending GO");
                 // Phase 3: authorize execution. From here on the request must
@@ -1008,11 +1024,19 @@ pub async fn run_exec_in_vm_captured_within(
     vm_id: &str,
     answer_within: Option<std::time::Duration>,
 ) -> Result<ExecOutput> {
-    run_captured(vsock_socket, command, in_container, vm_id, None, answer_within).await
+    run_captured(
+        vsock_socket,
+        command,
+        in_container,
+        vm_id,
+        None,
+        answer_within,
+    )
+    .await
 }
 
-/// [`run_exec_in_vm_captured`] for a caller that stops waiting after `limit`: the connect is
-/// not retried past it, and neither is a read of the answer. Dropping this future does not
+/// [`run_exec_in_vm_captured`] for a caller that stops waiting after `limit`, one deadline
+/// for the connect, its retries, the handshake and the answer. Dropping this future does not
 /// end its blocking thread, which the runtime waits for when it shuts down.
 pub async fn run_exec_in_vm_captured_by(
     vsock_socket: &Path,
@@ -1022,7 +1046,7 @@ pub async fn run_exec_in_vm_captured_by(
     limit: std::time::Duration,
 ) -> Result<ExecOutput> {
     let until = Some(std::time::Instant::now() + limit);
-    run_captured(vsock_socket, command, in_container, vm_id, until, Some(limit)).await
+    run_captured(vsock_socket, command, in_container, vm_id, until, None).await
 }
 
 async fn run_captured(
@@ -1057,7 +1081,8 @@ async fn run_captured(
         // Connect, send the request, and complete the ACK/GO handshake
         let (stream, guard) =
             connect_and_start_exec_until(&vsock_socket, &request, &vm_id, connect_until)?;
-        let deadline = answer_within.map(|limit| std::time::Instant::now() + limit);
+        let deadline =
+            connect_until.or_else(|| answer_within.map(|limit| std::time::Instant::now() + limit));
 
         // Capture the streams instead of printing them
         let reader = BufReader::new(EpochGuardedReader::new(stream, guard).ending_by(deadline));
@@ -1145,6 +1170,65 @@ mod tests {
             refused < socket,
             "exec looks for a socket before refusing a raw VM"
         );
+    }
+
+    /// No attempt starts after the limit: the wait before it would end past the limit.
+    /// The waits end 5, 14, 28, 50, 84 and 136 ms after the first attempt.
+    #[test]
+    fn a_connect_with_a_limit_does_not_wait_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connects.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let until = std::time::Instant::now() + Duration::from_millis(100);
+        connect_to_exec_server_with_retry(&socket, Some(until)).unwrap_err();
+        // Every connect was accepted in order, so one more waits for the count to be read.
+        let _last = UnixStream::connect(&socket).unwrap();
+        let mut byte = [0u8; 1];
+        let _ = (&_last).read(&mut byte);
+        let attempts = connects.load(std::sync::atomic::Ordering::SeqCst) - 1;
+        assert!((1..=6).contains(&attempts), "{attempts} connect attempts");
+    }
+
+    /// The limit is one deadline for the connect and the answer: a guest that takes 300 ms
+    /// to accept and 300 ms more to answer is past a limit of 400 ms.
+    #[tokio::test]
+    async fn a_limit_covers_the_connect_and_the_answer_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            writeln!(stream, "OK {EXEC_VSOCK_PORT}").unwrap();
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            writeln!(stream, "{}", exec_proto::HANDSHAKE_ACK).unwrap();
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = exec_proto::Message::Exit(0).write_to(&mut stream);
+        });
+        let ran = run_exec_in_vm_captured_by(
+            &socket,
+            &["true".to_string()],
+            false,
+            "vm-slow",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(ran.is_err(), "the answer came past the limit and was taken");
     }
 
     #[test]

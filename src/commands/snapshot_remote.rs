@@ -10,6 +10,7 @@ use crate::cli::{SnapshotImportArgs, SnapshotPackArgs};
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
 use crate::remote::{pack, Fetch, Pack};
+use crate::storage::memory_runs;
 use crate::storage::snapshot::{SnapshotKind, SNAPSHOT_MEMORY_FILE};
 
 /// A directory on the store for a command that is as large as a snapshot. A launch after a
@@ -175,7 +176,9 @@ pub fn explain_taken(error: anyhow::Error) -> anyhow::Error {
              VMs of it with `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH \
              that `fcvm snapshot hold` of that snapshot printed"
         )
-    } else if disk_only || dir.join(SNAPSHOT_MEMORY_FILE).exists() {
+    } else if disk_only || memory_runs::beside(&dir.join(SNAPSHOT_MEMORY_FILE)).is_none() {
+        // Only an import whose memory stays away leaves the list of it. A snapshot with no
+        // memory.bin and no list keeps its memory elsewhere, as Cloud Hypervisor's does.
         anyhow!(
             "snapshot '{tag}' is on this host already, so start VMs of it with \
              `fcvm snapshot run --snapshot {tag}` instead of --from"
