@@ -192,6 +192,29 @@ class RequestTests(unittest.TestCase):
             self.invoke("refused", message="only the current main revision can enter the factory")
         self.assertIn("only the current main revision can enter the factory", str(caught.exception))
 
+    def asked_until(self, refusals, message):
+        """invoke() against a factory that refuses this many times: its result, and the waits."""
+        payload = {"action": "request", "source_sha": "a" * 40, "input_sha256": "b" * 64, "priority": "normal"}
+        answers = [{"status": "refused", "message": message}] * refusals + [
+            {"request_id": "b" * 64, "input_sha256": "b" * 64, "source_sha": "a" * 40, "status": "queued"}]
+        waits = []
+        with mock.patch.object(request, "call", side_effect=answers):
+            try:
+                return request.invoke(self.ARN, payload, sleep=waits.append)["status"], waits
+            except request.Refused as error:
+                return str(error), waits
+
+    def test_a_request_the_ci_list_does_not_show_yet_is_made_again(self):
+        # 2026-12-30: refused 50 s after its CI passed, and nothing asked again.
+        for message in request.CI_NOT_LISTED:
+            self.assertEqual(self.asked_until(1, message), ("queued", [60]))
+            text, waits = self.asked_until(4, message)
+            self.assertIn(message, text)
+            self.assertEqual(waits, [60, 120, 180])
+        text, waits = self.asked_until(1, "only main or a recent ancestor of it can enter the factory")
+        self.assertIn("recent ancestor", text)
+        self.assertEqual(waits, [], "any other refusal is final")
+
     def github(self, head, runs, passed=(), descendants=()):
         def fetch(path, token):
             if path == "git/ref/heads/main":

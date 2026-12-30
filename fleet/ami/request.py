@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 import urllib.request
 
 from lambda_call import WAITS, lambda_call
@@ -146,12 +148,29 @@ def call(function, payload, run=subprocess.run, waits=None):
                        ("--region", "us-west-1", "--output", "json", "--no-cli-pager"), run, waits, timeout=120, env=environment)
 
 
-def invoke(function, payload, run=subprocess.run):
-    response = call(function, payload, run)
-    if isinstance(response, dict) and response.get("status") == "refused":
+# What the factory answers (ejc3/aws dispatch.py trusted_ci) when GitHub's list of successful CI runs
+# does not hold this revision's run. 2026-12-30: a request sent 50 s after main's CI passed was refused
+# with the first, and the revision got no image until someone asked again by hand; the run was in the
+# list later. So these are asked again: 6 min in all, within the job's 10.
+CI_NOT_LISTED = {"non-documentation changes require successful CI for this exact revision",
+                 "trusted CI comparison is incomplete or outside its bound",
+                 "no successful trusted main CI covers these image inputs"}
+CI_LIST_WAITS = (60, 120, 180)
+
+
+def invoke(function, payload, run=subprocess.run, sleep=time.sleep):
+    waits = list(CI_LIST_WAITS)
+    while True:
+        response = call(function, payload, run)
+        if not (isinstance(response, dict) and response.get("status") == "refused"):
+            break
         message = response.get("message")
         need(isinstance(message, str) and len(message) <= 200, "Invalid image request refusal")
-        raise Refused("The image factory refused the request: " + message)
+        if message not in CI_NOT_LISTED or not waits:
+            raise Refused("The image factory refused the request: " + message)
+        wait = waits.pop(0)
+        print(f"image request: refused ({message}); asking again in {wait} s", file=sys.stderr, flush=True)
+        sleep(wait)
     need(isinstance(response, dict) and response.get("status") in STATUSES, "Invalid image request status")
     need(response.get("request_id") == payload["input_sha256"], "Image request identity changed")
     need(response.get("input_sha256") == payload["input_sha256"], "Image inputs changed")
