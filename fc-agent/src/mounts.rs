@@ -232,7 +232,7 @@ pub(crate) fn wait_for_device(device: &str) -> Result<()> {
 /// on a device the host mapped read-only: on aarch64 a guest write to it stops the
 /// VM. `dax=always` maps file data straight from the device, so it never enters the
 /// guest page cache.
-const PMEM_MOUNT_OPTIONS: &str = "ro,noload,dax=always";
+pub(crate) const PMEM_MOUNT_OPTIONS: &str = "ro,noload,dax=always";
 
 /// Arguments to `mount` for one pmem device.
 fn pmem_mount_args(pmem: &PmemMount) -> Vec<String> {
@@ -281,7 +281,7 @@ fn unescape_mount_field(field: &str) -> String {
 /// Without DAX, file pages land in guest RAM and the memory snapshot, which is
 /// what --pmem exists to avoid, so a mount that does not show it is an error
 /// whatever the reason. The last entry for the path is the one in effect.
-fn check_dax_mount(proc_mounts: &str, mount_path: &str) -> Result<()> {
+pub(crate) fn check_dax_mount(proc_mounts: &str, mount_path: &str) -> Result<()> {
     // /proc/mounts records the target with symlinks resolved, so compare the resolved
     // path; a path that does not resolve is compared as given.
     let resolved =

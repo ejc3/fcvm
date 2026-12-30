@@ -111,15 +111,103 @@ pub(super) fn validate_docker_archive(archive_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// An image's cache key and (for localhost images) its immutable export source.
+/// An image's cache key and, for an image taken from the host, its immutable export
+/// source.
 ///
-/// `cache_key` is the snapshot/image-cache key: the SHA256 manifest digest for
-/// `localhost/` images, or the image reference itself for remote images. `image_id`
-/// is the immutable image ID (`sha256:…`) used to export by content; it is `None` for
-/// remote images (which are pulled in the guest, not exported).
+/// `cache_key` is the snapshot/image-cache key: the SHA256 manifest digest for an image
+/// taken from the host's podman, or the image reference itself for one the guest pulls.
+/// `image_id` is the immutable image ID (`sha256:…`) used to export by content; it is
+/// `None` for an image the guest pulls.
 pub(super) struct ImageCacheRef {
     pub cache_key: String,
     pub image_id: Option<String>,
+    /// The name the exported archive records for the image.
+    pub archive_tag: String,
+}
+
+/// Runs podman as its child and passes a SIGTERM on to it, then exits as podman did. `$1` is
+/// podman and `$2` the image. The kernel sends the SIGTERM when fcvm dies (`PR_SET_PDEATHSIG`).
+/// podman cannot be given that signal itself, because entering its user namespace clears it.
+const PULL_UNDER_FCVM: &str = r#"p= stop=
+trap 'stop=1; [ -z "$p" ] || kill "$p"' TERM
+"$1" pull "$2" & p=$!
+[ -z "$stop" ] || kill "$p"
+wait "$p"; r=$?
+[ -z "$stop" ] || wait "$p"
+exit "$r""#;
+
+/// Have the host's podman pull `image` when it does not have it, which gives it the
+/// host's proxy settings, registry logins and short-name rules. An image the host has is
+/// used without asking the registry. `cancel` ends a pull with SIGTERM, and so does the end of
+/// fcvm, however it comes ([`PULL_UNDER_FCVM`]).
+pub(super) async fn pull_host_image(
+    podman: &str,
+    image: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let exists = tokio::process::Command::new(podman)
+        .args(["image", "exists", image])
+        .output()
+        .await
+        .context("running podman image exists (--pull host)")?;
+    match exists.status.code() {
+        Some(0) => return Ok(()),
+        Some(1) => {}
+        _ => bail!(
+            "the host's podman could not look for '{}' (--pull host): {}",
+            image,
+            String::from_utf8_lossy(&exists.stderr).trim()
+        ),
+    }
+
+    info!(image = %image, "Pulling the image with the host's podman");
+    let child = crate::utils::helper_command_signalled("/bin/sh", libc::SIGTERM)
+        .args(["-c", PULL_UNDER_FCVM, "sh", podman, image])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("running podman pull on the host (--pull host)")?;
+    let pid = child.id();
+    let finished = child.wait_with_output();
+    tokio::pin!(finished);
+    let output = tokio::select! {
+        output = &mut finished => output.context("waiting for the host's podman pull")?,
+        _ = cancel.cancelled() => {
+            if let Some(pid) = pid {
+                // Not reaped yet: `finished` is what reaps it.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            let _ = finished.await;
+            bail!("interrupted while the host pulled '{image}' (--pull host)");
+        }
+    };
+    if !output.status.success() {
+        bail!(
+            "the host's podman could not pull '{}' (--pull host): {}",
+            image,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// The name the exported archive of a pulled image records: the tag of the image that
+/// `image` names. A digest reference names none, and the guest finds no image in a store
+/// without a name, so it gets one of its own.
+fn pulled_archive_tag(image: &str, id: &str, tags: &[String]) -> String {
+    let latest = format!("{image}:latest");
+    tags.iter()
+        .find(|tag| {
+            [image, &latest]
+                .iter()
+                .any(|name| *tag == name || tag.ends_with(&format!("/{name}")))
+        })
+        .cloned()
+        .unwrap_or_else(|| format!("localhost/fcvm-pull:{}", id.get(..12).unwrap_or(id)))
 }
 
 /// Resolve an image's cache key and immutable export id in a SINGLE `podman image
@@ -131,25 +219,38 @@ pub(super) struct ImageCacheRef {
 /// manifest while the export id names the new image — caching the wrong content under
 /// the old key. One inspect makes them an atomic view of the same image.
 ///
-/// For remote images there is no local id and the reference is used as the key.
-pub(super) async fn get_image_cache_ref(image: &str) -> Result<ImageCacheRef> {
-    if !image.starts_with("localhost/") {
+/// `from_host` says the run takes its image from the host's podman. A registry image the
+/// host does not have is then pulled first; a `localhost/` image has nowhere to be pulled
+/// from. Otherwise there is no local id and the reference is used as the key.
+pub(super) async fn get_image_cache_ref(
+    podman: &str,
+    image: &str,
+    from_host: bool,
+) -> Result<ImageCacheRef> {
+    if !from_host {
         // Remote images: the reference is the key; no local id (pulled in the guest).
         return Ok(ImageCacheRef {
             cache_key: image.to_string(),
             image_id: None,
+            archive_tag: image.to_string(),
         });
     }
+    let pulled = !image.starts_with("localhost/");
+    if pulled {
+        // A shutdown of this process cancels the gate, so it ends the pull.
+        let stop = crate::commands::common::LifecycleReadyGate::new();
+        pull_host_image(podman, image, &stop.cancellation_token()).await?;
+    }
 
-    // `\t` never appears in a digest or an image id, so it is a safe field separator.
-    let output = tokio::process::Command::new("podman")
-        .args([
-            "image",
-            "inspect",
-            image,
-            "--format",
-            "{{.Digest}}\t{{.Id}}",
-        ])
+    // `\t` never appears in a digest, an image id or JSON text, so it is a safe field
+    // separator. The tags come from the same inspect as the digest and the id.
+    let format = if pulled {
+        "{{.Digest}}\t{{.Id}}\t{{json .RepoTags}}"
+    } else {
+        "{{.Digest}}\t{{.Id}}"
+    };
+    let output = tokio::process::Command::new(podman)
+        .args(["image", "inspect", image, "--format", format])
         .output()
         .await
         .context("running podman inspect")?;
@@ -160,7 +261,19 @@ pub(super) async fn get_image_cache_ref(image: &str) -> Result<ImageCacheRef> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_image_cache_ref(image, &stdout)
+    if !pulled {
+        return parse_image_cache_ref(image, &stdout);
+    }
+    let (fields, tags) = stdout
+        .trim_end()
+        .rsplit_once('\t')
+        .with_context(|| format!("unexpected `podman image inspect` output: {stdout:?}"))?;
+    let tags: Option<Vec<String>> = serde_json::from_str(tags)
+        .with_context(|| format!("parsing the tags of '{image}': {tags:?}"))?;
+    let mut found = parse_image_cache_ref(image, fields)?;
+    let id = found.image_id.as_deref().unwrap_or_default();
+    found.archive_tag = pulled_archive_tag(image, id, &tags.unwrap_or_default());
+    Ok(found)
 }
 
 /// Parse the `{{.Digest}}\t{{.Id}}` output of `podman image inspect` into an
@@ -196,6 +309,7 @@ pub(super) fn parse_image_cache_ref(image: &str, stdout: &str) -> Result<ImageCa
     Ok(ImageCacheRef {
         cache_key,
         image_id: Some(image_id),
+        archive_tag: image.to_string(),
     })
 }
 
@@ -421,6 +535,10 @@ async fn create_disk_from_dir_as(
         .args([
             "-q",
             "-F",
+            // The guest's page size, which a DAX mount needs, whatever the host's
+            // mke2fs.conf picks for a small filesystem.
+            "-b",
+            "4096",
             "-d",
             source_dir.to_str().unwrap(),
             output_path.to_str().unwrap(),
@@ -692,20 +810,54 @@ async fn build_storage_image_in(
         return Err(e).context("creating ext4 image from storage dir");
     }
 
-    // Atomic rename to final path
-    if let Err(e) = tokio::fs::rename(tmp_img, output_path).await {
-        // Clean up .tmp image file if rename fails
+    // Pad, then rename to the final path: the file has its final length from the
+    // moment anything can see it.
+    if let Err(e) = publish_storage_image(tmp_img, output_path).await {
+        // Clean up .tmp image file if publishing fails
         tokio::fs::remove_file(tmp_img).await.ok();
-        return Err(e).context("renaming storage image to final path");
+        return Err(e);
     }
 
     info!("Built storage image: {}", output_path.display());
     Ok(())
 }
 
+/// Give the finished storage image its name, with a length virtio-pmem can map: a
+/// multiple of 2 MiB ([`crate::storage::pmem::PMEM_ALIGNMENT`]). The added bytes are a
+/// hole after the end of the filesystem.
+async fn publish_storage_image(built: &Path, output: &Path) -> Result<()> {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(built)
+        .await
+        .with_context(|| format!("opening {} to pad it", built.display()))?;
+    let len = file.metadata().await?.len();
+    file.set_len(len.next_multiple_of(crate::storage::pmem::PMEM_ALIGNMENT))
+        .await
+        .with_context(|| format!("padding {}", built.display()))?;
+    tokio::fs::rename(built, output)
+        .await
+        .context("renaming storage image to final path")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_published_storage_image_is_a_multiple_of_2_mib() {
+        const TWO_MIB: u64 = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        for (len, padded) in [(TWO_MIB + 4096, 2 * TWO_MIB), (TWO_MIB, TWO_MIB)] {
+            let (built, output) = (dir.path().join("built"), dir.path().join("image"));
+            std::fs::write(&built, vec![7u8; len as usize]).unwrap();
+            publish_storage_image(&built, &output).await.unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            assert_eq!(bytes.len() as u64, padded, "from {len} bytes");
+            assert!(bytes[..len as usize].iter().all(|byte| *byte == 7));
+            assert!(bytes[len as usize..].iter().all(|byte| *byte == 0));
+        }
+    }
 
     #[test]
     fn empty_digest_falls_back_to_image_id() {
@@ -946,5 +1098,155 @@ mod tests {
             fc_mock.contains("cmd.env(\"XDG_RUNTIME_DIR\""),
             "fc-mock no longer gives podman a runtime directory of its own, so its graphroot needs a runroot"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_pull_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use tokio_util::sync::CancellationToken;
+
+    const ID: &str = "d465dffe275a416c4cf6fbd2dc0470791424c2b58d101f4b18df22d125314521";
+    const DIGEST: &str = "feed0000feed0000feed0000feed0000feed0000feed0000feed0000feed0000";
+
+    /// A stand-in for the host's podman. It logs each call. It has the image once a pull
+    /// succeeded, or from the start with `has`; `pull` is what its pull does.
+    struct FakePodman {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakePodman {
+        fn new(has: bool, tags: &str, pull: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().display().to_string();
+            if has {
+                std::fs::write(dir.path().join("has"), "").unwrap();
+            }
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> {root}/calls\ncase \"$1 $2\" in\n\
+                 'image exists') test -e {root}/has; exit ;;\n\
+                 'image inspect') test -e {root}/has || {{ echo 'no such image' >&2; exit 125; }}\n\
+                 printf 'sha256:{DIGEST}\\t{ID}\\t%s\\n' '{tags}'; exit ;;\n\
+                 esac\n{pull}\n"
+            );
+            let path = dir.path().join("podman");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("podman")
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn pulled(&self) -> bool {
+            self.calls().iter().any(|call| call.starts_with("pull "))
+        }
+
+        async fn resolve(&self, image: &str, from_host: bool) -> Result<ImageCacheRef> {
+            get_image_cache_ref(self.path().to_str().unwrap(), image, from_host).await
+        }
+    }
+
+    const TAGS: &str = r#"["docker.io/library/python:3.12-slim","docker.io/library/python:3"]"#;
+
+    #[tokio::test]
+    async fn a_guest_pulled_image_asks_the_host_nothing() {
+        let podman = FakePodman::new(false, "[]", "exit 1");
+        let found = podman.resolve("python:3.12-slim", false).await.unwrap();
+        assert_eq!(found.cache_key, "python:3.12-slim");
+        assert_eq!(found.image_id, None);
+        assert!(podman.calls().is_empty(), "{:?}", podman.calls());
+    }
+
+    /// The digest, not the name, keys a host-pulled image, and an image the host has is
+    /// not asked of the registry again.
+    #[tokio::test]
+    async fn an_image_the_host_has_is_not_pulled() {
+        let podman = FakePodman::new(true, TAGS, "exit 1");
+        let found = podman.resolve("python:3.12-slim", true).await.unwrap();
+        assert!(!podman.pulled(), "{:?}", podman.calls());
+        assert_eq!(found.cache_key, DIGEST);
+        assert_eq!(found.image_id.as_deref(), Some(ID));
+        assert_eq!(found.archive_tag, "docker.io/library/python:3.12-slim");
+    }
+
+    #[tokio::test]
+    async fn an_image_the_host_lacks_is_pulled_by_the_host() {
+        let podman = FakePodman::new(false, TAGS, "touch \"$(dirname \"$0\")\"/has");
+        let found = podman.resolve("python:3.12-slim", true).await.unwrap();
+        assert!(podman.pulled(), "{:?}", podman.calls());
+        assert!(
+            podman
+                .calls()
+                .contains(&"pull python:3.12-slim".to_string()),
+            "{:?}",
+            podman.calls()
+        );
+        assert_eq!(found.cache_key, DIGEST);
+    }
+
+    /// No tag of the image names a digest reference, so the archive gets one of its own:
+    /// a store without a name is one the guest finds no image in.
+    #[tokio::test]
+    async fn a_digest_reference_gets_a_name_of_its_own() {
+        let podman = FakePodman::new(true, "[]", "exit 1");
+        let image = format!("docker.io/library/python@sha256:{DIGEST}");
+        let found = podman.resolve(&image, true).await.unwrap();
+        assert_eq!(
+            found.archive_tag,
+            format!("localhost/fcvm-pull:{}", &ID[..12])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_host_pull_says_what_podman_said_and_that_the_host_pulled() {
+        let podman = FakePodman::new(false, "[]", "echo 'manifest unknown' >&2; exit 125");
+        let error = podman
+            .resolve("python:3.12-slim", true)
+            .await
+            .err()
+            .expect("the pull failed");
+        let error = format!("{error:#}");
+        assert!(error.contains("manifest unknown"), "{error}");
+        assert!(error.contains("the host's podman"), "{error}");
+        assert!(error.contains("python:3.12-slim"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_localhost_image_is_never_pulled() {
+        let podman = FakePodman::new(false, "[]", "exit 0");
+        let error = podman
+            .resolve("localhost/app:latest", true)
+            .await
+            .err()
+            .unwrap();
+        assert!(!podman.pulled(), "{:?}", podman.calls());
+        assert!(format!("{error:#}").contains("no such image"), "{error:#}");
+    }
+
+    /// A shutdown ends a pull that would not end by itself.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_host_pull() {
+        let podman = FakePodman::new(false, "[]", "exec sleep 100000");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let path = podman.path();
+        let pull = pull_host_image(path.to_str().unwrap(), "python:3.12-slim", &cancel);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(120), pull)
+            .await
+            .expect("the cancelled pull did not end")
+            .expect_err("a cancelled pull is a failure");
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
     }
 }
