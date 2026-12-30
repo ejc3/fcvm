@@ -15196,6 +15196,58 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
     }
 
+    /// A restore gives the guest zeros where config.json says the memory is free, so a memory file
+    /// that is still written after it has nothing recorded.
+    #[tokio::test]
+    async fn only_a_complete_memory_file_has_its_free_parts_recorded() {
+        let config: crate::storage::snapshot::SnapshotConfig = serde_json::from_str(
+            r#"{
+            "name": "nginx-snap",
+            "vm_id": "def456",
+            "generation_id": "fc9642dc-babd-4876-8c7f-48bccd9554e8",
+            "network_boundary_version": 1,
+            "container_start_version": 1,
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "memory_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/memory.bin",
+            "vmstate_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/vmstate.bin",
+            "disk_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/disk.raw",
+            "created_at": "2024-01-15T10:30:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "nginx:alpine",
+                "vcpu": 4,
+                "memory_mib": 1024,
+                "network_config": {
+                    "tap_device": "tap-def456",
+                    "guest_mac": "11:22:33:44:55:66",
+                    "guest_ip": "172.30.100.2",
+                    "host_ip": "172.30.100.1",
+                    "host_veth": "veth0-def456"
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let staging = tempfile::tempdir_in("/dev/shm").unwrap();
+        std::fs::write(staging.path().join("disk.raw"), b"disk").unwrap();
+        let memory = std::fs::File::create(staging.path().join("memory.bin")).unwrap();
+        memory.set_len(6 << 20).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&memory, b"guest", 2 << 20).unwrap();
+        for (complete, recorded) in [
+            (true, Some(vec![[0, 2 << 20], [4 << 20, 2 << 20]])),
+            (false, None),
+        ] {
+            stage_snapshot_files(staging.path(), &config, Vec::new(), false, complete)
+                .await
+                .unwrap();
+            let written: crate::storage::snapshot::SnapshotConfig =
+                serde_json::from_slice(&std::fs::read(staging.path().join("config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written.free_ranges, recorded, "complete: {complete}");
+        }
+    }
+
     /// The VM's own pages go over its parent's memory file only when nothing but the publication
     /// is left that can fail: a disk that could not be copied would otherwise cost both
     /// generations. `test_a_failed_disk_copy_leaves_the_parent_whole` (tests/test_consume_parent.rs)
@@ -15214,6 +15266,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "extra_files_while_paused(",
                 "read_extra_files(",
                 "stage_snapshot_files(",
+                // The pages come after config.json, so what is free is not recorded in it.
+                "in_place.is_none(),",
                 "write_in_place(",
                 "publish_snapshot_dir(",
             ],
