@@ -278,6 +278,69 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     Ok(())
 }
 
+/// With `--pull host` the server looks an image up in the host's podman once. A lookup by each
+/// sandbox made a burst of 100 creates ten times slower.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_asks_podman_for_a_known_image_once() -> Result<()> {
+    let bin = tempfile::tempdir()?;
+    let calls = bin.path().join("calls");
+    let path = std::env::var("PATH")?;
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("podman"))
+        .find(|podman| podman.is_file())
+        .context("no podman on PATH")?;
+    let shim = bin.path().join("podman");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real.display()
+        ),
+    )?;
+    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let path = format!("{}:{path}", bin.path().display());
+    let (mut serve, _pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
+        &["serve", "--port", "0", "--pull", "host"],
+        &[("PATH", &path)],
+    )
+    .await?;
+    let checked = async {
+        let port = wait_for_listen_port(&log, Duration::from_secs(120)).await?;
+        let base = format!("http://127.0.0.1:{port}");
+        let client = fcvm::tls_provider::client_builder().build()?;
+        // The first pulls the image if the host lacks it, which changes podman's index, so the
+        // second looks once more.
+        for _ in 0..2 {
+            let id = create(&client, &base).await?;
+            destroy(&client, &base, &id).await?;
+        }
+        let read = || std::fs::read_to_string(&calls).unwrap_or_default();
+        let before = read();
+        anyhow::ensure!(
+            before.contains("image inspect"),
+            "podman was not asked: {before}"
+        );
+        let id = create(&client, &base).await?;
+        let after = read();
+        let out = run_command(&client, &base, &id, "echo serve-ok").await?;
+        destroy(&client, &base, &id).await?;
+        anyhow::ensure!(out.trim() == "serve-ok", "{out}");
+        // Another test may change the same podman's index at any time, which costs one lookup
+        // by the server. A sandbox that looks for itself asks `image exists` too.
+        let asked: Vec<&str> = after[before.len()..].lines().collect();
+        anyhow::ensure!(
+            asked.len() <= 1 && !asked.iter().any(|call| call.starts_with("image exists")),
+            "a sandbox of a known image asked podman: {asked:?}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(serve.id().context("serve pid")?).await;
+    let _ = serve.wait().await;
+    checked
+}
+
 /// A create can name the command its container runs and the health check that says it is
 /// ready. The first sandbox starts the command; the next is restored with it already
 /// running.

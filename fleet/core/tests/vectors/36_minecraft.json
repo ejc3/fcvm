@@ -2381,6 +2381,16 @@
       "epoch_unix_ms": 0,
       "lights": [],
       "time_of_day": 0.735,
+      "time_of_day_keys": [
+        {
+          "t": 44.0,
+          "time_of_day": 0.735
+        },
+        {
+          "t": 61.0,
+          "time_of_day": 0.755
+        }
+      ],
       "weather": [
         {
           "cover": 0.5,

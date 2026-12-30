@@ -19,6 +19,9 @@
 #[path = "common/hang_guard.rs"]
 mod hang_guard;
 
+#[path = "common/source_walk.rs"]
+mod source_walk;
+
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -4264,34 +4267,20 @@ fn workflow_jobs_reach_apt_only_through_the_script() {
 
 /// The Containerfiles a test builds: the string literals in `tests/` that name one.
 fn containerfiles_tests_build() -> BTreeSet<String> {
-    fn walk(dir: &std::path::Path, found: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, found);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for (at, _) in text.match_indices("\"Containerfile.") {
-                let name: String = text[at + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-                    .collect();
-                // This function's own pattern names no file.
-                if name.len() > "Containerfile.".len() {
-                    found.insert(name);
-                }
+    let mut found = BTreeSet::new();
+    for path in source_walk::rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")) {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (at, _) in text.match_indices("\"Containerfile.") {
+            let name: String = text[at + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                .collect();
+            // This function's own pattern names no file.
+            if name.len() > "Containerfile.".len() {
+                found.insert(name);
             }
         }
     }
-    let mut found = BTreeSet::new();
-    walk(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
-        &mut found,
-    );
     found
 }
 
@@ -4711,33 +4700,22 @@ fn planned_jobs(outputs: &BTreeMap<String, String>) -> BTreeSet<String> {
     jobs
 }
 
-/// A pull request runs every arm64 job but only ONE x64 job.
+/// Of two jobs whose failures come together a pull request runs one.
 ///
-/// Four x64 metal instances per PR push were most of the x86 CI bill, and three of those
-/// jobs run paths the arm64 jobs already cover. Host-Root-x64-SnapshotEnabled is the one
-/// kept: it takes the privileged suite through a snapshot miss and a restore, which is
-/// where the x86-specific KVM and vCPU state code lives.
+/// Host-Root-x64-SnapshotEnabled is the x64 job kept: it takes the privileged suite through
+/// a snapshot miss and a restore, which is where the x86-specific KVM and vCPU state code
+/// lives. Host-Root-arm64-SnapshotDisabled runs on main: what it alone found in the two
+/// months to 2026-12-29 is in docs/ci-pool.md, "Lanes that fail together".
 #[test]
-fn a_pull_request_runs_every_arm64_job_and_one_x64_job() {
-    let jobs = planned_jobs(&run_matrix_plan("pull_request"));
-    let x64: BTreeSet<String> = jobs.iter().filter(|j| j.contains("x64")).cloned().collect();
+fn a_pull_request_runs_one_job_of_each_pair_that_fails_together() {
     assert_eq!(
-        x64,
-        job_set(&["Host-Root-x64-SnapshotEnabled"]),
-        "a pull request must run exactly one x64 job"
-    );
-    let arm64: BTreeSet<String> = jobs
-        .iter()
-        .filter(|j| j.contains("arm64"))
-        .cloned()
-        .collect();
-    let every_arm64: BTreeSet<String> = job_set(&SELF_HOSTED_JOBS)
-        .into_iter()
-        .filter(|j| j.contains("arm64"))
-        .collect();
-    assert_eq!(
-        arm64, every_arm64,
-        "a pull request must still run every arm64 job"
+        planned_jobs(&run_matrix_plan("pull_request")),
+        job_set(&[
+            "Host-arm64",
+            "Host-Root-arm64-SnapshotEnabled",
+            "Host-Root-x64-SnapshotEnabled",
+            "Container-arm64",
+        ])
     );
 }
 
@@ -4788,11 +4766,17 @@ fn a_pull_request_that_touches_confinement_also_runs_host_x64() {
     }
 }
 
-/// Nothing is assumed without evidence: a push whose evidence cannot be read, a manual
-/// dispatch that names no lane and the Build Kernels trigger all run everything.
+/// Nothing is assumed without evidence: a push whose evidence cannot be read runs every
+/// job main takes, the one with snapshots off included. A manual dispatch that names no
+/// lane and the Build Kernels trigger run everything.
 #[test]
-fn a_push_without_evidence_and_every_other_event_get_the_full_matrix() {
-    for event in ["push", "workflow_dispatch", "workflow_run"] {
+fn a_push_without_evidence_runs_every_main_job_and_other_events_the_full_matrix() {
+    let mut main = job_set(&SELF_HOSTED_JOBS);
+    for fails_with_another in ["Host-Root-x64-SnapshotDisabled", "Container-x64"] {
+        assert!(main.remove(fails_with_another));
+    }
+    assert_eq!(planned_jobs(&run_matrix_plan("push")), main);
+    for event in ["workflow_dispatch", "workflow_run"] {
         assert_eq!(
             planned_jobs(&run_matrix_plan(event)),
             job_set(&SELF_HOSTED_JOBS),
@@ -7616,4 +7600,114 @@ mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The source of the test binary `name`: its file, and the modules it declares other than the
+/// helpers every binary shares.
+fn test_binary_source(tests: &Path, name: &str) -> String {
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    let mut source = read(&tests.join(format!("{name}.rs"))).expect("read a test binary's source");
+    let modules: Vec<String> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(';'))
+        .filter(|module| !["common", "fleet_support"].contains(module))
+        .map(str::to_string)
+        .collect();
+    for module in modules {
+        let places = [
+            tests.join(name).join(format!("{module}.rs")),
+            tests.join(format!("{module}.rs")),
+            tests.join(&module).join("mod.rs"),
+        ];
+        source.extend(places.iter().find_map(|path| read(path)));
+    }
+    source
+}
+
+/// Whether a test binary with this source starts VMs: it uses the shared helpers that spawn
+/// fcvm, calls the library's `start_vm`, or finds the fcvm binary and passes it a command
+/// that runs one.
+fn starts_vms(source: &str) -> bool {
+    let compact: String = source.split_whitespace().collect();
+    let helpers = source.contains("spawn_fcvm") || source.contains("VmFixture");
+    let library = compact.contains("start_vm(");
+    let finds = source.contains("find_fcvm_binary") || source.contains("CARGO_BIN_EXE_fcvm");
+    let runs = [r#""podman","run""#, r#""snapshot","run""#, r#""serve","#];
+    helpers || library || (finds && runs.iter().any(|command| compact.contains(command)))
+}
+
+/// `.config/nextest.toml` puts a test in a VM test group by its name, and a VM test with
+/// another name got neither the group's cap nor its timeout (#3151). So every binary that
+/// starts VMs is also named by `binary()` in the filter of an override that has a group.
+#[test]
+fn every_binary_that_starts_vms_is_in_a_vm_test_group() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join(".config/nextest.toml"))
+        .expect("read .config/nextest.toml");
+    let config: toml::Table = text.parse().expect("parse .config/nextest.toml");
+    let grouped: Vec<String> = config["profile"]["default"]["overrides"]
+        .as_array()
+        .expect("the default profile's overrides")
+        .iter()
+        .filter(|entry| entry.get("test-group").is_some())
+        .map(|entry| {
+            let filter = entry["filter"].as_str().expect("a filter");
+            filter.split_whitespace().collect()
+        })
+        .collect();
+    let in_a_group = |name: &str| {
+        let term = format!("binary({name})");
+        grouped.iter().any(|filter: &String| {
+            filter
+                .match_indices(&term)
+                .any(|(at, _)| !filter[..at].ends_with('!'))
+        })
+    };
+
+    // These match what `starts_vms` looks for and start no VM.
+    const STARTS_NONE: [&str; 3] = [
+        // Holds the strings looked for.
+        "test_ci_workflow_coverage",
+        // Runs fcvm only to see it refuse its arguments or print help.
+        "test_cli_parsing",
+        // Gives the helper that captures a child's output children that are not fcvm.
+        "test_log_capture",
+    ];
+    // These start VMs through code that does not show it.
+    const STARTS_UNSEEN: [&str; 2] = ["test_image_bake", "test_race_gym"];
+
+    let tests = root.join("tests");
+    let mut binaries = BTreeSet::new();
+    for entry in std::fs::read_dir(&tests).expect("list tests/") {
+        let path = entry.expect("an entry of tests/").path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            let name = path.file_stem().unwrap().to_str().expect("a UTF-8 name");
+            binaries.insert(name.to_string());
+        }
+    }
+    for name in STARTS_NONE.iter().chain(&STARTS_UNSEEN) {
+        assert!(
+            binaries.contains(*name),
+            "tests/{name}.rs is gone: take it off the list"
+        );
+    }
+    for name in STARTS_NONE {
+        assert!(
+            starts_vms(&test_binary_source(&tests, name)),
+            "{name} no longer looks like a binary that starts VMs: take it off STARTS_NONE"
+        );
+    }
+    let missing: Vec<&String> = binaries
+        .iter()
+        .filter(|name| !STARTS_NONE.contains(&name.as_str()))
+        .filter(|name| {
+            STARTS_UNSEEN.contains(&name.as_str()) || starts_vms(&test_binary_source(&tests, name))
+        })
+        .filter(|name| !in_a_group(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these test binaries start VMs and no override with a test-group names them: {missing:?}. \
+         Add `binary(<name>)` to the snapshot-tests or vm-tests filter in .config/nextest.toml"
+    );
 }

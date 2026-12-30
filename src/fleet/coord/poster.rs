@@ -4,7 +4,8 @@
 //! Once per camera stop, after the picture has had [`CONVERGE_SECS`] to settle, the
 //! coordinator subscribes to every region's aggregator (each fcvm host's band and the EC2
 //! half), or, for a region with no aggregator, to each of its placed tiles' renderers
-//! ([`tile_source`]); the deployed fleets stream direct and run no aggregator. It decodes
+//! ([`tile_source`]); the deployed fleets stream direct and run neither. While the broadcast
+//! runs, its aggregator's stream of the whole image is the one source ([`run`]). It decodes
 //! the first frame at or after that scene time, places each part at its spot in the whole
 //! image and encodes one JPEG. Every stream draws the same frame times, so the parts are one
 //! frame; the camera moves slowly at a stop, so a part that skipped that frame and gave the
@@ -449,13 +450,19 @@ fn same_wall(before: &Plan, after: &Plan) -> bool {
         && after.layout_generation == before.layout_generation
 }
 
-/// Take one poster per stop, for as long as the coordinator runs.
+/// Take one poster per stop, for as long as the coordinator runs. `broadcast` is the broadcast
+/// aggregator's stream, when it draws the image at the poster's size: while it runs, a capture
+/// reads the whole image from it with one decoder. A decoder for every tile takes the CPUs its
+/// encoder needs, and viewers saw the broadcast stop for half a second at each stop (#3155).
+/// After a capture that failed on it, the next one reads the plan's sources.
 pub async fn run(
     handle: Handle,
     poster: Arc<Poster>,
     codec: Arc<dyn Codec>,
     encoder: StillEncoder,
+    broadcast: Option<String>,
 ) {
+    let mut broadcast_failed = false;
     let mut done: Option<(u64, u64)> = None;
     let mut skips = Skips::default();
     let mut every = tokio::time::interval(Duration::from_millis(250));
@@ -501,17 +508,22 @@ pub async fn run(
             continue;
         };
         skips.clear();
+        let whole = broadcast
+            .as_ref()
+            .filter(|_| !broadcast_failed && handle.broadcast_layout.borrow().is_some());
+        let sources = whole.map_or(&plan.sources[..], std::slice::from_ref);
         let budget = Duration::from_secs_f64((plan.hold_until_t - now_t).max(0.0) + 0.5);
         let started = now_ms();
         let r = tokio::time::timeout(budget, async {
             let admit = plan.admit.as_deref();
             // Half the time to `at`: the second read of a source joins before it too.
             let header_within = Duration::from_secs_f64((at - now_t).max(0.0) / 2.0);
-            let pic = compose(&plan.sources, admit, codec.as_ref(), at, header_within).await?;
+            let pic = compose(sources, admit, codec.as_ref(), at, header_within).await?;
             let (content_type, bytes) = encoder.encode(&pic).await?;
             anyhow::Ok((pic, content_type, bytes))
         })
         .await;
+        broadcast_failed = whole.is_some() && !matches!(r, Ok(Ok(_)));
         // A tile lent during the capture drew its visitor's private camera into what was read,
         // and parts read across a re-tile can overlap.
         let unchanged = match handle.poster_plan().await {
@@ -532,6 +544,7 @@ pub async fn run(
                     height = pic.height,
                     bytes = bytes.len(),
                     ms = now_ms() - started,
+                    sources = sources.len(),
                     "poster taken"
                 );
                 poster.set(Still {

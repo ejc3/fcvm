@@ -1230,31 +1230,33 @@ class Evidence(unittest.TestCase):
 
 
 class Plan(unittest.TestCase):
-    ALL = set(ci_pool.LANES)
+    ALL, MAIN = set(ci_pool.LANES), set(ci_pool.MAIN_LANES)
 
     def evidence(self, jobs, tree=T1, compare=CLEAN, event='pull_request'):
         return [({'sha': HEAD, 'tree': tree}, [a_run(7, jobs, event)], compare)]
 
-    def test_a_pull_request_takes_every_arm64_lane_and_one_x64_lane(self):
+    def test_a_pull_request_takes_one_lane_of_each_pair_that_fails_together(self):
         lanes, _ = ci_pool.plan_lanes('pull_request')
-        self.assertEqual(set(lanes), {l for l in ci_pool.LANES if 'arm64' in l} | {'Host-Root-x64-SnapshotEnabled'})
+        self.assertEqual(set(lanes), {'Host-arm64', 'Host-Root-arm64-SnapshotEnabled', 'Host-Root-x64-SnapshotEnabled', 'Container-arm64'})
         confined, _ = ci_pool.plan_lanes('pull_request', confine=True)
         self.assertEqual(set(confined), set(lanes) | {'Host-x64'})
 
     def test_main_runs_what_its_pull_request_left_out(self):
         pr, _ = ci_pool.plan_lanes('pull_request')
         main, _ = ci_pool.plan_lanes('push', T1, self.evidence(passed(pr) + passed(['Lint', 'Summary'])))
-        self.assertEqual(set(main), self.ALL - set(pr))
-        self.assertEqual(set(main) | set(pr), self.ALL, 'the two runs together are not the full matrix')
+        self.assertEqual(set(main), self.MAIN - set(pr))
+        self.assertEqual(set(main) | set(pr), self.MAIN, 'the two runs together are not what main takes')
+        self.assertEqual(self.ALL - self.MAIN, {'Host-Root-x64-SnapshotDisabled', 'Container-x64'})
+        self.assertIn('Host-Root-arm64-SnapshotDisabled', main, 'the suite with snapshots off runs nowhere')
 
     def test_a_push_takes_every_lane_without_proof_for_exactly_its_tree(self):
-        self.assertEqual(set(ci_pool.plan_lanes('push', T1)[0]), self.ALL)
-        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(passed(ci_pool.LANES), tree=T2))[0]), self.ALL)
+        self.assertEqual(set(ci_pool.plan_lanes('push', T1)[0]), self.MAIN)
+        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(passed(ci_pool.LANES), tree=T2))[0]), self.MAIN)
         self.assertEqual(ci_pool.plan_lanes('push', T1, self.evidence(passed(ci_pool.LANES)))[0], ())
         self.assertEqual(ci_pool.plan_lanes('push', T1, self.evidence(SCOPE_SKIPPED))[0], ())
-        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(DEFERRED))[0]), self.ALL)
+        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(DEFERRED))[0]), self.MAIN)
         edited = {'status': 'ahead', 'files': ['.github/workflows/ci.yml']}
-        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(passed(ci_pool.LANES), compare=edited))[0]), self.ALL)
+        self.assertEqual(set(ci_pool.plan_lanes('push', T1, self.evidence(passed(ci_pool.LANES), compare=edited))[0]), self.MAIN)
 
     def test_a_push_runs_again_a_lane_that_passed_only_on_a_rerun(self):
         jobs = passed(l for l in ci_pool.LANES if l != 'Host-arm64') + [lane('Host-arm64', 'failure', 1), lane('Host-arm64', 'success', 2)]
@@ -1264,7 +1266,7 @@ class Plan(unittest.TestCase):
         evidence = [({'sha': HEAD, 'tree': T1}, [a_run(7, passed(['Host-arm64'])),
                                                   a_run(8, passed(['Host-x64']) + [lane('Container-arm64', 'failure')], 'workflow_dispatch')], CLEAN),
                     ({'sha': 'd' * 40, 'tree': T2}, [a_run(9, passed(['Container-x64']))], CLEAN)]
-        self.assertEqual(self.ALL - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-arm64', 'Host-x64'})
+        self.assertEqual(self.MAIN - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-arm64', 'Host-x64'})
 
     def test_a_lane_that_failed_in_one_run_on_the_commit_and_passed_in_another_is_not_proven(self):
         # A dispatch, or closing and reopening the pull request, gives the same commit a
@@ -1273,7 +1275,7 @@ class Plan(unittest.TestCase):
                               ('pull_request', 'pull_request')):
             evidence = [({'sha': HEAD, 'tree': T1}, [a_run(7, [lane('Host-arm64', 'failure')] + passed(['Host-x64']), first),
                                                       a_run(8, passed(['Host-arm64']), second)], CLEAN)]
-            self.assertEqual(self.ALL - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, (first, second))
+            self.assertEqual(self.MAIN - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, (first, second))
         both = ci_pool.proof_from({'sha': HEAD, 'tree': T1}, evidence[0][1], T1, CLEAN, accept_rerun=True)[0]
         self.assertEqual(set(both), {'Host-arm64', 'Host-x64'})
 
@@ -1283,7 +1285,7 @@ class Plan(unittest.TestCase):
         for second in ('cancelled', None, 'skipped'):
             rerun = a_run(7, [lane('Host-arm64', 'failure', 1), lane('Host-arm64', second, 2)] + passed(['Host-x64']))
             evidence = [({'sha': HEAD, 'tree': T1}, [rerun, a_run(8, passed(['Host-arm64']), 'workflow_dispatch')], CLEAN)]
-            self.assertEqual(self.ALL - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, second)
+            self.assertEqual(self.MAIN - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, second)
         merge = ci_pool.merge_lane_states
         self.assertEqual(merge([{'Host-arm64': 'cancelled'}, {'Host-arm64': 'pass'}], {'Host-arm64'}), {'Host-arm64': 'pass-on-rerun'})
         self.assertEqual(merge([{'Host-arm64': 'open'}], {'Host-arm64'}), {'Host-arm64': 'open'})
@@ -1298,7 +1300,7 @@ class Plan(unittest.TestCase):
             skipped = a_run(8, SCOPE_SKIPPED, tested=tested)
             failed = a_run(6, [lane('Host-x64', 'failure')], tested=tested)
             evidence = [({'sha': HEAD, 'tree': T1}, [failed, other, skipped, a_run(9, passed(['Host-x64']), 'workflow_dispatch')], CLEAN)]
-            self.assertEqual(self.ALL - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, tested)
+            self.assertEqual(self.MAIN - set(ci_pool.plan_lanes('push', T1, evidence)[0]), {'Host-x64'}, tested)
 
     def test_evidence_is_never_applied_to_another_event(self):
         for event in ('workflow_dispatch', 'workflow_run', 'schedule', 'merge_group', ''):
@@ -1312,7 +1314,7 @@ class Plan(unittest.TestCase):
             ci_pool.plan_lanes('workflow_dispatch', lanes_input='Container-x86')
         # The input belongs to a dispatch: on any other event it selects nothing.
         self.assertEqual(len(ci_pool.plan_lanes('pull_request', lanes_input='Host-x64')[0]), len(ci_pool.PR_LANES))
-        self.assertEqual(set(ci_pool.plan_lanes('push', T1, lanes_input='Host-x64')[0]), self.ALL)
+        self.assertEqual(set(ci_pool.plan_lanes('push', T1, lanes_input='Host-x64')[0]), self.MAIN)
         self.assertEqual(set(ci_pool.plan_lanes('workflow_run', lanes_input='Host-x64')[0]), self.ALL)
 
     def test_the_matrix_has_a_flag_for_every_list(self):
@@ -1373,12 +1375,12 @@ class PlanCommand(Sandbox):
             self.assertEqual(outputs['skip'], str(not planned).lower())
         return code, text, planned, calls
 
-    ALL = set(ci_pool.LANES)
+    ALL, MAIN = set(ci_pool.LANES), set(ci_pool.MAIN_LANES)
 
     def test_main_runs_only_what_the_merged_head_did_not_prove(self):
         code, text, planned, _ = self.plan(self.answers([('pull_request', passed(ci_pool.PR_LANES))]))
         self.assertEqual(code, 0, text)
-        self.assertEqual(planned, self.ALL - set(ci_pool.PR_LANES))
+        self.assertEqual(planned, self.MAIN - set(ci_pool.PR_LANES))
 
     def test_lanes_proven_by_a_dispatch_on_the_merged_head_count_too(self):
         rest = [l for l in ci_pool.LANES if l not in ci_pool.PR_LANES]
@@ -1392,48 +1394,48 @@ class PlanCommand(Sandbox):
     def test_a_forks_pull_request_is_not_evidence(self):
         fixture = self.answers([('pull_request', passed(ci_pool.LANES))], parents=(BEFORE,), pulls=[(HEAD, 'someone/fork')])
         code, text, planned, calls = self.plan(fixture)
-        self.assertEqual(planned, self.ALL)
+        self.assertEqual(planned, self.MAIN)
         self.assertFalse([c for c in calls if 'head_sha=' in c['path']], 'the fork head was looked up')
 
     def test_a_head_with_another_tree_proves_nothing_and_is_not_looked_at_further(self):
         # The pull request was behind main when it merged: its runs tested another tree.
         code, text, planned, calls = self.plan(self.answers([('pull_request', passed(ci_pool.LANES))], head_tree=T2))
-        self.assertEqual(planned, self.ALL)
+        self.assertEqual(planned, self.MAIN)
         self.assertFalse([c for c in calls if 'head_sha=' in c['path'] or '/compare/' in c['path']])
 
     def test_a_run_from_a_tree_with_an_edited_workflow_proves_nothing(self):
         edited = {'status': 'ahead', 'files': ['src/lib.rs', '.github/workflows/ci.yml']}
         code, text, planned, _ = self.plan(self.answers([('pull_request', passed(ci_pool.LANES))], compare=edited))
-        self.assertEqual(planned, self.ALL)
+        self.assertEqual(planned, self.MAIN)
         self.assertIn('the landing changes what defines the lanes: .github/workflows/ci.yml', text)
 
     def test_the_planner_reads_the_committed_list_and_falls_back_to_everything_without_it(self):
         other = {'status': 'ahead', 'files': ['src/lib.rs', '.github/workflows/fleet-web-deploy.yml', 'scripts/docs-helper.sh']}
         fixture = self.answers([('pull_request', passed(ci_pool.LANES))], compare=other)
         code, text, planned, _ = self.plan(fixture)
-        self.assertEqual(planned, self.ALL, 'with no list every script and workflow must count')
+        self.assertEqual(planned, self.MAIN, 'with no list every script and workflow must count')
         self.assertIn('cannot be read', text)
         (self.clone / 'scripts/ci-pool').mkdir(parents=True)
         (self.clone / 'scripts/ci-pool/lane-defining.txt').write_text('# derived\nscripts/root-test-runner.sh\n')
         self.assertEqual(self.plan(fixture)[2], set())
         listed = {'status': 'ahead', 'files': ['src/lib.rs', 'scripts/root-test-runner.sh']}
-        self.assertEqual(self.plan(self.answers([('pull_request', passed(ci_pool.LANES))], compare=listed))[2], self.ALL)
+        self.assertEqual(self.plan(self.answers([('pull_request', passed(ci_pool.LANES))], compare=listed))[2], self.MAIN)
         (self.clone / 'scripts/ci-pool/lane-defining.txt').write_text('# nothing\n')
-        self.assertEqual(self.plan(fixture)[2], self.ALL, 'an empty list was taken as nothing being lane-defining')
+        self.assertEqual(self.plan(fixture)[2], self.MAIN, 'an empty list was taken as nothing being lane-defining')
 
     def test_a_job_named_like_a_lane_in_a_run_of_another_workflow_proves_nothing(self):
         for path in ('.github/workflows/other.yml', '.github/workflows/ci.yml.bak', 'ci.yml', '.github/workflows/fork/ci.yml',
                      'dynamic/.github/workflows/ci.yml'):
             fixture = self.answers([('pull_request', passed(ci_pool.LANES))], path=path)
-            self.assertEqual(self.plan(fixture)[2], self.ALL, path)
+            self.assertEqual(self.plan(fixture)[2], self.MAIN, path)
 
     def test_a_renamed_lane_defining_file_is_seen_under_its_old_name(self):
         fixture = self.answers([('pull_request', passed(ci_pool.LANES))])
         fixture[f'repos/{REPO}/compare/{BEFORE}...{HEAD}']['files'] = [{'filename': 'tools/x.sh', 'previous_filename': 'scripts/x.sh'}]
-        self.assertEqual(self.plan(fixture)[2], self.ALL)
+        self.assertEqual(self.plan(fixture)[2], self.MAIN)
 
     def test_a_deferred_run_on_the_merged_head_proves_nothing(self):
-        self.assertEqual(self.plan(self.answers([('pull_request', DEFERRED)]))[2], self.ALL)
+        self.assertEqual(self.plan(self.answers([('pull_request', DEFERRED)]))[2], self.MAIN)
         self.assertEqual(self.plan(self.answers([('pull_request', SCOPE_SKIPPED)]))[2], set())
 
     def test_every_failed_lookup_runs_the_lanes(self):
@@ -1445,11 +1447,11 @@ class PlanCommand(Sandbox):
             broken = dict(good)
             broken[path] = 'FAIL'
             code, text, planned, _ = self.plan(broken)
-            self.assertEqual((code, planned), (0, self.ALL), f'{path} failed and lanes were skipped: {text}')
+            self.assertEqual((code, planned), (0, self.MAIN), f'{path} failed and lanes were skipped: {text}')
         squashed = self.answers([('pull_request', passed(ci_pool.LANES))], parents=(BEFORE,), pulls=[(HEAD, REPO)])
         self.assertEqual(self.plan(squashed)[2], set())
         squashed[f'repos/{REPO}/commits/{LANDED}/pulls?per_page=100'] = 'FAIL'
-        self.assertEqual(self.plan(squashed)[2], self.ALL)
+        self.assertEqual(self.plan(squashed)[2], self.MAIN)
 
     def test_changes_are_judged_against_main_before_the_push_not_the_tips_first_parent(self):
         # A fast-forward of two commits: the first changes the Makefile, the second is the
@@ -1459,7 +1461,7 @@ class PlanCommand(Sandbox):
                                compare={'status': 'ahead', 'files': ['Makefile', 'src/lib.rs']})
         fixture[f'repos/{REPO}/compare/{BEFORE}...{HEAD}'] = {'status': 'ahead', 'files': [{'filename': 'src/lib.rs'}]}
         code, text, planned, calls = self.plan(fixture, BEFORE=older)
-        self.assertEqual(planned, self.ALL, text)
+        self.assertEqual(planned, self.MAIN, text)
         self.assertIn('the landing changes what defines the lanes: Makefile', text)
         self.assertNotIn(f'repos/{REPO}/compare/{BEFORE}...{HEAD}', [c['path'] for c in calls])
 
@@ -1468,7 +1470,7 @@ class PlanCommand(Sandbox):
             # Even if the comparison with such a name were answered.
             good = self.answers([('pull_request', passed(ci_pool.LANES))], before=before)
             code, text, planned, _ = self.plan(good, BEFORE=before)
-            self.assertEqual(planned, self.ALL, before)
+            self.assertEqual(planned, self.MAIN, before)
             self.assertIn('does not say what the default branch was before it', text)
 
     def test_a_run_counts_only_when_its_planning_job_recorded_the_landed_tree(self):
@@ -1479,17 +1481,17 @@ class PlanCommand(Sandbox):
         self.assertEqual(self.plan(self.answers(jobs))[2], set())
         for tested in (T2, None, 'not a tree'):
             code, text, planned, _ = self.plan(self.answers(jobs, tested=tested))
-            self.assertEqual(planned, self.ALL, tested)
+            self.assertEqual(planned, self.MAIN, tested)
             self.assertIn('counts for nothing', text)
         # Only a notice with this title on the planning job is the record.
         for change in ({'title': 'another title'}, {'annotation_level': 'warning'}):
             fixture = self.answers(jobs)
             fixture[f'repos/{REPO}/check-runs/9000/annotations?per_page=100'][0].update(change)
-            self.assertEqual(self.plan(fixture)[2], self.ALL, change)
+            self.assertEqual(self.plan(fixture)[2], self.MAIN, change)
         printed_by_a_lane = self.answers(jobs, tested=None)
         printed_by_a_lane[f'repos/{REPO}/check-runs/1000/annotations?per_page=100'] = [
             {'annotation_level': 'notice', 'title': 'ci-pool tested tree', 'message': T1}]
-        self.assertEqual(self.plan(printed_by_a_lane)[2], self.ALL)
+        self.assertEqual(self.plan(printed_by_a_lane)[2], self.MAIN)
         # Two records that disagree are no record, whichever is read first.
         class Answers:
             repo = REPO
@@ -1505,7 +1507,7 @@ class PlanCommand(Sandbox):
             self.assertIsNone(ci_pool.tested_tree_of(Answers(messages), planner), messages)
         unreadable = self.answers(jobs)
         unreadable[f'repos/{REPO}/check-runs/9000/annotations?per_page=100'] = 'FAIL'
-        self.assertEqual(self.plan(unreadable)[2], self.ALL)
+        self.assertEqual(self.plan(unreadable)[2], self.MAIN)
 
     def test_every_run_of_the_planner_records_the_tree_it_is_run_on(self):
         tree = subprocess.run(['git', 'rev-parse', 'HEAD^{tree}'], cwd=self.clone, capture_output=True, text=True).stdout.strip()
@@ -1527,7 +1529,7 @@ class PlanCommand(Sandbox):
 
     def test_old_evidence_is_not_used(self):
         fixture = self.answers([('pull_request', passed(ci_pool.LANES))], created='2020-01-01T00:00:00Z')
-        self.assertEqual(self.plan(fixture)[2], self.ALL)
+        self.assertEqual(self.plan(fixture)[2], self.MAIN)
 
     def test_no_other_event_asks_for_evidence(self):
         for event in ('workflow_dispatch', 'workflow_run'):
@@ -2710,7 +2712,7 @@ class Marks(unittest.TestCase):
         got = self.marks()
         self.assertEqual([(sha, state) for sha, state, _ in got],
                          [(self.HEAD, 'success'), ('b' * 40, 'success'), ('a' * 40, 'success')])
-        self.assertIn('5 lanes passed: run 77 on ccccccccc', got[0][2])
+        self.assertIn('4 lanes passed: run 77 on ccccccccc', got[0][2])
         self.assertIn('#13 run 77', got[1][2])
 
     def test_a_lane_that_passed_only_on_a_rerun_is_named(self):
@@ -2724,14 +2726,14 @@ class Marks(unittest.TestCase):
         lanes = dict({lane_name: 'pass' for lane_name in ci_pool.PR_LANES}, **{'Host-arm64': 'fail'})
         got = self.marks(summary='failure', lanes=lanes, failed=['Host-arm64', 'Summary'])
         self.assertEqual([(sha, state) for sha, state, _ in got], [(self.HEAD, 'failure')])
-        self.assertIn('failed: Host-arm64; 4 of 5 lanes passed', got[0][2])
+        self.assertIn('failed: Host-arm64; 3 of 4 lanes passed', got[0][2])
 
     def test_a_run_that_failed_outside_the_lanes_says_which_job_and_that_the_lanes_passed(self):
         # 2026-11-25: every lane passed and Fleet Web failed. The head is not green, and the
         # status says what is and is not.
         got = self.marks(summary='failure', failed=['Fleet Web', 'Summary'])
         self.assertEqual([(sha, state) for sha, state, _ in got], [(self.HEAD, 'failure')])
-        self.assertIn('failed: Fleet Web; 5 of 5 lanes passed', got[0][2])
+        self.assertIn('failed: Fleet Web; 4 of 4 lanes passed', got[0][2])
 
     def test_a_cancelled_or_skipped_summary_states_nothing(self):
         for summary in ('cancelled', 'skipped', ''):
@@ -2965,8 +2967,9 @@ class Lanes(unittest.TestCase):
             self.assertIn(f'matrix: ${{{{ fromJSON(needs.skip-check.outputs.{output}) }}}}', block)
             self.assertIn(f"needs.skip-check.outputs.{output}_run == 'true'", block)
 
-    def test_a_pull_requests_lanes_are_every_arm64_lane_and_one_x64_lane(self):
-        self.assertEqual(set(ci_pool.PR_LANES), {lane for lane in ci_pool.LANES if 'arm64' in lane} | {'Host-Root-x64-SnapshotEnabled'})
+    def test_every_lane_a_pull_request_takes_is_one_main_takes(self):
+        self.assertLess(set(ci_pool.PR_LANES), set(ci_pool.MAIN_LANES))
+        self.assertLess(set(ci_pool.MAIN_LANES), set(ci_pool.LANES))
 
 
 def defined_tests():

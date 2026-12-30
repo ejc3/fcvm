@@ -2,7 +2,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "computesdk": "file:../../computesdk/packages/computesdk",
-    "tsx": "^4"
+    "computesdk": "4.2.2",
+    "tsx": "4.21.0"
   }
 }

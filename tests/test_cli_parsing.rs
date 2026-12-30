@@ -690,3 +690,117 @@ fn serve_warns_at_each_start_that_its_states_are_on_the_store() {
         "{warning}"
     );
 }
+
+/// What `run` says to a command line, in a directory whose config file does not parse if `config`
+/// is given.
+fn said_by_fcvm(args: &[&str], config: Option<&str>) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    command
+        .args(args)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("RUST_LOG");
+    if let Some(config) = config {
+        let dir = home.path().join("fcvm");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("rootfs-config.toml"), config).unwrap();
+        command.env("FCVM_CONFIG_DIR", home.path());
+    }
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "{args:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout)
+}
+
+/// What `--from` says when the tag is taken by a snapshot directory in `state`.
+fn said_of_a_taken_tag(state: &str) -> String {
+    let snapshots = tempfile::tempdir().unwrap();
+    let dir = snapshots.path().join("example");
+    std::fs::create_dir(&dir).unwrap();
+    let generation = "6f2c1a52-6d0f-4f43-9d8e-2f1d5b0f9c11";
+    let kind = if state == "disk-only" {
+        "DiskOnly"
+    } else {
+        "Full"
+    };
+    let config = serde_json::json!({ "generation_id": generation, "kind": kind });
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    if state == "installed" {
+        std::fs::write(dir.join("memory.bin"), "").unwrap();
+    }
+    if state == "held" {
+        std::fs::write(snapshots.path().join(format!("{generation}.hold")), "").unwrap();
+    }
+    let taken = fcvm::commands::snapshot_import::TagTaken {
+        tag: "example".to_string(),
+        dir,
+    };
+    format!(
+        "{:#}",
+        fcvm::commands::snapshot_remote::explain_taken(taken.into())
+    )
+}
+
+/// The cases of #3162, one row each: what was said, what it must hold and what it must not.
+#[test]
+fn errors_cut_url_queries_and_a_taken_tag_says_what_to_do() {
+    let url = "http://store.example/manifest";
+    let spaced = format!("{url}?name=Jane Doe&sig=TOKEN");
+    let marks = format!("{url}?~-_-~");
+    let rows: [(&str, String, &str, &[&str]); 7] = [
+        (
+            "a config file that does not parse",
+            said_by_fcvm(
+                &["ls"],
+                Some("[kernel]\nkernel_url = \"http://store.example/k?sig=TOKEN\n"),
+            ),
+            "store.example/k?...",
+            &["TOKEN"],
+        ),
+        (
+            "a space in a query",
+            said_by_fcvm(&["snapshot", "run", &spaced], None),
+            "store.example/manifest?...",
+            &["TOKEN", "Doe"],
+        ),
+        (
+            "a query with no letter or digit",
+            said_by_fcvm(&["snapshot", "run", &marks], None),
+            "store.example/manifest?...",
+            &["~-_-~"],
+        ),
+        (
+            "a disk-only snapshot",
+            said_of_a_taken_tag("disk-only"),
+            "`fcvm snapshot run --snapshot example` instead of --from",
+            &["another command"],
+        ),
+        (
+            "an installed snapshot",
+            said_of_a_taken_tag("installed"),
+            "`fcvm snapshot run --snapshot example` instead of --from",
+            &["another command"],
+        ),
+        (
+            "a snapshot that a hold has",
+            said_of_a_taken_tag("held"),
+            "--memory-base PATH` with the PATH that hold printed",
+            &["another command", "hold --from"],
+        ),
+        (
+            "a snapshot that another command runs",
+            said_of_a_taken_tag("running"),
+            "another command runs it",
+            &["that hold printed"],
+        ),
+    ];
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter(|(_, said, holds, lacks)| {
+            !said.contains(holds) || lacks.iter().any(|lacked| said.contains(lacked))
+        })
+        .map(|(case, said, ..)| format!("{case}: {said}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

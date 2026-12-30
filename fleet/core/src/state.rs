@@ -1148,6 +1148,7 @@ impl State {
         let mut scene = Scene::new(now_ms);
         scene.camera = director.camera();
         scene.time_of_day = director.time_of_day(0.0);
+        scene.time_of_day_keys = director.time_of_day_keys();
         scene.weather = director.weather();
         State {
             version: 0,
