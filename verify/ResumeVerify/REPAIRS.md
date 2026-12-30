@@ -141,7 +141,7 @@ does (`RegChunk = u64`, gicv3/regs/icc_regs.rs:78).
 
 ## 7. The record of #630, corrected
 
-docs/reference/nested-virtualization.md's "NV2 Snapshot Lifecycle" said a restore "replayed CNTVCT/CNTPCT (KVM adjusts
+CLAUDE.md's "NV2 Snapshot Lifecycle" said a restore "replayed CNTVCT/CNTPCT (KVM adjusts
 per-timer offsets, which for HAS_EL2 guests live in CNTVOFF_EL2 storage), then replayed
 CNTVOFF_EL2, clobbering the adjustment", so that "the guest's monotonic clock jumped forward by
 the host time elapsed since the snapshot".
@@ -173,7 +173,8 @@ improvement came from the freeze, on a restored VM that fcvm then paused for its
 snapshot; or from something else. The record's own second finding ("create+resume stormed 3/3;
 restore was clean 12/12") fits the pause path.
 
-**The text now in CLAUDE.md** (item 1 of that section, edited in this pull request; the
+**The corrected text** (item 1 of that section, edited in CLAUDE.md in this pull request; the
+section has since moved to docs/reference/nested-virtualization.md; the
 wording is the delta reviewer's, which says what was read at which kernel, what was measured
 on v7.3.3 only, and what stays open):
 

@@ -861,5 +861,5 @@ Without clone fd, all threads share one fd and contend on both `fiq->lock` and t
 
 ### FUSE Passthrough Performance (fuse-pipe)
 
-`make bench`; the numbers are in [PERFORMANCE.md](../PERFORMANCE.md#parallel-io-throughput).
+`make bench`; the numbers are in [PERFORMANCE.md](../../PERFORMANCE.md#parallel-io-throughput).
 Parallel 4 KiB reads were fastest at 16 readers; fsynced writes gain almost nothing past 64, the default.

@@ -279,8 +279,9 @@ fn arch_timer_intid(proc_interrupts: &str) -> Result<u32> {
 /// fallback, and so did the guests it started. On it the kernel keeps time on the
 /// physical counter while its vDSO reads the virtual one, which is what let a wrong
 /// counter offset turn into #2246's clock, and `test_nested_l3` took 276.7 s from L2's
-/// marker to L3's against 202.5 s with the interrupt listed (.claude/CLAUDE.md, "Why the
-/// kernel and the vDSO read different counters at all").
+/// marker to L3's against 202.5 s with the interrupt listed
+/// (docs/reference/nested-virtualization.md, "Why the kernel and the vDSO read different
+/// counters at all").
 ///
 /// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one
 /// guest and starts nothing inside it.
