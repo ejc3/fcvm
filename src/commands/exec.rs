@@ -146,6 +146,10 @@ fn connect_to_exec_server_with_retry(
     let mut waited_ms: u64 = 0;
 
     loop {
+        // Also before the first attempt: the caller's limit can pass before its task runs.
+        if passed(until) {
+            bail!("the time allowed to reach the guest exec server has passed");
+        }
         attempt += 1;
 
         // Connect to the vsock Unix socket
@@ -592,6 +596,10 @@ fn connect_and_start_exec_until(
         // Phase 2: wait (bounded by an absolute deadline) for ACK.
         match read_ack_line(&mut stream, within(until, ACK_TIMEOUT)) {
             AckOutcome::Acked => {
+                // Unsent GO runs nothing, so a caller that has stopped waiting sends none.
+                if passed(until) {
+                    bail!("the guest took the command past the time its caller allowed");
+                }
                 debug!(attempt, "exec handshake: ACK received, sending GO");
                 // Phase 3: authorize execution. From here on the request must
                 // NEVER be resent: fc-agent executes as soon as it consumes GO,
@@ -1195,6 +1203,20 @@ mod tests {
         let _ = (&_last).read(&mut byte);
         let attempts = connects.load(std::sync::atomic::Ordering::SeqCst) - 1;
         assert!((1..=6).contains(&attempts), "{attempts} connect attempts");
+    }
+
+    /// A limit that has passed before the first attempt connects to nothing.
+    #[test]
+    fn a_connect_past_its_limit_does_not_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        connect_to_exec_server_with_retry(&socket, Some(Instant::now())).unwrap_err();
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a connect was made past the limit"
+        );
     }
 
     /// The limit is one deadline for the connect and the answer: a guest that takes 300 ms

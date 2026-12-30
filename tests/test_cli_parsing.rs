@@ -752,6 +752,13 @@ fn said_of_a_taken_tag(state: &str) -> String {
     if state == "installed" {
         std::fs::write(dir.join("memory.bin"), "").unwrap();
     }
+    // Only an import whose memory stays away leaves this list, as `--from` does.
+    if state == "held" || state == "running" {
+        std::fs::write(dir.join("memory.runs"), "").unwrap();
+    }
+    if state == "running" {
+        std::fs::write(snapshots.path().join(format!("{generation}.run")), "").unwrap();
+    }
     if state == "held" {
         std::fs::write(snapshots.path().join(format!("{generation}.hold")), "").unwrap();
     }
