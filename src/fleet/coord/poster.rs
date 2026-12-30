@@ -15,8 +15,8 @@
 //!
 //! The poster is the page's first paint, so only a whole one is published. A stop keeps the
 //! previous poster when a place of the wall has no picture to give (its tile is lent, not
-//! running or dark: [`Plan::missing`]), when a source fails twice, when an aggregator drew a
-//! tile of its region black ([`FLAG_HOLED`]), when the parts leave part of the image
+//! running or dark: [`Plan::missing`]), when a source fails twice, when an aggregator marked
+//! its picture as not the layout's current one ([`FLAG_HOLED`]), when the parts leave part of the image
 //! uncovered, when the wall changed under the capture ([`same_wall`]), or when the capture
 //! does not finish before the flight starts.
 //!
@@ -27,7 +27,7 @@
 use super::Handle;
 use crate::fleet::aggregate::codec::{Codec, DecoderIo};
 use crate::fleet::aggregate::compose::{blit, tile_height, Geometry, Picture, BLACK};
-use crate::fleet::aggregate::frame::{Frame, Header, FLAG_HOLED};
+use crate::fleet::aggregate::frame::{Frame, Header, FLAG_HOLED, SAME_PICTURE_SECS};
 use crate::fleet::now_ms;
 use anyhow::{bail, Context, Result};
 use fleet_core::tiling::Rect;
@@ -45,9 +45,9 @@ pub const CONVERGE_SECS: f64 = 5.5;
 /// Subscribe this long before the capture time, so the join's keyframe and the frames
 /// after it are decoded by then.
 const LEAD_SECS: f64 = 1.5;
-/// A part's frame may be this far past the capture time (5 frames): a stream that skipped
-/// the frame of that time gives one of the next. A later one is another picture.
-const LATE_SECS: f64 = 5.0 / 30.0;
+/// A part's frame may be this far past the capture time: a stream that skipped the frame of
+/// that time gives one of the next. A later one is another picture.
+const LATE_SECS: f64 = SAME_PICTURE_SECS;
 /// A capture that starts late in a stop asks for frames this far ahead, to have subscribed
 /// by then.
 const JOIN_SECS: f64 = 1.0;
@@ -266,8 +266,7 @@ async fn join(url: &str, admit: Option<&str>) -> Result<(Stream, Header)> {
 }
 
 /// The first decoded picture of one stream at or after scene time `at`, refused when it is
-/// more than [`LATE_SECS`] past it or an aggregator drew a tile of it black
-/// ([`FLAG_HOLED`]). With `header_within`, a stream whose header takes longer is refused.
+/// more than [`LATE_SECS`] past it or an aggregator marked it ([`FLAG_HOLED`]). With `header_within`, a stream whose header takes longer is refused.
 async fn grab(
     url: &str,
     admit: Option<&str>,
@@ -319,7 +318,7 @@ async fn grab(
                         bail!("{url} gave its first frame at t={t:.2}, well past t={at:.2}");
                     }
                     if holed.contains(&t.to_bits()) {
-                        bail!("{url} has a tile with no picture at t={t:.2}");
+                        bail!("{url} has a tile with no current picture at t={t:.2}");
                     }
                     return Ok((header, pic));
                 }

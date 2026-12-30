@@ -227,6 +227,29 @@ fn a_broken_stderr_does_not_change_the_exit_status() {
     );
 }
 
+/// An error that ends fcvm before logging is set up is printed with `eprintln!`, which panics
+/// on a broken stderr: fcvm exited 101 in place of 1.
+#[test]
+fn an_early_error_with_a_broken_stderr_keeps_its_exit_status() {
+    let fcvm_path = common::find_fcvm_binary().expect("fcvm binary not found");
+    // A level with no name stops the command before it sets up logging.
+    let run = |stderr: std::process::Stdio| {
+        Command::new(&fcvm_path)
+            .arg("ls")
+            .env("FCVM_FIRECRACKER_LOG_LEVEL", "example-level")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr)
+            .status()
+            .expect("failed to run fcvm")
+    };
+    let control = run(std::process::Stdio::null());
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let broken = run(writer.into());
+    assert_eq!(control.code(), Some(1), "the command did not fail early");
+    assert_eq!(broken.code(), control.code(), "with a broken stderr");
+}
+
 /// The arguments `fcvm snapshot export` parses to.
 fn parse_snapshot_export(args: &[&str]) -> Result<fcvm::cli::SnapshotExportArgs, clap::Error> {
     use clap::Parser;
@@ -728,6 +751,13 @@ fn said_of_a_taken_tag(state: &str) -> String {
     std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
     if state == "installed" {
         std::fs::write(dir.join("memory.bin"), "").unwrap();
+    }
+    // Only an import whose memory stays away leaves this list, as `--from` does.
+    if state == "held" || state == "running" {
+        std::fs::write(dir.join("memory.runs"), "").unwrap();
+    }
+    if state == "running" {
+        std::fs::write(snapshots.path().join(format!("{generation}.run")), "").unwrap();
     }
     if state == "held" {
         std::fs::write(snapshots.path().join(format!("{generation}.hold")), "").unwrap();
