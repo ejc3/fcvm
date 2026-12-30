@@ -370,7 +370,9 @@ Unless you ran the full setup with sudo, run `sudo ./fcvm setup --runtime-dir` b
 
 The server keeps network namespaces built and free for its restored sandboxes, by default twice the host's CPUs and at most 128. `--ready-networks N` sets the number and 0 turns it off ([details](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). Its sandboxes run [without pasta](DESIGN.md#without-pasta---rootless-stack-tun); `--rootless-stack pasta` runs them on it.
 
-The first sandbox with a given image, command, environment and size boots and saves a startup snapshot, and later ones like it are restored from that. The first time a running server creates a sandbox from a snapshot with no such record, it also restores that snapshot in a short-lived VM of its own, in the background, to record which memory pages a starting VM writes. That VM resumes your container, so whatever the container does when it resumes happens there too. Later sandboxes get their own copies of those pages before they run. In our measurement, 100 sandboxes created at once were ready about 38 ms sooner, and each held about 2 MiB more ([details](DESIGN.md#a-servers-write-sets-fcvm-serve)). `--no-record-write-sets` turns the background recording off. `--pull host` creates every sandbox with [the host pulling its image](#image-delivery-modes); the first create of an image then pulls and converts it within the create timeout.
+The first sandbox with a given image, command, environment and size boots and saves a startup snapshot, and later ones like it are restored from that. The first time a running server creates a sandbox from a snapshot with no such record, it also restores that snapshot in a short-lived VM of its own, in the background, to record which memory pages a starting VM writes. That VM resumes your container, so whatever the container does when it resumes happens there too. Later sandboxes get their own copies of those pages before they run. In our measurement, 100 sandboxes created at once were ready about 38 ms sooner, and each held about 2 MiB more ([details](DESIGN.md#a-servers-write-sets-fcvm-serve)). `--no-record-write-sets` turns the background recording off.
+
+`--pull host` runs every sandbox with [the host pulling its image](#image-delivery-modes). The first create of an image then has to pull it, convert it, boot and become healthy within `--create-timeout` (default 120 seconds). If it does not, the server stops that run and returns HTTP 500. For a large image, raise `--create-timeout`, or run `podman pull IMAGE` first as the user that runs the server. A failed pull also returns HTTP 500, and podman's error is in the server's own output.
 
 The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
 
@@ -606,7 +608,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot pack` | Write a snapshot as two files, a manifest and its data, for S3 or another HTTP store. Put their URLs in a JSON file and `fcvm snapshot run --from FILE` starts a VM while they are still being fetched |
 | `fcvm snapshot ls` | List running memory servers |
 | `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
-| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--no-record-write-sets`, `--rootless-stack`, `--pull`) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090; `--ready-networks`, `--create-timeout`, `--no-record-write-sets`, `--rootless-stack`, `--pull`) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
 | `fcvm vm run` | Boot a raw VM with no container from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only) |
@@ -630,7 +632,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --hypervisor <VMM>      firecracker (default) or cloud-hypervisor
 --kernel-profile <P>    A kernel profile from rootfs-config.toml, such as nested, btrfs, gpu or phone
 --image-mode <MODE>     overlay (default; btrfs with a btrfs kernel profile), btrfs, or archive
---pull <WHO>            Who pulls a registry image: guest (default) or host
+--pull <WHO>            Who pulls a registry image: guest (default) or host. Not podman's --pull policy
 --disk <H:G[:ro]>       Extra raw disk image; read-write disks block snapshots
 --gpu <PCI_ADDRESS>     Pass a vfio-pci bound device, such as a GPU, through (needs --kernel-profile gpu)
 --balloon <MIB>         Balloon device target
@@ -678,17 +680,32 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | **Btrfs** | `--image-mode btrfs` | Native btrfs subvolumes, reflink-copied per VM |
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
 
-These modes deliver a `localhost/` image, which the host's podman exports once per digest.
+These modes deliver an image that the host's podman has: a `localhost/` image, or a registry image
+with `--pull host`.
 
-A registry image such as `python:3.12-slim` is pulled by podman inside the guest onto the VM's
-own disk, so clones share none of its pages. With `--pull host` the host's podman pulls it and
-it is delivered like a `localhost/` image. The host pulls only when its podman does not have the
-image, with the host's proxy settings, registry logins and short-name rules, and `podman pull` on
-the host updates a tag. A new digest gets a new snapshot. If the pull fails, the run fails.
-`--pull host` needs podman on the host, keeps the image in the host's podman store and converts it
-once per digest, which takes seconds for a large image. The guest never asks a registry: in
-overlay mode it runs the image under the name it has in the mounted store, which the name you
-gave resolves to, and in btrfs and archive modes it runs it by image id.
+By default (`--pull guest`) podman in the VM pulls a registry image such as `python:3.12-slim` onto
+that VM's own disk. Image files that a clone reads after it is restored then go into its own memory.
+With `--pull host` the host's podman pulls the image, and every VM attaches the same read-only copy.
+In overlay mode on Firecracker with fcvm's own kernel, the image's files map from the host's page
+cache, so VMs share them. A VM gets the copy as an ordinary drive, without that sharing, when it
+uses the `gpu` kernel profile or when the image is more than 4 times its `--mem`.
+
+- **Updating a tag.** If the host's podman has the image, fcvm uses it and does not contact the
+  registry, also for `:latest`. Run `podman pull IMAGE` on the host to update it. A new digest is
+  converted again, and snapshots of the old one are not used for it.
+- **Whose podman.** It is the podman of the user that runs fcvm, with that user's images, registry
+  logins, proxy settings and short-name rules. Under `sudo` that is root's.
+- **Failures.** If the pull fails, the run fails with podman's error before a VM boots. The guest
+  does not try instead.
+- **Requirements and disk use.** The host needs podman and skopeo. fcvm converts each digest once,
+  which took about 8 seconds for a 1.15 GB image on an arm64 host. The image stays in podman's
+  store, and fcvm keeps its archive, and in overlay mode the converted copy too, in `image-cache/`.
+  `fcvm snapshots prune` removes neither.
+- **Names in the guest.** podman in the VM can show another name than the one you gave: another tag
+  of the same image, `localhost/fcvm-pull:<id>` for a digest reference, or the image id in btrfs and
+  archive modes.
+
+`--pull` has no effect on a `localhost/` image or on the files below.
 
 An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
 is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 image of

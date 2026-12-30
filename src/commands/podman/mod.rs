@@ -2133,8 +2133,8 @@ async fn prepare_vm_for_lifecycle(
     };
 
     // Resolve the cache key (manifest digest for an image taken from the host, reference
-    // for one the guest pulls) AND the immutable export id in ONE inspect, so they are an atomic view of the same
-    // image: a parallel build that repoints the tag can't make the cache key name one
+    // for one the guest pulls) AND the immutable export id in ONE inspect, so they are an
+    // atomic view of the same image: a parallel build that repoints the tag can't make the cache key name one
     // image while the export pins another (#598). For one the guest pulls, image_id is None.
     // With `--pull host` the host pulls a registry image it does not have, here.
     // A disk-only clone has the image baked into the captured rootfs, so it must

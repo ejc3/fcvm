@@ -1633,7 +1633,9 @@ pub struct ServeArgs {
     #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
 
-    /// Who pulls each sandbox's registry image, as `podman run --pull` takes it
+    /// Who pulls each sandbox's registry image: guest (default) or host, as in
+    /// `fcvm podman run --pull`. With host, the pull and the conversion of an image's first
+    /// create count toward --create-timeout
     #[arg(long, value_enum, default_value_t = PullSide::Guest)]
     pub pull: PullSide,
 }
@@ -2117,11 +2119,10 @@ pub struct RunArgs {
     pub image_mode: Option<ImageMode>,
 
     /// Who pulls a registry image. guest: podman in the VM pulls it onto the VM's own disk.
-    /// host: the host's podman pulls it (only when it does not have it already) and the VM
-    /// gets it the way a localhost/ image arrives, so clones share its pages. host needs
-    /// podman on the host, keeps the image in the host's podman store and converts it once
-    /// per digest, which takes seconds for a large image. A localhost/ image, a
-    /// docker-archive: and a podman-store: have nothing to pull
+    /// host: the host's podman pulls it, only when it does not have it, and the VM gets it as
+    /// it gets a localhost/ image; in overlay mode on Firecracker VMs can then share its pages.
+    /// host needs podman and skopeo on the host, and keeps the image in podman's store and in
+    /// fcvm's image-cache/. No effect on a localhost/ image, docker-archive: or podman-store:
     #[arg(long, value_enum, default_value_t = PullSide::Guest)]
     pub pull: PullSide,
 
@@ -3329,9 +3330,9 @@ pub enum RootfsType {
 /// Who pulls a registry image (`--pull`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
 pub enum PullSide {
-    /// podman on the host pulls it, and the VM gets it as it gets a localhost/ image
+    /// The host's podman pulls it
     Host,
-    /// podman in the VM pulls it
+    /// Podman in the VM pulls it
     #[default]
     Guest,
 }

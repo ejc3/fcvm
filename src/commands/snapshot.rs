@@ -7901,10 +7901,10 @@ fn run_args_from_snapshot_metadata(
         allow_host_metadata: false,
         hugepages: meta.hugepages,
         portable_volumes: meta.volumes.iter().any(|v| v.portable),
-        // Recorded delivery mode so the MMDS plan tells fc-agent how to re-attach
-        // the image device on a provisioned boot (overlay re-mounts its store).
         // A clone takes its image from the recorded disks.
         pull: crate::cli::PullSide::Guest,
+        // Recorded delivery mode so the MMDS plan tells fc-agent how to re-attach
+        // the image device on a provisioned boot (overlay re-mounts its store).
         image_mode: meta.image_mode.as_deref().and_then(|m| match m {
             "overlay" => Some(crate::cli::ImageMode::Overlay),
             "btrfs" => Some(crate::cli::ImageMode::Btrfs),
