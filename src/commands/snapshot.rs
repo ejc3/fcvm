@@ -4377,6 +4377,80 @@ impl RestoreResolvers {
     }
 }
 
+/// A restore's resolvers while the host's name servers are being asked which of them answer.
+enum AskedResolvers {
+    Known(RestoreResolvers),
+    /// A rootless restore: its network takes the source's --dns or none, and only its
+    /// document, which the guest reads once it runs, waits for the answers.
+    Asked {
+        dns_override: Option<String>,
+        inputs: super::podman::AskedBootInputs,
+    },
+}
+
+impl AskedResolvers {
+    /// Waits for the answers when the network needs them: a bridged or routed one is given
+    /// the first server that answers, and `checked` says that the servers are held against
+    /// `--host-loopback-ports` before the network is made.
+    async fn of(
+        mode: FcNetworkMode,
+        dns_override: Option<&str>,
+        inputs: super::podman::AskedBootInputs,
+        checked: bool,
+    ) -> Self {
+        if matches!(mode, FcNetworkMode::Rootless) && !checked {
+            return Self::Asked {
+                dns_override: dns_override.map(str::to_string),
+                inputs,
+            };
+        }
+        let given = inputs.answered().await.answering().for_launch(mode, &[]);
+        Self::Known(restore_resolvers(mode, dns_override, given))
+    }
+
+    /// `RestoreResolvers::mode_server`, which the answers do not change in rootless mode.
+    fn mode_server(&self) -> Option<&str> {
+        match self {
+            Self::Known(known) => known.mode_server.as_deref(),
+            Self::Asked { dns_override, .. } => dns_override.as_deref(),
+        }
+    }
+
+    fn known(&self) -> Option<&RestoreResolvers> {
+        match self {
+            Self::Known(known) => Some(known),
+            Self::Asked { .. } => None,
+        }
+    }
+
+    /// The resolvers of the restore document, or what gives them once the servers have
+    /// answered (`restore_document_dns`).
+    fn for_document(
+        self,
+        meta: &crate::storage::SnapshotMetadata,
+        mode: FcNetworkMode,
+    ) -> (
+        Option<super::podman::GuestDns>,
+        Option<super::common::LateGuestDns>,
+    ) {
+        use futures_util::FutureExt;
+        match self {
+            Self::Known(known) => (restore_document_dns(meta, &known, mode), None),
+            Self::Asked { .. } if meta.known_dns_override().is_none() => (None, None),
+            Self::Asked {
+                dns_override,
+                inputs,
+            } => {
+                let late = async move {
+                    let given = inputs.answered().await.answering().for_launch(mode, &[]);
+                    restore_resolvers(mode, dns_override.as_deref(), given).guest_dns(mode)
+                };
+                (None, Some(late.boxed().shared()))
+            }
+        }
+    }
+}
+
 /// The resolvers the restore document gives the guest.
 ///
 /// A snapshot that cannot say what its source's --dns was (a bridged or routed one
@@ -4791,6 +4865,14 @@ async fn cmd_snapshot_run_inner(
         passthrough_devices: args.gpu.len(),
     })?;
     crate::commands::common::require_confined_filter(&decision, &runtime_config)?;
+
+    // The resolvers a boot on this host would give the guest. A silent one costs 100 ms, so
+    // they are asked here, beside the restore, which takes the answers in `resolvers` below.
+    let asked = super::podman::GuestBootInputs::ask(
+        snapshot_config.metadata.source_dns_override(),
+        &runtime_config,
+        snapshot_config.metadata.network_mode,
+    );
 
     // Generate VM ID and name. Restored VMs always get a FRESH vm_id and a
     // fresh state file (vsock_epoch starts at 0) — including the podman-run
@@ -5321,24 +5403,22 @@ async fn cmd_snapshot_run_inner(
     }
 
     let restore_prefix = restore_ipv6_prefix(network_mode, args.ipv6_prefix.as_ref());
-    // The resolvers a boot on this host would give the guest. The network is given
-    // the mode's resolver, and the restore document gives the guest all of them
-    // (`RestoreIdentity::dns`): the snapshot's are the preparing host's, which
+    // The network is given the mode's resolver, and the restore document gives the guest
+    // all of them (`RestoreIdentity::dns`): the snapshot's are the preparing host's, which
     // another host's network may not reach.
-    let boot_inputs = super::podman::GuestBootInputs::resolve(
-        snapshot_config.metadata.source_dns_override(),
-        &runtime_config,
+    let resolvers = AskedResolvers::of(
         network_mode,
+        snapshot_config.metadata.source_dns_override(),
+        asked,
+        args.host_loopback_ports.is_some(),
     )
     .await;
-    let resolvers = restore_resolvers(
-        network_mode,
-        snapshot_config.metadata.source_dns_override(),
-        boot_inputs.answering().for_launch(network_mode, &[]),
-    );
+    let mode_server = resolvers.mode_server().map(str::to_string);
     if let (Some(limit), Some(dns)) = (
         &args.host_loopback_ports,
-        restore_document_dns(&snapshot_config.metadata, &resolvers, network_mode),
+        resolvers
+            .known()
+            .and_then(|known| restore_document_dns(&snapshot_config.metadata, known, network_mode)),
     ) {
         setup_try!(limit.check_resolvers(&dns.servers));
     }
@@ -5350,7 +5430,7 @@ async fn cmd_snapshot_run_inner(
         FcNetworkMode::Bridged => {
             let mut net =
                 BridgedNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
-                    .with_dns_server(resolvers.mode_server.clone())
+                    .with_dns_server(mode_server.clone())
                     .with_restore_udp_gate();
             // If snapshot has saved network config with guest_ip, use it
             if let Some(ref guest_ip) = saved_network.guest_ip {
@@ -5368,7 +5448,7 @@ async fn cmd_snapshot_run_inner(
                 tap_device.clone(),
                 port_mappings.clone(),
                 &snapshot_config.metadata,
-                resolvers.mode_server.clone(),
+                mode_server.clone(),
                 restore_prefix.clone(),
                 args.ipv6_address,
             )
@@ -5413,7 +5493,7 @@ async fn cmd_snapshot_run_inner(
             );
             let net = PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                 .with_loopback_ip(loopback_ip)
-                .with_dns_server(resolvers.mode_server.clone())
+                .with_dns_server(mode_server.clone())
                 .with_host_loopback_ports(args.host_loopback_ports.clone())
                 .with_host_metadata(args.allow_host_metadata)
                 .with_restore_mode()
@@ -6093,9 +6173,10 @@ async fn cmd_snapshot_run_inner(
     }
     // This host's identity, which the guest takes before its restore hook runs: the
     // host identity address it was given and the resolvers chosen above.
+    let (dns, late_dns) = resolvers.for_document(&snapshot_config.metadata, network_mode);
     let restore_identity = super::common::RestoreIdentity {
         host_ipv6: args.host_ipv6,
-        dns: restore_document_dns(&snapshot_config.metadata, &resolvers, network_mode),
+        dns,
         // This run's proxies, or none: the snapshot records none, and the guest takes
         // these in place of whatever the run that made the snapshot had.
         proxy: super::podman::guest_proxy(&network_config, network_mode, |name| {
@@ -6128,6 +6209,7 @@ async fn cmd_snapshot_run_inner(
         &bootplan_socket,
         &restore_latest,
         Some(network_config.guest_tcp_direct.clone()),
+        late_dns.clone(),
     )
     .context("spawning snapshot restore boot-plan listener")));
 
@@ -6160,6 +6242,7 @@ async fn cmd_snapshot_run_inner(
         balloon_target_mib: args.balloon,
         gpus: &gpus,
         identity: &restore_identity,
+        late_dns,
         raw_ns_helper: None,
         record_disk_reads: args.record_disk_reads.as_deref(),
     };
@@ -8337,6 +8420,7 @@ async fn cmd_snapshot_run_raw(
             balloon_target_mib: args.balloon,
             gpus: &[],
             identity: &super::common::RestoreIdentity::default(),
+            late_dns: None,
             raw_ns_helper: Some(&mut ns_helper),
             record_disk_reads: args.record_disk_reads.as_deref(),
         },
@@ -12199,6 +12283,66 @@ mod tests {
                 &["restore.example", "v6.example"]
             ))
         );
+    }
+
+    /// A rootless restore goes on while the host's name servers are asked, and its document
+    /// still leaves out the silent one. A restore whose network is given a server, or whose
+    /// servers are checked before the network is made, waits for the answers first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rootless_restore_does_not_wait_for_the_name_servers() {
+        let asked = |mode: FcNetworkMode| {
+            let (answer, answers) = std::sync::mpsc::channel::<()>();
+            let inputs = host_inputs(&[(&["10.9.0.2", "10.9.0.3"], &["restore.example"])]);
+            let asked = inputs.asking(mode, move |_| {
+                answers.recv().unwrap();
+                vec!["10.9.0.2".to_string()]
+            });
+            (answer, asked)
+        };
+        let soon = Duration::from_millis(200);
+        let document_dns = |resolvers: AskedResolvers, mode| async move {
+            match resolvers.for_document(&metadata_fixture(), mode) {
+                (known, None) => known,
+                (None, Some(late)) => late.await,
+                both => panic!("two answers: {both:?}"),
+            }
+        };
+
+        // Nothing has answered: a restore that waits here never gets its resolvers.
+        let rootless = FcNetworkMode::Rootless;
+        let (answer, inputs) = asked(rootless);
+        let resolvers = tokio::time::timeout(
+            Duration::from_secs(20),
+            AskedResolvers::of(rootless, None, inputs, false),
+        )
+        .await
+        .expect("a rootless restore waited for the name servers");
+        assert_eq!(resolvers.mode_server(), None);
+        answer.send(()).unwrap();
+        assert_eq!(
+            document_dns(resolvers, rootless).await,
+            Some(dns(&["10.9.0.3"], &["restore.example"]))
+        );
+
+        for (mode, checked) in [(FcNetworkMode::Bridged, false), (rootless, true)] {
+            let (answer, inputs) = asked(mode);
+            let mut waiting = Box::pin(AskedResolvers::of(mode, None, inputs, checked));
+            assert!(tokio::time::timeout(soon, &mut waiting).await.is_err());
+            answer.send(()).unwrap();
+            let resolvers = waiting.await;
+            assert!(resolvers.known().is_some());
+            let given = document_dns(resolvers, mode).await.unwrap();
+            assert_eq!(given.servers, ["10.9.0.3"]);
+        }
+    }
+
+    /// The servers are asked before the restore's own work, so that their time runs beside it.
+    #[test]
+    fn the_name_servers_are_asked_before_the_restore_does_its_work() {
+        let source = include_str!("snapshot.rs");
+        let restore = &source[source.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let at = |what: &str| restore.find(what).unwrap_or_else(|| panic!("no {what}"));
+        assert!(at("GuestBootInputs::ask(") < at("crate::reclaim::reclaim_abandoned_if_due()"));
     }
 
     /// A cold boot of a snapshot (a disk-only clone, and the relaunch of a

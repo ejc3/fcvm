@@ -4176,6 +4176,8 @@ pub struct RestoreParams<'a> {
     pub gpus: &'a [String],
     /// The restoring host's identity, mirrored into MMDS with the restore epoch.
     pub identity: &'a RestoreIdentity,
+    /// The guest's resolvers when they were not known yet as `identity` was made.
+    pub late_dns: Option<LateGuestDns>,
     /// For a raw guest (no fc-agent): where the restore puts the clone's namespace helper
     /// (`commands::vm::NsHelper`: its rdp.sock relay and clock line), which it starts in the
     /// clone's namespace once the namespace has its address and before the guest resumes.
@@ -4229,6 +4231,19 @@ pub struct GuestProxy {
     pub no_proxy: Option<String>,
 }
 
+/// The restore document's key for the guest's resolvers, and what it holds.
+pub const GUEST_DNS_KEY: &str = "dns";
+
+pub fn guest_dns_field(dns: &crate::commands::podman::GuestDns) -> serde_json::Value {
+    serde_json::json!({ "servers": dns.servers, "search": dns.search })
+}
+
+/// A restored guest's resolvers while the host's name servers are still being asked which of
+/// them answer. What reads the restore document waits for them, and the restore does not.
+pub type LateGuestDns = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Option<crate::commands::podman::GuestDns>>,
+>;
+
 /// The restore document's key that says this host takes fc-agent's `agent` stream;
 /// fc-agent's `LatestMetadata::agent_log`.
 pub const RESTORE_AGENT_LOG_KEY: &str = "agent-log";
@@ -4242,10 +4257,7 @@ impl RestoreIdentity {
             None => serde_json::Value::Null,
         };
         if let Some(ref dns) = self.dns {
-            document["dns"] = serde_json::json!({
-                "servers": dns.servers,
-                "search": dns.search,
-            });
+            document[GUEST_DNS_KEY] = guest_dns_field(dns);
         }
         document["proxy"] = serde_json::json!({
             "http_proxy": self.proxy.http_proxy,
@@ -5443,6 +5455,7 @@ pub async fn restore_from_snapshot(
         balloon_target_mib,
         gpus,
         identity,
+        late_dns,
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -5930,6 +5943,11 @@ pub async fn restore_from_snapshot(
         // snapshot-old MMDS value until this acknowledgement arrives. MUST be
         // after VM resume — Firecracker accepts PUT /mmds while paused but the
         // guest-visible MMDS data isn't updated until after resume.
+        // First, so that the clock below is the one of the put.
+        let late_dns = match late_dns {
+            Some(late) => late.await,
+            None => None,
+        };
         let mut mmds_latest = serde_json::json!({
             "restore-epoch": restore_epoch
         });
@@ -5967,6 +5985,9 @@ pub async fn restore_from_snapshot(
         );
         // The same restoring-host identity the restore-only vsock document carries.
         identity.write_into(&mut mmds_latest);
+        if let Some(dns) = late_dns {
+            mmds_latest[GUEST_DNS_KEY] = guest_dns_field(&dns);
+        }
         client
             .put_mmds(serde_json::json!({ "latest": mmds_latest }))
             .await
@@ -6293,6 +6314,7 @@ pub async fn restore_from_snapshot_ch(
         balloon_target_mib,
         gpus,
         identity: _, // delivered by the caller's boot-plan vsock listener
+        late_dns: _, // the same
         raw_ns_helper,
         record_disk_reads,
     } = params;
