@@ -48,7 +48,7 @@ pub use snapshot::{
 };
 pub(crate) use vm_config::{
     build_launch_config, build_runtime_boot_args, cleanup_nfs_exports, configure_and_boot_vm,
-    guest_dns, setup_nfs_exports, GuestBootInputs, GuestDns,
+    guest_dns, setup_nfs_exports, AskedBootInputs, GuestBootInputs, GuestDns,
 };
 use vm_config::{run_vm_setup, VmSetupParams};
 // `fcvm vm run` builds a raw VM's rootless namespace the way a container VM's is built.

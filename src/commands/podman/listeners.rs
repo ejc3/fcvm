@@ -465,6 +465,9 @@ pub(crate) fn spawn_bootplan_listener(
     // For a restore document: `NetworkConfig::guest_tcp_direct`, read at each connection,
     // which comes after the restore's network has decided it.
     guest_tcp_direct: Option<Arc<std::sync::atomic::AtomicBool>>,
+    // For a restore document made before the guest's resolvers were known: the guest that
+    // connects is answered once they are.
+    late_dns: Option<crate::commands::common::LateGuestDns>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     use tokio::net::UnixListener;
 
@@ -488,6 +491,7 @@ pub(crate) fn spawn_bootplan_listener(
         listener,
         plan,
         guest_tcp_direct,
+        late_dns,
         crate::utils::host_clock_now,
     )))
 }
@@ -502,12 +506,27 @@ async fn serve_bootplan(
     listener: tokio::net::UnixListener,
     mut plan: serde_json::Map<String, serde_json::Value>,
     guest_tcp_direct: Option<Arc<std::sync::atomic::AtomicBool>>,
+    late_dns: Option<crate::commands::common::LateGuestDns>,
     now: impl Fn() -> std::time::Duration,
 ) {
     use tokio::io::AsyncWriteExt;
     loop {
         match listener.accept().await {
             Ok((mut stream, _)) => {
+                // Before the clock is read, which is to be that of the write.
+                if let Some(late) = &late_dns {
+                    let since = std::time::Instant::now();
+                    if let Some(dns) = late.clone().await {
+                        plan.insert(
+                            crate::commands::common::GUEST_DNS_KEY.to_string(),
+                            crate::commands::common::guest_dns_field(&dns),
+                        );
+                    }
+                    debug!(
+                        waited_ms = since.elapsed().as_millis() as u64,
+                        "the guest has the name servers that answered"
+                    );
+                }
                 for (key, value) in crate::utils::host_clock_fields(now()) {
                     plan.insert(key.to_string(), serde_json::Value::String(value));
                 }
@@ -2829,7 +2848,7 @@ mod tests {
             .as_object()
             .expect("a test plan is a JSON object")
             .clone();
-        tokio::spawn(serve_bootplan(listener, plan, None, move || {
+        tokio::spawn(serve_bootplan(listener, plan, None, None, move || {
             std::time::Duration::from_nanos(clock.load(std::sync::atomic::Ordering::SeqCst))
         }))
     }
@@ -2978,6 +2997,7 @@ mod tests {
             &socket_path.to_string_lossy(),
             &serde_json::json!({ "restore-epoch": "epoch-1" }),
             Some(direct.clone()),
+            None,
         )
         .unwrap();
         let key = crate::commands::common::GUEST_TCP_DIRECT_KEY;
@@ -2994,6 +3014,7 @@ mod tests {
         let task = spawn_bootplan_listener(
             &socket_path.to_string_lossy(),
             &serde_json::json!({ "restore-epoch": "epoch-1" }),
+            None,
             None,
         )
         .unwrap();
@@ -3028,6 +3049,7 @@ mod tests {
             &socket_path.to_string_lossy(),
             &serde_json::json!(["container-plan", "host-time"]),
             None,
+            None,
         )
         .expect_err("a boot plan that is not a JSON object must be refused at spawn");
 
@@ -3039,6 +3061,56 @@ mod tests {
             !socket_path.exists(),
             "a refused plan must not leave a bound socket behind"
         );
+    }
+
+    /// A guest that connects before the host's name servers have answered is told its
+    /// resolvers once they have, with the clock of that moment.
+    #[tokio::test]
+    async fn a_bootplan_connection_waits_for_the_guests_resolvers() {
+        use futures_util::FutureExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket_path = temp_dir.path().join("bootplan.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let plan = serde_json::json!({ "restore-epoch": "epoch-1" });
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(INJECTED_NANOS));
+        let read = Arc::clone(&clock);
+        let (answer, answers) = tokio::sync::oneshot::channel();
+        let late = async move { answers.await.unwrap() }.boxed().shared();
+        let plan = plan.as_object().unwrap().clone();
+        let task = tokio::spawn(serve_bootplan(
+            listener,
+            plan,
+            None,
+            Some(late),
+            move || {
+                std::time::Duration::from_nanos(read.load(std::sync::atomic::Ordering::Acquire))
+            },
+        ));
+
+        let mut guest = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let mut told = Vec::new();
+        let reading = tokio::io::AsyncReadExt::read_to_end(&mut guest, &mut told);
+        tokio::pin!(reading);
+        let soon = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(soon, &mut reading).await.is_err());
+        clock.fetch_add(2_000_000_000, std::sync::atomic::Ordering::AcqRel);
+        answer
+            .send(Some(crate::commands::podman::GuestDns {
+                servers: vec!["10.9.0.3".to_string()],
+                search: vec!["restore.example".to_string()],
+            }))
+            .unwrap();
+        reading.await.unwrap();
+        let told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+        assert_eq!(
+            told["dns"],
+            serde_json::json!({ "servers": ["10.9.0.3"], "search": ["restore.example"] })
+        );
+        assert_eq!(
+            told["host-time"],
+            serde_json::json!((INJECTED_EPOCH + 2).to_string())
+        );
+        task.abort();
     }
 
     /// A full stdout/stderr pipe in blocking mode must not freeze sibling async tasks

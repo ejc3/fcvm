@@ -1529,31 +1529,64 @@ pub(crate) struct GuestBootInputs {
     pub no_writeback_cache: bool,
 }
 
+/// Boot inputs of a launch whose name servers are still being asked ([`GuestBootInputs::ask`]).
+pub(crate) struct AskedBootInputs(tokio::task::JoinHandle<GuestBootInputs>);
+
+impl AskedBootInputs {
+    /// The inputs once every server has answered or its time is up.
+    pub(crate) async fn answered(self) -> GuestBootInputs {
+        self.0
+            .await
+            .expect("asking the host's name servers panicked")
+    }
+}
+
 impl GuestBootInputs {
-    /// Read the host state and env knobs that shape the guest at boot.
+    /// Read the host state and env knobs that shape the guest at boot, and wait for the
+    /// host's name servers ([`Self::ask`]).
+    pub(crate) async fn resolve(
+        dns_override: Option<&str>,
+        runtime_config: &crate::commands::common::RuntimeConfig,
+        network_mode: crate::firecracker::FcNetworkMode,
+    ) -> Self {
+        Self::ask(dns_override, runtime_config, network_mode)
+            .answered()
+            .await
+    }
+
+    /// Read the host state and env knobs that shape the guest at boot, and ask the host's
+    /// name servers which of them answer. The question runs beside the caller, who takes
+    /// the inputs with [`AskedBootInputs::answered`]: one silent server costs 100 ms.
     ///
     /// `dns_override` is --dns: when set it wins outright (hashed via
     /// FirecrackerConfig.dns_server), no host-derived resolv.conf value is
     /// emitted (neither the nameservers nor the search list), and hashing the
     /// host state anyway would only fragment cache keys between hosts whose
     /// guests boot identically.
-    pub(crate) async fn resolve(
+    pub(crate) fn ask(
         dns_override: Option<&str>,
         runtime_config: &crate::commands::common::RuntimeConfig,
         network_mode: crate::firecracker::FcNetworkMode,
-    ) -> Self {
+    ) -> AskedBootInputs {
         // Read each resolv.conf source once and derive both the nameservers and
         // the search domains from that one snapshot: two reads could disagree
         // mid-launch, and the key hashes what this launch saw (#821).
         let sources = crate::network::RESOLV_CONF_SOURCES.map(crate::network::ResolvSource::read);
-        let mut inputs = Self::from_sources(dns_override, &sources, runtime_config);
-        // Off the runtime's thread: it waits for the servers' answers.
-        tokio::task::spawn_blocking(move || {
-            inputs.withhold_dns(network_mode, crate::network::silent_nameservers);
-            inputs
-        })
-        .await
-        .expect("asking the host's name servers panicked")
+        let inputs = Self::from_sources(dns_override, &sources, runtime_config);
+        inputs.asking(network_mode, crate::network::silent_nameservers)
+    }
+
+    /// These inputs, with `silent` asked beside the caller ([`Self::withhold_dns`]).
+    pub(crate) fn asking(
+        mut self,
+        network_mode: crate::firecracker::FcNetworkMode,
+        silent: impl Fn(&[String]) -> Vec<String> + Send + 'static,
+    ) -> AskedBootInputs {
+        // Off the runtime's threads: it waits for the servers' answers.
+        AskedBootInputs(tokio::task::spawn_blocking(move || {
+            self.withhold_dns(network_mode, silent);
+            self
+        }))
     }
 
     /// Set `withheld_dns` for a guest of `network_mode`. `silent` says which of the servers
@@ -2091,7 +2124,7 @@ pub(crate) async fn configure_and_boot_vm(
     // balloon/boot) returns Err, the guard drops and aborts the listener task instead of
     // leaking it. On success we disarm and hand the handle to the caller.
     let bootplan_guard = AbortOnDrop(Some(
-        super::listeners::spawn_bootplan_listener(&socket, &inner, None)
+        super::listeners::spawn_bootplan_listener(&socket, &inner, None, None)
             .context("starting boot-plan vsock listener")?,
     ));
     if !bootplan_over_vsock {
