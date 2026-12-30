@@ -90,7 +90,7 @@ const STORE_BUILDERS: &[(&str, &str)] = &[
     ("src/setup/libseccomp.rs", "build_and_publish"),
     ("src/setup/vmm_artifacts.rs", "install"),
     ("src/commands/podman/image.rs", "build_storage_image"),
-    ("src/commands/podman/mod.rs", "export_localhost_image_disk"),
+    ("src/commands/podman/mod.rs", "export_host_image_disk"),
 ];
 
 #[test]

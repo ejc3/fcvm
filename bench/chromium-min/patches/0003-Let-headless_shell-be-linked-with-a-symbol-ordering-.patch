@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:11:50 +0000
+Subject: [PATCH] Let headless_shell be linked with a symbol ordering file on
+ Linux
+
+headless_orderfile_path names a list of symbols lld places first. Android has had this for its own browser since its
+ordering files began; without one, the functions a page uses are spread over the whole text segment, and each file
+fault maps the 16 pages around it.
+---
+ headless/BUILD.gn     | 11 +++++++++++
+ headless/headless.gni |  5 +++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/headless/BUILD.gn b/headless/BUILD.gn
+index fbb20e2348..187624bc7f 100644
+--- a/headless/BUILD.gn
++++ b/headless/BUILD.gn
+@@ -4,6 +4,7 @@
+ 
+ import("//build/config/c++/c++.gni")
+ import("//build/config/chrome_build.gni")
++import("//build/config/compiler/compiler.gni")
+ import("//build/config/python.gni")
+ import("//build/util/lastchange.gni")
+ import("//build/util/process_version.gni")
+@@ -908,6 +909,16 @@ executable("headless_shell") {
+     deps += [ ":generate_headless_shell_license_file" ]
+   }
+ 
++  if (headless_orderfile_path != "") {
++    assert(is_linux && use_lld)
++    ldflags = [
++      "-Wl,--symbol-ordering-file",
++      "-Wl," + rebase_path(headless_orderfile_path, root_build_dir),
++      "-Wl,--no-warn-symbol-ordering",
++    ]
++    inputs = [ headless_orderfile_path ]
++  }
++
+   if (!headless_use_embedded_resources) {
+     data = [
+       "$root_out_dir/headless_lib_data.pak",
+diff --git a/headless/headless.gni b/headless/headless.gni
+index f26c68c028..d1348ea982 100644
+--- a/headless/headless.gni
++++ b/headless/headless.gni
+@@ -12,4 +12,9 @@ declare_args() {
+ 
+   # Use Prefs component to access Local State and other preferences.
+   headless_use_prefs = true
++
++  # A list of symbols the linker places first and in this order, so that the
++  # code a page uses shares pages. Linux with lld only. Empty: the linker's own
++  # order.
++  headless_orderfile_path = ""
+ }

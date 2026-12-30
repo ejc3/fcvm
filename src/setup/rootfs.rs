@@ -1563,6 +1563,50 @@ pub fn get_kernel_profile(name: &str) -> Result<Option<KernelProfile>> {
         .cloned())
 }
 
+/// Whether kernel profile `name` boots a kernel that fcvm's own config names: the config
+/// built into this binary, not a `[guest] kernel`, a URL, a file or a build of the user's.
+pub fn profile_kernel_is_fcvms(name: &str) -> Result<bool> {
+    let (plan, _, _) = load_plan()?;
+    Ok(kernel_is_embedded(&plan, name, config_arch()))
+}
+
+fn kernel_is_embedded(plan: &Plan, name: &str, arch: &str) -> bool {
+    if name == "default" && plan.guest.kernel.is_some() {
+        return false;
+    }
+    let of = |plan: &Plan| plan.kernel_profiles.get(name)?.get(arch).cloned();
+    let Some(profile) = of(plan) else {
+        return false;
+    };
+    if profile.inherits_kernel() {
+        return name != "default" && kernel_is_embedded(plan, "default", arch);
+    }
+    let Some(own) = toml::from_str::<Plan>(EMBEDDED_CONFIG)
+        .ok()
+        .and_then(|plan| of(&plan))
+    else {
+        return false;
+    };
+    // Every key that says which kernel setup fetches or builds.
+    fn keys(p: &KernelProfile) -> impl PartialEq + '_ {
+        (
+            &p.kernel_url,
+            &p.kernel_archive_path,
+            &p.kernel_local_path,
+            &p.kernel_version,
+            &p.kernel_repo,
+            &p.build_inputs,
+            &p.kernel_sha,
+            &p.kernel_artifact_sha256,
+            &p.base_config_url,
+            &p.kernel_config,
+            &p.patches_dir,
+        )
+    }
+    let same = keys(&profile) == keys(&own);
+    same
+}
+
 /// The running host kernel's release (`uname -r`) when kernel profile `name` (None:
 /// "default") runs KVM in its guest (`KernelProfile::guest_kvm`), else None. A snapshot of
 /// such a guest restores only under the host kernel that took it.
@@ -3524,6 +3568,48 @@ fn layer2_setup_confinement_request() -> crate::confine::Request<'static> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_kernel_this_binarys_config_names_is_fcvms() {
+        use super::{kernel_is_embedded, KernelProfile, Plan, EMBEDDED_CONFIG};
+        fn shipped() -> Plan {
+            toml::from_str(EMBEDDED_CONFIG).unwrap()
+        }
+        fn default_kernel(plan: &mut Plan) -> &mut KernelProfile {
+            let arches = plan.kernel_profiles.get_mut("default").unwrap();
+            arches.get_mut("amd64").unwrap()
+        }
+        let is_fcvms = |plan: &Plan, name: &str| kernel_is_embedded(plan, name, "amd64");
+        assert!(is_fcvms(&shipped(), "default"));
+        assert!(kernel_is_embedded(&shipped(), "default", "arm64"));
+        assert!(!is_fcvms(&shipped(), "no-such-profile"));
+
+        let changes: [fn(&mut KernelProfile); 4] = [
+            |p| p.kernel_local_path = Some("/elsewhere/vmlinux".into()),
+            |p| p.kernel_url = Some("https://example.invalid/kernel.tar".into()),
+            |p| p.kernel_config = Some("my.conf".into()),
+            |p| p.kernel_version = "6.1".into(),
+        ];
+        for change in changes {
+            let mut plan = shipped();
+            change(default_kernel(&mut plan));
+            assert!(!is_fcvms(&plan, "default"));
+        }
+
+        let mut plan = shipped();
+        plan.guest.kernel = Some("/elsewhere/vmlinux".into());
+        assert!(!is_fcvms(&plan, "default"));
+
+        // A profile without a kernel of its own boots the default profile's.
+        let mut plan = shipped();
+        plan.kernel_profiles
+            .entry("mine".into())
+            .or_default()
+            .insert("amd64".into(), KernelProfile::default());
+        assert!(is_fcvms(&plan, "mine"));
+        default_kernel(&mut plan).kernel_local_path = Some("/elsewhere/vmlinux".into());
+        assert!(!is_fcvms(&plan, "mine"));
+    }
+
     /// A container can have busybox on PATH and no `which` program to look it up with.
     #[test]
     fn busybox_is_found_on_path_with_nothing_else_there() {
