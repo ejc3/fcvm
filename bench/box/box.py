@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run a benchmark on a machine of its own: launch, set up, smoke test, measure, copy back, shut down. See README.md."""
-import json, os, re, shlex, subprocess, sys, tempfile, time, tomllib
+import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -54,6 +54,8 @@ class Job:
     def __init__(self, where):
         self.dir = Path(where).resolve()
         self.name = self.dir.name
+        # Two directories can have one name. This names the job's driver and its machine.
+        self.key = re.sub(r"[^A-Za-z0-9-]", "-", self.name) + "-" + hashlib.sha256(str(self.dir).encode()).hexdigest()[:8]
         self.conf = {"args": [], "lease_hours": 4, "max_minutes": 180, "hold_minutes": 20, "kernel": "fcvm"}
         self.conf |= tomllib.loads((self.dir / "job.toml").read_text())
         for sub in ("logs", "results"):
@@ -101,21 +103,34 @@ class Box:
     def pull(self):
         return sh(["rsync", "-a", "-e", shlex.join(self._ssh()), f"ubuntu@{self.job.state['ip']}:bench/results/", f"{self.job.dir}/results/"], timeout=600)[0] == 0
 
+    def launched(self, slot, text):
+        if got := re.search(rf"^(?:launched|running) box={slot} .*?type=(\S+) ip=(\S+) id=(\S+)", text, re.M):
+            return {"slot": slot, "type": got[1], "ip": None if got[2] == "none" else got[2], "instance": got[3]}
+
+    def find(self, slot):
+        """This job's machine in a slot, or None. pbox refuses a machine with another owner."""
+        if re.search(r"state: *down", sh(["pbox", "status", str(slot)], timeout=60)[1]):
+            return None
+        return self.launched(slot, sh(["pbox", "up", str(slot), self.job.conf["flavor"], "--owner", self.owner()], self.job.log("launch"), 900)[1])
+
     def launch(self):
-        conf = self.job.conf
+        conf, trying = self.job.conf, self.job.state.get("trying")
+        if trying and (found := self.find(trying)):  # an earlier driver ended before pbox answered it
+            return found
         for slot in conf.get("slots", range(8, 0, -1)):
             if not re.search(r"state: *down", sh(["pbox", "status", str(slot)], timeout=60)[1]):
                 continue
+            self.job.note(trying=slot)
             _, text = sh(["pbox", "up", str(slot), conf["flavor"], *conf["args"], "--lease", f"{conf['lease_hours']}h", "--owner", self.owner()],
                          self.job.log("launch"), 2400)
-            if got := re.search(rf"^launched box={slot} .*?type=(\S+) ip=(\S+) id=(\S+)", text, re.M):
-                return {"slot": slot, "type": got[1], "ip": got[2], "instance": got[3]}
+            if found := self.launched(slot, text):
+                return found
             if got := re.search(r"Launched .* as (i-[0-9a-f]+)", text):
                 return {"slot": slot, "instance": got[1], "ip": None}
         raise Failed("no free slot or no capacity; see logs/launch.log")
 
     def owner(self):
-        return f"bench-{self.job.name}"
+        return f"bench-{self.job.key}"
 
     def down(self):
         state = self.job.state
@@ -136,6 +151,10 @@ class Driver:
     def launch(self):
         if not self.job.state.get("instance"):
             self.job.note(**self.box.launch(), launched=self.now())
+        if not self.job.state.get("ip"):
+            found = self.box.find(self.job.state["slot"]) or {}
+            if found.get("instance") == self.job.state["instance"]:
+                self.job.note(ip=found["ip"])
         if not self.job.state.get("ip"):
             raise Failed("the machine launched but pbox never reached it; see logs/launch.log")
         for _ in range(90):
@@ -187,6 +206,9 @@ class Driver:
 
     def store(self):
         self.step("store", "timeout 600 cloud-init status --wait > /dev/null 2>&1; bash bench/setup.sh store 2>&1", 900, "STORE-DONE")
+        # The trees' build output is on the store, and a store in memory does not outlive the kernel's reboot.
+        if any(self.box.ssh(f"test -x bench/src/{shlex.quote(arm)}/target/release/fcvm")[0] for arm in self.job.conf["revs"]):
+            self.build()
 
     def inputs(self):
         self.box.push(f"{self.job.dir}/job.sh", "bench/")
@@ -200,15 +222,21 @@ class Driver:
     def run(self):
         # The job outlives this connection and this host. It is started once: a restart finds its mark, and
         # leaves a running job's files alone.
-        if "STARTED" not in self.box.ssh("[ ! -e bench/results/started ] || echo STARTED")[1]:
+        code, text = self.box.ssh("[ ! -e bench/results/started ] || echo STARTED")
+        if code:
+            raise Failed(f"cannot tell whether the run is going: {tail(text)}")
+        if "STARTED" not in text:
             self.inputs()
-        self.box.ssh("cd bench && { [ -e results/started ] || { touch results/started; "
+        code, text = self.box.ssh("cd bench && { [ -e results/started ] || { touch results/started; "
                      "nohup setsid bash -c 'bash job.sh run > results/run.log 2>&1; echo $? > results/exit' > /dev/null 2>&1 < /dev/null & }; }")
-        lost = 0
-        while not (self.job.dir / "results/exit").exists():
+        if code:
+            raise Failed(f"cannot start the run: {tail(text)}")
+        lost, ended = 0, False
+        while not ended:  # only a whole copy says so: the exit status can arrive without its log
             self.sleep(60)
             self.in_time()
             lost = 0 if self.box.pull() else lost + 1
+            ended = not lost and (self.job.dir / "results/exit").exists()
             if lost >= 10:
                 raise Failed("no contact with the machine for 10 minutes")
         text = (self.job.dir / "results/run.log").read_text()
@@ -242,11 +270,18 @@ class Driver:
         except Exception as error:
             why = str(error) or repr(error)
         state = self.job.state
-        saved = not state.get("ip") or self.box.pull()
+        since = self.now()
+        for _ in range(5):  # the machine is the only place they are, but it is not kept long past its time
+            saved = not state.get("ip") or self.box.pull()
+            if saved or self.now() - since > 600:
+                break
+            self.sleep(30)
+        if not saved:
+            why = f"the last copy of the results failed. {why}"
         if not self.box.down():
             end, why = "BOX STILL UP", f"{state['instance']} could not be shut down. {why}"
         else:
-            end, why = ("FAILED" if why else "DONE"), why or ("" if saved else "the last copy of the results failed")
+            end, why = ("FAILED" if why else "DONE"), why
         self.job.note(status=end, why=why)
         return end
 
@@ -299,13 +334,15 @@ def wait(job, every=5):
 
 
 def unit(job):
-    return f"bench-box-{re.sub(r'[^A-Za-z0-9-]', '-', job.name)}.service"
+    return f"bench-box-{job.key}.service"
 
 
 def start(job):
     """Drive the job from a systemd user unit, which outlives this session and a reboot of this host."""
     if job.state.get("status") in ("STARTING", "RUNNING", "HELD", "BOX STILL UP"):
         raise Failed(f"this job is {job.state['status']} already")
+    if "Linger=yes" not in sh(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"])[1]:
+        raise Failed("the driver would end with your login session; run `loginctl enable-linger` first")
     preflight(job)
     if job.state:  # an earlier run: keep it, and start clean
         old = job.dir / f"earlier-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -317,13 +354,14 @@ def start(job):
     where = Path.home() / ".config/systemd/user" / unit(job)
     where.parent.mkdir(parents=True, exist_ok=True)
     where.write_text(f"[Unit]\nDescription=fcvm benchmark {job.name}\n[Service]\nWorkingDirectory={job.dir}\nEnvironment=\"PATH={os.environ['PATH']}\"\n"
-                     f"ExecStart={sys.executable} {HERE / 'box.py'} drive {job.dir}\nRestart=on-failure\nRestartSec=30\nKillMode=process\n"
+                     f"ExecStart={sys.executable} {HERE / 'box.py'} drive {job.dir}\nRestart=on-failure\nRestartSec=30\n"
                      "[Install]\nWantedBy=default.target\n")
     job.note(status="STARTING", driver=None, why="")
     for command in (["daemon-reload"], ["enable", "--now", unit(job)]):
         code, text = sh(["systemctl", "--user", *command])
         if code:
-            raise Failed(f"systemctl {command[0]}: {tail(text)}")
+            job.note(status="FAILED", why=f"systemctl {command[0]}: {tail(text)}")
+            raise Failed(job.state["why"])
 
 
 def main(argv):
@@ -343,9 +381,11 @@ def main(argv):
         if verb == "resume":
             if job.state.get("status") not in ("HELD", "RUNNING", "STARTING"):
                 raise Failed(f"nothing to resume: this job is {job.state.get('status', 'not started')}")
+            before = job.state
             job.note(status="STARTING", driver=None, why="")
             code, text = sh(["systemctl", "--user", "restart", unit(job)])
             if code:
+                job.note(**before)
                 raise Failed(f"systemctl restart: {tail(text)}")
     except Failed as error:
         print(f"{verb}: {error}", file=sys.stderr)

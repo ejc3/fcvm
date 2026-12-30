@@ -145,6 +145,120 @@ class BoxTest(unittest.TestCase):
         self.assertIn(("job.sh", tuple(machine.steps[:-1])), sent)
         self.assertEqual(machine.steps[-2:], ["run", "run"])
 
+    def test_a_machine_from_an_interrupted_launch_is_found_again(self):
+        """pbox answers from a table; the first driver ends while `pbox up` is still working."""
+        calls = []
+        def pbox(argv, log=None, timeout=None):
+            calls.append(argv)
+            if argv[1] == "status":
+                return 0, "state:  down" if "up" not in [c[1] for c in calls] else "state:  RUNNING at 192.0.2.1"
+            if len([c for c in calls if c[1] == "up"]) == 1:
+                raise KeyboardInterrupt
+            return 0, "running box=8 region=r az=z type=metal ip=192.0.2.1 id=i-7 work=persistent"
+        self.job.conf["args"] = ["--local-nvme"]
+        with patch.object(box, "sh", pbox):
+            with self.assertRaises(KeyboardInterrupt):
+                box.Box(self.job).launch()
+            found = box.Box(self.job).launch()
+        self.assertEqual((found["slot"], found["instance"], found["ip"]), (8, "i-7", "192.0.2.1"))
+        self.assertNotIn("--local-nvme", calls[-1])  # pbox refuses that flag on a machine that is already up
+
+    def test_a_machine_without_an_address_gets_one_on_resume(self):
+        machine, asked = FakeBox(self.job), []
+        machine.launch = lambda: {"slot": 3, "type": "metal", "ip": None, "instance": "i-0"}
+        def find(slot):
+            asked.append(slot)
+            return {"ip": "192.0.2.1", "instance": "i-0"} if len(asked) > 1 else None
+        machine.find = find
+        self.assertEqual(self.drive(machine, repair=True), "DONE")
+
+    def test_a_copy_cut_short_is_not_read(self):
+        machine, whole = FakeBox(self.job), []
+        def pull():
+            if "run" not in machine.steps:
+                return True
+            (self.job.dir / "results/exit").write_text("0")
+            whole.append(1)
+            if len(whole) < 3:
+                return False  # the exit status came, the log did not
+            (self.job.dir / "results/run.log").write_text("RUN-DONE\n")
+            return True
+        machine.pull = pull
+        self.assertEqual(self.drive(machine), "DONE")
+
+    def test_results_that_cannot_be_copied_are_not_done(self):
+        machine = FakeBox(self.job)
+        real, after = machine.pull, []
+        def pull():
+            if self.job.state["phase"] == "run" and (self.job.dir / "results/exit").exists():
+                after.append(1)
+                return False
+            return real()
+        machine.pull = pull
+        self.assertEqual(self.drive(machine), "FAILED")
+        self.assertGreater(len(after), 3)
+        self.assertIn("copy", self.job.state["why"])
+
+    def test_no_answer_about_a_run_is_not_no_run(self):
+        machine, asked, sent = FakeBox(self.job), [], []
+        real = machine.ssh
+        def ssh(command, log=None, timeout=0):
+            if "echo STARTED" in command and not asked:
+                asked.append(1)
+                return 255, ""
+            return real(command, log, timeout)
+        machine.ssh = ssh
+        machine.push = lambda source, target: sent.append((Path(source).name, self.job.state["status"], self.job.state["phase"]))
+        self.assertEqual(self.drive(machine), "FAILED")  # held, and nobody repaired it
+        self.assertNotIn(("job.sh", "RUNNING", "run"), sent)
+
+    def test_a_run_that_did_not_start_is_held(self):
+        machine = FakeBox(self.job)
+        real = machine.ssh
+        machine.ssh = lambda command, log=None, timeout=0: (255, "") if "job.sh run" in command else real(command, log, timeout)
+        machine.pull = lambda: True
+        self.assertEqual(self.drive(machine, now=iter(range(1000, 10**7, 5)).__next__), "FAILED")
+        self.assertIn("HELD run", self.job.log("driver").read_text())
+
+    def test_trees_lost_with_a_store_in_memory_are_built_again(self):
+        machine = FakeBox(self.job)
+        real = machine.ssh
+        def ssh(command, log=None, timeout=0):
+            if "test -x" in command:
+                return (0 if machine.steps[-1] == "build" else 1), ""
+            return real(command, log, timeout)
+        machine.ssh = ssh
+        self.assertEqual(self.drive(machine), "DONE")
+        self.assertEqual(machine.steps, ["setup", "build", "build", "kernel", "store", "build", "build", "smoke", "run"])
+
+    def test_jobs_of_one_name_have_drivers_and_machines_of_their_own(self):
+        other = Path(self.dir.parent) / "x" / "t"
+        other.mkdir(parents=True)
+        (other / "job.toml").write_text('flavor = "kvm-192"\n[revs]\n')
+        other = box.Job(other)
+        self.assertNotEqual(box.unit(self.job), box.unit(other))
+        self.assertNotEqual(box.Box(self.job).owner(), box.Box(other).owner())
+
+    def start(self, answers):
+        """Start the job where systemctl and loginctl answer as told. Returns why it was refused."""
+        def answer(argv, log=None, timeout=None):
+            for word, said in answers.items():
+                if word in argv:
+                    return said
+            return 0, "Linger=yes"
+        with patch.object(box, "sh", answer), patch.object(box, "preflight"), patch.dict(os.environ, HOME=str(self.dir)):
+            with self.assertRaises(box.Failed) as refused:
+                box.start(self.job)
+        return str(refused.exception)
+
+    def test_a_driver_that_would_end_with_the_session_is_not_started(self):
+        self.assertIn("enable-linger", self.start({"loginctl": (0, "Linger=no")}))
+        self.assertEqual(self.job.state, {})
+
+    def test_a_driver_systemd_would_not_start_leaves_a_job_that_can_be_started(self):
+        self.assertIn("systemctl", self.start({"enable": (1, "no")}))
+        self.assertEqual(self.job.state["status"], "FAILED")
+
     def test_a_restarted_driver_goes_on_with_the_same_machine(self):
         self.job.note(phase="store", slot=3, ip="192.0.2.1", instance="i-0", launched=1000)
         self.assertEqual(self.drive(FakeBox(self.job)), "DONE")
