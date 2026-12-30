@@ -15,6 +15,9 @@ use tracing::debug;
 /// instead of copy-on-write (btrfs nodatacow, `chattr +C`).
 pub(crate) const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
 
+/// `FS_COMPR_FL` from linux/fs.h: the file is compressed (`chattr +c`).
+pub(crate) const FS_COMPR_FL: libc::c_int = 0x0000_0004;
+
 /// The inode flags of `file` (FS_IOC_GETFLAGS), or `None` on a filesystem without them.
 pub(crate) fn inode_flags(file: &File) -> Option<libc::c_int> {
     let mut flags: libc::c_int = 0;
@@ -40,7 +43,8 @@ pub(crate) fn is_nodatacow(file: &File) -> bool {
 }
 
 /// Mark the empty `file` nodatacow, and report whether it is now. A filesystem without the
-/// flag (tmpfs, ext4, a FUSE mount) leaves the file as it is and returns false.
+/// flag (tmpfs, ext4, a FUSE mount) leaves the file as it is and returns false. btrfs refuses
+/// the flag beside the one for compression, which a file has from a directory under `chattr +c`.
 pub(crate) fn make_nodatacow(file: &File) -> bool {
     let Some(flags) = inode_flags(file) else {
         return false;
@@ -48,7 +52,15 @@ pub(crate) fn make_nodatacow(file: &File) -> bool {
     if flags & FS_NOCOW_FL != 0 {
         return true;
     }
-    match set_inode_flags(file, flags | FS_NOCOW_FL) {
+    // Two calls: the flag is refused while the file still has the other one.
+    let uncompressed = flags & !FS_COMPR_FL;
+    let marked = if uncompressed == flags {
+        Ok(())
+    } else {
+        set_inode_flags(file, uncompressed)
+    }
+    .and_then(|()| set_inode_flags(file, uncompressed | FS_NOCOW_FL));
+    match marked {
         Ok(()) => is_nodatacow(file),
         Err(error) => {
             debug!(%error, "the filesystem refused the nodatacow flag");
