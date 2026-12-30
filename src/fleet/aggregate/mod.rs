@@ -141,6 +141,20 @@ impl Options {
         ((self.late.as_secs_f64() * self.fps as f64) as i64 + 2).max(2 * self.hold_slots)
     }
 
+    /// How many slots on from the one just drawn the compositor draws next, when every tile has
+    /// frames for `ready` slots more. A picture takes the encoder longer than a slot while other
+    /// work has the CPU; from half of [`Self::skip_ahead`] on it leaves out single slots, more
+    /// of them the further behind it is, so that it does not reach `skip_ahead` and drop
+    /// that many at once. A slot that waits for a late tile is not behind: that tile has no
+    /// frame past it.
+    fn step(&self, ready: i64) -> i64 {
+        let from = self.skip_ahead() / 2 + 1;
+        match ready >= from {
+            true => 2 + (ready - from) / self.hold_slots.max(1),
+            false => 1,
+        }
+    }
+
     /// Slots of frames each tile of a warming pipeline keeps until it is ready: half a second,
     /// and at least the slots a tile may be late. A tile that skips slots keeps fewer frames,
     /// not older ones. The new composite starts at the first frame every tile still holds, so
@@ -1503,10 +1517,23 @@ async fn composite(
                 .iter()
                 .filter_map(|f| f.keys().next_back().copied())
                 .max();
+            // The slots that wait for this compositor alone: every tile has their frames.
+            let ready = (0..n)
+                .filter(|&i| tiles.live[i] && (tiles.came[i] || !told))
+                .map(|i| tiles.frames[i].keys().next_back().map_or(0, |m| m - k))
+                .min()
+                .unwrap_or(0);
             next = Some(match newest {
                 Some(m) if m - (k + 1) > opts.skip_ahead() && k >= catch_up_until => {
-                    m - opts.hold_slots
+                    let to = m - opts.hold_slots;
+                    tracing::warn!(
+                        slot = k,
+                        slots = to - k - 1,
+                        "the composite fell too far behind its tiles: dropped slots"
+                    );
+                    to
                 }
+                _ if k >= catch_up_until => k + opts.step(ready),
                 _ => k + 1,
             });
         }
