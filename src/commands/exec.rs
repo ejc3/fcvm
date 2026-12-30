@@ -1008,7 +1008,15 @@ pub async fn run_exec_in_vm_captured_within(
     vm_id: &str,
     answer_within: Option<std::time::Duration>,
 ) -> Result<ExecOutput> {
-    run_captured(vsock_socket, command, in_container, vm_id, None, answer_within).await
+    run_captured(
+        vsock_socket,
+        command,
+        in_container,
+        vm_id,
+        None,
+        answer_within,
+    )
+    .await
 }
 
 /// [`run_exec_in_vm_captured`] for a caller that stops waiting after `limit`: the connect is
@@ -1022,7 +1030,15 @@ pub async fn run_exec_in_vm_captured_by(
     limit: std::time::Duration,
 ) -> Result<ExecOutput> {
     let until = Some(std::time::Instant::now() + limit);
-    run_captured(vsock_socket, command, in_container, vm_id, until, Some(limit)).await
+    run_captured(
+        vsock_socket,
+        command,
+        in_container,
+        vm_id,
+        until,
+        Some(limit),
+    )
+    .await
 }
 
 async fn run_captured(
