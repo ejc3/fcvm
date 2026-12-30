@@ -34,15 +34,21 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
         if not cmd or int(pid) == os.getpid():
             continue
         comm = open(f"/proc/{pid}/comm").read().strip()
-        maps, pm = open(f"/proc/{pid}/maps").read().splitlines(), open(f"/proc/{pid}/pagemap", "rb", 0)
+        smaps, pm = open(f"/proc/{pid}/smaps").read().splitlines(), open(f"/proc/{pid}/pagemap", "rb", 0)
     except OSError:
         continue
     kind = re.search(r"--type=(\S+)", cmd)
-    out = []
-    for l in maps:
+    out, maps = [], []  # each mapping's fields and its resident KiB
+    for l in smaps:
         p = l.split(None, 5)
+        if not p[0].endswith(":"):
+            maps.append([p, 0])
+        elif p[0] == "Rss:":
+            maps[-1][1] = int(p[1])
+    for p, rss in maps:
         a, b = (int(x, 16) for x in p[0].split("-"))
-        if p[1].startswith("---"):  # address space a browser reserves by the gigabyte; nothing is in it
+        # A browser reserves address space by the gigabyte. Most of it holds nothing and is not walked.
+        if p[1].startswith("---") and not rss:
             continue
         runs, at, end = [], a // PAGE, b // PAGE
         while at < end:

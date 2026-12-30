@@ -6,6 +6,14 @@ import json
 import mmap
 import os
 import pathlib
+import array
+import base64
+import contextlib
+import io
+import platform
+import runpy
+import resource
+import signal
 import shutil
 import subprocess
 import sys
@@ -13,6 +21,7 @@ import tempfile
 import time
 import types
 import unittest
+import zlib
 from unittest import mock
 
 BENCH = pathlib.Path(__file__).resolve().parents[1]
@@ -38,6 +47,10 @@ case "$1" in
     cat "$dir/shell/chrome-headless-shell" > "$CALLS/built-${tag##*/}";;
 esac
 """
+
+
+def no_core():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 def until(what, true):
@@ -229,7 +242,7 @@ class CleanUp(unittest.TestCase):
     def test_fault_around_is_restored_when_a_container_cannot_be_removed(self):
         (self.dir / "node/bin").mkdir(parents=True)
         stubs(self.dir, sudo='case "$1" in cat) echo 65536;; tee) cat >> "$CALLS/written";; *) exit 0;; esac',
-              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; inspect*) echo 1;; rm*) exit 1;; esac',
+              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; logs*) echo "CHROMIUM_BENCH_READY x";; inspect*) echo 1;; rm*) exit 1;; esac',
               curl="exit 0", node="exit 0", sleep="exit 0")
         r = self.run_bash(str(MIN / "touched.sh"), "image", str(self.dir / "out"))
         self.assertNotEqual(r.returncode, 0, r.stderr)
@@ -238,7 +251,7 @@ class CleanUp(unittest.TestCase):
     def test_fault_around_that_cannot_be_restored_fails_the_run(self):
         (self.dir / "node/bin").mkdir(parents=True)
         stubs(self.dir, sudo='case "$1" in cat) echo 65536;; tee) read -r v; echo "$v" >> "$CALLS/written"; [ "$v" = 4096 ];; *) exit 0;; esac',
-              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; inspect*) echo 1;; esac',
+              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; logs*) echo "CHROMIUM_BENCH_READY x";; inspect*) echo 1;; esac',
               curl="exit 0", node="exit 0", sleep="exit 0")
         r = self.run_bash(str(MIN / "touched.sh"), "image", str(self.dir / "out"))
         self.assertEqual((self.dir / "written").read_text().split(), ["4096", "65536"], r.stderr[-400:])
@@ -305,6 +318,110 @@ class CleanUp(unittest.TestCase):
                 self.assertEqual((r.returncode, (store / path).read_text()), (0, "whole\n"), r.stderr[-400:])
 
 
+class WarmUp(unittest.TestCase):
+    """touched.sh and functions.sh draw only once the image's entry script says its warm-up ended."""
+
+    def run_script(self, script, logs, **env):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "node/bin").mkdir(parents=True)
+            (d / "table").touch()
+            # DevTools answers at once; `logs` says when the warm-up ends; the first drawing notes what it found and ends the run.
+            stubs(d, sudo='case "$1" in cat) echo 65536;; *) cat > /dev/null;; esac', curl="exit 0", sleep="exit 0", gcc="exit 0",
+                  node='[ -e "$CALLS/warm" ] && echo warm >> "$CALLS/drawn" || echo early >> "$CALLS/drawn"; exit 1',
+                  podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; inspect*) echo 1;;\n'
+                         f'logs*) echo "chromium-bench: warming renderer"; {logs};; esac')
+            args = ["image", str(d / "out")] if script == "touched.sh" else ["image", str(d / "table"), str(d / "out"), "1"]
+            r = subprocess.run(["bash", str(MIN / script), *args], capture_output=True, text=True, timeout=GUARD,
+                               env={**os.environ, "CALLS": str(d), "WORK": str(d), "PATH": f"{d}/bin:{os.environ['PATH']}", **env})
+            drawn = d / "drawn"
+            return r, drawn.read_text().split() if drawn.exists() else []
+
+    def test_nothing_is_drawn_before_the_warm_up_ends(self):
+        third = ('echo >> "$CALLS/asked"; if [ "$(wc -l < "$CALLS/asked")" -ge 3 ]; then touch "$CALLS/warm"; '
+                 'echo "CHROMIUM_BENCH_READY cdp=x"; fi')
+        for script in ("touched.sh", "functions.sh"):
+            with self.subTest(script=script):
+                r, drawn = self.run_script(script, third)
+                self.assertEqual(drawn, ["warm"], r.stderr[-400:])
+
+    def test_an_image_that_never_says_so_fails_the_run(self):
+        for script in ("touched.sh", "functions.sh"):
+            with self.subTest(script=script):
+                r, drawn = self.run_script(script, "true", WARM_TRIES="5")
+                self.assertEqual((r.returncode != 0, drawn), (True, []), r.stderr[-400:])
+                self.assertIn("BLOCKED", r.stderr)
+                self.assertIn("CHROMIUM_BENCH_READY", r.stderr)
+
+
+class Smaps(unittest.TestCase):
+    def test_the_browsers_own_file_under_tmp_is_not_shared_memory(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in {"cgroup.procs": "", "memory.stat": "", "memory.current": "0", "memory.peak": "0"}.items():
+                pathlib.Path(d, name).write_text(text)
+            with mock.patch.object(sys, "argv", ["smaps.py", d]), contextlib.redirect_stdout(io.StringIO()):
+                kind = runpy.run_path(str(MIN / "smaps.py"))["kind"]
+        binary = "/tmp/build/chrome-headless-shell"
+        self.assertEqual(kind(binary, "r-xp", binary), "browser text")
+        self.assertEqual(kind("/tmp/.org.chromium.Chromium.x (deleted)", "rw-s", binary), "shared memory")
+        self.assertEqual(kind("/tmp/other", "rw-s", binary), "shared memory")
+
+
+class Guest(unittest.TestCase):
+    def test_resident_pages_of_a_mapping_without_permissions_are_listed(self):
+        """guest.py on files that stand in for /proc: one process, whose ---p mapping has a resident page."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+
+            def pagemap(page, pfn):
+                return b"\0" * (page * 8) + array.array("Q", [1 << 63 | pfn]).tobytes()
+
+            files = {"proc/iomem": "00000000-00000fff : System RAM\n", "proc/kpageflags": "\0" * 8, "proc/meminfo": "",
+                     "proc/self/maps": "00005000-00006000 r--s 00000000 00:01 3 /dev/shm/browser-memory-mark\n",
+                     "proc/self/pagemap": pagemap(5, 77), "proc/7/cmdline": "browser\0", "proc/7/comm": "browser\n",
+                     "proc/7/pagemap": pagemap(1, 42)}
+            line = "00001000-00002000 ---p 00000000 00:00 0\n"
+            files["proc/7/maps"], files["proc/7/smaps"] = line, line + "Size: 4 kB\nRss: 4 kB\n"
+            for name, text in files.items():
+                (d / name).parent.mkdir(parents=True, exist_ok=True)
+                (d / name).write_bytes(text if isinstance(text, bytes) else text.encode())
+
+            def redirected(path, *args, **kwargs):
+                return open(d / str(path).lstrip("/").replace("dev/shm/", ""), *args, **kwargs)
+
+            out = io.StringIO()
+            with mock.patch("os.listdir", return_value=["7"]), mock.patch("os.getpid", return_value=8), mock.patch("os.sysconf", return_value=4096), \
+                    contextlib.redirect_stdout(out):
+                runpy.run_path(str(BENCH / "browser-memory/guest.py"), init_globals={"open": redirected}, run_name="__main__")
+        head = json.loads(zlib.decompress(base64.b64decode(out.getvalue())).split(b"\n", 1)[0])
+        self.assertEqual(head["procs"][0]["maps"], [["---p", "", 4096, [[42, 1]]]])
+
+
+@unittest.skipUnless(platform.machine() == "aarch64", "fnrec.c puts arm64 breakpoints in a running program")
+class Recorder(unittest.TestCase):
+    def test_a_function_that_starts_with_its_own_brk_dies_of_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "p.c").write_text(r'''
+#include <stdio.h>
+#include <string.h>
+__asm__(".text\n.balign 4096\n.globl plain\nplain: ret\n.globl trapping\ntrapping: brk #0\nret\n");
+void plain(void), trapping(void);
+int main(int c, char **v) {
+  if (c > 1 && !strcmp(v[1], "table")) { unsigned long a[2] = {(unsigned long)plain, (unsigned long)trapping}; fwrite(a, 8, 2, stdout); return 0; }
+  plain(); puts("ran"); fflush(stdout); trapping(); return 0;
+}
+''')
+            for cmd in (["gcc", "-O1", "-no-pie", "-o", "p", "p.c"],
+                        ["gcc", "-O2", "-shared", "-fPIC", "-Wno-unused-result", "-o", "fnrec.so", str(MIN / "build/fnrec.c"), "-ldl"]):
+                subprocess.run(cmd, cwd=d, check=True, timeout=GUARD)
+            (d / "table").write_bytes(subprocess.run([d / "p", "table"], capture_output=True, check=True, timeout=GUARD).stdout)
+            r = subprocess.run([d / "p"], capture_output=True, text=True, timeout=GUARD, preexec_fn=no_core,
+                               env={**os.environ, "LD_PRELOAD": str(d / "fnrec.so"), "FNREC": str(d / "table"),
+                                    "FNREC_HITS": str(d / "hits"), "FNREC_NAME": "p"})
+            self.assertEqual((r.returncode, r.stdout, (d / "hits").read_bytes()), (-signal.SIGTRAP, "ran\n", b"\1\1"), r.stderr)
+
+
 class GuestBounds(unittest.TestCase):
     def test_memory_given_back_at_the_end_of_the_mapping_is_inside_the_guest(self):
         """The file's mapping is at 0x10000 and 16 pages long; its last 4 pages were given back and are anonymous."""
@@ -369,10 +486,36 @@ class Probe(unittest.TestCase):
             for i in (1, 4, 7):
                 ctypes.memset(at + i * page, ord("w"), page)
             ctypes.string_at(at, page)
-            own, present = probe.own_pages(os.getpid(), f.name)
+            own, present, _ = probe.own_pages(os.getpid(), f.name)
             self.assertEqual(sorted(off // page for off in own), [1, 4, 7])
             self.assertGreaterEqual(present, 4)
             self.assertEqual(probe.page_at(os.getpid(), f.name, 4 * page), b"w" * page)
+
+
+    def probe(self):
+        spec = importlib.util.spec_from_file_location("probe", BENCH / "browser-memory/probe.py")
+        probe = importlib.util.module_from_spec(spec)
+        with mock.patch("os.uname", return_value=types.SimpleNamespace(machine="aarch64")):
+            spec.loader.exec_module(probe)
+        return probe
+
+    def test_present_and_swapped_pages_are_counted_apart(self):
+        probe = self.probe()
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            # a page still the file's, an anonymous one, one in swap, and none
+            (d / "pagemap").write_bytes(array.array("Q", [1 << 63 | 1 << 61, 1 << 63, 1 << 62, 0]).tobytes())
+            (d / "mem").write_bytes(b"w" * probe.PAGE * 4)
+            (d / "image").write_bytes(b"s" * probe.PAGE * 4)
+            probe.open = lambda path, *a: open(d / os.path.basename(path), *a)
+            probe.regions_of = lambda fc, image: [(0, probe.PAGE * 4, 0)]
+            own, present, swapped = (*probe.own_pages(1, "/x/image"), None)[:3]
+        self.assertEqual((sorted(own), present, swapped), ([probe.PAGE, probe.PAGE * 2], 2, 1))
+
+    def test_a_page_without_flags_is_not_called_free(self):
+        probe = self.probe()
+        self.assertEqual(probe.kernel_name(probe.KPF["BUDDY"]), "free again")
+        self.assertNotEqual(probe.kernel_name(0), "free again")
 
 
 class Tracer(unittest.TestCase):

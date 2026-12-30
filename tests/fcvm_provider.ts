@@ -87,11 +87,13 @@ export const fcvm = defineProvider<FcvmSandbox, FcvmConfig>({
       },
       getInfo: async (s) => {
         // Fails for a sandbox that serve no longer has: destroyed, or past its lifetime.
-        await call(s.config, 'GET', gateway(s.id));
+        // Serve still has one that has stopped until its reaper removes it.
+        const data = await call(s.config, 'GET', gateway(s.id));
+        const status = data.status === 'healthy' ? 'running' : data.status === 'stopped' ? 'stopped' : 'error';
         return {
           id: s.id,
           provider: 'fcvm',
-          status: 'running' as const,
+          status,
           createdAt: s.createdAt,
           timeout: s.timeout,
           metadata: {},
