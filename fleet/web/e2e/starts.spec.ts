@@ -17,9 +17,9 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   await expect(page.getByTestId("starts-board")).toBeVisible();
   await expect(page.getByTestId("starts-provenance")).toContainText("Simulated feed");
 
-  // The board's default, for a viewer who arrives alone: Show, on the Christmas scene.
+  // The board's default, for a viewer who arrives alone: Show, on the New Year scene.
   await expect(page.getByTestId("starts-mode-show")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("starts-scene-christmas")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("starts-scene-new-year")).toHaveAttribute("aria-pressed", "true");
   // The rate below is Ping's: every flap a start.
   await page.getByTestId("starts-mode-ping").click();
 

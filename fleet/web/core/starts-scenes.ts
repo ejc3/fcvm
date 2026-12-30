@@ -33,10 +33,10 @@ export const BEAT_SCENES_UNSAID: readonly number[] = [1, 3];
 
 /**
  * The board a Starts host starts with and returns to for a viewer who arrives alone, and what the
- * page shows before its first keyframe: Show, on the Christmas scene. `DEFAULT_BOARD` in
+ * page shows before its first keyframe: Show, on the New Year scene. `DEFAULT_BOARD` in
  * src/fleet/starts.rs is the same (core/test/starts-default.test.ts).
  */
-export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 1 };
+export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 6 };
 
 /**
  * The scenes (ids below this) a host draws when its `sync_reply` does not say how many it has

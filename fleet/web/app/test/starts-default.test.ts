@@ -54,11 +54,11 @@ async function blip(host: MockStartsHost, client: StartsClient, meanwhile: () =>
 }
 
 describe("StartsClient and the default board", () => {
-  it("shows Show and Christmas while no keyframe has arrived, and asks the host for nothing", async () => {
+  it("shows Show and New Year while no keyframe has arrived, and asks the host for nothing", async () => {
     const { host, client } = await open({ silent: true });
     client.start();
     await until(client, "connected", () => client.connected);
-    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 6]);
     expect(chosen(host)).toEqual([]);
   });
 
@@ -75,7 +75,7 @@ describe("StartsClient and the default board", () => {
     host.received.length = 0;
     await blip(host, client);
     await later(client);
-    expect([...seen]).toEqual([JSON.stringify(["ping", 1, false, true])]);
+    expect([...seen]).toEqual([JSON.stringify(["ping", 6, false, true])]);
     expect(client.state.appliedBoardMode).toBe("ping");
     expect(chosen(host).sort()).toEqual(["audio_sync", "mode", "ram_disk"]);
   });
@@ -86,7 +86,7 @@ describe("StartsClient and the default board", () => {
     await until(client, "the first keyframe", () => client.state.appliedBoardMode === "show");
     await blip(host, client);
     await later(client);
-    expect(identity(client).slice(0, 2)).toEqual(["show", 1]);
+    expect(identity(client).slice(0, 2)).toEqual(["show", 6]);
     expect(chosen(host)).toEqual([]);
   });
 
@@ -115,7 +115,7 @@ describe("StartsClient, back after a blip to a default board that others are wat
       client.sendMode("ping");
       await until(client, "Ping", () => client.state.mode === "ping");
       host.received.length = 0;
-      // While the page is away somebody else watches, and the board is Show on Christmas.
+      // While the page is away somebody else watches, and the board is Show on New Year.
       let other: WebSocket | null = null;
       await blip(host, client, async () => {
         other = new WebSocket(client.url);
@@ -123,7 +123,7 @@ describe("StartsClient, back after a blip to a default board that others are wat
         host.choose({ type: "mode", mode: "show" });
       });
       await later(client);
-      expect([client.state.mode, client.state.sceneId]).toEqual(["show", 1]);
+      expect([client.state.mode, client.state.sceneId]).toEqual(["show", 6]);
       expect(chosen(host)).toEqual([]);
       other!.close();
     });
@@ -267,7 +267,7 @@ describe("StartsClient, a viewer's press", () => {
     await until(client, "a board", () => client.state.lastSummary !== null);
     client.choose({ mode: "ping" });
     client.choose({ mode: "ping" });
-    expect(client.getHud()).toMatchObject({ mode: "show", chosen: { mode: "ping", sceneId: 1 } });
+    expect(client.getHud()).toMatchObject({ mode: "show", chosen: { mode: "ping", sceneId: 6 } });
     await until(client, "the host's answer", () => client.state.mode === "ping");
     expect(client.state.asked).toBeNull();
     expect(host.received.filter((m) => m["type"] === "mode")).toEqual([{ type: "mode", mode: "ping" }]);

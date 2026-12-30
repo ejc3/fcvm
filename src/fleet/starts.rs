@@ -90,9 +90,9 @@ const MAX_PAINT_RETRIES: u8 = 3;
 const BEAT_PERIOD_US: u64 = 500_000;
 
 /// The mode and scene the board starts with, and returns to for a viewer who arrives while nobody
-/// else is connected: Show, on the Christmas scene. The page shows the same before its first
+/// else is connected: Show, on the New Year scene. The page shows the same before its first
 /// keyframe (`DEFAULT_BOARD` in fleet/web/core/starts-scenes.ts).
-const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 1);
+const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 6);
 
 /// The Show scenes with a song (Christmas, Firecracker, Fireworks, New Year): their VMs are held
 /// for the beat while a viewer has beat sync on. A `sync_reply` names them, and the page's scene
@@ -5611,12 +5611,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_board_is_show_on_the_christmas_scene() {
+    async fn a_new_board_is_show_on_the_new_year_scene() {
         let engine = SharedEngine::new(1);
         let (_rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
         assert_eq!(
             board_of(&StreamFrame::decode(&kf).unwrap()),
-            (StartsMode::Show, 1)
+            (StartsMode::Show, 6)
         );
     }
 
@@ -5636,7 +5636,7 @@ mod tests {
         .await;
         leave(first).await;
         let (_next, kf) = joined(addr).await;
-        assert_eq!(board_of(&kf), (StartsMode::Show, 1));
+        assert_eq!(board_of(&kf), (StartsMode::Show, 6));
         assert_eq!(kf.flags & STREAM_FLAG_RAM_DISK, STREAM_FLAG_RAM_DISK);
         assert_eq!(kf.flags & STREAM_FLAG_AUDIO_SYNC, 0);
     }

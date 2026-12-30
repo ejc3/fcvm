@@ -2299,8 +2299,8 @@ decide.
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
 host has no admission key.
 
-The board is one for everyone watching. A host starts it in Show on the Christmas scene (`mode`
-2, scene 1), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
+The board is one for everyone watching. A host starts it in Show on the New Year scene (`mode`
+2, scene 6), and a viewer who joins while no other socket is open finds that again, with `ram_disk`
 on, `audio_sync` off and no Remember card holding a viewer's color, whatever the last viewer left.
 Its pixels are not cleared: what was there
 stays until the scene's VMs flip it. A page shows the same before its first keyframe.
