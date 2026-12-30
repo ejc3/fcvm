@@ -1483,6 +1483,15 @@ pub(crate) fn effective_extra_boot_args(
     )
 }
 
+/// Whether the snapshot key says that Firecracker's virtio devices are on PCI.
+pub(crate) fn keyed_on_pci(
+    backend: Backend,
+    runtime_config: &crate::commands::common::RuntimeConfig,
+) -> bool {
+    backend == Backend::Firecracker
+        && crate::gpu::pci_transport_enabled(runtime_config.effective_firecracker_args().as_deref())
+}
+
 /// [`effective_extra_boot_args`] for a launcher that runs in a virtual machine or not.
 fn extra_boot_args_for(
     extra: Option<String>,
@@ -1889,6 +1898,8 @@ pub(crate) fn build_launch_config(
         drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args: effective_extra_boot_args(runtime_config, args),
+        // Launch-only config: the backend decides from the Firecracker arguments.
+        pci_transport: false,
         // Launch-only config: never hashed into a snapshot key, so the image
         // disk's build identity is not resolved here.
         image_disk_identity: None,
@@ -2675,6 +2686,17 @@ mod tests {
         let launched = select_vmm_binary(Backend::Firecracker, &runtime, &mut state).unwrap();
         assert_eq!(launched, firecracker);
         assert_eq!(state.config.firecracker_bin, Some(firecracker));
+    }
+
+    /// Cloud Hypervisor gets no Firecracker arguments, so they leave its snapshot key alone.
+    #[test]
+    fn only_firecracker_is_keyed_on_its_pci_transport() {
+        let on_pci = crate::commands::common::RuntimeConfig {
+            firecracker_args: Some("--enable-pci".to_string()),
+            ..Default::default()
+        };
+        assert!(keyed_on_pci(Backend::Firecracker, &on_pci));
+        assert!(!keyed_on_pci(Backend::CloudHypervisor, &on_pci));
     }
 
     /// A guest of a bare-metal host boots with the profile's own arguments and nothing
