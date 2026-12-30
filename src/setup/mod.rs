@@ -490,6 +490,7 @@ pub use nvidia::{
     profile_nvidia_driver_image, ModuleType,
 };
 pub use pasta::{ensure_pasta, get_pasta_for_config};
+pub use rootfs::profile_kernel_is_fcvms;
 pub use rootfs::{
     configured_profile_firecracker_commit, embedded_profile_firecracker_commit,
     ensure_fc_agent_initrd, ensure_rootfs, firecracker_args_enable_nv2, get_kernel_profile,

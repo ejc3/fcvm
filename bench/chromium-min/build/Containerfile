@@ -1,0 +1,5 @@
+# Everything a Chromium build runs that Chromium does not bring itself. The amd64 libraries are for its x64-only tools.
+FROM docker.io/library/ubuntu:24.04
+COPY debs/ /debs/
+RUN dpkg --add-architecture amd64 && export DEBIAN_FRONTEND=noninteractive && { dpkg --unpack --force-depends /debs/*.deb && dpkg --configure -a; } > /var/log/debs.log 2>&1 || { tail -30 /var/log/debs.log; exit 1; }
+RUN rm -rf /debs && dpkg --audit && clang-18 --version && cmake --version && python3 --version

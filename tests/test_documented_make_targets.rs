@@ -704,7 +704,12 @@ fn backticked_make_targets(doc: &str) -> BTreeSet<String> {
 #[test]
 fn design_and_instructions_only_name_targets_that_exist() {
     let makefile = makefile_targets(&repo_file("Makefile"));
-    for doc in ["DESIGN.md", ".claude/CLAUDE.md"] {
+    for doc in [
+        "DESIGN.md",
+        ".claude/CLAUDE.md",
+        "docs/reference/nested-virtualization.md",
+        "docs/reference/technical-reference.md",
+    ] {
         let documented = backticked_make_targets(&repo_file(doc));
         assert!(
             documented.contains("test-root"),
