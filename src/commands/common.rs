@@ -18207,20 +18207,34 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
 
     /// A store under `chattr +C`, whose directories make every new file nodatacow, with a root
     /// disk that is copy-on-write: `snapshot create` failed with "cp: failed to clone: Invalid
-    /// argument", because btrfs clones only between files of one kind.
+    /// argument", because btrfs clones only between files of one kind. The other way round, a
+    /// file made under `chattr +c` has the flag for compression, which nodatacow is refused beside.
     #[tokio::test]
     async fn a_reflink_copy_takes_its_sources_nodatacow_flag() {
-        use crate::storage::inode_flags::{is_nodatacow, make_nodatacow};
+        use crate::storage::inode_flags::{
+            is_nodatacow, make_nodatacow, set_inode_flags, FS_COMPR_FL,
+        };
         let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
-        let store = dir.path().join("store");
-        std::fs::create_dir(&store).unwrap();
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            (std::fs::File::open(&path).unwrap(), path)
+        };
+        let (_, ordinary) = folder("ordinary");
+        let (flagged, plain_store) = folder("plain");
+        assert!(make_nodatacow(&flagged));
+        let (flagged, compressed) = folder("compressed");
+        set_inode_flags(&flagged, FS_COMPR_FL).unwrap();
         let open = |path: &Path| std::fs::File::open(path).unwrap();
         let (cow, plain) = (dir.path().join("cow.raw"), dir.path().join("plain.raw"));
         std::fs::write(&cow, [1u8; 8192]).unwrap();
         assert!(make_nodatacow(&std::fs::File::create(&plain).unwrap()));
         std::fs::write(&plain, [2u8; 8192]).unwrap();
-        assert!(make_nodatacow(&open(&store)));
-        for (source, into) in [(&cow, store.as_path()), (&plain, dir.path())] {
+        for (source, into) in [
+            (&cow, &plain_store),
+            (&plain, &ordinary),
+            (&plain, &compressed),
+        ] {
             let dest = into.join("disk.raw");
             reflink_copy(source, &dest).await.unwrap();
             assert_eq!(

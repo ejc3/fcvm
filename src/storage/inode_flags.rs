@@ -42,9 +42,19 @@ pub(crate) fn is_nodatacow(file: &File) -> bool {
     inode_flags(file).is_some_and(|flags| flags & FS_NOCOW_FL != 0)
 }
 
+/// Add the nodatacow flag to the empty `file`, whose flags are `flags`. btrfs refuses it while the
+/// file has the one for compression, which it has from a directory under `chattr +c`, so that one
+/// goes first, in a call of its own.
+fn set_nodatacow(file: &File, flags: libc::c_int) -> std::io::Result<()> {
+    let uncompressed = flags & !FS_COMPR_FL;
+    if uncompressed != flags {
+        set_inode_flags(file, uncompressed)?;
+    }
+    set_inode_flags(file, uncompressed | FS_NOCOW_FL)
+}
+
 /// Mark the empty `file` nodatacow, and report whether it is now. A filesystem without the
-/// flag (tmpfs, ext4, a FUSE mount) leaves the file as it is and returns false. btrfs refuses
-/// the flag beside the one for compression, which a file has from a directory under `chattr +c`.
+/// flag (tmpfs, ext4, a FUSE mount) leaves the file as it is and returns false.
 pub(crate) fn make_nodatacow(file: &File) -> bool {
     let Some(flags) = inode_flags(file) else {
         return false;
@@ -52,15 +62,7 @@ pub(crate) fn make_nodatacow(file: &File) -> bool {
     if flags & FS_NOCOW_FL != 0 {
         return true;
     }
-    // Two calls: the flag is refused while the file still has the other one.
-    let uncompressed = flags & !FS_COMPR_FL;
-    let marked = if uncompressed == flags {
-        Ok(())
-    } else {
-        set_inode_flags(file, uncompressed)
-    }
-    .and_then(|()| set_inode_flags(file, uncompressed | FS_NOCOW_FL));
-    match marked {
+    match set_nodatacow(file, flags) {
         Ok(()) => is_nodatacow(file),
         Err(error) => {
             debug!(%error, "the filesystem refused the nodatacow flag");
@@ -82,7 +84,12 @@ pub(crate) fn match_nodatacow(src: &File, dst: &File) -> bool {
     if wanted == dst_flags {
         return false;
     }
-    match set_inode_flags(dst, wanted) {
+    let matched = if wanted & FS_NOCOW_FL != 0 {
+        set_nodatacow(dst, dst_flags)
+    } else {
+        set_inode_flags(dst, wanted)
+    };
+    match matched {
         Ok(()) => true,
         Err(error) => {
             debug!(%error, "could not match a clone target's nodatacow flag to its source");
