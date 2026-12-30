@@ -295,7 +295,7 @@ build)
   # build's checkout, whose untracked files can block the checkout or be built: force the
   # checkout over them and remove untracked files (ignored ones, the cargo target, stay).
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
-  # The Windows sandboxes' image depends on nothing else this phase builds and takes about
+  # The Windows sandboxes' image needs nothing else this phase builds until it is installed, and takes about
   # 20 minutes (the evaluation media's download and an 18-minute install in QEMU): it runs
   # beside the rest of the phase, which waits for it where it installs it. fe5ccbfc's build,
   # with it in line, sealed the host image 3 h 15 min into the factory's fixed 4 h. The
@@ -321,7 +321,11 @@ build)
   # into the store as root, so setup-btrfs's ownership pass cannot meet that job's files.
   as_user "cd $SRC && make setup-btrfs"
   # build-image.sh prints the image directory last on stdout, after its log lines on stderr.
-  bg_start fleet-ami-windows-image "$L/windows-image.log" -- bash "$SRC/fleet/windows/build-image.sh" /mnt/fcvm-btrfs/windows
+  # After the install it boots the disk with this build's fcvm and Cloud Hypervisor, to activate
+  # Windows on the machine the sandboxes run on: it waits for the file made below once both are in.
+  rm -f "$S/windows-fcvm.ready"
+  bg_start fleet-ami-windows-image "$L/windows-image.log" --setenv=FCVM=/usr/local/bin/fcvm --setenv=FCVM_READY="$S/windows-fcvm.ready" \
+    -- bash "$SRC/fleet/windows/build-image.sh" /mnt/fcvm-btrfs/windows
   # Minecraft mode's tile image (docs/fleet/minecraft.md: Pumpkin built from its pinned commit,
   # and mctile) depends on nothing else this phase builds, and in line it was the phase's longest
   # step: 19 min of a 44 min phase on 2026-11-09 (Pumpkin's cargo build 17 min). It runs beside
@@ -343,6 +347,11 @@ build)
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
   # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
   bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
+  step cloud-hypervisor
+  # Windows sandboxes (docs/fleet/windows-sandboxes.md) run on Cloud Hypervisor, and the Windows
+  # image's build, still installing beside this, needs it and the fcvm just installed.
+  as_user "cd $SRC && make setup-cloud-hypervisor"
+  touch "$S/windows-fcvm.ready"
   step warm
   # One GPU VM to first frame, as fleet/tools/gpurun.sh warms a host: exports the renderer
   # image into the store and leaves the pre-start snapshot that later starts restore from.
@@ -427,14 +436,12 @@ build)
   bash "$HERE/warm-phone.sh" "$G0" "$G1" "$(as_user "cd $SRC && ./scripts/phone/aosp.sh --root-path")" \
     "$(as_user "cd $SRC && ./scripts/phone/emulator.sh --path")" "$(as_user "cd $SRC && ./scripts/phone/app.sh --apk-path")" \
     /etc/fcvm-fleet/phone.env "$(as_user "cd $SRC && ./scripts/phone/browser.sh --apk-path")"
-  step cloud-hypervisor
-  # Windows sandboxes (docs/fleet/windows-sandboxes.md): Cloud Hypervisor, the image and the
-  # bridge. The image is installed here, from Microsoft's evaluation media, so every host image
-  # carries a new installation and its 180-day evaluation starts at this build; it is built as
-  # root, the user the agent runs fcvm as, and its files are root's alone (mode 0600).
-  as_user "cd $SRC && make setup-cloud-hypervisor"
   step windows-image
-  # The Windows image started after the checkout.
+  # Windows sandboxes (docs/fleet/windows-sandboxes.md): the image and the bridge. The image is
+  # installed here, from Microsoft's evaluation media, so every host image carries a new
+  # installation and its 180-day evaluation starts at this build; it is built as root, the user
+  # the agent runs fcvm as, and its files are root's alone (mode 0600). It started after the
+  # checkout.
   bg_wait fleet-ami-windows-image "$L/windows-image.log"
   WIN_IMAGE=$(grep -E '^/mnt/fcvm-btrfs/windows/image-[0-9a-f]+$' "$L/windows-image.log" | tail -n 1)
   [ -d "$WIN_IMAGE" ] || { echo "the Windows image build named no image directory"; exit 1; }

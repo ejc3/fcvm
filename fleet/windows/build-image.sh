@@ -1,8 +1,9 @@
 #!/bin/bash
 # Build the Windows sandbox image: Windows Server 2025 Datacenter evaluation (Desktop
 # Experience) installed unattended into a raw disk, booting under Cloud Hypervisor's firmware.
-# QEMU is the builder only; it never runs a sandbox (docs/fleet/windows-sandboxes.md, "The
-# image").
+# QEMU is the installer only; it never runs a sandbox (docs/fleet/windows-sandboxes.md, "The
+# image"). The installed disk then boots twice under fcvm, as a sandbox does, to be activated
+# there and to prove the activation lasts (activate-image.sh).
 #
 #   build-image.sh [OUT_ROOT]      build, or reuse, OUT_ROOT/image-<id> (default
 #                                  /mnt/fcvm-btrfs/windows); prints the image directory
@@ -19,7 +20,12 @@
 #   manifest.json     the inputs, the installation time and the evaluation's expiry
 #   setup.log         what the guest's setup scripts printed (no secrets)
 #
-# Needs: qemu-system-x86_64 with KVM, OVMF, genisoimage, curl, jq, python3, openssl.
+# Needs: qemu-system-x86_64 with KVM, OVMF, genisoimage, curl, jq, python3, openssl, pasta, and
+# fcvm with its Cloud Hypervisor (`make build setup-cloud-hypervisor`), on whose store OUT_ROOT is.
+#
+#   FCVM         the fcvm binary (default: target/release/fcvm of this checkout)
+#   FCVM_READY   a file to wait for between the install and the first use of FCVM, for a caller
+#                that builds fcvm meanwhile (fleet/ami/host/build.sh)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +50,7 @@ DEADLINE_SECS=${WINDOWS_BUILD_DEADLINE_SECS:-2400}
 
 say() { echo "build-image: $*" >&2; }
 die() { say "$*"; exit 1; }
-for tool in qemu-system-x86_64 genisoimage curl jq python3 openssl sha256sum; do
+for tool in qemu-system-x86_64 genisoimage curl jq python3 openssl sha256sum pasta nsenter ip; do
   command -v "$tool" >/dev/null || die "'$tool' is missing"
 done
 OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
@@ -53,13 +59,15 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 [ -w /dev/kvm ] || die "/dev/kvm is not writable"
 
 id=$( { echo "$ISO_SHA256 $VIRTIO_SHA256 $FW_SHA256 $IMAGE_INDEX $DISK_SIZE"
-        cd "$HERE" && sha256sum autounattend.xml.in SetupComplete.cmd fcvm-setup.ps1 fcvm-agent.ps1 build-image.sh image_tool.py; } \
+        cd "$HERE" && sha256sum autounattend.xml.in SetupComplete.cmd fcvm-setup.ps1 fcvm-finish.ps1 fcvm-agent.ps1 build-image.sh activate-image.sh image_tool.py; } \
       | sha256sum | cut -c1-12)
 IMG=$OUT_ROOT/image-$id
 if [ -s "$IMG/manifest.json" ]; then
   echo "$IMG"
   exit 0
 fi
+export FCVM=${FCVM:-$HERE/../../target/release/fcvm}
+[ -n "${FCVM_READY:-}" ] || [ -x "$FCVM" ] || die "no fcvm at $FCVM (make build setup-cloud-hypervisor)"
 
 SRC=$OUT_ROOT/src
 mkdir -p "$SRC"
@@ -96,7 +104,7 @@ cd "$WORK"
 printf 'Fc%s!9' "$(openssl rand -hex 12)" > admin-password
 printf 'Sb%s!7' "$(openssl rand -hex 12)" > sandbox-password
 python3 "$HERE/image_tool.py" render "$HERE/autounattend.xml.in" cfg/autounattend.xml "$IMAGE_INDEX" admin-password sandbox-password
-cp "$HERE/SetupComplete.cmd" "$HERE/fcvm-setup.ps1" "$HERE/fcvm-agent.ps1" cfg/
+cp "$HERE/SetupComplete.cmd" "$HERE/fcvm-setup.ps1" "$HERE/fcvm-finish.ps1" "$HERE/fcvm-agent.ps1" cfg/
 genisoimage -quiet -J -r -V FCVMCFG -o config.iso cfg
 rm -f cfg/autounattend.xml
 truncate -s "$DISK_SIZE" disk.raw
@@ -140,9 +148,16 @@ done
 wait $qpid || die "QEMU exited with status $?"
 say "installed in $(( $(date +%s) - t0 )) s"
 
-# The guest's finish step writes its setup log to COM2 between two markers.
+# The guest's install stage writes its setup log to COM2 between two markers.
 python3 "$HERE/image_tool.py" setuplog com2.log setup.log || die "no setup log from the guest"
-grep -q "Product activated successfully" setup.log || { cat setup.log >&2; die "the evaluation was not activated"; }
+if [ -n "${FCVM_READY:-}" ] && [ ! -e "$FCVM_READY" ]; then
+  # No deadline: the caller makes the file or stops this script.
+  say "waiting for fcvm ($FCVM_READY)"
+  until [ -e "$FCVM_READY" ]; do sleep 1; done
+fi
+t1=$(date +%s)
+bash "$HERE/activate-image.sh" disk.raw "$FW" setup.log
+say "activated in $(( $(date +%s) - t1 )) s"
 expiry=$(python3 "$HERE/image_tool.py" expiry setup.log)
 
 tmp=$IMG.tmp.$$
