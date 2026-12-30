@@ -11,8 +11,8 @@
 //! `kernel/patches-arm64/*.patch` — a different directory. Only two of the nine
 //! files there are symlinks back into `kernel/patches`; the other seven were
 //! invisible, including `nv2-vsock-cache-sync.patch` and
-//! `nv2-vsock-rx-barrier.patch`, the DSB cache-coherency patches AGENTS.md
-//! documents as required for NV2 correctness. `kernel_version` was not read
+//! `nv2-vsock-rx-barrier.patch`, the DSB cache-coherency patches that
+//! docs/reference/nested-virtualization.md describes. `kernel_version` was not read
 //! either, so a pure version bump changed nothing the cache key could see.
 //!
 //! These tests EXECUTE the real `compute_hash` against a fixture tree and assert

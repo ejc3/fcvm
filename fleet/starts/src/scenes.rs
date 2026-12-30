@@ -14,8 +14,10 @@ pub struct TileDelta {
 
 /// The scene in which every flap changes at every step.
 pub const FULL_BOARD_SCENE: u16 = 5;
+/// The countdown to midnight.
+pub const NEW_YEAR_SCENE: u16 = 6;
 /// Scene ids this host draws are `0..SCENE_COUNT`.
-pub const SCENE_COUNT: u16 = 6;
+pub const SCENE_COUNT: u16 = 7;
 
 /// The Full board's colours, one every 128 units of phase, all light enough for dark ink.
 const WAVE_STOPS: [[i32; 3]; 8] = [
@@ -197,6 +199,240 @@ struct Burst {
     y: f32,
     phase: u32,
     rgb: (u8, u8, u8),
+}
+
+const fn burst(x: f32, y: f32, phase: u32, rgb: (u8, u8, u8)) -> Burst {
+    Burst { x, y, phase, rgb }
+}
+
+/// Steps from one launch of a burst to its next. It has burnt out by step 15.
+const BURST_STEPS: u32 = 18;
+
+const FIREWORKS: [Burst; 5] = [
+    burst(10.0, 7.0, 0, (245, 82, 86)),
+    burst(29.0, 6.0, 4, (124, 196, 255)),
+    burst(20.0, 10.0, 8, (250, 215, 68)),
+    burst(13.0, 13.0, 12, (64, 214, 152)),
+    burst(28.0, 13.0, 15, (224, 118, 242)),
+];
+
+/// Burst `b`, `age` steps after its launch: a streak up from the ground, then the ring.
+fn draw_burst(buf: &mut [u8], b: &Burst, age: u32) {
+    let (cr, cg, cb) = b.rgb;
+    if age < 4 {
+        // Launch streak ascending from horizon toward burst apex
+        let frac = (age as f32 + 1.0) / 4.0;
+        let ry = (22.0 - (22.0 - b.y) * frac).round() as i32;
+        set_cell(buf, b.x as i32, ry, 255, 236, 170, b'|');
+        set_cell(buf, b.x as i32, ry + 1, 148, 112, 64, b'.');
+    } else if age < 15 {
+        let b_age = age - 4; // 0..10
+        let rad = 1.2 + (b_age as f32) * 0.85;
+        let droop = (b_age as f32) * (b_age as f32) * 0.045;
+        let fade = (1.0 - (b_age as f32) / 11.5).max(0.22);
+        let rays = if b_age < 6 { 14 } else { 12 };
+        let glyph = if b_age < 3 {
+            b'*'
+        } else if b_age < 7 {
+            b'+'
+        } else {
+            b'.'
+        };
+        for k in 0..rays {
+            let ang = (k as f32 / rays as f32) * std::f32::consts::TAU + (b_age as f32) * 0.04;
+            let px = (b.x + ang.cos() * rad * 1.28).round() as i32;
+            let py = (b.y + ang.sin() * rad * 0.82 + droop).round() as i32;
+            set_cell(
+                buf,
+                px,
+                py,
+                (f32::from(cr) * fade).round() as u8,
+                (f32::from(cg) * fade).round() as u8,
+                (f32::from(cb) * fade).round() as u8,
+                glyph,
+            );
+        }
+        if b_age < 2 {
+            set_cell(buf, b.x as i32, b.y as i32, 255, 252, 224, b'*');
+        }
+    }
+}
+
+/// What the New Year scene counts down to and says, the one place to change it next year.
+/// fleet/web/core/starts-scenes.ts has the same.
+const NEW_YEAR: NewYear = NewYear {
+    year: "2027",
+    greeting: "HAPPY NEW YEAR",
+};
+
+struct NewYear {
+    year: &'static str,
+    greeting: &'static str,
+}
+
+/// Steps each number of the countdown stays: a second at the host's fastest, 200 ms a step.
+const COUNT_STEPS: u32 = 5;
+/// The step at which the countdown is over.
+const MIDNIGHT: u32 = 10 * COUNT_STEPS;
+/// The steps of the year and its fireworks after midnight.
+const PARTY_STEPS: u32 = 110;
+
+/// Each digit as five rows of three cells, a bit a cell.
+const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+/// The digits' gold, by row of the digit.
+const GOLD: [(u8, u8, u8); 5] = [
+    (255, 240, 176),
+    (253, 226, 124),
+    (250, 210, 84),
+    (245, 188, 60),
+    (236, 164, 46),
+];
+
+const NIGHT: (u8, u8, u8) = (9, 11, 26);
+
+/// Fired from four steps before midnight, so that the first ones open on it.
+const NEW_YEAR_BURSTS: [Burst; 7] = [
+    burst(7.0, 5.0, 0, (245, 82, 86)),
+    burst(32.0, 5.0, 0, (124, 196, 255)),
+    burst(20.0, 4.0, 5, (224, 118, 242)),
+    burst(3.0, 14.0, 7, (64, 214, 152)),
+    burst(12.0, 3.0, 10, (250, 150, 70)),
+    burst(36.0, 14.0, 12, (245, 82, 86)),
+    burst(28.0, 3.0, 14, (64, 214, 152)),
+];
+
+/// Mark `text` in digits of `scale` flaps a cell, centred, its top at `top`: a flap gets 1 plus
+/// its row of the digit. `shown` picks the cells by digit and row.
+fn mark_digits(
+    marks: &mut [u8],
+    text: &str,
+    scale: usize,
+    top: usize,
+    shown: impl Fn(u32, usize) -> bool,
+) {
+    let cols = usize::from(BOARD_COLS);
+    let pitch = 3 * scale + 2;
+    let left = (cols + 2 - text.len() * pitch) / 2;
+    for (i, digit) in text.bytes().enumerate() {
+        let rows = DIGITS[usize::from(digit - b'0')];
+        for y in 0..5 * scale {
+            let row = y / scale;
+            for x in 0..3 * scale {
+                if shown(i as u32, row) && (rows[row] >> (2 - x / scale)) & 1 == 1 {
+                    marks[(top + y) * cols + left + i * pitch + x] = row as u8 + 1;
+                }
+            }
+        }
+    }
+}
+
+/// Draw the marked digits, and one flap of sky around them so that nothing changes their shape.
+fn draw_marks(buf: &mut [u8], marks: &[u8]) {
+    let (cols, rows) = (i32::from(BOARD_COLS), i32::from(BOARD_ROWS));
+    let at = |x: i32, y: i32| {
+        if x < 0 || x >= cols || y < 0 || y >= rows {
+            0
+        } else {
+            marks[(y * cols + x) as usize]
+        }
+    };
+    for y in 0..rows {
+        for x in 0..cols {
+            let mark = at(x, y);
+            let near = || (-1..=1).any(|dy| (-1..=1).any(|dx| at(x + dx, y + dy) > 0));
+            let (r, g, b) = if mark > 0 {
+                GOLD[usize::from(mark) - 1]
+            } else if near() {
+                NIGHT
+            } else {
+                continue;
+            };
+            set_cell(buf, x, y, r, g, b, b' ');
+        }
+    }
+}
+
+/// A countdown from 10 under falling glitter, then the year, its greeting and fireworks. A number
+/// replaces the last one from the top down over three steps, and the year and the greeting come
+/// and go a piece at a step, because every changed flap is a microVM.
+fn render_new_year(buf: &mut [u8], step: u32) {
+    let s = step % (MIDNIGHT + PARTY_STEPS);
+    let (cols, rows) = (u32::from(BOARD_COLS), u32::from(BOARD_ROWS));
+    fill_board(buf, NIGHT.0, NIGHT.1, NIGHT.2, b' ');
+    // Stars above the greeting.
+    for i in 0..30u32 {
+        let h = hash32(i * 71 + 5);
+        let (x, y) = ((h % cols) as i32, ((h >> 8) % 19) as i32);
+        let (r, g, b) = if (s + i) % 8 < 2 {
+            (190, 200, 235)
+        } else {
+            (52, 60, 96)
+        };
+        set_cell(buf, x, y, r, g, b, b'.');
+    }
+    if s < MIDNIGHT {
+        for i in 0..26u32 {
+            let h = hash32(i * 89 + 17);
+            let (x, y) = ((h % cols) as i32, (((h >> 8) + s) % rows) as i32);
+            let (r, g, b) = GOLD[i as usize % GOLD.len()];
+            let glyph = if i.is_multiple_of(2) { b'*' } else { b'+' };
+            set_cell(buf, x, y, r, g, b, glyph);
+        }
+    }
+    // Steps since the first launch, four before midnight.
+    if let Some(fired) = (s + 4).checked_sub(MIDNIGHT) {
+        for b in &NEW_YEAR_BURSTS {
+            let Some(since) = fired.checked_sub(b.phase) else {
+                continue;
+            };
+            let age = since % BURST_STEPS;
+            // One that would still be burning when the countdown starts again is not fired.
+            if fired - age + 15 <= PARTY_STEPS + 4 {
+                draw_burst(buf, b, age);
+            }
+        }
+    }
+    // The rows of the new number, two more at a step, and under them what is left of the last one.
+    let mut marks = [0u8; BOARD_TILES];
+    let number = 10u32.saturating_sub(s / COUNT_STEPS);
+    let turned = |row: usize| row / 2 <= (s % COUNT_STEPS) as usize;
+    if number > 0 {
+        mark_digits(&mut marks, &number.to_string(), 3, 5, |_, row| turned(row));
+    }
+    if number < 10 && s < MIDNIGHT + COUNT_STEPS {
+        let last = (number + 1).to_string();
+        mark_digits(&mut marks, &last, 3, 5, |_, row| !turned(row));
+    }
+    let NewYear { year, greeting } = NEW_YEAR;
+    let party = s.checked_sub(MIDNIGHT);
+    if let Some(party) = party {
+        let leave = PARTY_STEPS - year.len() as u32;
+        mark_digits(&mut marks, year, 2, 8, |digit, _| {
+            digit <= party && party < leave + digit
+        });
+    }
+    draw_marks(buf, &marks);
+    let Some(party) = party else {
+        return;
+    };
+    let from = (usize::from(BOARD_COLS) - greeting.len()) / 2;
+    for (i, letter) in greeting.bytes().enumerate() {
+        let at = i as u32 / 2;
+        if at + 4 <= party && party < PARTY_STEPS - 8 + at && letter != b' ' {
+            set_cell(buf, (from + i) as i32, 21, 250, 236, 196, letter);
+        }
+    }
 }
 
 pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
@@ -424,81 +660,11 @@ pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
                     set_cell(&mut buf, x, y, 16, 19, 28, b' ');
                 }
             }
-            let bursts: [Burst; 5] = [
-                Burst {
-                    x: 10.0,
-                    y: 7.0,
-                    phase: 0,
-                    rgb: (245, 82, 86),
-                },
-                Burst {
-                    x: 29.0,
-                    y: 6.0,
-                    phase: 4,
-                    rgb: (124, 196, 255),
-                },
-                Burst {
-                    x: 20.0,
-                    y: 10.0,
-                    phase: 8,
-                    rgb: (250, 215, 68),
-                },
-                Burst {
-                    x: 13.0,
-                    y: 13.0,
-                    phase: 12,
-                    rgb: (64, 214, 152),
-                },
-                Burst {
-                    x: 28.0,
-                    y: 13.0,
-                    phase: 15,
-                    rgb: (224, 118, 242),
-                },
-            ];
-            for b in bursts {
-                let (cr, cg, cb) = b.rgb;
-                let age = (step + b.phase) % 18;
-                if age < 4 {
-                    // Launch streak ascending from horizon toward burst apex
-                    let frac = (age as f32 + 1.0) / 4.0;
-                    let ry = (22.0 - (22.0 - b.y) * frac).round() as i32;
-                    set_cell(&mut buf, b.x as i32, ry, 255, 236, 170, b'|');
-                    set_cell(&mut buf, b.x as i32, ry + 1, 148, 112, 64, b'.');
-                } else if age < 15 {
-                    let b_age = age - 4; // 0..10
-                    let rad = 1.2 + (b_age as f32) * 0.85;
-                    let droop = (b_age as f32) * (b_age as f32) * 0.045;
-                    let fade = (1.0 - (b_age as f32) / 11.5).max(0.22);
-                    let rays = if b_age < 6 { 14 } else { 12 };
-                    for k in 0..rays {
-                        let ang = (k as f32 / rays as f32) * std::f32::consts::TAU
-                            + (b_age as f32) * 0.04;
-                        let px = (b.x + ang.cos() * rad * 1.28).round() as i32;
-                        let py = (b.y + ang.sin() * rad * 0.82 + droop).round() as i32;
-                        let glyph = if b_age < 3 {
-                            b'*'
-                        } else if b_age < 7 {
-                            b'+'
-                        } else {
-                            b'.'
-                        };
-                        set_cell(
-                            &mut buf,
-                            px,
-                            py,
-                            (f32::from(cr) * fade).round() as u8,
-                            (f32::from(cg) * fade).round() as u8,
-                            (f32::from(cb) * fade).round() as u8,
-                            glyph,
-                        );
-                    }
-                    if b_age < 2 {
-                        set_cell(&mut buf, b.x as i32, b.y as i32, 255, 252, 224, b'*');
-                    }
-                }
+            for b in &FIREWORKS {
+                draw_burst(&mut buf, b, (step + b.phase) % BURST_STEPS);
             }
         }
+        NEW_YEAR_SCENE => render_new_year(&mut buf, step),
         _ => {
             // Scene 4: Paint (clean charcoal board; prompt lives outside canvas)
             fill_board(&mut buf, 22, 25, 31, b' ');
@@ -586,16 +752,30 @@ mod tests {
         }
     }
 
-    /// The same number is in fleet/web/core/test/starts-full.test.ts, over the same frames.
-    #[test]
-    fn the_full_board_is_the_pages_full_board() {
+    fn digest(scene: u16, steps: impl Iterator<Item = u32>) -> u32 {
         let mut h = 0x811c_9dc5u32;
-        for step in (0..200).chain([1023, 1024, u32::MAX]) {
-            for byte in render_scene_frame(FULL_BOARD_SCENE, step) {
+        for step in steps {
+            for byte in render_scene_frame(scene, step) {
                 h = (h ^ u32::from(byte)).wrapping_mul(0x0100_0193);
             }
         }
-        assert_eq!(h, FULL_BOARD_DIGEST);
+        h
+    }
+
+    /// The same number is in fleet/web/core/test/starts-full.test.ts, over the same frames.
+    #[test]
+    fn the_full_board_is_the_pages_full_board() {
+        let steps = (0..200).chain([1023, 1024, u32::MAX]);
+        assert_eq!(digest(FULL_BOARD_SCENE, steps), FULL_BOARD_DIGEST);
+    }
+
+    /// Every frame of both loops, and New Year at the last step there is. The same numbers are in
+    /// fleet/web/core/test/starts-new-year.test.ts, over the same frames.
+    #[test]
+    fn fireworks_and_new_year_are_the_pages() {
+        assert_eq!(digest(3, 0..BURST_STEPS), 3_095_683_116);
+        let steps = (0..=MIDNIGHT + PARTY_STEPS).chain([u32::MAX]);
+        assert_eq!(digest(NEW_YEAR_SCENE, steps), 654_037_864);
     }
 
     const FULL_BOARD_DIGEST: u32 = 2_479_421_670;

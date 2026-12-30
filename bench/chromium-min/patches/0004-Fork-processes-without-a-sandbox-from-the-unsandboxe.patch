@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cm <cm@example.com>
+Date: Tue, 29 Dec 2026 09:48:20 +0000
+Subject: [PATCH] Fork processes without a sandbox from the unsandboxed zygote
+ on Linux
+
+The network service runs without a sandbox by default on Linux and is executed, unlike the GPU process, which is forked
+from the unsandboxed zygote. An executed process relocates .data.rel.ro again and keeps its own copy of it, of the
+allocator's first pages and of the libraries' data.
+
+What it changes besides memory: the process has the address layout of the unsandboxed zygote and the GPU process instead of
+its own. Its sandbox type is the same as before.
+---
+ content/browser/service_host/utility_sandbox_delegate.cc | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/content/browser/service_host/utility_sandbox_delegate.cc b/content/browser/service_host/utility_sandbox_delegate.cc
+index 1d4538f01f..8c9e1b6959 100644
+--- a/content/browser/service_host/utility_sandbox_delegate.cc
++++ b/content/browser/service_host/utility_sandbox_delegate.cc
+@@ -142,9 +142,12 @@ ZygoteCommunication* UtilitySandboxedProcessLauncherDelegate::GetZygote() {
+     return zygote_.value();
+   }
+ 
+-  // If the sandbox has been disabled for a given type, don't use a zygote.
++  // A process without a sandbox is forked from the unsandboxed zygote, as the
++  // GPU process is: a process that is executed relocates the binary's read-only
++  // data again and keeps its own copy of it. It then has the address layout of
++  // that zygote.
+   if (sandbox::policy::IsUnsandboxedSandboxType(sandbox_type_)) {
+-    return nullptr;
++    return GetUnsandboxedZygote();
+   }
+ 
+   // TODO(crbug.com/40261714): remove this special case and fork from the
+-- 
+2.43.0
+

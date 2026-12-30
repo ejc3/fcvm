@@ -3356,7 +3356,7 @@ pub fn stored_pages(path: &std::path::Path) -> anyhow::Result<StoredPages> {
     Ok(pages)
 }
 
-/// The lines fc-agent logs about its ready exec session (`--ready-exec`), read from an
+/// The lines fc-agent logs about its ready exec sessions (`--ready-exec`), read from an
 /// fcvm log: how many sessions have started to wait, and how many commands one was given.
 pub fn ready_sessions(log: &std::path::Path) -> (usize, usize) {
     let text = std::fs::read_to_string(log).unwrap_or_default();
@@ -3368,14 +3368,18 @@ pub fn ready_sessions(log: &std::path::Path) -> (usize, usize) {
     )
 }
 
-/// Whether a session waits, by an fcvm log: since the agent last started, more have started to
-/// wait than commands were sent to one. A session is used up when its command is sent, whatever
-/// comes back, and a restarted agent has none of the sessions of the one before it.
-fn a_session_waits(text: &str) -> bool {
+/// How many ready sessions fc-agent keeps (`KEEP` in fc-agent/src/ready.rs).
+pub const READY_SESSIONS: usize = 2;
+
+/// How many sessions wait, by an fcvm log: how many more have started to wait since the agent
+/// last started than commands were sent to one. A session is used up when its command is sent,
+/// whatever comes back, and a restarted agent has none of the sessions of the one before it.
+fn waiting_sessions(text: &str) -> usize {
     let since = text.rfind("[fc-agent] run_agent starting").unwrap_or(0);
     let count = |needle: &str| text[since..].matches(needle).count();
-    count("[fc-agent] ready session: waiting for a command")
-        > count("[fc-agent] exec: sent a command to the ready session")
+    count("[fc-agent] ready session: waiting for a command").saturating_sub(count(
+        "[fc-agent] exec: sent a command to the ready session",
+    ))
 }
 
 #[test]
@@ -3383,25 +3387,25 @@ fn a_session_is_used_up_by_the_command_sent_to_it() {
     const WAITS: &str = "[fc-agent] ready session: waiting for a command\n";
     const SENT: &str = "[fc-agent] exec: sent a command to the ready session\n";
     const AGENT: &str = "[fc-agent] run_agent starting\n";
-    assert!(!a_session_waits(AGENT));
-    assert!(a_session_waits(&[AGENT, WAITS].concat()));
+    assert_eq!(waiting_sessions(AGENT), 0);
+    assert_eq!(waiting_sessions(&[AGENT, WAITS].concat()), 1);
     // Nothing said that the command ran: the helper ended without an answer.
-    assert!(!a_session_waits(&[AGENT, WAITS, SENT].concat()));
-    assert!(a_session_waits(&[AGENT, WAITS, SENT, WAITS].concat()));
+    assert_eq!(waiting_sessions(&[AGENT, WAITS, SENT].concat()), 0);
+    assert_eq!(waiting_sessions(&[AGENT, WAITS, WAITS, SENT].concat()), 1);
     // The session of the agent before is not one of this agent's.
-    assert!(!a_session_waits(&[AGENT, WAITS, AGENT].concat()));
+    assert_eq!(waiting_sessions(&[AGENT, WAITS, AGENT].concat()), 0);
 }
 
-/// Wait until a session waits for a command. Blocks the thread.
-pub fn wait_for_ready_session(log: &std::path::Path) -> anyhow::Result<()> {
+/// Wait until every session fc-agent keeps waits for a command. Blocks the thread.
+pub fn wait_for_ready_sessions(log: &std::path::Path) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if a_session_waits(&std::fs::read_to_string(log).unwrap_or_default()) {
+        if waiting_sessions(&std::fs::read_to_string(log).unwrap_or_default()) >= READY_SESSIONS {
             return Ok(());
         }
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
-            "no ready session in 120 s ((waited, answered) = {:?}): {}",
+            "not {READY_SESSIONS} ready sessions in 120 s ((waited, answered) = {:?}): {}",
             ready_sessions(log),
             log.display()
         );

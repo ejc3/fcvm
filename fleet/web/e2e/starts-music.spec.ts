@@ -11,7 +11,7 @@ async function open(page: Page): Promise<string[]> {
   });
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/?mode=starts");
-  await expect(page.getByTestId("starts-scene-christmas")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("starts-scene-new-year")).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("starts-provenance")).toContainText("Simulated feed");
   return songs;
 }
@@ -138,22 +138,23 @@ test("each scene with music plays its own song, and the others none", async ({ p
   const music = page.getByTestId("starts-music-sync");
   const wanted = (song: string) => page.waitForRequest((r) => r.url().endsWith(`/audio/${song}`));
 
-  let asked = wanted("starts-holiday.mp3");
+  // The board opens on New Year, which has the Fireworks song.
+  let asked = wanted("starts-fireworks.mp3");
   await music.click();
+  await asked;
+  asked = wanted("starts-holiday.mp3");
+  await page.getByTestId("starts-scene-christmas").click();
   await asked;
   asked = wanted("starts-firecracker.mp3");
   await page.getByTestId("starts-scene-firecracker").click();
   await asked;
   await expect(music).toHaveText("Music: on");
-  asked = wanted("starts-fireworks.mp3");
-  await page.getByTestId("starts-scene-fireworks").click();
-  await asked;
   for (const scene of ["departures", "paint"]) {
     await page.getByTestId(`starts-scene-${scene}`).click();
     await expect(page.getByTestId(`starts-scene-${scene}`)).toHaveAttribute("aria-pressed", "true");
     await expect(music).toHaveCount(0);
   }
-  await page.getByTestId("starts-scene-christmas").click();
+  await page.getByTestId("starts-scene-fireworks").click();
   await expect(music).toHaveText("Music: on");
-  expect(songs).toEqual(["starts-holiday.mp3", "starts-firecracker.mp3", "starts-fireworks.mp3"]);
+  expect(songs).toEqual(["starts-fireworks.mp3", "starts-holiday.mp3", "starts-firecracker.mp3"]);
 });
