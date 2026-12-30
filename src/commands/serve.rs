@@ -62,6 +62,9 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
+    /// `--pull` of every sandbox's `podman run`.
+    pull: crate::cli::PullSide,
+    host_images: crate::commands::podman::HostImages,
     /// None with `--no-record-write-sets` or `--no-snapshot`.
     write_sets: Option<WriteSetRecordings>,
 }
@@ -527,6 +530,7 @@ fn podman_run_args(
     command: Option<&str>,
     health_check: Option<&str>,
     no_snapshot: bool,
+    pull: crate::cli::PullSide,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "podman".into(),
@@ -547,6 +551,9 @@ fn podman_run_args(
     ];
     if no_snapshot {
         args.push("--no-snapshot".into());
+    }
+    if pull == crate::cli::PullSide::Host {
+        args.extend(["--pull".into(), "host".into()]);
     }
     for e in env {
         args.push("--env".into());
@@ -666,20 +673,45 @@ async fn create_sandbox(
         req.command.as_deref(),
         req.health_check.as_deref(),
         state.no_snapshot,
+        state.pull,
     );
 
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
+    // One deadline for the lookup and the VM.
+    let deadline = tokio::time::Instant::now() + state.create_timeout;
+    let host_image = if crate::commands::podman::image_comes_from_host(&image, state.pull) {
+        match tokio::time::timeout_at(deadline, state.host_images.find(&image)).await {
+            Ok(found) => found,
+            Err(_) => {
+                warn!(name = %name, image = %image, "the host's podman did not answer");
+                return gateway_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "Failed to create sandbox: the host's podman did not answer within {}s",
+                        state.create_timeout.as_secs()
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let started = crate::ready_notice::channel().and_then(|(notice, stdin)| {
-        let child = sandbox_command(
+        let mut command = sandbox_command(
             &state.fcvm_bin,
             state.pool.as_deref(),
             state.rootless_stack,
             &args,
             stdin,
-        )
-        .spawn()
-        .context("starting fcvm podman run")?;
+        );
+        if let Some(found) = &host_image {
+            command.env(
+                crate::commands::podman::HOST_IMAGE_ENV,
+                crate::commands::podman::host_image_env(&image, found)?,
+            );
+        }
+        let child = command.spawn().context("starting fcvm podman run")?;
         Ok((ChildGuard::new(child), notice))
     });
     let (mut child, notice) = match started {
@@ -718,7 +750,7 @@ async fn create_sandbox(
             error!(name = %name, "{}", detail);
             return gateway_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create sandbox: {}", detail));
         }
-        _ = tokio::time::sleep(state.create_timeout) => None,
+        _ = tokio::time::sleep_until(deadline) => None,
     };
     let Some(vm) = vm else {
         warn!(name = %name, "Sandbox did not become healthy within {:?}", state.create_timeout);
@@ -1905,6 +1937,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
+        pull: args.pull,
+        host_images: crate::commands::podman::HostImages::new("podman"),
         write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
             .then(WriteSetRecordings::new),
     });
@@ -2045,6 +2079,53 @@ mod tests {
         assert!(refused.contains("exit code Some(3)"), "{refused}");
     }
 
+    /// A podman that hangs ends the create at its deadline: no sandbox is started after it, and
+    /// the podman process is gone.
+    #[tokio::test]
+    async fn a_podman_that_hangs_ends_the_create_at_its_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            let text = format!("#!/bin/sh\necho $$ > \"$0.pid\"\n{body}\n");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // Bounded, because a run that fails here leaves what it started behind.
+        let podman = script("podman", "exec sleep 300");
+        let fcvm_bin = script("fcvm", "exec sleep 300");
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin,
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(2),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: crate::cli::PullSide::Host,
+            host_images: crate::commands::podman::HostImages::new(podman.to_str().unwrap()),
+            write_sets: None,
+        });
+        let request = serde_json::from_str(r#"{"image": "python:3.12-slim"}"#).unwrap();
+        let response = create_sandbox(State(state), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !dir.path().join("fcvm.pid").exists(),
+            "a sandbox was started after the create's deadline"
+        );
+        let pid = std::fs::read_to_string(dir.path().join("podman.pid")).unwrap();
+        let gone = async {
+            // Killed, and then reaped by the runtime.
+            while std::path::Path::new("/proc").join(pid.trim()).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), gone)
+            .await
+            .expect("the podman that hung is still running");
+    }
+
     /// A `command` that `podman run --cmd` could not split is the client's error, answered
     /// before any child is started. The server here has no fcvm to start.
     #[tokio::test]
@@ -2057,6 +2138,8 @@ mod tests {
             create_timeout: Duration::from_secs(1),
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: Default::default(),
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
             write_sets: None,
         });
         let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
@@ -2147,8 +2230,54 @@ mod tests {
     fn create_handler_waits_on_the_configured_timeout() {
         let src = include_str!("serve.rs");
         let handler = src.split("mod tests {").next().unwrap();
-        assert!(handler.contains("tokio::time::sleep(state.create_timeout)"));
+        assert!(
+            handler.contains("let deadline = tokio::time::Instant::now() + state.create_timeout;")
+        );
+        assert!(handler.contains("tokio::time::sleep_until(deadline)"));
         assert!(!handler.contains("CREATE_READY_TIMEOUT"));
+    }
+
+    /// `fcvm serve --pull host` reaches every sandbox's `podman run`; without it the
+    /// arguments name no `--pull`, and the run takes its own default.
+    #[test]
+    fn pull_reaches_every_sandbox_run() {
+        use crate::cli::PullSide;
+        use clap::Parser;
+        assert_eq!(parse_serve(&[]).unwrap().pull, PullSide::Guest);
+        assert_eq!(
+            parse_serve(&["--pull", "host"]).unwrap().pull,
+            PullSide::Host
+        );
+        for pull in [PullSide::Guest, PullSide::Host] {
+            let args = podman_run_args(
+                "sb",
+                "node:22-slim",
+                2,
+                2048,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                pull,
+            );
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
+            )
+            .unwrap();
+            let crate::cli::Commands::Podman(podman) = cli.cmd else {
+                panic!("not a podman command: {args:?}");
+            };
+            let crate::cli::PodmanCommands::Run(run) = podman.cmd else {
+                panic!("not podman run: {args:?}");
+            };
+            assert_eq!(run.pull, pull, "{args:?}");
+            assert_eq!(
+                args.iter().any(|a| a == "--pull"),
+                pull == PullSide::Host,
+                "{args:?}"
+            );
+        }
     }
 
     /// A sandbox create asks for the startup snapshot: sandboxes of one image are identical
@@ -2156,7 +2285,18 @@ mod tests {
     #[test]
     fn sandboxes_take_the_startup_snapshot() {
         use clap::Parser;
-        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], None, None, false);
+        let args = podman_run_args(
+            "sb",
+            "node:22-slim",
+            2,
+            2048,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            Default::default(),
+        );
         let cli = crate::cli::Cli::try_parse_from(
             std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
         )
@@ -2395,6 +2535,8 @@ mod tests {
             create_timeout: Duration::from_secs(1),
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: Default::default(),
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
             write_sets: None,
         });
         let server = tokio::spawn(axum::serve(listener, router(state)).into_future());

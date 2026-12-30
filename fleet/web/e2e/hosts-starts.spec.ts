@@ -23,7 +23,7 @@ async function newHost(
   stream = true,
 ): Promise<{ host: MockStartsHost; entry: Entry }> {
   // In Ping unless a test says otherwise: these tests need every flap to start, and a board that
-  // is not the page's own first one (Show, Christmas), so that what follows the page shows.
+  // is not the page's own first one (Show, New Year), so that what follows the page shows.
   const host = new MockStartsHost(rate, { mode: "ping", sceneId: 0, ...opts });
   const url = await host.start("127.0.0.1", 0, { stream });
   hosts.push(host);

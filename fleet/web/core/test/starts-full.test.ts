@@ -69,6 +69,8 @@ describe("the scenes a page offers", () => {
     const state = createStartsState();
     expect(buildHudSnapshot(state).scenes.map((s) => s.key)).not.toContain("full");
     state.sceneCount = 6;
-    expect(buildHudSnapshot(state).scenes.map((s) => s.key)).toContain("full");
+    expect(buildHudSnapshot(state).scenes.map((s) => s.key).slice(4)).toEqual(["paint", "full"]);
+    state.sceneCount = 7;
+    expect(buildHudSnapshot(state).scenes.map((s) => s.key).slice(4)).toEqual(["paint", "full", "new-year"]);
   });
 });

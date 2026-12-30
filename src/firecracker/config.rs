@@ -76,7 +76,7 @@ pub struct FirecrackerConfig {
     /// Affects container capabilities and MMDS plan.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub privileged: bool,
-    /// Whether fc-agent keeps a ready exec session (`--ready-exec`). In the key because
+    /// Whether fc-agent keeps ready exec sessions (`--ready-exec`). In the key because
     /// fc-agent reads it from the Plan at boot and the waiting process is in the
     /// snapshot, so a restore cannot add or remove it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -196,6 +196,12 @@ pub struct FirecrackerConfig {
     /// attached disk) is skip-serialized so those keys are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_disk_identity: Option<String>,
+    /// The image disk is a virtio-pmem device and not a virtio-blk drive
+    /// (`commands::podman::image_delivery`). The two are different guest devices, so
+    /// their snapshots differ. False (the default) is skip-serialized so existing keys
+    /// are unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_disk_pmem: bool,
     /// Host-derived DNS fallback (the host's resolv.conf servers), used when
     /// --dns is absent. fc-agent writes these into the guest's resolv.conf at
     /// boot, so they are baked into any snapshot; without this field a host
@@ -306,6 +312,7 @@ impl Default for FirecrackerConfig {
             agent_strace: false,
             extra_boot_args: None,
             image_disk_identity: None,
+            image_disk_pmem: false,
             host_dns: Vec::new(),
             dns_search: Vec::new(),
             given_dns: None,
@@ -568,6 +575,12 @@ impl FirecrackerConfig {
         guest.dedup();
         keyed.port_mappings = guest;
         std::borrow::Cow::Owned(keyed)
+    }
+
+    /// This config with its image disk attached as virtio-pmem, or as a drive.
+    pub fn with_pmem_image_disk(mut self, pmem: bool) -> Self {
+        self.image_disk_pmem = pmem;
+        self
     }
 
     /// Return a copy of this config with the rootfs path replaced.
@@ -1293,6 +1306,24 @@ mod tests {
         );
         image_file(&driver, b"driver build two", 1_765_581_302);
         assert_ne!(key(), warmed, "a rebuilt driver image kept the old key");
+    }
+
+    #[test]
+    fn test_snapshot_key_changes_with_a_pmem_image_disk() {
+        let drive = FirecrackerConfig {
+            image_disk_identity: Some("sha256:one".to_string()),
+            ..Default::default()
+        };
+        let pmem = drive.clone().with_pmem_image_disk(true);
+        assert_ne!(drive.snapshot_key(), pmem.snapshot_key());
+        assert_ne!(
+            drive.startup_snapshot_base_key(),
+            pmem.startup_snapshot_base_key()
+        );
+        assert_eq!(
+            drive.snapshot_key(),
+            drive.clone().with_pmem_image_disk(false).snapshot_key()
+        );
     }
 
     #[test]
