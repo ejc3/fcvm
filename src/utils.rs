@@ -22,12 +22,17 @@ pub fn without_queries<'a>(text: &'a str, arguments: &[String]) -> Cow<'a, str> 
     let mut text = Cow::Borrowed(text);
     // An argument is repeated whole or from a later place, `--from=URL` as `URL`, so what is
     // looked for is its query.
-    for argument in arguments {
-        if let Some(at) = argument.find('?') {
-            let query = &argument[at..];
-            if query.len() > 1 && query != CUT && text.contains(query) {
-                text = text.replace(query, CUT).into();
-            }
+    // The longest query first: one argument's query can begin a later one's, and replacing the
+    // shorter first leaves the rest of the longer.
+    let mut queries: Vec<&str> = arguments
+        .iter()
+        .filter_map(|argument| argument.find('?').map(|at| &argument[at..]))
+        .filter(|&query| query.len() > 1 && query != CUT)
+        .collect();
+    queries.sort_by_key(|query| std::cmp::Reverse(query.len()));
+    for query in queries {
+        if text.contains(query) {
+            text = text.replace(query, CUT).into();
         }
     }
     let ends = |c: char| c.is_whitespace() || c.is_control();

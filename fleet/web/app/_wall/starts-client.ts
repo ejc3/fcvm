@@ -338,15 +338,20 @@ export class StartsClient {
     this.releaseSockets();
   }
 
+  /** Stop holding the board for an answer: the socket that was asked is gone. */
+  private dropHold(): void {
+    if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
+    this.state.holdIdentity = null;
+  }
+
   /** Close every socket and timer; the board and the counts stay. */
   private releaseSockets(): void {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.cancelAttempt();
     this.dropConnecting();
-    if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
-    this.adoptTimer = null;
-    this.state.holdIdentity = null;
+    this.dropHold();
     if (this.serving) {
       this.close(this.serving);
       this.serving = null;
@@ -674,6 +679,7 @@ export class StartsClient {
         }
         if (conn.pendingReturn && frame.kind === "keyframe") {
           conn.pendingReturn = false;
+          this.dropHold();
           this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
@@ -893,7 +899,6 @@ export class StartsClient {
     }
     if (first.mode !== prev.mode || first.sceneId !== sceneId) {
       this.state.holdIdentity = { mode: prev.mode, sceneId };
-      if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
       this.adoptTimer = setTimeout(() => {
         this.adoptTimer = null;
         this.state.holdIdentity = null;
@@ -906,6 +911,7 @@ export class StartsClient {
   private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
     const old = this.serving;
     const prev = this.choices();
+    this.dropHold();
     this.attempt = null;
     this.switchRounds = 0;
     if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);
