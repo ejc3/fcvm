@@ -155,6 +155,31 @@ pub(crate) async fn reason_after_exit(
     }
 }
 
+/// In the chain of an error that the VMM's exit caused: how it exited.
+#[derive(Debug)]
+pub(crate) struct VmmExited(pub(crate) std::process::ExitStatus);
+
+impl std::fmt::Display for VmmExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the VMM exited ({})", self.0)
+    }
+}
+
+impl std::error::Error for VmmExited {}
+
+/// [`reason_after_exit`] for a start that ended with `error`, which holds a [`VmmExited`] when
+/// it was the VMM's exit that ended it.
+pub(crate) async fn reason_for_error(
+    dir: &Path,
+    error: &anyhow::Error,
+    served: bool,
+) -> Option<String> {
+    match error.downcast_ref::<VmmExited>() {
+        Some(VmmExited(status)) => reason_after_exit(dir, &Ok(*status), served).await,
+        None => read_failure(dir),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +210,26 @@ mod tests {
         // A SIGBUS with another cause: no reason comes, and the wait ends.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(reason_after_exit(empty.path(), &sigbus, true).await, None);
+    }
+
+    /// #3224: a start that a marker ended names the server's reason, also when the reason is
+    /// written after the exit was seen. An error that is not the VMM's exit does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn the_reason_of_a_vmm_that_ended_during_its_start_is_waited_for() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigbus = VmmExited(std::process::ExitStatus::from_raw(FIRECRACKER_SIGBUS << 8));
+        let dir = tempfile::tempdir().unwrap();
+        let started = tokio::time::Instant::now();
+        let other = anyhow::anyhow!("no such command");
+        assert_eq!(reason_for_error(dir.path(), &other, true).await, None);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let error = anyhow::Error::new(sigbus).context("VM exited before the ACK");
+        let (reason, ()) = tokio::join!(reason_for_error(dir.path(), &error, true), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            write_failure(dir.path(), "the pool is used up").unwrap();
+        });
+        assert_eq!(reason.as_deref(), Some("the pool is used up"));
     }
 
     #[test]
