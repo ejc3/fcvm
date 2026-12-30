@@ -2285,6 +2285,8 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         ));
     }
     let mut broadcast_probe: Option<Arc<dyn metrics::BroadcastSource>> = None;
+    // The broadcast's own stream, when its image is as tall as the poster.
+    let mut broadcast_frames = None;
     if let Some(listen) = &args.broadcast_listen {
         let json = match (&args.broadcast_secret, &args.broadcast_file) {
             (Some(secret), _) => secrets::Secrets::new(&secrets_region()?)?
@@ -2320,6 +2322,9 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         tracing::info!(cpus, defaults = ?defaults, "broadcast aggregator settings");
         argv.extend(defaults.iter().map(|s| s.to_string()));
         argv.extend(args.broadcast_args.iter().cloned());
+        if broadcast::image_height(&argv) == Some(poster::TILE_IMAGE_HEIGHT) {
+            broadcast_frames = Some(format!("ws://{listen}/frames"));
+        }
         argv.extend(["--push-url-env".into(), broadcast::PUSH_URL_ENV.into()]);
         tokio::spawn(crate::fleet::aggregate::child::supervise_with(
             argv,
@@ -2411,6 +2416,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         poster.clone(),
         decoder,
         encoder,
+        broadcast_frames,
     ));
     let cfg = live::LiveConfig {
         checker,

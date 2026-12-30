@@ -43,7 +43,7 @@ fn text(output: &Output) -> (Option<i32>, String, String) {
 
 /// Run `command` with `-c` once a session waits, and require that it was given to it.
 fn run_ready(pid: u32, log: &Path, command: &[&str]) -> Result<Output> {
-    common::wait_for_ready_session(log)?;
+    common::wait_for_ready_sessions(log)?;
     let (_, before) = common::ready_sessions(log);
     let output = run(pid, &[], command)?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -97,6 +97,9 @@ async fn test_ready_exec_session() -> Result<()> {
         "run",
         "--name",
         &vm_name,
+        // For the check of the serial console: for 10 s after a restore every line of
+        // fc-agent's goes to the host, whatever it is.
+        "--no-snapshot",
         "--ready-exec",
         &image,
         "sh",
@@ -177,7 +180,7 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         (&["-w", "/definitely/not/a/dir"][..], &["pwd"][..]),
     ] {
         let without = run(plain, flags, command)?;
-        common::wait_for_ready_session(log)?;
+        common::wait_for_ready_sessions(log)?;
         let ours = run(pid, flags, command)?;
         ensure!(
             text(&ours) == text(&without) && !ours.status.success(),
@@ -187,8 +190,8 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         );
     }
 
-    // Two commands at once, each with its own output and status.
-    common::wait_for_ready_session(log)?;
+    // Two commands at once each go to a session that waits, with their own output and status.
+    common::wait_for_ready_sessions(log)?;
     let spawn = |word: &str, status: u8| {
         exec(
             pid,
@@ -198,6 +201,7 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         .stdout(Stdio::piped())
         .spawn()
     };
+    let (_, ran_before) = common::ready_sessions(log);
     let (first, second) = (spawn("first", 3)?, spawn("second", 0)?);
     let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
     ensure!(
@@ -207,9 +211,18 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         text(&first),
         text(&second)
     );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while common::ready_sessions(log).1 < ran_before + 2 {
+        ensure!(
+            Instant::now() < deadline,
+            "two commands at once did not both go to a ready session: {}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // A client that goes leaves the command running, as for any container exec.
-    common::wait_for_ready_session(log)?;
+    common::wait_for_ready_sessions(log)?;
     let ran_before = std::fs::read_to_string(log)?.matches(RAN).count();
     // Not through `timeout`: the client itself is killed.
     let mut client = Command::new(common::find_fcvm_binary()?);
@@ -238,7 +251,7 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
 
     // Root in the container, with and without every capability, finds the waiting helper
     // and can neither open nor change what it was executed from.
-    common::wait_for_ready_session(log)?;
+    common::wait_for_ready_sessions(log)?;
     for flags in [&["-u", "0"][..], &["-u", "0", "--privileged"][..]] {
         let attack = each_helper(
             "echo found; sha256sum $p/exe 2>/dev/null; \
@@ -251,7 +264,7 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         ensure!(
             lines.first().is_some_and(|line| line == "found")
                 && !lines.iter().any(|line| line == "appended")
-                && lines.get(1..).is_some_and(|sums| {
+                && lines.split(|line| line == "found").all(|sums| {
                     sums.len() % 2 == 0 && sums.windows(2).all(|pair| pair[0] == pair[1])
                 }),
             "{flags:?}: {:?}",
@@ -263,11 +276,17 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
 
     // A helper that ends without answering may or may not have run the command, so the
     // client is told so and the command is not run some other way.
-    common::wait_for_ready_session(log)?;
+    common::wait_for_ready_sessions(log)?;
     let stop = each_helper("kill -STOP ${p#/proc/} && echo ${p#/proc/}");
     let stopped = run(pid, &["-u", "0"], &["sh", "-c", &stop])?;
-    let helper = text(&stopped).1.trim().to_string();
-    ensure!(helper.parse::<u32>().is_ok(), "{:?}", text(&stopped));
+    let helpers = text(&stopped).1;
+    let helpers: Vec<&str> = helpers.split_whitespace().collect();
+    ensure!(
+        helpers.len() == common::READY_SESSIONS
+            && helpers.iter().all(|pid| pid.parse::<u32>().is_ok()),
+        "{:?}",
+        text(&stopped)
+    );
     let sent = "[fc-agent] exec: sent a command to the ready session";
     let sent_before = std::fs::read_to_string(log)?.matches(sent).count();
     let lost = exec(pid, &[], &["touch", "/tmp/ran"])
@@ -278,7 +297,8 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         ensure!(Instant::now() < deadline, "the command was never sent");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let killed = run(pid, &["-u", "0"], &["kill", "-KILL", &helper])?;
+    let kill = [&["kill", "-KILL"], &helpers[..]].concat();
+    let killed = run(pid, &["-u", "0"], &kill)?;
     ensure!(killed.status.success(), "{:?}", text(&killed));
     let lost = lost.wait_with_output()?;
     ensure!(
@@ -289,8 +309,27 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     let ran = run(pid, &["-u", "0"], &["ls", "/tmp/ran"])?;
     ensure!(!ran.status.success(), "the lost command was run again");
 
-    // A restarted agent does not hold the socket: the helper ends, and one is started.
-    common::wait_for_ready_session(log)?;
+    // None of the lines a command logs went over the serial console, which would cost it an
+    // exit of the vCPU for each byte.
+    let logged = std::fs::read_to_string(log)?;
+    for line in [
+        "[fc-agent] exec server: accepted connection",
+        "[fc-agent] exec: sent a command to the ready session",
+        RAN,
+        "[fc-agent] exec: command exited",
+        "[fc-agent] ready session: waiting",
+    ] {
+        let mut lines = logged.lines().filter(|logged| logged.contains(line));
+        ensure!(lines.clone().next().is_some(), "nothing logged {line:?}");
+        let on_console = lines.find(|logged| !logged.contains("fcvm::agent"));
+        ensure!(
+            on_console.is_none(),
+            "on the serial console: {on_console:?}"
+        );
+    }
+
+    // A restarted agent does not hold the sockets: the helpers end, and others are started.
+    common::wait_for_ready_sessions(log)?;
     let (waited, _) = common::ready_sessions(log);
     let restart = run(
         pid,
@@ -307,15 +346,18 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let helpers = each_helper("echo found");
-    // The first command after the restart takes the new session, so count the ones that
-    // wait while it runs: the one it was started in has become the command.
+    // The first command after the restart takes a new session, so count the ones that wait
+    // while it runs: the one it was started in has become the command.
     let left = run_ready(pid, log, &["sh", "-c", &helpers])?;
     let left = text(&left).1.lines().count();
-    ensure!(left <= 1, "{left} helpers wait after the agent restarted");
+    ensure!(
+        left <= common::READY_SESSIONS,
+        "{left} helpers wait after the agent restarted"
+    );
     Ok(())
 }
 
-/// The waiting process is in the snapshot, and a clone's first command goes to it.
+/// The waiting processes are in the snapshot, and a clone's first command goes to one.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ready_exec_after_restore() -> Result<()> {
     let (baseline, clone, snapshot, _) = common::unique_names("ready-restore");
@@ -334,7 +376,7 @@ async fn test_ready_exec_after_restore() -> Result<()> {
         common::poll_health_by_pid(pid, 300).await?;
         {
             let log = log.clone();
-            tokio::task::spawn_blocking(move || common::wait_for_ready_session(&log)).await??;
+            tokio::task::spawn_blocking(move || common::wait_for_ready_sessions(&log)).await??;
         }
         common::create_snapshot_by_pid(pid, &snapshot).await?;
         // The source goes on using the session it was snapshotted with.
@@ -351,6 +393,13 @@ async fn test_ready_exec_after_restore() -> Result<()> {
     let (_vm, pid, log) = common::spawn_fcvm_with_log_path(&args, &clone).await?;
     let first = async {
         common::poll_health_by_pid(pid, 300).await?;
+        let helpers = ["pgrep", "-c", "-x", "fcvm-ready"];
+        let helpers = tokio::task::spawn_blocking(move || run(pid, &["--vm"], &helpers)).await??;
+        ensure!(
+            text(&helpers).1.trim() == common::READY_SESSIONS.to_string(),
+            "sessions in the clone before its first command: {:?}",
+            text(&helpers)
+        );
         let output =
             tokio::task::spawn_blocking(move || run(pid, &[], &["echo", "clone"])).await??;
         ensure!(text(&output).1 == "clone\n", "{:?}", text(&output));

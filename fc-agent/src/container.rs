@@ -218,6 +218,16 @@ impl StoreUser {
     }
 }
 
+/// The mount options of the image store on `device`: with DAX when the host attached it
+/// as virtio-pmem, so the image's files map from the host's page cache.
+fn image_store_mount_options(device: &str) -> &'static str {
+    if device.starts_with("/dev/pmem") {
+        crate::mounts::PMEM_MOUNT_OPTIONS
+    } else {
+        "ro"
+    }
+}
+
 /// Mount a pre-built overlay storage image and configure as additionalImageStore.
 ///
 /// The storage image is an ext4 filesystem containing a podman overlay storage tree
@@ -251,13 +261,19 @@ pub fn mount_overlay_image(
     } else {
         mount_path
     };
+    let options = image_store_mount_options(device);
     let output = std::process::Command::new("mount")
-        .args(["-o", "ro", device, device_path])
+        .args(["-o", options, device, device_path])
         .output()
         .context("running mount for the overlay storage image")?;
     mount_succeeded(&output)
         .with_context(|| format!("mounting overlay storage image {device} at {device_path}"))?;
     record.record(format!("image store {device}"), device_path)?;
+    if options == crate::mounts::PMEM_MOUNT_OPTIONS {
+        let proc_mounts =
+            std::fs::read_to_string("/proc/mounts").context("reading /proc/mounts")?;
+        crate::mounts::check_dax_mount(&proc_mounts, device_path)?;
+    }
 
     if let Some(user) = store_user {
         let meta = std::fs::metadata(format!("{IMAGE_STORE_RAW_PATH}/overlay-images"))
@@ -2343,7 +2359,9 @@ impl StartNotify {
                     .await
                     .is_err()
                 {
-                    eprintln!("[fc-agent] ready session: not started yet; reporting the start");
+                    eprintln!(
+                        "[fc-agent] ready sessions: not all started yet; reporting the start"
+                    );
                 }
             }
             if let Some(record) = record {
@@ -2373,7 +2391,7 @@ impl StartNotify {
     }
 }
 
-/// How long the report of the container's start waits for its first ready session.
+/// How long the report of the container's start waits for its ready sessions.
 const READY_SESSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Tell the host the container is running, off the runtime's worker threads: the send
@@ -3275,6 +3293,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_image_store_mounts_with_dax_on_a_pmem_device_only() {
+        assert_eq!(
+            image_store_mount_options("/dev/pmem1"),
+            "ro,noload,dax=always"
+        );
+        assert_eq!(image_store_mount_options("/dev/vdb"), "ro");
+    }
 
     /// podman's `--userns=keep-id` mapping, as `GetKeepIDMapping` in podman 4.9 builds
     /// it: ids below the user's are namespace ids from 1, the user's id is namespace id

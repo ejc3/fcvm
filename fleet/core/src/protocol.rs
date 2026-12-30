@@ -2,7 +2,7 @@
 //! (newline-delimited JSON), and the body the agent posts to each renderer's `/scene`.
 //! `fleet/PROTOCOL.md` documents them.
 
-use crate::scene::{Keyframe, Light, Scene, WeatherKey, Word};
+use crate::scene::{Keyframe, Light, Scene, TimeOfDayKey, WeatherKey, Word};
 use crate::state::{Gpu, TextCheck};
 use crate::tiling::Rect;
 use serde::{Deserialize, Serialize};
@@ -600,6 +600,8 @@ pub struct SharedScene {
     pub image_aspect: f64,
     pub camera: Vec<Keyframe>,
     pub time_of_day: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_of_day_keys: Vec<TimeOfDayKey>,
     pub words: Vec<Word>,
     pub lights: Vec<Light>,
     /// The coordinator's admission keys (hex), newest first: `GET /frames` needs a direct token
@@ -622,6 +624,7 @@ impl SharedScene {
             image_aspect,
             camera: scene.camera.clone(),
             time_of_day: scene.time_of_day,
+            time_of_day_keys: scene.time_of_day_keys.clone(),
             words: scene.words.clone(),
             lights: scene.lights.clone(),
             admit_keys: Vec::new(),
@@ -640,6 +643,7 @@ impl SharedScene {
             image_aspect: self.image_aspect,
             camera: self.camera.clone(),
             time_of_day: self.time_of_day,
+            time_of_day_keys: self.time_of_day_keys.clone(),
             words: self.words.clone(),
             lights: self.lights.clone(),
             admit_keys: self.admit_keys.clone(),
@@ -769,6 +773,8 @@ pub struct RendererScene {
     pub image_aspect: f64,
     pub camera: Vec<Keyframe>,
     pub time_of_day: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_of_day_keys: Vec<TimeOfDayKey>,
     pub words: Vec<Word>,
     pub lights: Vec<Light>,
     /// The admission keys (see [`SharedScene::admit_keys`]).

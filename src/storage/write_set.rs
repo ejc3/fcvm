@@ -304,22 +304,31 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Reads the pages the VMM wrote and publishes them as the generation's set. Returns the
-    /// number of ranges. Publishes nothing, and says why, when the VMM no longer maps the image
-    /// (it exited, or the generation was replaced), when it wrote nothing, when the set is over
-    /// the bound, or when the generation on disk is no longer the one restored. An empty set or
-    /// one over the bound marks the generation, so no later clone records it again.
-    pub fn record(mut self) -> Result<usize> {
+    /// The ranges of the image the VMM has written by now. Fails when the VMM no longer maps the
+    /// image: it exited, or the generation was replaced.
+    pub fn read(&mut self) -> Result<Vec<(u64, u64)>> {
         let mut maps = String::new();
+        self.maps.rewind()?;
         self.maps.read_to_string(&mut maps)?;
-        let runs = written_runs(
+        written_runs(
             &maps,
             &mut self.pagemap,
             &self.target.canonical,
             self.target.inode,
         )?
-        .context("the VMM maps no memory image of the restored generation")?;
+        .context("the VMM maps no memory image of the restored generation")
+    }
+
+    /// Publishes `runs` as the generation's set, under the rules of [`publish_runs`], and gives
+    /// the claim up. Returns the number of ranges.
+    pub fn publish(self, runs: Vec<(u64, u64)>) -> Result<usize> {
         publish_runs(&self.target, runs, false)
+    }
+
+    #[cfg(test)]
+    fn record(mut self) -> Result<usize> {
+        let runs = self.read()?;
+        self.publish(runs)
     }
 }
 

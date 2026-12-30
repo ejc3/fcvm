@@ -10,28 +10,42 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{info, warn};
 
-/// `text` with the query of every URL cut: a query can be a signature that lets anybody who
-/// reads it read the object, and what fcvm prints ends up in logs. A query is what follows a
-/// `?` up to the next space and holds a letter or a digit, with or without a scheme before it.
-/// It need not be a name and a value, and it can hold quotes, so only the punctuation at the
-/// very end of the word stays.
-pub fn without_queries(text: &str) -> Cow<'_, str> {
+/// What a printed query is cut to, and the punctuation that ends a word rather than a query.
+const CUT: &str = "?...";
+const AFTER_A_QUERY: &str = "\"'`<>()[]{},:;.";
+
+/// `text` with every query cut: a query can be a signature that lets anybody who reads it read the
+/// object, and what fcvm prints ends up in logs. The rule: a query is cut from its `?` to the end
+/// of the argument it came in (one of `arguments`), and in other text to the next space, where
+/// punctuation that ends the word stays.
+pub fn without_queries<'a>(text: &'a str, arguments: &[String]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(text);
+    // An argument is repeated whole or from a later place, `--from=URL` as `URL`, so what is
+    // looked for is its query.
+    for argument in arguments {
+        if let Some(at) = argument.find('?') {
+            let query = &argument[at..];
+            if query.len() > 1 && query != CUT && text.contains(query) {
+                text = text.replace(query, CUT).into();
+            }
+        }
+    }
     let ends = |c: char| c.is_whitespace() || c.is_control();
     let query = |word: &str| {
         word.find('?')
-            .filter(|at| word[at + 1..].contains(char::is_alphanumeric))
+            .filter(|&at| word[at + 1..].contains(|c: char| !AFTER_A_QUERY.contains(c)))
     };
     if !text.split(ends).any(|word| query(word).is_some()) {
-        return text.into();
+        return text;
     }
     let mut shown = String::new();
     for part in text.split_inclusive(ends) {
         let word = part.trim_end_matches(ends);
         match query(word) {
             Some(at) => {
-                let kept = word.trim_end_matches(|c| "\"'`<>()[]{},:;.".contains(c));
-                shown += &word[..=at];
-                shown += "...";
+                let kept = word.trim_end_matches(|c| AFTER_A_QUERY.contains(c));
+                shown += &word[..at];
+                shown += CUT;
                 shown += &word[kept.len()..];
             }
             None => shown += word,
@@ -39,6 +53,15 @@ pub fn without_queries(text: &str) -> Cow<'_, str> {
         shown += &part[word.len()..];
     }
     shown.into()
+}
+
+/// `argument` with its query cut, the whole of it, spaces included: for a message that repeats
+/// the argument.
+pub fn argument_without_query(argument: &str) -> Cow<'_, str> {
+    match argument.find('?') {
+        Some(at) if at + 1 < argument.len() => format!("{}{CUT}", &argument[..at]).into(),
+        _ => argument.into(),
+    }
 }
 
 /// Event-driven watch on a directory for "a file appeared / changed" conditions.
@@ -894,8 +917,17 @@ pub fn is_same_process_name(pid: u32) -> bool {
 /// name or address another VM can come to hold. Not for podman or skopeo, whose user-namespace
 /// re-exec clears the signal, nor for a helper spawned from a short-lived thread.
 pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    helper_command_signalled(program, libc::SIGKILL)
+}
+
+/// [`helper_command`] for a helper that gets `signal` when fcvm exits, to pass on or to clean
+/// up at.
+pub(crate) fn helper_command_signalled(
+    program: impl AsRef<std::ffi::OsStr>,
+    signal: libc::c_int,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    let arm = helper_pre_exec();
+    let arm = helper_pre_exec(signal);
     // SAFETY: the hook runs only async-signal-safe calls (`helper_pre_exec`).
     unsafe {
         command.pre_exec(arm);
@@ -908,7 +940,7 @@ pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::C
 pub fn helper_command_std(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(program);
-    let arm = helper_pre_exec();
+    let arm = helper_pre_exec(libc::SIGKILL);
     // SAFETY: the hook runs only async-signal-safe calls (`helper_pre_exec`).
     unsafe {
         command.pre_exec(arm);
@@ -916,15 +948,17 @@ pub fn helper_command_std(program: impl AsRef<std::ffi::OsStr>) -> std::process:
     command
 }
 
-/// The `pre_exec` hook of a helper: `PR_SET_PDEATHSIG` with SIGKILL, then a check that the
+/// The `pre_exec` hook of a helper: `PR_SET_PDEATHSIG` with `signal`, then a check that the
 /// parent did not die between the fork and the prctl, after which no signal would come.
-fn helper_pre_exec() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+fn helper_pre_exec(
+    signal: libc::c_int,
+) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     // SAFETY: getpid() runs before the fork; in the child only async-signal-safe calls
     // (prctl, getppid, _exit) run before exec.
     let parent = unsafe { libc::getpid() };
     move || {
         unsafe {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent {
@@ -1223,8 +1257,9 @@ pub fn log_console_line_under_fcvm(clean: &str) -> bool {
 }
 
 /// The target of fc-agent's lines that reached fcvm on the output vsock connection and not
-/// on the serial console: a restore's progress lines. Apart from [`CONSOLE_TARGET`], so a
-/// line under that target is still proof that the guest's serial console works.
+/// on the serial console: a restore's progress lines, and those every `fcvm exec` logs.
+/// Apart from [`CONSOLE_TARGET`], so a line under that target is still proof that the
+/// guest's serial console works.
 pub const AGENT_TARGET: &str = "fcvm::agent";
 
 /// The target of the guest sampler's lines that reached fcvm on the output connection
@@ -3752,15 +3787,14 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// new inode and, in GNU tar's default format, a whole-second mtime (#1219).
 ///
 /// Hashing reads the whole file, so the digest is memoised by `version_cache` under the
-/// file's path, modification time and length: it is computed once per build of a file
-/// (and once more on a host whose copy did not keep the mtime to the nanosecond), and a
-/// launch after that costs one stat, a `sampled_fingerprint` and a read of a small cache
-/// entry. The fingerprint is part of the lookup, so a different image given the same
-/// length and mtime (a fixed-size image, a build that pins mtimes) is hashed again
-/// rather than served the old digest. Hashing reads 210 MB/s on a g4dn.metal (Xeon
-/// 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB driver image and 0.58 s
-/// for its 122 MB renderer storage image, page cache warm. An unwritable cache
-/// directory degrades to hashing on every launch.
+/// file's path, modification time and length, and its inode and ctime: a launch after the
+/// first costs one stat and a read of a small cache entry. A file with another inode or ctime
+/// (a copy of the store, a link made to it) is looked up by its `sampled_fingerprint` instead,
+/// and hashed when that is new too, so a different image given the same length and mtime (a
+/// fixed-size image, a build that pins mtimes) is not served the old digest. Hashing reads
+/// 210 MB/s on a g4dn.metal (Xeon 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB
+/// driver image, 0.58 s for its 122 MB renderer storage image and 11 ms for a fingerprint, page
+/// cache warm. An unwritable cache directory degrades to hashing on every launch.
 ///
 /// A disk that arrived from an archive piece by piece is not read for this, as long as it is
 /// unchanged since: its digest is the one that the archive gave it.
@@ -3770,7 +3804,14 @@ pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
     if let Some(digest) = crate::storage::arrival::digest_of_arrived(path, &file)? {
         return Ok(digest);
     }
-    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+    // Nobody can set an inode's ctime, so a file that has the inode and ctime it had is not read.
+    let md = file
+        .metadata()
+        .with_context(|| format!("stat image disk {}", path.display()))?;
+    let namespace = format!("{IMAGE_DISK_FILE_NAMESPACE}{}", given_file_key(&md));
+    crate::version_cache::derived_from_file(path, &namespace, |_| {
+        image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+    })
 }
 
 /// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
@@ -3862,6 +3903,9 @@ pub fn remember_image_disk_digest(
 /// changes it. The image's `sampled_fingerprint` is appended to it.
 const IMAGE_DISK_DIGEST_NAMESPACE: &str = "image-disk-sha256-v1";
 
+/// `version_cache` namespace of the digest of one file, whose inode and ctime are appended.
+const IMAGE_DISK_FILE_NAMESPACE: &str = "image-disk-file-v1";
+
 /// What `sampled_fingerprint` reads: the first and last `FINGERPRINT_EDGE` bytes and
 /// `FINGERPRINT_BLOCKS` blocks of `FINGERPRINT_BLOCK` bytes spread evenly between.
 const FINGERPRINT_EDGE: u64 = 1 << 20;
@@ -3870,8 +3914,8 @@ const FINGERPRINT_BLOCKS: u64 = 64;
 
 /// SHA-256 (first 16 bytes, hex) over the image's length, its first and last 1 MiB and
 /// 64 4 KiB blocks at evenly spaced offsets: 2.25 MiB read in 66 calls, about 11 ms of
-/// hashing at the 210 MB/s measured on a g4dn.metal. `image_disk_digest` adds it to the
-/// cache lookup, so a different image with the same length and mtime is hashed again
+/// hashing at the 210 MB/s measured on a g4dn.metal. `image_disk_digest` looks a file it
+/// has not seen up by it, so a different image with the same length and mtime is hashed again
 /// unless it differs only outside the sampled bytes. An ext4 image's first 1 MiB holds
 /// its superblock, with the UUID and times a new filesystem gets.
 pub(crate) fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String> {
@@ -4088,6 +4132,25 @@ mod image_disk_identity_tests {
             image_disk_digest(&replaced).unwrap(),
             format!("sha256:{}", hex::encode(Sha256::digest(&other)))
         );
+    }
+
+    /// Every start asks for the digest twice, so a file that has not changed is not read for
+    /// it: hashing the sample took 11 ms a time on a CPU without SHA instructions.
+    #[test]
+    fn an_unchanged_image_disk_is_not_read_again() {
+        let read_by_this_thread = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            line.unwrap().parse::<u64>().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.storage-v3.img");
+        std::fs::write(&path, vec![b'a'; 3 << 20]).unwrap();
+        let digest = image_disk_digest(&path).unwrap();
+        let before = read_by_this_thread();
+        assert_eq!(image_disk_digest(&path).unwrap(), digest);
+        let read = read_by_this_thread() - before;
+        assert!(read < 64 << 10, "{read} bytes were read for a known digest");
     }
 
     /// The cached digest is looked up by path, mtime and length. A different image of

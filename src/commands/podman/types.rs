@@ -34,6 +34,8 @@ pub struct RebootSpec {
     /// disk. None when snapshots are disabled or the disk is not an overlay
     /// storage image.
     pub image_disk_identity: Option<String>,
+    /// Attach the image disk as virtio-pmem and not as a drive (`image_delivery`).
+    pub image_disk_pmem: bool,
     pub vsock_socket_path: PathBuf,
     /// Whether the boot plan is delivered over vsock (VMMs without a metadata service)
     /// rather than MMDS. Baked into `boot_args` too (`fcvm_bootplan=vsock`), so an
