@@ -141,7 +141,7 @@ does (`RegChunk = u64`, gicv3/regs/icc_regs.rs:78).
 
 ## 7. The record of #630, corrected
 
-CLAUDE.md's "NV2 Snapshot Lifecycle" said a restore "replayed CNTVCT/CNTPCT (KVM adjusts
+docs/reference/nested-virtualization.md's "NV2 Snapshot Lifecycle" said a restore "replayed CNTVCT/CNTPCT (KVM adjusts
 per-timer offsets, which for HAS_EL2 guests live in CNTVOFF_EL2 storage), then replayed
 CNTVOFF_EL2, clobbering the adjustment", so that "the guest's monotonic clock jumped forward by
 the host time elapsed since the snapshot".
