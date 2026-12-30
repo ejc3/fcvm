@@ -2,7 +2,7 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { WebSocket as NodeWebSocket, WebSocketServer } from "ws";
 import { StartsClient, startsSocketUrl } from "../../app/_wall/starts-client.ts";
-import { BOARD_COLS, BOARD_ROWS, BOARD_TILES, encodeStreamFrame } from "../starts-proto.ts";
+import { BOARD_COLS, BOARD_ROWS, BOARD_TILES, encodeStreamFrame, STREAM_FLAG_RESET } from "../starts-proto.ts";
 
 /**
  * A host as `serve_ws` is one: it sends its keyframe at subscribe, before any sync is answered, and
@@ -21,7 +21,8 @@ async function standIn(mode: "show" | "ping", sceneId: number, scenes: number | 
         encodeStreamFrame({
           kind: "keyframe",
           mode: now,
-          flags: 0,
+          // The page is alone on it, which the first keyframe of its socket says.
+          flags: seq === 0 ? STREAM_FLAG_RESET : 0,
           seq: (seq += 1),
           baseUs: 5_000_000,
           cols: BOARD_COLS,
