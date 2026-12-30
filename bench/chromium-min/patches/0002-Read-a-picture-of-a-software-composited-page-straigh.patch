@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cm <cm@example.com>
+Date: Tue, 29 Dec 2026 06:07:56 +0000
+Subject: [PATCH] Read a picture of a software-composited page straight into
+ shared memory
+
+The readback went into a heap bitmap that the serializer then copied into a
+shared memory region of the same size, 3.9 MiB each for a 1280x800 page.
+---
+ .../common/frame_sinks/copy_output_result.cc  | 19 ++++++++
+ .../common/frame_sinks/copy_output_result.h   | 15 +++++++
+ .../viz/service/display/software_renderer.cc  | 44 ++++++++++++++++++-
+ .../bitmap_in_shared_memory_mojom_traits.cc   |  6 +++
+ 4 files changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/components/viz/common/frame_sinks/copy_output_result.cc b/components/viz/common/frame_sinks/copy_output_result.cc
+index 6410ac8de8..9b85b5bcf2 100644
+--- a/components/viz/common/frame_sinks/copy_output_result.cc
++++ b/components/viz/common/frame_sinks/copy_output_result.cc
+@@ -200,6 +200,15 @@ CopyOutputSkBitmapResult::CopyOutputSkBitmapResult(Format format,
+   }
+ }
+ 
++CopyOutputSkBitmapResult::CopyOutputSkBitmapResult(
++    Format format,
++    const gfx::Rect& rect,
++    SkBitmap bitmap,
++    base::WritableSharedMemoryRegion shared_pixels)
++    : CopyOutputSkBitmapResult(format, rect, std::move(bitmap)) {
++  shared_pixels_ = std::move(shared_pixels);
++}
++
+ const SkBitmap& CopyOutputSkBitmapResult::AsSkBitmap() const {
+   SkBitmap* const bitmap = cached_bitmap();
+ 
+@@ -223,6 +232,7 @@ const SkBitmap& CopyOutputSkBitmapResult::AsSkBitmap() const {
+     replacement.writePixels(src_pixmap);
+   }
+   *bitmap = replacement;
++  shared_pixels_ = base::WritableSharedMemoryRegion();
+ 
+   return *bitmap;
+ }
+@@ -375,6 +385,15 @@ SkBitmap CopyOutputResult::ScopedSkBitmap::GetOutScopedBitmap() const {
+   return bitmap_copy;
+ }
+ 
++base::WritableSharedMemoryRegion
++CopyOutputResult::ScopedSkBitmap::TakeSharedPixels() const {
++  // bitmap() first: it drops the region if it has to convert the pixels.
++  if (!bitmap().readyToDraw()) {
++    return base::WritableSharedMemoryRegion();
++  }
++  return std::move(result_->shared_pixels_);
++}
++
+ base::expected<CopyOutputBitmapWithMetadata, CopyOutputResult::Error>
+ CopyOutputResult::ScopedSkBitmap::GetOutScopedBitmapAndMetadata() const {
+   SkBitmap bitmap = GetOutScopedBitmap();
+diff --git a/components/viz/common/frame_sinks/copy_output_result.h b/components/viz/common/frame_sinks/copy_output_result.h
+index a881d16173..41c4f33622 100644
+--- a/components/viz/common/frame_sinks/copy_output_result.h
++++ b/components/viz/common/frame_sinks/copy_output_result.h
+@@ -13,6 +13,7 @@
+ #include "base/containers/span.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/memory/writable_shared_memory_region.h"
+ #include "base/threading/thread_checker.h"
+ #include "components/viz/common/resources/release_callback.h"
+ #include "components/viz/common/surfaces/tracked_element_rects.h"
+@@ -236,6 +237,9 @@ class VIZ_COMMON_EXPORT CopyOutputResult {
+   // Accessor for subclasses to initialize the cached SkBitmap.
+   SkBitmap* cached_bitmap() const { return &cached_bitmap_; }
+ 
++  // The shared memory that the pixels of the cached SkBitmap are in, if any.
++  mutable base::WritableSharedMemoryRegion shared_pixels_;
++
+  private:
+   CopyOutputResult(Format format,
+                    Destination destination,
+@@ -264,6 +268,13 @@ class VIZ_COMMON_EXPORT CopyOutputSkBitmapResult : public CopyOutputResult {
+                            const gfx::Rect& rect,
+                            SkBitmap bitmap);
+   CopyOutputSkBitmapResult(const gfx::Rect& rect, SkBitmap bitmap);
++  // As above, for a |bitmap| whose tightly packed pixels are at the start of
++  // |shared_pixels|. Sending the result to another process hands over that
++  // memory instead of a copy of it. |shared_pixels| may be invalid.
++  CopyOutputSkBitmapResult(Format format,
++                           const gfx::Rect& rect,
++                           SkBitmap bitmap,
++                           base::WritableSharedMemoryRegion shared_pixels);
+ 
+   CopyOutputSkBitmapResult(const CopyOutputSkBitmapResult&) = delete;
+   CopyOutputSkBitmapResult& operator=(const CopyOutputSkBitmapResult&) = delete;
+@@ -355,6 +366,10 @@ class VIZ_COMMON_EXPORT CopyOutputResult::ScopedSkBitmap {
+   // It makes a copy of the content in CopyOutputResult if it is needed.
+   SkBitmap GetOutScopedBitmap() const;
+ 
++  // Hands over the shared memory whose start holds the tightly packed pixels of
++  // bitmap(), or returns an invalid region if they are not in shared memory.
++  base::WritableSharedMemoryRegion TakeSharedPixels() const;
++
+   // Returns a base::expected<CopyOutputBitmapWithMetadata,
+   // CopyOutputResult::Error>. On success, the expected value contains a
+   // CopyOutputBitmapWithMetadata, where the encapsulated SkBitmap is guaranteed
+diff --git a/components/viz/service/display/software_renderer.cc b/components/viz/service/display/software_renderer.cc
+index 9564be3436..36e5cdffdb 100644
+--- a/components/viz/service/display/software_renderer.cc
++++ b/components/viz/service/display/software_renderer.cc
+@@ -13,6 +13,7 @@
+ #include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/writable_shared_memory_region.h"
+ #include "base/notreached.h"
+ #include "base/process/memory.h"
+ #include "base/trace_event/trace_event.h"
+@@ -83,6 +84,36 @@ sk_sp<SkColorFilter> MakeOpacityFilter(float alpha, sk_sp<SkColorFilter> in) {
+   }
+ }
+ 
++// Gives `bitmap` tightly packed pixels in a new shared memory region. Returns an
++// invalid region and leaves `bitmap` without pixels on failure.
++base::WritableSharedMemoryRegion AllocateSharedPixels(const SkImageInfo& info,
++                                                      SkBitmap& bitmap) {
++  const size_t size = info.computeMinByteSize();
++  if (size == 0 || SkImageInfo::ByteSizeOverflowed(size)) {
++    return base::WritableSharedMemoryRegion();
++  }
++  auto region = base::WritableSharedMemoryRegion::Create(size);
++  if (!region.IsValid()) {
++    return region;
++  }
++  auto mapping =
++      std::make_unique<base::WritableSharedMemoryMapping>(region.Map());
++  if (!mapping->IsValid()) {
++    return base::WritableSharedMemoryRegion();
++  }
++  void* pixels = mapping->data();
++  // Skia calls the release function on failure as well.
++  if (!bitmap.installPixels(
++          info, pixels, info.minRowBytes(),
++          [](void*, void* context) {
++            delete static_cast<base::WritableSharedMemoryMapping*>(context);
++          },
++          mapping.release())) {
++    return base::WritableSharedMemoryRegion();
++  }
++  return region;
++}
++
+ class AnimatedImagesProvider : public cc::ImageProvider {
+  public:
+   AnimatedImagesProvider(
+@@ -745,6 +776,7 @@ void SoftwareRenderer::CopyDrawnRenderPass(
+   }
+ 
+   SkBitmap bitmap;
++  base::WritableSharedMemoryRegion shared_pixels;
+   if (request->is_scaled()) {
+     // Resolve the source for the scaling input: Initialize a SkPixmap that
+     // selects the current RenderPass's output rect within the current canvas
+@@ -784,8 +816,15 @@ void SoftwareRenderer::CopyDrawnRenderPass(
+     SkImageInfo info = SkImageInfo::MakeN32Premul(
+         geometry.result_selection.width(), geometry.result_selection.height(),
+         std::move(color_space));
+-    if (!bitmap.tryAllocPixels(info))
++    // A bitmap goes to its requester in shared memory, so read it into that.
++    if (request->result_destination() ==
++            CopyOutputResult::Destination::kSystemMemory &&
++        request->result_format() == CopyOutputResult::Format::RGBA) {
++      shared_pixels = AllocateSharedPixels(info, bitmap);
++    }
++    if (!shared_pixels.IsValid() && !bitmap.tryAllocPixels(info)) {
+       return;
++    }
+ 
+     if (!current_canvas_->readPixels(bitmap, geometry.readback_offset.x(),
+                                      geometry.readback_offset.y()))
+@@ -871,7 +910,8 @@ void SoftwareRenderer::CopyDrawnRenderPass(
+   // returned in system memory and automatically provides I420 format
+   // conversion, if needed.
+   auto result = std::make_unique<CopyOutputSkBitmapResult>(
+-      request->result_format(), geometry.result_selection, std::move(bitmap));
++      request->result_format(), geometry.result_selection, std::move(bitmap),
++      std::move(shared_pixels));
+   result->SetTrackedElementRects(geometry.tracked_element_rects);
+   request->SendResult(std::move(result));
+ }
+diff --git a/services/viz/public/cpp/compositing/bitmap_in_shared_memory_mojom_traits.cc b/services/viz/public/cpp/compositing/bitmap_in_shared_memory_mojom_traits.cc
+index ce34a1802a..e4ddafc5e8 100644
+--- a/services/viz/public/cpp/compositing/bitmap_in_shared_memory_mojom_traits.cc
++++ b/services/viz/public/cpp/compositing/bitmap_in_shared_memory_mojom_traits.cc
+@@ -37,6 +37,12 @@ StructTraits<viz::mojom::BitmapInSharedMemoryDataView,
+     return std::nullopt;
+   }
+ 
++  if (base::WritableSharedMemoryRegion shared_pixels =
++          scoped_bitmap.TakeSharedPixels();
++      shared_pixels.IsValid()) {
++    return shared_pixels;
++  }
++
+   // The buffer for `sk_bitmap` could be larger than the minimum size required
+   // to hold all the pixels. Minimize the shared memory allocation size here
+   // since the pixel data is already being copied.

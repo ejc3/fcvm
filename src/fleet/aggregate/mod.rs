@@ -87,7 +87,9 @@ pub struct Options {
     /// How long after its slot's wall time a frame waits for late tiles.
     pub late: Duration,
     /// A tile with no frame for the slot shows its newest older one up to this many slots
-    /// back, else black.
+    /// back, or of any age while it came within as many slots' time: a tile whose frames all
+    /// come too late (a machine that has just started, its clock still slow) is drawn behind
+    /// the others, not black. Else black.
     pub hold_slots: i64,
     /// How long past a new generation's frame (or its arrival, if later) the old composite
     /// is kept for a new tile that has delivered nothing; then the new one starts without it.
@@ -477,6 +479,8 @@ struct Held {
     arrived: Instant,
     arrived_unix_ms: f64,
     decoded: Instant,
+    /// When the compositor took it, on its own clock.
+    taken_ms: f64,
 }
 
 /// What the compositor has of its tiles.
@@ -490,13 +494,17 @@ struct Tiles<'a> {
     live: Vec<bool>,
     /// Which have delivered a frame.
     came: Vec<bool>,
+    /// Which have been logged as drawn from a frame older than `hold_slots`, once a stream.
+    behind: Vec<bool>,
 }
 
 impl Tiles<'_> {
-    fn take(&mut self, ev: TileEvent) {
+    /// `now_ms`: the compositor's clock.
+    fn take(&mut self, ev: TileEvent, now_ms: f64) {
         match ev {
             TileEvent::Up { tile, header } => {
                 self.live[tile] = true;
+                self.behind[tile] = false;
                 tracing::info!(tile = %self.ids[tile], w = header.width, h = header.height, "tile streaming");
             }
             TileEvent::Down { tile } => {
@@ -518,6 +526,7 @@ impl Tiles<'_> {
                         arrived,
                         arrived_unix_ms,
                         decoded: Instant::now(),
+                        taken_ms: now_ms,
                     };
                     self.frames[tile].insert(k, held);
                     self.came[tile] = true;
@@ -526,13 +535,30 @@ impl Tiles<'_> {
         }
     }
 
+    /// The frame `tile` is drawn from at slot `k`, at `now_ms` ([`Options::hold_slots`]).
+    fn pick(&self, tile: usize, k: i64, opts: &Options, now_ms: f64) -> Option<(&i64, &Held)> {
+        let hold_ms = opts.hold_slots as f64 * 1000.0 / opts.fps as f64;
+        let newest = self.frames[tile].range(..=k).next_back();
+        newest.filter(|(fk, h)| k - **fk <= opts.hold_slots || now_ms - h.taken_ms <= hold_ms)
+    }
+
+    /// Drop every frame before slot `oldest`, but keep each tile's newest.
+    fn drop_before(&mut self, oldest: i64) {
+        for f in &mut self.frames {
+            if let Some(&newest) = f.keys().next_back() {
+                *f = f.split_off(&oldest.min(newest));
+            }
+        }
+    }
+
     /// Drop every frame more than `slots` slots behind the newest one of any tile, but none up
-    /// to slot `kept`.
+    /// to slot `kept`, and keep each tile's newest.
     fn keep_newest(&mut self, slots: i64, kept: i64) {
         let newest = self.frames.iter().filter_map(|f| f.keys().next_back());
         if let Some(oldest) = newest.max().map(|m| m - slots) {
             for f in &mut self.frames {
-                f.retain(|k, _| *k <= kept || *k >= oldest);
+                let own = f.keys().next_back().copied();
+                f.retain(|k, _| *k <= kept || *k >= oldest || Some(*k) == own);
             }
         }
     }
@@ -1193,6 +1219,7 @@ async fn composite(
         frames: (0..n).map(|_| BTreeMap::new()).collect(),
         live: vec![false; n],
         came: vec![false; n],
+        behind: vec![false; n],
     };
     let mut next: Option<i64> = None;
     // Until this slot the compositor does not skip ahead (the backlog of a takeover).
@@ -1213,7 +1240,7 @@ async fn composite(
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             ev = ev_rx.recv(), if events_open => match ev {
-                Some(ev) => tiles.take(ev),
+                Some(ev) => tiles.take(ev, now()),
                 None => events_open = false,
             },
             e = enc_rx.recv() => {
@@ -1339,7 +1366,7 @@ async fn composite(
             // An overdue slot is drawn from every frame that has come: after a wait for the
             // encoder, the frames that came meanwhile are in the queue.
             while let Ok(ev) = ev_rx.try_recv() {
-                tiles.take(ev);
+                tiles.take(ev, now());
             }
             let kept = before
                 .take()
@@ -1352,12 +1379,14 @@ async fn composite(
             let mut last_decoded: Option<Instant> = None;
             let mut decode_ms: f64 = 0.0;
             let mut late = f64::MIN;
-            let mut picks: Vec<(usize, Option<(&i64, &Held)>)> = tiles
-                .frames
+            let at = now();
+            let mut picks: Vec<(usize, Option<(&i64, &Held)>)> =
+                (0..n).map(|i| (i, tiles.pick(i, k, &opts, at))).collect();
+            let behind: Vec<(usize, f64)> = picks
                 .iter()
-                .map(|f| f.range(..=k).next_back())
-                .map(|pick| pick.filter(|(fk, _)| k - **fk <= opts.hold_slots))
-                .enumerate()
+                .filter_map(|(i, pick)| pick.map(|(fk, h)| (*i, *fk, h.arrived_unix_ms)))
+                .filter(|(i, fk, _)| k - fk > opts.hold_slots && !tiles.behind[*i])
+                .map(|(i, fk, ms)| (i, ms - wall_of(layout.epoch_unix_ms, fk, opts.fps)))
                 .collect();
             if over {
                 // Its tiles have moved to the new rectangles, over each other's old ones: the
@@ -1427,7 +1456,7 @@ async fn composite(
                     }
                     ev = ev_rx.recv(), if events_open => match ev {
                         Some(ev) => {
-                            tiles.take(ev);
+                            tiles.take(ev, now());
                             let slots = opts.skip_ahead() + 1 + opts.hold_slots;
                             tiles.keep_newest(slots, catch_up_until);
                         }
@@ -1450,10 +1479,15 @@ async fn composite(
                 );
             }
             room.send((t, canvas));
-            for f in tiles.frames.iter_mut() {
-                let keep = f.split_off(&(k - opts.hold_slots));
-                *f = keep;
+            for (i, late_ms) in behind {
+                tiles.behind[i] = true;
+                tracing::info!(
+                    tile = %tile_ids[i],
+                    late_ms = late_ms as i64,
+                    "a tile's frames come after their slots are drawn: drawing its newest"
+                );
             }
+            tiles.drop_before(k - opts.hold_slots);
             // Skip ahead rather than fall further behind the newest tile frames.
             let newest = tiles
                 .frames
@@ -2162,6 +2196,36 @@ mod tests {
                     "slot {k}: a tile drawn at another slot"
                 );
             }
+        }
+    }
+
+    /// A tile whose frames all come after the broadcast has stopped waiting for them (a machine
+    /// that has just started, its clock 900 ms slow) is drawn at its newest picture in every
+    /// frame, and black within 3 slots and a frame of its last one.
+    #[tokio::test(start_paused = true)]
+    async fn the_broadcast_draws_a_tile_whose_frames_all_come_late_until_they_stop() {
+        const BEHIND: i64 = 27;
+        const SILENT_FROM: i64 = 70;
+        for opts in broadcast_options() {
+            // Its slots are drawn this long after their time, for the late tile is waited for.
+            let wait = (opts.late.as_secs_f64() * 30.0).round() as i64;
+            let last_came = SILENT_FROM - 1 + BEHIND - wait;
+            let hold = opts.hold_slots;
+            let (frames, most) = compose_two(opts, [0.0, 900.0], SILENT_FROM).await;
+            for (i, (k, drawn, _)) in frames.iter().enumerate() {
+                assert_eq!(*k, frames[0].0 + i as i64, "a slot was dropped");
+                assert_eq!(drawn[0], Some(*k), "slot {k}: the tile on time");
+                if (30..=last_came).contains(k) {
+                    let at = drawn[1].unwrap_or_else(|| panic!("slot {k}: the late tile is black"));
+                    let behind = k - at - (BEHIND - wait);
+                    assert!((0..=1).contains(&behind), "slot {k}: drawn at slot {at}");
+                }
+                if *k > last_came + hold + 1 {
+                    assert_eq!(drawn[1], None, "slot {k}: the tile has stopped");
+                }
+            }
+            assert!(frames.last().unwrap().0 > last_came + hold + 10);
+            assert!(most < 64, "{most} pictures alive at once");
         }
     }
 

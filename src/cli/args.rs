@@ -1632,6 +1632,12 @@ pub struct ServeArgs {
     /// (default), fcvm's own forwarder with no pasta process, or pasta.
     #[arg(long, value_enum, default_value_t = RootlessStack::Tun, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Who pulls each sandbox's registry image: guest (default) or host, as in
+    /// `fcvm podman run --pull`. With host, the pull and the conversion of an image's first
+    /// create count toward --create-timeout
+    #[arg(long, value_enum, default_value_t = PullSide::Guest)]
+    pub pull: PullSide,
 }
 
 /// Default for `fcvm serve --create-timeout`.
@@ -2049,9 +2055,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub privileged: bool,
 
-    /// Keep a `crun exec` waiting in the container for the next command, so that a plain
+    /// Keep two `crun exec` waiting in the container for the next commands, so that a plain
     /// `fcvm exec` in it does not pay for starting one. For a root container. The waiting
-    /// process is in the container, and in the VM's snapshots. `fcvm serve` passes it.
+    /// processes are in the container, and in the VM's snapshots. `fcvm serve` passes it.
     #[arg(long, env = "FCVM_READY_EXEC")]
     pub ready_exec: bool,
 
@@ -2106,11 +2112,19 @@ pub struct RunArgs {
     #[arg(long, value_enum, hide = true)]
     pub rootfs_type: Option<RootfsType>,
 
-    /// Image delivery mode for localhost images (default: auto-detect from kernel profile).
+    /// Image delivery mode for localhost and --pull host images (default: auto-detect from kernel profile).
     /// overlay: pre-built overlay storage (instant), btrfs: pre-built btrfs image (instant),
     /// archive: docker archive via podman load (slow).
     #[arg(long, value_enum)]
     pub image_mode: Option<ImageMode>,
+
+    /// Who pulls a registry image. guest: podman in the VM pulls it onto the VM's own disk.
+    /// host: the host's podman pulls it, only when it does not have it, and the VM gets it as
+    /// it gets a localhost/ image; in overlay mode on Firecracker VMs can then share its pages.
+    /// host needs podman and skopeo on the host, and keeps the image in podman's store and in
+    /// fcvm's image-cache/. No effect on a localhost/ image, docker-archive: or podman-store:
+    #[arg(long, value_enum, default_value_t = PullSide::Guest)]
+    pub pull: PullSide,
 
     /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
     /// one saved to a file, or podman-store:FILE for an ext4 image of a podman store that holds
@@ -3051,8 +3065,8 @@ pub struct SnapshotRunArgs {
     pub write_set_probe: bool,
 
     /// Run as `serve`'s recording clone: wait for the claim of the generation's write set,
-    /// record it, and stop once that is over and the clone is healthy. A clone that has none to
-    /// record stops at healthy.
+    /// record it, with what one command run in the container writes, and stop once that is over
+    /// and the clone is healthy. A clone that has none to record stops at healthy.
     #[arg(long, hide = true, conflicts_with_all = ["pid", "write_set_probe"])]
     pub record_write_set: bool,
 
@@ -3311,6 +3325,16 @@ pub enum RootfsType {
     Ext4,
     /// btrfs rootfs (converted from ext4 via btrfs-convert)
     Btrfs,
+}
+
+/// Who pulls a registry image (`--pull`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
+pub enum PullSide {
+    /// The host's podman pulls it
+    Host,
+    /// Podman in the VM pulls it
+    #[default]
+    Guest,
 }
 
 /// Image delivery mode for localhost container images.
