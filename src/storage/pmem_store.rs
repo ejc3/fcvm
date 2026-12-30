@@ -2102,7 +2102,7 @@ pub(crate) fn ficlone(src: &File, dst: &File) -> std::io::Result<()> {
 /// either, so the copy stays sparse when the source reports every block as data.
 /// copy_file_range is not used: it returns EXDEV between two superblocks, which is the case
 /// this exists for.
-fn copy_data_runs(src: &File, dst: &File, len: u64) -> Result<()> {
+pub(crate) fn copy_data_runs(src: &File, dst: &File, len: u64) -> Result<()> {
     let mut buffer = vec![0u8; 1 << 20];
     for_each_data_run(src, 0, len, |data, hole| {
         let mut position = data;
