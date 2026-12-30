@@ -64,6 +64,7 @@ struct AppState {
     rootless_stack: crate::cli::RootlessStack,
     /// `--pull` of every sandbox's `podman run`.
     pull: crate::cli::PullSide,
+    host_images: crate::commands::podman::HostImages,
     /// None with `--no-record-write-sets` or `--no-snapshot`.
     write_sets: Option<WriteSetRecordings>,
 }
@@ -677,16 +678,30 @@ async fn create_sandbox(
 
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
 
+    // A podman that does not answer costs a create no more than its own budget.
+    let host_image = if crate::commands::podman::image_comes_from_host(&image, state.pull) {
+        tokio::time::timeout(state.create_timeout, state.host_images.find(&image))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let started = crate::ready_notice::channel().and_then(|(notice, stdin)| {
-        let child = sandbox_command(
+        let mut command = sandbox_command(
             &state.fcvm_bin,
             state.pool.as_deref(),
             state.rootless_stack,
             &args,
             stdin,
-        )
-        .spawn()
-        .context("starting fcvm podman run")?;
+        );
+        if let Some(found) = &host_image {
+            command.env(
+                crate::commands::podman::HOST_IMAGE_ENV,
+                crate::commands::podman::host_image_env(&image, found)?,
+            );
+        }
+        let child = command.spawn().context("starting fcvm podman run")?;
         Ok((ChildGuard::new(child), notice))
     });
     let (mut child, notice) = match started {
@@ -1913,6 +1928,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
         pull: args.pull,
+        host_images: crate::commands::podman::HostImages::new("podman"),
         write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
             .then(WriteSetRecordings::new),
     });
@@ -2066,6 +2082,7 @@ mod tests {
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
             pull: Default::default(),
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
             write_sets: None,
         });
         let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
@@ -2459,6 +2476,7 @@ mod tests {
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
             pull: Default::default(),
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
             write_sets: None,
         });
         let server = tokio::spawn(axum::serve(listener, router(state)).into_future());

@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 mod image;
+pub(crate) use image::{host_image_env, HostImages, HOST_IMAGE_ENV};
 mod image_delivery;
 mod listeners;
 pub use listeners::ContainerLogWriter;
@@ -120,7 +121,11 @@ fn guest_image_name(image: &str, id: &str, mode: crate::firecracker::ImageMode) 
 /// Whether this run takes its image from the host's podman: a `localhost/` image, or any
 /// registry image with `--pull host`. The one place that asks.
 fn takes_image_from_host(args: &RunArgs) -> bool {
-    args.image.starts_with("localhost/") || args.pull == PullSide::Host
+    image_comes_from_host(&args.image, args.pull)
+}
+
+pub(crate) fn image_comes_from_host(image: &str, pull: PullSide) -> bool {
+    image.starts_with("localhost/") || pull == PullSide::Host
 }
 
 /// Whether this run exports an image of the host's podman to a disk and attaches it.
@@ -2149,7 +2154,11 @@ async fn prepare_vm_for_lifecycle(
         (digest.to_string(), None)
     } else {
         let from_host = takes_image_from_host(&args);
-        let image_ref = get_image_cache_ref("podman", &args.image, from_host).await?;
+        let given = std::env::var(image::HOST_IMAGE_ENV).ok();
+        let image_ref = match image::given_host_image(given.as_deref(), &args.image)? {
+            Some(found) if from_host => found,
+            _ => get_image_cache_ref("podman", &args.image, from_host).await?,
+        };
         archive_tag = image_ref.archive_tag;
         (image_ref.cache_key, image_ref.image_id)
     };
