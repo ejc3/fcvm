@@ -2306,6 +2306,48 @@ mod tests {
         }
     }
 
+    /// An encoder slower than the frame rate for 3 s, as when other work takes the CPU: the
+    /// broadcast gives up single slots to keep up. It does not run on until it is `skip_ahead`
+    /// behind and then drop 15 slots at once, which a viewer sees as a stop of 533 ms.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_encoder_costs_the_broadcast_single_slots_not_half_a_second() {
+        const SLOW: std::ops::Range<i64> = 60..150;
+        for opts in broadcast_options() {
+            for encode_ms in [40, 50, 66, 100] {
+                let now = paused_clock();
+                let (events, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+                let shared = Shared::new();
+                let mut out = shared.out.subscribe();
+                let enc = encoder(4, move |k| {
+                    Duration::from_millis(if SLOW.contains(&k) { encode_ms } else { 5 })
+                });
+                let layout = halves(1, 0, [true; 2]);
+                let (live, _ready) =
+                    compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+                let (mut last, mut longest) = (SLOW.start / 2, 0);
+                while last < 199 {
+                    let m = next_out(&mut out).await;
+                    let Out::Frame { bytes, .. } = &*m else {
+                        continue;
+                    };
+                    let (k, at) = drawn(bytes);
+                    if k <= SLOW.start / 2 {
+                        continue;
+                    }
+                    assert_eq!(at, [Some(k); 2], "slot {k}, {encode_ms} ms a picture");
+                    longest = longest.max(k - last);
+                    last = k;
+                }
+                assert!(
+                    longest <= 4,
+                    "{longest} slots between two frames, {encode_ms} ms a picture"
+                );
+                live.token.cancel();
+                live.exited.await.unwrap();
+            }
+        }
+    }
+
     /// An encoder that stops while a composite that took over draws the slots kept from its
     /// warming, which are not skipped: the pictures kept meanwhile stay bounded, those slots are
     /// all drawn, and then the composite skips once, to the newest frames.
