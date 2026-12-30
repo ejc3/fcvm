@@ -186,8 +186,9 @@ def main():
     image, name = f"{a.snapshots}/{a.tag}/memory.bin", f"bm-{os.getpid()}"
     log = open(f"{a.out}/clone.log", "w")
     writers = Writers(a.out) if a.writers else None
-    clone = subprocess.Popen([a.fcvm, "snapshot", "run", "--snapshot", a.tag, "--name", name, "--rootless-stack", "tun", *a.clone_args.split()], stdout=log, stderr=log)
+    clone = None
     try:
+        clone = subprocess.Popen([a.fcvm, "snapshot", "run", "--snapshot", a.tag, "--name", name, "--rootless-stack", "tun", *a.clone_args.split()], stdout=log, stderr=log)
         for _ in range(300):
             ls = json.loads(subprocess.run([a.fcvm, "ls", "--json"], capture_output=True, text=True).stdout or "[]")
             state = next((s for s in ls if s["name"] == name and s.get("health_status") == "healthy"), None)
@@ -216,7 +217,8 @@ def main():
         if writers:
             symbols = subprocess.run([a.fcvm, "exec", "--pid", str(state["pid"]), "--vm", "--", "/bin/cat", "/proc/kallsyms"], capture_output=True, text=True, check=True).stdout
     finally:
-        clone.terminate(); clone.wait()
+        if clone:
+            clone.terminate(); clone.wait()
         if writers and writers.tracer.poll() is None:
             writers.stop()
     head, flags, table = owners(guest)

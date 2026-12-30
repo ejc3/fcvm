@@ -3,6 +3,7 @@
 //   --keep N: the pictures of the first N rounds are kept, and compared by --pictures
 //   guard --idle MS starts the clock MS after the browser answered: a page in a running browser, where guard alone counts from the start of the process or clone
 import fs from 'node:fs'; import os from 'node:os'; import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import { parseArgs } from 'node:util';
+import { guestBounds } from './maps.mjs';
 
 const { values: opt, positionals: [mode] } = parseArgs({ allowPositionals: true, options: { arms: { type: 'string' }, out: { type: 'string' }, reps: { type: 'string', default: '10' },
   warm: { type: 'string', default: '1' }, pages: { type: 'string', default: '.' }, pictures: { type: 'boolean' }, counts: { type: 'string', default: '1,2,4,8,16' }, settle: { type: 'string', default: '2000' }, idle: { type: 'string', default: '0' }, keep: { type: 'string', default: '2' } } });
@@ -109,11 +110,8 @@ function own(c) {
   const vmm = fs.readFileSync(c.cg + '/cgroup.procs', 'utf8').trim().split('\n').find((q) => /^firecracker/.test(fs.readFileSync(`/proc/${q}/comm`, 'utf8')));
   if (!vmm) throw Error('no VMM in ' + c.cg);
   const fd = fs.openSync(`/proc/${vmm}/pagemap`, 'r'); let mine = 0, present = 0, mapped = 0;
-  // Free page reporting cuts the guest's one mapping into many, some of them anonymous: take everything from its first piece to its last.
-  const maps = fs.readFileSync(`/proc/${vmm}/maps`, 'utf8').split('\n').map((l) => /^([0-9a-f]+)-([0-9a-f]+) \S+ \S+ \S+ \d+\s*(.*)$/.exec(l)).filter(Boolean).map((m) => ({ a: parseInt(m[1], 16), z: parseInt(m[2], 16), name: m[3] }));
-  const guest = maps.filter((m) => /memfd|memory\.bin|memory-base|\/dev\/shm/.test(m.name)), lo = Math.min(...guest.map((m) => m.a)), hi = Math.max(...guest.map((m) => m.z));
-  try { for (const { a, z } of maps) {
-    if (a < lo || z > hi) continue; const n = (z - a) / 4096; mapped += n;
+  try { for (const { a, z } of guestBounds(fs.readFileSync(`/proc/${vmm}/maps`, 'utf8'), cfg.mem_mib * 2 ** 20)) {
+    const n = (z - a) / 4096; mapped += n;
     const b = Buffer.alloc(n * 8); if (fs.readSync(fd, b, 0, b.length, a / 4096 * 8) !== b.length) throw Error('short read of pagemap');
     for (let i = 7; i < b.length; i += 8) if (b[i] & 0xc0) { present++; if (!(b[i] & 0x20)) mine++; } } } finally { fs.closeSync(fd); }
   if (mapped < 16384) throw Error('the guest memory is not where it was expected in the VMM');
