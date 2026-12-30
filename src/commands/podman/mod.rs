@@ -2375,7 +2375,11 @@ async fn prepare_vm_for_lifecycle(
             boot_inputs.clone(),
             &volume_mappings,
         )
-        .with_pmem_image_disk(image_disk_pmem);
+        .with_pmem_image_disk(image_disk_pmem)
+        .on_pci(vm_config::keyed_on_pci(
+            args.hypervisor.into(),
+            &runtime_config,
+        ));
         let key = config.snapshot_key();
         // The startup snapshot's name also holds what decides when the run is Healthy
         // (the health-check URL); the pre-start key does not (#953).
