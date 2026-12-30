@@ -7279,12 +7279,17 @@ async fn cmd_snapshot_run_inner(
                     // snapshot's memory server failing closed on a clone whose faults it
                     // could not serve. Record it so the clone reports FAILED instead of
                     // exiting 0 as if nothing happened.
-                    clone_failure =
-                        clone_failure_after_vmm_exit(
+                    let served_failure = crate::uffd::failure::reason_after_exit(
+                        &data_dir,
+                        &status,
+                        serve_pid.is_some() || implicit_uffd_handle.is_some(),
+                    )
+                    .await;
+                    clone_failure = clone_failure_after_vmm_exit(
                         &status,
                         guest_rebooted,
                         watchdog_killed,
-                        crate::uffd::failure::read_failure(&data_dir),
+                        served_failure,
                     );
                     // A TTY run's exit code comes from the TTY session; any other run's from
                     // the "exit:" the guest sent on the status channel, which the status
@@ -13720,7 +13725,7 @@ mod watchdog_exit_classification_tests {
         );
         assert!(
             body.split_whitespace().collect::<String>().contains(
-                "clone_failure_after_vmm_exit(&status,guest_rebooted,watchdog_killed,crate::uffd::failure::read_failure(&data_dir),"
+                "crate::uffd::failure::reason_after_exit(&data_dir,&status,serve_pid.is_some()||implicit_uffd_handle.is_some(),).await;clone_failure=clone_failure_after_vmm_exit(&status,guest_rebooted,watchdog_killed,served_failure,"
             ),
             "the exit is not classified with the watchdog flag and the server's recorded failure"
         );

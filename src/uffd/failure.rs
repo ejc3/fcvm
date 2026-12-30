@@ -9,13 +9,14 @@
 //!
 //! So the server writes the reason into the clone's runtime directory before it sends the
 //! signal, and the clone reads that file after it has reaped its VMM. The write comes first,
-//! so a clone that reaps a VMM the server killed always finds it.
+//! so a clone that reaps a VMM the server killed always finds it. A VMM can also exit by
+//! itself on a page the server could not fill ([`reason_after_exit`]).
 //!
 //! The server knows the VMM only by the pidfd its connection handed over. The VMM's parent
-//! is the clone's fcvm process, whose state names the clone's runtime directory: the server
-//! reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory), checks the pidfd
-//! still pins a live VMM after that read so the PID was not reused under it, and picks the
-//! state whose `(pid, pid_start_time)` is that parent.
+//! is the clone's fcvm process, whose state names the clone's runtime directory: when the VMM
+//! connects, the server reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory)
+//! and checks the pidfd still pins a live VMM after that read, so the PID was not reused under
+//! it. To record, it picks the state whose `(pid, pid_start_time)` is that parent.
 
 use std::path::{Path, PathBuf};
 
@@ -95,9 +96,68 @@ pub fn read_failure(dir: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join(FAILURE_FILE)).ok()
 }
 
+/// Firecracker's exit status after a SIGBUS (`FcExitCode::SIGBUS`): the host had no page for
+/// an address its guest or it touched.
+const FIRECRACKER_SIGBUS: i32 = 149;
+
+/// How long [`reason_after_exit`] waits: the server's bound on one record (2 s) and the time to
+/// get to it.
+const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`read_failure`] for a clone whose VMM has exited with `status`.
+///
+/// A memory server that finds the huge page pool empty leaves a marker on the page
+/// (`ReplayGate::is_there`), and a vCPU that touches it ends the VMM before the server has
+/// recorded why. So after a VMM that ended on SIGBUS the reason may still be on its way, and
+/// this waits for it when the clone has a memory server (`served`).
+pub(crate) async fn reason_after_exit(
+    dir: &Path,
+    status: &Result<std::process::ExitStatus>,
+    served: bool,
+) -> Option<String> {
+    let on_its_way =
+        served && matches!(status, Ok(status) if status.code() == Some(FIRECRACKER_SIGBUS));
+    let deadline = tokio::time::Instant::now() + REASON_WAIT;
+    loop {
+        let reason = read_failure(dir);
+        if reason.is_some() || !on_its_way || tokio::time::Instant::now() >= deadline {
+            return reason;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3137: the reason of a VMM that a marker ended is written after its exit.
+    #[tokio::test(start_paused = true)]
+    async fn the_reason_of_a_vmm_that_ended_on_sigbus_is_waited_for() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        let dir = tempfile::tempdir().unwrap();
+        let started = tokio::time::Instant::now();
+        // Neither an orderly exit nor a clone without a memory server waits.
+        for (code, served) in [(0, true), (1, true), (FIRECRACKER_SIGBUS, false)] {
+            assert_eq!(
+                reason_after_exit(dir.path(), &exited(code), served).await,
+                None
+            );
+        }
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let sigbus = exited(FIRECRACKER_SIGBUS);
+        let (reason, ()) = tokio::join!(reason_after_exit(dir.path(), &sigbus, true), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            write_failure(dir.path(), "the pool is used up").unwrap();
+        });
+        assert_eq!(reason.as_deref(), Some("the pool is used up"));
+
+        // A SIGBUS with another cause: no reason comes, and the wait ends.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(reason_after_exit(empty.path(), &sigbus, true).await, None);
+    }
 
     #[test]
     fn the_parent_pid_is_read_from_stat() {

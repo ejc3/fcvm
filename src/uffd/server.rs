@@ -279,6 +279,13 @@ pub(super) struct PeerVmm {
     /// cannot misdirect anything.
     pid: u32,
     pub(super) pidfd: OwnedFd,
+    /// PID and start time of the VMM's parent, the clone's fcvm process, read while the VMM
+    /// was alive: a VMM that has been reaped has no parent to read, and its clone can still be
+    /// told why it ended ([`PeerVmm::record_failure`]).
+    fcvm: Option<(u32, u64)>,
+    /// Whether a failure was recorded already. One is enough, and after the kill the clone
+    /// may be cleaning up.
+    recorded: std::sync::atomic::AtomicBool,
 }
 
 /// A non-owning view that lets Tokio register [`PeerVmm::pidfd`] without duplicating it.
@@ -324,7 +331,7 @@ impl PeerVmm {
         // Read the PID back OUT of the pinned handle rather than from SO_PEERCRED, so even
         // the log line cannot name a different process than the one we hold.
         let pid = pidfd_pid(&pidfd).context("reading the peer pidfd's PID from fdinfo")?;
-        Ok(Self { pid, pidfd })
+        Ok(Self::new(pid, pidfd))
     }
 
     /// Pin an already-known PID via `pidfd_open`. Test-only: production identity always comes
@@ -339,7 +346,24 @@ impl PeerVmm {
         }
         // SAFETY: `raw` is a fresh, owned, valid file descriptor.
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
-        Ok(Self { pid, pidfd })
+        Ok(Self::new(pid, pidfd))
+    }
+
+    fn new(pid: u32, pidfd: OwnedFd) -> Self {
+        let fcvm = super::failure::parent_pid(pid)
+            .and_then(|parent| Some((parent, crate::utils::process_start_time(parent)?)));
+        let mut peer = Self {
+            pid,
+            pidfd,
+            fcvm,
+            recorded: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Both reads named a PID; the pidfd still pinning a live VMM means neither was reused
+        // under them.
+        if !peer.is_alive() {
+            peer.fcvm = None;
+        }
+        peer
     }
 
     /// Whether the pinned process is still running — asked of the pidfd (signal 0), not of
@@ -362,17 +386,29 @@ impl PeerVmm {
     /// fail-closed kill, so that clone reports the kill as its memory server's even when its
     /// own power-off watchdog signalled the VMM too (#1007; see `uffd::failure`). Bounded and
     /// best effort: the kill that follows is the fail-closed contract, this only names it.
+    /// The VMM may have exited by itself; its fcvm process has to be running (#3137).
     async fn record_failure(&self, reason: &str) {
+        self.record_failure_in(crate::paths::state_dir(), reason)
+            .await
+    }
+
+    async fn record_failure_in(&self, state_dir: std::path::PathBuf, reason: &str) {
+        if self
+            .recorded
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         let recorded = tokio::time::timeout(RECORD_BOUND, async {
-            let parent = super::failure::parent_pid(self.pid)
-                .with_context(|| format!("reading the parent of VMM PID {}", self.pid))?;
-            let parent_start = crate::utils::process_start_time(parent)
-                .with_context(|| format!("reading the start time of fcvm PID {parent}"))?;
-            // Both reads named the VMM's PID and its parent's; the pidfd still pinning a live
-            // VMM means neither PID was reused under them.
-            anyhow::ensure!(self.is_alive(), "the VMM exited before its clone was found");
+            let (parent, parent_start) = self
+                .fcvm
+                .with_context(|| format!("the fcvm process of VMM PID {} is not known", self.pid))?;
+            anyhow::ensure!(
+                crate::utils::process_start_time(parent) == Some(parent_start),
+                "the clone's fcvm PID {parent} has exited"
+            );
             // Through the PID index: the clone's own state, not every VM's.
-            let manager = crate::state::StateManager::new(crate::paths::state_dir());
+            let manager = crate::state::StateManager::new(state_dir);
             let (states, _) =
                 super::failure::states_of_parent(&manager, parent, parent_start).await?;
             let vm_id = super::failure::clone_of_parent(&states, parent, parent_start)
@@ -4292,10 +4328,6 @@ async fn handle_vm_page_faults(
         register_peer_pidfd(&peer.pidfd).context("registering peer VMM pidfd with the reactor")?;
 
     let gate = Arc::new(ReplayGate::default());
-    if page_size as u64 > host_page_size() {
-        // The peer of the connection, which made the userfaultfd.
-        gate.watch_vmm(peer.pid);
-    }
     let ctx = VmContext {
         vm_id: &vm_id,
         mappings: &mappings,
@@ -4340,7 +4372,7 @@ async fn handle_vm_page_faults(
     // Before the first fault is answered, when the hole map is there already.
     state.hand_over_free_memory(&ctx, async_uffd.get_ref());
 
-    let result = replay_then_serve(
+    let served = replay_then_serve(
         &ctx,
         &async_uffd,
         &async_peer_pidfd,
@@ -4349,6 +4381,9 @@ async fn handle_vm_page_faults(
         working_set.as_deref(),
     )
     .await;
+    // A vCPU that meets the marker of [`ReplayGate::is_there`] ends the VMM, and the loop can
+    // see that exit before the refused copy.
+    let result = served.and_then(|()| gate.pool_had_a_page(page_size));
 
     state
         .service_ended
@@ -4368,6 +4403,11 @@ async fn handle_vm_page_faults(
                     error = ?error,
                     "clone's UFFD service FAILED — killing its VMM before persistence"
                 );
+                // Before the kill: the clone reads the reason when it has reaped its VMM. A VMM
+                // that exited by itself is not this server's failure, unless a marker ended it.
+                if peer.is_alive() || gate.pool_had_a_page(page_size).is_err() {
+                    peer.record_failure(&format!("{error:#}")).await;
+                }
                 peer.kill_now(&format!("{error:#}"));
             }
             FaultFinalizationStep::Persist => {
@@ -4434,8 +4474,6 @@ pub(crate) struct ReplayGate {
     handed_over: std::sync::OnceLock<Arc<Holes>>,
     /// Whether [`Self::is_there`] found a page missing, which ends the clone.
     pool_empty: std::sync::Mutex<bool>,
-    /// The VMM's page map, where [`Self::is_there`] looks first ([`Self::watch_vmm`]).
-    pagemap: std::sync::OnceLock<std::fs::File>,
 }
 
 impl ReplayGate {
@@ -4455,34 +4493,6 @@ impl ReplayGate {
         }
     }
 
-    /// Look for this clone's pages in the page map of `pid`, the VMM whose memory the
-    /// userfaultfd watches.
-    fn watch_vmm(&self, pid: u32) {
-        match std::fs::File::open(format!("/proc/{pid}/pagemap")) {
-            Ok(pagemap) => {
-                let _ = self.pagemap.set(pagemap);
-            }
-            Err(error) => warn!(
-                target: "uffd",
-                pid,
-                %error,
-                "cannot read the VMM's page map: an empty huge page pool is told by a marker, \
-                 and the clone can end without the reason in its own error"
-            ),
-        }
-    }
-
-    /// Whether the VMM has a page at `page`, or `None` where its page map does not say.
-    fn mapped(&self, page: usize) -> Option<bool> {
-        use std::os::unix::fs::FileExt;
-        /// Present, or swapped (which is also a page under migration).
-        const THERE: u64 = 1 << 63 | 1 << 62;
-        let mut entry = [0u8; 8];
-        let at = page as u64 / host_page_size() * entry.len() as u64;
-        self.pagemap.get()?.read_exact_at(&mut entry, at).ok()?;
-        Some(u64::from_ne_bytes(entry) & THERE != 0)
-    }
-
     /// Whether the hugetlb page at `page`, whose copy was refused with `EEXIST`, is there.
     ///
     /// The kernel refuses with `EEXIST` also when the pool has no page to copy into
@@ -4490,18 +4500,16 @@ impl ReplayGate {
     /// another thread's page). Taken for a page that is there, the vCPU was woken, faulted
     /// again and got the same answer, 70,000 times a second and without end (#3108).
     ///
-    /// The VMM's page map ([`Self::watch_vmm`]) tells the two apart and changes nothing in the
-    /// guest: its vCPUs sleep on the page until the clone is ended, so its VMM is alive when
-    /// the reason is recorded (#3137).
+    /// A poison marker needs no page, and the kernel refuses to put one over anything. So
+    /// `EEXIST` for the marker means the page is there, and a marker that went in means it
+    /// was not. That clone has to end. The marker wakes nobody, and once one is in, no copy
+    /// of this clone counts as there: a vCPU that was woken would meet the marker.
     ///
-    /// Without the page map, a poison marker tells them. It needs no page, and the kernel
-    /// refuses to put one over anything. So `EEXIST` for the marker means the page is there,
-    /// and a marker that went in means it was not. The marker wakes nobody, but a vCPU that
-    /// first touches the page after it meets the marker and can end the VMM before the reason
-    /// is recorded.
-    ///
-    /// A clone with a page missing has to end: once one is, no copy of this clone counts as
-    /// there, so that no vCPU is woken into a marker or into the same refusal.
+    /// A vCPU that is running and first touches the page after that meets it too, and
+    /// Firecracker exits on the SIGBUS. The clone is ending either way, and its fcvm waits for
+    /// the reason after such an exit (`failure::reason_after_exit`, #3137). `PAGEMAP_SCAN` would
+    /// put nothing in the guest, but it reads the entry without the page table lock and can
+    /// find it empty while the kernel migrates the page, which would end a healthy clone.
     fn is_there(&self, uffd: &Uffd, page: usize, page_size: usize) -> userfaultfd::Result<bool> {
         let mut pool_empty = self
             .pool_empty
@@ -4510,13 +4518,11 @@ impl ReplayGate {
         if *pool_empty {
             return Ok(false);
         }
-        if let Some(there) = self.mapped(page) {
-            *pool_empty = !there;
-            return Ok(there);
-        }
         match crate::uffd::protect::poison_without_waking(uffd, page, page_size) {
             Ok(()) => {
                 *pool_empty = true;
+                drop(pool_empty);
+                failpoint::hit("uffd.marker_placed");
                 Ok(false)
             }
             Err(error) => match prefetch::errno_of(&error) {
@@ -4526,6 +4532,19 @@ impl ReplayGate {
                 _ => Err(error),
             },
         }
+    }
+
+    /// The error of a clone in which [`Self::is_there`] found a page missing.
+    fn pool_had_a_page(&self, page_size: usize) -> Result<()> {
+        let pool_empty = *self
+            .pool_empty
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool_empty {
+            let refused = userfaultfd::Error::PartiallyCopied(-(libc::ENOMEM as isize) as usize);
+            return Err(copy_failed(&refused, page_size));
+        }
+        Ok(())
     }
 
     /// `outcome` of the fault on `page`, which is at `offset` of the memory file.
@@ -7736,11 +7755,27 @@ mod tests {
             recorded < killed,
             "the VMM is killed before the failure is recorded"
         );
+        // A failed fault service kills in its own finalization, ahead of the caller's.
+        let start = code
+            .find("async fn handle_vm_page_faults(")
+            .expect("no handle_vm_page_faults");
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let recorded = body
+            .find("peer.record_failure(")
+            .expect("a failed fault service kills the VMM without recording why");
+        assert!(
+            recorded < body.find("peer.kill_now(").expect("no kill"),
+            "a failed fault service kills the VMM before it records why"
+        );
+        assert!(
+            body.contains("served.and_then(|()| gate.pool_had_a_page(page_size))"),
+            "a VMM that a marker ended reads as a clone that finished"
+        );
         // The record's timeout bounds it only if the blocking write runs off this task: a
         // write the filesystem never answers would otherwise hold the kill forever.
         let start = code
-            .find("async fn record_failure(")
-            .expect("no record_failure");
+            .find("async fn record_failure_in(")
+            .expect("no record_failure_in");
         let body = &code[start..start + code[start..].find("\n    }\n").unwrap()];
         assert!(
             body.contains("spawn_blocking(move || super::failure::write_failure("),
@@ -7749,6 +7784,41 @@ mod tests {
         assert!(
             !body.contains("\n            super::failure::write_failure("),
             "record_failure still writes the failure file inline"
+        );
+    }
+
+    /// #3137: a VMM that a poison marker ended has exited, and been reaped, by the time the
+    /// server records why. The clone's fcvm process is still there and gets the reason.
+    #[tokio::test]
+    async fn a_failure_is_recorded_for_a_clone_whose_vmm_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let runtime_dir = dir.path().join("vm");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        let manager = crate::state::StateManager::new(state_dir.clone());
+        manager.init().await.unwrap();
+        // This process stands for the clone's fcvm: it is the parent of the VMM.
+        let mut clone = crate::state::VmState::new("vm-clone".into(), "alpine".into(), 1, 128);
+        clone.pid = Some(std::process::id());
+        clone.config.vm_runtime_dir = Some(runtime_dir.clone());
+        manager.save_state(&clone).await.unwrap();
+
+        let mut vmm = spawn_victim();
+        let peer = PeerVmm::from_pid(vmm.id()).unwrap();
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        assert!(!peer.is_alive());
+        peer.record_failure_in(state_dir.clone(), "the pool is used up")
+            .await;
+        assert_eq!(
+            super::super::failure::read_failure(&runtime_dir).as_deref(),
+            Some("the pool is used up")
+        );
+        // The caller's record after the kill does not write a second one.
+        peer.record_failure_in(state_dir, "later").await;
+        assert_eq!(
+            super::super::failure::read_failure(&runtime_dir).as_deref(),
+            Some("the pool is used up")
         );
     }
 
@@ -14893,29 +14963,6 @@ mod tests {
     /// AlreadyPresent".
     #[test]
     fn a_copy_that_finds_the_page_pool_empty_fails_and_does_not_count_as_there() {
-        for page_size in empty_pool_page_sizes() {
-            a_copy_into_an_empty_pool_fails(page_size, &ReplayGate::default());
-        }
-    }
-
-    /// #3137: a marker on the page can end the VMM before the memory server has recorded why
-    /// it ends the clone. With the VMM's page map to look in, the page is left as it was.
-    ///
-    /// RED with the marker: "a marker was left on the page".
-    #[test]
-    fn an_empty_page_pool_leaves_no_marker_where_the_page_map_tells() {
-        for page_size in empty_pool_page_sizes() {
-            let gate = ReplayGate::default();
-            gate.watch_vmm(std::process::id());
-            let (uffd, guest) = a_copy_into_an_empty_pool_fails(page_size, &gate);
-            // A marker goes only where there is nothing, a marker included.
-            crate::uffd::protect::poison_without_waking(&uffd, guest, page_size)
-                .unwrap_or_else(|e| panic!("a marker was left on the page of {page_size}: {e}"));
-        }
-    }
-
-    /// The page sizes of this host that have no free page in their pool.
-    fn empty_pool_page_sizes() -> Vec<usize> {
         let read = |path: std::path::PathBuf| -> usize {
             std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
@@ -14936,12 +14983,12 @@ mod tests {
             .collect();
         sizes.sort();
         assert!(!sizes.is_empty(), "every hugetlb pool here has free pages");
-        sizes
+        for page_size in sizes {
+            a_copy_into_an_empty_pool_fails(page_size);
+        }
     }
 
-    /// Two faults on a page of `page_size`, the second another vCPU's, which must not be woken
-    /// either. Returns the userfaultfd and the page's address.
-    fn a_copy_into_an_empty_pool_fails(page_size: usize, gate: &ReplayGate) -> (Uffd, usize) {
+    fn a_copy_into_an_empty_pool_fails(page_size: usize) {
         let map = |flags: libc::c_int| {
             // SAFETY: a fresh anonymous mapping, unmapped with the process.
             let at = unsafe {
@@ -14969,11 +15016,13 @@ mod tests {
             .expect("creating a userfaultfd");
         uffd.register(guest, page_size).expect("registering");
 
+        let gate = ReplayGate::default();
+        // The second is another vCPU's fault on the page, which must not be woken either.
         for fault in ["first", "second"] {
             match copy_page(
                 &uffd,
                 "empty-pool",
-                gate,
+                &gate,
                 source,
                 guest as usize,
                 0,
@@ -14990,14 +15039,17 @@ mod tests {
                 Ok(_) => panic!("the {fault} copy found a page in an empty pool"),
             }
         }
-        (uffd, guest as usize)
+        // The clone has failed also when its VMM's exit is seen before these errors.
+        let failed = gate.pool_had_a_page(page_size).unwrap_err();
+        assert!(format!("{failed:#}").contains("copying a page failed"));
+        assert!(ReplayGate::default().pool_had_a_page(page_size).is_ok());
     }
 
     /// A page that is there is still told from one that is not: only a hole takes the marker.
     #[test]
     fn a_page_that_is_there_takes_no_poison_marker() {
         const PAGE: usize = 4096;
-        let (addr, uffd) = missing_guest_memory(3 * PAGE, userfaultfd::FeatureFlags::empty());
+        let (addr, uffd) = missing_guest_memory(2 * PAGE, userfaultfd::FeatureFlags::empty());
         let snapshot = vec![0xA5u8; PAGE];
         // SAFETY: `snapshot` outlives the ioctl; `addr` is a registered page.
         unsafe { uffd.copy(snapshot.as_ptr().cast(), addr as *mut _, PAGE, false) }
@@ -15005,20 +15057,6 @@ mod tests {
         let gate = ReplayGate::default();
         assert!(gate.is_there(&uffd, addr, PAGE).expect("the filled page"));
         assert!(!gate.is_there(&uffd, addr + PAGE, PAGE).expect("the hole"));
-        let looking = ReplayGate::default();
-        looking.watch_vmm(std::process::id());
-        assert_eq!(looking.mapped(addr), Some(true));
-        assert!(looking
-            .is_there(&uffd, addr, PAGE)
-            .expect("the filled page"));
-        // The page map says that a hole is missing, and nothing is put there: a marker, which
-        // goes only where there is nothing, can still be.
-        let hole = addr + 2 * PAGE;
-        assert!(!looking
-            .is_there(&uffd, hole, PAGE)
-            .expect("the second hole"));
-        crate::uffd::protect::poison_without_waking(&uffd, hole, PAGE)
-            .expect("a marker was left on the hole");
     }
 
     /// A hugetlb clone's page is 2 MiB, and `UFFDIO_COPY` takes a destination and a length
