@@ -3371,15 +3371,25 @@ pub fn ready_sessions(log: &std::path::Path) -> (usize, usize) {
 /// How many ready sessions fc-agent keeps (`KEEP` in fc-agent/src/ready.rs).
 pub const READY_SESSIONS: usize = 2;
 
-/// How many sessions wait, by an fcvm log: how many more have started to wait since the agent
-/// last started than commands were sent to one. A session is used up when its command is sent,
-/// whatever comes back, and a restarted agent has none of the sessions of the one before it.
-fn waiting_sessions(text: &str) -> usize {
-    let since = text.rfind("[fc-agent] run_agent starting").unwrap_or(0);
-    let count = |needle: &str| text[since..].matches(needle).count();
-    count("[fc-agent] ready session: waiting for a command").saturating_sub(count(
-        "[fc-agent] exec: sent a command to the ready session",
-    ))
+/// Which sessions a count of the waiting ones is about.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionsFrom {
+    /// The log's length before the agent was restarted: a restarted agent has none of the
+    /// sessions of the one before it. Its own start marker cannot say this, because it comes
+    /// over the serial console and these lines over vsock, in either order.
+    pub offset: usize,
+    /// How many sessions the test ended while they waited, which no line says.
+    pub ended: usize,
+}
+
+/// How many sessions wait, by an fcvm log: how many more have started to wait than have been
+/// sent a command or were ended. A session is used up when its command is sent, whatever
+/// comes back.
+fn waiting_sessions(text: &str, from: SessionsFrom) -> usize {
+    let text = text.get(from.offset..).unwrap_or_default();
+    let count = |needle: &str| text.matches(needle).count();
+    count("[fc-agent] ready session: waiting for a command")
+        .saturating_sub(count("[fc-agent] exec: sent a command to the ready session") + from.ended)
 }
 
 #[test]
@@ -3387,20 +3397,52 @@ fn a_session_is_used_up_by_the_command_sent_to_it() {
     const WAITS: &str = "[fc-agent] ready session: waiting for a command\n";
     const SENT: &str = "[fc-agent] exec: sent a command to the ready session\n";
     const AGENT: &str = "[fc-agent] run_agent starting\n";
-    assert_eq!(waiting_sessions(AGENT), 0);
-    assert_eq!(waiting_sessions(&[AGENT, WAITS].concat()), 1);
+    let all = SessionsFrom::default();
+    assert_eq!(waiting_sessions(AGENT, all), 0);
+    assert_eq!(waiting_sessions(&[AGENT, WAITS].concat(), all), 1);
     // Nothing said that the command ran: the helper ended without an answer.
-    assert_eq!(waiting_sessions(&[AGENT, WAITS, SENT].concat()), 0);
-    assert_eq!(waiting_sessions(&[AGENT, WAITS, WAITS, SENT].concat()), 1);
+    assert_eq!(waiting_sessions(&[AGENT, WAITS, SENT].concat(), all), 0);
+    assert_eq!(
+        waiting_sessions(&[AGENT, WAITS, WAITS, SENT].concat(), all),
+        1
+    );
+    // The new agent's sessions are logged over vsock, before its start marker is read from
+    // the serial console.
+    let old = [AGENT, WAITS, WAITS].concat();
+    let restarted = SessionsFrom {
+        offset: old.len(),
+        ended: 0,
+    };
+    let new = [&old, WAITS, WAITS, AGENT].concat();
+    assert_eq!(waiting_sessions(&new, restarted), 2);
     // The session of the agent before is not one of this agent's.
-    assert_eq!(waiting_sessions(&[AGENT, WAITS, AGENT].concat()), 0);
+    assert_eq!(waiting_sessions(&[&old, AGENT].concat(), restarted), 0);
+    // Two waited, one was sent a command and the other was killed; one has started since.
+    let ended = SessionsFrom {
+        offset: 0,
+        ended: 1,
+    };
+    assert_eq!(
+        waiting_sessions(&[AGENT, WAITS, WAITS, SENT, WAITS].concat(), ended),
+        1
+    );
 }
 
 /// Wait until every session fc-agent keeps waits for a command. Blocks the thread.
 pub fn wait_for_ready_sessions(log: &std::path::Path) -> anyhow::Result<()> {
+    wait_for_ready_sessions_from(log, SessionsFrom::default())
+}
+
+/// [`wait_for_ready_sessions`], for a log that holds sessions that are gone. Blocks the thread.
+pub fn wait_for_ready_sessions_from(
+    log: &std::path::Path,
+    from: SessionsFrom,
+) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if waiting_sessions(&std::fs::read_to_string(log).unwrap_or_default()) >= READY_SESSIONS {
+        if waiting_sessions(&std::fs::read_to_string(log).unwrap_or_default(), from)
+            >= READY_SESSIONS
+        {
             return Ok(());
         }
         anyhow::ensure!(
