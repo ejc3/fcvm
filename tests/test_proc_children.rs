@@ -4,6 +4,8 @@
 //! and a test that read that file took its absence for "no children" (#2605).
 
 mod common;
+#[path = "common/source_walk.rs"]
+mod source_walk;
 
 use std::path::Path;
 
@@ -14,22 +16,10 @@ fn children_file_patterns() -> [String; 2] {
     [format!("\"{name}\""), format!("/{name}\"")]
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("reading {dir:?}: {e}")) {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
-
 #[test]
 fn no_test_reads_the_proc_children_file() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut files = Vec::new();
-    rust_files(&tests, &mut files);
+    let files = source_walk::rust_files(&tests);
     assert!(
         files.len() > 100,
         "found only {} Rust files under {tests:?}",
@@ -88,5 +78,27 @@ fn children_of_finds_a_child_and_descendants_of_its_grandchild() {
         descendants.contains(&child.id()) && descendants.contains(&grandchild),
         "{descendants:?} lacks the child {} or the grandchild {grandchild}",
         child.id()
+    );
+}
+
+/// An install under `tests/` can hold `.rs` files and links that lead in a loop.
+#[test]
+fn the_source_walk_skips_node_modules_and_follows_no_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    std::fs::create_dir_all(at("common")).unwrap();
+    std::fs::create_dir_all(at("node_modules/package")).unwrap();
+    for file in [
+        "test_a.rs",
+        "common/mod.rs",
+        "node_modules/package/build.rs",
+    ] {
+        std::fs::write(at(file), "").unwrap();
+    }
+    std::os::unix::fs::symlink(dir.path(), at("common/loop")).unwrap();
+    std::os::unix::fs::symlink(at("test_a.rs"), at("linked.rs")).unwrap();
+    assert_eq!(
+        source_walk::rust_files(dir.path()),
+        [at("common/mod.rs"), at("test_a.rs")]
     );
 }

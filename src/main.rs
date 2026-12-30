@@ -64,7 +64,44 @@ fn raise_resource_limits() {
     );
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = start() {
+        fail(error);
+    }
+}
+
+/// The one place that prints an error fcvm ends with, whichever way it leaves `main`: the
+/// parser's refusal, an early `?` and a command's failure. No URL query is in what it prints.
+fn fail(error: anyhow::Error) -> ! {
+    let arguments: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    if let Some(parser) = error.downcast_ref::<clap::Error>() {
+        // Help and the version go to stdout as they are: they repeat no argument.
+        if !parser.use_stderr() {
+            parser.exit();
+        }
+        // The parser repeats an argument that it refuses, which may be a URL.
+        let said = parser.render().to_string();
+        match without_queries(&said, &arguments) {
+            std::borrow::Cow::Borrowed(_) => parser.exit(),
+            std::borrow::Cow::Owned(shown) => {
+                eprint!("{shown}");
+                std::process::exit(parser.exit_code())
+            }
+        }
+    }
+    let said = format!("Error: {error:#}");
+    let shown = without_queries(&said, &arguments);
+    if tracing::dispatcher::has_been_set() {
+        error!("{shown}");
+    } else {
+        eprintln!("{shown}");
+    }
+    std::process::exit(commands::podman::process_exit_status(&error))
+}
+
+fn start() -> Result<()> {
     // A rootless namespace holder is this binary started as `fcvm __netns-agent`. It must
     // stay on one thread (it unshares its user namespace), so it runs before anything else
     // here and never reaches the runtime.
@@ -100,23 +137,14 @@ fn main() -> Result<()> {
     fcvm::utils::ensure_sbin_on_path();
 
     // Parsed before the runtime exists, because the command decides the runtime's size.
-    let cli = cli::Cli::try_parse().unwrap_or_else(|error| {
-        // Help and the version go to stdout as they are: they repeat no argument.
-        if !error.use_stderr() {
-            error.exit();
-        }
-        // The parser repeats an argument that it refuses, which may be a URL.
-        let said = error.render().to_string();
-        match without_queries(&said) {
-            std::borrow::Cow::Borrowed(_) => error.exit(),
-            std::borrow::Cow::Owned(shown) => {
-                eprint!("{shown}");
-                std::process::exit(error.exit_code())
-            }
-        }
-    });
+    let cli = cli::Cli::try_parse()?;
 
-    fcvm::cli::build_runtime(&cli.cmd)?.block_on(run(cli))
+    let runtime = fcvm::cli::build_runtime(&cli.cmd)?;
+    // Failed here, with the runtime still up: dropping it waits for its blocking threads.
+    if let Err(error) = runtime.block_on(run(cli)) {
+        fail(error);
+    }
+    Ok(())
 }
 
 async fn run(cli: cli::Cli) -> Result<()> {
@@ -176,14 +204,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
     let scope = match fcvm::cgroup::scope_request(&cli.cmd) {
         Some(no_swap) => fcvm::cgroup::enter_this_process(no_swap),
         None => Ok(None),
-    };
-    let scope = match scope {
-        Ok(scope) => scope,
-        Err(e) => {
-            error!("Error: {}", without_queries(&format!("{e:#}")));
-            std::process::exit(1);
-        }
-    };
+    }?;
 
     // Dispatch to appropriate command handler
     let result = match cli.cmd {
@@ -222,12 +243,6 @@ async fn run(cli: cli::Cli) -> Result<()> {
 
     if let Some(scope) = scope {
         scope.leave();
-    }
-
-    // Handle errors
-    if let Err(e) = &result {
-        error!("Error: {}", without_queries(&format!("{e:#}")));
-        std::process::exit(commands::podman::process_exit_status(e));
     }
 
     result

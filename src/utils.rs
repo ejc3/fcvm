@@ -10,28 +10,42 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{info, warn};
 
-/// `text` with the query of every URL cut: a query can be a signature that lets anybody who
-/// reads it read the object, and what fcvm prints ends up in logs. A query is what follows a
-/// `?` up to the next space and holds a letter or a digit, with or without a scheme before it.
-/// It need not be a name and a value, and it can hold quotes, so only the punctuation at the
-/// very end of the word stays.
-pub fn without_queries(text: &str) -> Cow<'_, str> {
+/// What a printed query is cut to, and the punctuation that ends a word rather than a query.
+const CUT: &str = "?...";
+const AFTER_A_QUERY: &str = "\"'`<>()[]{},:;.";
+
+/// `text` with every query cut: a query can be a signature that lets anybody who reads it read the
+/// object, and what fcvm prints ends up in logs. The rule: a query is cut from its `?` to the end
+/// of the argument it came in (one of `arguments`), and in other text to the next space, where
+/// punctuation that ends the word stays.
+pub fn without_queries<'a>(text: &'a str, arguments: &[String]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(text);
+    // An argument is repeated whole or from a later place, `--from=URL` as `URL`, so what is
+    // looked for is its query.
+    for argument in arguments {
+        if let Some(at) = argument.find('?') {
+            let query = &argument[at..];
+            if query.len() > 1 && query != CUT && text.contains(query) {
+                text = text.replace(query, CUT).into();
+            }
+        }
+    }
     let ends = |c: char| c.is_whitespace() || c.is_control();
     let query = |word: &str| {
         word.find('?')
-            .filter(|at| word[at + 1..].contains(char::is_alphanumeric))
+            .filter(|&at| word[at + 1..].contains(|c: char| !AFTER_A_QUERY.contains(c)))
     };
     if !text.split(ends).any(|word| query(word).is_some()) {
-        return text.into();
+        return text;
     }
     let mut shown = String::new();
     for part in text.split_inclusive(ends) {
         let word = part.trim_end_matches(ends);
         match query(word) {
             Some(at) => {
-                let kept = word.trim_end_matches(|c| "\"'`<>()[]{},:;.".contains(c));
-                shown += &word[..=at];
-                shown += "...";
+                let kept = word.trim_end_matches(|c| AFTER_A_QUERY.contains(c));
+                shown += &word[..at];
+                shown += CUT;
                 shown += &word[kept.len()..];
             }
             None => shown += word,
@@ -39,6 +53,15 @@ pub fn without_queries(text: &str) -> Cow<'_, str> {
         shown += &part[word.len()..];
     }
     shown.into()
+}
+
+/// `argument` with its query cut, the whole of it, spaces included: for a message that repeats
+/// the argument.
+pub fn argument_without_query(argument: &str) -> Cow<'_, str> {
+    match argument.find('?') {
+        Some(at) if at + 1 < argument.len() => format!("{}{CUT}", &argument[..at]).into(),
+        _ => argument.into(),
+    }
 }
 
 /// Event-driven watch on a directory for "a file appeared / changed" conditions.
