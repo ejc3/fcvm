@@ -346,9 +346,27 @@ int main() {
     CHECK(texts_of(*a) == std::vector<std::string>({"notepad", "fcvm Windows sandbox"}), "notepad types its fixed line only");
     CHECK(texts_of(*action_find("about")) == std::vector<std::string>({"winver"}), "about runs winver");
     CHECK(texts_of(*action_find("terminal")) ==
-              std::vector<std::string>(
-                  {"powershell -NoExit -Command Get-ComputerInfo -Property OsName,OsVersion,CsProcessors,CsTotalPhysicalMemory"}),
+              std::vector<std::string>({"powershell -noe gin osname,osv*,cspro*,csto*"}),
           "terminal runs Get-ComputerInfo for the OS fields");
+    // Windows' ring of unread key events holds 100: more in one burst writes over its start
+    for (const char* n : names)
+      CHECK(action_burst(*action_find(n)) <= KEY_RING_EVENTS, "%s sends %d key events in one burst", n,
+            action_burst(*action_find(n)));
+    {
+      KeyQueue q;
+      uint64_t t = 0;
+      std::string e;
+      CHECK(!q.submit(std::vector<KeyEvent>(KEY_RING_EVENTS + 1), &t, &e) && e == "101 key events at once: Windows keeps 100" &&
+                q.submit(std::vector<KeyEvent>(KEY_RING_EVENTS), &t, &e),
+            "a batch past the ring is refused: %s", e.c_str());
+    }
+    // what goes to the Run dialog is typed once the dialog is there to take it
+    for (const char* n : {"notepad", "about", "terminal"}) {
+      const Action* x = action_find(n);
+      CHECK(x->steps[0].kind == STEP_CHORD && x->steps[0].keys[1] == SC_KEY_R && x->steps[1].kind == STEP_WAIT_RUN &&
+                x->steps[2].kind == STEP_TEXT,
+            "%s waits for the Run dialog", n);
+    }
     CHECK(!action_from_body("{\"name\":\"shutdown\"}", &err) && err == action_refusal("shutdown"), "refused: %s", err.c_str());
     CHECK(!action_from_body("{\"name\":3}", &err) && err.find("the actions are") != std::string::npos, "a name that is no string");
     CHECK(!action_from_body("not json", &err), "a body that is no JSON");
@@ -369,21 +387,74 @@ int main() {
     Step bad{STEP_TEXT, {0, 0, 0}, 0, "a;b", 0};
     CHECK(!step_keys(bad, &k), "a character the map lacks is refused, not skipped");
     k.clear();
-    // A round is Esc, Alt+F4, N: on Windows Server 2025, Alt+F4 alone left the Notepad action's
-    // window behind a "save changes?" prompt and a Save As dialog, under the Start menu, for
-    // all 10 presses, and on a bare desktop opened the Shut Down dialog.
+    // Alt+F4 with the focus on the desktop signed the user out while windows were open (#3212).
     std::vector<KeyEvent> round;
     for (const Step& r : kCloseRound) CHECK(step_keys(r, &round), "a close key");
     CHECK(round == std::vector<KeyEvent>({{SC_ESCAPE, true}, {SC_ESCAPE, false},
-                                          {SC_LMENU, true}, {SC_F4, true}, {SC_F4, false}, {SC_LMENU, false},
-                                          {SC_KEY_N, true}, {SC_KEY_N, false}}),
-          "close_all's round is Esc, Alt+F4, N");
-    CHECK(action_find("close_all")->steps[0].kind == STEP_CLOSE_UNTIL_DESKTOP && action_find("close_all")->steps[0].ms == 5,
-          "close_all runs at most 5 rounds");
+                                          {SC_LMENU, true}, {SC_SPACE, true}, {SC_SPACE, false}, {SC_LMENU, false},
+                                          {SC_KEY_C, true}, {SC_KEY_C, false},
+                                          {SC_KEY_N, true}, {SC_KEY_N, false},
+                                          {SC_LMENU, true}, {SC_TAB, true}, {SC_TAB, false}, {SC_LMENU, false}}),
+          "close_all's round is Esc, Alt+Space, C, N, Alt+Tab");
+    int f4 = 0, slowest = 0;
+    for (const KeyEvent& e : round) f4 += e.scancode == 0x3E;
+    for (int i = 0; i < kActionCount; i++)
+      for (int j = 0; j < kActions[i].nsteps; j++)
+        for (int n = 0; n < kActions[i].steps[j].nkeys; n++) f4 += kActions[i].steps[j].keys[n] == 0x3E;
+    CHECK(f4 == 0, "no action presses F4");
+    for (int ms : kCloseRoundWaitMs) slowest += ms;
+    slowest = std::max(slowest, CANCEL_SIGN_OUT_MS) * CLOSE_ALL_ROUNDS;
+    CHECK(slowest <= 15000, "close_all ends within the agent's 20 s: %d ms of waits", slowest);
+    CHECK(action_find("close_all")->steps[0].kind == STEP_CLOSE_UNTIL_DESKTOP && action_find("close_all")->steps[0].ms == 12,
+          "close_all runs at most 12 rounds");
     CHECK(action_find("start_menu")->nsteps == 1 && action_find("start_menu")->steps[0].keys[0] == SC_LWIN,
           "start_menu is the Windows key");
     CHECK(action_find("explorer")->steps[0].keys[0] == SC_LWIN && action_find("explorer")->steps[0].keys[1] == SC_KEY_E,
           "explorer is Win+E");
+  }
+  {  // the Run dialog, as Windows Server 2025 draws it over the bottom left of a 1280 x 720 desktop
+    const int W = 1280, H = 720;
+    std::vector<uint8_t> px((size_t)W * H * 4);
+    auto rect = [&](int x0, int y0, int x1, int y1, int r, int g, int b) {
+      for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+          uint8_t* p = &px[((size_t)y * W + x) * 4];
+          p[0] = b, p[1] = g, p[2] = r;
+        }
+    };
+    auto shown = [&] { return run_dialog_focused(px.data(), W, H, (size_t)W * 4); };
+    auto dialog = [&](int r, int g, int b) {
+      rect(0, 0, W, H, 28, 110, 215);
+      rect(16, 455, 413, 660, 239, 238, 240);
+      rect(16, 487, 413, 599, 255, 254, 255);
+      rect(79, 555, 400, 578, r, g, b);
+      rect(80, 556, 399, 577, 255, 254, 255);
+    };
+    rect(0, 0, W, H, 28, 110, 215);
+    CHECK(!shown(), "no dialog on a bare desktop");
+    rect(0, 0, W, H, 255, 255, 255);
+    CHECK(!shown(), "a white window is no dialog");
+    dialog(72, 118, 131);
+    CHECK(shown(), "the dialog with its text box focused");
+    rect(84, 558, 124, 573, 0, 120, 215);
+    CHECK(shown(), "the last command selected in it");
+    rect(320, 70, 960, 660, 240, 240, 240);
+    CHECK(!shown(), "the Start menu still over its right side");
+    dialog(134, 134, 134);
+    CHECK(!shown(), "drawn, but its text box is not focused");
+    std::fill(px.begin(), px.end(), 0);
+    auto leaving = [&] { return signing_out(px.data(), W, H, (size_t)W * 4); };
+    CHECK(leaving(), "a black screen is the sign-out screen");
+    rect(366, 152, 813, 188, 255, 255, 255);  // its heading and buttons, as solid blocks
+    rect(366, 540, 621, 579, 60, 60, 60);
+    CHECK(leaving(), "with its text and buttons");
+    rect(0, 0, W, H, 12, 12, 12);
+    CHECK(!leaving(), "a full screen terminal is not");
+    rect(0, 0, W, H, 0, 0, 0);
+    rect(0, 640, W, H, 240, 240, 240);
+    CHECK(!leaving(), "nor is a black window above the taskbar");
+    CHECK(!signing_out(nullptr, 0, 0, 0), "nor is no picture");
+    CHECK(!run_dialog_focused(px.data(), 200, 200, 800) && !run_dialog_focused(nullptr, 0, 0, 0), "a surface too small for it");
   }
   {  // the table is the only source of key events (source-level: a key event reaches Windows
      // only through RdpLink::send_keys, which only Bridge::play calls, with step_keys' events)
@@ -408,8 +479,11 @@ int main() {
     CHECK(count(play, "step_keys(s, &keys)") == 1 && count(play, "step_keys(kCloseRound[k], &keys)") == 1 &&
               count(play, "const Step& s = a.steps[i];") == 1,
           "over the action's own steps and the close step");
-    CHECK(count(play, "k < CLOSE_ROUND_KEYS && !at_desktop()") == 1 && count(play, "round < s.ms && !at_desktop()") == 1,
+    CHECK(count(play, "k < CLOSE_ROUND_KEYS && !done") == 1 && count(play, "round < s.ms && !done") == 1 &&
+              count(play, "done = wait_surface(kCloseRoundWaitMs[k], at_desktop);") == 1,
           "close_all looks for the desktop before every key");
+    CHECK(count(play, "const bool cancel = wait_surface(0, leaving);") == 1 && count(play, "if (cancel && k > 0) break;") == 1,
+          "and sends Esc alone to the sign-out screen");
     CHECK(count(function_body(bridge, "int Bridge::post_action("), "action_from_body(body") == 1 &&
               count(function_body(bridge, "int Bridge::post_action("), "play(*a") == 1,
           "POST /action only names an action in the table");

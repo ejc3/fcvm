@@ -61,7 +61,13 @@ P=$(curl -fsS -H "X-aws-ec2-metadata-token: $T" "http://169.254.169.254/latest/m
 [ -n "$P" ] || { echo "warm-phone: this instance has no IPv6 prefix"; exit 1; }
 addr() { python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1], strict=False).network_address + int(sys.argv[2]))' "$P" "$1"; }
 A=$(addr 2); A2=$(addr 3)
-cleanup() { pkill -TERM -x fcvm 2>/dev/null; kill "${wpx:-}" 2>/dev/null; wait 2>/dev/null; rm -rf "$TLS_DIR"; }
+# Only this script's launches, each a session of its own (setsid): the Windows image's build may
+# still run VMs of root's beside it.
+cleanup() {
+  local session
+  for session in ${wp:-} ${cp:-}; do pkill -TERM -x -s "$session" fcvm 2>/dev/null; done
+  kill "${wpx:-}" 2>/dev/null; wait 2>/dev/null; rm -rf "$TLS_DIR"
+}
 trap cleanup EXIT
 : > "$LOG"
 

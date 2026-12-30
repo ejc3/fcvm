@@ -1656,6 +1656,14 @@ Each class keeps its own warm directory. The ghcr layer cache is pushed only out
 `the_local_fallback_target_is_not_reused_across_trust_classes`,
 `a_pull_request_run_does_not_push_the_container_layer_cache`.
 
+### Benchmarks on another machine go through bench/box
+
+Any measurement on a pbox uses `bench/box/box.py` and the `bench-box` skill. Never write a new
+launcher, waiter or copy-back script for one. On 2026-12-30 a one-off launcher lost three attempts at
+one A/B: a missing package, a full `/tmp`, a disk that mounted late after the reboot, and a
+`tail -F | grep -m1` waiter that never returned, so nobody knew for half an hour. When a run finds a
+new way to fail, fix `bench/box` and add the case to `bench/box/test_box.py`.
+
 ### Chromium bench harness is make-driven (bench/chromium)
 
 Drive every bench phase through make — the dependency graph lives in the
