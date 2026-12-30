@@ -4700,33 +4700,22 @@ fn planned_jobs(outputs: &BTreeMap<String, String>) -> BTreeSet<String> {
     jobs
 }
 
-/// A pull request runs every arm64 job but only ONE x64 job.
+/// Of two jobs whose failures come together a pull request runs one.
 ///
-/// Four x64 metal instances per PR push were most of the x86 CI bill, and three of those
-/// jobs run paths the arm64 jobs already cover. Host-Root-x64-SnapshotEnabled is the one
-/// kept: it takes the privileged suite through a snapshot miss and a restore, which is
-/// where the x86-specific KVM and vCPU state code lives.
+/// Host-Root-x64-SnapshotEnabled is the x64 job kept: it takes the privileged suite through
+/// a snapshot miss and a restore, which is where the x86-specific KVM and vCPU state code
+/// lives. Host-Root-arm64-SnapshotDisabled runs on main: what it alone found in the two
+/// months to 2026-12-29 is in docs/ci-pool.md, "Lanes that fail together".
 #[test]
-fn a_pull_request_runs_every_arm64_job_and_one_x64_job() {
-    let jobs = planned_jobs(&run_matrix_plan("pull_request"));
-    let x64: BTreeSet<String> = jobs.iter().filter(|j| j.contains("x64")).cloned().collect();
+fn a_pull_request_runs_one_job_of_each_pair_that_fails_together() {
     assert_eq!(
-        x64,
-        job_set(&["Host-Root-x64-SnapshotEnabled"]),
-        "a pull request must run exactly one x64 job"
-    );
-    let arm64: BTreeSet<String> = jobs
-        .iter()
-        .filter(|j| j.contains("arm64"))
-        .cloned()
-        .collect();
-    let every_arm64: BTreeSet<String> = job_set(&SELF_HOSTED_JOBS)
-        .into_iter()
-        .filter(|j| j.contains("arm64"))
-        .collect();
-    assert_eq!(
-        arm64, every_arm64,
-        "a pull request must still run every arm64 job"
+        planned_jobs(&run_matrix_plan("pull_request")),
+        job_set(&[
+            "Host-arm64",
+            "Host-Root-arm64-SnapshotEnabled",
+            "Host-Root-x64-SnapshotEnabled",
+            "Container-arm64",
+        ])
     );
 }
 
@@ -4777,11 +4766,17 @@ fn a_pull_request_that_touches_confinement_also_runs_host_x64() {
     }
 }
 
-/// Nothing is assumed without evidence: a push whose evidence cannot be read, a manual
-/// dispatch that names no lane and the Build Kernels trigger all run everything.
+/// Nothing is assumed without evidence: a push whose evidence cannot be read runs every
+/// job main takes, the one with snapshots off included. A manual dispatch that names no
+/// lane and the Build Kernels trigger run everything.
 #[test]
-fn a_push_without_evidence_and_every_other_event_get_the_full_matrix() {
-    for event in ["push", "workflow_dispatch", "workflow_run"] {
+fn a_push_without_evidence_runs_every_main_job_and_other_events_the_full_matrix() {
+    let mut main = job_set(&SELF_HOSTED_JOBS);
+    for fails_with_another in ["Host-Root-x64-SnapshotDisabled", "Container-x64"] {
+        assert!(main.remove(fails_with_another));
+    }
+    assert_eq!(planned_jobs(&run_matrix_plan("push")), main);
+    for event in ["workflow_dispatch", "workflow_run"] {
         assert_eq!(
             planned_jobs(&run_matrix_plan(event)),
             job_set(&SELF_HOSTED_JOBS),
