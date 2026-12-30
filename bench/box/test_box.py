@@ -246,6 +246,26 @@ class BoxTest(unittest.TestCase):
         for thread in threads: thread.join()
         self.assertEqual(len([k for k in self.job.state if k.startswith("k")]), 160)
 
+    def test_of_two_starts_at_once_one_is_refused(self):
+        both, results = threading.Barrier(2), []
+        def check(_):
+            try:
+                both.wait(1)  # the second start is here too, unless it was kept out
+            except threading.BrokenBarrierError:
+                pass
+        def go():
+            try:
+                box.start(box.Job(self.dir))
+                results.append("started")
+            except box.Failed as error:
+                results.append(str(error))
+        with patch.object(box, "sh", lambda *a, **k: (0, "Linger=yes")), patch.object(box, "preflight", check), patch.dict(os.environ, HOME=str(self.dir)):
+            threads = [threading.Thread(target=go) for _ in range(2)]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join()
+        self.assertEqual(sorted(results), ["started", "this job is STARTING already"])
+        self.assertEqual(list(self.dir.glob("earlier-*")), [])
+
     def test_the_driver_gets_the_key_that_start_was_given(self):
         with patch.dict(os.environ, BENCH_BOX_KEY="/keys/example"):
             self.start({"enable": (1, "no")})

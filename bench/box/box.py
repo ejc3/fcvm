@@ -339,6 +339,12 @@ def unit(job):
 
 
 def start(job):
+    with open(job.dir / "logs/start.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a second start waits, and then sees the first one's state
+        start_locked(job)
+
+
+def start_locked(job):
     """Drive the job from a systemd user unit, which outlives this session and a reboot of this host."""
     if job.state.get("status") in ("STARTING", "RUNNING", "HELD", "BOX STILL UP"):
         raise Failed(f"this job is {job.state['status']} already")
