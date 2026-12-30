@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 mod image;
+mod image_delivery;
 mod listeners;
 pub use listeners::ContainerLogWriter;
 pub(crate) use listeners::{CONTAINER_LOG, CONTAINER_LOG_ROTATED, OUTPUT_DRAIN_BOUND};
@@ -54,7 +55,7 @@ pub(crate) use namespace::setup_rootless_namespace;
 
 use crate::hypervisor::firecracker::FirecrackerBackend;
 
-use crate::cli::{NetworkMode, PodmanArgs, PodmanCommands, RunArgs};
+use crate::cli::{NetworkMode, PodmanArgs, PodmanCommands, PullSide, RunArgs};
 use crate::commands::common::{
     RuntimeConfig, VSOCK_OUTPUT_PORT, VSOCK_STATUS_PORT, VSOCK_TTY_PORT, VSOCK_VOLUME_PORT_BASE,
 };
@@ -103,11 +104,30 @@ fn resolve_image_mode(args: &RunArgs) -> crate::firecracker::ImageMode {
     ImageMode::Overlay
 }
 
-/// Whether this run exports its `localhost/` image to a disk and attaches it.
+/// The name the plan gives the guest for a host-pulled image. An overlay guest finds the
+/// image's name in the store it mounts, and podman there resolves a short name against it.
+/// The other modes run the plan's name after loading an archive whose tag can be another of
+/// the image's names, so they get the id, which names the content.
+fn guest_image_name(image: &str, id: &str, mode: crate::firecracker::ImageMode) -> String {
+    match mode {
+        crate::firecracker::ImageMode::Overlay => image.to_string(),
+        crate::firecracker::ImageMode::Btrfs | crate::firecracker::ImageMode::Archive => {
+            id.to_string()
+        }
+    }
+}
+
+/// Whether this run takes its image from the host's podman: a `localhost/` image, or any
+/// registry image with `--pull host`. The one place that asks.
+fn takes_image_from_host(args: &RunArgs) -> bool {
+    args.image.starts_with("localhost/") || args.pull == PullSide::Host
+}
+
+/// Whether this run exports an image of the host's podman to a disk and attaches it.
 /// A disk-only clone has the image in its captured container storage and
 /// exports nothing.
-fn exports_localhost_image(args: &RunArgs) -> bool {
-    args.image.starts_with("localhost/")
+fn exports_host_image(args: &RunArgs) -> bool {
+    takes_image_from_host(args)
         && args.rootfs_override.is_none()
         && args.image_disk_override.is_none()
 }
@@ -193,10 +213,10 @@ async fn resolve_image_archive(
     Ok(())
 }
 
-/// Whether the guest of this run gets an image disk: one exported from a
-/// `localhost/` image, or the one a disk-only snapshot recorded.
+/// Whether the guest of this run gets an image disk: one exported from the
+/// host's image, or the one a disk-only snapshot recorded.
 fn attaches_image_disk(args: &RunArgs) -> bool {
-    exports_localhost_image(args) || args.image_disk_override.is_some()
+    exports_host_image(args) || args.image_disk_override.is_some()
 }
 
 /// Build the VMM runtime configuration from the selected kernel profile.
@@ -1508,7 +1528,8 @@ pub async fn prepare_vm(args: RunArgs) -> Result<Option<VmContext>> {
 /// Format version for overlay image cache. Bump when the build process
 /// changes in a way that invalidates previously-cached images.
 /// v2: host-side cleanup of podman state files before ext4 packaging
-const OVERLAY_CACHE_VERSION: u32 = 2;
+/// v3: the file's length is a multiple of 2 MiB, so it can be attached as virtio-pmem
+const OVERLAY_CACHE_VERSION: u32 = 3;
 
 /// What follows the image's digest in the name of its image-delivery disk in the image
 /// cache: the overlay storage image of this build's format, or the Docker archive.
@@ -1667,16 +1688,17 @@ fn open_image_cache_lock(
     Ok((lock_file, lock_path))
 }
 
-/// Export a localhost/ image and build its delivery disk (overlay storage
+/// Export an image of the host's podman and build its delivery disk (overlay storage
 /// image, or the Docker archive itself for btrfs/archive modes), reusing the
 /// content-addressed cache when it already holds a valid artifact.
 ///
 /// Runs BEFORE snapshot-key computation: the returned file's build identity is
 /// part of the snapshot key (see `FirecrackerConfig::image_disk_identity`).
-async fn export_localhost_image_disk(
+async fn export_host_image_disk(
     args: &RunArgs,
     image_identifier: &str,
-    localhost_image_id: Option<&str>,
+    host_image_id: Option<&str>,
+    archive_tag: &str,
 ) -> Result<PathBuf> {
     // Reuse the digest resolved by get_image_cache_ref (already stripped of the
     // "sha256:" prefix). Using the same inspect result for the snapshot key and
@@ -1733,7 +1755,7 @@ async fn export_localhost_image_disk(
     };
 
     if needs_export {
-        info!(image = %args.image, digest = %digest, "Exporting localhost image as Docker archive");
+        info!(image = %args.image, digest = %digest, "Exporting the host's image as Docker archive");
 
         // Export into a UUID-keyed temp, then atomically rename. This avoids corrupt
         // archives from interrupted exports AND is safe under cross-VM concurrency: the
@@ -1748,8 +1770,8 @@ async fn export_localhost_image_disk(
         // build under the older digest's cache entry. export_image_archive pins the
         // exact content the cache key names and writes the original repo tag into the
         // archive's RepoTags, so the guest still loads and runs it by name.
-        let image_id = localhost_image_id.ok_or_else(|| {
-            anyhow::anyhow!("internal: localhost image id was not captured at inspect time")
+        let image_id = host_image_id.ok_or_else(|| {
+            anyhow::anyhow!("internal: the host image's id was not captured at inspect time")
         })?;
         // A UUID-keyed orphan is never overwritten by the next run, so the temp is
         // recorded before it exists and a SIGKILLed export leaves it to the next sweep
@@ -1759,7 +1781,7 @@ async fn export_localhost_image_disk(
             path: tmp_path.clone(),
         })?;
         let exported = async {
-            image::export_image_archive(image_id, &args.image, &tmp_path, Some(&temps.holder()?))
+            image::export_image_archive(image_id, archive_tag, &tmp_path, Some(&temps.holder()?))
                 .await?;
             // Atomic rename within the same filesystem
             tokio::fs::rename(&tmp_path, &archive_path)
@@ -2110,13 +2132,15 @@ async fn prepare_vm_for_lifecycle(
         None
     };
 
-    // Resolve the cache key (manifest digest for localhost/, reference for remote) AND
-    // the immutable export id in ONE inspect, so they are an atomic view of the same
-    // image: a parallel build that repoints the tag can't make the cache key name one
-    // image while the export pins another (#598). For remote images image_id is None.
+    // Resolve the cache key (manifest digest for an image taken from the host, reference
+    // for one the guest pulls) AND the immutable export id in ONE inspect, so they are an
+    // atomic view of the same image: a parallel build that repoints the tag can't make the cache key name one
+    // image while the export pins another (#598). For one the guest pulls, image_id is None.
+    // With `--pull host` the host pulls a registry image it does not have, here.
     // A disk-only clone has the image baked into the captured rootfs, so it must
     // NOT require the original host image tag to still exist (or re-export it).
-    let (image_identifier, localhost_image_id) = if args.rootfs_override.is_some() {
+    let mut archive_tag = args.image.clone();
+    let (image_identifier, host_image_id) = if args.rootfs_override.is_some() {
         (args.image.clone(), None)
     } else if let Some(disk) = &args.image_disk_override {
         // `resolve_image_archive` named the disk after its bytes.
@@ -2124,7 +2148,9 @@ async fn prepare_vm_for_lifecycle(
         let digest = digest.with_context(|| format!("{} is no image disk", disk.display()))?;
         (digest.to_string(), None)
     } else {
-        let image_ref = get_image_cache_ref(&args.image).await?;
+        let from_host = takes_image_from_host(&args);
+        let image_ref = get_image_cache_ref("podman", &args.image, from_host).await?;
+        archive_tag = image_ref.archive_tag;
         (image_ref.cache_key, image_ref.image_id)
     };
 
@@ -2142,7 +2168,7 @@ async fn prepare_vm_for_lifecycle(
     // lives in the captured container storage on the reflinked rootfs — so
     // skip export (and don't require the original host image tag to still
     // exist). None for registry-pulled images.
-    let image_disk_path: Option<PathBuf> = if exports_localhost_image(&args) {
+    let image_disk_path: Option<PathBuf> = if exports_host_image(&args) {
         let resolved_mode = resolve_image_mode(&args);
         let expected = expected_image_disk_path(&image_identifier, resolved_mode);
         if resolved_mode == crate::firecracker::ImageMode::Overlay
@@ -2155,10 +2181,11 @@ async fn prepare_vm_for_lifecycle(
             Some(expected)
         } else {
             Some(
-                export_localhost_image_disk(
+                export_host_image_disk(
                     &args,
                     &image_identifier,
-                    localhost_image_id.as_deref(),
+                    host_image_id.as_deref(),
+                    &archive_tag,
                 )
                 .await?,
             )
@@ -2184,6 +2211,35 @@ async fn prepare_vm_for_lifecycle(
                 .with_context(|| format!("hash image disk {} for snapshot key", p.display()))
         })
         .transpose()?;
+
+    // From here the name is what the guest is given; the key has the digest.
+    if let Some(id) = host_image_id.as_deref() {
+        if !args.image.starts_with("localhost/") {
+            args.image = guest_image_name(&args.image, id, resolve_image_mode(&args));
+        }
+    }
+
+    // virtio-pmem or a drive: different guest devices, so this is in the snapshot key.
+    let image_disk_pmem = match image_disk_path.as_deref() {
+        Some(disk) => {
+            let facts = image_delivery::ImageDiskFacts::of(
+                disk,
+                matches!(args.hypervisor, crate::cli::args::Hypervisor::Firecracker),
+                resolve_image_mode(&args) == crate::firecracker::ImageMode::Overlay,
+                args.kernel.is_none()
+                    && crate::setup::profile_kernel_is_fcvms(kernel_profile_name)?,
+                runtime_config.gpu_driver_image.is_some(),
+                u64::from(args.mem_mib()) << 20,
+            )?;
+            let reason = image_delivery::drive_reason(&facts);
+            match reason {
+                Some(reason) => info!(%reason, "the image disk is a virtio-blk drive"),
+                None => info!("the image disk is a virtio-pmem device"),
+            }
+            reason.is_none()
+        }
+        None => false,
+    };
 
     // Copy each image into the pmem store, or find its generation there, once. This comes
     // after the arguments are checked and the kernel, rootfs, initrd and container image
@@ -2309,7 +2365,8 @@ async fn prepare_vm_for_lifecycle(
             vm_config::effective_extra_boot_args(&runtime_config, &args),
             boot_inputs.clone(),
             &volume_mappings,
-        );
+        )
+        .with_pmem_image_disk(image_disk_pmem);
         let key = config.snapshot_key();
         // The startup snapshot's name also holds what decides when the run is Healthy
         // (the health-check URL); the pre-start key does not (#953).
@@ -2613,6 +2670,7 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.kernel_profile = args.kernel_profile.clone();
     vm_state.config.image_disk_path = image_disk_path.clone();
     vm_state.config.image_disk_identity = image_disk_identity.clone();
+    vm_state.config.image_disk_pmem = image_disk_pmem;
     vm_state.config.image_mode = image_disk_path
         .as_ref()
         .map(|_| resolve_image_mode(&args).to_string());
@@ -3066,6 +3124,7 @@ async fn prepare_vm_for_lifecycle(
             volume_mappings: &volume_mappings,
             vsock_socket_path: &vsock_socket_path,
             image_disk_path: image_disk_path.as_deref(),
+            image_disk_pmem,
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,
@@ -5016,7 +5075,7 @@ mod tests {
                 resolve_image_mode(&args),
                 crate::firecracker::ImageMode::Archive
             );
-            assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
+            assert!(attaches_image_disk(&args) && !exports_host_image(&args));
             let disk = args.image_disk_override.unwrap();
             let key = crate::commands::snapshot_export::image_of_disk(&cache, &disk, false);
             let digest = crate::utils::image_disk_digest(&disk).unwrap();
@@ -5055,7 +5114,7 @@ mod tests {
             resolve_image_mode(&args),
             crate::firecracker::ImageMode::Overlay
         );
-        assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
+        assert!(attaches_image_disk(&args) && !exports_host_image(&args));
         let disk = args.image_disk_override.unwrap();
         assert!(crate::utils::is_overlay_storage_image(&disk));
         crate::commands::snapshot_export::image_of_disk(&cache, &disk, true).unwrap();
@@ -5163,7 +5222,7 @@ mod tests {
         std::fs::create_dir(&cache).unwrap();
         let digest = crate::utils::given_file_digest(&given).unwrap();
         let key = digest.trim_start_matches("sha256:").to_string();
-        let stored = cache.join(format!("{key}.storage-v2.img"));
+        let stored = cache.join(format!("{key}.storage-v3.img"));
         std::fs::write(&stored, "a piece").unwrap();
         std::fs::write(table_of(&stored), [0; 8]).unwrap();
         assert_eq!(cached_podman_store(&given, &cache).await.unwrap().0, stored);
@@ -5215,9 +5274,46 @@ mod tests {
         let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
         let resolved = body.find("resolve_image_archive(&mut args,").unwrap();
         let named = body.find("and_then(image_disk_name_digest)").unwrap();
-        let podman = body.find("get_image_cache_ref(&args.image)").unwrap();
+        let podman = body
+            .find("get_image_cache_ref(\"podman\", &args.image,")
+            .unwrap();
         let volumes = body.find("attaches_image_disk(&args)").unwrap();
         assert!(resolved < volumes && resolved < named && named < podman);
+    }
+
+    /// `--pull host` takes a registry image from the host as a `localhost/` image is taken:
+    /// it is exported and attached, its store mounted. A disk-only clone exports nothing.
+    #[test]
+    fn pull_host_takes_a_registry_image_from_the_host() {
+        use crate::cli::PullSide;
+        let mut args = test_args();
+        for (image, pull, from_host) in [
+            ("python:3.12-slim", PullSide::Guest, false),
+            ("python:3.12-slim", PullSide::Host, true),
+            ("localhost/app:latest", PullSide::Guest, true),
+            ("localhost/app:latest", PullSide::Host, true),
+        ] {
+            args.image = image.to_string();
+            args.pull = pull;
+            assert_eq!(takes_image_from_host(&args), from_host, "{image} {pull:?}");
+            assert_eq!(exports_host_image(&args), from_host, "{image} {pull:?}");
+            assert_eq!(attaches_image_disk(&args), from_host, "{image} {pull:?}");
+        }
+        args.image = "python:3.12-slim".to_string();
+        args.pull = PullSide::Host;
+        args.rootfs_override = Some(PathBuf::from("/disk"));
+        assert!(!exports_host_image(&args) && !attaches_image_disk(&args));
+    }
+
+    /// In overlay mode the guest finds the image's name in the store it mounts. The other
+    /// modes run the name of the plan, so it gets the id, which names the content.
+    #[test]
+    fn the_guest_name_of_a_host_pulled_image() {
+        use crate::firecracker::ImageMode;
+        let name = "python:3.12-slim";
+        assert_eq!(guest_image_name(name, "abc", ImageMode::Overlay), name);
+        assert_eq!(guest_image_name(name, "abc", ImageMode::Btrfs), "abc");
+        assert_eq!(guest_image_name(name, "abc", ImageMode::Archive), "abc");
     }
 
     fn test_args() -> RunArgs {
@@ -5265,6 +5361,7 @@ mod tests {
             hugepages: false,
             portable_volumes: false,
             image_mode: None,
+            pull: crate::cli::PullSide::Guest,
             rootfs_type: None,
             non_blocking_output: false,
             label: vec![],
@@ -6702,7 +6799,7 @@ mod tests {
             "\"invalid --user format",
             "get_kernel_profile(effective_profile_name)?",
             "\"Custom kernel not found",
-            "get_image_cache_ref(&args.image).await?",
+            "get_image_cache_ref(\"podman\", &args.image, from_host).await?",
         ] {
             assert_eq!(body.matches(check).count(), 1, "{check}");
             assert!(
@@ -8752,7 +8849,7 @@ mod tests {
 
         // Not a name of the image cache: no image, a path, or a character no digest has.
         for name in [
-            ".storage-v2.img",
+            ".storage-v3.img",
             ".docker.tar",
             "layers.img",
             "0123456789abcdef.storage-v1.img",
@@ -8780,7 +8877,7 @@ mod tests {
     #[tokio::test]
     async fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
         let cache = tempfile::tempdir().unwrap();
-        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        let disk = cache.path().join("0123456789abcdef.storage-v3.img");
         std::fs::write(&disk, "pieces").unwrap();
         assert!(lock_incomplete_image_disk(&disk).await.unwrap().is_none());
         std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
@@ -8820,7 +8917,7 @@ mod tests {
     async fn a_command_that_waits_for_an_images_lock_can_be_stopped() {
         use crate::commands::common::unless_cancelled;
         let cache = tempfile::tempdir().unwrap();
-        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        let disk = cache.path().join("0123456789abcdef.storage-v3.img");
         std::fs::write(&disk, "pieces").unwrap();
         std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
         let held = lock_image_cache_entries(cache.path(), "0123456789abcdef").unwrap();

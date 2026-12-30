@@ -62,6 +62,8 @@ struct AppState {
     pool: Option<String>,
     /// The pool's namespaces are built for it too.
     rootless_stack: crate::cli::RootlessStack,
+    /// `--pull` of every sandbox's `podman run`.
+    pull: crate::cli::PullSide,
     /// None with `--no-record-write-sets` or `--no-snapshot`.
     write_sets: Option<WriteSetRecordings>,
 }
@@ -527,6 +529,7 @@ fn podman_run_args(
     command: Option<&str>,
     health_check: Option<&str>,
     no_snapshot: bool,
+    pull: crate::cli::PullSide,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "podman".into(),
@@ -547,6 +550,9 @@ fn podman_run_args(
     ];
     if no_snapshot {
         args.push("--no-snapshot".into());
+    }
+    if pull == crate::cli::PullSide::Host {
+        args.extend(["--pull".into(), "host".into()]);
     }
     for e in env {
         args.push("--env".into());
@@ -666,6 +672,7 @@ async fn create_sandbox(
         req.command.as_deref(),
         req.health_check.as_deref(),
         state.no_snapshot,
+        state.pull,
     );
 
     info!(name = %name, no_snapshot = state.no_snapshot, "Creating sandbox");
@@ -1905,6 +1912,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<()> {
         create_timeout: create_timeout(&args),
         pool: pool.is_some().then(|| pool_name(bound.port())),
         rootless_stack: args.rootless_stack,
+        pull: args.pull,
         write_sets: (!args.no_record_write_sets && !args.no_snapshot && !env_no_snapshot)
             .then(WriteSetRecordings::new),
     });
@@ -2057,6 +2065,7 @@ mod tests {
             create_timeout: Duration::from_secs(1),
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: Default::default(),
             write_sets: None,
         });
         let request = serde_json::from_str(r#"{"command": "echo 'unterminated"}"#).unwrap();
@@ -2151,12 +2160,66 @@ mod tests {
         assert!(!handler.contains("CREATE_READY_TIMEOUT"));
     }
 
+    /// `fcvm serve --pull host` reaches every sandbox's `podman run`; without it the
+    /// arguments name no `--pull`, and the run takes its own default.
+    #[test]
+    fn pull_reaches_every_sandbox_run() {
+        use crate::cli::PullSide;
+        use clap::Parser;
+        assert_eq!(parse_serve(&[]).unwrap().pull, PullSide::Guest);
+        assert_eq!(
+            parse_serve(&["--pull", "host"]).unwrap().pull,
+            PullSide::Host
+        );
+        for pull in [PullSide::Guest, PullSide::Host] {
+            let args = podman_run_args(
+                "sb",
+                "node:22-slim",
+                2,
+                2048,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                pull,
+            );
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
+            )
+            .unwrap();
+            let crate::cli::Commands::Podman(podman) = cli.cmd else {
+                panic!("not a podman command: {args:?}");
+            };
+            let crate::cli::PodmanCommands::Run(run) = podman.cmd else {
+                panic!("not podman run: {args:?}");
+            };
+            assert_eq!(run.pull, pull, "{args:?}");
+            assert_eq!(
+                args.iter().any(|a| a == "--pull"),
+                pull == PullSide::Host,
+                "{args:?}"
+            );
+        }
+    }
+
     /// A sandbox create asks for the startup snapshot: sandboxes of one image are identical
     /// by design, while a plain `podman run` takes none unless asked.
     #[test]
     fn sandboxes_take_the_startup_snapshot() {
         use clap::Parser;
-        let args = podman_run_args("sb", "node:22-slim", 2, 2048, &[], &[], None, None, false);
+        let args = podman_run_args(
+            "sb",
+            "node:22-slim",
+            2,
+            2048,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            Default::default(),
+        );
         let cli = crate::cli::Cli::try_parse_from(
             std::iter::once("fcvm".to_string()).chain(args.iter().cloned()),
         )
@@ -2395,6 +2458,7 @@ mod tests {
             create_timeout: Duration::from_secs(1),
             pool: None,
             rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: Default::default(),
             write_sets: None,
         });
         let server = tokio::spawn(axum::serve(listener, router(state)).into_future());

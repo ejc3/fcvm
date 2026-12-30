@@ -894,8 +894,17 @@ pub fn is_same_process_name(pid: u32) -> bool {
 /// name or address another VM can come to hold. Not for podman or skopeo, whose user-namespace
 /// re-exec clears the signal, nor for a helper spawned from a short-lived thread.
 pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    helper_command_signalled(program, libc::SIGKILL)
+}
+
+/// [`helper_command`] for a helper that gets `signal` when fcvm exits, to pass on or to clean
+/// up at.
+pub(crate) fn helper_command_signalled(
+    program: impl AsRef<std::ffi::OsStr>,
+    signal: libc::c_int,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    let arm = helper_pre_exec();
+    let arm = helper_pre_exec(signal);
     // SAFETY: the hook runs only async-signal-safe calls (`helper_pre_exec`).
     unsafe {
         command.pre_exec(arm);
@@ -908,7 +917,7 @@ pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::C
 pub fn helper_command_std(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(program);
-    let arm = helper_pre_exec();
+    let arm = helper_pre_exec(libc::SIGKILL);
     // SAFETY: the hook runs only async-signal-safe calls (`helper_pre_exec`).
     unsafe {
         command.pre_exec(arm);
@@ -916,15 +925,17 @@ pub fn helper_command_std(program: impl AsRef<std::ffi::OsStr>) -> std::process:
     command
 }
 
-/// The `pre_exec` hook of a helper: `PR_SET_PDEATHSIG` with SIGKILL, then a check that the
+/// The `pre_exec` hook of a helper: `PR_SET_PDEATHSIG` with `signal`, then a check that the
 /// parent did not die between the fork and the prctl, after which no signal would come.
-fn helper_pre_exec() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+fn helper_pre_exec(
+    signal: libc::c_int,
+) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     // SAFETY: getpid() runs before the fork; in the child only async-signal-safe calls
     // (prctl, getppid, _exit) run before exec.
     let parent = unsafe { libc::getpid() };
     move || {
         unsafe {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent {
