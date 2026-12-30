@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// How long the first answer may take. A launch waits this long when no server answers.
 const FIRST_ANSWER: Duration = Duration::from_millis(300);
 /// How long the others have after an answer. A launch waits this long when one is silent,
-/// and one round trip when all answer.
+/// and one round trip when all answer. A rootless restore asks beside its own work and
+/// waits for what is left of it.
 const THE_OTHERS: Duration = Duration::from_millis(100);
 pub const DNS_PORT: u16 = 53;
 

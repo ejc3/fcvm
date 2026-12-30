@@ -21,14 +21,17 @@
 #include <unistd.h>
 
 #define BRK 0xd42acf00u // brk #0x5678
+#define IS_BRK(w) (((w) & 0xffe0001fu) == 0xd4200000u)
 static uint64_t *at; static size_t n; static uint32_t *was; static uint8_t *hit; static uintptr_t base; static int on;
 static __typeof__(sigaction) *real_sigaction; static __typeof__(sigprocmask) *real_mask, *real_tmask;
 
 static void trap(int sig, siginfo_t *si, void *u) {
   ucontext_t *c = u; uint64_t pc = c->uc_mcontext.pc - base; size_t lo = 0, hi = n; int e = errno;
   while (lo < hi) { size_t m = (lo + hi) / 2; if (at[m] < pc) lo = m + 1; else hi = m; }
-  if (lo == n || at[lo] != pc) { struct sigaction d = {.sa_handler = SIG_DFL}; real_sigaction(SIGTRAP, &d, 0); return; } // a real trap: take it
-  uint32_t *p = (uint32_t *)(base + pc); hit[lo] = 1; // two threads may be here: both write the same
+  int entry = lo < n && at[lo] == pc; if (entry) hit[lo] = 1; // two threads may be here: both write the same
+  // A real trap, a function's own brk at its entry included: take it. Putting that one back would trap for ever.
+  if (!entry || IS_BRK(was[lo])) { struct sigaction d = {.sa_handler = SIG_DFL}; real_sigaction(SIGTRAP, &d, 0); return; }
+  uint32_t *p = (uint32_t *)(base + pc);
   __atomic_store_n(p, was[lo], __ATOMIC_SEQ_CST); __builtin___clear_cache((char *)p, (char *)(p + 1)); errno = e;
 }
 
@@ -70,6 +73,6 @@ __attribute__((constructor)) static void begin(void) {
   struct sigaction a = {.sa_sigaction = trap, .sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART | SA_ONSTACK}; if (sigaction(SIGTRAP, &a, 0)) die("no handler");
   int r = dl_iterate_phdr(text, 0); if (r != 1) die(r == 3 ? "the program's code cannot be made writable" : "the table is not this program's");
   real_tmask = dlsym(RTLD_NEXT, "pthread_sigmask"); sigset_t u; sigemptyset(&u); sigaddset(&u, SIGTRAP); sigprocmask(SIG_UNBLOCK, &u, 0); on = 1;
-  for (size_t i = 0; i < n; i++) { uint32_t *p = (uint32_t *)(base + at[i]); was[i] = *p; *p = BRK; }
+  for (size_t i = 0; i < n; i++) { uint32_t *p = (uint32_t *)(base + at[i]); was[i] = *p; if (!IS_BRK(*p)) *p = BRK; }
   __builtin___clear_cache((char *)(base + at[0]), (char *)(base + at[n - 1] + 4));
 }

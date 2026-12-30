@@ -58,7 +58,8 @@ launch() {
     sleep 1
   done
   echo "warm-root: ${1:-launch} ok=$ok first_frame_ms=$(( ($(date +%s%N) - t0) / 1000000 )) gpu=$G"
-  pkill -TERM -x fcvm; wait $wp
+  # Only this launch's session (setsid): the Windows image's build runs VMs of root's beside it.
+  pkill -TERM -x -s "$wp" fcvm; wait $wp
   cat "$LOG.${1:-launch}" >> "$LOG"
   [ $ok = 1 ] || { tail -20 "$LOG.${1:-launch}"; return 1; }
 }

@@ -278,20 +278,19 @@ constexpr Step text(const char* t) { return Step{STEP_TEXT, {0, 0, 0}, 0, t, 0};
 constexpr Step wait(int ms) { return Step{STEP_WAIT, {0, 0, 0}, 0, nullptr, ms}; }
 constexpr Step wait_change(int ms) { return Step{STEP_WAIT_CHANGE, {0, 0, 0}, 0, nullptr, ms}; }
 
-// The Run dialog takes a moment to open after Win+R; what is typed before it has focus goes
-// to whatever had it.
-constexpr int RUN_DIALOG_MS = 800;
+// What is typed before the Run dialog has focus goes to whatever had it.
+constexpr Step wait_run() { return Step{STEP_WAIT_RUN, {0, 0, 0}, 0, nullptr, 5000}; }
 
 constexpr Step kStartMenu[] = {chord1(SC_LWIN)};
-constexpr Step kNotepad[] = {chord2(SC_LWIN, SC_KEY_R), wait(RUN_DIALOG_MS), text("notepad"), chord1(SC_RETURN),
+constexpr Step kNotepad[] = {chord2(SC_LWIN, SC_KEY_R), wait_run(), text("notepad"), chord1(SC_RETURN),
                              wait_change(5000), wait(500), text("fcvm Windows sandbox")};
 constexpr Step kExplorer[] = {chord2(SC_LWIN, SC_KEY_E)};
 constexpr Step kTaskManager[] = {chord3(SC_LCONTROL, SC_LSHIFT, SC_ESCAPE)};
-constexpr Step kAbout[] = {chord2(SC_LWIN, SC_KEY_R), wait(RUN_DIALOG_MS), text("winver"), chord1(SC_RETURN)};
-constexpr Step kTerminal[] = {
-    chord2(SC_LWIN, SC_KEY_R), wait(RUN_DIALOG_MS),
-    text("powershell -NoExit -Command Get-ComputerInfo -Property OsName,OsVersion,CsProcessors,CsTotalPhysicalMemory"),
-    chord1(SC_RETURN)};
+constexpr Step kAbout[] = {chord2(SC_LWIN, SC_KEY_R), wait_run(), text("winver"), chord1(SC_RETURN)};
+// powershell -NoExit -Command Get-ComputerInfo -Property OsName,OsVersion,CsProcessors,
+// CsTotalPhysicalMemory, written so that it and Enter fit KEY_RING_EVENTS.
+constexpr Step kTerminal[] = {chord2(SC_LWIN, SC_KEY_R), wait_run(),
+                              text("powershell -noe gin osname,osv*,cspro*,csto*"), chord1(SC_RETURN)};
 constexpr Step kCloseAll[] = {Step{STEP_CLOSE_UNTIL_DESKTOP, {0, 0, 0}, 0, nullptr, CLOSE_ALL_ROUNDS}};
 
 template <size_t N>
@@ -363,6 +362,7 @@ bool us_key(char c, uint16_t* sc, bool* shift) {
     case ',': *sc = 0x33; return true;
     case '.': *sc = 0x34; return true;
     case ' ': *sc = SC_SPACE; return true;
+    case '*': *sc = 0x09; *shift = true; return true;
     default: return false;
   }
 }
@@ -387,8 +387,52 @@ bool step_keys(const Step& s, std::vector<KeyEvent>* out) {
   return true;
 }
 
-const Step kCloseRound[CLOSE_ROUND_KEYS] = {chord1(SC_ESCAPE), chord2(SC_LMENU, SC_F4), chord1(SC_KEY_N)};
-const int kCloseRoundWaitMs[CLOSE_ROUND_KEYS] = {300, 700, 400};
+int action_burst(const Action& a) {
+  size_t most = 0;
+  std::vector<KeyEvent> k;
+  for (int i = 0; i < a.nsteps; i++) {
+    const Step& s = a.steps[i];
+    if (s.kind == STEP_WAIT_RUN || s.kind == STEP_WAIT_CHANGE) k.clear();
+    if (s.kind == STEP_CHORD || s.kind == STEP_TEXT) step_keys(s, &k);
+    most = std::max(most, k.size());
+  }
+  return (int)most;
+}
+
+bool run_dialog_focused(const uint8_t* bgrx, int w, int h, size_t stride) {
+  // The text box, from the desktop's bottom left corner: its outline's top and bottom rows and
+  // the columns between its rounded corners.
+  constexpr int X0 = 84, X1 = 394, TOP = 165, BOTTOM = 143;
+  if (w <= X1 || h <= TOP + 4) return false;
+  auto px = [&](int x, int y) { return bgrx + (size_t)y * stride + (size_t)x * 4; };
+  // the focused outline is a dark teal; an unfocused one is grey
+  auto teal = [&](int x, int y) {
+    const uint8_t* p = px(x, y);
+    return p[2] < 110 && p[1] > 80 && p[1] < 150 && p[0] > 85 && p[0] < 165 && p[0] > p[2] + 10;
+  };
+  auto white = [&](int x, int y) {
+    const uint8_t* p = px(x, y);
+    return p[0] > 225 && p[1] > 225 && p[2] > 225;
+  };
+  int n = 0, good = 0;
+  for (int x = X0; x <= X1; x += 2, n++)
+    good += teal(x, h - TOP) && teal(x, h - BOTTOM) && white(x, h - TOP - 4) && white(x, h - BOTTOM + 4);
+  return good * 10 >= n * 9;  // the picture is lossy
+}
+
+bool signing_out(const uint8_t* bgrx, int w, int h, size_t stride) {
+  int n = 0, black = 0;
+  for (int y = 4; y < h; y += 8)
+    for (int x = 4; x < w; x += 8, n++) {
+      const uint8_t* p = bgrx + (size_t)y * stride + (size_t)x * 4;
+      black += p[0] <= 4 && p[1] <= 4 && p[2] <= 4;  // a terminal's black is 12
+    }
+  return n > 0 && black * 10 >= n * 9;
+}
+
+const Step kCloseRound[CLOSE_ROUND_KEYS] = {chord1(SC_ESCAPE), chord2(SC_LMENU, SC_SPACE), chord1(SC_KEY_C),
+                                            chord1(SC_KEY_N), chord2(SC_LMENU, SC_TAB)};
+const int kCloseRoundWaitMs[CLOSE_ROUND_KEYS] = {40, 150, 300, 250, 200};
 
 bool KeyQueue::submit(const std::vector<KeyEvent>& ev, uint64_t* ticket, std::string* err) {
   if (held_) {
@@ -397,6 +441,10 @@ bool KeyQueue::submit(const std::vector<KeyEvent>& ev, uint64_t* ticket, std::st
   }
   if (status_ == QUEUED || status_ == SENDING) {
     *err = "another key batch is still pending";
+    return false;
+  }
+  if (ev.size() > KEY_RING_EVENTS) {
+    *err = std::to_string(ev.size()) + " key events at once: Windows keeps " + std::to_string(KEY_RING_EVENTS);
     return false;
   }
   batch_ = ev;
