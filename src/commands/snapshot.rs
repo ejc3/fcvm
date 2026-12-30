@@ -6496,14 +6496,15 @@ async fn cmd_snapshot_run_inner(
                 }
             },
         };
+        // Before the wait for the reason: a signal during it does not undo the failure.
+        let exec_interrupted = cancel.is_cancelled();
         let exec_result = match exec_result {
-            Err(error) if served && !cancel.is_cancelled() => {
+            Err(error) if served && !exec_interrupted => {
                 let error = with_the_vmms_exit(error, vm_manager.wait()).await;
                 Err(with_the_servers_reason(error).await)
             }
             result => result,
         };
-        let exec_interrupted = cancel.is_cancelled();
 
         // Cleanup resources (exec path has no health monitor)
         info!(result = ?exec_result, "exec finished, cleaning up");
@@ -6878,7 +6879,7 @@ async fn cmd_snapshot_run_inner(
             &status,
             false,
             true,
-            crate::uffd::failure::read_failure(&data_dir),
+            crate::uffd::failure::reason_after_exit(&data_dir, &status, served).await,
         );
         let code = if let Some(handle) = tty_handle.take() {
             handle.join().ok().and_then(|r| r.ok())
@@ -13911,7 +13912,7 @@ mod watchdog_exit_classification_tests {
             ("setup_result", "Err(error)=>"),
             (
                 "exec_result",
-                "Err(error)ifserved&&!cancel.is_cancelled()=>{leterror=with_the_vmms_exit(error,vm_manager.wait()).await;",
+                "Err(error)ifserved&&!exec_interrupted=>{leterror=with_the_vmms_exit(error,vm_manager.wait()).await;",
             ),
             (
                 "verify_result",
@@ -13947,6 +13948,32 @@ mod watchdog_exit_classification_tests {
             !format!("{elsewhere:#}").contains("serve log"),
             "{elsewhere:#}"
         );
+    }
+
+    /// #3224: the output handshake's watchdog can kill a VMM that had ended on SIGBUS already.
+    /// Its server's reason is waited for as in the supervision loop.
+    #[test]
+    fn a_handshake_kill_waits_for_the_memory_servers_reason() {
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        let kill = format!(
+            "clone_failure_after_vmm_exit(&status,false,true,{}(&data_dir,&status,served).await,)",
+            "crate::uffd::failure::reason_after_exit"
+        );
+        assert!(source.contains(&kill), "the reason is read once");
+    }
+
+    /// #3224: a signal that arrives during the wait for the reason does not turn an `--exec`
+    /// run whose VMM had died into a success.
+    #[test]
+    fn an_exec_run_is_interrupted_only_by_a_signal_before_its_failure() {
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        let read = source
+            .find(concat!("letexec_interrupted", "=cancel.is_cancelled();"))
+            .unwrap();
+        let wait = source
+            .find(concat!("letexec_result", "=matchexec_result{"))
+            .unwrap();
+        assert!(read < wait);
     }
 
     /// A clone run without `--name` gets a name that is valid for every valid snapshot name
