@@ -336,6 +336,9 @@ pub struct VmConfig {
     /// restore can refuse a snapshot whose disk was rebuilt underneath it.
     #[serde(default)]
     pub image_disk_identity: Option<String>,
+    /// The image disk is attached as virtio-pmem and not as a drive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_disk_pmem: bool,
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
@@ -592,6 +595,7 @@ impl VmState {
                 image_mode: None,
                 image_disk_path: None,
                 image_disk_identity: None,
+                image_disk_pmem: false,
                 hypervisor: crate::hypervisor::Backend::default(),
                 firecracker_bin: None,
                 balloon_mib: None,

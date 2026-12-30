@@ -1764,7 +1764,7 @@ pub(crate) mod tests {
     /// 2 MiB image leaves in the store under the fake's data directory.
     pub(crate) fn fake_snapshot_with_externals() -> (Fake, Externals) {
         let fake = fake_snapshot();
-        let image_disk = fake.image_cache().join("0123456789abcdef.storage-v2.img");
+        let image_disk = fake.image_cache().join("0123456789abcdef.storage-v3.img");
         crate::paths::ensure_dir(fake.image_cache()).unwrap();
         sparse(
             &image_disk,
@@ -3368,7 +3368,7 @@ pub(crate) mod tests {
         assert!(message.contains("records no identity for it"), "{message}");
 
         // The recorded build, outside the image cache.
-        let outside = fake.root.path().join("0123456789abcdef.storage-v2.img");
+        let outside = fake.root.path().join("0123456789abcdef.storage-v3.img");
         std::fs::copy(&externals.image_disk, &outside).unwrap();
         let identity = format!("sha256:{}", sha256_hex(&outside).unwrap());
         let message = refused(&fake, |config| {

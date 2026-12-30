@@ -34,10 +34,10 @@ function leave(ws: WebSocket): Promise<void> {
 }
 
 describe("the mock Starts host, as the host: its default board", () => {
-  it("starts in Show on Christmas, and returns there for a viewer who arrives alone", async () => {
+  it("starts in Show on New Year, and returns there for a viewer who arrives alone", async () => {
     const url = await start();
     const first = await join(url);
-    expect([first.kf.mode, first.kf.sceneId]).toEqual(["show", 1]);
+    expect([first.kf.mode, first.kf.sceneId]).toEqual(["show", 6]);
     const took = new Promise<void>((resolve) => {
       first.ws.on("message", (data: Buffer, binary) => {
         if (binary && decodeStreamFrame(new Uint8Array(data))?.mode === "ping") resolve();
@@ -50,7 +50,7 @@ describe("the mock Starts host, as the host: its default board", () => {
     await leave(second.ws);
     await leave(first.ws);
     const third = await join(url);
-    expect([third.kf.mode, third.kf.sceneId]).toEqual(["show", 1]);
+    expect([third.kf.mode, third.kf.sceneId]).toEqual(["show", 6]);
     await leave(third.ws);
   });
 });

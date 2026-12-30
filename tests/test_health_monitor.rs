@@ -77,6 +77,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             image_mode: None,
             image_disk_path: None,
             image_disk_identity: None,
+            image_disk_pmem: false,
             tty: false,
             interactive: false,
             labels: std::collections::HashMap::new(),

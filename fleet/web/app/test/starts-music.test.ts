@@ -196,7 +196,7 @@ describe("the song when the system takes the sound away", () => {
 });
 
 describe("the Show scenes' songs", () => {
-  it("gives Christmas, Firecracker and Fireworks a song each, with its loop length", () => {
+  it("gives Christmas, Firecracker and Fireworks a song each, and New Year the Fireworks song", () => {
     expect(SHOW_SCENES.map((s) => song(s.id))).toEqual([
       null,
       { url: "/audio/starts-holiday.mp3", loopSec: 16 },
@@ -204,13 +204,14 @@ describe("the Show scenes' songs", () => {
       { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
       null,
       null,
+      { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
     ]);
   });
 
   it("loops whole numbers of the host's beat, on the scenes the host holds for it", () => {
     const beatUs = Number(/^const BEAT_PERIOD_US: u64 = ([\d_]+);$/m.exec(HOST())![1]!.replaceAll("_", ""));
     const withSong = SHOW_SCENES.filter((s) => song(s.id) !== null);
-    expect(withSong.length).toBe(3);
+    expect(withSong.length).toBe(4);
     for (const s of withSong) expect((song(s.id)!.loopSec * 1_000_000) % beatUs, s.label).toBe(0);
     const armed = /^const MUSIC_SCENES: \[u16; \d+\] = \[([\d, ]+)\];$/m.exec(HOST());
     expect(armed, "src/fleet/starts.rs declares MUSIC_SCENES").not.toBeNull();
