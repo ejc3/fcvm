@@ -209,6 +209,51 @@ describe("StartsClient and the host its board comes from", () => {
   });
 });
 
+describe("StartsClient, a move to a host whose board somebody chose", () => {
+  /** A page that shows Show on its first host, and a second host that another viewer has put in Ping. */
+  async function twoHosts() {
+    const first = new MockStartsHost(200);
+    const second = new MockStartsHost(200);
+    hosts.push(second);
+    const urls = [await first.start(), await second.start()] as const;
+    const other = new WebSocket(urls[1]);
+    await new Promise((resolve) => other.once("message", resolve));
+    second.choose({ type: "mode", mode: "ping" });
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts([
+      { host: "first", urls: [urls[0]] },
+      { host: "second", urls: [urls[1]] },
+    ]);
+    client.start();
+    await until(client, "a board from the first host", () => client.state.lastSummary !== null);
+    expect(client.state.mode).toBe("show");
+    return { first, second, other, client };
+  }
+
+  it("takes their board when this viewer pressed nothing", async () => {
+    const { first, second, other, client } = await twoHosts();
+    await first.stop();
+    await until(client, "the second host's board", () => client.servingHost() === "second");
+    await later(client);
+    expect(chosen(second)).toEqual([]);
+    expect(client.state.mode).toBe("ping");
+    other.close();
+  });
+
+  it("keeps what this viewer pressed", async () => {
+    const { first, second, other, client } = await twoHosts();
+    client.sendMode("remember");
+    await until(client, "the viewer's mode", () => client.state.mode === "remember");
+    await first.stop();
+    await until(client, "the second host's board", () => client.servingHost() === "second");
+    await later(client);
+    expect(second.received.filter((m) => m["type"] === "mode")).toEqual([{ type: "mode", mode: "remember" }]);
+    expect(client.state.mode).toBe("remember");
+    other.close();
+  });
+});
+
 describe("StartsClient, a move the new host has not caught up with", () => {
   it("names the old host while the board is held for the new one's answer", async () => {
     const first = new MockStartsHost(200);

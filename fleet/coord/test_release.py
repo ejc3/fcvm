@@ -6649,27 +6649,69 @@ class StartsHostTests(unittest.TestCase):
                 self.assertRaises(AssertionError, prove)
             self.assertEqual(host.sent[-2:], back, "passes: %s" % passes)
 
-    def test_the_rate_probe_leaves_a_mode_somebody_chose_during_it(self):
-        frames = self.stream(1100)
-        frames[0] = (2, b"FSTR" + bytes([1, 1, 2, 0]) + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 1) + bytes(40 * 25 * 4))
-        # The last second's summary is in Remember: a viewer pressed it while the probe read.
-        opcode, last = frames[-1]
-        frames[-1] = (opcode, last[:6] + bytes([1]) + last[7:])
+    class Board:
+        """A Starts host whose board another viewer changes: `theirs[i]` is the mode byte they choose
+        as second i of the stream begins. Ping starts 1,100 VMs a second, any other mode 300."""
 
-        class Host:
-            def __init__(self):
-                self.frames, self.sent = list(frames), []
-            def send(self, message):
-                self.sent.append(message)
-            def message(self, deadline):
-                if not self.frames:
+        def __init__(self, case, theirs, takes_ping=True, seconds=200):
+            self.case, self.theirs, self.takes_ping, self.seconds = case, dict(theirs), takes_ping, seconds
+            self.mode, self.second, self.sent = 2, 0, []
+            self.frames = [case.keyframe()]
+
+        def send(self, message):
+            self.sent.append(message)
+            if message.get("type") == "mode" and (self.takes_ping or message["mode"] != "ping"):
+                self.mode = smoke.STARTS_MODES.index(message["mode"])
+            if message.get("type") == "sync":
+                self.frames.append(json.dumps({"type": "sync_reply", "id": 1}).encode())
+
+        def message(self, deadline):
+            if not self.frames:
+                if self.second == self.seconds:
                     raise TimeoutError()
-                return self.frames.pop(0)
+                self.mode = self.theirs.pop(self.second, self.mode)
+                sec, n = self.case.FIRST + self.second, 1100 if self.mode == 0 else 300
+                self.frames = [self.case.tick(sec, [self.case.record()] * n), self.case.summary(sec, n)]
+                self.second += 1
+            frame = self.frames.pop(0)
+            if frame[:4] != b"FSTR":
+                return 1, frame
+            return 2, frame[:6] + bytes([self.mode]) + frame[7:]
 
-        host = Host()
-        smoke.prove_starts_rate(host, time.monotonic() + 60, smoke.Probe("starts", "starts-host", "v4"),
-                                warm=self.WARM, seconds=self.WINDOW)
-        self.assertEqual(host.sent, [{"type": "mode", "mode": "ping"}, {"type": "sync", "id": 1, "t_client_ms": 0}])
+    def measure(self, board):
+        probe = smoke.Probe("starts", "starts-host", "v4")
+        try:
+            return smoke.prove_starts_rate(board, time.monotonic() + 60, probe, warm=self.WARM, seconds=self.WINDOW), probe, None
+        except Exception as error:
+            return None, probe, error
+
+    def test_a_board_a_page_took_out_of_ping_is_measured_again_in_ping(self):
+        # #3186: a page that moved to the new host just after the probe put its board back in Show,
+        # and the probe read the scene's 300 a second as the host's rate.
+        for at in (1, self.WARM + 2):
+            with self.subTest(second=at):
+                board = self.Board(self, {at: 2})
+                detail, _, error = self.measure(board)
+                self.assertIsNone(error)
+                self.assertEqual((detail["meanPerS"], detail["lowestPerS"]), (1100, 1100))
+                self.assertEqual([m["mode"] for m in board.sent if m["type"] == "mode"], ["ping", "ping", "show"])
+
+    def test_a_board_taken_out_of_ping_again_fails_with_the_modes_and_is_left_alone(self):
+        board = self.Board(self, {1: 2, self.WARM + 3: 1})
+        _, probe, error = self.measure(board)
+        self.assertEqual(smoke.describe(error), "another viewer took the starts board out of Ping again, so its rate was not read")
+        self.assertEqual(probe.seen, {"modes": [["ping", 1], ["show", 1], ["ping", self.WARM + 1], ["remember", 1]]})
+        self.assertEqual([m["mode"] for m in board.sent if m["type"] == "mode"], ["ping", "ping"])
+
+    def test_a_board_that_never_shows_ping_fails_as_that_and_not_as_a_slow_host(self):
+        _, probe, error = self.measure(self.Board(self, {}, takes_ping=False))
+        self.assertEqual(smoke.describe(error), "the starts board was not in Ping for the whole measured window")
+        self.assertEqual(probe.seen["modes"], [["show", self.WARM + self.WINDOW]])
+
+    def test_a_slow_host_in_ping_fails_with_the_mode_it_was_read_in(self):
+        _, probe, error = self.prove(self.stream(300))
+        self.assertEqual(smoke.describe(error), "the starts host's verified receipts averaged under the required rate")
+        self.assertEqual(probe.seen["modes"], [["ping", self.WARM + self.WINDOW]])
 
     def test_ready_times_come_from_the_window_only(self):
         # A slow second in the warm-up does not show; two slow seconds of five in the window set p90.

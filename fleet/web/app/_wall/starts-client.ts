@@ -155,6 +155,8 @@ export class StartsClient {
   private askedTimer: ReturnType<typeof setTimeout> | null = null;
   /** What of `asked` the viewer pressed: the rest is the board's as it was then. */
   private pressed: { mode?: StartsSubMode; sceneId?: number } = {};
+  /** What this viewer last asked a host for, by itself: a board can also show what others chose. */
+  private own: { mode?: StartsSubMode; sceneId?: number; ram?: boolean } = {};
   private adoptTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
@@ -393,15 +395,18 @@ export class StartsClient {
   }
 
   sendMode(mode: StartsSubMode): void {
+    this.own.mode = mode;
     this.sendJson({ type: "mode", mode });
   }
 
   sendScene(sceneId: number): void {
+    this.own.sceneId = sceneId;
     this.sendJson({ type: "scene", scene_id: sceneId });
   }
 
   /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
   choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
+    Object.assign(this.own, pick);
     const now = chosenBoard(this.state);
     const mode = pick.mode ?? now.mode;
     const sceneId = pick.sceneId ?? now.sceneId;
@@ -422,6 +427,7 @@ export class StartsClient {
   }
 
   sendRamDisk(enabled: boolean): void {
+    this.own.ram = enabled;
     this.sendJson({ type: "ram_disk", enabled });
   }
 
@@ -847,6 +853,21 @@ export class StartsClient {
   }
 
   /**
+   * What a move takes to the new host. With nobody else watching there, all the page showed. A board
+   * others watch keeps what they chose, except where this viewer pressed what the page showed: a
+   * page that had only shown the default would switch theirs back to it (#3186).
+   */
+  private toCarry(prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>) {
+    if ((first.flags & STREAM_FLAG_RESET) !== 0) return prev;
+    return {
+      ...prev,
+      mode: this.own.mode === prev.mode ? prev.mode : first.mode,
+      sceneId: this.own.sceneId === prev.sceneId ? prev.sceneId : first.sceneId,
+      ram: this.own.ram === prev.ram ? prev.ram : (first.flags & STREAM_FLAG_RAM_DISK) !== 0,
+    };
+  }
+
+  /**
    * What the viewer chose is the page's, not the host's: tell the serving socket's host where its
    * first keyframe differs, and hold the board until it answers in that mode and scene.
    */
@@ -907,7 +928,7 @@ export class StartsClient {
     // board. The update after the keyframe is in carries these.
     this.state.beatScenes = conn.beatScenes ?? BEAT_SCENES_UNSAID;
     this.askForBeat();
-    this.carryChoices(conn, prev, first);
+    this.carryChoices(conn, this.toCarry(prev, first), first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);
     this.emitHud();

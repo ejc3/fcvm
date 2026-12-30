@@ -36,6 +36,7 @@ import functools
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -1386,6 +1387,9 @@ def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, sec
     summaries after `warm` of them. The receipts are counted from the tick records themselves, each in
     the second its pong came back (as the server buckets them), and the summaries must say what was
     counted. The mean must reach `least` a second and every start in the window must be verified.
+    The whole window must be in Ping. A viewer who takes the board out of it has the count start over,
+    once: the probe asks for Ping again, and puts back what they chose. `probe.seen` has the mode of
+    every second read, as runs, so a board in another mode is not taken for a slow host (#3186).
     Time is the stream's seconds, so a slow runner reads the same stream the same way."""
     board = {}
     try:
@@ -1400,13 +1404,18 @@ def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, sec
                 connection.send({"type": "scene", "scene_id": scene})
 
 
+def mode_runs(modes):
+    """The mode of each second as [mode, seconds] runs, in order."""
+    return [[mode, len(list(run))] for mode, run in itertools.groupby(modes)]
+
+
 def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, board):
     """`prove_starts_rate`'s reading of the socket; `board` takes the mode and scene it found, the
     latest frame's mode, and whether any frame since showed the Ping it asked for."""
     probe.step = "starts keyframe"
     saw_keyframe = saw_sync = False
     counted, unverified, ready = {}, {}, {}
-    summaries = []
+    summaries, modes, second_mode, retaken = [], [], "ping", False
     while time.monotonic() < deadline:
         opcode, payload = connection.message(deadline)
         if opcode == 1:
@@ -1426,7 +1435,18 @@ def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, boar
             raise InvalidViewerPayload("the starts stream sent a frame that names no mode")
         if "found" in board:
             board["latest"] = STARTS_MODES[payload[6]]
-            board["pinged"] = board["pinged"] or board["latest"] == "ping"
+            if board["latest"] != "ping":
+                second_mode = board["latest"]
+                if board["pinged"]:
+                    if retaken:
+                        probe.seen = {"modes": mode_runs(modes + [second_mode])}
+                        raise AssertionError("another viewer took the starts board out of Ping again, so its rate was not read")
+                    retaken = True
+                    board.update(found=(board["latest"], board["found"][1]), pinged=False)
+                    summaries.clear()
+                    connection.send({"type": "mode", "mode": "ping"})
+            else:
+                board["pinged"] = True
         if frame_type == 1:  # FRAME_KEYFRAME
             if len(payload) < 32:
                 raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
@@ -1440,6 +1460,8 @@ def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, boar
                 connection.send({"type": "mode", "mode": "ping"})
                 connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
                 probe.step = "starts rate"
+            else:
+                board["found"] = (board["found"][0], scene)
         elif frame_type == 0:  # FRAME_TICK
             if len(payload) < 26:
                 raise InvalidViewerPayload("the starts stream sent a truncated tick")
@@ -1462,6 +1484,8 @@ def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, boar
                 raise InvalidViewerPayload("the starts stream sent an invalid second summary")
             second, verified, failed = struct.unpack_from("<QII", payload, 24)
             summaries.append((second, verified, failed))
+            modes.append(second_mode)
+            second_mode = "ping"
             if len(summaries) < warm + seconds:
                 continue
             if not (saw_keyframe and saw_sync):
@@ -1469,7 +1493,10 @@ def _measure_starts_rate(connection, deadline, probe, warm, seconds, least, boar
             window = summaries[warm:]
             per_second = [counted.get(sec, 0) for sec, _, _ in window]
             mean = sum(per_second) / seconds
-            probe.seen = {"meanPerS": round(mean, 1), "lowestPerS": min(per_second), "secondsMeasured": seconds}
+            probe.seen = {"meanPerS": round(mean, 1), "lowestPerS": min(per_second), "secondsMeasured": seconds,
+                          "modes": mode_runs(modes)}
+            if any(mode != "ping" for mode in modes[-seconds:]):
+                raise AssertionError("the starts board was not in Ping for the whole measured window")
             if any(sec != window[0][0] + i for i, (sec, _, _) in enumerate(window)):
                 raise AssertionError("the starts stream skipped a second in the measured window")
             if any(failed or unverified.get(sec) for sec, _, failed in window):
