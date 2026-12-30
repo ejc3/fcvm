@@ -390,7 +390,8 @@ class Guest(unittest.TestCase):
                 return open(d / str(path).lstrip("/").replace("dev/shm/", ""), *args, **kwargs)
 
             out = io.StringIO()
-            with mock.patch("os.listdir", return_value=["7"]), mock.patch("os.sysconf", return_value=4096), contextlib.redirect_stdout(out):
+            with mock.patch("os.listdir", return_value=["7"]), mock.patch("os.getpid", return_value=8), mock.patch("os.sysconf", return_value=4096), \
+                    contextlib.redirect_stdout(out):
                 runpy.run_path(str(BENCH / "browser-memory/guest.py"), init_globals={"open": redirected}, run_name="__main__")
         head = json.loads(zlib.decompress(base64.b64decode(out.getvalue())).split(b"\n", 1)[0])
         self.assertEqual(head["procs"][0]["maps"], [["---p", "", 4096, [[42, 1]]]])
