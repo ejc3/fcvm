@@ -93,6 +93,8 @@ fn fail(error: anyhow::Error) -> ! {
     }
     let said = format!("Error: {error:#}");
     let shown = without_queries(&said, &arguments);
+    // `fcvm serve` answers a failed create with this.
+    fcvm::ready_notice::send_failure(&shown);
     if tracing::dispatcher::has_been_set() {
         error!("{shown}");
     } else {

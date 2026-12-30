@@ -15,6 +15,7 @@
 
 use crate::cli::ServeArgs;
 use crate::commands::exec::{run_exec_in_vm_captured, ExecOutput};
+use crate::ready_notice::Notice;
 use crate::state::{HealthStatus, StateManager, VmState};
 use anyhow::{Context, Result};
 use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
@@ -726,33 +727,50 @@ async fn create_sandbox(
         }
     };
 
-    // A child that goes without a notice has exited, or is about to: its status says more.
-    let ready = async {
-        match notice.received().await {
-            Ok(Some(vm)) => vm,
-            Ok(None) => std::future::pending().await,
-            Err(e) => {
-                warn!(name = %name, error = %format!("{e:#}"), "waiting for the sandbox");
-                std::future::pending().await
-            }
-        }
-    };
-    // If this future is dropped (the client went away), the child guard drops with it and
-    // the child gets SIGTERM. `biased`: a child that reported and then exited has reported.
-    let vm = tokio::select! {
+    // A child that goes without a state has exited, or is about to: its status says more, and
+    // the failure it sent says why. If this future is dropped (the client went away), the
+    // child guard drops with it and the child gets SIGTERM. `biased`: a child that reported
+    // and then exited has reported.
+    let mut heard = std::pin::pin!(notice.received());
+    let (mut said, status) = tokio::select! {
         biased;
-        vm = ready => Some(vm),
+        said = &mut heard => (Some(said), None),
         status = child.wait() => {
-            let detail = match status {
-                Ok(status) => format!("fcvm podman run exited before the sandbox was ready: {}", status),
-                Err(e) => format!("waiting for fcvm podman run: {}", e),
-            };
-            error!(name = %name, "{}", detail);
-            return gateway_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create sandbox: {}", detail));
+            // The child has exited, so what it wrote is all there.
+            let said = tokio::time::timeout(std::time::Duration::from_secs(1), heard).await;
+            (said.ok(), Some(status))
         }
-        _ = tokio::time::sleep_until(deadline) => None,
+        _ = tokio::time::sleep_until(deadline) => (None, None),
+    };
+    if let Some(Err(e)) = &said {
+        warn!(name = %name, error = %format!("{e:#}"), "waiting for the sandbox");
+    }
+    let (vm, failure) = match said.take() {
+        Some(Ok(Some(Notice::State(vm)))) => (Some(*vm), None),
+        Some(Ok(Some(Notice::Failed(failure)))) => (None, Some(failure)),
+        _ => (None, None),
     };
     let Some(vm) = vm else {
+        let status = match status {
+            Some(status) => Some(status),
+            None => tokio::time::timeout_at(deadline, child.wait()).await.ok(),
+        };
+        if let Some(status) = status {
+            let mut detail = match status {
+                Ok(status) => {
+                    format!("fcvm podman run exited before the sandbox was ready: {status}")
+                }
+                Err(e) => format!("waiting for fcvm podman run: {e}"),
+            };
+            if let Some(failure) = failure {
+                detail = format!("{detail}: {failure}");
+            }
+            error!(name = %name, "{}", detail);
+            return gateway_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create sandbox: {detail}"),
+            );
+        }
         warn!(name = %name, "Sandbox did not become healthy within {:?}", state.create_timeout);
         let _ = child.stop().await;
         return gateway_error(
@@ -2077,6 +2095,43 @@ mod tests {
         vm.exit_code = Some(3);
         let refused = accept_notice(&vm, &mut gone).unwrap_err();
         assert!(refused.contains("exit code Some(3)"), "{refused}");
+    }
+
+    /// A run that fails answers the create with the line it sent, after its exit status.
+    #[tokio::test]
+    async fn a_failed_create_says_why_the_run_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fcvm_bin = dir.path().join("fcvm");
+        let script = "#!/bin/sh\necho 'a line of the log' >/dev/null\n\
+                      printf '%s' '{\"failed\":\"Error: the registry refused\"}' >&0\nexit 1\n";
+        std::fs::write(&fcvm_bin, script).unwrap();
+        std::fs::set_permissions(&fcvm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin,
+            no_snapshot: true,
+            // A hang guard: the script exits at once.
+            create_timeout: Duration::from_secs(120),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: crate::cli::PullSide::Guest,
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
+            write_sets: None,
+        });
+        let request = serde_json::from_str(r#"{"image": "python:3.12-slim"}"#).unwrap();
+        let response = create_sandbox(State(state), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"],
+            "Failed to create sandbox: fcvm podman run exited before the sandbox was ready: \
+             exit status: 1: Error: the registry refused"
+        );
     }
 
     /// A podman that hangs ends the create at its deadline: no sandbox is started after it, and
