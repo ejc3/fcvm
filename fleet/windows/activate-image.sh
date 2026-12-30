@@ -44,7 +44,7 @@ cleanup() {
 trap 'cleanup; rm -rf "$RUN"' EXIT
 
 boot() { # STAGE
-  local stage=$1 t0=$SECONDS vm state holder dir live report pasta root=()
+  local stage=$1 t0=$SECONDS t1 vm state holder dir live report pasta root=()
   # fcvm stays in the caller's cgroup, so stopping the caller's unit stops the VM too.
   FCVM_CGROUP_PARENT=none "$FCVM" vm run --name "windows-image-$stage-$$" --firmware "$FIRMWARE" --disk "$DISK" \
     --cpu "$CPUS" --mem "$MEM_MIB" --guest windows > "$RUN/$stage.log" 2>&1 &
@@ -79,6 +79,14 @@ boot() { # STAGE
     sleep 1
   done
   wait "$vm" || fail "fcvm exited with status $?"
+  # The collector writes the report once the guest has sent all of it, which can be after the VM is
+  # gone; one that never got a report waits for ever.
+  t1=$SECONDS
+  while kill -0 "$report" 2>/dev/null; do
+    [ $((SECONDS - t1)) -lt "${WINDOWS_REPORT_DEADLINE_SECS:-30}" ] || fail "the guest powered off and sent no report"
+    sleep 0.1
+  done
+  wait "$report" || fail "the report's collector exited with status $?"
   python3 "$HERE/image_tool.py" setuplog "$RUN/$stage.report" "$SETUP_LOG" || fail "no report from the guest"
   cleanup
   mv -f "$RUN/$stage.raw" "$DISK"

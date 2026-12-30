@@ -147,6 +147,53 @@ class Activation(unittest.TestCase):
             sender.join()
 
 
+class ActivateScript(unittest.TestCase):
+    """activate-image.sh with stand-ins for fcvm, pasta and the namespace: each VM exits 0.3 s after
+    its start, and its report is written `late` seconds after the start, or never."""
+    STUBS = {
+        "fcvm": """if [ "$1" = ls ]; then cat "$T/state"; exit; fi
+mkdir -p "$T/vm.$$"; echo "disk of $4" > "$T/vm.$$/rootfs.raw"
+echo "[{\\"pid\\": $$, \\"holder_pid\\": 1, \\"config\\": {\\"vm_disk_dir\\": \\"$T/vm.$$\\"}}]" > "$T/state"
+until [ -n "$(find "$T" -name '*.raw' -links 2)" ]; do sleep 0.05; done
+sleep 0.3; rm -rf "$T/vm.$$" """,
+        "pasta": "exec sleep 60",
+        "nsenter": """while [ "$1" != -- ]; do shift; done; shift
+[ "$1" != ip ] || exit 0
+[ "$LATE" != never ] || exec sleep 60
+sleep "$LATE"; for out; do :; done; stage=$(basename "$out" .report); [ $stage = check ] && state=$CHECK || state=Licensed
+printf '===FCVM-SETUP-LOG===\\n===FCVM-STAGE %s===\\nLicense Status: %s\\n===FCVM-SETUP-END===\\n' "$stage" "$state" > "$out" """,
+    }
+
+    def run_script(self, late, check="Licensed"):
+        with tempfile.TemporaryDirectory() as root:
+            for name, body in self.STUBS.items():
+                path = pathlib.Path(root, name)
+                path.write_text("#!/bin/bash\n" + body + "\n")
+                path.chmod(0o755)
+            for name in ("disk.img", "fw", "state"):
+                pathlib.Path(root, name).write_text("")
+            ran = subprocess.run(["bash", os.path.join(HERE, "activate-image.sh"), f"{root}/disk.img", f"{root}/fw", f"{root}/setup.log"],
+                                 env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FCVM": f"{root}/fcvm", "T": root,
+                                      "LATE": late, "CHECK": check, "WINDOWS_REPORT_DEADLINE_SECS": "3"},
+                                 capture_output=True, text=True, timeout=60)
+            return ran, pathlib.Path(root, "disk.img").read_text()
+
+    def test_a_report_written_after_the_vm_is_gone_is_waited_for(self):
+        ran, disk = self.run_script("1.5")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertRegex(disk, r"^disk of windows-image-check-")
+
+    def test_a_guest_that_sends_no_report_fails_the_build(self):
+        ran, _ = self.run_script("never")
+        self.assertEqual(ran.returncode, 1)
+        self.assertIn("activate: the guest powered off and sent no report", ran.stderr)
+
+    def test_an_activation_that_does_not_last_fails_the_build(self):
+        ran, _ = self.run_script("0", check="Initial grace period")
+        self.assertEqual(ran.returncode, 1)
+        self.assertIn("the activation did not last to the next boot", ran.stderr)
+
+
 class Build(unittest.TestCase):
     def test_the_image_id_covers_every_file_the_image_is_built_from(self):
         listed = re.search(r'cd "\$HERE" && sha256sum ([^;]+);', read(HERE, "build-image.sh")).group(1).split()
