@@ -108,12 +108,7 @@ impl WriteSetRecordings {
 
 /// The write set of the installed generation of `name`.
 fn write_set_of(name: &str) -> Result<crate::storage::write_set::Target> {
-    let dir = crate::paths::snapshot_dir().join(name);
-    let path = dir.join("config.json");
-    let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let config: crate::storage::SnapshotConfig =
-        serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
-    crate::storage::write_set::Target::at_restore(&dir, &config.memory_path, &path)
+    crate::storage::write_set::Target::installed(&crate::paths::snapshot_dir().join(name))
 }
 
 /// The restore that records `snapshot`'s write set and stops.

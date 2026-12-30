@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -76,6 +77,9 @@ class Bridge : public FrameSource, public RdpSink {
   // Sends the action's steps; the HTTP status, with the reply.
   int play(const Action& a, std::string* reply);
   Thumb current_thumb();
+  Thumb thumb_locked();  // under smu_
+  // Waits until ok holds for the surface, looking again at every frame; false after ms.
+  bool wait_surface(int ms, const std::function<bool()>& ok_locked);
   // under hmu_: a desktop the detector just found
   void desktop_found_locked();
   // Encodes the I420 picture for every quality a stream wants; false when nobody wants one.
@@ -86,6 +90,7 @@ class Bridge : public FrameSource, public RdpSink {
   const std::string boot_id_;
   // the surface, under smu_
   std::mutex smu_;
+  std::condition_variable scv_;  // a new frame
   std::vector<uint8_t> surf_;
   int surf_w_ = 0, surf_h_ = 0;
   uint64_t surf_seq_ = 0;

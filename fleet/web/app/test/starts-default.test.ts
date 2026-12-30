@@ -257,12 +257,15 @@ describe("StartsClient, a move to a host whose board somebody chose", () => {
 describe("StartsClient, whose choice a move takes along", () => {
   /** A page on the first of these hosts; stopping a host moves it to the next. Another viewer watches the last. */
   async function row(...line: MockStartsHost[]) {
+    return rowWith({}, ...line);
+  }
+  async function rowWith(timings: ConstructorParameters<typeof StartsClient>[4], ...line: MockStartsHost[]) {
     hosts.push(...line.slice(1));
     const urls: string[] = [];
     for (const host of line) urls.push(await host.start());
     const other = new WebSocket(urls.at(-1)!);
     await new Promise((resolve) => other.once("message", resolve));
-    const client = new StartsClient(null, null);
+    const client = new StartsClient(null, null, undefined, null, timings);
     clients.push(client);
     client.setHosts(urls.map((url, i) => ({ host: `h${i}`, urls: [url] })));
     client.start();
@@ -314,6 +317,39 @@ describe("StartsClient, whose choice a move takes along", () => {
     await first.stop();
     await until(client, "the pressed mode", () => client.state.mode === "remember");
     expect(client.state.asked).toBeNull();
+    other.close();
+  });
+
+  // A hold that outlives the socket it waited on would last to the adoption deadline, here out of reach.
+  const unanswered = { adoptDeadlineMs: 600_000 };
+  const held = (client: StartsClient) =>
+    until(client, "the board is held for the second host's answer", () => client.state.holdIdentity?.mode === "remember");
+
+  it("shows the next host's board at once when it moves again before the last one answered", async () => {
+    const [first, deaf, shared] = [new MockStartsHost(200), new MockStartsHost(200, { ignoreChoices: true }), new MockStartsHost(200)];
+    const { client, other } = await rowWith(unanswered, first, deaf, shared);
+    shared.choose({ type: "mode", mode: "ping" });
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    first.choose({ type: "mode", mode: "remember" });
+    await until(client, "the mode somebody else chose", () => client.state.mode === "remember");
+    await first.stop();
+    await held(client);
+    await deaf.stop();
+    await until(client, "the third host's board", () => client.servingHost() === "h2" && client.state.appliedBoardMode === "ping");
+    expect(chosen(shared)).toEqual([]);
+    other.close();
+  });
+
+  it("shows the host's board at once when its socket drops before it answered", async () => {
+    const [first, deaf] = [new MockStartsHost(200), new MockStartsHost(200, { ignoreChoices: true, resetWhenAlone: false })];
+    const { client, other } = await rowWith(unanswered, first, deaf);
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    client.sendMode("remember");
+    await until(client, "the viewer's mode", () => client.state.mode === "remember");
+    await first.stop();
+    await held(client);
+    await blip(deaf, client);
+    await until(client, "the host's board", () => client.servingHost() === "h1" && client.state.appliedBoardMode === "show");
     other.close();
   });
 });
