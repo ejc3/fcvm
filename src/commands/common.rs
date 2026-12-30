@@ -2407,8 +2407,8 @@ fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
 
 /// Wait until the arriving disk at `path` has all its pieces. A VMM holds a drive's request
 /// back for a piece that has not come, but a virtio-pmem device is a mapping of the file:
-/// the guest would read zeros.
-fn wait_for_a_mapped_disk(path: &Path) -> Result<()> {
+/// the guest would read zeros. `cancel` ends the wait with an error.
+fn wait_for_a_mapped_disk(path: &Path, cancel: &tokio_util::sync::CancellationToken) -> Result<()> {
     use crate::storage::arrival::Pieces;
     let Some(pieces) = Pieces::of(path)? else {
         return Ok(());
@@ -2417,7 +2417,7 @@ fn wait_for_a_mapped_disk(path: &Path) -> Result<()> {
         .with_context(|| format!("reading the length of {}", path.display()))?
         .len();
     info!(disk = %path.display(), "waiting for the whole image disk, which the guest maps");
-    pieces.wait_for(std::iter::once((0, len)))
+    pieces.wait_for_unless(std::iter::once((0, len)), || cancel.is_cancelled())
 }
 
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
@@ -5474,7 +5474,10 @@ pub async fn restore_from_snapshot(
         .clone()
         .filter(|_| vm_state.config.image_disk_pmem)
     {
-        tokio::task::spawn_blocking(move || wait_for_a_mapped_disk(&image))
+        // A shutdown of this process cancels the gate, so it ends the wait.
+        let stop = LifecycleReadyGate::new();
+        let cancel = stop.cancellation_token();
+        tokio::task::spawn_blocking(move || wait_for_a_mapped_disk(&image, &cancel))
             .await
             .context("waiting for the image disk")??;
     }
@@ -18099,13 +18102,14 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("image");
         std::fs::write(&disk, vec![0u8; 8192]).unwrap();
-        wait_for_a_mapped_disk(&disk).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        wait_for_a_mapped_disk(&disk, &cancel).unwrap();
         let words = |state: u32| [4096u32, state, state].map(u32::to_ne_bytes).concat();
         std::fs::write(table_of(&disk), words(0)).unwrap();
         let (done, waited) = std::sync::mpsc::channel();
         let waiter = {
             let disk = disk.clone();
-            std::thread::spawn(move || done.send(wait_for_a_mapped_disk(&disk)).unwrap())
+            std::thread::spawn(move || done.send(wait_for_a_mapped_disk(&disk, &cancel)).unwrap())
         };
         // The waiter has asked for both pieces once neither is 0 any more.
         let asked = std::time::Instant::now();
@@ -18125,6 +18129,20 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             .expect("it still waits for pieces that are there")
             .unwrap();
         waiter.join().unwrap();
+    }
+
+    /// A shutdown ends the wait for a disk whose pieces do not come.
+    #[test]
+    fn a_shutdown_ends_the_wait_for_a_mapped_image_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("image");
+        std::fs::write(&disk, vec![0u8; 8192]).unwrap();
+        let words = [4096u32, 0, 0].map(u32::to_ne_bytes).concat();
+        std::fs::write(crate::storage::arrival::table_of(&disk), words).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let error = wait_for_a_mapped_disk(&disk, &cancel).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error:#}");
     }
 
     /// Whoever fills the disk goes on writing to the file it has open, so the clone gets that

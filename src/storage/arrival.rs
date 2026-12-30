@@ -233,6 +233,15 @@ impl Pieces {
     /// Ask for the pieces that hold the bytes of `runs`, an offset and a length each, and wait
     /// until all of them are present. Nobody writes a present piece again, so the caller may.
     pub fn wait_for(&self, runs: impl Iterator<Item = (u64, u64)>) -> Result<()> {
+        self.wait_for_unless(runs, || false)
+    }
+
+    /// [`Pieces::wait_for`], given up with an error once `stopped` says so.
+    pub fn wait_for_unless(
+        &self,
+        runs: impl Iterator<Item = (u64, u64)>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<()> {
         let size = u64::from(self.word(0).load(Acquire));
         let mut pieces: Vec<u64> = runs
             .flat_map(|(at, len)| at / size..(at + len).div_ceil(size))
@@ -252,6 +261,11 @@ impl Pieces {
         }
         let mut last = Instant::now();
         loop {
+            ensure!(
+                !stopped(),
+                "interrupted while waiting for {} pieces of the disk",
+                pieces.len()
+            );
             let before = pieces.len();
             if let Some(piece) = pieces.iter().find(|it| state(**it).load(Acquire) == FAILED) {
                 bail!("piece {piece} of the disk did not arrive");
