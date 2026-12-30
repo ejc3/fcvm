@@ -60,9 +60,10 @@ def page_at(fc, image, off):
 
 
 def own_pages(fc, image):
-    """{offset in memory.bin: changed 64-byte lines} for every page of the mapping that is the clone's own."""
+    """{offset in memory.bin: changed 64-byte lines} for every page of the mapping that is the clone's own (in memory or in
+    swap), and how many of the mapping's pages are present and how many swapped."""
     regions = regions_of(fc, image)
-    own, present = {}, 0
+    own, present, swapped = {}, 0, 0
     with open(f"/proc/{fc}/pagemap", "rb", 0) as pm, open(f"/proc/{fc}/mem", "rb", 0) as mem, open(image, "rb", 0) as img:
         lists = []
         for a, b, off in regions:
@@ -72,14 +73,15 @@ def own_pages(fc, image):
                 sys.exit("BLOCKED: short read of pagemap")
             for i, w in enumerate(words):
                 if w >> 62:
-                    present += 1
+                    present += w >> 63
+                    swapped += w >> 62 & 1
                     if not w >> 61 & 1:
                         lists.append((a + i * PAGE, off + i * PAGE))
         for at, off in lists:
             now, was = os.pread(mem.fileno(), PAGE, at), os.pread(img.fileno(), PAGE, off)
             changed = 0 if now == was else sum(now[i:i + LINE] != was[i:i + LINE] for i in range(0, PAGE, LINE))
             own[off] = [changed, not now.strip(b"\0"), not was.strip(b"\0")]
-    return own, present
+    return own, present, swapped
 
 
 def name_of(proc, perm, path):
@@ -115,12 +117,15 @@ def owners(guest):
     return head, base, table
 
 
+NO_FLAGS = "no flags: free, or kernel memory"
+
+
 def kernel_name(f):
     for bit, name in (("BUDDY", "free again"), ("SLAB", "kernel: slab"), ("PGTABLE", "kernel: page tables")):
         if f & KPF[bit]:
             return name
     if not f:
-        return "free again"  # on a CPU's own free list, which has no flag
+        return NO_FLAGS  # a free page on a CPU's own list has none, and so do many of the kernel's own allocations
     if f & KPF["LRU"] or f & KPF["MMAP"]:
         return "kernel: file cache" if not f & KPF["SWAPBACKED"] else "kernel: tmpfs or shared memory, mapped by nobody"
     if f & KPF["RESERVED"]:
@@ -202,7 +207,7 @@ def main():
             subprocess.run(a.render, shell=True, check=True, env={**os.environ, "CDP": f"{ip}:{a.port}", "PID": str(state["pid"])}, stdout=open(f"{a.out}/render.log", "w"))
         time.sleep(a.hold)
         fc = firecracker_of(state["pid"])
-        own, present = own_pages(fc, image)
+        own, present, swapped = own_pages(fc, image)
         if writers:
             writers.stop()
         r = subprocess.run([a.fcvm, "exec", "--pid", str(state["pid"]), "--vm", "--", "/usr/bin/python3", "-c", open(f"{HERE}/guest.py").read()],
@@ -242,12 +247,12 @@ def main():
         r[0] += 1
         r[1 if changed == 0 else 2 if changed <= 4 else 3 if changed <= 32 else 4] += 1
         r[5] += zero_was
-    out = {"tag": a.tag, "present_pages": present, "own_pages": len(own), "outside_ram": lost,
+    out = {"tag": a.tag, "present_pages": present, "swapped_pages": swapped, "own_pages": len(own), "outside_ram": lost,
            "rows": [{"who": k[0], "what": k[1], "pages": v[0], "unchanged": v[1], "lines_1_4": v[2], "lines_5_32": v[3], "lines_33_64": v[4],
                      "zero_in_snapshot": v[5]} for k, v in sorted(rows.items(), key=lambda x: -x[1][0])]}
     json.dump(out, open(f"{a.out}/pages.json", "w"), indent=1)
     mib = lambda n: n * PAGE / 2**20
-    print(f"own {mib(len(own)):.1f} MiB of {mib(present):.1f} present; outside the guest's RAM list {lost} pages")
+    print(f"own {mib(len(own)):.1f} MiB ; mapping: {mib(present):.1f} present, {mib(swapped):.1f} swapped; outside the guest's RAM list {lost} pages")
     print(f"{'MiB':>7} {'same':>6} {'1-4':>6} {'5-32':>6} {'33-64':>6} {'was 0':>6}  who / what   (64-byte lines changed per page)")
     for r in out["rows"][:40]:
         print(f"{mib(r['pages']):7.1f} {mib(r['unchanged']):6.1f} {mib(r['lines_1_4']):6.1f} {mib(r['lines_5_32']):6.1f} {mib(r['lines_33_64']):6.1f} {mib(r['zero_in_snapshot']):6.1f}  {r['who']} / {r['what']}")
@@ -261,7 +266,7 @@ def main():
                 print(f"{mib(n):7.1f}  {k}")
         show("by the process that first wrote the page ('-' is user code)", lambda page, code, who: who, 30)
         show("by the kernel's function", lambda page, code, who: code, 20)
-        show("pages that are free again, by process", lambda page, code, who: who if "free again" in page else "(still in use)", 20)
+        show("pages that are free again, by process", lambda page, code, who: who if "free again" in page else f"({NO_FLAGS})" if NO_FLAGS in page else "(still in use)", 20)
 
 
 if __name__ == "__main__":
