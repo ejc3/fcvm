@@ -629,6 +629,172 @@ mod tests {
         );
     }
 
+    /// Whether `rtnl`'s namespace has `address`'s route in its local table.
+    fn local_route6(rtnl: &mut crate::network::rtnl::Rtnl, address: Ipv6Addr) -> bool {
+        use crate::network::rtnl::RTM_GETROUTE;
+        const LOCAL_TABLE: u8 = 255;
+        let mut header = [0u8; 12];
+        header[0] = libc::AF_INET6 as u8;
+        let routes = rtnl.dump(RTM_GETROUTE, &header).expect("listing routes");
+        routes.iter().any(|route| {
+            route.payload[1] == 128
+                && route.payload[4] == LOCAL_TABLE
+                && route
+                    .attrs(12)
+                    .iter()
+                    .any(|(kind, value)| *kind == libc::RTA_DST && *value == address.octets())
+        })
+    }
+
+    /// Wait until the local table has the route of each of `addresses`. The kernel adds that
+    /// route from a work queue after the address is added, also with no duplicate detection,
+    /// so a fingerprint taken at once can lack it (#3149).
+    fn wait_for_local_routes6(addresses: &[Ipv6Addr]) {
+        use crate::network::rtnl::Rtnl;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // SAFETY: socket takes no pointers.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: socket returned a new descriptor nothing else owns.
+        let events = unsafe { OwnedFd::from_raw_fd(fd) };
+        let set = |level, name, value: *const libc::c_void, length: usize| {
+            // SAFETY: the option value outlives the call and is `length` bytes long.
+            let done = unsafe {
+                libc::setsockopt(
+                    events.as_raw_fd(),
+                    level,
+                    name,
+                    value,
+                    length as libc::socklen_t,
+                )
+            };
+            assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        };
+        // Bound before it joins the group: the kernel sends no multicast to a netlink socket
+        // that has no port. Subscribed before the first look, so a route added after that
+        // look is not missed.
+        // SAFETY: an all-zero sockaddr_nl is valid; port 0 lets the kernel pick one.
+        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        // SAFETY: the address outlives the call and its length is the one given.
+        let bound = unsafe {
+            libc::bind(
+                events.as_raw_fd(),
+                (&local as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of_val(&local) as libc::socklen_t,
+            )
+        };
+        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+        let group = libc::RTNLGRP_IPV6_ROUTE;
+        set(
+            libc::SOL_NETLINK,
+            libc::NETLINK_ADD_MEMBERSHIP,
+            (&group as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&group),
+        );
+        // A hang guard, shorter than the test runner's so that it names what was missing.
+        let guard = libc::timeval {
+            tv_sec: 90,
+            tv_usec: 0,
+        };
+        set(
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&guard as *const libc::timeval).cast(),
+            std::mem::size_of_val(&guard),
+        );
+
+        let mut rtnl = Rtnl::open().expect("opening a netlink socket");
+        loop {
+            let missing = addresses
+                .iter()
+                .find(|address| !local_route6(&mut rtnl, **address));
+            let Some(missing) = missing else { return };
+            let mut event = [0u8; 4096];
+            // SAFETY: the buffer is writable for its whole length.
+            let got = unsafe {
+                libc::recv(
+                    events.as_raw_fd(),
+                    event.as_mut_ptr().cast(),
+                    event.len(),
+                    0,
+                )
+            };
+            let error = std::io::Error::last_os_error();
+            assert!(
+                got >= 0 || error.kind() == std::io::ErrorKind::Interrupted,
+                "no local route for {missing}: {error}"
+            );
+        }
+    }
+
+    const LOCAL_ROUTE_HELPER_ENV: &str = "FCVM_LOCAL_ROUTE_HELPER";
+
+    /// Addresses added one after another, each looked for once its wait returns: its local
+    /// route is there every time. With no wait it is missing for some of them (4 and 13 of
+    /// 200 in two runs on one host).
+    #[test]
+    fn an_added_addresss_local_route_is_waited_for() {
+        let exe = std::env::current_exe().expect("this test binary");
+        let mut command = std::process::Command::new("unshare");
+        command
+            .args(["--user", "--map-root-user", "--net"])
+            .arg(exe)
+            .args([
+                "--exact",
+                "network::packet6::tests::local_route_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LOCAL_ROUTE_HELPER_ENV, "1");
+        crate::test_child::die_with_the_spawning_thread(&mut command);
+        let output = command.output().expect("running unshare");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by an_added_addresss_local_route_is_waited_for, in namespaces of its own"]
+    fn local_route_helper() {
+        use crate::network::rtnl::{link_index, LinkChange, Rtnl};
+        if std::env::var_os(LOCAL_ROUTE_HELPER_ENV).is_none() {
+            return;
+        }
+        let mut rtnl = Rtnl::open().expect("opening a netlink socket");
+        rtnl.add_bridge("br0", None).expect("creating a bridge");
+        let index = link_index("br0").expect("finding br0");
+        rtnl.set_link(
+            index,
+            &LinkChange {
+                up: true,
+                ..Default::default()
+            },
+        )
+        .expect("bringing br0 up");
+        for host in 1..=200u16 {
+            let address = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, host);
+            rtnl.add_address6(index, address, 128)
+                .expect("adding an address");
+            wait_for_local_routes6(&[address]);
+            assert!(
+                local_route6(&mut rtnl, address),
+                "no local route for {address}"
+            );
+        }
+    }
+
     /// Where `/proc/sys` is read-only, as in a rootless container, the TUN namespace is built
     /// and carries the guest's IPv4 and IPv6.
     ///
@@ -827,6 +993,9 @@ mod tests {
             queue: built.queue.unwrap(),
             bridge_mac: shape.bridge_mac,
         };
+
+        // Before the first fingerprint: the build does not wait for these routes.
+        wait_for_local_routes6(&[Ipv6Addr::LOCALHOST, addresses().bridge]);
 
         let forwarder = crate::network::tun_forward::Forwarder::new(ForwarderConfig::default());
         let counters = forwarder.counters();

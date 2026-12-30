@@ -53,7 +53,7 @@ async fn test_localhost_overlay_mode_with_user_runs_on_the_store() -> Result<()>
     let suffix = "localhost-overlay-user-store";
     let image_name = image_name_for_suffix(suffix);
     build_marker_image(&image_name, suffix).await?;
-    run_on_the_store(&image_name, "1000:1000", suffix).await
+    run_on_the_store(&image_name, "1000:1000", suffix, true).await
 }
 
 /// A podman store given as a file runs as the image it holds, on a host whose podman does not
@@ -77,11 +77,12 @@ async fn test_podman_store_file_runs_without_the_image_on_the_host() -> Result<(
         .await?;
     anyhow::ensure!(untagged.status.success(), "podman untag: {untagged:?}");
     let image = format!("podman-store:{}", store.display());
-    run_on_the_store(&image, "1000:1000", suffix).await
+    run_on_the_store(&image, "1000:1000", suffix, false).await
 }
 
 /// Run `image` in overlay mode as `user` and check that its files are in the store alone.
-async fn run_on_the_store(image: &str, user: &str, suffix: &str) -> Result<()> {
+/// With `from_pmem`, the image store has to be a DAX mount of a pmem device.
+async fn run_on_the_store(image: &str, user: &str, suffix: &str, from_pmem: bool) -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names(suffix);
     let args = [
         "podman",
@@ -100,6 +101,11 @@ async fn run_on_the_store(image: &str, user: &str, suffix: &str) -> Result<()> {
         common::poll_health_by_pid(fcvm_pid, 180)
             .await
             .context("VM failed to become healthy")?;
+        if from_pmem {
+            for path in ["/run/fcvm-image-store-raw", "/mnt/image-store"] {
+                ensure_dax_mount(fcvm_pid, path, "/dev/pmem0").await?;
+            }
+        }
         let in_store = common::exec_in_vm(
             fcvm_pid,
             &[&format!(
@@ -442,6 +448,135 @@ async fn build_marker_image(image_name: &str, suffix: &str) -> Result<()> {
     .await
 }
 
+/// The guest's mount at `path` is of `device` and has DAX on.
+async fn ensure_dax_mount(pid: u32, path: &str, device: &str) -> Result<()> {
+    let mounts = common::exec_in_vm(pid, &["cat /proc/mounts"]).await?;
+    let line = mounts
+        .lines()
+        .rev()
+        .find(|line| line.split_whitespace().nth(1) == Some(path))
+        .with_context(|| format!("{path} is not mounted:\n{mounts}"))?;
+    let options = line.split_whitespace().nth(3).unwrap_or_default();
+    anyhow::ensure!(
+        line.split_whitespace().next() == Some(device)
+            && options.split(',').any(|option| option == "dax=always"),
+        "{path} is not {device} mounted with dax=always: {line}"
+    );
+    Ok(())
+}
+
+/// A localhost image's store reaches the guest as a virtio-pmem device mounted with DAX,
+/// after the `--pmem` image, which keeps /dev/pmem0. A clone of the run's startup snapshot
+/// reads a file of the image from the same mount.
+#[tokio::test]
+async fn test_localhost_overlay_image_store_is_a_dax_mount_also_in_a_clone() -> Result<()> {
+    let suffix = "overlay-dax";
+    let image_name = image_name_for_suffix(suffix);
+    build_marker_image(&image_name, suffix).await?;
+    let (vm_name, clone, _, _) = common::unique_names(suffix);
+
+    // The --pmem image, on the store: fcvm refuses one on tmpfs or overlayfs.
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").context("creating a directory")?;
+    let extra = dir.path().join("extra.ext4");
+    std::fs::File::create(&extra)?.set_len(16 << 20)?;
+    fcvm::utils::ensure_sbin_on_path();
+    let made = tokio::process::Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096"])
+        .arg(&extra)
+        .output()
+        .await
+        .context("running mkfs.ext4")?;
+    anyhow::ensure!(made.status.success(), "mkfs.ext4 failed: {made:?}");
+    let spec = format!("{}:/mnt/extra:ro", extra.display());
+    // A key of this run's own, so the startup snapshot is one this run takes.
+    let unique = format!("OVERLAY_DAX_ID={vm_name}");
+
+    let (_child, pid, _log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--image-mode",
+            "overlay",
+            "--pmem",
+            &spec,
+            "--env",
+            &unique,
+            "--health-check",
+            "http://localhost/",
+            "--cmd",
+            "nginx -g 'daemon off;'",
+            &image_name,
+        ],
+        &[],
+    )
+    .await
+    .context("spawning fcvm podman run")?;
+
+    let states = fcvm::state::StateManager::new(fcvm::paths::state_dir());
+    let mut clone_pid = None;
+    let mut startup = None;
+    let mut store_copy = None;
+    let result = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        ensure_dax_mount(pid, "/mnt/extra", "/dev/pmem0").await?;
+        ensure_dax_mount(pid, "/mnt/image-store", "/dev/pmem1").await?;
+
+        // The state names the startup snapshot once the run has saved it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let name = loop {
+            let state = states.load_state_by_pid(pid).await?;
+            store_copy = state.config.pmem_devices.first().map(|d| d.path.clone());
+            if let Some(name) = state.config.snapshot_name {
+                if name.contains("-startup") && common::snapshot_exists(&name) {
+                    break name;
+                }
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the run is healthy and its state names no startup snapshot after 180s"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        startup = Some(name.clone());
+        common::kill_process(pid).await;
+
+        let (_clone_child, cloned) = common::spawn_fcvm_with_logs(
+            &["snapshot", "run", "--snapshot", &name, "--name", &clone],
+            &clone,
+        )
+        .await
+        .context("spawning a clone of the startup snapshot")?;
+        clone_pid = Some(cloned);
+        common::poll_health_by_pid(cloned, 180)
+            .await
+            .context("the clone did not turn healthy")?;
+        ensure_dax_mount(cloned, "/mnt/image-store", "/dev/pmem1").await?;
+        let marker = common::exec_in_container(cloned, &[&format!("cat /{STORE_MARKER}")])
+            .await
+            .context("running a command from the image store in the clone")?;
+        anyhow::ensure!(
+            marker.trim() == suffix,
+            "the clone read {:?} from the image's marker file",
+            marker.trim()
+        );
+        Ok(())
+    }
+    .await;
+    if let Some(cloned) = clone_pid {
+        common::kill_process(cloned).await;
+    }
+    common::kill_process(pid).await;
+    if let Some(name) = startup {
+        common::delete_snapshot(&name).await.ok();
+    }
+    if let Some(copy) = store_copy {
+        std::fs::remove_file(copy).ok();
+    }
+    result
+}
+
 /// A VM that runs a localhost image in overlay mode attaches the image's storage image, a
 /// file of the host's image cache, and its snapshot records that path and the SHA-256 of
 /// the file. Exported, the snapshot comes back on a host that has neither it nor the
@@ -503,6 +638,10 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
             disk.parent() == Some(fcvm::paths::image_cache_dir().as_path()) && disk.is_file(),
             "the snapshot's image disk {} is not a file of the image cache",
             disk.display()
+        );
+        anyhow::ensure!(
+            exported.metadata.image_disk_pmem,
+            "the snapshot's image disk is not a virtio-pmem device"
         );
         image_disk = Some(disk.clone());
         let disk_len = std::fs::metadata(&disk)?.len();
@@ -758,5 +897,247 @@ async fn test_export_pins_immutable_content_across_tag_rebuild() -> Result<()> {
         .output()
         .await;
     println!("✅ export pinned v1 content across tag rebuild (#598)");
+    Ok(())
+}
+
+/// podman on the host with `args`, which has to succeed. Its output.
+async fn host_podman(args: &[&str]) -> Result<String> {
+    let output = tokio::process::Command::new("podman")
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("running podman {args:?}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "podman {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The VM of `pid` runs its container from the image store the host built of image `id`:
+/// the store is a DAX mount, the guest's podman has no image of its own and nothing was
+/// pulled into it.
+async fn ensure_runs_from_the_store(pid: u32, id: &str) -> Result<()> {
+    ensure_dax_mount(pid, "/mnt/image-store", "/dev/pmem0").await?;
+    let images = common::exec_in_vm(pid, &["podman images --format '{{.ReadOnly}} {{.Id}}'"])
+        .await
+        .context("listing the guest's images")?;
+    anyhow::ensure!(
+        !images.trim().is_empty() && images.lines().all(|line| line.starts_with("true ")),
+        "the guest's podman has an image outside the store: {images:?}"
+    );
+    ensure_runs_image(pid, id).await
+}
+
+/// The container of the VM of `pid` runs image `id`.
+async fn ensure_runs_image(pid: u32, id: &str) -> Result<()> {
+    let ran = common::exec_in_vm(
+        pid,
+        &["podman inspect fcvm-container --format '{{.Image}}'"],
+    )
+    .await
+    .context("reading the container's image")?;
+    anyhow::ensure!(ran.trim() == id, "the container runs {ran:?}, not {id}");
+    Ok(())
+}
+
+/// Run `image` with `--pull host` in image mode `mode` and check the VM runs the host's
+/// image, from its store in overlay mode. With `clone`, snapshot the VM and check the same
+/// in a clone of the snapshot.
+async fn run_pulled_by_the_host(
+    image: &str,
+    mode: &str,
+    command: &[&str],
+    suffix: &str,
+    clone: bool,
+) -> Result<()> {
+    let (vm_name, clone_name, snapshot, _) = common::unique_names(suffix);
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--pull",
+        "host",
+        "--image-mode",
+        mode,
+        image,
+    ];
+    args.extend_from_slice(command);
+    let (mut child, pid) = common::spawn_fcvm_with_logs(&args, &vm_name)
+        .await
+        .context("spawning fcvm podman run")?;
+    let mut clone_pid = None;
+    let result = async {
+        common::poll_health_by_pid(pid, 300)
+            .await
+            .with_context(|| format!("{image} did not turn healthy"))?;
+        // The host has the image now, whether or not it had it before the run.
+        let id = podman_image_id(image).await?;
+        let id = id.trim_start_matches("sha256:");
+        if mode == "overlay" {
+            ensure_runs_from_the_store(pid, id).await?;
+        } else {
+            ensure_runs_image(pid, id).await?;
+        }
+        if !clone {
+            return Ok(());
+        }
+        let pid = pid.to_string();
+        let output = tokio::process::Command::new(common::find_fcvm_binary()?)
+            .args(["snapshot", "create", "--pid", &pid, "--tag", &snapshot])
+            .output()
+            .await
+            .context("running snapshot create")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "snapshot create: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_clone_child, cloned) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot,
+                "--name",
+                &clone_name,
+            ],
+            &clone_name,
+        )
+        .await
+        .context("spawning a clone")?;
+        clone_pid = Some(cloned);
+        common::poll_health_by_pid(cloned, 180)
+            .await
+            .context("the clone did not turn healthy")?;
+        ensure_runs_from_the_store(cloned, id).await
+    }
+    .await;
+    if let Some(cloned) = clone_pid {
+        common::kill_process(cloned).await;
+    }
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    if clone {
+        common::delete_snapshot(&snapshot).await.ok();
+    }
+    result
+}
+
+/// `--pull host` has the host's podman pull a registry image and attaches it as a
+/// `localhost/` image is attached. The guest runs it by its full name, by a digest
+/// reference and by a short name, and a clone runs it from the same store.
+#[tokio::test]
+async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<()> {
+    // Only this test uses the image, so removing it, and what the image cache has of it,
+    // makes the first run pull it by its digest and export it without a tag.
+    const REPOSITORY: &str = "ecr-public.aws.com/docker/library/busybox";
+    let tagged = format!("{REPOSITORY}:1.36");
+    host_podman(&["pull", "--quiet", &tagged]).await?;
+    let digest = host_podman(&["image", "inspect", &tagged, "--format", "{{.Digest}}"]).await?;
+    host_podman(&["rmi", "--force", &tagged]).await?;
+    let key = digest.trim_start_matches("sha256:");
+    for entry in std::fs::read_dir(fcvm::paths::image_cache_dir())? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(key) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let by_digest = format!("{REPOSITORY}@{digest}");
+    run_pulled_by_the_host(
+        &by_digest,
+        "overlay",
+        &["sleep", "3600"],
+        "pull-host-digest",
+        false,
+    )
+    .await?;
+    let archive = fcvm::paths::image_cache_dir().join(format!("{key}.docker.tar"));
+    let manifest = tokio::process::Command::new("tar")
+        .arg("-xOf")
+        .arg(&archive)
+        .arg("manifest.json")
+        .output()
+        .await
+        .context("reading the exported archive")?;
+    anyhow::ensure!(
+        String::from_utf8_lossy(&manifest.stdout).contains("\"localhost/fcvm-pull:"),
+        "the archive of a digest reference has no name of its own: {manifest:?}"
+    );
+    run_pulled_by_the_host(
+        &tagged,
+        "overlay",
+        &["sleep", "3600"],
+        "pull-host-full",
+        false,
+    )
+    .await?;
+    // Archive mode loads the image in the guest and runs what the plan names.
+    run_pulled_by_the_host(
+        &by_digest,
+        "archive",
+        &["sleep", "3600"],
+        "pull-host-archive",
+        false,
+    )
+    .await?;
+
+    // A short name no registry has: the run can only come from the host's image and the
+    // guest's store, and a pull anywhere would fail.
+    let suffix = "pull-host-short";
+    let built = image_name_for_suffix(suffix);
+    build_marker_image(&built, suffix).await?;
+    let short = format!("{}:1", common::unique_names("fcvm-pulled").0);
+    let registry_name = format!("docker.io/library/{short}");
+    host_podman(&["tag", &built, &registry_name]).await?;
+    let result = run_pulled_by_the_host(&short, "overlay", &[], suffix, true).await;
+    host_podman(&["untag", &registry_name]).await.ok();
+    result
+}
+
+/// podman clears its parent-death signal when it enters its user namespace, so the pull has
+/// to end by another way when fcvm is killed. The registry here takes podman's request and
+/// never answers, so only podman's end closes the connection.
+#[tokio::test]
+async fn a_sigkilled_run_ends_the_host_pull() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let registry = listener.local_addr()?.to_string();
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("registries.conf");
+    std::fs::write(
+        &config,
+        format!("[[registry]]\nlocation = \"{registry}\"\ninsecure = true\n"),
+    )?;
+    let (name, _, _, _) = common::unique_names("pull-host-killed");
+    let image = format!("{registry}/fcvm/none:1");
+    let (mut child, pid, _log) = common::spawn_fcvm_with_env_and_log_path(
+        &["podman", "run", "--name", &name, "--pull", "host", &image],
+        &[("CONTAINERS_REGISTRIES_CONF", config.to_str().unwrap())],
+    )
+    .await?;
+
+    let asked = async {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut first = [0u8; 1];
+            // podman tries TLS first. Closing that connection makes it ask over HTTP.
+            if stream.read(&mut first).await? == 1 && first[0] == b'G' {
+                return anyhow::Ok(stream);
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(120), asked).await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+    child.wait().await?;
+    let mut stream = asked.context("podman did not ask the registry")??;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut rest)).await;
+    anyhow::ensure!(ended.is_ok(), "the pull outlived the fcvm that started it");
     Ok(())
 }

@@ -24,7 +24,7 @@ use super::http::{Connection, Object};
 use super::manifest::{packed_file, sha256, Chunk, Manifest, Run, MAX_MANIFEST, PIECE};
 use crate::storage::arrival::{table_of, PRESENT, WANTED};
 use crate::storage::memory_runs::MEMORY_RUNS_FILE;
-use crate::utils::without_queries;
+use crate::utils::argument_without_query;
 
 const FAILED: u32 = 2;
 /// Memory chunks that wait for a sender, in bytes: what arrives before the VM is there.
@@ -569,7 +569,7 @@ impl Fetch {
             format!(
                 "--from takes a file that holds {{\"manifest\":URL,\"data\":URL}}, and {} cannot be \
                  read as one",
-                without_queries(&given)
+                argument_without_query(&given)
             )
         })?;
         // The parser's error could show a part of a URL.

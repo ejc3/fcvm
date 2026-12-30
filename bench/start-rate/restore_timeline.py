@@ -154,6 +154,9 @@ def parse_clone(path):
     t, wall, phases, fc_pid = {}, {}, None, None
     with open(path, errors="replace") as f:
         lines = f.readlines()
+    # The epoch of the restore this clone is: chronyd's lines name theirs, and a snapshot
+    # can carry an earlier restore's chronyd task into the clone.
+    epoch = next((m.group(1) for m in map(EPOCH.search, lines) if m), None)
     for line in lines:
         try:
             ms = float(line[:10])
@@ -165,6 +168,8 @@ def parse_clone(path):
                 fc_pid = int(m.group(1))
         for key, needle in MARKS:
             if key in t or not any(n in line for n in ((needle,) if isinstance(needle, str) else needle)):
+                continue
+            if key in ("chronyd", "chronyd_failed") and epoch and f"(epoch={epoch})" not in line:
                 continue
             if key == "tcp_begin" and " begin" not in line:
                 continue

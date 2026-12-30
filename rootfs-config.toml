@@ -804,7 +804,7 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # The build also lists the EL2 virtual timer's interrupt (PPI 12) in the device tree of a
 # guest started with --enable-nv2. Without it a guest kernel at EL2 keeps time on the EL2
 # physical timer and the physical counter while its vDSO reads the virtual counter (#2246,
-# .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
+# docs/reference/nested-virtualization.md "The value is 1, and 2 is a different feature").
 firecracker_args = "--enable-nv2"
 
 # The nested guest's boot args. numa=off is for the guest only; the host kernel has its

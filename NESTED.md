@@ -170,4 +170,4 @@ What the repo's own evidence supports (#664, commit fc81ab1c):
 ## Related
 
 - [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization): nested benchmarks
-- [.claude/CLAUDE.md](.claude/CLAUDE.md): NV2 technical details, cache coherency fixes, kernel patches
+- [docs/reference/nested-virtualization.md](docs/reference/nested-virtualization.md): NV2 technical details, cache coherency fixes, kernel patches

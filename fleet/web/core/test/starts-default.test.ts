@@ -4,9 +4,9 @@ import { buildHudSnapshot, createStartsState } from "../starts.ts";
 import * as scenes from "../starts-scenes.ts";
 
 describe("the Starts board's default", () => {
-  it("is what the page shows before its first keyframe: Show, the Christmas scene", () => {
+  it("is what the page shows before its first keyframe: Show, the New Year scene", () => {
     const hud = buildHudSnapshot(createStartsState());
-    expect([hud.mode, hud.sceneId, hud.sceneLabel]).toEqual(["show", 1, "Christmas"]);
+    expect([hud.mode, hud.sceneId, hud.sceneLabel]).toEqual(["show", 6, "New Year"]);
   });
 
   it("is the board the host starts with (src/fleet/starts.rs)", () => {

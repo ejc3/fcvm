@@ -576,12 +576,16 @@ fn check_dir(path: &Path, owners: &[u32]) -> Result<()> {
         } else {
             "Remove it if no fcvm uses it".to_string()
         };
+        let mut named = owners.to_vec();
+        // The store's owner and the user running fcvm are usually one uid.
+        named.sort_unstable();
+        named.dedup();
         bail!(
             "refusing the runtime directory {}: it must be a directory owned by uid {} that \
              no one else can write (found uid {}, mode {:o}{}). {fix}, or set \
              FCVM_RUNTIME_DIR (paths.runtime_dir) to a directory that is",
             path.display(),
-            owners
+            named
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
@@ -1274,36 +1278,57 @@ pub fn bind(
         id = %binding.id,
         "bound the data directory to its runtime directory"
     );
-    if runtime.place == Place::Store {
-        tracing::warn!("{}", store_fallback_warning(data_dir, owner.0));
+    if let Some(warning) = slow_starts(data_dir, &runtime) {
+        tracing::warn!("{warning}");
     }
     Ok(Some(found(runtime)))
 }
 
-/// What a command that bound `data_dir` to the store's own place (`<data_dir>/run`) warns
-/// once per boot: every start of the boot keeps its state, sockets and markers on the store,
-/// where each write joins a btrfs transaction and waits out the commits other starts force,
-/// and `sudo fcvm setup --runtime-dir` puts them on tmpfs from the next boot (or at once, when
-/// no VM of the store is running).
+/// The warning for a process whose starts from `data_dir` keep their states in `runtime`, when
+/// that is the store's own place (`<data_dir>/run`): every start of the boot then keeps its
+/// state, sockets and markers on the store, where each write joins a btrfs transaction and
+/// waits out the commits other starts force. A data directory whose owner cannot be read
+/// gives none.
 ///
-/// That command can be one whose output nobody reads, so a server says it again at each start
-/// ([`slow_starts`]).
-fn store_fallback_warning(data_dir: &Path, owner: u32) -> String {
-    format!(
-        "starts from {} are on the slow path until the next boot: their VM states, sockets and \
-         markers are kept on the store, because {RUN}/fcvm-{owner} does not exist. `sudo fcvm \
-         setup --runtime-dir` makes that directory and has it made at every boot",
-        data_dir.display()
-    )
+/// [`bind`] warns when it binds a store there, once per boot. That command can be one whose
+/// output nobody reads, so a server says it again at each start.
+pub fn slow_starts(data_dir: &Path, runtime: &RuntimeDir) -> Option<String> {
+    slow_starts_with(data_dir, runtime, Path::new(RUN))
 }
 
-/// The warning for a process whose starts from `data_dir` keep their states in `runtime`, when
-/// that is on the store. A data directory whose owner cannot be read gives none.
-pub fn slow_starts(data_dir: &Path, runtime: &RuntimeDir) -> Option<String> {
+fn slow_starts_with(data_dir: &Path, runtime: &RuntimeDir, run: &Path) -> Option<String> {
     let owner = (runtime.place == Place::Store)
         .then(|| store_owner(data_dir).ok())
         .flatten()?;
-    Some(store_fallback_warning(data_dir, owner.0))
+    Some(store_fallback_warning(data_dir, owner.0, run))
+}
+
+/// The text of [`slow_starts`]. A base made after the store was bound to its own place does
+/// not move the states, so the reason depends on whether `<run>/fcvm-<owner>` is there now.
+fn store_fallback_warning(data_dir: &Path, owner: u32, run: &Path) -> String {
+    let base = run.join(format!("fcvm-{owner}"));
+    let slow = format!(
+        "starts from {} are on the slow path until the next boot: their VM states, sockets and \
+         markers are kept on the store",
+        data_dir.display()
+    );
+    let base = base.display();
+    if !std::fs::symlink_metadata(run.join(format!("fcvm-{owner}")))
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return format!(
+            "{slow}, because {base} does not exist. `sudo fcvm setup --runtime-dir` makes that \
+             directory and has it made at every boot"
+        );
+    }
+    format!(
+        "{slow}. {base} exists, but this data directory keeps them on the store for the rest of \
+         this boot. It uses {base} from the next boot if it is there then (`sudo fcvm setup \
+         --runtime-dir` has it made at every boot). To move it now, stop this data directory's \
+         VMs and fcvm servers, then remove {} and {}",
+        data_dir.join(STORE_PLACE).display(),
+        data_dir.join(STORE_MARKERS).join(BINDING_FILE).display()
+    )
 }
 
 /// What `sudo fcvm setup` does for the owner of `data_dir`, so that the owner's VM states
@@ -1726,11 +1751,11 @@ mod tests {
     /// level, only for the store's place.
     #[test]
     fn binding_the_stores_own_place_warns_and_names_the_fix() {
-        let text = store_fallback_warning(Path::new("/srv/store"), 1000);
+        let text = store_fallback_warning(Path::new("/srv/store"), 1000, Path::new("/nonexistent"));
         for part in [
             "/srv/store",
             "slow path",
-            "/run/fcvm-1000 does not exist",
+            "/nonexistent/fcvm-1000 does not exist",
             "`sudo fcvm setup --runtime-dir`",
         ] {
             assert!(text.contains(part), "the warning lacks {part:?}: {text}");
@@ -1740,7 +1765,7 @@ mod tests {
         let bind = &bind[..bind.find("\n}\n").unwrap()];
         assert!(
             bind.contains(
-                "if runtime.place == Place::Store {\n        tracing::warn!(\"{}\", store_fallback_warning(data_dir, owner.0));"
+                "if let Some(warning) = slow_starts(data_dir, &runtime) {\n        tracing::warn!(\"{warning}\");"
             ),
             "bind does not warn when it binds the store's own place"
         );
@@ -1980,6 +2005,49 @@ mod tests {
         assert_eq!(fixture.locate(&some_user("boot-1")).dir, bound.dir);
 
         assert_eq!(fixture.locate(&some_user("boot-2")).place, Place::Run);
+    }
+
+    /// A base made after the store was bound to its own place: the states stay on the
+    /// store for the boot, and a later start says that, not that the base is missing.
+    #[test]
+    fn a_later_start_does_not_call_a_base_made_since_the_binding_missing() {
+        let fixture = Fixture::without_a_base();
+        let boot = host("boot-1");
+        let bound = bind(
+            &fixture.data,
+            &fixture.on_store(&boot),
+            Access::Write,
+            &boot,
+        )
+        .unwrap()
+        .unwrap();
+        let base = fixture.base().display().to_string();
+        let warning = |runtime: &RuntimeDir| {
+            slow_starts_with(&fixture.data, runtime, &fixture.run).expect("no warning")
+        };
+        let missing = warning(&bound);
+        assert!(
+            missing.contains(&format!("{base} does not exist")),
+            "{missing}"
+        );
+
+        fixture.make_base();
+        let made = warning(&fixture.locate(&some_user("boot-1")));
+        assert!(!made.contains("does not exist"), "{made}");
+        for part in [
+            format!("{base} exists"),
+            "for the rest of this boot".to_string(),
+            "next boot".to_string(),
+            "`sudo fcvm setup --runtime-dir`".to_string(),
+            format!("{}", fixture.data.join(STORE_PLACE).display()),
+            format!("{}", fixture.store().join(BINDING_FILE).display()),
+        ] {
+            assert!(made.contains(&part), "the warning lacks {part:?}: {made}");
+        }
+
+        // The next boot's states are on tmpfs: nothing to say.
+        let next = fixture.locate(&some_user("boot-2"));
+        assert_eq!(slow_starts_with(&fixture.data, &next, &fixture.run), None);
     }
 
     /// Two first writers of a boot that located different places (root and a user with no
@@ -2610,5 +2678,21 @@ mod tests {
                 "{dir:?}"
             );
         }
+    }
+
+    /// The owner of a store and the user running fcvm are usually the same uid.
+    #[test]
+    fn the_refusal_names_each_owner_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let other = me + 1;
+        let refusal = check_dir(dir.path(), &[me, other, me])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains(&format!("owned by uid {me} or {other} that")),
+            "{refusal}"
+        );
     }
 }

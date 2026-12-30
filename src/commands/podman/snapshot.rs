@@ -689,6 +689,8 @@ pub(super) fn build_firecracker_config(
         agent_strace: args.strace_agent,
         extra_boot_args,
         image_disk_identity,
+        // Decided from the disk's file (`with_pmem_image_disk`).
+        image_disk_pmem: false,
         host_dns: boot_inputs.host_dns(),
         dns_search: boot_inputs.dns_search(),
         given_dns,

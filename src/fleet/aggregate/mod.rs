@@ -2711,6 +2711,54 @@ mod tests {
         }
     }
 
+    /// A re-tile whose new composite stops after the generation's frame leaves the old one
+    /// composing past its layout's end: a tile that has left keeps its last picture.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_re_tile_keeps_the_picture_of_a_tile_that_left() {
+        const FROM: i64 = 105;
+        const LEFT: i64 = FROM + 5;
+        const FAILS: i64 = FROM + 15;
+        let opts = broadcast_options()[1].clone();
+        let now = paused_clock();
+        let shared = Shared::new();
+        let mut out = shared.out.subscribe();
+        // The second tile leaves at slot `LEFT`.
+        let (mut all, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+        let (tx, events) = mpsc::channel(256);
+        tokio::spawn(async move {
+            while let Some(ev) = all.recv().await {
+                let ev = match ev {
+                    TileEvent::Frame { tile: 1, k, .. } if k > LEFT => continue,
+                    TileEvent::Frame { tile: 1, k, .. } if k == LEFT => TileEvent::Down { tile: 1 },
+                    ev => ev,
+                };
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let enc = encoder(4, |_| Duration::ZERO);
+        let layout = halves(1, 0, [true; 2]);
+        let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+        assert!(old.give_way(&halves(2, FROM, [true; 2]), true));
+        let mut last: Option<i64> = None;
+        while last.is_none_or(|k| k < FROM + 60) {
+            let m = next_out(&mut out).await;
+            let Out::Frame { bytes, .. } = &*m else {
+                continue;
+            };
+            let (k, at) = drawn(bytes);
+            assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
+            assert_eq!(at, [Some(k), Some(k.min(LEFT - 1))], "slot {k}");
+            // The new composite stops: what `run` and `take_over` then tell the old one.
+            if k == FAILS {
+                old.go_on();
+            }
+            last = Some(k);
+        }
+        old.token.cancel();
+    }
+
     /// Only the broadcast's old composite outlives its layout, and only for one of its own
     /// epoch, whose slots are its own.
     #[test]
