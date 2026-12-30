@@ -100,6 +100,13 @@ class BoxTest(unittest.TestCase):
         self.assertIn("HELD store", self.job.log("driver").read_text())
         self.assertNotIn("run", self.machine.steps)
 
+    def test_a_commands_output_is_in_its_log_while_it_runs(self):
+        log = self.dir / "logs/step.log"
+        log.write_text("before\n")
+        # The command reads the log it is writing: "one" must be there already.
+        self.assertEqual(box.sh(["sh", "-c", f"echo one; grep -c one {log}; echo two >&2"], log), (0, "one\n1\ntwo\n"))
+        self.assertEqual(log.read_text(), "before\none\n1\ntwo\n")
+
     def test_the_whole_tree_is_archived(self):
         self.archive("HEAD", self.dir / "tree.tar")
         names = box.sh(["tar", "-tf", str(self.dir / "tree.tar")])[1].splitlines()

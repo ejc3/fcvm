@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run a benchmark on a machine of its own: launch, set up, smoke test, measure, copy back, shut down. See README.md."""
-import json, os, re, shlex, subprocess, sys, time, tomllib
+import json, os, re, shlex, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -17,17 +17,16 @@ class NotOurs(Failed):
     """The machine belongs to another job, so nothing more may touch it."""
 
 
-def sh(argv, log=None, timeout=None, stdin=None):
-    """Run a command; its output goes to `log` as well. Returns (status, output)."""
-    try:
-        done = subprocess.run(argv, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-        code, text = done.returncode, done.stdout.decode(errors="replace")
-    except subprocess.TimeoutExpired as late:
-        code, text = 124, (late.stdout or b"").decode(errors="replace") + f"\ngave up after {timeout} s"
-    if log:
-        with open(log, "a") as out:
-            out.write(text)
-    return code, text
+def sh(argv, log=None, timeout=None):
+    """Run a command, its output going to `log` as it comes. Returns (status, output)."""
+    with open(log, "a+b") if log else tempfile.TemporaryFile() as out:
+        begin = out.seek(0, os.SEEK_END)
+        try:
+            code, late = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode, ""
+        except subprocess.TimeoutExpired:
+            code, late = 124, f"\ngave up after {timeout} s"
+        out.seek(begin)
+        return code, out.read().decode(errors="replace") + late
 
 
 def archive(rev, tree):
