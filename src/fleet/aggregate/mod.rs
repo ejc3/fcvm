@@ -146,7 +146,8 @@ impl Options {
     /// work has the CPU; from half of [`Self::skip_ahead`] on it leaves out single slots, more
     /// of them the further behind it is, so that it does not reach `skip_ahead` and drop
     /// that many at once. A slot that waits for a late tile is not behind: that tile has no
-    /// frame past it.
+    /// frame past it. Nor is a composite whose encoder has room: it draws the slots that
+    /// waited for a tile at once.
     fn step(&self, ready: i64) -> i64 {
         let from = self.skip_ahead() / 2 + 1;
         match ready >= from {
@@ -1478,6 +1479,7 @@ async fn composite(
             // the compositor can still draw: past `skip_ahead` it skips to those, once it has
             // drawn the slots of the catch-up, which are kept too.
             let asked = Instant::now();
+            let encoder_full = enc_tx.capacity() == 0;
             let room = loop {
                 tokio::select! {
                     room = enc_tx.reserve() => break room,
@@ -1523,7 +1525,7 @@ async fn composite(
                 .map(|i| tiles.frames[i].keys().next_back().map_or(0, |m| m - k))
                 .min()
                 .unwrap_or(0);
-            next = Some(match newest {
+            let to = match newest {
                 Some(m) if m - (k + 1) > opts.skip_ahead() && k >= catch_up_until => {
                     let to = m - opts.hold_slots;
                     tracing::warn!(
@@ -1533,9 +1535,13 @@ async fn composite(
                     );
                     to
                 }
-                _ if k >= catch_up_until => k + opts.step(ready),
+                _ if k >= catch_up_until && encoder_full => k + opts.step(ready),
                 _ => k + 1,
-            });
+            };
+            // The last slot before a new layout's is always drawn: its picture is what the old
+            // composite keeps while its tiles leave.
+            let kept = outlive.map(|o| o.from - 1).filter(|&l| k < l);
+            next = Some(kept.map_or(to, |l| to.min(l)));
         }
         let done = next.is_none_or(|k| k >= *gate.until.borrow());
         if finish && done && out.pending.is_empty() {
@@ -2372,6 +2378,96 @@ mod tests {
                 live.token.cancel();
                 live.exited.await.unwrap();
             }
+        }
+    }
+
+    /// A broadcast that leaves out slots, its encoder slow, still draws the last one before a
+    /// re-tile's frame: a tile that then leaves keeps its picture from it, and is not black.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_encoder_at_a_re_tile_loses_no_picture_of_a_tile_that_left() {
+        for from in 100..106 {
+            let opts = broadcast_options()[1].clone();
+            let now = paused_clock();
+            let shared = Shared::new();
+            let mut out = shared.out.subscribe();
+            let (mut all, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+            let (tx, events) = mpsc::channel(256);
+            tokio::spawn(async move {
+                while let Some(ev) = all.recv().await {
+                    let ev = match ev {
+                        TileEvent::Frame { tile: 1, k, .. } if k > from => continue,
+                        TileEvent::Frame { tile: 1, k, .. } if k == from => {
+                            TileEvent::Down { tile: 1 }
+                        }
+                        ev => ev,
+                    };
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let enc = encoder(4, |k| Duration::from_millis(if k < 60 { 0 } else { 66 }));
+            let layout = halves(1, 0, [true; 2]);
+            let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+            assert!(old.give_way(&halves(2, from, [true; 2]), true));
+            // The new composite never comes.
+            old.go_on();
+            let mut last = 0;
+            while last < from + 30 {
+                let m = next_out(&mut out).await;
+                let Out::Frame { bytes, .. } = &*m else {
+                    continue;
+                };
+                let (k, at) = drawn(bytes);
+                if k >= from {
+                    assert!(at[1].is_some(), "slot {k}, a re-tile at {from}: black");
+                }
+                last = k;
+            }
+            old.token.cancel();
+        }
+    }
+
+    /// A tile that stops delivering holds the others' slots up; once it disconnects they are all
+    /// drawn, for the encoder has room. In a band's composite and in the broadcast's.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_tile_that_disconnects_costs_no_slot() {
+        const SILENT_FROM: i64 = 60;
+        for opts in [Options::default(), broadcast_options()[1].clone()] {
+            let now = paused_clock();
+            let shared = Shared::new();
+            let mut out = shared.out.subscribe();
+            let tiles = [Some((40.0, i64::MAX)), Some((40.0, SILENT_FROM))];
+            let (mut all, _) = tile_events(now, tiles);
+            let (tx, events) = mpsc::channel(256);
+            let down = tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = all.recv().await {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            // As long after as the composite has waited for it, a slot short.
+            let ms = opts.late.as_secs_f64() * 1000.0 - 20.0;
+            tokio::spawn(async move {
+                until_slot(now, SILENT_FROM, ms).await;
+                let _ = down.send(TileEvent::Down { tile: 1 }).await;
+            });
+            let enc = encoder(8, |_| Duration::ZERO);
+            let layout = halves(1, 0, [true; 2]);
+            let (live, _ready) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+            let mut last = None;
+            while last < Some(SILENT_FROM + 60) {
+                let m = next_out(&mut out).await;
+                let Out::Frame { bytes, .. } = &*m else {
+                    continue;
+                };
+                let (k, _) = drawn(bytes);
+                assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
+                last = Some(k);
+            }
+            live.token.cancel();
         }
     }
 

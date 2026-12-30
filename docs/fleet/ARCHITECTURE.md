@@ -733,6 +733,13 @@ slots, the slot due and the 3 before it, 19 decoded frames of about 0.4 MB, 150 
 tiles (the aggregator's peak resident memory: 230 MiB with a silent tile, 140 with a 150 ms
 wait).
 
+When other work in the task takes the CPU, a picture can take the encoder longer than a slot and
+the composite falls behind its tiles. Once every tile is 9 slots ahead of it (at this wait), it
+leaves out one slot between two pictures, two from 12 slots and three from 15, until it has
+caught up. More than 17 behind, it drops all but the newest 3 and logs "the composite fell too far
+behind its tiles". Before 2026-12-30 it did only the last, and each time viewers saw a stop of at
+least 16 slots, 533 ms (#3155).
+
 A re-tile whose new tile is late does not stop the broadcast: the old composite goes on until the
 new one is ready, at most 2 s (fleet/PROTOCOL.md, "Aggregator"). Each composite has an encoder of
 its own, as in any re-tile, and the new one encodes nothing until it is ready.
