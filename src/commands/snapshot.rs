@@ -23,6 +23,7 @@ use crate::state::{
 use crate::storage::memory_runs::MemoryRuns;
 use crate::storage::overlay::{Overlay, MEMORY_NAME};
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
+use crate::uffd::failure::VmmExited;
 use crate::uffd::{
     record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
     UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
@@ -1910,9 +1911,8 @@ async fn wait_for_restored_output<V: HandshakeVmm + ?Sized>(
             _ = liveness_interval.tick() => {
                 match vmm.try_wait() {
                     Ok(Some(status)) => {
-                        bail!(
-                            "VM exited before fc-agent output connected (status: {status})"
-                        );
+                        return Err(anyhow::Error::new(VmmExited(status))
+                            .context("VM exited before fc-agent output connected"));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -2085,9 +2085,9 @@ where
             _ = liveness_interval.tick() => {
                 match try_wait() {
                     Ok(Some(status)) => {
-                        bail!(
+                        return Err(anyhow::Error::new(VmmExited(status)).context(format!(
                             "VM exited before restore-completion ACK (phase=vmm-liveness expected_epoch={expected_epoch} observed_epoch=<none> status={status})"
-                        );
+                        )));
                     }
                     Ok(None) => {
                         // A guest that has not acknowledged by now is stalled or slow, and
@@ -4514,12 +4514,12 @@ fn recorded_command(record_write_set: bool) -> Option<Vec<String>> {
 
 /// Runs [`recorded_command`] the way `serve` runs a client's, and says whether it succeeded.
 async fn run_recorded_command(command: &[String], vsock_socket: &Path, vm_id: &str) -> bool {
-    let ran = super::exec::run_exec_in_vm_captured_within(
+    let ran = super::exec::run_exec_in_vm_captured_by(
         vsock_socket,
         command,
         true,
         vm_id,
-        Some(crate::storage::write_set::RECORD_AFTER),
+        crate::storage::write_set::RECORD_AFTER,
     )
     .await;
     match ran {
@@ -6319,14 +6319,16 @@ async fn cmd_snapshot_run_inner(
     // A memory server that killed this clone's VMM during the load (a refusal at its
     // concurrent-clone cap, a failed handshake) wrote why before the kill; the load itself
     // reports only a closed connection. Read before the cleanup removes the directory.
-    let with_the_servers_reason = |error| {
-        restore_failure_with_its_memory_server(
-            error,
-            crate::uffd::failure::read_failure(&data_dir),
-            serve_pid,
-        )
+    // A VMM that ended on the server's marker is waited for (`reason_for_error`).
+    let served = serve_pid.is_some() || setup.implicit_uffd_handle.is_some();
+    let with_the_servers_reason = async |error: anyhow::Error| {
+        let recorded = crate::uffd::failure::reason_for_error(&data_dir, &error, served).await;
+        restore_failure_with_its_memory_server(error, recorded, serve_pid)
     };
-    let setup_result = setup_result.map_err(with_the_servers_reason);
+    let setup_result = match setup_result {
+        Err(error) => Err(with_the_servers_reason(error).await),
+        restored => restored,
+    };
     let (mut vm_manager, mut holder_child) = setup_try!(setup_result);
 
     // The VMM is now owned by the normal lifecycle. Move every companion out of
@@ -6577,8 +6579,15 @@ async fn cmd_snapshot_run_inner(
                 }
             },
         };
-        let exec_result = exec_result.map_err(with_the_servers_reason);
+        // Before the wait for the reason: a signal during it does not undo the failure.
         let exec_interrupted = cancel.is_cancelled();
+        let exec_result = match exec_result {
+            Err(error) if served && !exec_interrupted => {
+                let error = with_the_vmms_exit(error, vm_manager.wait()).await;
+                Err(with_the_servers_reason(error).await)
+            }
+            result => result,
+        };
 
         // Cleanup resources (exec path has no health monitor)
         info!(result = ?exec_result, "exec finished, cleaning up");
@@ -6914,7 +6923,13 @@ async fn cmd_snapshot_run_inner(
         },
     };
     // The server can kill the VMM after the load as well, while the guest has yet to answer.
-    let verify_result = verify_result.map_err(with_the_servers_reason);
+    let verify_result = match verify_result {
+        Err(error) if served => {
+            let error = with_the_vmms_exit(error, vm_manager.wait()).await;
+            Err(with_the_servers_reason(error).await)
+        }
+        result => result,
+    };
 
     if verify_result.is_err() {
         super::common::record_restore_failed(&state_manager, &vm_id).await;
@@ -6947,7 +6962,7 @@ async fn cmd_snapshot_run_inner(
             &status,
             false,
             true,
-            crate::uffd::failure::read_failure(&data_dir),
+            crate::uffd::failure::reason_after_exit(&data_dir, &status, served).await,
         );
         let code = if let Some(handle) = tty_handle.take() {
             handle.join().ok().and_then(|r| r.ok())
@@ -7362,12 +7377,17 @@ async fn cmd_snapshot_run_inner(
                     // snapshot's memory server failing closed on a clone whose faults it
                     // could not serve. Record it so the clone reports FAILED instead of
                     // exiting 0 as if nothing happened.
-                    clone_failure =
-                        clone_failure_after_vmm_exit(
+                    let served_failure = crate::uffd::failure::reason_after_exit(
+                        &data_dir,
+                        &status,
+                        serve_pid.is_some() || implicit_uffd_handle.is_some(),
+                    )
+                    .await;
+                    clone_failure = clone_failure_after_vmm_exit(
                         &status,
                         guest_rebooted,
                         watchdog_killed,
-                        crate::uffd::failure::read_failure(&data_dir),
+                        served_failure,
                     );
                     // A TTY run's exit code comes from the TTY session; any other run's from
                     // the "exit:" the guest sent on the status channel, which the status
@@ -7708,12 +7728,35 @@ fn clone_failure_after_vmm_exit(
     if guest_rebooted {
         return None;
     }
-    // The watchdog's own SIGKILL is expected, but a `wait()` that failed says nothing about how the
-    // VMM exited, so that is still reported.
-    if watchdog_killed && status.is_ok() {
+    // The watchdog's own SIGKILL is expected. A VMM that ended on another signal before that kill
+    // landed, and a `wait()` that failed, are still reported.
+    let sigkill = |status: &std::process::ExitStatus| {
+        std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL)
+    };
+    if watchdog_killed && status.as_ref().is_ok_and(sigkill) {
         return None;
     }
     vmm_exit_failure(status)
+}
+
+/// How long [`with_the_vmms_exit`] waits for a VMM whose connections have closed to be reapable.
+const VMM_EXIT_WAIT: Duration = Duration::from_millis(500);
+
+/// `error` with the VMM's own exit in its chain, when that is what ended the command or check.
+/// An exiting process closes its sockets before it can be reaped, so an `--exec` connection
+/// ends a moment before the exit shows. A VMM that is still running costs the failed command
+/// [`VMM_EXIT_WAIT`].
+async fn with_the_vmms_exit(
+    error: anyhow::Error,
+    exit: impl std::future::Future<Output = Result<std::process::ExitStatus>>,
+) -> anyhow::Error {
+    if error.downcast_ref::<VmmExited>().is_some() {
+        return error;
+    }
+    match tokio::time::timeout(VMM_EXIT_WAIT, exit).await {
+        Ok(Ok(status)) => error.context(VmmExited(status)),
+        _ => error,
+    }
 }
 
 /// A failed restore, with what is known of its memory server's part in it.
@@ -7777,7 +7820,15 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
              matching 'KILLED the clone's VMM' line."
         ));
     }
-    // NOT a failure classifier for the exit CODE. Firecracker's exit status does not
+    if let Some(signal) = firecracker_signal(status) {
+        return Some(format!(
+            "its VMM ended on {signal} ({status}). On SIGBUS the host had no page for the \
+             guest's memory: its pool of 2 MiB pages can be used up, or a file the memory is \
+             mapped from was cut short. A memory server's log says whether it could not serve \
+             this clone."
+        ));
+    }
+    // NOT a failure classifier for any other exit CODE. Firecracker's exit status does not
     // mean what the obvious reading suggests: across one CI job, 71 of 77 VM exits were
     // status 1 and only 6 were 0 — an orderly guest poweroff routinely exits non-zero.
     // Sixty of those were plain (non-clone) VMs on the podman path, which never consults
@@ -7789,6 +7840,22 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
     // the memory server is detected directly by the pidfd watch in the supervise loop, not
     // inferred from a number.
     None
+}
+
+/// The signal Firecracker caught and ended on, from its exit status (`FcExitCode` in
+/// `src/vmm/src/lib.rs`): its handlers exit with a code of their own, so the status shows no
+/// signal. An orderly end is 0 or 1.
+fn firecracker_signal(status: &std::process::ExitStatus) -> Option<&'static str> {
+    Some(match status.code()? {
+        148 => "SIGSYS",
+        149 => "SIGBUS",
+        150 => "SIGSEGV",
+        151 => "SIGXFSZ",
+        154 => "SIGXCPU",
+        156 => "SIGHUP",
+        157 => "SIGILL",
+        _ => return None,
+    })
 }
 
 /// Build the up-front reboot plan for a restored clone: everything needed to
@@ -10113,6 +10180,37 @@ mod tests {
         let none = None::<std::future::Ready<bool>>;
         let recorded = read_write_set(Arc::default(), read, after, &stopped, none).await;
         assert!(recorded.is_none(), "a stopped clone's set was read");
+    }
+
+    /// The recording restore holds `serve`'s one recording turn until it exits, and it exits
+    /// only once its blocking threads are done. A command that cannot reach the guest must not
+    /// leave one of them retrying the connect for longer than the command was given.
+    #[test]
+    fn a_recorded_command_that_cannot_connect_stops_retrying() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let connects = Arc::new(AtomicU32::new(0));
+        let counted = connects.clone();
+        std::thread::spawn(move || {
+            // Closed at once: the guest's exec server is not there.
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let command = recorded_command(true).unwrap();
+        assert!(!runtime.block_on(run_recorded_command(&command, &socket, "example-vm")));
+        // Waits for the blocking threads, as the restore's exit does.
+        drop(runtime);
+        let connects = connects.load(Ordering::SeqCst);
+        // 41 is every attempt of the connect's ladder.
+        assert!(connects < 41, "{connects} connect attempts");
     }
 
     /// Only `serve`'s own recording clone runs one: any other clone that records is somebody's.
@@ -13838,6 +13936,66 @@ mod watchdog_exit_classification_tests {
         assert!(reason.contains("UFFDIO_COPY failed"), "{reason}");
     }
 
+    /// #3224: an `--exec` connection ends a moment before the VMM can be reaped. The exit is
+    /// put in the error, where `reason_for_error` finds it, as the two restore handshakes do
+    /// with the exit they see. A VMM that runs on leaves the error as it was.
+    #[tokio::test(start_paused = true)]
+    async fn an_error_that_the_vmms_exit_caused_holds_that_exit() {
+        use super::{with_the_vmms_exit, VmmExited};
+        let sigbus = ExitStatus::from_raw(149 << 8);
+        let closed = || anyhow::anyhow!("exec connection closed");
+        let exit = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(sigbus)
+        };
+        let error = with_the_vmms_exit(closed(), exit).await;
+        assert_eq!(error.downcast_ref::<VmmExited>().unwrap().0, sigbus);
+        assert!(format!("{error:#}").contains("exec connection closed"));
+        let error = with_the_vmms_exit(closed(), std::future::pending()).await;
+        assert_eq!(format!("{error:#}"), "exec connection closed");
+
+        let (_sender, mut acknowledged) = tokio::sync::oneshot::channel();
+        let mut liveness = tokio::time::interval(std::time::Duration::from_secs(1));
+        let error = super::wait_for_restore_completion(
+            "vm-test",
+            "epoch",
+            &mut acknowledged,
+            &tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(60),
+            &mut liveness,
+            None,
+            || Ok(Some(sigbus)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<VmmExited>().unwrap().0, sigbus);
+    }
+
+    /// #3224: Firecracker catches SIGBUS and exits with 149, so the status shows no signal.
+    /// Whatever the container had reported, that clone did not finish, and the watchdog's kill
+    /// of a VMM that had already ended this way does not excuse it. An orderly end is 0 or 1.
+    #[test]
+    fn a_vmm_that_ended_on_a_caught_signal_is_a_failure() {
+        let exited = |code: i32| Ok(ExitStatus::from_raw(code << 8));
+        for watchdog_killed in [false, true] {
+            for code in [148, 149, 150, 151, 154, 156, 157] {
+                let reason =
+                    clone_failure_after_vmm_exit(&exited(code), false, watchdog_killed, None);
+                assert!(
+                    reason.is_some(),
+                    "exit status {code} reads as a clone that finished"
+                );
+            }
+            for code in [0, 1] {
+                let reason =
+                    clone_failure_after_vmm_exit(&exited(code), false, watchdog_killed, None);
+                assert_eq!(reason, None, "an orderly end with {code}");
+            }
+        }
+        let reason = clone_failure_after_vmm_exit(&exited(149), false, false, None).unwrap();
+        assert!(reason.contains("SIGBUS"), "{reason}");
+    }
+
     /// The same signal with no watchdog behind it is still reported.
     #[test]
     fn a_vmm_killed_by_someone_else_is_still_a_failure() {
@@ -13864,7 +14022,7 @@ mod watchdog_exit_classification_tests {
         );
         assert!(
             body.split_whitespace().collect::<String>().contains(
-                "clone_failure_after_vmm_exit(&status,guest_rebooted,watchdog_killed,crate::uffd::failure::read_failure(&data_dir),"
+                "crate::uffd::failure::reason_after_exit(&data_dir,&status,serve_pid.is_some()||implicit_uffd_handle.is_some(),).await;clone_failure=clone_failure_after_vmm_exit(&status,guest_rebooted,watchdog_killed,served_failure,"
             ),
             "the exit is not classified with the watchdog flag and the server's recorded failure"
         );
@@ -13922,11 +14080,22 @@ mod watchdog_exit_classification_tests {
             );
         }
 
-        // Every result that can end the clone's start with an error takes the reason.
+        // Every result that can end the clone's start with an error takes the reason, and the
+        // two that come after the load look for the VMM's own exit first.
         let source: String = include_str!("snapshot.rs").split_whitespace().collect();
-        for result in ["setup_result", "exec_result", "verify_result"] {
+        for (result, before) in [
+            ("setup_result", "Err(error)=>"),
+            (
+                "exec_result",
+                "Err(error)ifserved&&!exec_interrupted=>{leterror=with_the_vmms_exit(error,vm_manager.wait()).await;",
+            ),
+            (
+                "verify_result",
+                "Err(error)ifserved=>{leterror=with_the_vmms_exit(error,vm_manager.wait()).await;",
+            ),
+        ] {
             let taken = format!(
-                "let{result}={result}.map_err({});",
+                "let{result}=match{result}{{{before}Err({}(error).await)",
                 "with_the_servers_reason"
             );
             assert!(source.contains(&taken), "{result} loses the reason");
@@ -13954,6 +14123,32 @@ mod watchdog_exit_classification_tests {
             !format!("{elsewhere:#}").contains("serve log"),
             "{elsewhere:#}"
         );
+    }
+
+    /// #3224: the output handshake's watchdog can kill a VMM that had ended on SIGBUS already.
+    /// Its server's reason is waited for as in the supervision loop.
+    #[test]
+    fn a_handshake_kill_waits_for_the_memory_servers_reason() {
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        let kill = format!(
+            "clone_failure_after_vmm_exit(&status,false,true,{}(&data_dir,&status,served).await,)",
+            "crate::uffd::failure::reason_after_exit"
+        );
+        assert!(source.contains(&kill), "the reason is read once");
+    }
+
+    /// #3224: a signal that arrives during the wait for the reason does not turn an `--exec`
+    /// run whose VMM had died into a success.
+    #[test]
+    fn an_exec_run_is_interrupted_only_by_a_signal_before_its_failure() {
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        let read = source
+            .find(concat!("letexec_interrupted", "=cancel.is_cancelled();"))
+            .unwrap();
+        let wait = source
+            .find(concat!("letexec_result", "=matchexec_result{"))
+            .unwrap();
+        assert!(read < wait);
     }
 
     /// A clone run without `--name` gets a name that is valid for every valid snapshot name

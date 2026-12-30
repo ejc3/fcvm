@@ -452,6 +452,8 @@ struct Pending {
     exact: usize,
     held: usize,
     black: usize,
+    /// Not the layout's current picture ([`frame::FLAG_HOLED`]).
+    stale: bool,
 }
 
 /// What a tile reader hands the compositor.
@@ -1097,7 +1099,7 @@ impl Emitter {
         .encode();
         self.frame_no = self.frame_no.wrapping_add(1);
         let size = bytes.len();
-        if pending.as_ref().is_some_and(|p| p.black > 0) {
+        if pending.as_ref().is_some_and(|p| p.black > 0 || p.stale) {
             bytes[5] |= frame::FLAG_HOLED;
         }
         let sent = self.shared.publish(turn, Out::Frame { key: e.key, bytes });
@@ -1374,6 +1376,8 @@ async fn composite(
             let over = kept.is_some();
             let mut canvas = kept.unwrap_or_else(|| Picture::filled(g.width, g.height, BLACK));
             let (mut exact, mut held, mut black) = (0, 0, 0);
+            // An old composite that goes on keeps rectangles and pictures of its own layout.
+            let mut stale = outlive.is_some_and(|o| k >= o.from);
             let mut first: Option<Instant> = None;
             let mut last: Option<Instant> = None;
             let mut last_decoded: Option<Instant> = None;
@@ -1398,6 +1402,8 @@ async fn composite(
                     Some((fk, h)) => {
                         shown[tile] = true;
                         blit(&mut canvas, &g, &h.header, &h.pic);
+                        stale |=
+                            (k - *fk) as f64 / opts.fps as f64 > frame::SAME_PICTURE_SECS + 1e-6;
                         if *fk == k {
                             exact += 1;
                             first = Some(first.map_or(h.arrived, |f| f.min(h.arrived)));
@@ -1420,6 +1426,16 @@ async fn composite(
                     }
                 }
             }
+            // Now, before the wait for the encoder: a tile that reconnects during it is another
+            // stream, whose own late frames are still to be said.
+            for (i, late_ms) in behind {
+                tiles.behind[i] = true;
+                tracing::info!(
+                    tile = %tile_ids[i],
+                    late_ms = late_ms as i64,
+                    "a tile's frames come after their slots are drawn: drawing its newest"
+                );
+            }
             if outlive.is_some_and(|o| k + 1 >= o.from) {
                 before = Some(canvas.clone());
             }
@@ -1437,6 +1453,7 @@ async fn composite(
                     exact,
                     held,
                     black,
+                    stale,
                 },
             );
             let t = k as f64 / opts.fps as f64;
@@ -1479,14 +1496,6 @@ async fn composite(
                 );
             }
             room.send((t, canvas));
-            for (i, late_ms) in behind {
-                tiles.behind[i] = true;
-                tracing::info!(
-                    tile = %tile_ids[i],
-                    late_ms = late_ms as i64,
-                    "a tile's frames come after their slots are drawn: drawing its newest"
-                );
-            }
             tiles.drop_before(k - opts.hold_slots);
             // Skip ahead rather than fall further behind the newest tile frames.
             let newest = tiles
@@ -2711,17 +2720,29 @@ mod tests {
         }
     }
 
-    /// A re-tile whose new composite stops after the generation's frame leaves the old one
-    /// composing past its layout's end: a tile that has left keeps its last picture.
+    /// A re-tile whose new composite's encoder stops after the generation's frame leaves the
+    /// old one composing past its layout's end: a tile that has left keeps its last picture,
+    /// and no poster is taken from what it sends.
     #[tokio::test(start_paused = true)]
     async fn a_failed_re_tile_keeps_the_picture_of_a_tile_that_left() {
         const FROM: i64 = 105;
         const LEFT: i64 = FROM + 5;
-        const FAILS: i64 = FROM + 15;
+        // The swap: after the tile has left, so its picture is one the old composite kept.
+        const FIRST: i64 = FROM + 15;
         let opts = broadcast_options()[1].clone();
         let now = paused_clock();
         let shared = Shared::new();
         let mut out = shared.out.subscribe();
+        // The first encoder's output waits while `hold`, so the old composite cannot end
+        // before the second's, which takes one picture, has stopped.
+        let (hold, held) = watch::channel(false);
+        let (started, _starts) = mpsc::unbounded_channel();
+        let codec = DiesOnce {
+            calls: Default::default(),
+            held,
+            started,
+        };
+        let encoder = || codec.encoder(64, 36, 30, &EncodeParams::default()).unwrap();
         // The second tile leaves at slot `LEFT`.
         let (mut all, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
         let (tx, events) = mpsc::channel(256);
@@ -2737,26 +2758,185 @@ mod tests {
                 }
             }
         });
-        let enc = encoder(4, |_| Duration::ZERO);
         let layout = halves(1, 0, [true; 2]);
-        let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
-        assert!(old.give_way(&halves(2, FROM, [true; 2]), true));
-        let mut last: Option<i64> = None;
-        while last.is_none_or(|k| k < FROM + 60) {
+        let turn = shared.turn();
+        let (old, _) = compose(&shared, &opts, layout, turn, encoder(), events, now);
+        let next = halves(2, FROM, [true; 2]);
+        assert!(old.give_way(&next, true));
+        // The new composite's tiles deliver from slot `FIRST` on, so it is ready there.
+        let (mut all, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+        let (tx, events) = mpsc::channel(256);
+        tokio::spawn(async move {
+            while let Some(ev) = all.recv().await {
+                if matches!(ev, TileEvent::Frame { k, .. } if k < FIRST) {
+                    continue;
+                }
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (mut new, ready) = compose(&shared, &opts, next, 0, encoder(), events, now);
+        new.start.send_replace(None);
+        let (s, holding) = (shared.clone(), hold.clone());
+        let swap = tokio::spawn(async move {
+            ready.await.unwrap();
+            holding.send_replace(true);
+            take_over(&s, Some(old), &mut new, &CancellationToken::new()).await
+        });
+        let swapped = tokio::time::timeout(Duration::from_secs(120), swap)
+            .await
+            .expect("the swap to end")
+            .unwrap();
+        let Handover::Stopped(Some(old)) = swapped else {
+            panic!("the stopped pipeline took over")
+        };
+        hold.send_replace(false);
+        let mut last = 0;
+        while last < FROM + 60 {
             let m = next_out(&mut out).await;
             let Out::Frame { bytes, .. } = &*m else {
                 continue;
             };
             let (k, at) = drawn(bytes);
-            assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
             assert_eq!(at, [Some(k), Some(k.min(LEFT - 1))], "slot {k}");
-            // The new composite stops: what `run` and `take_over` then tell the old one.
-            if k == FAILS {
-                old.go_on();
-            }
-            last = Some(k);
+            // From the new generation's frame it is another layout's composite: no poster.
+            assert_eq!(bytes[5] & frame::FLAG_HOLED != 0, k >= FROM, "slot {k}");
+            last = k;
         }
         old.token.cancel();
+    }
+
+    /// A tile that reconnects while the compositor waits for the encoder is another stream:
+    /// its own late frames are logged, though the old stream's were about to be.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_during_the_encoder_wait_keeps_the_new_streams_late_line() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let l2 = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || l2.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let opts = broadcast_options()[1].clone();
+        let now = paused_clock();
+        let shared = Shared::new();
+        // A slot whose time has passed, so it is composed at once.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let k = slot((now() - EPOCH as f64) / 1000.0, 30) - 30;
+        let header = Header {
+            codec: "raw".into(),
+            width: 32,
+            height: 36,
+            full_width: 64,
+            full_height: 36,
+            x0: 0,
+            y0: 0,
+            fps: 30,
+            crop: Default::default(),
+        };
+        let up = |tile| TileEvent::Up {
+            tile,
+            header: header.clone(),
+        };
+        let frame = |tile, k| TileEvent::Frame {
+            tile,
+            k,
+            pic: Arc::new(Picture::filled(32, 36, [20, 60, 60])),
+            header: Arc::new(header.clone()),
+            arrived: Instant::now(),
+            arrived_unix_ms: now(),
+        };
+        // An encoder that takes a picture when the test does; one already waits for it.
+        let (enc_tx, mut pictures) = mpsc::channel(1);
+        let (_encoded, encoded_rx) = mpsc::channel(8);
+        enc_tx
+            .try_send((0.0, Picture::filled(64, 36, BLACK)))
+            .unwrap();
+        let (ev, events) = mpsc::channel(16);
+        for e in [
+            up(0),
+            up(1),
+            frame(0, k),
+            frame(0, k + 1),
+            frame(1, k - 100),
+        ] {
+            ev.send(e).await.ok().unwrap();
+        }
+        let layout = halves(1, 0, [true; 2]);
+        let encoder = (enc_tx, encoded_rx);
+        let turn = shared.turn();
+        let (live, _) = compose(&shared, &opts, layout, turn, encoder, events, now);
+        // Told its first slot only once every event is in: else it could compose slot `k`
+        // before the late tile's frame.
+        live.start.send_replace(None);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        live.start.send_replace(Some(k));
+        // Slot `k` is composed and waits for room.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for e in [TileEvent::Down { tile: 1 }, up(1), frame(1, k - 50)] {
+            ev.send(e).await.ok().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The waiting picture, slot `k`, and slot `k + 1`, drawn from the new stream.
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(120), pictures.recv())
+                .await
+                .expect("a picture")
+                .unwrap();
+        }
+        live.token.cancel();
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines = log.matches("drawing its newest").count();
+        assert_eq!(lines, 2, "{log}");
+    }
+
+    /// A tile whose frames all come late is drawn behind the others (`hold_slots`). Such a
+    /// picture is of another moment, perhaps of the flight before a stop, so it is marked for
+    /// the poster; one within the poster's own allowance is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_composite_with_a_tile_far_behind_is_marked_for_the_poster() {
+        for (lag, marked) in [(40.0, false), (6000.0, true)] {
+            let opts = broadcast_options()[1].clone();
+            let now = paused_clock();
+            let shared = Shared::new();
+            let mut out = shared.out.subscribe();
+            let (events, _) = tile_events(now, [Some((40.0, i64::MAX)), Some((lag, i64::MAX))]);
+            let enc = encoder(4, |_| Duration::ZERO);
+            let layout = halves(1, 0, [true; 2]);
+            let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+            let mut seen = 0;
+            while seen < 30 {
+                let m = next_out(&mut out).await;
+                let Out::Frame { bytes, .. } = &*m else {
+                    continue;
+                };
+                let (k, at) = drawn(bytes);
+                // Before the late tile's first frame its half is black.
+                if at[1].is_none() {
+                    continue;
+                }
+                assert_eq!(
+                    bytes[5] & frame::FLAG_HOLED != 0,
+                    marked,
+                    "slot {k}: {at:?}"
+                );
+                seen += 1;
+            }
+            old.token.cancel();
+        }
     }
 
     /// Only the broadcast's old composite outlives its layout, and only for one of its own
@@ -2937,6 +3117,7 @@ mod tests {
             exact: 2,
             held: 0,
             black: 0,
+            stale: false,
         }
     }
 

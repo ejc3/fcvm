@@ -6047,11 +6047,10 @@ pub async fn restore_from_snapshot(
         // in cmd_snapshot_run, --exec's vsock connect probe, and
         // verify_port_forwarding. Sleeping here bought nothing but 200ms per clone.
         if let Some(status) = vm_manager.try_wait()? {
-            bail!(
-                "VM crashed immediately after snapshot restore (exit status: {:?}). \
+            return Err(anyhow::Error::new(crate::uffd::failure::VmmExited(status)).context(
+                "VM crashed immediately after snapshot restore. \
                  This can happen under heavy I/O load due to memory corruption during restore.",
-                status
-            );
+            ));
         }
 
         // Persist process/network identity now; cmd_snapshot_run publishes the separate
