@@ -1,9 +1,9 @@
 use anyhow::Result;
-use std::io::Write as _;
 use clap::Parser;
 use fcvm::cli::Commands;
 use fcvm::utils::without_queries;
 use fcvm::{cli, commands, paths};
+use std::io::Write as _;
 use tracing::error;
 use tracing_log::LogTracer;
 use tracing_subscriber::EnvFilter;
