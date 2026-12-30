@@ -247,6 +247,11 @@ archives = [
 # - PUT /snapshot/copy-ahead copies guest memory to a snapshot's file while the guest runs,
 #   and the create in the pause writes only what changed since (`snapshot create
 #   --copy-ahead`).
+# - all random bytes (the VMGenID, the MMDS token key and nonces, virtio-rng, the arm64
+#   rng-seed) come from getrandom(2). aws-lc's generator, which upstream uses, collects
+#   entropy from the CPU's timing when a process first asks it, about 40 ms of CPU time in
+#   every snapshot load (ejc3/firecracker#43). The gpu and phone profiles' pin does not have
+#   this.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
@@ -274,8 +279,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/copy-ahead-12ae9a5c"
-commit = "ff51fc62edf91340d04827bab19b2f7d187ef9cb"
+branch = "fcvm/os-random-ff51fc62"
+commit = "d7aab0d800ab066d284fce29200f4faf7511dc71"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
