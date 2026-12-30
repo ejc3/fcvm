@@ -479,6 +479,7 @@ async fn test_localhost_overlay_image_store_is_a_dax_mount_also_in_a_clone() -> 
     let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").context("creating a directory")?;
     let extra = dir.path().join("extra.ext4");
     std::fs::File::create(&extra)?.set_len(16 << 20)?;
+    fcvm::utils::ensure_sbin_on_path();
     let made = tokio::process::Command::new("mkfs.ext4")
         .args(["-q", "-F", "-b", "4096"])
         .arg(&extra)
@@ -490,7 +491,7 @@ async fn test_localhost_overlay_image_store_is_a_dax_mount_also_in_a_clone() -> 
     // A key of this run's own, so the startup snapshot is one this run takes.
     let unique = format!("OVERLAY_DAX_ID={vm_name}");
 
-    let (_child, pid) = common::spawn_fcvm_with_logs(
+    let (_child, pid, _log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
         &[
             "podman",
             "run",
@@ -508,7 +509,7 @@ async fn test_localhost_overlay_image_store_is_a_dax_mount_also_in_a_clone() -> 
             "nginx -g 'daemon off;'",
             &image_name,
         ],
-        &vm_name,
+        &[],
     )
     .await
     .context("spawning fcvm podman run")?;
