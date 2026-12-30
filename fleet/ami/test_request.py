@@ -215,6 +215,19 @@ class RequestTests(unittest.TestCase):
         self.assertIn("recent ancestor", text)
         self.assertEqual(waits, [], "any other refusal is final")
 
+    def test_the_calls_of_one_request_share_the_cli_wait_budget(self):
+        # The job has 10 minutes: 110 s of the CLI's waits for each of four calls would outlast it.
+        message = "trusted CI comparison is incomplete or outside its bound"
+        slept, given = [], []
+        def call(function, payload, run, waits=None):
+            given.append(waits)
+            while waits:
+                slept.append(waits.pop(0))
+            return {"status": "refused", "message": message}
+        with mock.patch.object(request, "call", call), self.assertRaises(request.Refused):
+            request.invoke(self.ARN, {"input_sha256": "b" * 64}, sleep=slept.append)
+        self.assertEqual((len(given), sum(slept)), (4, 110 + 360))
+
     def github(self, head, runs, passed=(), descendants=()):
         def fetch(path, token):
             if path == "git/ref/heads/main":

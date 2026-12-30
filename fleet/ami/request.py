@@ -151,7 +151,8 @@ def call(function, payload, run=subprocess.run, waits=None):
 # What the factory answers (ejc3/aws dispatch.py trusted_ci) when GitHub's list of successful CI runs
 # does not hold this revision's run. 2026-12-30: a request sent 50 s after main's CI passed was refused
 # with the first, and the revision got no image until someone asked again by hand; the run was in the
-# list later. So these are asked again: 6 min in all, within the job's 10.
+# list later. So these are asked again: 6 min in all, which with one budget of the CLI's own waits
+# (WAITS, under 2 min) for all the calls stays within the job's 10.
 CI_NOT_LISTED = {"non-documentation changes require successful CI for this exact revision",
                  "trusted CI comparison is incomplete or outside its bound",
                  "no successful trusted main CI covers these image inputs"}
@@ -159,9 +160,9 @@ CI_LIST_WAITS = (60, 120, 180)
 
 
 def invoke(function, payload, run=subprocess.run, sleep=time.sleep):
-    waits = list(CI_LIST_WAITS)
+    waits, call_waits = list(CI_LIST_WAITS), list(WAITS)
     while True:
-        response = call(function, payload, run)
+        response = call(function, payload, run, call_waits)
         if not (isinstance(response, dict) and response.get("status") == "refused"):
             break
         message = response.get("message")
