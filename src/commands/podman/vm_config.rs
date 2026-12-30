@@ -576,7 +576,12 @@ pub(super) async fn attach_extra_disks(
     let image_device = if let Some(disk_path) = image_disk_path {
         let disk_idx = args.disk.len() + args.disk_dir.len();
         let drive_id = format!("disk{}", disk_idx);
-        let device = format!("/dev/vd{}", (b'b' + disk_idx as u8) as char);
+        let device = super::image_delivery::image_device_path(
+            false,
+            args.disk.len(),
+            args.disk_dir.len(),
+            0,
+        );
 
         info!(
             "Attaching image disk as block device: {} -> {} (read_only={})",
@@ -604,6 +609,39 @@ pub(super) async fn attach_extra_disks(
     };
 
     Ok((extra_disks, image_device))
+}
+
+/// Attach the image disk as a read-only virtio-pmem device, after the `--pmem` images so
+/// they keep their names. Returns the guest device.
+async fn attach_pmem_image_disk(
+    args: &RunArgs,
+    hv: &mut dyn crate::hypervisor::Hypervisor,
+    disk: &std::path::Path,
+    identity: Option<&str>,
+    pmem_images: usize,
+) -> Result<String> {
+    let device = super::image_delivery::image_device_path(
+        true,
+        args.disk.len(),
+        args.disk_dir.len(),
+        pmem_images,
+    );
+    info!(
+        "Attaching image disk as virtio-pmem: {} -> {}",
+        disk.display(),
+        device
+    );
+    hv.add_pmem(&crate::hypervisor::PmemSpec {
+        id: "image_disk".to_string(),
+        path_on_host: disk.to_path_buf(),
+        is_read_only: true,
+    })
+    .await?;
+    // As for the drive: the VMM has opened the path the snapshot key was computed from.
+    if let Some(expected) = identity {
+        crate::utils::verify_image_disk_identity(disk, expected)?;
+    }
+    Ok(device)
 }
 
 /// The driver image's drive comes after the --disk drives, the --disk-dir drives and
@@ -1277,6 +1315,8 @@ pub(super) struct VmSetupParams<'a> {
     pub volume_mappings: &'a [VolumeMapping],
     pub vsock_socket_path: &'a std::path::Path,
     pub image_disk_path: Option<&'a std::path::Path>,
+    /// Attach that disk as virtio-pmem and not as a drive (`image_delivery`).
+    pub image_disk_pmem: bool,
     pub fc_config: Option<crate::firecracker::FirecrackerConfig>,
     pub runtime_config: &'a crate::commands::common::RuntimeConfig,
     /// The launch's single GuestBootInputs resolution. When fc_config is None
@@ -1819,6 +1859,7 @@ pub(crate) fn build_launch_config(
         // Launch-only config: never hashed into a snapshot key, so the image
         // disk's build identity is not resolved here.
         image_disk_identity: None,
+        image_disk_pmem: false,
         host_dns: boot_inputs.host_dns(),
         dns_search: boot_inputs.dns_search(),
         given_dns,
@@ -1876,11 +1917,16 @@ pub(crate) async fn configure_and_boot_vm(
     // images are only BUILT on the initial boot (network = Some); a reboot relaunch
     // re-attaches the existing images so guest writes survive the reboot.
     let image_disk_read_only = true;
-    let (extra_disks, image_device) = attach_extra_disks(
+    // A virtio-pmem image disk is attached after the --pmem devices, not here.
+    let image_drive = plan
+        .image_disk_path
+        .as_deref()
+        .filter(|_| !plan.image_disk_pmem);
+    let (extra_disks, drive_device) = attach_extra_disks(
         args,
         hv,
         disk_dir,
-        plan.image_disk_path.as_deref(),
+        image_drive,
         // Expected build identity from the snapshot-key config; None when
         // snapshots are disabled (no key was computed, nothing to pin).
         plan.image_disk_identity.as_deref(),
@@ -1891,13 +1937,23 @@ pub(crate) async fn configure_and_boot_vm(
     .await?;
     vm_state.config.extra_disks = extra_disks;
     vm_state.config.pmem_devices = attach_pmem_devices(args, hv).await?;
+    let image_device = match plan.image_disk_path.as_deref() {
+        Some(disk) if plan.image_disk_pmem => Some(
+            attach_pmem_image_disk(
+                args,
+                hv,
+                disk,
+                plan.image_disk_identity.as_deref(),
+                vm_state.config.pmem_devices.len(),
+            )
+            .await?,
+        ),
+        _ => drive_device,
+    };
     let gpu_driver_device = match plan.launch_config.gpu_driver_image.as_deref() {
         Some(image) => {
-            let index = gpu_driver_drive_index(
-                args.disk.len(),
-                args.disk_dir.len(),
-                image_device.is_some(),
-            );
+            let index =
+                gpu_driver_drive_index(args.disk.len(), args.disk_dir.len(), image_drive.is_some());
             let device = attach_gpu_driver_image(hv, image, index).await?;
             // The key named one build of the image and the VMM opened it by path: a
             // rebuild in between would pair this run's snapshot with another filesystem.
@@ -2126,6 +2182,7 @@ async fn run_vm_setup_inner(
         volume_mappings,
         vsock_socket_path,
         image_disk_path,
+        image_disk_pmem,
         fc_config,
         runtime_config,
         boot_inputs,
@@ -2318,6 +2375,7 @@ async fn run_vm_setup_inner(
         track_dirty_pages: memory.track_dirty_pages,
         image_disk_path: image_disk_path.map(|p| p.to_path_buf()),
         image_disk_identity,
+        image_disk_pmem,
         vsock_socket_path: vsock_socket_path.to_path_buf(),
         bootplan_over_vsock,
     };

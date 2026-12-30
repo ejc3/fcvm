@@ -33,10 +33,10 @@ export const BEAT_SCENES_UNSAID: readonly number[] = [1, 3];
 
 /**
  * The board a Starts host starts with and returns to for a viewer who arrives alone, and what the
- * page shows before its first keyframe: Show, on the Christmas scene. `DEFAULT_BOARD` in
+ * page shows before its first keyframe: Show, on the New Year scene. `DEFAULT_BOARD` in
  * src/fleet/starts.rs is the same (core/test/starts-default.test.ts).
  */
-export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 1 };
+export const DEFAULT_BOARD: { readonly mode: StartsSubMode; readonly sceneId: number } = { mode: "show", sceneId: 6 };
 
 /**
  * The scenes (ids below this) a host draws when its `sync_reply` does not say how many it has
@@ -46,6 +46,11 @@ export const UNSTATED_SCENE_COUNT = 5;
 
 /** The scene in which every flap changes at every step. */
 export const FULL_BOARD_SCENE = 5;
+
+/** The countdown to midnight. */
+export const NEW_YEAR_SCENE = 6;
+
+const FIREWORKS_SONG: SceneMusic = { url: "/audio/starts-fireworks.mp3", loopSec: 32 };
 
 export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
   {
@@ -78,7 +83,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Fireworks",
     description: "Expanding radial starbursts erupting across 1,000 microVM flaps",
     fps: 6,
-    music: { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
+    music: FIREWORKS_SONG,
   },
   {
     id: 4,
@@ -96,6 +101,14 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     fps: 1,
     music: null,
     everyFlap: true,
+  },
+  {
+    id: 6,
+    key: "new-year",
+    label: "New Year",
+    description: "A countdown from ten to the new year, then fireworks. With Music on, the flaps flip on the beat",
+    fps: 5,
+    music: FIREWORKS_SONG,
   },
 ];
 
@@ -178,6 +191,51 @@ const DEPARTURE_ROWS: readonly {
   { track: "07", dest: "VIENNA HBF        ", dep: "09:25", status: "PONG OK ", color: [124, 196, 255] },
   { track: "08", dest: "SEATTLE KING ST   ", dep: "09:40", status: "VERIFIED", color: [46, 196, 134] },
 ];
+
+interface Burst {
+  x: number;
+  y: number;
+  phase: number;
+  color: readonly [number, number, number];
+}
+
+/** Steps from one launch of a burst to its next. It has burnt out by step 15. */
+const BURST_STEPS = 18;
+
+const FIREWORKS: readonly Burst[] = [
+  { x: 10, y: 7, phase: 0, color: [245, 82, 86] },
+  { x: 29, y: 6, phase: 4, color: [124, 196, 255] },
+  { x: 20, y: 10, phase: 8, color: [250, 215, 68] },
+  { x: 13, y: 13, phase: 12, color: [64, 214, 152] },
+  { x: 28, y: 13, phase: 15, color: [224, 118, 242] },
+];
+
+/** Burst `b`, `age` steps after its launch: a streak up from the ground, then the ring. */
+function drawBurst(buf: Uint8Array, b: Burst, age: number): void {
+  if (age < 4) {
+    const frac = (age + 1) / 4;
+    const ry = Math.round(22 - (22 - b.y) * frac);
+    setCell(buf, b.x, ry, 255, 236, 170, 124); // '|'
+    setCell(buf, b.x, ry + 1, 148, 112, 64, 46); // '.'
+  } else if (age < 15) {
+    const bAge = age - 4;
+    const rad = 1.2 + bAge * 0.85;
+    const droop = bAge * bAge * 0.045;
+    const fade = Math.max(0.22, 1 - bAge / 11.5);
+    const rays = bAge < 6 ? 14 : 12;
+    const [cr, cg, cb] = b.color;
+    const glyph = bAge < 3 ? 42 : bAge < 7 ? 43 : 46;
+    for (let k = 0; k < rays; k++) {
+      const ang = (k / rays) * Math.PI * 2 + bAge * 0.04;
+      const px = Math.round(b.x + Math.cos(ang) * rad * 1.28);
+      const py = Math.round(b.y + Math.sin(ang) * rad * 0.82 + droop);
+      setCell(buf, px, py, Math.round(cr * fade), Math.round(cg * fade), Math.round(cb * fade), glyph);
+    }
+    if (bAge < 2) {
+      setCell(buf, b.x, b.y, 255, 252, 224, 42);
+    }
+  }
+}
 
 /** Render deterministic frame `step` of scene `sceneId` into a fresh `40 * 25 * 4` buffer. */
 export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
@@ -358,47 +416,12 @@ export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
         setCell(buf, x, y, 16, 19, 28, 32);
       }
     }
-    const bursts: readonly { x: number; y: number; phase: number; color: [number, number, number] }[] = [
-      { x: 10, y: 7, phase: 0, color: [245, 82, 86] },
-      { x: 29, y: 6, phase: 4, color: [124, 196, 255] },
-      { x: 20, y: 10, phase: 8, color: [250, 215, 68] },
-      { x: 13, y: 13, phase: 12, color: [64, 214, 152] },
-      { x: 28, y: 13, phase: 15, color: [224, 118, 242] },
-    ];
-    for (const b of bursts) {
-      const age = (step + b.phase) % 18;
-      if (age < 4) {
-        const frac = (age + 1) / 4;
-        const ry = Math.round(22 - (22 - b.y) * frac);
-        setCell(buf, b.x, ry, 255, 236, 170, 124); // '|'
-        setCell(buf, b.x, ry + 1, 148, 112, 64, 46); // '.'
-      } else if (age < 15) {
-        const bAge = age - 4;
-        const rad = 1.2 + bAge * 0.85;
-        const droop = bAge * bAge * 0.045;
-        const fade = Math.max(0.22, 1 - bAge / 11.5);
-        const rays = bAge < 6 ? 14 : 12;
-        const [cr, cg, cb] = b.color;
-        for (let k = 0; k < rays; k++) {
-          const ang = (k / rays) * Math.PI * 2 + bAge * 0.04;
-          const px = Math.round(b.x + Math.cos(ang) * rad * 1.28);
-          const py = Math.round(b.y + Math.sin(ang) * rad * 0.82 + droop);
-          const glyph = bAge < 3 ? 42 : bAge < 7 ? 43 : 46;
-          setCell(
-            buf,
-            px,
-            py,
-            Math.round(cr * fade),
-            Math.round(cg * fade),
-            Math.round(cb * fade),
-            glyph,
-          );
-        }
-        if (bAge < 2) {
-          setCell(buf, b.x, b.y, 255, 252, 224, 42);
-        }
-      }
-    }
+    for (const b of FIREWORKS) drawBurst(buf, b, (step + b.phase) % BURST_STEPS);
+    return buf;
+  }
+
+  if (sceneId === NEW_YEAR_SCENE) {
+    renderNewYear(buf, step);
     return buf;
   }
 
@@ -498,4 +521,133 @@ function renderFullBoard(buf: Uint8Array, step: number): void {
 export function waveOrder(): number[] {
   const along = (t: number) => 2 * (t % BOARD_COLS) + Math.floor(t / BOARD_COLS);
   return [...Array(BOARD_TILES).keys()].sort((a, b) => along(a) - along(b));
+}
+
+// New Year: fleet/starts/src/scenes.rs draws the same.
+
+/** What the scene counts down to and says, the one place to change it next year. */
+const NEW_YEAR = { year: "2027", greeting: "HAPPY NEW YEAR" } as const;
+
+/** Steps each number of the countdown stays: a second at the host's fastest, 200 ms a step. */
+const COUNT_STEPS = 5;
+/** The step at which the countdown is over. */
+const MIDNIGHT = 10 * COUNT_STEPS;
+/** The steps of the year and its fireworks after midnight. */
+const PARTY_STEPS = 110;
+
+/** Each digit as five rows of three cells, a bit a cell. */
+const DIGITS: readonly (readonly number[])[] = [
+  [7, 5, 5, 5, 7],
+  [2, 6, 2, 2, 7],
+  [7, 1, 7, 4, 7],
+  [7, 1, 7, 1, 7],
+  [5, 5, 7, 1, 1],
+  [7, 4, 7, 1, 7],
+  [7, 4, 7, 5, 7],
+  [7, 1, 1, 1, 1],
+  [7, 5, 7, 5, 7],
+  [7, 5, 7, 1, 7],
+];
+/** The digits' gold, by row of the digit. */
+const GOLD: readonly (readonly [number, number, number])[] = [
+  [255, 240, 176],
+  [253, 226, 124],
+  [250, 210, 84],
+  [245, 188, 60],
+  [236, 164, 46],
+];
+
+const NIGHT = [9, 11, 26] as const;
+
+/** Fired from four steps before midnight, so that the first ones open on it. */
+const NEW_YEAR_BURSTS: readonly Burst[] = [
+  { x: 7, y: 5, phase: 0, color: [245, 82, 86] },
+  { x: 32, y: 5, phase: 0, color: [124, 196, 255] },
+  { x: 20, y: 4, phase: 5, color: [224, 118, 242] },
+  { x: 3, y: 14, phase: 7, color: [64, 214, 152] },
+  { x: 12, y: 3, phase: 10, color: [250, 150, 70] },
+  { x: 36, y: 14, phase: 12, color: [245, 82, 86] },
+  { x: 28, y: 3, phase: 14, color: [64, 214, 152] },
+];
+
+/**
+ * Mark `text` in digits of `scale` flaps a cell, centred, its top at `top`: a flap gets
+ * 1 plus its row of the digit. `shown` picks the cells.
+ */
+function markDigits(marks: Uint8Array, text: string, scale: number, top: number, shown: (digit: number, row: number) => boolean): void {
+  const pitch = 3 * scale + 2;
+  const left = (BOARD_COLS + 2 - text.length * pitch) >> 1;
+  for (let i = 0; i < text.length; i++) {
+    const rows = DIGITS[text.charCodeAt(i) - 48]!;
+    for (let y = 0; y < 5 * scale; y++) {
+      const row = Math.floor(y / scale);
+      for (let x = 0; x < 3 * scale; x++) {
+        if (shown(i, row) && ((rows[row]! >> (2 - Math.floor(x / scale))) & 1) === 1) {
+          marks[(top + y) * BOARD_COLS + left + i * pitch + x] = row + 1;
+        }
+      }
+    }
+  }
+}
+
+/** Draw the marked digits, and one flap of sky around them so that nothing changes their shape. */
+function drawMarks(buf: Uint8Array, marks: Uint8Array): void {
+  const at = (x: number, y: number) => (x < 0 || x >= BOARD_COLS || y < 0 || y >= BOARD_ROWS ? 0 : marks[y * BOARD_COLS + x]!);
+  for (let y = 0; y < BOARD_ROWS; y++) {
+    for (let x = 0; x < BOARD_COLS; x++) {
+      const mark = at(x, y);
+      if (mark > 0) {
+        setCell(buf, x, y, ...GOLD[mark - 1]!);
+      } else if ([-1, 0, 1].some((dy) => at(x - 1, y + dy) + at(x, y + dy) + at(x + 1, y + dy) > 0)) {
+        setCell(buf, x, y, ...NIGHT);
+      }
+    }
+  }
+}
+
+/**
+ * A countdown from 10 under falling glitter, then the year, its greeting and fireworks. A number
+ * replaces the last one from the top down over three steps, and the year and the greeting come
+ * and go a piece at a step, because every changed flap is a microVM.
+ */
+function renderNewYear(buf: Uint8Array, step: number): void {
+  const s = (step >>> 0) % (MIDNIGHT + PARTY_STEPS);
+  fillBoard(buf, ...NIGHT);
+  // Stars above the greeting.
+  for (let i = 0; i < 30; i++) {
+    const h = hash32(i * 71 + 5);
+    const lit = (s + i) % 8 < 2;
+    setCell(buf, h % BOARD_COLS, (h >>> 8) % 19, lit ? 190 : 52, lit ? 200 : 60, lit ? 235 : 96, 46); // '.'
+  }
+  if (s < MIDNIGHT) {
+    for (let i = 0; i < 26; i++) {
+      const h = hash32(i * 89 + 17);
+      const [r, g, b] = GOLD[i % GOLD.length]!;
+      setCell(buf, h % BOARD_COLS, ((h >>> 8) + s) % BOARD_ROWS, r, g, b, i % 2 === 0 ? 42 : 43); // '*' or '+'
+    }
+  }
+  const party = s - MIDNIGHT;
+  const fired = party + 4;
+  for (const b of NEW_YEAR_BURSTS) {
+    const since = fired - b.phase;
+    const age = since % BURST_STEPS;
+    // One that would still be burning when the countdown starts again is not fired.
+    if (since >= 0 && fired - age + 15 <= PARTY_STEPS + 4) drawBurst(buf, b, age);
+  }
+  // The rows of the new number, two more at a step, and under them what is left of the last one.
+  const marks = new Uint8Array(BOARD_TILES);
+  const number = 10 - Math.floor(s / COUNT_STEPS);
+  const turned = (row: number) => row >> 1 <= s % COUNT_STEPS;
+  if (number > 0) markDigits(marks, String(number), 3, 5, (_, row) => turned(row));
+  if (number < 10 && party < COUNT_STEPS) markDigits(marks, String(number + 1), 3, 5, (_, row) => !turned(row));
+  const { year, greeting } = NEW_YEAR;
+  markDigits(marks, year, 2, 8, (digit) => digit <= party && party < PARTY_STEPS - year.length + digit);
+  drawMarks(buf, marks);
+  const from = (BOARD_COLS - greeting.length) >> 1;
+  for (let i = 0; i < greeting.length; i++) {
+    const at = i >> 1;
+    if (at + 4 <= party && party < PARTY_STEPS - 8 + at && greeting[i] !== " ") {
+      setCell(buf, from + i, 21, 250, 236, 196, greeting.charCodeAt(i));
+    }
+  }
 }

@@ -1,0 +1,5 @@
+# The request image of bench/blood-browser with the browser under test in place of Debian's.
+FROM localhost/bb-chromium
+COPY shell/ /opt/shell/
+COPY chromium.sh /usr/local/bin/chromium
+RUN chmod 755 /usr/local/bin/chromium && /usr/local/bin/chromium --version
