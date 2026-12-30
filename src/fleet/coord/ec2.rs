@@ -45,6 +45,10 @@ const RENDERER_SILENT_LIMIT: u32 = 3;
 /// the viewers and aggregators to open the new one's stream.
 const HANDOVER: Duration = Duration::from_secs(15);
 
+/// How often the termination of an instance no tile runs on is asked for, every
+/// [`CAPACITY_RETRY`]: 5 minutes.
+const TERMINATE_TRIES: u32 = 30;
+
 /// How long the EC2 side waits before trying a failed sweep again.
 const SWEEP_RETRY: Duration = Duration::from_secs(10);
 
@@ -383,6 +387,11 @@ async fn replace(
     assign: watch::Receiver<Vec<AssignSlot>>,
     scene: watch::Receiver<Option<SharedScene>>,
 ) -> Result<Replacement> {
+    // Asked again after the pool's answer, and for as long as the instance starts.
+    let unneeded = || anyhow::anyhow!("the tile needs no replacement any more");
+    if !still(&want) {
+        return Err(unneeded());
+    }
     let t0 = Instant::now();
     let mut timings = BTreeMap::new();
     let l = match driver.resume(&id).await {
@@ -390,9 +399,7 @@ async fn replace(
             timings.insert("resumed".into(), 1);
             l
         }
-        None if !matches!(want.has_changed(), Ok(false)) => {
-            anyhow::bail!("the tile needs no replacement any more")
-        }
+        None if !still(&want) => return Err(unneeded()),
         None => match driver.launch_owned(&id, generation, token).await {
             Ok(l) => l,
             Err(LaunchError::NoCapacity(why)) => anyhow::bail!("no capacity: {why}"),
@@ -409,7 +416,7 @@ async fn replace(
     };
     let up = tokio::select! {
         up = serve => up,
-        _ = want.changed() => Err(anyhow::anyhow!("the tile needs no replacement any more")),
+        _ = want.changed() => Err(unneeded()),
     };
     match up {
         Ok((launched, given)) => {
@@ -422,10 +429,32 @@ async fn replace(
             })
         }
         Err(e) => {
-            terminate(&*driver, &l.instance).await;
+            give_up(driver, l.instance);
             Err(e)
         }
     }
+}
+
+/// Whether the tile still wants the generation last read from `want`.
+fn still(want: &watch::Receiver<u64>) -> bool {
+    matches!(want.has_changed(), Ok(false))
+}
+
+/// Terminate an instance that no tile runs on, on its own: asked again while EC2 refuses, since
+/// it may not know a new instance's id yet and nothing else ends this one before a sweep.
+fn give_up(driver: Arc<dyn Ec2Driver>, instance: String) {
+    tokio::spawn(async move {
+        for _ in 0..TERMINATE_TRIES {
+            match driver.terminate(&instance).await {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::warn!(%instance, error = %e, "terminate failed; trying again")
+                }
+            }
+            tokio::time::sleep(driver.capacity_retry()).await;
+        }
+        tracing::error!(%instance, "an instance no tile runs on was not terminated");
+    });
 }
 
 /// A replacement under way. It runs on its own, so a tile that needs it no longer can leave it
@@ -438,7 +467,7 @@ fn discard(driver: &Arc<dyn Ec2Driver>, task: Option<Replacing>) {
         let d = driver.clone();
         tokio::spawn(async move {
             if let Ok(Ok(r)) = task.await {
-                terminate(&*d, &r.launched.instance).await;
+                give_up(d, r.launched.instance);
             }
         });
     }
@@ -832,13 +861,11 @@ async fn tile(
     let mut waiting: Option<(u64, Instant)> = None;
     // Take up a replacement: the tile runs on it from here on.
     let take_up = async |r: Replacement, generation: u64, want: &watch::Receiver<u64>| {
-        if want.has_changed().is_ok() {
-            notices.send_if_modified(|n| n.remove(&r.launched.instance));
-            running
-                .lock()
-                .unwrap()
-                .insert(id.clone(), (token, r.launched.clone(), r.given));
-        }
+        notices.send_if_modified(|n| n.remove(&r.launched.instance));
+        running
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (token, r.launched.clone(), r.given));
         report(
             driver.backing(),
             &handle,
@@ -1093,6 +1120,7 @@ async fn tile(
                 r = async { replacing.as_mut().expect("a replacement").await }, if replacing.is_some() => {
                     replacing = None;
                     match r.map_err(anyhow::Error::from).and_then(|r| r) {
+                        Ok(r) if !still(&want) => give_up(driver.clone(), r.launched.instance),
                         Ok(r) => {
                             let (old, generation) = current.take().expect("checked a current instance");
                             tracing::info!(
@@ -1105,7 +1133,7 @@ async fn tile(
                             let d = driver.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(d.handover()).await;
-                                terminate(&*d, &old.instance).await;
+                                give_up(d, old.instance);
                             });
                         }
                         Err(e) => {
@@ -1169,14 +1197,20 @@ async fn tile(
                 .await;
                 // A replacement its notice started is waited for, not launched beside.
                 if let Some(mut task) = replacing {
-                    let d = driver.clone();
-                    tokio::spawn(async move { terminate(&*d, &l.instance).await });
+                    give_up(driver.clone(), l.instance);
                     let done = tokio::select! {
                         biased;
                         _ = want.changed() => None,
                         r = &mut task => Some(r),
                     };
                     match done {
+                        Some(Ok(Ok(r))) if !still(&want) => {
+                            give_up(driver.clone(), r.launched.instance);
+                            if want.has_changed().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         Some(Ok(Ok(r))) => {
                             current = Some(take_up(r, generation, &want).await);
                             continue;

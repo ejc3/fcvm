@@ -3989,6 +3989,8 @@ struct InterruptedEc2 {
     scenes: std::sync::Mutex<Vec<String>>,
     /// EC2 does not answer the termination of the first instance.
     termination_hangs: std::sync::atomic::AtomicBool,
+    /// EC2 does not know the second instance yet when it is first asked to terminate it.
+    known: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -4024,6 +4026,10 @@ impl ec2::Ec2Driver for InterruptedEc2 {
         Ok(l.clone())
     }
     async fn terminate(&self, instance: &str) -> anyhow::Result<()> {
+        let known = &self.known;
+        if instance == "i-test-1" && !known.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("InvalidInstanceID.NotFound");
+        }
         self.terminated.lock().unwrap().push(instance.to_string());
         let hangs = &self.termination_hangs;
         if instance == "i-test-0" && hangs.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4068,6 +4074,9 @@ impl ec2::Ec2Driver for InterruptedEc2 {
         })
     }
     fn liveness_every(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    fn capacity_retry(&self) -> Duration {
         Duration::from_millis(20)
     }
     fn handover(&self) -> Duration {
