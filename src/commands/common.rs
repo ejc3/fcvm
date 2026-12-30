@@ -6602,38 +6602,28 @@ pub async fn restore_from_snapshot_ch(
 /// - If base exists: Diff snapshot, merge onto existing base
 /// - Result is always a complete memory.bin
 ///
-/// Copy a file using btrfs reflink (instant CoW copy).
+/// Make `dest`, which must not exist, a reflink of `source`. btrfs refuses a clone between a
+/// nodatacow file and a copy-on-write one, so `dest` takes the source's flag, whatever its
+/// directory gives new files.
 pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
-    let source_str = source
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", source.display()))?;
-    let dest_str = dest
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", dest.display()))?;
-    let result = crate::utils::helper_command("cp")
-        .args(["--reflink=always", source_str, dest_str])
-        .status()
-        .await
-        .with_context(|| format!("reflink copy {} -> {}", source.display(), dest.display()))?;
-
-    if !result.success() {
-        // cp fails the same way for a missing source as for a filesystem that cannot clone.
-        if let Err(error) = std::fs::symlink_metadata(source) {
-            return Err(error).with_context(|| {
-                format!(
-                    "Reflink copy failed ({} -> {}): reading its source",
-                    source.display(),
-                    dest.display()
-                )
-            });
-        }
-        anyhow::bail!(
-            "Reflink copy failed ({} -> {}) - btrfs filesystem required",
+    let (from, to) = (source.to_path_buf(), dest.to_path_buf());
+    // The ioctl walks every extent of the source.
+    let result =
+        tokio::task::spawn_blocking(move || crate::storage::disk::reflink_file(&from, &to))
+            .await
+            .context("reflink copy task panicked")?;
+    result.with_context(|| {
+        let why = if std::fs::symlink_metadata(source).is_err() {
+            ": reading its source"
+        } else {
+            " - a filesystem that can share blocks between files (btrfs) is required"
+        };
+        format!(
+            "Reflink copy failed ({} -> {}){why}",
             source.display(),
             dest.display()
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// The `disks` directory of the VM being snapshotted, from its rootfs path: the VM's own
@@ -18213,6 +18203,46 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!error.contains("btrfs"), "{error}");
         assert!(error.contains("No such file or directory"), "{error}");
         assert!(error.contains(&source.display().to_string()), "{error}");
+    }
+
+    /// A store under `chattr +C`, whose directories make every new file nodatacow, with a root
+    /// disk that is copy-on-write: `snapshot create` failed with "cp: failed to clone: Invalid
+    /// argument", because btrfs clones only between files of one kind. The other way round, a
+    /// file made under `chattr +c` has the flag for compression, which nodatacow is refused beside.
+    #[tokio::test]
+    async fn a_reflink_copy_takes_its_sources_nodatacow_flag() {
+        use crate::storage::inode_flags::{
+            is_nodatacow, make_nodatacow, set_inode_flags, FS_COMPR_FL,
+        };
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            (std::fs::File::open(&path).unwrap(), path)
+        };
+        let (_, ordinary) = folder("ordinary");
+        let (flagged, plain_store) = folder("plain");
+        assert!(make_nodatacow(&flagged));
+        let (flagged, compressed) = folder("compressed");
+        set_inode_flags(&flagged, FS_COMPR_FL).unwrap();
+        let open = |path: &Path| std::fs::File::open(path).unwrap();
+        let (cow, plain) = (dir.path().join("cow.raw"), dir.path().join("plain.raw"));
+        std::fs::write(&cow, [1u8; 8192]).unwrap();
+        assert!(make_nodatacow(&std::fs::File::create(&plain).unwrap()));
+        std::fs::write(&plain, [2u8; 8192]).unwrap();
+        for (source, into) in [
+            (&cow, &plain_store),
+            (&plain, &ordinary),
+            (&plain, &compressed),
+        ] {
+            let dest = into.join("disk.raw");
+            reflink_copy(source, &dest).await.unwrap();
+            assert_eq!(
+                std::fs::read(&dest).unwrap(),
+                std::fs::read(source).unwrap()
+            );
+            assert_eq!(is_nodatacow(&open(&dest)), is_nodatacow(&open(source)));
+        }
     }
 
     /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
