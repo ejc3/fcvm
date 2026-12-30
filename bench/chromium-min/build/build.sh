@@ -33,6 +33,6 @@ t0=$(date +%s); export NINJA_STATUS='[%f/%t %e s] '
 taskset -c 0-79 ninja -C "$O" -j "$JOBS" -k "${KEEP_GOING:-1}" headless_shell strip_chrome_for_testing_linux_files > "/b/logs/$N.log" 2>&1 || { grep -m1 -A25 "^FAILED" "/b/logs/$N.log" | cut -c1-600; echo "BUILD_FAILED $N after $(( $(date +%s) - t0 )) s"; exit 1; }
 t=$(( $(date +%s) - t0 )); D=/b/out/$N; rm -rf "$D"; mkdir -p "$D"; ls -la "$O" | grep -E "headless_shell|\.so|\.pak" || true
 cp "$O/headless_shell.stripped" "$D/chrome-headless-shell"
-for f in headless_command_resources.pak headless_lib_data.pak headless_lib_strings.pak icudtl.dat libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 v8_context_snapshot.bin vk_swiftshader_icd.json hyphen-data locales; do [ -e "$O/$f" ] && cp -r "$O/$f" "$D/" || echo "not built: $f"; done
+for f in headless_command_resources.pak headless_lib_data.pak headless_lib_strings.pak icudtl.dat libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 v8_context_snapshot.bin vk_swiftshader_icd.json hyphen-data locales; do if [ -e "$O/$f" ]; then cp -r "$O/$f" "$D/"; else echo "not built: $f"; fi; done
 for l in "$D"/*.so "$D"/*.so.1; do third_party/llvm-build/Release+Asserts/bin/llvm-strip "$l"; done
 cp "$O/args.gn" "$D/args.gn"; gn args "$O" --list --short > "$D/gn-args-all.txt"; ls -la "$D"; echo "BUILD_OK $N $t s"

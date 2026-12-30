@@ -31,7 +31,7 @@ esac
 # A build ends only when both have staged their browser, so that each reads what the other may have replaced.
 PODMAN = """#!/bin/bash
 case "$1" in
-  image) [ -n "${IMAGES:-}" ];;
+  image) if [ "$2" = inspect ]; then echo "${BASE_ID:-base-one}"; else [ -n "${IMAGES:-}" ]; fi;;
   build) while [ $# -gt 0 ]; do [ "$1" != -t ] || tag="$2"; dir="$1"; shift; done
     : > "$CALLS/started-$BASHPID"
     for i in $(seq 2400); do set -- "$CALLS"/started-*; [ $# -ge 2 ] && break; sleep .05; done
@@ -158,6 +158,19 @@ class Scripts(unittest.TestCase):
             self.assertEqual((self.calls / f"built-{out.strip().split('/')[-1]}").read_text(), name)
         self.assertEqual(list(self.work.glob("img-cm*")), [])
 
+    def test_another_base_image_gives_another_tag(self):
+        self.variant()
+        one, two = (self.run_min("image", "x", BASE_ID=base) for base in ("base-one", "base-two"))
+        self.assertEqual((one.code, two.code), (0, 0), one.err + two.err)
+        self.assertNotEqual(one.out, two.out)
+
+    def test_a_holder_that_never_answers_is_ended(self):
+        self.stub("fcvm", '#!/bin/sh\necho "$3 $$" >> "$CALLS/hold"; exec sleep 600\n')
+        r = self.run_min("hold", "t", HOLD_TRIES="20")
+        self.assertIn("is not held", r.err)
+        pids = [line.split()[1] for line in self.lines("hold")]
+        self.assertEqual((len(pids), [alive(pid) for pid in pids]), (1, [False]))
+
     def test_two_runs_at_once_share_one_hold(self):
         gate = self.dir / "gate"
         one = self.start("hold", "t", GATE=str(gate))
@@ -190,6 +203,106 @@ class Scripts(unittest.TestCase):
                 r = subprocess.run(["bash", "build/fetch.sh", given], cwd=build.parent, capture_output=True, text=True, timeout=GUARD,
                                    env={**self.env, "FETCH_CLEAN": "1", "PATH": f"{self.bin}:{os.environ['PATH']}"})
                 self.assertEqual((r.returncode, self.lines("helpers")), (0, [f"llvm {store}", f"qemu {store}"]), r.stderr[-400:])
+
+
+def stubs(root, **named):
+    """A directory of stub commands, one for each name."""
+    d = root / "bin"
+    d.mkdir(exist_ok=True)
+    for name, text in named.items():
+        (d / name).write_text("#!/bin/bash\n" + text + "\n")
+        (d / name).chmod(0o755)
+    return d
+
+
+class CleanUp(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+
+    def run_bash(self, *argv, cwd=None, **env):
+        return subprocess.run(["bash", *argv], cwd=cwd, capture_output=True, text=True, timeout=GUARD,
+                              env={**os.environ, "CALLS": str(self.dir), "WORK": str(self.dir), **env,
+                                   "PATH": f"{self.dir}/bin:{os.environ['PATH']}"})
+
+    def test_fault_around_is_restored_when_a_container_cannot_be_removed(self):
+        (self.dir / "node/bin").mkdir(parents=True)
+        stubs(self.dir, sudo='case "$1" in cat) echo 65536;; tee) cat >> "$CALLS/written";; *) exit 0;; esac',
+              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; inspect*) echo 1;; rm*) exit 1;; esac',
+              curl="exit 0", node="exit 0", sleep="exit 0")
+        r = self.run_bash(str(MIN / "touched.sh"), "image", str(self.dir / "out"))
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dir / "written").read_text().split(), ["4096", "65536"], r.stderr[-400:])
+
+    def test_a_read_error_in_the_preload_stops_the_browser(self):
+        shell = self.dir / "shell"
+        (shell / "unreadable").mkdir(parents=True)  # opens, and every read of it fails
+        (shell / "chrome-headless-shell").write_text('#!/bin/sh\necho started\n')
+        (shell / "chrome-headless-shell").chmod(0o755)
+        (shell / "touched.list").write_text(f"{shell}/unreadable\t0\t1\n")
+        r = self.run_bash(str(MIN / "chromium.sh"), CM_PRELOAD="touched", CM_SHELL=str(shell))
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("started", r.stdout)
+
+    def fetch(self, script, **commands):
+        stubs(self.dir, sha256sum="cat > /dev/null", **commands)
+        store = self.dir / "store"
+        for f, text in {"cr/src/tools/clang/scripts/x": "", "tmp/x": ""}.items():
+            (store / f).parent.mkdir(parents=True, exist_ok=True)
+            (store / f).write_text(text)
+        return store, self.run_bash(str(MIN / "build" / script), str(store))
+
+    def test_a_cmake_that_was_half_unpacked_is_not_taken_for_a_whole_one(self):
+        # tar writes the program and then fails, as when the disk fills.
+        store, r = self.fetch("fetch-llvm.sh", curl="exit 0",
+                              tar='while [ "$1" != -C ]; do shift; done; mkdir -p "$2/bin"; touch "$2/bin/cmake"; chmod +x "$2/bin/cmake"; exit 2')
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((store / "cmake/bin/cmake").exists(), r.stderr[-400:])
+
+    def test_a_half_copied_emulator_is_not_taken_for_a_whole_one(self):
+        store, r = self.fetch("fetch-qemu.sh", curl="exit 0", **{"dpkg-deb": "exit 0"},
+                              cp='echo half > "${@: -1}"; chmod +x "${@: -1}"; exit 1')
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((store / "qemu/qemu-x86_64").exists(), r.stderr[-400:])
+
+    def test_a_download_that_fails_part_way_leaves_no_file_under_its_name(self):
+        build = self.dir / "build"
+        build.mkdir()
+        shutil.copy(MIN / "build/fetch.sh", build)
+        for name in ("llvm", "qemu"):
+            (build / f"fetch-{name}.sh").write_text("")
+        store = self.dir / "store"
+        for f, text in {"cr/src/chrome/build/linux.pgo.txt": "p", "cr/src/third_party/node/update_node_binaries": 'NODE_VERSION="v1"\n',
+                        "home/vpython/x": ""}.items():
+            (store / f).parent.mkdir(parents=True, exist_ok=True)
+            (store / f).write_text(text)
+        (store / "tmp").mkdir()
+        # Every download writes a part of the file and fails, for the address named in $FAIL.
+        stubs(self.dir, git="", gclient="", python3="", tar="", sha256sum="cat > /dev/null",
+              curl='o=""; u=""; while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift;; http*) u="$1";; esac; shift; done\n'
+                   'case "$u" in *SHASUMS*) echo "0  node-v1-linux-arm64.tar.xz"; exit;; esac\n'
+                   'case "$u" in *"$FAIL"*) echo half > "$o"; exit 18;; *) echo whole > "$o";; esac')
+        for fail, path in (("pgo_profiles", "cr/src/chrome/build/pgo_profiles/p"), ("nodejs.org", "tmp/node-v1-linux-arm64.tar.xz")):
+            with self.subTest(path=path):
+                (store / path).unlink(missing_ok=True)
+                r = self.run_bash("fetch.sh", str(store), cwd=build, FETCH_CLEAN="1", FAIL=fail)
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertFalse((store / path).exists(), "the part that arrived is under the file's name")
+                r = self.run_bash("fetch.sh", str(store), cwd=build, FETCH_CLEAN="1", FAIL="no-such-address")
+                self.assertEqual((r.returncode, (store / path).read_text()), (0, "whole\n"), r.stderr[-400:])
+
+
+class GuestBounds(unittest.TestCase):
+    def test_memory_given_back_at_the_end_of_the_mapping_is_inside_the_guest(self):
+        """The file's mapping is at 0x10000 and 16 pages long; its last 4 pages were given back and are anonymous."""
+        maps = ("00010000-0001c000 rw-p 00000000 00:01 7 /memfd:memory-base (deleted)\n"
+                "0001c000-00020000 rw-p 00000000 00:00 0\n"
+                "00030000-00031000 r-xp 00000000 08:01 9 /usr/bin/firecracker\n")
+        script = f"import {{ guestBounds }} from '{MIN}/maps.mjs'; console.log(JSON.stringify(guestBounds(process.argv[1], 65536)))"
+        r = subprocess.run(["node", "--input-type=module", "-e", script, maps], capture_output=True, text=True, timeout=GUARD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [{"a": 0x10000, "z": 0x1c000}, {"a": 0x1c000, "z": 0x20000}])
 
 
 class Tables(unittest.TestCase):
@@ -248,6 +361,21 @@ class Probe(unittest.TestCase):
             self.assertEqual(sorted(off // page for off in own), [1, 4, 7])
             self.assertGreaterEqual(present, 4)
             self.assertEqual(probe.page_at(os.getpid(), f.name, 4 * page), b"w" * page)
+
+
+class Tracer(unittest.TestCase):
+    def test_the_tracer_is_stopped_when_the_clone_cannot_be_started(self):
+        spec = importlib.util.spec_from_file_location("probe", BENCH / "browser-memory/probe.py")
+        probe = importlib.util.module_from_spec(spec)
+        with mock.patch("os.uname", return_value=types.SimpleNamespace(machine="aarch64")):
+            spec.loader.exec_module(probe)
+        writers = mock.Mock()
+        writers.tracer.poll.return_value = None
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(probe, "Writers", return_value=writers), \
+                mock.patch.object(sys, "argv", ["probe.py", "--fcvm", f"{d}/no-fcvm", "--tag", "t", "--out", d, "--writers"]):
+            with self.assertRaises(FileNotFoundError):
+                probe.main()
+        writers.stop.assert_called_once_with()
 
 
 class Features(unittest.TestCase):
