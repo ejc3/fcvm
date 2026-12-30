@@ -1078,10 +1078,7 @@ pub(in crate::storage) fn create_like(
 }
 
 /// Make `target`, an empty file, a reflink of `source` with FICLONE.
-pub(in crate::storage) fn reflink_into(
-    source: &std::fs::File,
-    target: &std::fs::File,
-) -> std::io::Result<()> {
+pub(crate) fn reflink_into(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let clone = || {
         // SAFETY: both descriptors are open for the duration of the call.

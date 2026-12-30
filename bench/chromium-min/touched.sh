@@ -10,7 +10,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; ROOT="$(cd "$HERE/../.." && pwd -P)"; WORK="${WORK:-$HOME/bb}"; export PATH="$WORK/node/bin:$PATH"
 IMG="$1"; O="$2"; mkdir -p "$O"; F=/sys/kernel/debug/fault_around_bytes; was="$(sudo cat $F)"; id=""; T="$(mktemp -d /dev/shm/touched.XXXXXX)"
 [[ "$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled)" =~ \[(never|advise)\] ]] || { echo "BLOCKED: this machine's tmpfs may use large pages" >&2; exit 2; }
-trap '[ -z "$id" ] || podman rm -f -t 0 "$id" >/dev/null; rm -rf "$T"; echo "$was" | sudo tee $F >/dev/null' EXIT; echo 4096 | sudo tee $F >/dev/null
+# Every step of the clean-up runs, whatever the one before it did, and a step that fails fails the run.
+trap 'rc=$?; set +e; echo "$was" | sudo tee $F >/dev/null || rc=1; [ -z "$id" ] || podman rm -f -t 0 "$id" >/dev/null || rc=1; rm -rf "$T" || rc=1; exit $rc' EXIT; echo 4096 | sudo tee $F >/dev/null
 SITES="$(sed -n 's/^URLS="\(https[^"]*\)".*/\1/p' "$ROOT/bench/chromium/corpus_campaign.sh" | head -1)"; [ -n "$SITES" ] || { echo "BLOCKED: no recorded sites listed" >&2; exit 2; }
 podman run --rm --entrypoint tar "$IMG" -C /opt/shell -cf - . | tar -C "$T" -xf -
 echo 'nameserver 127.0.0.2' > "$WORK/resolv.conf"
