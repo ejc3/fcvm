@@ -5,7 +5,10 @@ import { expect, test, type Page } from "@playwright/test";
 async function open(page: Page): Promise<void> {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/?mode=starts&debug=1");
-  await expect(page.getByTestId("starts-scene-christmas")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("starts-scene-new-year")).toHaveAttribute("aria-pressed", "true");
+  // The flaps these tests name are Christmas's.
+  await page.getByTestId("starts-scene-christmas").click();
+  await page.waitForFunction(() => window.__starts!.client.state.sceneId === 1);
   await expect(page.getByTestId("starts-provenance")).toContainText("Simulated feed");
 }
 

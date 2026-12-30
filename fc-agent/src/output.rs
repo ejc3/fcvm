@@ -140,19 +140,19 @@ impl OutputHandle {
 
     /// Signal shutdown.
     ///
-    /// The console writer queues a restore's progress lines on this channel
-    /// ([`ProgressOverOutput`]), and the writer task stops at Shutdown: a line queued
-    /// behind it is never written, though the queue took it. So the restore log window
-    /// ends first, under the lock the console writer queues under, and every later
-    /// line goes to the serial console.
+    /// The agent's own lines are queued on this channel ([`ProgressOverOutput`]), a
+    /// restore's by the console writer and a command's by whoever logs it, and the writer
+    /// task stops at Shutdown: a line queued behind it is never written, though the queue
+    /// took it. So the console's way to the host is closed first, under the lock they are
+    /// queued under, and every later line goes to the serial console.
     pub async fn shutdown(self) {
-        self.shutdown_with(crate::console::end_restore_log).await
+        self.shutdown_with(crate::console::close_host_log).await
     }
 
-    /// [`Self::shutdown`], with the end of the restore log window as an argument so a
+    /// [`Self::shutdown`], with the closing of the console's way here as an argument so a
     /// test can give it a console of its own.
-    pub(crate) async fn shutdown_with(self, end_restore_log: impl FnOnce()) {
-        end_restore_log();
+    pub(crate) async fn shutdown_with(self, close_host_log: impl FnOnce()) {
+        close_host_log();
         let _ = self.tx.send(OutputMessage::Shutdown).await;
     }
 }

@@ -19,7 +19,7 @@ network boundary; nothing modelled arm64, the vGIC or the timer.
 Where a rule decides a result and I am not certain I read it right.
 
 1. **How #630 moved the clock on a restore: now measured for v7.3.3.** The project's record
-   (CLAUDE.md, "NV2 Snapshot Lifecycle") says the offset KVM computes on a `CNTVCT` write is kept
+   (docs/reference/nested-virtualization.md, "NV2 Snapshot Lifecycle") says the offset KVM computes on a `CNTVCT` write is kept
    in `CNTVOFF_EL2` storage and that the replay of `CNTVOFF_EL2` clobbers it, so the clock
    jumps forward by the time since the snapshot. The source says otherwise at v6.18.3 (the host
    kernel when #630 was found) and at v7.3.3, which agree line for line:
