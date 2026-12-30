@@ -1,0 +1,19 @@
+#!/bin/sh
+# The browser under test. CM_PRELOAD=1 reads its files into the guest's page cache first, so that a clone finds them in the snapshot;
+# CM_PRELOAD=touched reads only the runs of pages in /opt/shell/touched.list, which touched.sh recorded.
+B="$(ls -d /opt/shell/chrome-headless-shell /opt/shell/headless_shell 2>/dev/null | head -1)"
+if [ "${CM_PRELOAD:-}" = touched ] && [ "${1:-}" != --version ]; then
+    # Read-ahead off (POSIX_FADV_RANDOM), or each run would bring its neighbours.
+    perl -e 'my $nr = (`uname -m` =~ /aarch64/) ? 223 : 221; my ($at, $fh, $n) = ("", undef, 0);
+        while (<STDIN>) { chomp; my ($p, $a, $c) = split /\t/;
+            if ($p ne $at) { open($fh, "<:raw", $p) or die "$p: $!"; syscall($nr, fileno($fh), 0, 0, 1) == 0 or die "fadvise: $!"; $at = $p; }
+            sysseek($fh, $a * 4096, 0); my $left = $c * 4096; while ($left > 0) { my $g = sysread($fh, my $b, $left > 131072 ? 131072 : $left); last unless $g; $left -= $g; $n += $g; } }
+        printf STDERR "preloaded %.1f MiB\n", $n / 1048576;' < /opt/shell/touched.list || exit 1
+elif [ -n "${CM_PRELOAD:-}" ] && [ "${1:-}" != --version ]; then
+    L="$(dirname "$(ldd "$B" | awk '/libnss3/{print $3}')")"
+    find /opt/shell -maxdepth 1 -type f -exec cat {} + > /dev/null
+    cat $(ldd "$B" | awk '$3 ~ /^\//{print $3}') > /dev/null
+    find "$L" \( -name 'libsoftokn3.so' -o -name 'libfreebl*.so' -o -name 'libnssckbi.so' \) -exec cat {} + > /dev/null
+    find -L /usr/share/fonts -type f -exec cat {} + > /dev/null
+fi
+exec "$B" "$@"

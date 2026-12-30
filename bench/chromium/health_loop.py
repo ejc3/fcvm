@@ -51,7 +51,8 @@ def monotonic_seconds() -> float:
     same clock either way, but the freshness scheme rests on guest boottime
     being CONTINUOUS across snapshot and restore. That holds where the
     firecracker fork owns the VM-wide counter offset and advances it by the
-    pause duration (AGENTS.md, NV2 snapshot lifecycle). It is NOT established
+    pause duration (docs/reference/nested-virtualization.md, "NV2 Snapshot
+    Lifecycle"). It is NOT established
     for the cloud-hypervisor backend. If boottime jumps on restore, every
     clone reports "verdict is Ns old" forever, which is the same total failure
     this design moved away from, relocated from realtime to boottime.
