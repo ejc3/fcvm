@@ -4440,12 +4440,12 @@ fn recorded_command(record_write_set: bool) -> Option<Vec<String>> {
 
 /// Runs [`recorded_command`] the way `serve` runs a client's, and says whether it succeeded.
 async fn run_recorded_command(command: &[String], vsock_socket: &Path, vm_id: &str) -> bool {
-    let ran = super::exec::run_exec_in_vm_captured_within(
+    let ran = super::exec::run_exec_in_vm_captured_by(
         vsock_socket,
         command,
         true,
         vm_id,
-        Some(crate::storage::write_set::RECORD_AFTER),
+        crate::storage::write_set::RECORD_AFTER,
     )
     .await;
     match ran {
@@ -10029,6 +10029,37 @@ mod tests {
         let none = None::<std::future::Ready<bool>>;
         let recorded = read_write_set(Arc::default(), read, after, &stopped, none).await;
         assert!(recorded.is_none(), "a stopped clone's set was read");
+    }
+
+    /// The recording restore holds `serve`'s one recording turn until it exits, and it exits
+    /// only once its blocking threads are done. A command that cannot reach the guest must not
+    /// leave one of them retrying the connect for longer than the command was given.
+    #[test]
+    fn a_recorded_command_that_cannot_connect_stops_retrying() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let connects = Arc::new(AtomicU32::new(0));
+        let counted = connects.clone();
+        std::thread::spawn(move || {
+            // Closed at once: the guest's exec server is not there.
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let command = recorded_command(true).unwrap();
+        assert!(!runtime.block_on(run_recorded_command(&command, &socket, "example-vm")));
+        // Waits for the blocking threads, as the restore's exit does.
+        drop(runtime);
+        let connects = connects.load(Ordering::SeqCst);
+        // 41 is every attempt of the connect's ladder.
+        assert!(connects < 41, "{connects} connect attempts");
     }
 
     /// Only `serve`'s own recording clone runs one: any other clone that records is somebody's.

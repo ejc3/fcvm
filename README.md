@@ -364,7 +364,7 @@ L1 through L4 work. FUSE at L2 took 3.8 to 6.3 times as long as at L1 ([results]
 ./fcvm serve --port 8090
 ```
 
-It listens on `127.0.0.1` and checks no credentials: the `local` keys below are placeholders. Run it only where you trust every local user and what the sandboxes run, since a sandbox can reach the host's own services by default.
+It listens on `127.0.0.1` and checks no credentials. Run it only where you trust every local user and what the sandboxes run, since a sandbox can reach the host's own services by default.
 
 Unless you ran the full setup with sudo, run `sudo ./fcvm setup --runtime-dir` before the first VM starts, or reboot after it. Otherwise the server's VMs may keep their state on disk, and it logs a warning each time it starts. On one x86 host with 96 hardware threads (2026-12-29), 100 sandboxes created at once had all answered their first command after 338 ms with that state on disk and 219 ms with it in memory (medians over three startup snapshots each way; [records](https://github.com/ejc3/fcvm-bench-records/tree/main/bench/corevelos/20261229)).
 

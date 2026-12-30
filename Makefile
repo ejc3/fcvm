@@ -1271,6 +1271,7 @@ _setup-fcvm:
 test-serve-sdk: build
 	@echo "==> Running ComputeSDK E2E test..."
 	cd tests && npm ci --ignore-scripts --no-audit --no-fund --silent
+	tests/node_modules/.bin/tsx tests/test_fcvm_provider.ts
 	tests/node_modules/.bin/tsx tests/test_serve_sdk.ts
 
 # ComputeSDK Burst TTI (computesdk/benchmarks' sandbox TTI task at a pinned commit) against

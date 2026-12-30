@@ -131,8 +131,12 @@ fn conventional_exec_socket(runtime_dir: &Path, error: anyhow::Error) -> Result<
 /// The guest VM takes several seconds to boot and start fc-agent with the exec server.
 /// This function retries the connection with exponential backoff to handle this startup delay.
 ///
-/// Returns a connected UnixStream on success.
-fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> {
+/// Returns a connected UnixStream on success. No attempt is retried once `until` has passed.
+fn connect_to_exec_server_with_retry(
+    vsock_socket: &Path,
+    until: Option<std::time::Instant>,
+) -> Result<UnixStream> {
+    let may_retry = |attempt| attempt < MAX_EXEC_CONNECT_ATTEMPTS && !passed(until);
     let mut attempt = 0;
     let mut delay_ms = INITIAL_RETRY_DELAY_MS;
     let mut waited_ms: u64 = 0;
@@ -143,7 +147,7 @@ fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> 
         // Connect to the vsock Unix socket
         let mut stream = match UnixStream::connect(vsock_socket) {
             Ok(s) => s,
-            Err(_) if attempt < MAX_EXEC_CONNECT_ATTEMPTS => {
+            Err(_) if may_retry(attempt) => {
                 debug!(attempt, delay_ms, "vsock socket not ready, retrying");
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 waited_ms += delay_ms;
@@ -168,7 +172,7 @@ fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> 
         // Send CONNECT command to Firecracker's vsock proxy
         let connect_cmd = format!("CONNECT {}\n", EXEC_VSOCK_PORT);
         if let Err(e) = stream.write_all(connect_cmd.as_bytes()) {
-            if attempt < MAX_EXEC_CONNECT_ATTEMPTS {
+            if may_retry(attempt) {
                 debug!(attempt, delay_ms, error = %e, "failed to send CONNECT, retrying");
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 waited_ms += delay_ms;
@@ -187,7 +191,7 @@ fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> 
         let n = match stream.read(&mut response) {
             Ok(n) => n,
             Err(e) => {
-                if attempt < MAX_EXEC_CONNECT_ATTEMPTS {
+                if may_retry(attempt) {
                     debug!(attempt, delay_ms, error = %e, "failed to read CONNECT response, retrying");
                     std::thread::sleep(Duration::from_millis(delay_ms));
                     waited_ms += delay_ms;
@@ -205,7 +209,7 @@ fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> 
         let response_str = String::from_utf8_lossy(&response[..n]);
 
         if !response_str.starts_with("OK ") {
-            if attempt < MAX_EXEC_CONNECT_ATTEMPTS {
+            if may_retry(attempt) {
                 // Exec server not ready yet, retry
                 if attempt == 1 || attempt % 10 == 0 {
                     // Log occasionally to avoid spam
@@ -242,6 +246,10 @@ fn connect_to_exec_server_with_retry(vsock_socket: &Path) -> Result<UnixStream> 
         }
         return Ok(stream);
     }
+}
+
+fn passed(until: Option<std::time::Instant>) -> bool {
+    until.is_some_and(|until| std::time::Instant::now() >= until)
 }
 
 /// Outcome of waiting for the agent's ACK line after sending a request.
@@ -515,12 +523,22 @@ pub fn connect_and_start_exec(
     request: &ExecRequest,
     vm_id: &str,
 ) -> Result<(UnixStream, SnapshotOrphanGuard)> {
+    connect_and_start_exec_until(vsock_socket, request, vm_id, None)
+}
+
+/// [`connect_and_start_exec`] that retries nothing once `until` has passed.
+fn connect_and_start_exec_until(
+    vsock_socket: &Path,
+    request: &ExecRequest,
+    vm_id: &str,
+    until: Option<std::time::Instant>,
+) -> Result<(UnixStream, SnapshotOrphanGuard)> {
     let request_json = serde_json::to_string(request)?;
     let state_file = StateManager::new(paths::state_dir()).state_file(vm_id);
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut stream = connect_to_exec_server_with_retry(vsock_socket)?;
+        let mut stream = connect_to_exec_server_with_retry(vsock_socket, until)?;
         // Capture the epoch baseline HERE — after this attempt's connection
         // exists, before the request is sent. Snapshot paths bump the epoch
         // after the pause but BEFORE the VM resumes, and a vsock CONNECT can
@@ -544,7 +562,7 @@ pub fn connect_and_start_exec(
 
         // Phase 1: send the request line.
         if let Err(e) = writeln!(stream, "{}", request_json).and_then(|()| stream.flush()) {
-            if attempt < MAX_ACK_ATTEMPTS {
+            if attempt < MAX_ACK_ATTEMPTS && !passed(until) {
                 debug!(attempt, error = %e, "exec request send failed; reconnecting to resend");
                 continue;
             }
@@ -585,7 +603,7 @@ pub fn connect_and_start_exec(
                 return Ok((stream, guard));
             }
             AckOutcome::NotAcked(reason) => {
-                if attempt < MAX_ACK_ATTEMPTS {
+                if attempt < MAX_ACK_ATTEMPTS && !passed(until) {
                     // Safe by construction: fc-agent never executes before GO,
                     // and this request never even got ACKed.
                     debug!(
@@ -990,6 +1008,31 @@ pub async fn run_exec_in_vm_captured_within(
     vm_id: &str,
     answer_within: Option<std::time::Duration>,
 ) -> Result<ExecOutput> {
+    run_captured(vsock_socket, command, in_container, vm_id, None, answer_within).await
+}
+
+/// [`run_exec_in_vm_captured`] for a caller that stops waiting after `limit`: the connect is
+/// not retried past it, and neither is a read of the answer. Dropping this future does not
+/// end its blocking thread, which the runtime waits for when it shuts down.
+pub async fn run_exec_in_vm_captured_by(
+    vsock_socket: &Path,
+    command: &[String],
+    in_container: bool,
+    vm_id: &str,
+    limit: std::time::Duration,
+) -> Result<ExecOutput> {
+    let until = Some(std::time::Instant::now() + limit);
+    run_captured(vsock_socket, command, in_container, vm_id, until, Some(limit)).await
+}
+
+async fn run_captured(
+    vsock_socket: &Path,
+    command: &[String],
+    in_container: bool,
+    vm_id: &str,
+    connect_until: Option<std::time::Instant>,
+    answer_within: Option<std::time::Duration>,
+) -> Result<ExecOutput> {
     debug!(
         socket = %vsock_socket.display(),
         command = ?command,
@@ -1012,7 +1055,8 @@ pub async fn run_exec_in_vm_captured_within(
         };
 
         // Connect, send the request, and complete the ACK/GO handshake
-        let (stream, guard) = connect_and_start_exec(&vsock_socket, &request, &vm_id)?;
+        let (stream, guard) =
+            connect_and_start_exec_until(&vsock_socket, &request, &vm_id, connect_until)?;
         let deadline = answer_within.map(|limit| std::time::Instant::now() + limit);
 
         // Capture the streams instead of printing them

@@ -5394,7 +5394,9 @@ mod tests {
             .await
             .unwrap();
             if !memory_here {
+                // As a `snapshot run --from` that still runs left it.
                 std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+                mark_fetch_of(&fake.dir(), true);
             }
             let taken = super::import_snapshot(
                 &host_of(&fake),
@@ -5413,6 +5415,59 @@ mod tests {
                 !memory_here,
                 "{said}"
             );
+            remove_snapshot_dir(&fake.dir()).await.unwrap();
+        }
+    }
+
+    /// Writes the file that `--from` writes beside the snapshot in `dir` that it installs.
+    fn mark_fetch_of(dir: &Path, starts_vm: bool) {
+        let json = std::fs::read(dir.join("config.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let generation = config["generation_id"].as_str().unwrap().parse().unwrap();
+        let mark = crate::commands::snapshot_remote::fetch_mark(dir, generation, starts_vm);
+        std::fs::write(mark, "").unwrap();
+    }
+
+    /// A snapshot that lacks its memory and that no `--from` installed stays as it is, so
+    /// `--from` does not tell its caller to wait for a command: an import with
+    /// `--memory-arrives` left it, or it is an overlay.
+    #[tokio::test]
+    async fn a_fetch_of_an_installed_snapshot_without_memory_does_not_say_to_wait() {
+        let (fake, archive) = exported().await;
+        for overlay in [false, true] {
+            super::import_snapshot(
+                &host_of(&fake),
+                ArchiveInput::InOrder(Cursor::new(archive.clone())),
+            )
+            .await
+            .unwrap();
+            std::fs::remove_file(fake.dir().join("memory.bin")).unwrap();
+            let taken = super::import_snapshot(
+                &host_of(&fake),
+                ArchiveInput::InOrder(Cursor::new(archive.clone())),
+            )
+            .await
+            .unwrap_err();
+            if overlay {
+                let path = fake.dir().join("config.json");
+                let json = std::fs::read(&path).unwrap();
+                let mut config: serde_json::Value = serde_json::from_slice(&json).unwrap();
+                config["overlay_of"] = serde_json::json!({
+                    "generation": uuid::Uuid::nil(), "files": {}
+                });
+                std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            }
+            let said = format!(
+                "{:#}",
+                crate::commands::snapshot_remote::explain_taken(taken)
+            );
+            assert!(!said.contains("wait for"), "{said}");
+            let how = if overlay {
+                "--memory-base"
+            } else {
+                "--memory-from"
+            };
+            assert!(said.contains(&format!("--snapshot {TAG} {how}")), "{said}");
             remove_snapshot_dir(&fake.dir()).await.unwrap();
         }
     }

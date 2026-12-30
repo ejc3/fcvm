@@ -147,6 +147,7 @@ impl Fetched {
 struct Taken {
     generation_id: Uuid,
     kind: SnapshotKind,
+    overlay_of: Option<serde_json::Value>,
 }
 
 /// What `--from` says when the snapshot's tag is taken. An import of an archive can be told to
@@ -161,33 +162,54 @@ pub fn explain_taken(error: anyhow::Error) -> anyhow::Error {
     let disk_only = config
         .as_ref()
         .is_some_and(|config| config.kind == SnapshotKind::DiskOnly);
-    let held = config.is_some_and(|config| hold_mark(dir, config.generation_id).exists());
-    if disk_only || dir.join(SNAPSHOT_MEMORY_FILE).exists() {
+    let marked = |starts_vm| {
+        let generation = config.as_ref().map(|config| config.generation_id);
+        generation.is_some_and(|generation| fetch_mark(dir, generation, starts_vm).exists())
+    };
+    let overlay = config
+        .as_ref()
+        .is_some_and(|config| config.overlay_of.is_some());
+    if overlay {
+        anyhow!(
+            "snapshot '{tag}' is on this host already, as an overlay on another snapshot, so start \
+             VMs of it with `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH \
+             that `fcvm snapshot hold` of that snapshot printed"
+        )
+    } else if disk_only || dir.join(SNAPSHOT_MEMORY_FILE).exists() {
         anyhow!(
             "snapshot '{tag}' is on this host already, so start VMs of it with \
              `fcvm snapshot run --snapshot {tag}` instead of --from"
         )
-    } else if held {
+    } else if marked(false) {
         anyhow!(
             "snapshot '{tag}' is here without its memory because `snapshot hold` has it, so start \
              VMs of it with `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH \
              that hold printed"
         )
-    } else {
+    } else if marked(true) {
         anyhow!(
             "snapshot '{tag}' is here without its memory because another command runs it, so wait \
              for that command to end; for several VMs then run `fcvm snapshot hold --from FILE` \
              once and `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH it \
              prints for each"
         )
+    } else {
+        anyhow!(
+            "snapshot '{tag}' is here without its memory, which `fcvm snapshot import \
+             --memory-arrives` leaves it, so start VMs of it with \
+             `fcvm snapshot run --snapshot {tag} --memory-from SOCK` and send its memory on \
+             SOCK, or delete it with `fcvm snapshots delete {tag}` and run this again"
+        )
     }
 }
 
-/// The file beside the snapshot directory `dir` that says a `snapshot hold --from` installs
-/// `generation`. It is written before the install, so no other command sees that generation
-/// without it, and it matches no generation that another command installs.
-fn hold_mark(dir: &Path, generation: Uuid) -> PathBuf {
-    dir.with_file_name(format!("{generation}.hold"))
+/// The file beside the snapshot directory `dir` that says a `--from` command installs
+/// `generation`: a `snapshot hold`, or with `starts_vm` a command that runs a VM of it. It is
+/// written before the install, so no other command sees that generation without it, it matches
+/// no generation that another command installs, and it goes when its command does.
+pub(crate) fn fetch_mark(dir: &Path, generation: Uuid, starts_vm: bool) -> PathBuf {
+    let what = if starts_vm { "run" } else { "hold" };
+    dir.with_file_name(format!("{generation}.{what}"))
 }
 
 /// Begin to fetch the snapshot that `from` has the URLs of, and install it. With `starts_vm` what a
@@ -209,12 +231,10 @@ async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool)
     let generation = Uuid::new_v4();
     let installed = paths::snapshot_dir().join(&fetch.tag);
     // A hold is the fetch that starts no VM of its own.
-    if !starts_vm {
-        let mark = hold_mark(&installed, generation);
-        work.owner.record(Resource::Temp { path: mark.clone() })?;
-        crate::paths::ensure_dir(paths::snapshot_dir())?;
-        std::fs::write(&mark, "").with_context(|| format!("writing {}", mark.display()))?;
-    }
+    let mark = fetch_mark(&installed, generation, starts_vm);
+    work.owner.record(Resource::Temp { path: mark.clone() })?;
+    crate::paths::ensure_dir(paths::snapshot_dir())?;
+    std::fs::write(&mark, "").with_context(|| format!("writing {}", mark.display()))?;
     work.owner.record(Resource::FetchedSnapshot {
         path: installed,
         generation,
