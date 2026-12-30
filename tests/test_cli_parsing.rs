@@ -748,7 +748,7 @@ fn errors_cut_url_queries_and_a_taken_tag_says_what_to_do() {
     let url = "http://store.example/manifest";
     let spaced = format!("{url}?name=Jane Doe&sig=TOKEN");
     let marks = format!("{url}?~-_-~");
-    let rows: [(&str, String, &str, &[&str]); 7] = [
+    let rows: [(&str, String, &str, &[&str]); 8] = [
         (
             "a config file that does not parse",
             said_by_fcvm(
@@ -761,6 +761,21 @@ fn errors_cut_url_queries_and_a_taken_tag_says_what_to_do() {
         (
             "a space in a query",
             said_by_fcvm(&["snapshot", "run", &spaced], None),
+            "store.example/manifest?...",
+            &["TOKEN", "Doe"],
+        ),
+        (
+            "a query that begins a later one",
+            said_by_fcvm(
+                &[
+                    "snapshot",
+                    "run",
+                    "--name",
+                    "http://example/a?name=Jane",
+                    &spaced,
+                ],
+                None,
+            ),
             "store.example/manifest?...",
             &["TOKEN", "Doe"],
         ),
