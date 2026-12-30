@@ -773,12 +773,13 @@ async fn create_sandbox(
         }
         warn!(name = %name, "Sandbox did not become healthy within {:?}", state.create_timeout);
         let _ = child.stop().await;
+        let mut detail = format!("not healthy within {}s", state.create_timeout.as_secs());
+        if let Some(failure) = failure {
+            detail = format!("{detail}: {failure}");
+        }
         return gateway_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "Failed to create sandbox: not healthy within {}s",
-                state.create_timeout.as_secs()
-            ),
+            format!("Failed to create sandbox: {detail}"),
         );
     };
     if let Err(detail) = accept_notice(&vm, &mut child) {
@@ -2131,6 +2132,40 @@ mod tests {
             body["error"],
             "Failed to create sandbox: fcvm podman run exited before the sandbox was ready: \
              exit status: 1: Error: the registry refused"
+        );
+    }
+
+    /// A run that reported its failure and has not exited by the deadline keeps its line.
+    #[tokio::test]
+    async fn a_failure_is_kept_when_the_run_outlives_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fcvm_bin = dir.path().join("fcvm");
+        let script = "#!/bin/sh\nprintf '%s' '{\"failed\":\"Error: the registry refused\"}' >&0\n\
+                      exec 0<&-\nexec sleep 300\n";
+        std::fs::write(&fcvm_bin, script).unwrap();
+        std::fs::set_permissions(&fcvm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin,
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(2),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: crate::cli::PullSide::Guest,
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
+            write_sets: None,
+        });
+        let request = serde_json::from_str(r#"{"image": "python:3.12-slim"}"#).unwrap();
+        let response = create_sandbox(State(state), Json(request)).await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"],
+            "Failed to create sandbox: not healthy within 2s: Error: the registry refused"
         );
     }
 
