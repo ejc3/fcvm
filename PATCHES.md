@@ -165,7 +165,9 @@ Each of these was a difference between the VM that was saved and the VM that cam
   ([`ff51fc62e`](https://github.com/ejc3/firecracker/commit/ff51fc62e)).
 - **A restored VM gets free memory in 2 MiB pages.** Its first write to each 4 KiB page of memory it
   never used read the snapshot's file and copied the page. Firecracker now maps those parts as fresh
-  memory ([`43e8b0c6b`](https://github.com/ejc3/firecracker/commit/43e8b0c6b)).
+  memory ([`43e8b0c6b`](https://github.com/ejc3/firecracker/commit/43e8b0c6b)). The snapshot's
+  maker names them once, because a search by each of 100 restores at a time took 183 ms
+  ([`abf623931`](https://github.com/ejc3/firecracker/commit/abf623931)).
 - **A snapshot in another build's format is refused** before any of it is read
   ([`17c582658`](https://github.com/ejc3/firecracker/commit/17c582658)).
 

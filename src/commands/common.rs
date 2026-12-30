@@ -2146,6 +2146,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         let (mut disk_arrival, mut save_base, mut prefault, mut mem_map) =
             (false, false, false, false);
         let (mut prefault_list, mut prefault_map, mut copy_ahead) = (false, false, false);
+        let mut free_ranges = false;
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2161,6 +2162,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "prefault-list" => prefault_list = true,
                     "prefault-map" => prefault_map = true,
                     "copy-ahead" => copy_ahead = true,
+                    "free-ranges" => free_ranges = true,
                     _ => {}
                 }
             }
@@ -2180,6 +2182,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             prefault_list,
             prefault_map,
             copy_ahead,
+            free_ranges,
         });
     }
 
@@ -2224,6 +2227,8 @@ pub(crate) struct FirecrackerVersion {
     pub prefault_map: bool,
     /// Whether there is `/snapshot/copy-ahead` (`copy-ahead` after `+fcvm.`).
     pub copy_ahead: bool,
+    /// Whether a File-backend load takes `mem_backend.free_ranges` (`free-ranges` after `+fcvm.`).
+    pub free_ranges: bool,
 }
 
 /// The pages that Firecracker puts in before a VM on held memory runs
@@ -3370,6 +3375,8 @@ pub enum MemoryBackend {
         /// The snapshot generation's recorded write set (`storage::write_set`), which
         /// Firecracker populates writable before the VM runs, when the file exists.
         write_set: Option<PathBuf>,
+        /// The parts of the file that hold only zeros (`SnapshotConfig::free_ranges`).
+        free_ranges: Option<Vec<[u64; 2]>>,
     },
     /// Use UFFD server for on-demand page loading (used by snapshot clones).
     /// MISSING faults on anonymous memory, resolved with UFFDIO_COPY: lazy, but every
@@ -5716,6 +5723,7 @@ pub async fn restore_from_snapshot(
             MemoryBackend::File {
                 memory_path,
                 write_set,
+                free_ranges,
             } => {
                 info!(
                     memory = %memory_path.display(),
@@ -5729,6 +5737,9 @@ pub async fn restore_from_snapshot(
                     backend_type: "File".to_string(),
                     backend_path: memory_path.display().to_string(),
                     write_set_path: write_set.map(|p| p.display().to_string()),
+                    free_ranges: free_ranges
+                        .clone()
+                        .filter(|_| firecracker_version.free_ranges),
                 }
             }
             MemoryBackend::Uffd { socket_path } | MemoryBackend::Arriving { socket_path, .. } => {
@@ -5740,6 +5751,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "Uffd".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
             MemoryBackend::UffdMinor { socket_path, .. } => {
@@ -5751,6 +5763,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "UffdMinor".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
             MemoryBackend::Prefilled { socket_path, .. } => {
@@ -5762,6 +5775,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "Prefilled".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
         };
@@ -6931,6 +6945,7 @@ pub fn build_snapshot_config(
         vmstate_path: snapshot_dir.join("vmstate.bin"),
         disk_path: crate::storage::snapshot::snapshot_disk_dir(snapshot_dir).join("disk.raw"),
         disk_extents: None,
+        free_ranges: None,
         created_at: jiff::Timestamp::now(),
         snapshot_type,
         // Prod builder always produces Full snapshots; the disk-only path (P2)
@@ -7847,12 +7862,14 @@ fn read_extra_files(reader: Option<ExtraFilesReader>) -> Result<Vec<(String, Vec
 /// snapshot (config.json present) without its extra files: a clone restored without a volume's
 /// inode table answers an error for every inode the guest held through it. A failure removes the
 /// temp directory and fails the snapshot. `commit_free`: the snapshot's memory is in
-/// --memory-dir.
+/// --memory-dir. `memory_is_complete`: nothing more is written to the staged memory file, so what
+/// is free in it can be recorded. A restore gives the guest zeros there without a look at the file.
 async fn stage_snapshot_files(
     temp_snapshot_dir: &Path,
     snapshot_config: &crate::storage::snapshot::SnapshotConfig,
     extra_files: Vec<(String, Vec<u8>)>,
     commit_free: bool,
+    memory_is_complete: bool,
 ) -> Result<()> {
     let written: Result<()> = async {
         for (filename, contents) in extra_files {
@@ -7884,6 +7901,13 @@ async fn stage_snapshot_files(
             .await
             .context("disk extent preparation task panicked")?
             .context("preparing snapshot disk extents")?;
+        }
+        if memory_is_complete {
+            let memory = temp_snapshot_dir.join("memory.bin");
+            config_to_write.free_ranges =
+                tokio::task::spawn_blocking(move || crate::uffd::free_ranges(&memory))
+                    .await
+                    .context("the search for free guest memory panicked")?;
         }
         let config_json = serde_json::to_string_pretty(&config_to_write)
             .context("serializing snapshot config")?;
@@ -10785,6 +10809,8 @@ pub async fn create_snapshot_core(
         &snapshot_config,
         extra_files,
         memory_dir.is_some(),
+        // An in-place save writes the VM's pages below.
+        in_place.is_none(),
     )
     .await?;
     let config_ms = staged.elapsed().as_secs_f64() * 1000.0;
@@ -11265,7 +11291,15 @@ pub async fn create_snapshot_ch(
         }
     }
 
-    stage_snapshot_files(&temp_snapshot_dir, &snapshot_config, extra_files, false).await?;
+    // The memory is in Cloud Hypervisor's own files.
+    stage_snapshot_files(
+        &temp_snapshot_dir,
+        &snapshot_config,
+        extra_files,
+        false,
+        false,
+    )
+    .await?;
     publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None).await?;
 
     info!(
@@ -18059,6 +18093,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 prefault_list: build.first() == Some(&"fcvm") && build.contains(&"prefault-list"),
                 prefault_map: build.first() == Some(&"fcvm") && build.contains(&"prefault-map"),
                 copy_ahead: build.first() == Some(&"fcvm") && build.contains(&"copy-ahead"),
+                free_ranges: build.first() == Some(&"fcvm") && build.contains(&"free-ranges"),
             })
         };
 
@@ -18793,6 +18828,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             prefault_list: false,
             prefault_map: false,
             copy_ahead: false,
+            free_ranges: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -18967,6 +19003,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let file = MemoryBackend::File {
             memory_path: "/tmp/memory.bin".into(),
             write_set: None,
+            free_ranges: None,
         };
         let prefilled = MemoryBackend::Prefilled {
             socket_path: "/tmp/prefilled.sock".into(),
@@ -19072,6 +19109,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             mem_backend: MemBackend {
                 backend_path: "/snap/memory.bin".to_string(),
                 write_set_path: None,
+                free_ranges: None,
                 backend_type: "File".to_string(),
             },
             track_dirty_pages: None,

@@ -222,6 +222,14 @@ pub struct SnapshotConfig {
     /// that do not report extents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_extents: Option<u64>,
+    /// The parts of the memory file, as offset and length, that hold only zeros, in whole 2 MiB
+    /// blocks (`crate::uffd::free_ranges`). A File restore gets them, so that Firecracker
+    /// does not look for them itself: on btrfs and tmpfs, 100 restores of one snapshot at once
+    /// waited over 180 ms for each other there. The memory file does not change after this is
+    /// recorded. `None` for a snapshot written before this field existed, one without a memory
+    /// file, or on a filesystem whose answer cannot be relied on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_ranges: Option<Vec<[u64; 2]>>,
     pub created_at: jiff::Timestamp,
     /// Type of snapshot: User (explicit) or System (auto-generated cache)
     pub snapshot_type: SnapshotType,
@@ -1305,6 +1313,7 @@ mod tests {
             vmstate_path: PathBuf::from("/path/to/vmstate.bin"),
             disk_path: PathBuf::from("/path/to/disk.raw"),
             disk_extents: None,
+            free_ranges: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1534,6 +1543,7 @@ mod tests {
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
             disk_extents: None,
+            free_ranges: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1646,6 +1656,7 @@ mod tests {
                 vmstate_path: PathBuf::from("/vmstate.bin"),
                 disk_path: PathBuf::from("/disk.raw"),
                 disk_extents: None,
+                free_ranges: None,
                 created_at: jiff::Timestamp::now(),
                 snapshot_type: SnapshotType::System,
                 kind: SnapshotKind::Full,
@@ -1745,6 +1756,7 @@ mod tests {
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
             disk_extents: None,
+            free_ranges: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::System,
             kind: SnapshotKind::Full,
@@ -1969,6 +1981,7 @@ mod tests {
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
             disk_extents: None,
+            free_ranges: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,

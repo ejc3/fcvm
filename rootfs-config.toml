@@ -250,7 +250,7 @@ archives = [
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead.free-ranges.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (106 at this commit, which also reads 6), checked
 # before anything is decoded. A file
@@ -275,7 +275,7 @@ archives = [
 [firecracker]
 repo = "ejc3/firecracker"
 branch = "fcvm/free-memory-ff51fc62"
-commit = "43e8b0c6bb75512a963a7fb94136d6d7ad7f9ca1"
+commit = "abf6239312b163f52e6029d19cc7802ee96c4e66"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

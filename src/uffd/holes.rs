@@ -3,6 +3,7 @@
 //! still holes when a page server is about to map one.
 
 use std::fs::File;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -494,6 +495,73 @@ pub(crate) fn data_runs_from_page_cache(
         runs.push((reached, len));
     }
     Ok(runs)
+}
+
+/// The blocks that Firecracker maps as fresh memory where a memory file is free: its huge pages.
+const FREE_BLOCK: u64 = 2 << 20;
+
+/// The most free ranges that are recorded, as many as Firecracker maps.
+const MAX_FREE_RANGES: usize = 256;
+
+/// The time a snapshot may take to look for its free memory. Seeks in a file with many dirty runs
+/// are slow on btrfs ([`flush_for_hole_walk`]). What is not reached counts as data.
+const FREE_RANGES_LIMIT: Duration = Duration::from_millis(100);
+
+/// The parts of the memory file at `path` that are holes, as offset and length, in whole
+/// [`FREE_BLOCK`]s, the longest [`MAX_FREE_RANGES`] of them, in order. `None` where the filesystem's
+/// answer cannot be relied on, or where there is no such file.
+pub(crate) fn free_ranges(path: &Path) -> Option<Vec<[u64; 2]>> {
+    let look = || -> Result<Option<Vec<[u64; 2]>>> {
+        let file = File::open(path)?;
+        if !page_cache_answers_seeks(fstatfs(&file)?.filesystem_type()) {
+            return Ok(None);
+        }
+        let len = file.metadata()?.len();
+        let runs = data_runs_from_page_cache(&file, len, FREE_RANGES_LIMIT)?;
+        Ok(Some(free_blocks_between(&runs, len)))
+    };
+    match look() {
+        Ok(ranges) => ranges,
+        Err(error) if is_not_found(&error) => None,
+        Err(error) => {
+            warn!(memory = %path.display(), error = %format!("{error:#}"),
+                "the snapshot's free memory is not recorded");
+            None
+        }
+    }
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The whole blocks between `runs`, the data of a file of `len` bytes in order.
+fn free_blocks_between(runs: &[(u64, u64)], len: u64) -> Vec<[u64; 2]> {
+    let mut free = Vec::new();
+    let mut from = 0;
+    for &(start, end) in runs.iter().chain([&(len, len)]) {
+        let (first, last) = (
+            from / FREE_BLOCK * FREE_BLOCK,
+            start / FREE_BLOCK * FREE_BLOCK,
+        );
+        let first = if first < from {
+            first + FREE_BLOCK
+        } else {
+            first
+        };
+        if first < last {
+            free.push([first, last - first]);
+        }
+        from = end;
+    }
+    if free.len() > MAX_FREE_RANGES {
+        free.sort_unstable_by_key(|&[_, len]| std::cmp::Reverse(len));
+        free.truncate(MAX_FREE_RANGES);
+        free.sort_unstable();
+    }
+    free
 }
 
 /// Whether `SEEK_DATA` and `SEEK_HOLE` on `filesystem` take a page that is dirty in the page cache
@@ -1074,5 +1142,37 @@ mod tests {
             [(0, page), (2 * page, 3 * page)],
             "the third run is not reached"
         );
+    }
+
+    /// Only whole free blocks are listed, whatever lies around the data, and nothing that has data.
+    #[test]
+    fn free_ranges_are_the_whole_blocks_without_data() {
+        use std::os::unix::fs::FileExt;
+        const B: u64 = FREE_BLOCK;
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("memory.bin");
+        assert_eq!(free_ranges(&path), None);
+        let file = File::create(&path).unwrap();
+        file.set_len(8 * B + 4096).unwrap();
+        assert_eq!(free_ranges(&path).unwrap(), [[0, 8 * B]]);
+        // Data in the last page of block 1, across blocks 3 and 4, and at the start of block 6.
+        file.write_all_at(&[1; 4096], 2 * B - 4096).unwrap();
+        file.write_all_at(&[1; 8192], 4 * B - 4096).unwrap();
+        file.write_all_at(&[1], 6 * B).unwrap();
+        assert_eq!(
+            free_ranges(&path).unwrap(),
+            [[0, B], [2 * B, B], [5 * B, B], [7 * B, B]]
+        );
+    }
+
+    #[test]
+    fn the_longest_free_ranges_are_kept() {
+        const B: u64 = FREE_BLOCK;
+        // One free block after each of 300 blocks of data, and ten at the end.
+        let runs: Vec<_> = (0..300).map(|i| (2 * i * B, (2 * i + 1) * B)).collect();
+        let free = free_blocks_between(&runs, 609 * B);
+        assert_eq!(free.len(), MAX_FREE_RANGES);
+        assert_eq!(free.last(), Some(&[599 * B, 10 * B]));
+        assert!(free.is_sorted());
     }
 }
