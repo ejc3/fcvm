@@ -185,6 +185,11 @@ pub struct FirecrackerConfig {
     /// None (the default) is skip-serialized so existing keys are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_boot_args: Option<String>,
+    /// The virtio devices are on PCI (Firecracker's `--enable-pci`) and not on MMIO.
+    /// Firecracker restores a snapshot on the transport it was made with, whatever its
+    /// arguments say, so the two transports must not share one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pci_transport: bool,
     /// Build identity (`utils::image_disk_digest`, the SHA-256) of the attached
     /// image-delivery disk (overlay storage image or Docker archive). The disk's PATH is
     /// content-addressed by image digest and so survives rebuilds — but
@@ -311,6 +316,7 @@ impl Default for FirecrackerConfig {
             drive_queues: None,
             agent_strace: false,
             extra_boot_args: None,
+            pci_transport: false,
             image_disk_identity: None,
             image_disk_pmem: false,
             host_dns: Vec::new(),
@@ -458,11 +464,16 @@ impl std::fmt::Display for ImageMode {
 /// stops an x86 guest from probing the bus the passthrough devices sit on.
 /// Firecracker adds `pci=off` itself when its PCI transport is off, so leaving the
 /// static arguments as they are keeps every existing snapshot key.
+/// With it on the NIC is a PCI device, which udev renames to enp0s<slot>. fc-agent and fcvm
+/// configure "eth0", so the guest keeps the kernel's name. That is added here and not in a
+/// kernel profile, because a restored clone's relaunch after a guest reboot takes no
+/// arguments from its profile.
 pub fn launch_boot_args(static_args: &str, runtime_args: &str, pci_transport: bool) -> String {
     static_args
         .split_whitespace()
         .chain(runtime_args.split_whitespace())
         .filter(|arg| !(pci_transport && *arg == "pci=off"))
+        .chain(pci_transport.then_some("net.ifnames=0"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -575,6 +586,12 @@ impl FirecrackerConfig {
         guest.dedup();
         keyed.port_mappings = guest;
         std::borrow::Cow::Owned(keyed)
+    }
+
+    /// This config with its virtio devices on PCI, or not.
+    pub fn on_pci(mut self, pci_transport: bool) -> Self {
+        self.pci_transport = pci_transport;
+        self
     }
 
     /// This config with its image disk attached as virtio-pmem, or as a drive.
@@ -859,7 +876,11 @@ mod tests {
             !pci.split_whitespace().any(|arg| arg == "pci=off"),
             "pci=off reaches a guest whose devices are on PCI: {pci}"
         );
-        assert!(pci.ends_with("fuse_readers=8"), "{pci}");
+        assert!(pci.contains("fuse_readers=8"), "{pci}");
+        assert!(
+            pci.split_whitespace().any(|arg| arg == "net.ifnames=0"),
+            "udev renames eth0, which fc-agent and fcvm configure: {pci}"
+        );
 
         let mmio = launch_boot_args(static_boot_args(), "fuse_readers=8", false);
         assert_eq!(mmio, format!("{} fuse_readers=8", static_boot_args()));
@@ -922,6 +943,15 @@ mod tests {
             data_dir: "/mnt/fcvm-btrfs".into(),
             ..Default::default()
         }
+    }
+
+    /// The devices of a snapshot stay on the transport it was made with, so a VM asked to
+    /// run on the other one must not restore it.
+    #[test]
+    fn the_transport_is_part_of_the_snapshot_key() {
+        let mut pci = test_config();
+        pci.pci_transport = true;
+        assert_ne!(pci.snapshot_key(), test_config().snapshot_key());
     }
 
     #[test]

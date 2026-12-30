@@ -64,12 +64,22 @@ impl GpuDriverImage {
 
 impl RuntimeConfig {
     /// The extra arguments a Firecracker spawned from this config receives: the
-    /// configured ones, else `FCVM_FIRECRACKER_ARGS`.
+    /// configured ones and `FCVM_FIRECRACKER_ARGS`.
     pub fn effective_firecracker_args(&self) -> Option<String> {
-        self.firecracker_args
-            .clone()
-            .or_else(|| std::env::var("FCVM_FIRECRACKER_ARGS").ok())
+        let own = std::env::var("FCVM_FIRECRACKER_ARGS").ok();
+        joined_firecracker_args(self.firecracker_args.as_deref(), own.as_deref())
     }
+}
+
+/// `configured`, then what `own` adds to it. Firecracker refuses an argument given twice.
+fn joined_firecracker_args(configured: Option<&str>, own: Option<&str>) -> Option<String> {
+    let configured: Vec<&str> = configured.unwrap_or("").split_whitespace().collect();
+    let added = own
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|arg| !(arg.starts_with("--") && configured.contains(arg)));
+    let all: Vec<&str> = configured.iter().copied().chain(added).collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 /// Vsock base port for volume servers (used by both podman and snapshot commands)
@@ -11261,6 +11271,26 @@ pub async fn create_snapshot_ch(
 
 #[cfg(test)]
 mod tests {
+    /// The default kernel profile sets Firecracker arguments, and FCVM_FIRECRACKER_ARGS
+    /// still reaches a VM on it.
+    #[test]
+    fn own_firecracker_arguments_add_to_the_profiles() {
+        let joined = super::joined_firecracker_args;
+        assert_eq!(
+            joined(Some("--enable-pci"), Some("--level Debug --enable-pci")).as_deref(),
+            Some("--enable-pci --level Debug")
+        );
+        assert_eq!(
+            joined(Some("--enable-pci"), None).as_deref(),
+            Some("--enable-pci")
+        );
+        assert_eq!(
+            joined(None, Some("--no-seccomp")).as_deref(),
+            Some("--no-seccomp")
+        );
+        assert_eq!(joined(None, None), None);
+    }
+
     /// The namespace holder is not in fcvm's process group. In it, the Ctrl+C that fcvm
     /// handles also killed the holder, and the run loop could report that death and exit 1
     /// instead of shutting down cleanly (`test_ctrlc_via_terminal`).

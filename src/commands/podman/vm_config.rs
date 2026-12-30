@@ -1889,6 +1889,8 @@ pub(crate) fn build_launch_config(
         drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args: effective_extra_boot_args(runtime_config, args),
+        // Launch-only config: the backend decides from the Firecracker arguments.
+        pci_transport: false,
         // Launch-only config: never hashed into a snapshot key, so the image
         // disk's build identity is not resolved here.
         image_disk_identity: None,
