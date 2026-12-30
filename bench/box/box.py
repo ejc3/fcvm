@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run a benchmark on a machine of its own: launch, set up, smoke test, measure, copy back, shut down. See README.md."""
-import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, tomllib
+import fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,11 +70,12 @@ class Job:
 
     def note(self, **change):
         """Record a change of state, whole or not at all: a restart goes on from here."""
-        state = self.state | change | {"at": time.strftime("%F %T")}
-        new = self.dir / "state.json.new"
-        new.write_text(json.dumps(state, indent=1))
-        new.rename(self.dir / "state.json")
         with open(self.dir / "logs/driver.log", "a") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)  # `resume` writes while the driver it replaces may
+            state = self.state | change | {"at": time.strftime("%F %T")}
+            new = self.dir / "state.json.new"
+            new.write_text(json.dumps(state, indent=1))
+            new.rename(self.dir / "state.json")
             log.write(f"{state['at']} {state.get('status')} {state.get('phase', '')} {change.get('why', '')}\n")
 
     def log(self, name):
@@ -353,7 +354,8 @@ def start(job):
         (job.dir / "results").mkdir()
     where = Path.home() / ".config/systemd/user" / unit(job)
     where.parent.mkdir(parents=True, exist_ok=True)
-    where.write_text(f"[Unit]\nDescription=fcvm benchmark {job.name}\n[Service]\nWorkingDirectory={job.dir}\nEnvironment=\"PATH={os.environ['PATH']}\"\n"
+    env = "\n".join(f'Environment="{name}={os.environ[name]}"' for name in ("PATH", "BENCH_BOX_KEY") if name in os.environ)
+    where.write_text(f"[Unit]\nDescription=fcvm benchmark {job.name}\n[Service]\nWorkingDirectory={job.dir}\n{env}\n"
                      f"ExecStart={sys.executable} {HERE / 'box.py'} drive {job.dir}\nRestart=on-failure\nRestartSec=30\n"
                      "[Install]\nWantedBy=default.target\n")
     job.note(status="STARTING", driver=None, why="")

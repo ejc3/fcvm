@@ -239,6 +239,18 @@ class BoxTest(unittest.TestCase):
         self.assertNotEqual(box.unit(self.job), box.unit(other))
         self.assertNotEqual(box.Box(self.job).owner(), box.Box(other).owner())
 
+    def test_two_writers_of_the_state_lose_nothing(self):
+        jobs = [box.Job(self.dir) for _ in range(8)]
+        threads = [threading.Thread(target=lambda n=n: [jobs[n].note(**{f"k{n}_{i}": 1}) for i in range(20)]) for n in range(8)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(len([k for k in self.job.state if k.startswith("k")]), 160)
+
+    def test_the_driver_gets_the_key_that_start_was_given(self):
+        with patch.dict(os.environ, BENCH_BOX_KEY="/keys/example"):
+            self.start({"enable": (1, "no")})
+        self.assertIn('"BENCH_BOX_KEY=/keys/example"', next(self.dir.glob(".config/systemd/user/*.service")).read_text())
+
     def start(self, answers):
         """Start the job where systemctl and loginctl answer as told. Returns why it was refused."""
         def answer(argv, log=None, timeout=None):
