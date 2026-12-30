@@ -38,7 +38,7 @@ pub(super) async fn in_store(
     let given = given.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let name = |digest: &str| format!("{prefix}{}{suffix}", &digest[..12]);
-        copy_under_digest(&given, &dir, name)
+        copy_under_digest_by(&given, &dir, name, copy_in_few_pieces)
             .with_context(|| format!("[guest] {} in rootfs-config.toml", given.display()))
     })
     .await
@@ -230,16 +230,49 @@ fn copy_beside(
     given: &Path,
     dir: &Path,
 ) -> Result<(super::StoreTemp, std::fs::File)> {
+    let (temp, copy) = temp_in(dir)?;
+    crate::storage::pmem_store::copy_image(from, &copy, from.metadata()?.len())
+        .with_context(|| format!("copying {} into the store", given.display()))?;
+    copy.sync_all().context("syncing the copy")?;
+    Ok((temp, copy))
+}
+
+/// An empty file under a temporary name in `dir`.
+fn temp_in(dir: &Path) -> Result<(super::StoreTemp, std::fs::File)> {
     crate::paths::ensure_dir(dir)?;
     let temp = super::StoreTemp::new(&dir.join("given"))?;
-    let copy = std::fs::File::options()
+    let file = std::fs::File::options()
         .read(true)
         .write(true)
         .create_new(true)
         .open(temp.path())
         .with_context(|| format!("creating {}", temp.path().display()))?;
-    crate::storage::pmem_store::copy_image(from, &copy, from.metadata()?.len())
-        .with_context(|| format!("copying {} into the store", given.display()))?;
+    Ok((temp, file))
+}
+
+/// The extents a guest file's copy may share with the file it is of.
+const MAX_SHARED_EXTENTS: u64 = 512;
+
+/// [`copy_beside`] for what every VM's disk is a reflink of. A reflink costs its source's
+/// extents, and the reflinks of one file wait for each other. A btrfs that compresses cuts a
+/// file into extents of 128 KiB: a snapshot's disk of 4,998 took 15 ms to copy, and starts from it
+/// stopped at 43 a second on a machine that then did 256. So the copy shares the blocks of a
+/// file in few extents, and any other is written uncompressed (nodatacow), which its reflinks
+/// are too: a file in many extents, and one of another filesystem, whatever its extents are.
+fn copy_in_few_pieces(
+    from: &std::fs::File,
+    given: &Path,
+    dir: &Path,
+) -> Result<(super::StoreTemp, std::fs::File)> {
+    let (temp, copy) = temp_in(dir)?;
+    // A filesystem that does not say how many there are may still share them.
+    let few = crate::storage::extents::extents_up_to(from, MAX_SHARED_EXTENTS)
+        .map_or(true, |extents| extents <= MAX_SHARED_EXTENTS);
+    if !few || crate::storage::disk::reflink_into(from, &copy).is_err() {
+        crate::storage::inode_flags::make_nodatacow(&copy);
+        crate::storage::pmem_store::copy_data_runs(from, &copy, from.metadata()?.len())
+            .with_context(|| format!("copying {} into the store", given.display()))?;
+    }
     copy.sync_all().context("syncing the copy")?;
     Ok((temp, copy))
 }
@@ -272,6 +305,82 @@ mod tests {
             2,
             "a temp is left"
         );
+    }
+
+    /// The store's copy of `given`, in `dir`, and how many extents it has.
+    async fn stored_in(dir: &Path, given: &Path) -> (std::fs::File, u64) {
+        let stored = in_store(given, dir.to_path_buf(), "given-", ".raw").await;
+        let stored = std::fs::File::open(stored.unwrap()).unwrap();
+        let extents = crate::storage::extents::extents_up_to(&stored, u64::MAX).unwrap();
+        (stored, extents)
+    }
+
+    /// Every VM's disk is a reflink of the store's root disk, and a reflink costs its source's
+    /// extents. A file in many of them, as a compressed one is, is stored in few; one in few
+    /// shares its blocks with the store's copy.
+    #[tokio::test]
+    async fn a_root_disk_in_many_extents_is_stored_in_few() {
+        use crate::storage::extents::{extents_up_to, unshared_ranges};
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
+        let store = dir.path().join("rootfs");
+        // Blocks written last to first, each to the disk before the next, are an extent each,
+        // with no hole between them.
+        let (given, blocks) = (dir.path().join("many.ext4"), MAX_SHARED_EXTENTS + 88);
+        let file = std::fs::File::create_new(&given).unwrap();
+        for block in (0..blocks).rev() {
+            file.write_all_at(&[block as u8 | 1; 4096], block * 4096)
+                .unwrap();
+            file.sync_data().unwrap();
+        }
+        let many = extents_up_to(&std::fs::File::open(&given).unwrap(), u64::MAX).unwrap();
+        assert!(many > MAX_SHARED_EXTENTS, "control: {many} extents");
+        let (copy, extents) = stored_in(&store, &given).await;
+        assert!(
+            extents <= MAX_SHARED_EXTENTS && extents < many,
+            "the copy of a file of {many} extents has {extents}"
+        );
+        let mut got = vec![0; (blocks * 4096) as usize];
+        copy.read_exact_at(&mut got, 0).unwrap();
+        assert!(
+            got == std::fs::read(&given).unwrap(),
+            "the copy has other bytes"
+        );
+
+        let given = dir.path().join("few.ext4");
+        std::fs::write(&given, [5u8; 1 << 20]).unwrap();
+        std::fs::File::open(&given).unwrap().sync_all().unwrap();
+        let (copy, _) = stored_in(&store, &given).await;
+        assert_eq!(unshared_ranges(&copy).unwrap(), []);
+    }
+
+    /// A file of another filesystem cannot share its blocks, and its bytes went into a file that
+    /// a store on a compressing btrfs cut into extents of 128 KiB.
+    #[tokio::test]
+    async fn a_root_disk_of_another_filesystem_is_stored_in_few_extents() {
+        use crate::storage::inode_flags::{inode_flags, set_inode_flags, FS_COMPR_FL};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
+        // A memfd and not a file in /dev/shm, which is 64 MiB in a container.
+        // SAFETY: the name is a C string, and the descriptor is checked and owned here alone.
+        let memory = unsafe {
+            let fd = libc::memfd_create(c"rootfs".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            std::fs::File::from_raw_fd(fd)
+        };
+        std::io::Write::write_all(&mut &memory, &vec![7u8; 80 << 20]).unwrap();
+        let given = PathBuf::from(format!("/proc/self/fd/{}", memory.as_raw_fd()));
+        let store = std::fs::File::open(dir.path()).unwrap();
+        set_inode_flags(&store, inode_flags(&store).unwrap() | FS_COMPR_FL).unwrap();
+
+        let plain = dir.path().join("plain-copy");
+        std::fs::copy(&given, &plain).unwrap();
+        let plain = std::fs::File::open(&plain).unwrap();
+        plain.sync_all().unwrap();
+        let cut = crate::storage::extents::extents_up_to(&plain, u64::MAX).unwrap();
+        assert!(cut > MAX_SHARED_EXTENTS, "control: {cut} extents");
+        let (_, extents) = stored_in(dir.path(), &given).await;
+        assert!(extents <= MAX_SHARED_EXTENTS, "{extents} extents");
     }
 
     /// A build that fixes its times and lengths can differ in one byte alone. The lookup's
