@@ -102,6 +102,19 @@ impl Mapping {
         Self { addr, len }
     }
 
+    /// Map the first `len` bytes of `file` and lock them in memory. The kernel may take a clean
+    /// page back at any time to free memory, and the next read then sends a READ although nobody
+    /// invalidated the file (#3203). It does not take a locked page. An invalidation
+    /// (FUSE_NOTIFY_INVAL_INODE) unmaps and drops a locked page like any other, so with the lock
+    /// a READ means the file was invalidated.
+    fn locked(file: &File, len: usize) -> Self {
+        let mapping = Self::new(file, len);
+        // SAFETY: locks exactly the mapping just made; munmap unlocks it.
+        let rc = unsafe { libc::mlock(mapping.addr, mapping.len) };
+        assert_eq!(rc, 0, "mlock: {}", std::io::Error::last_os_error());
+        mapping
+    }
+
     fn bytes(&self) -> Vec<u8> {
         // SAFETY: the mapping is `len` bytes long and lives as long as self.
         unsafe { std::slice::from_raw_parts(self.addr as *const u8, self.len) }.to_vec()
@@ -120,6 +133,20 @@ fn pread(file: &File, len: usize) -> Vec<u8> {
     let n = file.read_at(&mut buf, 0).expect("pread through the mount");
     buf.truncate(n);
     buf
+}
+
+/// Ask the kernel to drop `file`'s clean cached pages, as it does by itself when it needs memory.
+/// It leaves a mapped page, and an unmapped one that something else holds a reference to.
+fn drop_unmapped_pages(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: advice on an open descriptor; no memory is passed.
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(
+        rc,
+        0,
+        "posix_fadvise: {}",
+        std::io::Error::from_raw_os_error(rc)
+    );
 }
 
 fn show(bytes: &[u8]) -> String {
@@ -259,6 +286,8 @@ fn a_held_descriptor_on_an_unchanged_file_reads_from_the_page_cache() {
             show(&body("s1", 4096)),
             "{label}"
         );
+        let locked = Mapping::locked(&held, 4096);
+        drop_unmapped_pages(&held);
         std::thread::sleep(PAST_ATTR_TIMEOUT);
 
         let (getattrs, reads) = (
@@ -281,6 +310,7 @@ fn a_held_descriptor_on_an_unchanged_file_reads_from_the_page_cache() {
             "{label}: READ requests for a file nobody changed"
         );
 
+        drop(locked);
         drop(held);
         drop(fuse);
         cleanup(&data_dir, &mount_dir);
@@ -306,17 +336,23 @@ fn own_writes_keep_their_cached_pages_with_the_writeback_cache() {
         .create_new(true)
         .open(&mounted)
         .expect("create through the mount");
+    // The locked page and the READs counted when it was locked, after the first write.
+    let mut locked: Option<(Mapping, u64)> = None;
     // Two rounds, so the second write lands on a file the first refresh already recorded.
     for round in ["w1", "w2"] {
         file.write_all_at(&body(round, 4096), 0)
             .expect("write through the mount");
         file.sync_all().expect("fsync through the mount");
+        let (_, reads) = locked.get_or_insert_with(|| {
+            let mapping = Mapping::locked(&file, 4096);
+            (mapping, fuse.server_requests("read"))
+        });
+        drop_unmapped_pages(&file);
         std::thread::sleep(PAST_ATTR_TIMEOUT);
 
-        let (writes, getattrs, reads) = (
+        let (writes, getattrs) = (
             fuse.server_requests("write"),
             fuse.server_requests("getattr"),
-            fuse.server_requests("read"),
         );
         assert!(writes > 0, "{round}: the write never reached the server");
         assert_eq!(
@@ -331,11 +367,12 @@ fn own_writes_keep_their_cached_pages_with_the_writeback_cache() {
         );
         assert_eq!(
             fuse.server_requests("read"),
-            reads,
+            *reads,
             "{round}: READ requests after the mount's own write"
         );
     }
 
+    drop(locked);
     drop(file);
     drop(fuse);
     cleanup(&data_dir, &mount_dir);
