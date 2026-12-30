@@ -59,6 +59,18 @@ impl World {
     /// A coordinator with templates for the class in `regions` (none: no group of it), which
     /// resumes the stored state if there is one. `edit` changes that state first.
     fn coordinator(&self, regions: &[&str], edit: impl Fn(&mut State)) -> Coordinator {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<store::StoreCmd>();
+        tokio::spawn(store_writes(self.stored.clone(), rx));
+        self.coordinator_on(regions, edit, tx)
+    }
+
+    /// [`World::coordinator`] writing its state to `tx`.
+    fn coordinator_on(
+        &self,
+        regions: &[&str],
+        edit: impl Fn(&mut State),
+        tx: store::StoreTx,
+    ) -> Coordinator {
         let config = Config {
             power_managed: true,
             sleep_without_new_viewer_secs: 0,
@@ -69,18 +81,6 @@ impl World {
             None => State::new(config, self.now_ms()),
         };
         edit(&mut state);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<store::StoreCmd>();
-        let stored = self.stored.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                if let Some(bytes) = cmd.bytes {
-                    *stored.lock().unwrap() = Some(bytes.to_vec());
-                }
-                if let Some(ack) = cmd.ack {
-                    let _ = ack.send(true);
-                }
-            }
-        });
         let launched = if regions.is_empty() {
             Vec::new()
         } else {
@@ -160,6 +160,21 @@ impl Coordinator {
         drop(self.handle);
         // Its launcher ends at the next change of the channels the actor held.
         sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Stores what each command of `rx` carries and answers it.
+async fn store_writes(
+    stored: Arc<Mutex<Option<Vec<u8>>>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<store::StoreCmd>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        if let Some(bytes) = cmd.bytes {
+            *stored.lock().unwrap() = Some(bytes.to_vec());
+        }
+        if let Some(ack) = cmd.ack {
+            let _ = ack.send(true);
+        }
     }
 }
 
@@ -409,4 +424,43 @@ async fn an_emptied_region_leaves_the_meter() {
     assert_eq!(lists, ["us-east-2"; 2]);
     assert_eq!(w.state().unwrap().fleet.spend.usd_per_hour, 0.0);
     c.crash().await;
+}
+
+/// No host is listed, launched or terminated before the coordinator's first write is stored:
+/// until then another coordinator may own the state object, and these hosts (#3170).
+#[tokio::test(start_paused = true)]
+async fn hosts_are_not_touched_before_the_first_state_write_is_stored() {
+    // No host, so one is to be launched; two, so one is to be terminated.
+    for (left, wanted) in [
+        (&[][..], "launch us-east-1 "),
+        (&["i-a", "i-b"][..], "terminate us-east-1 "),
+    ] {
+        let w = World::new(HostClass::Gpu);
+        for id in left {
+            w.left_running("us-east-1", id);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<store::StoreCmd>();
+        let c = w.coordinator_on(&["us-east-1"], |_| (), tx);
+        // The first write stays unanswered while the coordinator sends ten more commands,
+        // one for each of its store ticks.
+        let held = async {
+            let first = rx.recv().await.expect("the coordinator runs");
+            for _ in 0..10 {
+                rx.recv().await.expect("the coordinator runs");
+            }
+            first
+        };
+        let first = tokio::time::timeout(Duration::from_secs(120), held)
+            .await
+            .expect("the coordinator's store commands");
+        assert_eq!(w.ec2.calls(), Vec::<String>::new(), "{wanted}");
+        // It is stored, and so is every later one.
+        first.ack.expect("answered").send(true).unwrap();
+        tokio::spawn(store_writes(w.stored.clone(), rx));
+        until(wanted, || {
+            w.ec2.calls().iter().any(|call| call.starts_with(wanted))
+        })
+        .await;
+        c.crash().await;
+    }
 }

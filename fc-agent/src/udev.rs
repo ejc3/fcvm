@@ -108,7 +108,8 @@ fn retire() -> Result<usize> {
         .stdout(std::process::Stdio::null())
         .spawn()
         .context("spawning udevadm")?;
-    if !ended_by(udevadm.id(), Instant::now() + COMMAND_LIMIT) {
+    let deadline = Instant::now() + COMMAND_LIMIT;
+    if !child_ended_by(&mut udevadm, deadline, crate::exec_record::pidfd_open) {
         let _ = udevadm.kill();
         let _ = udevadm.wait();
         bail!("udevd did not answer udevadm within {COMMAND_LIMIT:?}");
@@ -150,14 +151,38 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
+/// Opens a descriptor of a process: [`crate::exec_record::pidfd_open`].
+type OpenPidfd = fn(libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd>;
+
+/// Whether this process's own `child` has ended by `deadline`. With no descriptor of it, a
+/// full descriptor table say, the parent still has its wait status to ask for.
+fn child_ended_by(child: &mut std::process::Child, deadline: Instant, open: OpenPidfd) -> bool {
+    match open(child.id() as libc::pid_t) {
+        Ok(pidfd) => readable_by(&pidfd, deadline),
+        Err(_) => loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                _ => return false,
+            }
+        },
+    }
+}
+
 /// Whether process `pid` has ended by `deadline`. One that cannot be looked at, for want of a
 /// descriptor say, has not.
 fn ended_by(pid: u32, deadline: Instant) -> bool {
+    match crate::exec_record::pidfd_open(pid as libc::pid_t) {
+        Ok(pidfd) => readable_by(&pidfd, deadline),
+        Err(error) => error.raw_os_error() == Some(libc::ESRCH),
+    }
+}
+
+/// Whether the process `pidfd` is of has ended by `deadline`.
+fn readable_by(pidfd: &std::os::fd::OwnedFd, deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
-    let pidfd = match crate::exec_record::pidfd_open(pid as libc::pid_t) {
-        Ok(pidfd) => pidfd,
-        Err(error) => return error.raw_os_error() == Some(libc::ESRCH),
-    };
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let mut poll = libc::pollfd {
@@ -226,6 +251,30 @@ mod tests {
             !ended_by(0, Instant::now()),
             "a process that could not be looked at was taken for one that has ended"
         );
+    }
+
+    /// udevadm is this process's own child, so it can be waited for with no descriptor of it:
+    /// a full descriptor table must not read as a udevd that did not answer.
+    #[test]
+    fn a_child_is_waited_for_when_no_descriptor_of_it_opens() {
+        let full: OpenPidfd = |_| Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        let mut ends = std::process::Command::new("true").spawn().unwrap();
+        assert!(child_ended_by(
+            &mut ends,
+            Instant::now() + Duration::from_secs(120),
+            full
+        ));
+        let mut stays = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(!child_ended_by(
+            &mut stays,
+            Instant::now() + Duration::from_millis(20),
+            full
+        ));
+        drop(stays.stdin.take());
+        stays.wait().unwrap();
     }
 
     /// A write that is still blocked at the limit is left to a process of its own, and no

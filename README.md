@@ -374,21 +374,20 @@ The first sandbox with a given image, command, environment and size boots and sa
 
 `--pull host` runs every sandbox with [the host pulling its image](#image-delivery-modes). The first create of an image then has to pull it, convert it, boot and become healthy within `--create-timeout` (default 120 seconds). If it does not, the server stops that run and returns HTTP 500. For a large image, raise `--create-timeout`, or run `podman pull IMAGE` first as the user that runs the server. A failed pull also returns HTTP 500, and podman's error is in the server's own output.
 
-The client below is the form `tests/test_serve_sdk.ts` uses. It needs the `computesdk` package built from a checkout at `../computesdk`, as `make test-serve-sdk` does (`tests/package.json`):
+The client below is the form `tests/test_serve_sdk.ts` uses, with `computesdk` 4.2.2 (the version `tests/package.json` pins). The package's own providers do not include fcvm, so it takes the one in [`tests/fcvm_provider.ts`](tests/fcvm_provider.ts):
 
 ```typescript
 import { compute } from 'computesdk';
+import { fcvm } from './fcvm_provider.ts';
 
-compute.setConfig({
-  provider: 'fcvm',
-  computesdkApiKey: 'local',
-  gatewayUrl: 'http://localhost:8090',
-  fcvm: { apiKey: 'local' },
-});
-const sandbox = await compute.sandbox.create();
-const result = await sandbox.runCode('print(40 + 2)');
+compute.setConfig({ provider: fcvm({ url: 'http://localhost:8090' }) });
+const sandbox = await compute.instances.create({ runtime: 'python' });
+const result = await sandbox.runCommand('python3 -c "print(40 + 2)"');
+console.log(result.stdout);
 await sandbox.destroy();
 ```
+
+`make test-serve-sdk` installs the pinned packages and runs the test, which starts VMs. It needs Node.js 22 or newer.
 
 <details>
 <summary>API endpoints and curl examples</summary>

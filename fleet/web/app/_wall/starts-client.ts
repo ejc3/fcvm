@@ -155,6 +155,9 @@ export class StartsClient {
   private askedTimer: ReturnType<typeof setTimeout> | null = null;
   /** What of `asked` the viewer pressed: the rest is the board's as it was then. */
   private pressed: { mode?: StartsSubMode; sceneId?: number } = {};
+  /** What this viewer last pressed: a board can also show what others chose, and what the page put
+   *  back on a host by itself is not a press, so only `choose` and the public senders write this. */
+  private own: { mode?: StartsSubMode; sceneId?: number; ram?: boolean } = {};
   private adoptTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
@@ -393,15 +396,18 @@ export class StartsClient {
   }
 
   sendMode(mode: StartsSubMode): void {
+    this.own.mode = mode;
     this.sendJson({ type: "mode", mode });
   }
 
   sendScene(sceneId: number): void {
+    this.own.sceneId = sceneId;
     this.sendJson({ type: "scene", scene_id: sceneId });
   }
 
   /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
   choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
+    Object.assign(this.own, pick);
     const now = chosenBoard(this.state);
     const mode = pick.mode ?? now.mode;
     const sceneId = pick.sceneId ?? now.sceneId;
@@ -422,6 +428,7 @@ export class StartsClient {
   }
 
   sendRamDisk(enabled: boolean): void {
+    this.own.ram = enabled;
     this.sendJson({ type: "ram_disk", enabled });
   }
 
@@ -574,7 +581,7 @@ export class StartsClient {
     conn.askScene = null;
     conn.heldKeyframe = null;
     if (wanted !== null) {
-      if (wanted < conn.scenes) this.sendScene(wanted);
+      if (wanted < conn.scenes) this.sendJson({ type: "scene", scene_id: wanted });
       else if (kept !== null) this.takeHostsScene(kept);
     }
     if (this.state.sceneCount === conn.scenes) return;
@@ -842,8 +849,23 @@ export class StartsClient {
     if (this.state.asked === null) return;
     const { mode = first.mode, sceneId = first.sceneId } = this.pressed;
     this.state.asked = { mode, sceneId };
-    if (mode !== first.mode) this.sendMode(mode);
-    if (sceneId !== first.sceneId) this.sendScene(sceneId);
+    if (mode !== first.mode) this.sendJson({ type: "mode", mode });
+    if (sceneId !== first.sceneId) this.sendJson({ type: "scene", scene_id: sceneId });
+  }
+
+  /**
+   * What a move takes to the new host. With nobody else watching there, all the page showed. A board
+   * others watch keeps what they chose, except where this viewer pressed what the page showed: a
+   * page that had only shown the default would switch theirs back to it (#3186).
+   */
+  private toCarry(prev: ReturnType<StartsClient["choices"]>, first: Extract<StreamFrame, { kind: "keyframe" }>) {
+    if ((first.flags & STREAM_FLAG_RESET) !== 0) return prev;
+    return {
+      ...prev,
+      mode: this.own.mode === prev.mode ? prev.mode : first.mode,
+      sceneId: this.own.sceneId === prev.sceneId ? prev.sceneId : first.sceneId,
+      ram: this.own.ram === prev.ram ? prev.ram : (first.flags & STREAM_FLAG_RAM_DISK) !== 0,
+    };
   }
 
   /**
@@ -859,9 +881,11 @@ export class StartsClient {
     // A host that has said it does not draw the viewer's scene keeps its own.
     const undrawn = conn.answered && prev.sceneId >= conn.scenes;
     const sceneId = undrawn ? first.sceneId : prev.sceneId;
+    // The buttons show what this host is asked for, or a press of what it is not would send nothing.
+    if (this.state.asked !== null) this.state.asked = { mode: prev.mode, sceneId };
     if (first.sceneId !== sceneId) {
       // A scene not every host draws waits for this one to say it does.
-      if (sceneId < conn.scenes) this.sendScene(sceneId);
+      if (sceneId < conn.scenes) this.sendJson({ type: "scene", scene_id: sceneId });
       else {
         conn.askScene = sceneId;
         conn.heldKeyframe = first;
@@ -907,7 +931,9 @@ export class StartsClient {
     // board. The update after the keyframe is in carries these.
     this.state.beatScenes = conn.beatScenes ?? BEAT_SCENES_UNSAID;
     this.askForBeat();
-    this.carryChoices(conn, prev, first);
+    // With no board shown yet there is only a press to take along.
+    if (prev.shown) this.carryChoices(conn, this.toCarry(prev, first), first);
+    else this.askAgain(first);
     this.framesReceived += 1;
     ingestStreamFrame(this.state, first);
     this.emitHud();

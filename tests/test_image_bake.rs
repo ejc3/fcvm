@@ -434,6 +434,28 @@ fn the_image_build_lock_opens_for_root_and_for_other_users() -> Result<()> {
     Ok(())
 }
 
+/// The directory the test hands fcvm as its runtime directory, in `/tmp` for short paths.
+fn runtime_base() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("fb")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+
+/// fcvm refuses a runtime directory that others can write, and a user with a group of its
+/// own has a umask of 002 (#3160).
+#[test]
+fn the_runtime_base_is_private_under_umask_002() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: umask takes no pointers. It is the process's, and nextest runs each test in a
+    // process of its own.
+    unsafe { libc::umask(0o002) };
+    let mode = runtime_base()?.path().metadata()?.permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o700, "{mode:o}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Result<()> {
     fcvm::utils::ensure_sbin_on_path();
@@ -441,7 +463,7 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     let work = tempfile::Builder::new()
         .prefix("image-bake-")
         .tempdir_in(fcvm::paths::data_dir())?;
-    let runtime = tempfile::Builder::new().prefix("fb").tempdir_in("/tmp")?;
+    let runtime = runtime_base()?;
     let at = |name: &str| work.path().join(name).display().to_string();
     let (store, path) = (work.path().join("store.ext4"), work.path().join("bin"));
     make_store(work.path(), &store).await?;

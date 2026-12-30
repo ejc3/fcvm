@@ -4429,6 +4429,86 @@ fn clone_records_write_set(exec: bool, strace_fc: bool) -> bool {
     !exec && !strace_fc
 }
 
+/// The command a recording clone runs in its container for its write set: none unless it is
+/// `serve`'s own (`--record-write-set`). A sandbox is made to run commands, and without one the
+/// set lacks the pages that the first command of each sandbox writes, which then cost it a
+/// copy-on-write fault each (#3176). Any other clone belongs to whoever started it, and nothing
+/// is run in its container.
+fn recorded_command(record_write_set: bool) -> Option<Vec<String>> {
+    record_write_set.then(|| ["sh", "-c", "echo"].map(str::to_string).to_vec())
+}
+
+/// Runs [`recorded_command`] the way `serve` runs a client's, and says whether it succeeded.
+async fn run_recorded_command(command: &[String], vsock_socket: &Path, vm_id: &str) -> bool {
+    let ran = super::exec::run_exec_in_vm_captured_within(
+        vsock_socket,
+        command,
+        true,
+        vm_id,
+        Some(crate::storage::write_set::RECORD_AFTER),
+    )
+    .await;
+    match ran {
+        Ok(output) => {
+            info!(
+                exit_code = output.exit_code,
+                "ran a command for the write set"
+            );
+            output.exit_code == 0
+        }
+        Err(error) => {
+            info!(error = %format!("{error:#}"), "the command for the write set did not run");
+            false
+        }
+    }
+}
+
+/// Reads a clone's write set from `source`, `after` from now. With a `command`, runs it then and
+/// reads the set again, which adds what the command wrote. The first reading stands when the
+/// command does not succeed within another `after`: in an image without a shell the guest falls
+/// back to podman, whose pages (24 MiB) no other sandbox writes unless a client's command fails
+/// there too. None once `cancel` is before the first reading.
+async fn read_write_set<S: Send + 'static, T: Send + 'static>(
+    source: S,
+    read: fn(&mut S) -> Result<T>,
+    after: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    command: Option<impl std::future::Future<Output = bool>>,
+) -> Option<Result<(S, T)>> {
+    let read_now = |mut source: S| async move {
+        tokio::task::spawn_blocking(move || {
+            let set = read(&mut source);
+            (source, set)
+        })
+        .await
+        .context("reading the write set")
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => return None,
+        _ = tokio::time::sleep(after) => {}
+    }
+    let (source, first) = match read_now(source).await {
+        Ok((source, Ok(first))) => (source, first),
+        Ok((_, Err(error))) | Err(error) => return Some(Err(error)),
+    };
+    let Some(command) = command else {
+        return Some(Ok((source, first)));
+    };
+    let succeeded = tokio::select! {
+        _ = cancel.cancelled() => false,
+        ran = tokio::time::timeout(after, command) => ran.unwrap_or(false),
+    };
+    if !succeeded {
+        info!("the write set is the one read before the command");
+        return Some(Ok((source, first)));
+    }
+    Some(
+        read_now(source)
+            .await
+            .map(|(source, second)| (source, second.unwrap_or(first))),
+    )
+}
+
 /// The write set of the snapshot generation in `snapshot_dir`, whose memory image is
 /// `memory`, for a File-backend restore on a Firecracker of version `firecracker`: None when
 /// that build does not take `write_set_path` (or its version cannot be read), so the clone
@@ -6640,13 +6720,31 @@ async fn cmd_snapshot_run_inner(
             let done = probe_write_set_done.take();
             if let Some(recording) = claimed {
                 let cancel = health_cancel_token.clone();
+                let command = recorded_command(args.record_write_set)
+                    .map(|command| (command, clone_vsock_base.clone(), vm_id.clone()));
                 tokio::spawn(async move {
                     let _done = done;
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
-                    }
-                    match tokio::task::spawn_blocking(move || recording.record()).await {
+                    let command = command
+                        .as_ref()
+                        .map(|(command, vsock, vm_id)| run_recorded_command(command, vsock, vm_id));
+                    let Some(set) = read_write_set(
+                        recording,
+                        crate::storage::write_set::Recording::read,
+                        crate::storage::write_set::RECORD_AFTER,
+                        &cancel,
+                        command,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let published = match set {
+                        Ok((recording, runs)) => {
+                            tokio::task::spawn_blocking(move || recording.publish(runs)).await
+                        }
+                        Err(error) => Ok(Err(error)),
+                    };
+                    match published {
                         Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
                         Ok(Err(error)) => warn!(
                             error = %format!("{error:#}"),
@@ -9896,6 +9994,56 @@ mod tests {
                 refused < inner.find(dispatch).unwrap(),
                 "the probe is refused after {dispatch}"
             );
+        }
+    }
+
+    /// The write set of `serve`'s recording clone holds what a command run in it wrote (#3176),
+    /// and is the one read before the command when that fails or hangs.
+    #[tokio::test(start_paused = true)]
+    async fn a_recorded_write_set_holds_what_a_command_that_succeeded_wrote() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let after = crate::storage::write_set::RECORD_AFTER;
+        let live = tokio_util::sync::CancellationToken::new();
+        let read = |written: &mut Arc<AtomicU32>| Ok(written.load(Ordering::SeqCst));
+        for (takes, succeeds, set, ends) in [
+            (Duration::ZERO, true, 1, after),
+            (after / 2, true, 1, after + after / 2),
+            (Duration::ZERO, false, 0, after),
+            (after * 100, true, 0, after * 2),
+        ] {
+            let written = Arc::new(AtomicU32::new(0));
+            let command = async {
+                written.store(1, Ordering::SeqCst);
+                tokio::time::sleep(takes).await;
+                succeeds
+            };
+            let started = tokio::time::Instant::now();
+            let recorded = read_write_set(written.clone(), read, after, &live, Some(command)).await;
+            let case = format!("a command of {takes:?}, succeeds: {succeeds}");
+            assert_eq!(recorded.unwrap().unwrap().1, set, "{case}");
+            assert_eq!(started.elapsed(), ends, "{case}");
+        }
+
+        let stopped = tokio_util::sync::CancellationToken::new();
+        stopped.cancel();
+        let none = None::<std::future::Ready<bool>>;
+        let recorded = read_write_set(Arc::default(), read, after, &stopped, none).await;
+        assert!(recorded.is_none(), "a stopped clone's set was read");
+    }
+
+    /// Only `serve`'s own recording clone runs one: any other clone that records is somebody's.
+    #[test]
+    fn only_the_servers_recording_clone_runs_a_command() {
+        assert_eq!(recorded_command(true).unwrap(), ["sh", "-c", "echo"]);
+        assert_eq!(recorded_command(false), None);
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        for step in [
+            "recorded_command(args.record_write_set)",
+            "run_recorded_command(command, vsock, vm_id)",
+            "RECORD_AFTER,\n                        &cancel,\n                        command,",
+        ] {
+            assert!(code.contains(step), "the recording clone lost `{step}`");
         }
     }
 

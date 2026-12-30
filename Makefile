@@ -333,7 +333,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	bench-chromium-request-build bench-webkit-request-build bench-webkit-request-golden bench-webkit-request-verify bench-webkit-request-run test-chromium bench-chromium-request-golden bench-chromium-request-verify \
 	bench-chromium-corpus bench-chromium-corpus-extra bench-kitesurf-build bench-live-campaign bench-stop \
 	bench-chromium-request-run bench-chromium-request-all bench-chromium-hostcdp bench-chromium-fault \
-	bench-chromium-request-diag bench-webkit-request-diag test-boot-race build-boot-race-workload \
+	bench-chromium-request-diag bench-webkit-request-diag test-boot-race test-bench-box build-boot-race-workload \
 	bench-chromium-scale check-chromium-scale analyze-chromium-scale report-chromium-scale test-chromium-scale \
 	test-chromium-fault \
 	bench-quick bench-throughput bench-operations bench-protocol \
@@ -408,7 +408,7 @@ help:
 	@echo "  kernel-patch-validate PROFILE=nested"
 	@echo ""
 	@echo "SDK:"
-	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires computesdk sibling repo)"
+	@echo "  test-serve-sdk     Run ComputeSDK E2E test (requires Node.js 22+; starts VMs)"
 	@echo ""
 	@echo "Benchmarks:"
 	@echo "  bench              Run fuse-pipe benchmarks"
@@ -443,6 +443,7 @@ help:
 	@echo "  test-playwright        Run the Playwright packages' tests on real VMs"
 	@echo "  test-chromium-request  Run the request benchmark's deterministic unit tests"
 	@echo "  build-boot-race-workload  Build bench/boot-race's static workload binary (aarch64 musl)"
+	@echo "  test-bench-box        Run the tests of bench/box, which runs benchmarks on a machine of their own"
 	@echo "  test-boot-race        Run bench/boot-race's workload and page renderer tests"
 	@echo "  bench-chromium-scale  Open-loop FILE/UFFD Chromium request scalability run"
 	@echo "  check-chromium-scale  Validate the SCALE_* variables and their schedule, no VM"
@@ -1266,16 +1267,12 @@ _setup-fcvm:
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile nested --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 	$(SUDO_FCVM) ./target/release/fcvm setup --kernel-profile btrfs --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 
-# SDK E2E test — requires computesdk package as sibling repo and Node.js
+# SDK E2E test: requires Node.js 22 or newer. `npm ci` installs exactly what tests/package-lock.json
+# names, and no package here needs an install script.
 test-serve-sdk: build
 	@echo "==> Running ComputeSDK E2E test..."
-	@if [ ! -d "$(CURDIR)/../computesdk/packages/computesdk" ]; then \
-		echo "ERROR: computesdk not found at ../computesdk"; \
-		echo "Clone it: git clone <computesdk-repo> ../computesdk && cd ../computesdk && pnpm install && pnpm build"; \
-		exit 1; \
-	fi
-	cd tests && npm install --silent
-	npx tsx tests/test_serve_sdk.ts
+	cd tests && npm ci --ignore-scripts --no-audit --no-fund --silent
+	tests/node_modules/.bin/tsx tests/test_serve_sdk.ts
 
 # ComputeSDK Burst TTI (computesdk/benchmarks' sandbox TTI task at a pinned commit) against
 # `fcvm serve` on this host. Method and results: docs/benchmarks/computesdk-burst-tti.md.
@@ -1624,6 +1621,9 @@ test-gpu-restore:
 test-computesdk:
 	@python3 -m unittest discover -s bench/computesdk -p 'test_*.py' \
 		$(if $(FILTER),-k '$(FILTER)',)
+
+test-bench-box:
+	@python3 -B bench/box/test_box.py
 
 # bench/boot-race: the workload is its own crate (not a workspace member) with its own target
 # dir, which its Cargo commands lease like every other (scripts/cargo-target-run.sh).

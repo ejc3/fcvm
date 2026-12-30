@@ -603,6 +603,23 @@ fn gone(pid: i32) -> bool {
 /// [`gone`]: the kernel takes a thread's descriptor table away, then closes the files, and
 /// only later makes the thread a zombie. A thread without descriptors cannot reach the TAP.
 fn threads_with_descriptors(pid: u32) -> Vec<u32> {
+    threads_with_descriptors_read_by(pid, has_descriptor)
+}
+
+/// Whether the descriptor directory `fd` lists a descriptor.
+fn has_descriptor(fd: &std::path::Path) -> std::io::Result<bool> {
+    Ok(std::fs::read_dir(fd)?.next().transpose()?.is_some())
+}
+
+/// [`threads_with_descriptors`], each thread's descriptor directory read by `read`.
+///
+/// An ordinary user can get EACCES for a thread of a process that is exiting (#3161). It
+/// says nothing about the descriptors, which may still be open, so the thread is read again
+/// until it lists or is gone.
+fn threads_with_descriptors_read_by(
+    pid: u32,
+    mut read: impl FnMut(&std::path::Path) -> std::io::Result<bool>,
+) -> Vec<u32> {
     // What a task or descriptor that has just gone away reads as.
     let gone =
         |error: &std::io::Error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH));
@@ -611,6 +628,7 @@ fn threads_with_descriptors(pid: u32) -> Vec<u32> {
         Err(error) if gone(&error) => return Vec::new(),
         Err(error) => panic!("listing the threads of {pid}: {error}"),
     };
+    let guard = common::hang_guard::HangGuard::start();
     let mut holding = Vec::new();
     for task in tasks {
         let task = match task {
@@ -618,16 +636,51 @@ fn threads_with_descriptors(pid: u32) -> Vec<u32> {
             Err(error) if gone(&error) => continue,
             Err(error) => panic!("listing the threads of {pid}: {error}"),
         };
-        match std::fs::read_dir(task.path().join("fd")).map(|mut fds| fds.next()) {
-            Ok(None) => {}
-            Ok(Some(Ok(_))) => holding.push(task.file_name().to_string_lossy().parse().unwrap()),
-            Ok(Some(Err(error))) | Err(error) if gone(&error) => {}
-            Ok(Some(Err(error))) | Err(error) => {
-                panic!("listing the descriptors of a thread of {pid}: {error}")
+        loop {
+            match read(&task.path().join("fd")) {
+                Ok(false) => {}
+                Ok(true) => holding.push(task.file_name().to_string_lossy().parse().unwrap()),
+                Err(error) if gone(&error) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    assert!(
+                        !guard.left().is_zero(),
+                        "waited for a thread of {pid} to list its descriptors or be gone: {error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("listing the descriptors of a thread of {pid}: {error}"),
             }
+            break;
         }
     }
     holding
+}
+
+/// EACCES is neither "no descriptors" nor a failure: the thread is read again.
+#[test]
+fn a_thread_that_refuses_its_descriptor_list_is_read_again() {
+    // One thread, which lives until its standard input closes.
+    let mut cat = std::process::Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("starting cat");
+    let refused = || std::io::Error::from_raw_os_error(libc::EACCES);
+    // What the thread answers in turn: a refusal twice, then its last answer.
+    for (last, holding) in [
+        (Ok(true), vec![cat.id()]),
+        (Err(std::io::Error::from_raw_os_error(libc::ENOENT)), vec![]),
+    ] {
+        let mut answers = vec![last, Err(refused()), Err(refused())];
+        let found = threads_with_descriptors_read_by(cat.id(), |_| {
+            answers.pop().expect("read after its last answer")
+        });
+        assert_eq!(found, holding);
+        assert!(answers.is_empty(), "stopped at a refusal");
+    }
+    drop(cat.stdin.take());
+    cat.wait().unwrap();
 }
 
 /// The children of the test below, in the order they were spawned. Dropping it, also while

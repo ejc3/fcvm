@@ -10,7 +10,7 @@ use crate::cli::{SnapshotImportArgs, SnapshotPackArgs};
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
 use crate::remote::{pack, Fetch, Pack};
-use crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
+use crate::storage::snapshot::{SnapshotKind, SNAPSHOT_MEMORY_FILE};
 
 /// A directory on the store for a command that is as large as a snapshot. A launch after a
 /// killed command removes it.
@@ -142,25 +142,52 @@ impl Fetched {
     }
 }
 
+/// What of the config of the snapshot that has a tag says which state it is in.
+#[derive(serde::Deserialize)]
+struct Taken {
+    generation_id: Uuid,
+    kind: SnapshotKind,
+}
+
 /// What `--from` says when the snapshot's tag is taken. An import of an archive can be told to
 /// delete it. Here the snapshot may be another command's, whose VMs run on it.
-pub(crate) fn explain_taken(error: anyhow::Error) -> anyhow::Error {
+pub fn explain_taken(error: anyhow::Error) -> anyhow::Error {
     let Some(super::snapshot_import::TagTaken { tag, dir }) = error.downcast_ref() else {
         return error;
     };
-    if dir.join(SNAPSHOT_MEMORY_FILE).exists() {
+    let config: Option<Taken> = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let disk_only = config
+        .as_ref()
+        .is_some_and(|config| config.kind == SnapshotKind::DiskOnly);
+    let held = config.is_some_and(|config| hold_mark(dir, config.generation_id).exists());
+    if disk_only || dir.join(SNAPSHOT_MEMORY_FILE).exists() {
         anyhow!(
             "snapshot '{tag}' is on this host already, so start VMs of it with \
              `fcvm snapshot run --snapshot {tag}` instead of --from"
         )
+    } else if held {
+        anyhow!(
+            "snapshot '{tag}' is here without its memory because `snapshot hold` has it, so start \
+             VMs of it with `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH \
+             that hold printed"
+        )
     } else {
         anyhow!(
-            "snapshot '{tag}' is here without its memory because another command runs it, so for \
-             several VMs run `fcvm snapshot hold --from FILE` once (after that command ends, unless \
-             it is a hold itself) and then `fcvm snapshot run --snapshot {tag} --memory-base PATH` \
-             with the PATH it prints for each"
+            "snapshot '{tag}' is here without its memory because another command runs it, so wait \
+             for that command to end; for several VMs then run `fcvm snapshot hold --from FILE` \
+             once and `fcvm snapshot run --snapshot {tag} --memory-base PATH` with the PATH it \
+             prints for each"
         )
     }
+}
+
+/// The file beside the snapshot directory `dir` that says a `snapshot hold --from` installs
+/// `generation`. It is written before the install, so no other command sees that generation
+/// without it, and it matches no generation that another command installs.
+fn hold_mark(dir: &Path, generation: Uuid) -> PathBuf {
+    dir.with_file_name(format!("{generation}.hold"))
 }
 
 /// Begin to fetch the snapshot that `from` has the URLs of, and install it. With `starts_vm` what a
@@ -180,8 +207,16 @@ async fn fetch_in(work: &Work, from: &Path, connections: usize, starts_vm: bool)
     let begin = move || Fetch::begin(&from, connections, starts_vm, &dir);
     let fetch = tokio::task::spawn_blocking(begin).await??;
     let generation = Uuid::new_v4();
+    let installed = paths::snapshot_dir().join(&fetch.tag);
+    // A hold is the fetch that starts no VM of its own.
+    if !starts_vm {
+        let mark = hold_mark(&installed, generation);
+        work.owner.record(Resource::Temp { path: mark.clone() })?;
+        crate::paths::ensure_dir(paths::snapshot_dir())?;
+        std::fs::write(&mark, "").with_context(|| format!("writing {}", mark.display()))?;
+    }
     work.owner.record(Resource::FetchedSnapshot {
-        path: paths::snapshot_dir().join(&fetch.tag),
+        path: installed,
         generation,
     })?;
     super::snapshot_import::cmd_snapshot_import(SnapshotImportArgs {
