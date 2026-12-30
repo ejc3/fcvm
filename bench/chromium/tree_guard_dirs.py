@@ -192,6 +192,15 @@ class VmDirectoryConsumers(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(ROOT, file)),
                             f"{file} is allowed and no longer exists: remove its entry")
 
+    def test_the_start_rate_bench_makes_the_vm_directory_as_a_start_does(self):
+        # A root run of the bench made the shared vm/ with create_dir_all, root's, and the store owner's
+        # later starts could not make their directories in it (#2258).
+        with open(os.path.join(ROOT, "bench/start-rate/pieces/src/pieces.rs"), encoding="utf-8") as f:
+            source = f.read()
+        body = source.split("async fn runtime_dir(held: &mut Held)", 1)[1].split("\n}\n", 1)[0]
+        made, own = body.find("make_vm_dir("), body.find("make_own_vm_dir(")
+        self.assertTrue(0 <= made < own, f"vm/ is made before the VM's own directory:\n{body}")
+
     def test_each_shape_is_found_where_it_was_and_not_in_its_fix(self):
         old = '        path = os.path.join(args.data_root, "vm-disks", bucket, clone["vm_id"], "pasta.pid")'
         self.assertEqual(len(findings("bench/chromium/corpus_mem.py", old)), 1)

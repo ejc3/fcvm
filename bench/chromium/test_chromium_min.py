@@ -235,6 +235,15 @@ class CleanUp(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.dir / "written").read_text().split(), ["4096", "65536"], r.stderr[-400:])
 
+    def test_fault_around_that_cannot_be_restored_fails_the_run(self):
+        (self.dir / "node/bin").mkdir(parents=True)
+        stubs(self.dir, sudo='case "$1" in cat) echo 65536;; tee) read -r v; echo "$v" >> "$CALLS/written"; [ "$v" = 4096 ];; *) exit 0;; esac',
+              podman='case "$*" in *"--entrypoint tar"*) tar -cf - -T /dev/null;; "run -d"*) echo cid;; inspect*) echo 1;; esac',
+              curl="exit 0", node="exit 0", sleep="exit 0")
+        r = self.run_bash(str(MIN / "touched.sh"), "image", str(self.dir / "out"))
+        self.assertEqual((self.dir / "written").read_text().split(), ["4096", "65536"], r.stderr[-400:])
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+
     def test_a_read_error_in_the_preload_stops_the_browser(self):
         shell = self.dir / "shell"
         (shell / "unreadable").mkdir(parents=True)  # opens, and every read of it fails
@@ -244,6 +253,7 @@ class CleanUp(unittest.TestCase):
         r = self.run_bash(str(MIN / "chromium.sh"), CM_PRELOAD="touched", CM_SHELL=str(shell))
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("started", r.stdout)
+        self.assertIn(f"{shell}/unreadable: ", r.stderr)
 
     def fetch(self, script, **commands):
         stubs(self.dir, sha256sum="cat > /dev/null", **commands)
@@ -256,13 +266,15 @@ class CleanUp(unittest.TestCase):
     def test_a_cmake_that_was_half_unpacked_is_not_taken_for_a_whole_one(self):
         # tar writes the program and then fails, as when the disk fills.
         store, r = self.fetch("fetch-llvm.sh", curl="exit 0",
-                              tar='while [ "$1" != -C ]; do shift; done; mkdir -p "$2/bin"; touch "$2/bin/cmake"; chmod +x "$2/bin/cmake"; exit 2')
+                              tar='while [ "$1" != -C ]; do shift; done; mkdir -p "$2/bin"; touch "$2/bin/cmake"; chmod +x "$2/bin/cmake"; echo "$2" >> "$CALLS/partial"; exit 2')
+        self.assertEqual(len((self.dir / "partial").read_text().splitlines()), 1, r.stderr[-400:])
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertFalse((store / "cmake/bin/cmake").exists(), r.stderr[-400:])
 
     def test_a_half_copied_emulator_is_not_taken_for_a_whole_one(self):
         store, r = self.fetch("fetch-qemu.sh", curl="exit 0", **{"dpkg-deb": "exit 0"},
-                              cp='echo half > "${@: -1}"; chmod +x "${@: -1}"; exit 1')
+                              cp='echo half > "${@: -1}"; chmod +x "${@: -1}"; echo "${@: -1}" >> "$CALLS/partial"; exit 1')
+        self.assertEqual(len((self.dir / "partial").read_text().splitlines()), 1, r.stderr[-400:])
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertFalse((store / "qemu/qemu-x86_64").exists(), r.stderr[-400:])
 
