@@ -3221,6 +3221,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     if watchers is not None:
         watchers.append(replacements.see)
     swept = probe_all(jobs)
+    vm_of = {p: job[2].get("vm") for p, job in zip(swept, jobs)}
     # A wall tile is also asked for std, which the page takes where the link carries it. The
     # renderer keeps one stream a viewer, so these are opened after the rest, at once: each is another tile's renderer. It is the
     # plain request, the one whose 400 counts against an image, so every tile that refused the
@@ -3240,8 +3241,9 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         walls = still or walls or [job for job in jobs if job[0] == "wall" and job[2].get("id") in chosen]
         if not (refused_mid and still):  # Preferably one that a single host or instance serves: a failure names it.
             walls = [min(walls, key=lambda job: len(sum(tile_attribution(job[2]), [])) != 1)]
-        for plain in probe_all(walls, std=True):
+        for plain, job in zip(probe_all(walls, std=True), walls):
             swept.append(plain)
+            vm_of[plain] = job[2].get("vm")
             for p in refused_mid:
                 same = (p.tile, p.hosts, p.instances) == (plain.tile, plain.hosts, plain.instances)
                 p.image_failure = p.image_failure or (same and plain.image_failure)
@@ -3273,8 +3275,10 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
               by=time.monotonic() + REPLACED_WITHIN)
         for p in failed_tiles:
             p.cause = replacements.found(p.mode, p.tile)
-    # A wall tile whose instance the coordinator found gone is asked once more, on its replacement.
-    lost = [p for p in failed_tiles if p.mode == "wall" and not p.image_failure and replacements.instance_gone(p.mode, p.tile)]
+    # A wall tile whose instance the coordinator found gone is asked once more, on its replacement:
+    # only a connection to that very instance that was refused, lost or silent, never another fault.
+    lost = [p for p in failed_tiles if p.mode == "wall" and p.step != "published URL" and p.error[0] in GONE_NAMES
+            and replacements.instance_gone(p.mode, p.tile, vm_of.get(p))]
     if lost:
         step("/live: wait for the replacement of each wall tile whose instance went away")
         waited = {p.tile for p in lost}
@@ -3292,6 +3296,10 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
                 print(json.dumps({**first.line(), "ok": None, "retried": True}), flush=True)
                 probes[probes.index(first)] = second
                 retried.append(second.tile)
+        # With every wall tile lost in the sweep, none was asked for the plain request.
+        if not any(p.mode == "wall" and p.quality == "std" for p in probes):
+            served = {p.tile for p in probes if p.mode == "wall" and p.ok}
+            probes += probe_all([job for job in again if job[2].get("id") in served][:1], std=True)
     if watchers is not None:
         watchers.remove(replacements.see)
     for p in probes:
@@ -3343,6 +3351,9 @@ def starts_lists(state, host):
 
 # The errors, by a probe's `errorType`, of a stream whose other end went away.
 LOST_NAMES = ("WebSocketClosed", "ConnectionResetError", "BrokenPipeError", "SSLEOFError")
+
+# And those of a connection to an instance that has stopped: refused, unreachable or silent too.
+GONE_NAMES = LOST_NAMES + ("ConnectionRefusedError", "OSError", "TimeoutError")
 
 
 def starts_host_probe(entry, family, resolvers, until, admission, viewer):
@@ -3450,7 +3461,7 @@ class Replacements:
         # (mode, tile id) -> (vm, generation) the sweep probed.
         self._before = {(mode, t.get("id")): (t.get("vm"), t.get("generation")) for mode, t in probed}
         self._found = {}
-        self._gone = set()
+        self._gone = {}
 
     def probed(self, mode, tile):
         return (mode, tile) in self._before
@@ -3458,10 +3469,11 @@ class Replacements:
     def found(self, mode, tile):
         return self._found.get((mode, tile))
 
-    def instance_gone(self, mode, tile):
-        """Whether the coordinator said that the instance itself is gone, as a spot interruption
-        leaves it: not a renderer that failed or fell silent, nor a tile that only moved."""
-        return (mode, tile) in self._gone
+    def instance_gone(self, mode, tile, vm):
+        """Whether the coordinator said that `vm`, the tile's instance when it was probed, is
+        itself gone, as a spot interruption leaves it: not a renderer that failed or fell silent,
+        nor a tile that only moved."""
+        return vm is not None and self._gone.get((mode, tile)) == vm
 
     def replaced(self, state, mode):
         """The ids of the probed tiles of `mode` that run in `state` on another instance."""
@@ -3487,7 +3499,7 @@ class Replacements:
                     gone = INSTANCE_GONE.search(message)
                     if gone:
                         why = f"found its instance {gone[1]}"
-                        self._gone.add(key)
+                        self._gone[key] = vm
                     elif "renderer failed" in message:
                         why = "found its renderer failed"
                     elif "did not answer" in message:
