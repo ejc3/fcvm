@@ -94,10 +94,10 @@ const BEAT_PERIOD_US: u64 = 500_000;
 /// keyframe (`DEFAULT_BOARD` in fleet/web/core/starts-scenes.ts).
 const DEFAULT_BOARD: (StartsMode, u16) = (StartsMode::Show, 1);
 
-/// The Show scenes with a song (Christmas, Firecracker, Fireworks): their VMs are held for the
-/// beat while a viewer has beat sync on. A `sync_reply` names them, and the page's scene table
-/// gives each its song (fleet/web/core/starts-scenes.ts).
-const MUSIC_SCENES: [u16; 3] = [1, 2, 3];
+/// The Show scenes with a song (Christmas, Firecracker, Fireworks, New Year): their VMs are held
+/// for the beat while a viewer has beat sync on. A `sync_reply` names them, and the page's scene
+/// table gives each its song (fleet/web/core/starts-scenes.ts).
+const MUSIC_SCENES: [u16; 4] = [1, 2, 3, 6];
 
 /// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
 /// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
@@ -5685,7 +5685,7 @@ mod tests {
                 });
             }
         });
-        for (scene, armed) in [(0u16, false), (1, true), (2, true), (3, true)] {
+        for (scene, armed) in [(0u16, false), (1, true), (2, true), (3, true), (6, true)] {
             let cfg = test_cfg(dir.path(), Some(sim_sock.clone()), 4, 2_000);
             let engine = SharedEngine::new_with_simulated(1, true);
             engine.set_scene(scene);
@@ -5712,7 +5712,7 @@ mod tests {
         let addr = serve_router(build_router(SharedEngine::new(1))).await;
         let (mut ws, _) = joined(addr).await;
         let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
-        assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3]));
+        assert_eq!(reply["beat_scenes"], serde_json::json!([1, 2, 3, 6]));
     }
 
     /// The beat is held while any socket wants it, and each socket speaks only for itself.
@@ -6599,8 +6599,8 @@ exit 1
             .await
             .unwrap();
         let reply = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
-        assert_eq!(reply["scenes"], 6);
-        for id in [3u64, 6, 65_535, 65_541] {
+        assert_eq!(reply["scenes"], 7);
+        for id in [3u64, 7, 65_535, 65_541] {
             ws.send(WsMsg::Text(
                 serde_json::json!({"type": "scene", "scene_id": id})
                     .to_string()

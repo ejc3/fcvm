@@ -175,7 +175,7 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   }
 
   // Mobile portrait (390x844): board stays upright (width > height), touch-action permits pan-y,
-  // and all 6 Show scene buttons fit inside 390px without clipping or sideways page scroll.
+  // and all 7 Show scene buttons fit inside 390px without clipping or sideways page scroll.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("starts-mode-show").click();
   await page.getByTestId("starts-scene-christmas").click();
@@ -198,7 +198,7 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   });
   expect(mobileReport.width).toBeGreaterThan(mobileReport.height);
   expect(mobileReport.touchAction).toContain("pan-y");
-  expect(mobileReport.sceneCount).toBe(6);
+  expect(mobileReport.sceneCount).toBe(7);
   expect(mobileReport.clippedCount).toBe(0);
   expect(mobileReport.scrollOverflow).toBe(false);
 

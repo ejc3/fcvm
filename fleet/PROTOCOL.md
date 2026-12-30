@@ -2334,6 +2334,7 @@ carry both. In Show a microVM starts for each flap a scene changes.
 | 3 | Fireworks | the same |
 | 4 | Paint | those a viewer paints |
 | 5 | Full board | all 1,000 at every frame, in the order the wave crosses the board, with no pause between frames, so Show runs at the host's full start rate. A flap is not started again while its last start is in flight |
+| 6 | New Year | as 0 to 3 |
 
 In Remember each of the 36 cards is a lineage that runs one step at a time (restore, check the
 state, change it, snapshot and stop). A host starts the lineage that has waited longest as soon as
@@ -2349,10 +2350,10 @@ summary then has flags bit 2 (4). A page that names no tile changes nothing.
 A viewer's color on a Full board takes at most every other start, so dabs cannot stop the wave.
 At most 1,000 wait; a host drops the rest.
 
-A host says how many scenes it draws, `"scenes": 6`, in every `sync_reply`; it draws the ids
+A host says how many scenes it draws, `"scenes": 7`, in every `sync_reply`; it draws the ids
 below that and ignores a `scene` message with any other. A `sync_reply` without `scenes` is from
 a host that draws 0 to 4, and a page offers a later scene only to a host that says it has it. A
-page from before Full board labels a board on scene 5 as Departures and draws it as it is.
+page labels a board on a scene it does not know as Departures and draws it as it is.
 
 `audio_sync` is each socket's own wish (`{"type": "audio_sync", "enabled": true}`). The board's
 beat, flag bit 1, is on while any open socket wants it; a socket's wish ends with the socket. A
@@ -2361,7 +2362,7 @@ new socket while its viewer still wants the music.
 
 While the beat is on, a host holds each VM of the scenes with a song until the next beat (every
 500 ms) before it sends the VM its ping. Every `sync_reply` names those scenes, `"beat_scenes":
-[1, 2, 3]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
+[1, 2, 3, 6]`. A page takes a host that does not say to hold `[1, 3]`, and claims the beat for no other.
 
 #### Content of an admitted socket
 

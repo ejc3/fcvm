@@ -177,8 +177,8 @@ describe("StartsClient and the scenes a host holds for the beat", () => {
   it("takes them from the host, and assumes Christmas and Fireworks of a host that does not say", async () => {
     const newer = await open();
     newer.client.start();
-    await until(newer.client, "the host's scenes", () => scenes(newer.client)?.length === 3);
-    expect(scenes(newer.client)).toEqual([1, 2, 3]);
+    await until(newer.client, "the host's scenes", () => scenes(newer.client)?.length === 4);
+    expect(scenes(newer.client)).toEqual([1, 2, 3, 6]);
     const older = await open({ beatScenes: null });
     older.client.start();
     await later(older.client);
@@ -256,7 +256,7 @@ describe("StartsClient, a move to a host that answers before its first keyframe"
     expect(held, "the move held the board").toBeGreaterThanOrEqual(0);
     expect(seen.slice(0, held + 1).filter(([, host]) => host !== "first")).toEqual([]);
     expect(seen.filter(([h, host]) => h && host !== "first")).toEqual([]);
-    expect(client.getHud().beatScenes).toEqual([1, 2, 3]);
+    expect(client.getHud().beatScenes).toEqual([1, 2, 3, 6]);
   });
 });
 
