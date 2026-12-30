@@ -121,6 +121,15 @@ impl Target {
         })
     }
 
+    /// The write set of the generation installed in the snapshot directory `dir`.
+    pub fn installed(dir: &Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let config: crate::storage::SnapshotConfig =
+            serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Self::at_restore(dir, &config.memory_path, &path)
+    }
+
     /// The sidecar's path.
     pub fn sidecar(&self) -> &Path {
         &self.sidecar
