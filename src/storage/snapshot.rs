@@ -408,6 +408,10 @@ pub struct SnapshotMetadata {
     /// modes (fail-open for legacy artifacts, by design).
     #[serde(default)]
     pub image_disk_identity: Option<String>,
+    /// The image disk is attached as virtio-pmem, which a restore cannot change: the
+    /// vmstate holds the device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_disk_pmem: bool,
     /// Which VMM backend created this snapshot. Restore must use the same backend
     /// (the memory image format is VMM-specific). Defaults to Firecracker for snapshots
     /// written before this field existed (#632 P2).
@@ -1354,6 +1358,7 @@ mod tests {
                 image_mode: None,
                 image_disk_path: None,
                 image_disk_identity: None,
+                image_disk_pmem: false,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
                 firecracker_version: None,
@@ -1582,6 +1587,7 @@ mod tests {
                 image_mode: None,
                 image_disk_path: None,
                 image_disk_identity: None,
+                image_disk_pmem: false,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
                 firecracker_version: None,
@@ -1693,6 +1699,7 @@ mod tests {
                     image_mode: None,
                     image_disk_path: None,
                     image_disk_identity: None,
+                    image_disk_pmem: false,
                     hypervisor: Default::default(),
                     firecracker_bin: None,
                     firecracker_version: None,
@@ -1791,6 +1798,7 @@ mod tests {
                 image_mode: None,
                 image_disk_path: None,
                 image_disk_identity: None,
+                image_disk_pmem: false,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
                 firecracker_version: None,
@@ -2014,6 +2022,7 @@ mod tests {
                 image_mode: None,
                 image_disk_path: None,
                 image_disk_identity: None,
+                image_disk_pmem: false,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
                 firecracker_version: None,
@@ -2218,6 +2227,7 @@ mod tests {
             image_mode: None,
             image_disk_path: None,
             image_disk_identity: None,
+            image_disk_pmem: false,
             hypervisor: Default::default(),
             firecracker_bin: None,
             firecracker_version: None,
