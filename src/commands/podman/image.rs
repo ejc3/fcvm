@@ -2,7 +2,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// An owner for the temporaries of one image-cache operation, so a SIGKILLed one leaves
 /// them to the next sweep to reclaim (`crate::reclaim`). The temporaries sit in the
@@ -118,7 +118,8 @@ pub(super) fn validate_docker_archive(archive_path: &Path) -> Result<bool> {
 /// taken from the host's podman, or the image reference itself for one the guest pulls.
 /// `image_id` is the immutable image ID (`sha256:…`) used to export by content; it is
 /// `None` for an image the guest pulls.
-pub(super) struct ImageCacheRef {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ImageCacheRef {
     pub cache_key: String,
     pub image_id: Option<String>,
     /// The name the exported archive records for the image.
@@ -242,6 +243,12 @@ pub(super) async fn get_image_cache_ref(
         pull_host_image(podman, image, &stop.cancellation_token()).await?;
     }
 
+    inspect_host_image(podman, image).await
+}
+
+/// Ask the host's podman, in one `image inspect`, for the image it has under `image`.
+async fn inspect_host_image(podman: &str, image: &str) -> Result<ImageCacheRef> {
+    let pulled = !image.starts_with("localhost/");
     // `\t` never appears in a digest, an image id or JSON text, so it is a safe field
     // separator. The tags come from the same inspect as the digest and the id.
     let format = if pulled {
@@ -251,6 +258,7 @@ pub(super) async fn get_image_cache_ref(
     };
     let output = tokio::process::Command::new(podman)
         .args(["image", "inspect", image, "--format", format])
+        .kill_on_drop(true)
         .output()
         .await
         .context("running podman inspect")?;
@@ -274,6 +282,94 @@ pub(super) async fn get_image_cache_ref(
     let id = found.image_id.as_deref().unwrap_or_default();
     found.archive_tag = pulled_archive_tag(image, id, &tags.unwrap_or_default());
     Ok(found)
+}
+
+/// Carries [`HostImages::find`]'s answer, and the image it is for, to the `podman run` of a
+/// process that starts many: each of its own podman lookups takes about 30 ms, and longer in
+/// a burst.
+pub(crate) const HOST_IMAGE_ENV: &str = "FCVM_HOST_IMAGE";
+
+/// The value of [`HOST_IMAGE_ENV`].
+pub(crate) fn host_image_env(image: &str, found: &ImageCacheRef) -> Result<String> {
+    serde_json::to_string(&(image, found)).context("writing the host image for a run")
+}
+
+/// What the process that started this run found for `image`, if it looked.
+pub(super) fn given_host_image(given: Option<&str>, image: &str) -> Result<Option<ImageCacheRef>> {
+    let Some(given) = given else { return Ok(None) };
+    let (of, found): (String, ImageCacheRef) =
+        serde_json::from_str(given).with_context(|| format!("reading {HOST_IMAGE_ENV}"))?;
+    Ok((of == image).then_some(found))
+}
+
+/// The images a long-lived process found in the host's podman, each looked up again once
+/// podman has changed its image index. podman replaces the index file whenever an image or a
+/// name is added, moved or removed, and a lookup leaves it alone.
+pub(crate) struct HostImages {
+    podman: String,
+    /// The index file, once found. None inside when podman did not say where it is, and then
+    /// nothing is remembered.
+    index: tokio::sync::OnceCell<Option<std::path::PathBuf>>,
+    found: tokio::sync::Mutex<std::collections::HashMap<String, (IndexVersion, ImageCacheRef)>>,
+}
+
+/// One version of the index file: device, inode, mtime in seconds and nanoseconds, length.
+type IndexVersion = (u64, u64, i64, i64, u64);
+
+impl HostImages {
+    pub(crate) fn new(podman: &str) -> Self {
+        Self {
+            podman: podman.to_string(),
+            index: Default::default(),
+            found: Default::default(),
+        }
+    }
+
+    /// The host's image `image`, or None when podman does not have it or cannot be asked. The
+    /// run then looks for itself, pulls the image if it may, and reports what went wrong.
+    pub(crate) async fn find(&self, image: &str) -> Option<ImageCacheRef> {
+        // Held through the lookup, so that a burst makes one.
+        let mut found = self.found.lock().await;
+        let index = self.index.get_or_init(|| self.index_path()).await;
+        let version = index.as_deref().and_then(index_version);
+        if let (Some(version), Some((at, known))) = (version, found.get(image)) {
+            if *at == version {
+                return Some(known.clone());
+            }
+        }
+        let looked = inspect_host_image(&self.podman, image)
+            .await
+            .inspect_err(|e| debug!(image, error = %format!("{e:#}"), "no host image yet"))
+            .ok()?;
+        // Read before the lookup: a change during it leaves an old version here, and the next
+        // start looks again.
+        if let Some(version) = version {
+            found.insert(image.to_string(), (version, looked.clone()));
+        }
+        Some(looked)
+    }
+
+    async fn index_path(&self) -> Option<std::path::PathBuf> {
+        let output = tokio::process::Command::new(&self.podman)
+            .args([
+                "info",
+                "--format",
+                "{{.Store.GraphRoot}}\t{{.Store.GraphDriverName}}",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        let said = String::from_utf8(output.stdout).ok()?;
+        let (root, driver) = said.trim_end().split_once('\t')?;
+        Some(std::path::Path::new(root).join(format!("{driver}-images/images.json")))
+    }
+}
+
+fn index_version(index: &std::path::Path) -> Option<IndexVersion> {
+    use std::os::unix::fs::MetadataExt;
+    let at = std::fs::metadata(index).ok()?;
+    Some((at.dev(), at.ino(), at.mtime(), at.mtime_nsec(), at.len()))
 }
 
 /// Parse the `{{.Digest}}\t{{.Id}}` output of `podman image inspect` into an
@@ -1215,8 +1311,7 @@ mod host_pull_tests {
         let error = podman
             .resolve("python:3.12-slim", true)
             .await
-            .err()
-            .expect("the pull failed");
+            .expect_err("the pull failed");
         let error = format!("{error:#}");
         assert!(error.contains("manifest unknown"), "{error}");
         assert!(error.contains("the host's podman"), "{error}");
@@ -1229,10 +1324,76 @@ mod host_pull_tests {
         let error = podman
             .resolve("localhost/app:latest", true)
             .await
-            .err()
-            .unwrap();
+            .unwrap_err();
         assert!(!podman.pulled(), "{:?}", podman.calls());
         assert!(format!("{error:#}").contains("no such image"), "{error:#}");
+    }
+
+    fn write_index(podman: &FakePodman, text: &str) {
+        let images = podman.dir.path().join("overlay-images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("new"), text).unwrap();
+        std::fs::rename(images.join("new"), images.join("images.json")).unwrap();
+    }
+
+    /// A burst makes one lookup, and a change of podman's index, as a tag or a pull makes,
+    /// makes the next start look again.
+    #[tokio::test]
+    async fn a_host_image_is_looked_up_once_for_each_version_of_the_index() {
+        let podman = FakePodman::new(
+            true,
+            TAGS,
+            "[ \"$1\" = info ] && printf '%s\\toverlay\\n' \"$(dirname \"$0\")\"",
+        );
+        write_index(&podman, "first");
+        let images = HostImages::new(podman.path().to_str().unwrap());
+        let image = "python:3.12-slim";
+        let inspects = || {
+            let calls = podman.calls();
+            calls.iter().filter(|c| c.starts_with("image ")).count()
+        };
+        let (a, b, c) = tokio::join!(images.find(image), images.find(image), images.find(image));
+        assert_eq!(a.as_ref().unwrap().cache_key, DIGEST);
+        assert!(a == b && b == c);
+        assert_eq!(inspects(), 1, "{:?}", podman.calls());
+
+        write_index(&podman, "again");
+        assert_eq!(images.find(image).await, a);
+        assert_eq!(inspects(), 2, "{:?}", podman.calls());
+
+        // An image that is gone is not answered from memory.
+        std::fs::remove_file(podman.dir.path().join("has")).unwrap();
+        write_index(&podman, "third");
+        assert_eq!(images.find(image).await, None);
+        assert!(!podman.pulled(), "{:?}", podman.calls());
+    }
+
+    /// Without an index to watch, nothing says when an answer is old.
+    #[tokio::test]
+    async fn without_an_index_every_start_looks() {
+        let podman = FakePodman::new(true, TAGS, "exit 1");
+        let images = HostImages::new(podman.path().to_str().unwrap());
+        for _ in 0..2 {
+            assert!(images.find("python:3.12-slim").await.is_some());
+        }
+        let inspect = "image inspect python:3.12-slim";
+        let calls = podman.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with(inspect)).count(), 2);
+    }
+
+    #[test]
+    fn a_run_takes_what_it_was_given_for_its_own_image_only() {
+        let found = ImageCacheRef {
+            cache_key: DIGEST.to_string(),
+            image_id: Some(ID.to_string()),
+            archive_tag: "localhost/a:1".to_string(),
+        };
+        let given = host_image_env("localhost/a:1", &found).unwrap();
+        let read = |given, image| given_host_image(given, image);
+        assert_eq!(read(Some(&given), "localhost/a:1").unwrap(), Some(found));
+        assert_eq!(read(Some(&given), "localhost/b:1").unwrap(), None);
+        assert_eq!(read(None, "localhost/a:1").unwrap(), None);
+        assert!(read(Some("junk"), "localhost/a:1").is_err());
     }
 
     /// A shutdown ends a pull that would not end by itself.
