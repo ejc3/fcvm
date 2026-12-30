@@ -2098,8 +2098,8 @@ fcvm snapshot serve my-snapshot
 fcvm snapshot serve my-snapshot --uffd-prefetch off
 ```
 
-See "Fault-Around" in `AGENTS.md` for what `--uffd-fault-around` trades and when to use it.
-See "Working-Set Replay" in `AGENTS.md` for the fault-locality data behind the default and for
+See "Fault-Around" in `docs/reference/technical-reference.md` for what `--uffd-fault-around` trades and when to use it.
+See "Working-Set Replay" in `docs/reference/technical-reference.md` for the fault-locality data behind the default and for
 the invalidation/isolation rules.
 
 #### `fcvm snapshot run`

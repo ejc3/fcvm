@@ -136,7 +136,8 @@ async fn test_btrfs_in_container() -> Result<()> {
 
     // Note: Using default kernel (not nested) because high-throughput vsock + NV2 kernel
     // causes ~32KB stream corruption with writeback cache enabled. This is related to the
-    // L2 cache coherency issue (CLAUDE.md) but manifests at L1 with NV2-enabled guests.
+    // L2 cache coherency issue (docs/reference/nested-virtualization.md) but manifests
+    // at L1 with NV2-enabled guests.
     // The btrfs reflink feature works fine - the issue is the vsock transport under load.
     let (mut _child, fcvm_pid) = common::spawn_fcvm(&[
         "podman",
