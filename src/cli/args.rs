@@ -3065,8 +3065,8 @@ pub struct SnapshotRunArgs {
     pub write_set_probe: bool,
 
     /// Run as `serve`'s recording clone: wait for the claim of the generation's write set,
-    /// record it, and stop once that is over and the clone is healthy. A clone that has none to
-    /// record stops at healthy.
+    /// record it, with what one command run in the container writes, and stop once that is over
+    /// and the clone is healthy. A clone that has none to record stops at healthy.
     #[arg(long, hide = true, conflicts_with_all = ["pid", "write_set_probe"])]
     pub record_write_set: bool,
 

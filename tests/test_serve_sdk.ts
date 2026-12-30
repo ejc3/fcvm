@@ -2,18 +2,21 @@
  * Comprehensive E2E test for fcvm serve using the public ComputeSDK API.
  *
  * This test is fully self-contained: it starts `fcvm serve` on a random port,
- * runs all tests using the standard `computesdk` package, then cleans up.
+ * runs all tests using the standard `computesdk` package with the provider in
+ * `fcvm_provider.ts`, then cleans up. Endpoints the SDK has no call for
+ * (health, ready, run/code, files) are requested directly.
  *
  * Usage:
- *   npx tsx tests/test_serve_sdk.ts
+ *   make test-serve-sdk
  */
 
-import { compute, Sandbox } from 'computesdk';
+import { compute } from 'computesdk';
 import { spawn, ChildProcess } from 'child_process';
 import * as net from 'net';
 import * as path from 'path';
 import * as fs from 'fs';
 import { fileURLToPath } from 'url';
+import { fcvm } from './fcvm_provider.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -129,20 +132,28 @@ async function main() {
     console.log('Server ready.\n');
 
     // 2. Configure ComputeSDK
-    compute.setConfig({
-      provider: 'fcvm',
-      computesdkApiKey: 'local',
-      gatewayUrl,
-      fcvm: { apiKey: 'local' },
-    });
+    compute.setConfig({ provider: fcvm({ url: gatewayUrl }) });
+
+    /** Request one of the endpoints of a sandbox that the SDK has no call for. */
+    const endpoint = async (method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${gatewayUrl}/s/${sandbox.sandboxId}${path}`, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await response.text();
+      return { status: response.status, json: text ? JSON.parse(text) : undefined };
+    };
+    const runCode = async (code: string) =>
+      (await endpoint('POST', '/run/code', { code, language: 'python' })).json.data;
 
     // =====================================================================
     // Test: Create Sandbox
     // =====================================================================
     console.log('--- Sandbox Lifecycle ---');
-    let sandbox: Sandbox;
+    let sandbox: Awaited<ReturnType<typeof compute.instances.create>>;
     try {
-      sandbox = await compute.sandbox.create();
+      sandbox = await compute.instances.create({ envs: { CREATE_VAR: 'from_create' }, timeout: 600000 });
       assert(!!sandbox.sandboxId, 'sandboxId should be set');
       pass(`create sandbox (id=${sandbox.sandboxId})`);
     } catch (err) {
@@ -154,7 +165,7 @@ async function main() {
     // Test: Health Check
     // =====================================================================
     try {
-      const health = await sandbox.health();
+      const health = (await endpoint('GET', '/health')).json;
       assert(health.status === 'ok', `health status should be "ok", got "${health.status}"`);
       pass('health check');
     } catch (err) {
@@ -165,7 +176,7 @@ async function main() {
     // Test: Ready Check
     // =====================================================================
     try {
-      const ready = await sandbox.ready();
+      const ready = (await endpoint('GET', '/ready')).json;
       assert(ready.ready === true, 'ready should be true');
       pass('ready check');
     } catch (err) {
@@ -177,9 +188,9 @@ async function main() {
     // =====================================================================
     console.log('\n--- Code Execution ---');
     try {
-      const result = await sandbox.runCode('print(40 + 2)');
+      const result = await runCode('print(40 + 2)');
       assertEqual(result.output.trim(), '42', 'runCode output');
-      assertEqual(result.exitCode, 0, 'runCode exitCode');
+      assertEqual(result.exit_code, 0, 'runCode exitCode');
       assertEqual(result.language, 'python', 'runCode language');
       pass('runCode (python arithmetic)');
     } catch (err) {
@@ -188,7 +199,7 @@ async function main() {
 
     // Test: Run code with multi-line output
     try {
-      const result = await sandbox.runCode('for i in range(3): print(f"line {i}")');
+      const result = await runCode('for i in range(3): print(f"line {i}")');
       const lines = result.output.trim().split('\n');
       assertEqual(lines.length, 3, 'multi-line output line count');
       assertEqual(lines[0], 'line 0', 'first line');
@@ -200,8 +211,8 @@ async function main() {
 
     // Test: Run code with non-zero exit
     try {
-      const result = await sandbox.runCode('import sys; sys.exit(42)');
-      assertEqual(result.exitCode, 42, 'non-zero exit code');
+      const result = await runCode('import sys; sys.exit(42)');
+      assertEqual(result.exit_code, 42, 'non-zero exit code');
       pass('runCode (non-zero exit)');
     } catch (err) {
       fail('runCode (non-zero exit)', err);
@@ -209,7 +220,7 @@ async function main() {
 
     // Test: Run code with stderr
     try {
-      const result = await sandbox.runCode('import sys; print("err", file=sys.stderr)');
+      const result = await runCode('import sys; print("err", file=sys.stderr)');
       assert(result.output.includes('err'), 'stderr should be in output');
       pass('runCode (stderr)');
     } catch (err) {
@@ -224,7 +235,7 @@ async function main() {
       const result = await sandbox.runCommand('echo hello world');
       assertEqual(result.stdout.trim(), 'hello world', 'runCommand stdout');
       assertEqual(result.exitCode, 0, 'runCommand exitCode');
-      assert(result.durationMs >= 0, 'durationMs should be >= 0');
+      assert(typeof result.durationMs === 'number' && result.durationMs >= 0, 'durationMs should be a number >= 0');
       pass('runCommand (echo)');
     } catch (err) {
       fail('runCommand (echo)', err);
@@ -237,6 +248,26 @@ async function main() {
       pass('runCommand (env vars)');
     } catch (err) {
       fail('runCommand (env vars)', err);
+    }
+
+    // Test: an environment variable given at create
+    try {
+      const result = await sandbox.runCommand('echo $CREATE_VAR');
+      assertEqual(result.stdout.trim(), 'from_create', 'env var from create');
+      pass('create (envs)');
+    } catch (err) {
+      fail('create (envs)', err);
+    }
+
+    // Test: what serve cannot do is refused, not done some other way
+    for (const [name, options] of [['background', { background: true }], ['timeout', { timeout: 1000 }]] as const) {
+      try {
+        const refusal = await sandbox.runCommand('true', options).then(() => 'none', (err) => String(err));
+        assert(refusal.includes('fcvm serve cannot'), `expected a refusal, got ${refusal}`);
+        pass(`runCommand (${name} refused)`);
+      } catch (err) {
+        fail(`runCommand (${name} refused)`, err);
+      }
     }
 
     // Test: Run command with cwd
@@ -343,74 +374,48 @@ async function main() {
     }
 
     // =====================================================================
-    // Test: Low-level file API
+    // Test: File endpoints of serve
     // =====================================================================
-    console.log('\n--- File API (low-level) ---');
-
-    // createFile
-    try {
-      await sandbox.createFile('/tmp/lowlevel.txt', 'low-level content');
-      pass('createFile');
-    } catch (err) {
-      fail('createFile', err);
-    }
-
-    // readFile (low-level)
-    try {
-      const content = await sandbox.readFile('/tmp/lowlevel.txt');
-      assertEqual(content.trim(), 'low-level content', 'readFile content');
-      pass('readFile');
-    } catch (err) {
-      fail('readFile', err);
-    }
-
-    // checkFileExists
-    try {
-      const exists = await sandbox.checkFileExists('/tmp/lowlevel.txt');
-      assertEqual(exists, true, 'checkFileExists');
-      pass('checkFileExists (true)');
-    } catch (err) {
-      fail('checkFileExists (true)', err);
-    }
-
-    // listFiles
-    try {
-      const result = await sandbox.listFiles('/tmp');
-      assert(result.data.files.length > 0, 'listFiles should return files');
-      pass('listFiles');
-    } catch (err) {
-      fail('listFiles', err);
-    }
-
-    // deleteFile
-    try {
-      await sandbox.deleteFile('/tmp/lowlevel.txt');
-      const exists = await sandbox.checkFileExists('/tmp/lowlevel.txt');
-      assertEqual(exists, false, 'file should be deleted');
-      pass('deleteFile');
-    } catch (err) {
-      fail('deleteFile', err);
-    }
-
-    // =====================================================================
-    // Test: Run namespace (sandbox.run.code / sandbox.run.command)
-    // =====================================================================
-    console.log('\n--- Run Namespace ---');
+    console.log('\n--- File endpoints ---');
+    const file = '/files/%2Ftmp%2Flowlevel.txt';
 
     try {
-      const result = await sandbox.run.code('print("via run namespace")');
-      assertEqual(result.output.trim(), 'via run namespace', 'run.code output');
-      pass('sandbox.run.code');
+      const created = await endpoint('POST', '/files', { path: '/tmp/lowlevel.txt', content: 'low-level content' });
+      assertEqual(created.status, 201, 'POST /files status');
+      pass('POST /files');
     } catch (err) {
-      fail('sandbox.run.code', err);
+      fail('POST /files', err);
     }
 
     try {
-      const result = await sandbox.run.command('echo via run namespace');
-      assertEqual(result.stdout.trim(), 'via run namespace', 'run.command stdout');
-      pass('sandbox.run.command');
+      const read = await endpoint('GET', file);
+      assertEqual(read.json.data.content.trim(), 'low-level content', 'file content');
+      pass('GET /files/{path}');
     } catch (err) {
-      fail('sandbox.run.command', err);
+      fail('GET /files/{path}', err);
+    }
+
+    try {
+      assertEqual((await endpoint('HEAD', file)).status, 200, 'HEAD status');
+      pass('HEAD /files/{path}');
+    } catch (err) {
+      fail('HEAD /files/{path}', err);
+    }
+
+    try {
+      const listed = await endpoint('GET', '/files?path=%2Ftmp');
+      assert(listed.json.data.files.length > 0, 'the listing should return files');
+      pass('GET /files');
+    } catch (err) {
+      fail('GET /files', err);
+    }
+
+    try {
+      assertEqual((await endpoint('DELETE', file)).status, 204, 'DELETE status');
+      assertEqual((await endpoint('HEAD', file)).status, 404, 'HEAD status after delete');
+      pass('DELETE /files/{path}');
+    } catch (err) {
+      fail('DELETE /files/{path}', err);
     }
 
     // =====================================================================
@@ -418,12 +423,12 @@ async function main() {
     // =====================================================================
     console.log('\n--- Sandbox Management ---');
     try {
-      const found = await compute.sandbox.getById(sandbox.sandboxId);
+      const found = await compute.instances.getById(sandbox.sandboxId);
       assert(found !== null, 'getById should find sandbox');
       assertEqual(found!.sandboxId, sandbox.sandboxId, 'getById sandboxId');
-      pass('compute.sandbox.getById');
+      pass('compute.instances.getById');
     } catch (err) {
-      fail('compute.sandbox.getById', err);
+      fail('compute.instances.getById', err);
     }
 
     // =====================================================================
@@ -438,11 +443,19 @@ async function main() {
 
     // Verify sandbox is gone
     try {
-      const gone = await compute.sandbox.getById(sandbox.sandboxId);
+      const gone = await compute.instances.getById(sandbox.sandboxId);
       assertEqual(gone, null, 'destroyed sandbox should not be found');
       pass('verify sandbox destroyed');
     } catch (err) {
       fail('verify sandbox destroyed', err);
+    }
+
+    try {
+      const refusal = await sandbox.getInfo().then((info) => info.status, (err) => String(err));
+      assert(refusal.includes('404'), `expected a 404, got ${refusal}`);
+      pass('getInfo of a destroyed sandbox');
+    } catch (err) {
+      fail('getInfo of a destroyed sandbox', err);
     }
 
     // =====================================================================
