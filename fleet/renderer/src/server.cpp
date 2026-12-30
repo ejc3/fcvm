@@ -262,6 +262,10 @@ void Server::handle(Conn& c, PendingPlace* pending, int request_ms) {
         h = h.substr(0, e) + ",\"tls\":{\"loaded\":" + (tls_->loaded() ? "true" : "false") +
             ",\"loads\":" + std::to_string(tls_->generation()) + ",\"not_after\":\"" + tls_->not_after() + "\"}}";
     }
+    if (!spot_notice_.empty() && access(spot_notice_.c_str(), F_OK) == 0) {
+      size_t e = h.rfind('}');
+      if (e != std::string::npos) h = h.substr(0, e) + ",\"spot_interruption\":true}";
+    }
     return respond(c, 200, "OK", h, "application/json", true);
   }
   if (path == "/scene" || path == "/budget" || (path == "/action" && p_.serves_action())) {
