@@ -283,6 +283,9 @@ pub(super) struct PeerVmm {
     /// up while the VMM runs and never again: a record written later could find another VM of
     /// the same fcvm process, which would then report a failure it did not have.
     clone: Arc<std::sync::OnceLock<super::failure::BoundClone>>,
+    /// Closed when the lookup of [`PeerVmm::bind_clone`] has ended, found or not. Unset before
+    /// it began.
+    lookup: std::sync::OnceLock<tokio::sync::watch::Receiver<()>>,
     /// Whether a failure was recorded already. One is enough, and after the kill the clone
     /// may be cleaning up.
     recorded: std::sync::atomic::AtomicBool,
@@ -354,6 +357,7 @@ impl PeerVmm {
             pid,
             pidfd,
             clone: Arc::default(),
+            lookup: std::sync::OnceLock::new(),
             recorded: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -388,12 +392,16 @@ impl PeerVmm {
 
     /// Look up the clone this VMM belongs to, for [`PeerVmm::record_failure`]. The state files
     /// are read on a blocking thread, so neither the page faults this runtime serves nor a kill
-    /// waits for them; only a refusal waits for the returned handle, within its bound.
+    /// waits for them; only a record of a failure waits, within its bound.
     fn bind_clone(&self, state_dir: std::path::PathBuf) -> tokio::task::JoinHandle<()> {
         let pid = self.pid;
         let pidfd = self.pidfd.try_clone();
         let clone = Arc::clone(&self.clone);
+        let (looking, ended) = tokio::sync::watch::channel(());
+        let _ = self.lookup.set(ended);
         tokio::task::spawn_blocking(move || {
+            // Dropped last, after `clone` is set, whichever way this ends.
+            let _looking = looking;
             let found = pidfd
                 .context("duplicating the VMM's pidfd")
                 .and_then(|pidfd| {
@@ -428,13 +436,19 @@ impl PeerVmm {
     /// own power-off watchdog signalled the VMM too (#1007; see `uffd::failure`). Bounded and
     /// best effort: the kill that follows is the fail-closed contract, this only names it.
     /// The VMM may have exited by itself (#3137). Reads no VM state: without a clone bound by
-    /// [`PeerVmm::bind_clone`] nothing is written.
+    /// [`PeerVmm::bind_clone`] nothing is written. A clone can fail before its lookup has ended,
+    /// so the record waits for that, within its bound.
     async fn record_failure(&self, reason: &str) {
         if self
             .recorded
             .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return;
+        }
+        let bound_by = tokio::time::Instant::now() + RECORD_BOUND;
+        if let Some(lookup) = self.lookup.get() {
+            // Nothing is sent: this returns when the lookup drops its end, or at the bound.
+            let _ = tokio::time::timeout_at(bound_by, lookup.clone().changed()).await;
         }
         let Some(clone) = self.clone.get() else {
             warn!(
@@ -445,7 +459,7 @@ impl PeerVmm {
             );
             return;
         };
-        let recorded = tokio::time::timeout(RECORD_BOUND, async {
+        let recorded = tokio::time::timeout_at(bound_by, async {
             // A blocking write on a thread of its own, so a filesystem that stops answering
             // cannot hold this task past the timeout and keep the kill below from running.
             let dir = clone.runtime_dir.clone();
@@ -7900,6 +7914,57 @@ mod tests {
         peer.record_failure("the first clone's failure").await;
         assert_eq!(read_failure(&second_dir), None);
         vmm.wait().unwrap();
+    }
+
+    /// The server does not wait for the lookup it starts at admission, so a clone whose
+    /// handshake or first fault fails at once is recorded while the lookup still runs. The
+    /// record waits for it: the lookup is held here behind the runtime's two blocking threads,
+    /// two because it reads its files on one of them while it occupies the other.
+    #[test]
+    fn a_failure_during_the_clones_lookup_is_still_recorded() {
+        use super::super::failure::read_failure;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let runtime_dir = dir.path().join("vm-early");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        runtime.block_on(async {
+            let manager = crate::state::StateManager::new(state_dir.clone());
+            manager.init().await.unwrap();
+            let mut state = crate::state::VmState::new("vm-early".into(), "alpine".into(), 1, 128);
+            state.pid = Some(std::process::id());
+            state.config.vm_runtime_dir = Some(runtime_dir.clone());
+            manager.save_state(&state).await.unwrap();
+
+            let mut vmm = spawn_victim();
+            let peer = PeerVmm::from_pid(vmm.id()).unwrap();
+            let release = Arc::new(std::sync::Barrier::new(3));
+            for _ in 0..2 {
+                let held = Arc::clone(&release);
+                tokio::task::spawn_blocking(move || held.wait());
+            }
+            peer.bind_clone(state_dir);
+            let mut record = Box::pin(peer.record_failure("the first fault failed"));
+            // One poll: the record has run as far as it gets while the lookup is held.
+            tokio::select! {
+                biased;
+                _ = &mut record => {}
+                _ = std::future::ready(()) => {}
+            }
+            release.wait();
+            record.await;
+            vmm.kill().unwrap();
+            vmm.wait().unwrap();
+        });
+        assert_eq!(
+            read_failure(&runtime_dir).as_deref(),
+            Some("the first fault failed")
+        );
     }
 
     /// The userfaultfd a clone's VMM sends arrives close-on-exec, so no process this one

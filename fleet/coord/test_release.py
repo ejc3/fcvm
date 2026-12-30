@@ -1826,11 +1826,6 @@ class ViewerPathFlowTests(unittest.TestCase):
                 std_seen.append((t["frame_url"], admit))
             if during_sweep is not None and mode == "wall" and not std:
                 during_sweep(state, opened[-1].queue)
-            if refuses is not None and mode == "wall":
-                if ("std" if std else "mid") in refuses:
-                    return real(mode, half, t, family, admit, viewer, resolvers, std=std)
-                p.ok = True
-                return p
             walls = sum(m.startswith("wall") for m, *_ in probed)
             if refused is not None and mode == "wall" and (refuse_probes is None or walls in refuse_probes):
                 p.step, p.error = refusal or ("connect", ("ConnectionRefusedError", "ECONNREFUSED"))
@@ -1838,6 +1833,8 @@ class ViewerPathFlowTests(unittest.TestCase):
                     state["tiles"][0].update(fields)
                     opened[-1].queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
                 return p
+            if refuses is not None and mode == "wall" and ("std" if std else "mid") in refuses:
+                return real(mode, half, t, family, admit, viewer, resolvers, std=std)
             p.ok = True
             return p
         env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
@@ -1903,6 +1900,31 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_a_replacement_that_refuses_the_plain_request_fails(self):
         self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1, 3)),
                          (1, ["wall", "wall", "wall std"], ["pass", "inconclusive"], ["t:1"]))
+
+    def test_a_replacement_that_refuses_both_requests_counts_against_its_image(self):
+        # As a tile of the sweep does: the plain request's 400 decides, the page's alone does not.
+        for refuse_probes in ((1,), (1, 3)):
+            with self.subTest(refuse_probes=refuse_probes):
+                failed, asked, verdicts, retried = self.wall_after(
+                    self.INTERRUPTED, self.REPLACED, refuse_probes=refuse_probes, refuses={"mid", "std"})
+                self.assertEqual((failed, asked, retried), (2, ["wall", "wall", "wall std"], ["t:1"]))
+                self.assertEqual(set(verdicts), {"image_failure"} if refuse_probes == (1,) else {"inconclusive"})
+
+    def test_a_connection_closed_before_the_upgrade_was_answered_is_a_lost_one(self):
+        for answer, name in ((b"", "WebSocketClosed"), (b"HTTP/1.1 101 Switch", "WebSocketClosed"),
+                             (b"x" * 16400, "RuntimeError"), (b"HTTP/1.1 200 OK\r\n\r\n", None)):
+            with self.subTest(answer=answer[:20]):
+                here, there = socket.socketpair()
+                there.sendall(answer)
+                there.shutdown(socket.SHUT_WR)
+                with self.assertRaises(RuntimeError) as caught:
+                    smoke.Socket("wss://x.example.test/frames", opener=lambda *a: here)
+                here.close(), there.close()
+                got = type(caught.exception).__name__
+                self.assertEqual(got == "WebSocketClosed", name == "WebSocketClosed", caught.exception)
+                p = smoke.Probe("wall", "t:1", "v4")
+                p.step, p.error = "connect", (got, str(caught.exception))
+                self.assertEqual(smoke.met_no_instance(p), name == "WebSocketClosed")
 
     def test_an_interrupted_tile_with_no_replacement_fails_unretried(self):
         self.assertEqual(self.wall_after(self.INTERRUPTED, refuse_probes=(1,)), (1, ["wall"], ["inconclusive"], None))
