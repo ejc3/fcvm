@@ -3764,15 +3764,14 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// new inode and, in GNU tar's default format, a whole-second mtime (#1219).
 ///
 /// Hashing reads the whole file, so the digest is memoised by `version_cache` under the
-/// file's path, modification time and length: it is computed once per build of a file
-/// (and once more on a host whose copy did not keep the mtime to the nanosecond), and a
-/// launch after that costs one stat, a `sampled_fingerprint` and a read of a small cache
-/// entry. The fingerprint is part of the lookup, so a different image given the same
-/// length and mtime (a fixed-size image, a build that pins mtimes) is hashed again
-/// rather than served the old digest. Hashing reads 210 MB/s on a g4dn.metal (Xeon
-/// 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB driver image and 0.58 s
-/// for its 122 MB renderer storage image, page cache warm. An unwritable cache
-/// directory degrades to hashing on every launch.
+/// file's path, modification time and length, and its inode and ctime: a launch after the
+/// first costs one stat and a read of a small cache entry. A file with another inode or ctime
+/// (a copy of the store, a link made to it) is looked up by its `sampled_fingerprint` instead,
+/// and hashed when that is new too, so a different image given the same length and mtime (a
+/// fixed-size image, a build that pins mtimes) is not served the old digest. Hashing reads
+/// 210 MB/s on a g4dn.metal (Xeon 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB
+/// driver image, 0.58 s for its 122 MB renderer storage image and 11 ms for a fingerprint, page
+/// cache warm. An unwritable cache directory degrades to hashing on every launch.
 ///
 /// A disk that arrived from an archive piece by piece is not read for this, as long as it is
 /// unchanged since: its digest is the one that the archive gave it.
@@ -3782,7 +3781,14 @@ pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
     if let Some(digest) = crate::storage::arrival::digest_of_arrived(path, &file)? {
         return Ok(digest);
     }
-    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+    // Nobody can set an inode's ctime, so a file that has the inode and ctime it had is not read.
+    let md = file
+        .metadata()
+        .with_context(|| format!("stat image disk {}", path.display()))?;
+    let namespace = format!("{IMAGE_DISK_FILE_NAMESPACE}{}", given_file_key(&md));
+    crate::version_cache::derived_from_file(path, &namespace, |_| {
+        image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+    })
 }
 
 /// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
@@ -3874,6 +3880,9 @@ pub fn remember_image_disk_digest(
 /// changes it. The image's `sampled_fingerprint` is appended to it.
 const IMAGE_DISK_DIGEST_NAMESPACE: &str = "image-disk-sha256-v1";
 
+/// `version_cache` namespace of the digest of one file, whose inode and ctime are appended.
+const IMAGE_DISK_FILE_NAMESPACE: &str = "image-disk-file-v1";
+
 /// What `sampled_fingerprint` reads: the first and last `FINGERPRINT_EDGE` bytes and
 /// `FINGERPRINT_BLOCKS` blocks of `FINGERPRINT_BLOCK` bytes spread evenly between.
 const FINGERPRINT_EDGE: u64 = 1 << 20;
@@ -3882,8 +3891,8 @@ const FINGERPRINT_BLOCKS: u64 = 64;
 
 /// SHA-256 (first 16 bytes, hex) over the image's length, its first and last 1 MiB and
 /// 64 4 KiB blocks at evenly spaced offsets: 2.25 MiB read in 66 calls, about 11 ms of
-/// hashing at the 210 MB/s measured on a g4dn.metal. `image_disk_digest` adds it to the
-/// cache lookup, so a different image with the same length and mtime is hashed again
+/// hashing at the 210 MB/s measured on a g4dn.metal. `image_disk_digest` looks a file it
+/// has not seen up by it, so a different image with the same length and mtime is hashed again
 /// unless it differs only outside the sampled bytes. An ext4 image's first 1 MiB holds
 /// its superblock, with the UUID and times a new filesystem gets.
 pub(crate) fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String> {
@@ -4100,6 +4109,25 @@ mod image_disk_identity_tests {
             image_disk_digest(&replaced).unwrap(),
             format!("sha256:{}", hex::encode(Sha256::digest(&other)))
         );
+    }
+
+    /// Every start asks for the digest twice, so a file that has not changed is not read for
+    /// it: hashing the sample took 11 ms a time on a CPU without SHA instructions.
+    #[test]
+    fn an_unchanged_image_disk_is_not_read_again() {
+        let read_by_this_thread = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            line.unwrap().parse::<u64>().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.storage-v3.img");
+        std::fs::write(&path, vec![b'a'; 3 << 20]).unwrap();
+        let digest = image_disk_digest(&path).unwrap();
+        let before = read_by_this_thread();
+        assert_eq!(image_disk_digest(&path).unwrap(), digest);
+        let read = read_by_this_thread() - before;
+        assert!(read < 64 << 10, "{read} bytes were read for a known digest");
     }
 
     /// The cached digest is looked up by path, mtime and length. A different image of
