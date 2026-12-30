@@ -274,8 +274,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/copy-ahead-12ae9a5c"
-commit = "ff51fc62edf91340d04827bab19b2f7d187ef9cb"
+branch = "fcvm/free-memory-ff51fc62"
+commit = "43e8b0c6bb75512a963a7fb94136d6d7ad7f9ca1"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
