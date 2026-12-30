@@ -6685,6 +6685,37 @@ class StartsHostTests(unittest.TestCase):
         except Exception as error:
             return None, probe, error
 
+    def at(self, second, mode, frame):
+        """`frame` as the host stamps it: sent `second` seconds into the stream, in `mode`."""
+        return (2, frame[:6] + bytes([smoke.STARTS_MODES.index(mode)]) + frame[7:16]
+                + struct.pack("<Q", int((self.FIRST + second) * 1_000_000)) + frame[24:])
+
+    def test_a_second_out_of_ping_is_not_counted_when_its_summary_comes_late(self):
+        # The host sends the summaries a slow teardown held back together, in the mode of that
+        # moment. Second 3 was in Show at 1,050; every Ping second is under the rate.
+        out = self.WARM
+        frames = [self.at(0, "ping", self.keyframe()), self.stream(1)[1]]
+        for i in range(out + 3 + self.WARM + self.WINDOW):
+            mode, n = ("show", 1050) if i == out else ("ping", 999)
+            if i in (out, out + 1):
+                frames.append(self.at(i + 0.01, mode, self.keyframe()))
+            frames.append(self.at(i + 0.5, mode, self.tick(0, [self.record()] * n)))
+            for sec in range(i) if i == out + 1 else [i - 1] if i > out + 1 else []:
+                frames.append(self.at(i + 0.9, mode, self.summary(self.FIRST + sec, 1050 if sec == out else 999)))
+        _, probe, error = self.prove(frames)
+        self.assertEqual(smoke.describe(error), "the starts host's verified receipts averaged under the required rate")
+        self.assertEqual((probe.seen["meanPerS"], probe.seen["lowestPerS"]), (999, 999))
+        # The second Ping came back in was in Show for a part of it.
+        self.assertEqual(probe.seen["modes"][:2], [["ping", out], ["show", 2]])
+
+    def test_the_last_board_a_viewer_chose_before_ping_is_back_is_the_one_put_back(self):
+        frames = [self.at(0, "show", self.keyframe()), self.at(1, "ping", self.keyframe()),
+                  self.at(2, "show", self.keyframe()), self.at(2.1, "remember", self.keyframe())]
+        host = self.Board(self, {}, seconds=0)
+        host.message = lambda deadline: frames.pop(0) if frames else (_ for _ in ()).throw(TimeoutError())
+        self.assertIsInstance(self.measure(host)[2], TimeoutError)
+        self.assertEqual([m["mode"] for m in host.sent if m["type"] == "mode"], ["ping", "ping", "remember"])
+
     def test_a_board_a_page_took_out_of_ping_is_measured_again_in_ping(self):
         # #3186: a page that moved to the new host just after the probe put its board back in Show,
         # and the probe read the scene's 300 a second as the host's rate.
@@ -6700,7 +6731,8 @@ class StartsHostTests(unittest.TestCase):
         board = self.Board(self, {1: 2, self.WARM + 3: 1})
         _, probe, error = self.measure(board)
         self.assertEqual(smoke.describe(error), "another viewer took the starts board out of Ping again, so its rate was not read")
-        self.assertEqual(probe.seen, {"modes": [["ping", 1], ["show", 1], ["ping", self.WARM + 1], ["remember", 1]]})
+        # A second is Show's if any part of it was: the first, and the one Ping came back in.
+        self.assertEqual(probe.seen, {"modes": [["show", 3], ["ping", self.WARM], ["remember", 1]]})
         self.assertEqual([m["mode"] for m in board.sent if m["type"] == "mode"], ["ping", "ping"])
 
     def test_a_board_that_never_shows_ping_fails_as_that_and_not_as_a_slow_host(self):

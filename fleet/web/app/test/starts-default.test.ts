@@ -254,6 +254,70 @@ describe("StartsClient, a move to a host whose board somebody chose", () => {
   });
 });
 
+describe("StartsClient, whose choice a move takes along", () => {
+  /** A page on the first of these hosts; stopping a host moves it to the next. Another viewer watches the last. */
+  async function row(...line: MockStartsHost[]) {
+    hosts.push(...line.slice(1));
+    const urls: string[] = [];
+    for (const host of line) urls.push(await host.start());
+    const other = new WebSocket(urls.at(-1)!);
+    await new Promise((resolve) => other.once("message", resolve));
+    const client = new StartsClient(null, null);
+    clients.push(client);
+    client.setHosts(urls.map((url, i) => ({ host: `h${i}`, urls: [url] })));
+    client.start();
+    return { client, other };
+  }
+  const on = (client: StartsClient, host: string) =>
+    until(client, `the board of ${host}`, () => client.servingHost() === host && client.state.holdIdentity === null);
+
+  it("does not take a scene it only put back on an empty host for this viewer's own", async () => {
+    const [first, empty, shared] = [new MockStartsHost(200), new MockStartsHost(200), new MockStartsHost(200)];
+    const { client, other } = await row(first, empty, shared);
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    first.choose({ type: "scene", scene_id: 3 });
+    await until(client, "the scene somebody else chose", () => client.state.sceneId === 3);
+    await first.stop();
+    await on(client, "h1");
+    expect(empty.received.filter((m) => m["type"] === "scene")).toEqual([{ type: "scene", scene_id: 3 }]);
+    await empty.stop();
+    await on(client, "h2");
+    await later(client);
+    expect(chosen(shared)).toEqual([]);
+    expect(client.state.sceneId).toBe(1);
+    other.close();
+  });
+
+  it("asks the new host for a press the old one never answered, and its buttons show what was asked", async () => {
+    const [first, second] = [new MockStartsHost(200, { ignoreChoices: true }), new MockStartsHost(200)];
+    const { client, other } = await row(first, second);
+    second.choose({ type: "mode", mode: "ping" });
+    await until(client, "a board", () => client.state.lastSummary !== null);
+    client.choose({ sceneId: 3 });
+    expect(client.getHud().chosen).toEqual({ mode: "show", sceneId: 3 });
+    await first.stop();
+    await on(client, "h1");
+    expect(chosen(second)).toEqual(["scene"]);
+    expect(client.getHud().chosen).toEqual({ mode: "ping", sceneId: 3 });
+    // So a press of Show is one the host is asked for.
+    client.choose({ mode: "show" });
+    await until(client, "Show", () => client.state.mode === "show");
+    expect(chosen(second)).toEqual(["scene", "mode"]);
+    other.close();
+  });
+
+  it("asks the new host for a press made before the old one had sent a board", async () => {
+    const [first, second] = [new MockStartsHost(200, { silent: true }), new MockStartsHost(200)];
+    const { client, other } = await row(first, second);
+    await until(client, "connected", () => client.connected);
+    client.choose({ mode: "remember" });
+    await first.stop();
+    await until(client, "the pressed mode", () => client.state.mode === "remember");
+    expect(client.state.asked).toBeNull();
+    other.close();
+  });
+});
+
 describe("StartsClient, a move the new host has not caught up with", () => {
   it("names the old host while the board is held for the new one's answer", async () => {
     const first = new MockStartsHost(200);
