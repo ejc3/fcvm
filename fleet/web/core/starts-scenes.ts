@@ -50,7 +50,6 @@ export const FULL_BOARD_SCENE = 5;
 /** The countdown to midnight. */
 export const NEW_YEAR_SCENE = 6;
 
-const FIREWORKS_SONG: SceneMusic = { url: "/audio/starts-fireworks.mp3", loopSec: 32 };
 
 export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
   {
@@ -83,7 +82,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Fireworks",
     description: "Expanding radial starbursts erupting across 1,000 microVM flaps",
     fps: 6,
-    music: FIREWORKS_SONG,
+    music: { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
   },
   {
     id: 4,
@@ -106,9 +105,9 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     id: 6,
     key: "new-year",
     label: "New Year",
-    description: "A countdown from ten to the new year, then fireworks. With Music on, the flaps flip on the beat",
+    description: "A countdown from ten to the new year, then fireworks. With Music on, it ticks with the numbers and plays Auld Lang Syne",
     fps: 5,
-    music: FIREWORKS_SONG,
+    music: { url: "/audio/starts-new-year.mp3", loopSec: 32 },
   },
 ];
 
@@ -534,6 +533,15 @@ const COUNT_STEPS = 5;
 const MIDNIGHT = 10 * COUNT_STEPS;
 /** The steps of the year and its fireworks after midnight. */
 const PARTY_STEPS = 110;
+
+/**
+ * How soon a New Year flap is flipped: 0 a number (gold, with nothing written on it), 1 the greeting, 2 the sparkles,
+ * which are all a host short of starts may leave out.
+ */
+export const newYearRank = (r: number, glyph: number): number => (glyph === 32 && r > 200 ? 0 : glyph >= 65 && glyph <= 90 ? 1 : 2);
+
+/** The New Year step a host draws at a clock's time, so that its song, which every page plays by that clock, ticks with the numbers. */
+export const newYearStep = (clockMs: number): number => Math.floor(clockMs / 200) % (MIDNIGHT + PARTY_STEPS);
 
 /** Each digit as five rows of three cells, a bit a cell. */
 const DIGITS: readonly (readonly number[])[] = [

@@ -33,6 +33,9 @@ import {
   DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
+  newYearRank,
+  NEW_YEAR_SCENE,
+  newYearStep,
   REMEMBER_COUNT,
   rememberTileIndex,
   renderSceneFrame,
@@ -233,9 +236,9 @@ export class MockStarts {
   }
 
   private showScene(): void {
-    this.sceneStep = 0;
+    this.sceneStep = this.sceneId === NEW_YEAR_SCENE ? newYearStep(this.coordNowMs()) : 0;
     this.dabs.clear();
-    this.pendingDeltas = this.sceneDeltas(0);
+    this.pendingDeltas = this.sceneDeltas(this.sceneStep);
     this.lastSceneAdvanceMs = this.coordNowMs();
   }
 
@@ -630,13 +633,21 @@ export class MockStarts {
     } else {
       // Show mode: delta-driven split-flap images & animations.
       const scene = SHOW_SCENES[this.sceneId] ?? SHOW_SCENES[0]!;
-      if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
-        // A scene of every flap has its next picture ready as soon as this one runs low.
-        const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
-        if (nowMs - this.lastSceneAdvanceMs >= frameIntervalMs) {
-          this.sceneStep += 1;
-          this.lastSceneAdvanceMs = nowMs;
-          this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
+      // A scene of every flap has its next picture ready as soon as this one runs low.
+      const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
+      const byClock = scene.id === NEW_YEAR_SCENE ? newYearStep(nowMs) : null;
+      const due = this.pendingDeltas.length < perTick && nowMs - this.lastSceneAdvanceMs >= frameIntervalMs;
+      if (scene.fps > 0 && (due || (byClock !== null && byClock !== this.sceneStep))) {
+        this.sceneStep = byClock ?? this.sceneStep + 1;
+        this.lastSceneAdvanceMs = nowMs;
+        const changed = this.sceneDeltas(this.sceneStep);
+        if (byClock === null) this.pendingDeltas.push(...changed);
+        else {
+          // What a slow host still had to flip is in this too. The number goes first, then the greeting; the sparkles
+          // start lower at each step, so that none of the board goes without.
+          const order = ({ tile, r, glyph }: TileDelta): number =>
+            Math.min(newYearRank(r, glyph), newYearRank(this.board[tile * 4]!, this.board[tile * 4 + 3]!)) * BOARD_TILES + ((tile + BOARD_TILES - ((this.sceneStep * 280) % BOARD_TILES)) % BOARD_TILES);
+          this.pendingDeltas = changed.sort((a, b) => order(a) - order(b));
         }
       }
       const batch = this.takeFlips(perTick);
