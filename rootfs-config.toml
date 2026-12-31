@@ -589,6 +589,9 @@ kernel_config = "kernel/default.conf"
 # this line: an omitted value applies kernel/patches.
 patches_dir = "kernel/patches-default-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
+# The virtio devices on PCI. On MMIO the guest reads and writes a register of Firecracker's for
+# every interrupt; with PCI's MSI-X it does not.
+firecracker_args = "--enable-pci"
 
 [kernel_profiles.default.amd64]
 description = "Default fcvm guest kernel (x86_64)"
@@ -607,6 +610,7 @@ kernel_config = "kernel/default-x86.conf"
 # build_inputs above names each one. Keep this line: an omitted value applies kernel/patches.
 patches_dir = "kernel/patches-default-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
+firecracker_args = "--enable-pci"
 
 # GPU passthrough guest. The default kernel plus loadable modules,
 # MMU_NOTIFIER and the PCI/MSI-X options a VFIO device behind Firecracker's PCI
@@ -654,10 +658,6 @@ firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
 firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
-# On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
-# to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
-# so the guest keeps the kernel's name.
-boot_args = "net.ifnames=0"
 
 # R595, because cuda-checkpoint (warm GPU snapshots) supports ARM CPUs from
 # driver 595 (NVIDIA/cuda-checkpoint README, "595 Features"); amd64 stays on
@@ -703,10 +703,6 @@ firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
 firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
-# On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
-# to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
-# so the guest keeps the kernel's name.
-boot_args = "net.ifnames=0"
 
 # The proprietary modules with the GSP firmware off: a T4's initialisation on
 # every restore takes half as long as with the open modules (see
@@ -755,7 +751,6 @@ firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
 firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
-boot_args = "net.ifnames=0"
 
 [kernel_profiles.phone.amd64.nvidia]
 module_type = "proprietary"
@@ -918,6 +913,7 @@ kernel_config = "kernel/btrfs.conf"
 patches_dir = "kernel/patches-7.3"
 
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
+firecracker_args = "--enable-pci"
 
 # x86_64 btrfs profile (FUSE + btrfs, no KVM/nested)
 [kernel_profiles.btrfs.amd64]
@@ -942,6 +938,7 @@ kernel_config = "kernel/btrfs-x86.conf"
 patches_dir = "kernel/patches-7.3"
 
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
+firecracker_args = "--enable-pci"
 
 # --- mountinfo scaling experiment -------------------------------------------
 # Two identical 6.16.1 guest kernels that differ only by a patch to
