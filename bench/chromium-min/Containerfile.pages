@@ -1,0 +1,7 @@
+# What pages mode's clones run: bench/chromium's request image with this build of Chromium in place of Debian's,
+# its files' pages read ahead (chromium.sh, touched.list). Built by pages-image.sh.
+FROM localhost/chromium-bench-req
+COPY shell/ /opt/shell/
+COPY chromium.sh /usr/local/bin/chromium
+ENV CM_PRELOAD=touched CHROMIUM_EXTRA_FLAGS=--js-flags=--max-semi-space-size=1
+RUN chmod 755 /usr/local/bin/chromium && /usr/local/bin/chromium --version

@@ -21,6 +21,7 @@ TUNED="${TUNED:-8 huge copy tun}"     # vCPUs, page size, memory server mode (or
 TUNE="${TUNE:-8,huge,copy,pasta 8,4k,copy,tun 8,huge,minor,tun 4,huge,copy,tun 16,huge,copy,tun 8,huge,copy,tun,chromium 8,huge,copy,tun}"
 KITESURF="${KITESURF:-}"               # NAME=DIR ...: Kitesurf builds (fleet/ami/renders/kitesurf-dist.sh, bundle in DIR/dist-default) to run beside them
 SUITES="${SUITES:-sites blood}"
+MIN_SHELL="${MIN_SHELL:-}"             # a directory with bench/chromium-min's build and its touched.list, to run it beside them
 BLOOD_VERSION=v0.1.2; BLOOD_COMMIT=a01bcd63f2c8909e2489ef8fb0df81f714053602
 NODE_VERSION=v24.12.0; PLAYWRIGHT_VERSION=1.66.1
 SITES="$(sed -n 's/^URLS="\(https[^"]*\)".*/\1/p' "$ROOT/bench/chromium/corpus_campaign.sh" | head -1)"
@@ -76,6 +77,11 @@ images() {
     cp "$WORK/ca.crt" "$WORK/blood-browser" "$HERE/blood-start.sh" "$WORK/img-blood/"
     mkdir "$WORK/img-shell/shell"; cp -r "$(dirname "$(headless_shell)")/." "$WORK/img-shell/shell/"
     for d in chromium blood shell; do podman build --format docker -q -t "localhost/bb-$d" -f "$HERE/Containerfile.$d" "$WORK/img-$d"; done
+    if [ -n "$MIN_SHELL" ]; then
+        rm -rf "$WORK/img-min"; mkdir -p "$WORK/img-min/shell"; cp -r "$MIN_SHELL/." "$WORK/img-min/shell/"
+        cp "$ROOT/bench/chromium-min/chromium.sh" "$WORK/img-min/"
+        podman build --format docker -q -t localhost/bb-min -f "$HERE/Containerfile.min" "$WORK/img-min"
+    fi
     sudo cp "$WORK/ca.crt" /usr/local/share/ca-certificates/fcvm-bench-replay.crt; sudo update-ca-certificates >/dev/null
 }
 
@@ -139,6 +145,7 @@ measure() { local s t k; read -r -a t <<< "$TUNED"
         for k in $KITESURF; do jq -nc --arg name "${k%%=*}" --arg dir "${k#*=}" '{name:$name,kind:"kitesurf",kitesurf:$dir}' >> "$WORK/arms.tmp"; done
         echo '{"name":"blood-host","kind":"blood-cold"}
 {"name":"chromium-host","kind":"shell-cold"}' >> "$WORK/arms.tmp"
+        [ -z "$MIN_SHELL" ] || arm chromium-min-fcvm min "${t[@]}" "$s" >> "$WORK/arms.tmp"
         arm chromium-fcvm shell "${t[@]}" "$s" >> "$WORK/arms.tmp"; arm blood-fcvm blood "${t[@]}" "$s" >> "$WORK/arms.tmp"
         quiet; harness "$(cat "$WORK/arms.tmp")" "$s" "$1/$s" --reps "$REPS" --pictures; unserve; done; rm -f "$WORK/arms.tmp"; }
 memory() { local t e n; read -r -a t <<< "$TUNED"
