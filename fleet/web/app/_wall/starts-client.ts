@@ -410,6 +410,25 @@ export class StartsClient {
     this.sendJson({ type: "scene", scene_id: sceneId });
   }
 
+  /** The page's link names a scene: it counts as this viewer's press, sent when a host's first keyframe is in. */
+  openOn(sceneId: number): void {
+    const pick = { mode: "show" as const, sceneId };
+    Object.assign(this.own, pick);
+    this.pressed = pick;
+    this.state.asked = pick;
+    this.emitHud();
+  }
+
+  /** What was pressed shows on its button until the host answers, or this long. */
+  private awaitAnswer(): void {
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = setTimeout(() => {
+      this.askedTimer = null;
+      this.state.asked = null;
+      this.emitHud();
+    }, ASKED_DEADLINE_MS);
+  }
+
   /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
   choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
     Object.assign(this.own, pick);
@@ -417,12 +436,7 @@ export class StartsClient {
     const mode = pick.mode ?? now.mode;
     const sceneId = pick.sceneId ?? now.sceneId;
     if (mode === now.mode && sceneId === now.sceneId) return;
-    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
-    this.askedTimer = setTimeout(() => {
-      this.askedTimer = null;
-      this.state.asked = null;
-      this.emitHud();
-    }, ASKED_DEADLINE_MS);
+    this.awaitAnswer();
     this.pressed = { ...(this.state.asked === null ? {} : this.pressed), ...pick };
     this.state.asked = { mode, sceneId };
     // A board held for the host's answer waits for this one now.
@@ -855,6 +869,8 @@ export class StartsClient {
     if (this.state.asked === null) return;
     const { mode = first.mode, sceneId = first.sceneId } = this.pressed;
     this.state.asked = { mode, sceneId };
+    // A link's scene has waited for this host without a deadline: its machine may have been starting.
+    if (this.askedTimer === null) this.awaitAnswer();
     if (mode !== first.mode) this.sendJson({ type: "mode", mode });
     if (sceneId !== first.sceneId) this.sendJson({ type: "scene", scene_id: sceneId });
   }

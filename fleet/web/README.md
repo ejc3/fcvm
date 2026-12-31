@@ -12,7 +12,7 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 |---|---|---|
 | Wall | `/` | one image tiled across every GPU, fcvm on the left and AWS (EC2, and Lambda tiles when the fleet has them) on the right, and the race when every GPU restarts |
 | Phones | `/?mode=phones` | Android phones in GPU VMs, as one picture or apart in bezels, one of them borrowable |
-| Starts | `/?mode=starts` | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
+| Starts | `/?mode=starts` (`&scene=new-year` opens it on that scene) | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
 | Potato | `/?mode=potato` | the hot potato game: a ring of CPU-only VMs that sleep and wake as the ball passes |
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |

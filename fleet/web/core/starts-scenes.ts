@@ -651,3 +651,8 @@ function renderNewYear(buf: Uint8Array, step: number): void {
     }
   }
 }
+
+/** The id of the scene a link names (`?mode=starts&scene=new-year`), or null for none or an unknown one. */
+export function sceneNamed(key: unknown): number | null {
+  return SHOW_SCENES.find((s) => s.key === key)?.id ?? null;
+}
