@@ -4,6 +4,8 @@
 
 #![cfg(feature = "privileged-tests")]
 
+mod common;
+
 use anyhow::{Context, Result};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -97,11 +99,14 @@ async fn export_from_hostile_config(root: &Path) -> Result<()> {
         format!("FROM scratch\nCMD [\"echo\", \"{marker}\"]\n"),
     )?;
     let image = format!("localhost/hostile-storage-{nonce}:latest");
-    let built = Command::new("podman")
-        .args(["build", "-t", &image, "-f"])
-        .arg(root.join("Containerfile"))
-        .arg(root)
-        .output()?;
+    let built = common::podman_build(&[
+        "-t",
+        &image,
+        "-f",
+        &root.join("Containerfile").to_string_lossy(),
+        &root.to_string_lossy(),
+    ])
+    .await?;
     anyhow::ensure!(
         built.status.success(),
         "podman build: {}",
@@ -171,7 +176,7 @@ async fn export_from_hostile_config(root: &Path) -> Result<()> {
         Ok(())
     }
     .await;
-    let removed = Command::new("podman").args(["rmi", &image_id]).output()?;
+    let removed = common::podman_remove(&["rmi", &image_id]).await?;
     anyhow::ensure!(
         removed.status.success(),
         "removing test image: {}",

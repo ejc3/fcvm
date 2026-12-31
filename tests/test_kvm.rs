@@ -344,6 +344,84 @@ async fn test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt() -> 
     checks
 }
 
+/// A guest that single-steps a program must not leave its vCPU for every access to MDSCR_EL1.
+///
+/// Linux reads and writes MDSCR_EL1 twice each per step, with SS set and KDE and MDE clear. KVM
+/// traps the first of these and hands the debug registers over, and the rest do not trap. The
+/// nested profile's KVM withheld them unless KDE or MDE was set, so all four trapped, in every
+/// guest that a nested guest started (#3250).
+/// `a_trapped_debug_access_hands_the_registers_over_unless_it_traps_anyway` has the whole rule.
+/// This runs the guest `tests/fixtures/nv-debug-single-step/step_guest.c` on the nested profile's
+/// KVM.
+///
+/// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one guest, and
+/// the one inside it is a page of code.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_a_guest_that_single_steps_does_not_exit_for_every_access() -> Result<()> {
+    let probe = tempfile::Builder::new()
+        .prefix("fcvm-step-guest-")
+        .tempdir_in("/mnt/fcvm-btrfs")
+        .context("creating the probe's directory")?;
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nv-debug-single-step/step_guest.c"
+    );
+    let binary = probe.path().join("step_guest");
+    let built = tokio::process::Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-static", "-o"])
+        .arg(&binary)
+        .arg(source)
+        .output()
+        .await
+        .context("running cc")?;
+    anyhow::ensure!(
+        built.status.success(),
+        "cc failed on {source}:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let (vm_name, _, _, _) = common::unique_names("step-guest");
+    let map = format!("{}:/probe:ro", probe.path().display());
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        "--map",
+        &map,
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning fcvm podman run with the nested profile")?;
+    if let Err(e) = common::poll_health(&mut child, 180).await {
+        let _ = child.kill().await;
+        return Err(e.context("VM failed to become healthy"));
+    }
+
+    let output = common::exec_in_container(fcvm_pid, &["/probe/step_guest"]).await;
+    common::kill_process(fcvm_pid).await;
+    let output = output.context("running the single-stepping guest in the VM")?;
+    println!("{}", output.trim());
+    let words: Vec<&str> = output.split_whitespace().collect();
+    let ["steps", steps, "exits", exits] = words[..] else {
+        bail!("step_guest printed {output:?}");
+    };
+    let (steps, exits): (u64, u64) = (steps.parse()?, exits.parse()?);
+    // One exit hands the registers over, and so does one after each time the vCPU's thread is
+    // scheduled out. Four a step is what withholding them costs.
+    anyhow::ensure!(
+        steps > 0 && exits < steps / 10,
+        "the guest left its vCPU {exits} times in {steps} single steps"
+    );
+    Ok(())
+}
+
 /// A pause and a resume with no snapshot between them must leave the guest reachable
 /// over vsock.
 ///

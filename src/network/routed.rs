@@ -1439,6 +1439,7 @@ impl NetworkManager for RoutedNetwork {
             guest_mac,
             guest_ip: Some(guest_ip),
             host_ip: Some(GUEST_GATEWAY.to_string()),
+            guest_gateway_ip: None,
             host_veth: self.host_veth.clone(),
             loopback_ip: self.needs_loopback_ip().then_some(loopback_ip),
             // IPv4 DNS (e.g. VPC's 10.0.0.2) is unreachable without MASQUERADE.

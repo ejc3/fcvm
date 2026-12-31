@@ -3274,6 +3274,7 @@ const BASE_MEMORY_MIB: u32 = 256;
 /// The base VM's name server, itself, where nothing serves names. A start answers one PING over
 /// vsock and looks no name up. Without a server of its own, each start asks the host's which of
 /// them answer, and the guest is not told to go on before a silent one has had its 100 ms.
+/// The base VM can resolve no registry either, so the host pulls its image (`--pull host`).
 const BASE_DNS: &str = "127.0.0.1";
 
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
@@ -3438,6 +3439,8 @@ async fn ensure_base_snapshot(
         "1",
         "--dns",
         BASE_DNS,
+        "--pull",
+        "host",
     ])
     .arg("--vsock-dir")
     .arg(vsock_tmp.path())
@@ -6211,6 +6214,7 @@ exec sleep 30
         let boot_args_record = dir.path().join("boot-args.txt");
         let mem_record = dir.path().join("mem.txt");
         let dns_record = dir.path().join("dns.txt");
+        let pull_record = dir.path().join("pull.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -6233,6 +6237,9 @@ if [ "$sub" = "podman" ]; then
       shift 2
     elif [ "$1" = "--dns" ]; then
       printf '%s' "$2" > "{dns_record}"
+      shift 2
+    elif [ "$1" = "--pull" ]; then
+      printf '%s' "$2" > "{pull_record}"
       shift 2
     else
       shift
@@ -6262,6 +6269,7 @@ exit 1
             boot_args_record = boot_args_record.display(),
             mem_record = mem_record.display(),
             dns_record = dns_record.display(),
+            pull_record = pull_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -6314,6 +6322,9 @@ exit 1
         // Its own name server, so that no start waits for one of the host's that is silent.
         let dns = std::fs::read_to_string(&dns_record).unwrap_or_default();
         assert_eq!(dns, "127.0.0.1", "the base VM's --dns");
+        // With that name server the guest finds no registry (#3281), so the host pulls the image.
+        let pull = std::fs::read_to_string(&pull_record).unwrap_or_default();
+        assert_eq!(pull, "host", "the base VM's --pull");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");

@@ -111,30 +111,65 @@ fn entry_is_from(snapshots: &Path, entry: &str, vm_id: &str) -> bool {
         .is_some_and(|config| config["vm_id"] == vm_id)
 }
 
-/// The vm_id fcvm assigned the VM running as `pid`, read with `fcvm ls` while the
-/// VM is up. A snapshot records the vm_id of the VM it was taken from.
-async fn vm_id_of(pid: u32) -> Result<String> {
+/// The vm_id fcvm assigned the VM of `child`, read with `fcvm ls` while the VM is up. A
+/// snapshot records the vm_id of the VM it was taken from.
+async fn vm_id_of(child: &mut tokio::process::Child) -> Result<String> {
     let fcvm = common::find_fcvm_binary()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    let pid = child
+        .id()
+        .context("fcvm exited before its VM was looked up")?;
+    wait_until_listed(child, || async {
         let output = tokio::process::Command::new(&fcvm)
             .args(["ls", "--json", "--pid", &pid.to_string()])
             .output()
             .await?;
         if output.status.success() {
             if let Ok(listed) = serde_json::from_slice::<Vec<Listed>>(&output.stdout) {
-                if let Some(vm_id) = listed_vm_for(listed, fcvm::utils::process_start_time(pid))? {
-                    return Ok(vm_id);
-                }
+                return listed_vm_for(listed, fcvm::utils::process_start_time(pid));
             }
         }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "fcvm pid {pid} never listed its VM"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        Ok(None)
+    })
+    .await
 }
+
+/// Asks `listed` until it names the VM of `child`. fcvm saves the VM's state only after the
+/// image is ready, and another test can hold the image cache's lock while it builds the same
+/// image, so how long that takes says nothing. The wait ends when fcvm exits; the limit is
+/// only a hang guard.
+async fn wait_until_listed<F, Fut>(
+    child: &mut tokio::process::Child,
+    mut listed: F,
+) -> Result<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
+{
+    let waited = async {
+        loop {
+            // Looked at first, so that a lookup that fails for an fcvm that is gone does
+            // not hide its exit.
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("fcvm exited before it listed its VM: {status}");
+            }
+            if let Some(vm_id) = listed().await? {
+                return Ok(vm_id);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(LISTING_HANG_GUARD, waited)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "hang guard: fcvm was still running and had listed no VM after {}s",
+                LISTING_HANG_GUARD.as_secs()
+            )
+        })?
+}
+
+/// Far longer than preparing an image takes, and under the 600 s nextest gives a test here.
+const LISTING_HANG_GUARD: Duration = Duration::from_secs(300);
 
 /// One record of `fcvm ls --json --pid`, trimmed to what `vm_id_of` reads.
 #[derive(serde::Deserialize)]
@@ -221,6 +256,34 @@ fn vm_id_lookup_skips_a_stale_record_with_a_reused_pid() -> Result<()> {
         listed_vm_for(listed, Some(200))?.as_deref(),
         Some("vm-live")
     );
+    Ok(())
+}
+
+/// An image that is slow to prepare delays the listing; the wait goes on while fcvm runs.
+#[tokio::test(start_paused = true)]
+async fn a_vm_listed_late_is_still_waited_for() -> Result<()> {
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("600")
+        .kill_on_drop(true)
+        .spawn()?;
+    let from = tokio::time::Instant::now();
+    let vm_id = wait_until_listed(&mut child, || async move {
+        Ok((from.elapsed() >= Duration::from_secs(60)).then(|| "vm-late".to_string()))
+    })
+    .await?;
+    assert_eq!(vm_id, "vm-late");
+    Ok(())
+}
+
+/// An fcvm that exits without listing a VM ends the wait with its status.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_listing_ends_when_fcvm_exits() -> Result<()> {
+    let mut child = tokio::process::Command::new("false").spawn()?;
+    child.wait().await?;
+    let error = wait_until_listed(&mut child, || async { Ok(None) })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("exit status: 1"), "{error:#}");
     Ok(())
 }
 
@@ -319,7 +382,7 @@ async fn test_podman_snapshot_miss_creates_snapshot() -> Result<()> {
         vm_name, unique_msg
     );
 
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
@@ -333,7 +396,7 @@ async fn test_podman_snapshot_miss_creates_snapshot() -> Result<()> {
     .await
     .context("spawning fcvm")?;
 
-    let vm_id = vm_id_of(pid).await?;
+    let vm_id = vm_id_of(&mut child).await?;
     wait_for_short_lived_vm(&mut child, &vm_name).await?;
 
     // Verify this run created its own snapshot entry
@@ -475,7 +538,7 @@ where
 
     let (miss_name, _, _, _) = common::unique_names(&format!("{tag}-miss"));
     let (mut miss, miss_pid, miss_log) = spawn_exit_status_run(&miss_name, cmd).await?;
-    let vm_id = vm_id_of(miss_pid).await?;
+    let vm_id = vm_id_of(&mut miss).await?;
     while_running(miss_pid).await;
     let miss_status =
         short_lived_vm_status(&mut miss, &miss_name, Duration::from_secs(120)).await?;
@@ -657,7 +720,7 @@ async fn test_podman_no_snapshot_flag() -> Result<()> {
 
     // Run with --no-snapshot
     let (vm_name, _, _, _) = common::unique_names("no-snapshot");
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
@@ -671,7 +734,7 @@ async fn test_podman_no_snapshot_flag() -> Result<()> {
     ])
     .await?;
 
-    let vm_id = vm_id_of(pid).await?;
+    let vm_id = vm_id_of(&mut child).await?;
     wait_for_short_lived_vm(&mut child, &vm_name).await?;
 
     // Wait extra time for snapshot creation (if it were to happen)
@@ -816,7 +879,7 @@ async fn test_podman_snapshot_type_is_system() -> Result<()> {
         vm_name, unique_msg
     );
 
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
@@ -830,7 +893,7 @@ async fn test_podman_snapshot_type_is_system() -> Result<()> {
     .await
     .context("spawning fcvm")?;
 
-    let vm_id = vm_id_of(pid).await?;
+    let vm_id = vm_id_of(&mut child).await?;
     wait_for_short_lived_vm(&mut child, &vm_name).await?;
 
     // Wait for this run's snapshot entry

@@ -1456,6 +1456,10 @@ export const SIDE_TAG_H = 28;
 /** The desktop's top row (56 px) and the gap under it; labels drawn on the image start below. */
 export const HUD_BAND = 64;
 
+/** The side tags' top, as a share of the picture's height: under the history line and the clock the
+ *  renderer writes into the picture, which end at 0.202 of it (scene.cpp text_layout). */
+export const SIDE_TAG_TOP = 0.22;
+
 export const EMPTY_SIDE: Record<Half, string> = {
   fcvm: "fcvm: no GPUs live right now",
   ec2: "EC2: no GPUs live right now",
@@ -1466,7 +1470,8 @@ function stageLabels(layout: MosaicLayout | null, awake: boolean, phone: boolean
   if (!layout) return { sides: [], empty: null };
   const img = layout.image;
   const mid = layout.halfLineX;
-  const y = phone ? img.y + 8 : Math.max(img.y + 12, HUD_BAND);
+  const under = img.y + Math.ceil(img.h * SIDE_TAG_TOP);
+  const y = phone ? under : Math.max(under, HUD_BAND);
   // A half too narrow for its whole tag (a phone held upright, or a side with few GPUs) says only whose half it is.
   const widthOf = (half: Half) => (mid === null ? img.w : half === "fcvm" ? mid - img.x : img.x + img.w - mid);
   const side = (half: Half, x: number, align: "left" | "right"): SideTag => ({
@@ -1978,13 +1983,14 @@ export function wallView(input: WallInput): WallView {
   const pictureWhole = broadcast ? input.broadcastLatencyMs !== undefined && input.broadcastLatencyMs !== null : imageWhole(plan, s.frames);
   const returning = stillReturning(st, s.ui.returning, srvNow);
   const latestNudge = [...s.notices].reverse().find((n) => n.intent === "nudge")?.id ?? null;
+  const labels = stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone);
   return {
     ...common,
     ready: true,
     layout,
     tiles,
     score: scoreView({ st, now: srvNow, pending: pend, online }),
-    labels: stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone),
+    labels,
     play,
     toast: toastView(st, srvNow, s.you),
     feed: feedView(st, srvNow, s.you, 5),
@@ -2017,7 +2023,7 @@ export function wallView(input: WallInput): WallView {
     spec: specLine(st, s, planLayout?.image ?? null, input.dpr),
     lastRace: lastRaceLine(st),
     outOfRotation: outOfRotationLine(st),
-    race: covered ? null : raceOnImage(st, srvNow, layout?.image ?? null, layout?.split ?? 0.5),
+    race: covered ? null : raceOnImage(st, srvNow, layout?.image ?? null, layout?.split ?? 0.5, labels.sides[0] ? labels.sides[0].y + SIDE_TAG_H : 0),
     plan,
     seams: seamView(s, covered ? null : layout, tiles, input, returning),
     returning,

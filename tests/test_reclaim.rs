@@ -1285,10 +1285,7 @@ async fn unique_localhost_image(name: &str) -> Result<String> {
             uuid::Uuid::new_v4()
         ),
     )?;
-    let built = tokio::process::Command::new("podman")
-        .args(["build", "-q", "-t", name])
-        .arg(context.path())
-        .output()
+    let built = common::podman_build(&["-q", "-t", name, &context.path().to_string_lossy()])
         .await
         .context("running podman build")?;
     anyhow::ensure!(
@@ -1480,10 +1477,7 @@ async fn a_sigkilled_image_export_leaves_its_temporaries_to_the_next_launch() ->
         Ok(())
     }
     .await;
-    let _ = tokio::process::Command::new("podman")
-        .args(["rmi", "-f", &image])
-        .output()
-        .await;
+    let _ = common::podman_remove(&["rmi", "-f", &image]).await;
     remove_data_dir(&data_dir);
     // The image's cache entries: no other test uses this digest.
     for entry in std::fs::read_dir(fcvm::paths::image_cache_dir())?.flatten() {

@@ -8,14 +8,18 @@
  * does not define.
  *
  * kvm_debug_set_guest_ownership() runs after a trapped guest access to a
- * breakpoint, watchpoint or MDSCR_EL1 register. With MDSCR_EL1.KDE and MDE
- * clear, nothing a breakpoint or watchpoint register holds can fire, and
- * kvm_vcpu_load_debug() leaves the registers free. The trap must do the same:
- * a VHE guest hypervisor reads and writes MDSCR_EL1 on every entry to and exit
- * from its own guest, and on a host without FEAT_FGT each of those accesses
- * traps. Making the registers guest-owned on them made the level above switch
- * every debug register on each of its own entries and exits, which at L4
- * kept L0 at about 1.2 million sysreg traps a second.
+ * breakpoint, watchpoint or MDSCR_EL1 register. Making the registers
+ * guest-owned clears MDCR_EL2.TDA, so an ordinary guest's next accesses do not
+ * trap. A guest kernel that single-steps a program sets MDSCR_EL1.SS and neither KDE
+ * nor MDE, and accesses MDSCR_EL1 four times a step: it needs the hand-over.
+ *
+ * At virtual EL2 on a CPU without FEAT_FGT, KVM sets TDA whoever owns the
+ * registers, so the hand-over saves no trap. A VHE guest hypervisor reads and
+ * writes MDSCR_EL1 on every entry to and exit from its own guest, and a
+ * hand-over for those made the level above switch every debug register on each
+ * of its own entries and exits, which at L4 kept L0 at about 1.2 million
+ * sysreg traps a second. There the registers are handed over only while the
+ * guest has debug exceptions enabled.
  *
  *   matrix   every row; exits 1 naming each row whose ownership is wrong.
  */
@@ -62,6 +66,7 @@ struct kvm_vcpu {
 	unsigned int flags;
 	u64 cpsr;
 	u64 mdscr_el1;
+	bool hyp_ctxt;
 	int setup_mdcr_calls;
 	struct {
 		enum vcpu_debug_owner debug_owner;
@@ -70,6 +75,7 @@ struct kvm_vcpu {
 };
 
 static u64 host_mdcr_el2;
+static bool cpu_has_fgt;
 
 #define KVM_BUG_ON(cond, kvm) ((void)(kvm), (void)(cond))
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -79,6 +85,8 @@ static u64 host_mdcr_el2;
 #define vcpu_clear_flag(vcpu, flag) ((vcpu)->flags &= ~(1U << (flag)))
 #define vcpu_cpsr(vcpu) (&(vcpu)->cpsr)
 #define has_vhe() true
+#define ARM64_HAS_FGT 0
+#define cpus_have_final_cap(cap) ((void)(cap), cpu_has_fgt)
 #define host_data_ptr(field) (&host_mdcr_el2)
 #define read_sysreg(reg) 0UL
 #define write_sysreg(val, reg) ((void)(val))
@@ -86,6 +94,12 @@ static u64 host_mdcr_el2;
 static bool kvm_vcpu_os_lock_enabled(struct kvm_vcpu *vcpu)
 {
 	return vcpu->os_lock;
+}
+
+/* arch/arm64/include/asm/kvm_emulate.h: the vCPU has EL2 and runs its hypervisor */
+static inline bool is_hyp_ctxt(const struct kvm_vcpu *vcpu)
+{
+	return vcpu->hyp_ctxt;
 }
 
 /* arch/arm64/include/asm/kvm_host.h */
@@ -124,27 +138,41 @@ struct row {
 	u64 mdscr, mdscr_at_trap;
 	unsigned int guest_debug;
 	bool os_lock;
+	/* The vCPU is at virtual EL2; the CPU has FEAT_FGT. */
+	bool hyp, fgt;
 	/* What kvm_vcpu_load_debug() decides, then what a trapped access leaves. */
 	enum vcpu_debug_owner at_load, after_trap;
 };
 
 static const struct row rows[] = {
-	{ "debug exceptions disabled, a trapped MDSCR_EL1 access (guest hypervisor world switch)",
-	  0, 0, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
-	{ "MDSCR_EL1.SS alone, a trapped access",
-	  MDSCR_EL1_SS, MDSCR_EL1_SS, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
+	{ "a guest hypervisor's world switch without FEAT_FGT, debug exceptions disabled",
+	  0, 0, 0, false, true, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
+	{ "a guest hypervisor without FEAT_FGT, MDSCR_EL1.SS alone",
+	  MDSCR_EL1_SS, MDSCR_EL1_SS, 0, false, true, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
+	{ "a guest hypervisor without FEAT_FGT, the trapped MDSCR_EL1 write sets MDE",
+	  0, MDSCR_EL1_MDE, 0, false, true, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "a guest hypervisor without FEAT_FGT, the trapped MDSCR_EL1 write sets KDE",
+	  0, MDSCR_EL1_KDE, 0, false, true, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "a guest hypervisor with FEAT_FGT, debug exceptions disabled",
+	  0, 0, 0, false, true, true, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "a guest that single-steps a program (MDSCR_EL1.SS alone)",
+	  0, MDSCR_EL1_SS, 0, false, false, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "a guest that single-steps a program, with FEAT_FGT",
+	  0, MDSCR_EL1_SS, 0, false, false, true, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "a guest's access with debug exceptions disabled",
+	  0, 0, 0, false, false, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
 	{ "MDSCR_EL1.MDE set, a trapped access",
-	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
+	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, false, false, false,
+	  VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
 	{ "MDSCR_EL1.KDE set, a trapped access",
-	  MDSCR_EL1_KDE, MDSCR_EL1_KDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
-	{ "debug disabled at load, the trapped MDSCR_EL1 write sets MDE",
-	  0, MDSCR_EL1_MDE, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
-	{ "debug disabled at load, the trapped MDSCR_EL1 write sets KDE",
-	  0, MDSCR_EL1_KDE, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	  MDSCR_EL1_KDE, MDSCR_EL1_KDE, 0, false, false, false,
+	  VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
 	{ "userspace uses hardware breakpoints",
-	  0, 0, KVM_GUESTDBG_USE_HW, false, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
+	  0, 0, KVM_GUESTDBG_USE_HW, false, false, false,
+	  VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
 	{ "the guest holds the OS Lock",
-	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, true, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
+	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, true, false, false,
+	  VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
 };
 
 int main(int argc, char **argv)
@@ -164,8 +192,10 @@ int main(int argc, char **argv)
 			.guest_debug = r->guest_debug,
 			.os_lock = r->os_lock,
 			.mdscr_el1 = r->mdscr,
+			.hyp_ctxt = r->hyp,
 		};
 
+		cpu_has_fgt = r->fgt;
 		kvm_vcpu_load_debug(&vcpu);
 		if (vcpu.arch.debug_owner != r->at_load) {
 			fprintf(stderr, "%s: %s at vcpu load, expected %s\n", r->name,

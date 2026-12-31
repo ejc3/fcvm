@@ -233,7 +233,8 @@ apply_patches_until() {
                 warn "Patch $patch_name may not apply cleanly"
             fi
         fi
-        patch -p1 < "$patch" || error "Failed to apply $patch_name"
+        # A backup of a file whose hunk applied at an offset would go into the next patch.
+        patch -p1 --no-backup-if-mismatch < "$patch" || error "Failed to apply $patch_name"
     done
 
     git add -A
@@ -291,7 +292,7 @@ generate_patch() {
     git format-patch -1 --stdout > "$output_file"
 
     # Add fcvm signature
-    sed -i "s/^From: .*/From: ejc3 <ejc3@users.noreply.github.com>/" "$output_file"
+    sed -i --follow-symlinks "s/^From: .*/From: ejc3 <ejc3@users.noreply.github.com>/" "$output_file"
 
     info "Generated patch: $output_file"
 
@@ -427,7 +428,7 @@ cmd_edit() {
 
     # Apply the target patch
     info "Applying $patch_name..."
-    patch -p1 --forward --batch < "$patch_file" || error "$patch_name does not apply on the patches before it"
+    patch -p1 --no-backup-if-mismatch --forward --batch < "$patch_file" || error "$patch_name does not apply on the patches before it"
 
     git add -A
     git commit -q -m "Applied $patch_name" --allow-empty
