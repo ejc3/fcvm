@@ -4,6 +4,7 @@ import * as fmt from "../format.ts";
 import { initialState, makeIntent, reduce, type ClientState, type FrameStats } from "../store.ts";
 import { parseServerMsg } from "../protocol.ts";
 import {
+  SIDE_TAG_H,
   BORROW_FADE_MS,
   TEXT_STYLES,
   wordArgs,
@@ -238,6 +239,9 @@ describe("Lambda tiles on the AWS half", () => {
         const y1 = img.y + img.h * Math.max(...own.map((t) => t.rect.y + t.rect.h));
         expect(c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1, `${c.half} clock at (${c.x}, ${c.y}) on ${area.w}x${area.h}: its tiles span x ${x0}..${x1}, y ${y0}..${y1}`).toBe(true);
       }
+      // Every card starts under the side tags (#3265).
+      const tagsBottom = Math.max(...v.labels.sides.map((l) => l.y)) + SIDE_TAG_H;
+      for (const c of clocks) expect(c.y - c.height / 2, `${c.half} card under the side tags on ${area.w}x${area.h}`).toBeGreaterThanOrEqual(tagsBottom);
       // No two cards overlap, nor leave the image.
       const box = (c: (typeof clocks)[number]) => ({ l: c.x - c.width / 2, r: c.x + c.width / 2, t: c.y - c.height / 2, b: c.y + c.height / 2 });
       for (const c of clocks) {
