@@ -1014,6 +1014,17 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   the 20 before it, it does not start. Its first write then replaces the unreadable object.
   The task's role needs `s3:ListBucketVersions` and `s3:GetObjectVersion` for this. Alarms
   match those two strings.
+- `--lease hold|standby` (no environment variable) keeps a lease in that object, so that two
+  coordinators can run at once and one acts. A coordinator that finds the object held answers
+  `--dns-listen` from the stored state (a name it does not know is SERVFAIL), passes the
+  connections of `--listen` on to the holder, and does nothing else. It takes the lease when the
+  holder releases it, after a SIGTERM, or when the object has not changed for 45 s. The holder
+  writes the object at least every 5 s, begins no AWS or Cloudflare request once its last stored
+  write is 10 s old, and at 40 s logs `FLEET_LEASE_LAPSED` and ends. `standby` refuses an object
+  with no lease, whose writer may still run; `hold` takes it, and is for the first start with a
+  lease, with no other coordinator running. Without `--lease` a coordinator writes no lease, and
+  one that starts on a held object waits until it is released or 45 s old. `docs/fleet/ARCHITECTURE.md`,
+  "Two coordinators and the lease", has the invariants, the sequence and the failure states.
 - `--fcvm-tiles` (default 8, at most `--max-tiles`) is the fcvm side's places: with fewer
   live fcvm GPUs the rest are dark tiles, with more the side has one place per GPU. GPUs
   that connected hosts run phones on, and quarantined GPUs of connected hosts, come off it. It and
