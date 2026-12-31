@@ -4013,19 +4013,19 @@ class StartsRoleTests(unittest.TestCase):
 
     def test_the_environment_is_the_roles_words_with_the_rate_in_one_place(self):
         conf = self.conf()
-        self.assertEqual(conf["STARTS_RATE"], "1050")
+        self.assertEqual(conf["STARTS_RATE"], "1300")
         text = self.check.starts_env(conf)
         lines = [line for line in text.splitlines() if line and not line.startswith("#")]
         self.assertEqual(len(lines), 1)
         words = re.fullmatch(r'STARTS_AGENT_ARGS="([^"]+)"', lines[0]).group(1).split()
-        self.assertEqual(words, ["--starts-only", "--starts-image", "localhost/fcvm-starts:fleet", "--starts-rate", "1050",
+        self.assertEqual(words, ["--starts-only", "--starts-image", "localhost/fcvm-starts:fleet", "--starts-rate", "1300",
                                  "--image", "unused", "--base-port", "1", "--host-from-imds", "--publish-ip", "0.0.0.0",
                                  "--tls-publish-base", "20200", "--public-ipv4-from-imds", "--ipv6-prefix-from-imds"])
         self.assertIn("--starts-rate 900 ", self.check.starts_env({**conf, "STARTS_RATE": "900"}))
         # one place: no other file of the recipe holds the number
         for path in RENDERS.iterdir():
             if path.is_file() and path.name != "renders.conf":
-                self.assertNotRegex(path.read_text(), r"\b1050\b", path.name)
+                self.assertNotRegex(path.read_text(), r"\b1300\b", path.name)
         for bad in ({"STARTS_RATE": "fast"}, {"STARTS_RATE": "0"}, {"STARTS_IMAGE": "a b"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.check.starts_env({**conf, **bad})
