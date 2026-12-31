@@ -356,6 +356,14 @@ class CleanUp(unittest.TestCase):
 class WarmUp(unittest.TestCase):
     """touched.sh and functions.sh draw only once the image's entry script says its warm-up ended."""
 
+    def test_the_copy_of_the_browser_out_of_the_image_is_not_logged(self):
+        # podman logs a container's stdout, so a tar stream put hundreds of MiB into journald, whose rate limit then
+        # dropped the entry script's CHROMIUM_BENCH_READY line.
+        source = (MIN / "touched.sh").read_text()
+        copies = [line for line in source.splitlines() if "--entrypoint tar" in line]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("--log-driver=none", copies[0])
+
     def run_script(self, script, logs, **env):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
