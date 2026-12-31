@@ -196,7 +196,7 @@ describe("the song when the system takes the sound away", () => {
 });
 
 describe("the Show scenes' songs", () => {
-  it("gives Christmas, Firecracker and Fireworks a song each, and New Year the Fireworks song", () => {
+  it("gives Christmas, Firecracker and Fireworks and New Year a song each", () => {
     expect(SHOW_SCENES.map((s) => song(s.id))).toEqual([
       null,
       { url: "/audio/starts-holiday.mp3", loopSec: 16 },
@@ -204,7 +204,7 @@ describe("the Show scenes' songs", () => {
       { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
       null,
       null,
-      { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
+      { url: "/audio/starts-new-year.mp3", loopSec: 32 },
     ]);
   });
 

@@ -276,6 +276,8 @@ const COUNT_STEPS: u32 = 5;
 const MIDNIGHT: u32 = 10 * COUNT_STEPS;
 /// The steps of the year and its fireworks after midnight.
 const PARTY_STEPS: u32 = 110;
+/// The steps after which it starts again.
+pub const NEW_YEAR_STEPS: u32 = MIDNIGHT + PARTY_STEPS;
 
 /// Each digit as five rows of three cells, a bit a cell.
 const DIGITS: [[u8; 5]; 10] = [

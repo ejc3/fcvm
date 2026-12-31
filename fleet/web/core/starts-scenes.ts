@@ -50,7 +50,6 @@ export const FULL_BOARD_SCENE = 5;
 /** The countdown to midnight. */
 export const NEW_YEAR_SCENE = 6;
 
-const FIREWORKS_SONG: SceneMusic = { url: "/audio/starts-fireworks.mp3", loopSec: 32 };
 
 export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
   {
@@ -83,7 +82,7 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     label: "Fireworks",
     description: "Expanding radial starbursts erupting across 1,000 microVM flaps",
     fps: 6,
-    music: FIREWORKS_SONG,
+    music: { url: "/audio/starts-fireworks.mp3", loopSec: 32 },
   },
   {
     id: 4,
@@ -106,9 +105,9 @@ export const SHOW_SCENES: readonly SplitFlapSceneInfo[] = [
     id: 6,
     key: "new-year",
     label: "New Year",
-    description: "A countdown from ten to the new year, then fireworks. With Music on, the flaps flip on the beat",
+    description: "A countdown from ten to the new year, then fireworks. With Music on, it ticks with the numbers and plays Auld Lang Syne",
     fps: 5,
-    music: FIREWORKS_SONG,
+    music: { url: "/audio/starts-new-year.mp3", loopSec: 32 },
   },
 ];
 

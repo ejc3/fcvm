@@ -6,7 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
 async function open(page: Page): Promise<string[]> {
   const songs: string[] = [];
   page.on("request", (r) => {
-    const name = /\/audio\/(starts-[a-z]+\.mp3)$/.exec(new URL(r.url()).pathname)?.[1];
+    const name = /\/audio\/(starts-[a-z-]+\.mp3)$/.exec(new URL(r.url()).pathname)?.[1];
     if (name) songs.push(name);
   });
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -138,8 +138,8 @@ test("each scene with music plays its own song, and the others none", async ({ p
   const music = page.getByTestId("starts-music-sync");
   const wanted = (song: string) => page.waitForRequest((r) => r.url().endsWith(`/audio/${song}`));
 
-  // The board opens on New Year, which has the Fireworks song.
-  let asked = wanted("starts-fireworks.mp3");
+  // The board opens on New Year.
+  let asked = wanted("starts-new-year.mp3");
   await music.click();
   await asked;
   asked = wanted("starts-holiday.mp3");
@@ -154,7 +154,9 @@ test("each scene with music plays its own song, and the others none", async ({ p
     await expect(page.getByTestId(`starts-scene-${scene}`)).toHaveAttribute("aria-pressed", "true");
     await expect(music).toHaveCount(0);
   }
+  asked = wanted("starts-fireworks.mp3");
   await page.getByTestId("starts-scene-fireworks").click();
+  await asked;
   await expect(music).toHaveText("Music: on");
-  expect(songs).toEqual(["starts-fireworks.mp3", "starts-holiday.mp3", "starts-firecracker.mp3"]);
+  expect(songs).toEqual(["starts-new-year.mp3", "starts-holiday.mp3", "starts-firecracker.mp3", "starts-fireworks.mp3"]);
 });

@@ -29,7 +29,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
     diff_board_frames, remember_tile_index, render_scene_frame, wave_order, FULL_BOARD_SCENE,
-    REMEMBER_COUNT, SCENE_COUNT,
+    NEW_YEAR_SCENE, NEW_YEAR_STEPS, REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
@@ -111,6 +111,12 @@ fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
 /// Next beat-grid timestamp strictly after `now_us` for `period_us` beat spacing.
 fn next_beat_target_us(now_us: u64, period_us: u64) -> u64 {
     ((now_us / period_us) + 1) * period_us
+}
+
+/// The clock a scene with a song is drawn by, in ms: with music on (`armed`) a beat ahead, as its
+/// VMs hold their flaps for the beat after they are ready.
+fn scene_clock_ms(now_us: u64, armed: bool) -> u64 {
+    (now_us + if armed { BEAT_PERIOD_US } else { 0 }) / 1000
 }
 
 fn unix_us_now() -> u64 {
@@ -1765,22 +1771,38 @@ impl ShowSessionState {
         }
     }
 
-    fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
-        self.refresh_at(Instant::now(), board_rev, scene_id, cur_board, min_pending);
-    }
-
-    fn refresh_at(
+    fn refresh(
         &mut self,
-        now: Instant,
+        clock_ms: u64,
         board_rev: u64,
         scene_id: u16,
         cur_board: &[u8],
         min_pending: usize,
     ) {
+        let now = Instant::now();
+        self.refresh_at(now, clock_ms, board_rev, scene_id, cur_board, min_pending);
+    }
+
+    fn refresh_at(
+        &mut self,
+        now: Instant,
+        clock_ms: u64,
+        board_rev: u64,
+        scene_id: u16,
+        cur_board: &[u8],
+        min_pending: usize,
+    ) {
+        // New Year's step is the clock's, as the place in its song is on every page, so that the
+        // song ticks with the numbers. Half a tick ahead: a step is taken at the tick nearest it.
+        let by_clock = (scene_id == NEW_YEAR_SCENE).then(|| {
+            let steps =
+                (clock_ms + LAUNCH_TICK.as_millis() as u64 / 2) / SCENE_STEP.as_millis() as u64;
+            (steps % u64::from(NEW_YEAR_STEPS)) as u32
+        });
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
             self.last_scene_id = scene_id;
-            self.show_step = 0;
+            self.show_step = by_clock.unwrap_or(0);
             self.pending.clear();
             self.dabs.clear();
             self.paint_desired.clear();
@@ -1789,7 +1811,7 @@ impl ShowSessionState {
                 self.push_wave();
                 return;
             }
-            let target_buf = render_scene_frame(scene_id, 0);
+            let target_buf = render_scene_frame(scene_id, self.show_step);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
                     break;
@@ -1821,9 +1843,12 @@ impl ShowSessionState {
             }
         } else if scene_id != 4
             && self.pending.len() < min_pending
-            && now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP
+            && by_clock.map_or(
+                now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP,
+                |step| step != self.show_step,
+            )
         {
-            self.show_step = self.show_step.wrapping_add(1);
+            self.show_step = by_clock.unwrap_or(self.show_step.wrapping_add(1));
             // Counted from when the step was due, so that a tick a little early or late moves no
             // later step. A host that needed longer for this one goes on from now.
             let due = self.last_advance + SCENE_STEP;
@@ -1965,7 +1990,8 @@ async fn run_launcher(
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && MUSIC_SCENES.contains(&scene_id);
                 let cur = engine.board_copy();
-                show_state.refresh(board_rev, scene_id, &cur, count as usize);
+                let clock_ms = scene_clock_ms(unix_us_now(), armed);
+                show_state.refresh(clock_ms, board_rev, scene_id, &cur, count as usize);
                 {
                     let mut outcomes = engine.paint_outcomes.lock().unwrap();
                     while let Some(o) = outcomes.pop_front() {
@@ -3791,7 +3817,6 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleet_starts::scenes::NEW_YEAR_SCENE;
     use futures_util::FutureExt;
 
     fn test_cfg(
@@ -5143,7 +5168,7 @@ mod tests {
         let mut show = ShowSessionState::new();
         let paint_base = render_scene_frame(4, 0);
         // Enter Paint (scene 4, rev 2) on a board already matching Paint -> no pending deltas.
-        show.refresh(2, 4, &paint_base, 20);
+        show.refresh(0, 2, 4, &paint_base, 20);
         assert!(show.pending.is_empty());
 
         // Switch to Ping (rev 3) which mutates tile 10, then return to Show/Paint (rev 4).
@@ -5151,7 +5176,7 @@ mod tests {
         mutated[10 * 4] = 235;
         mutated[10 * 4 + 1] = 75;
         mutated[10 * 4 + 2] = 65;
-        show.refresh(4, 4, &mutated, 20);
+        show.refresh(0, 4, 4, &mutated, 20);
         assert!(
             show.pending.iter().any(|t| t.tile == 10),
             "returning to Show/Paint with a new board_rev must rebuild deltas for tiles changed by Ping"
@@ -5351,7 +5376,7 @@ mod tests {
     fn show_session_retries_failed_paint_deltas_with_bound_and_never_relaunches_succeeded() {
         let mut show = ShowSessionState::new();
         let paint_base = render_scene_frame(4, 0);
-        show.refresh(2, 4, &paint_base, 20);
+        show.refresh(0, 2, 4, &paint_base, 20);
         let target = TileTarget {
             tile: 15,
             r: 235,
@@ -6771,7 +6796,7 @@ exit 1
         let mut s = ShowSessionState::new();
         let dark = vec![0u8; BOARD_TILES * 4];
         let order = wave_order();
-        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        s.refresh(0, 2, FULL_BOARD_SCENE, &dark, 50);
         let (first, flying) = s.pop_wave().unwrap();
         assert_eq!(first.tile, order[0]);
         let mut rest = Vec::new();
@@ -6781,7 +6806,7 @@ exit 1
         }
         assert_eq!(rest, order[1..]);
         // The next frame is queued before this one runs out, and starts with the busy flap.
-        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        s.refresh(0, 2, FULL_BOARD_SCENE, &dark, 50);
         assert_eq!(s.pending.len(), BOARD_TILES);
         let (next, _guard) = s.pop_wave().unwrap();
         assert_eq!(next.tile, order[1], "the busy flap is passed over");
@@ -6794,13 +6819,13 @@ exit 1
     fn the_other_scenes_still_step_at_most_every_200_ms() {
         let mut s = ShowSessionState::new();
         let dark = vec![0u8; BOARD_TILES * 4];
-        s.refresh(2, 1, &dark, 50);
+        s.refresh(0, 2, 1, &dark, 50);
         s.pending.clear();
-        s.refresh(2, 1, &dark, 50);
+        s.refresh(0, 2, 1, &dark, 50);
         assert!(s.pending.is_empty(), "stepped inside the floor");
         s.last_advance = Instant::now() - SCENE_STEP;
         let shown = render_scene_frame(1, 0);
-        s.refresh(2, 1, &shown, 50);
+        s.refresh(0, 2, 1, &shown, 50);
         let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
             .iter()
             .map(|d| d.tile)
@@ -6809,20 +6834,72 @@ exit 1
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
     }
 
-    /// Ticks come every 50 ms, some a little early. New Year's numbers stay five steps, a second.
+    /// With music on, the rows of a number come in three steps and all wait for one beat: the
+    /// second the song ticks on. A VM is ready some 45 ms after its step.
+    #[test]
+    fn with_music_on_a_number_lands_on_its_tick() {
+        let second = 32_000_000 * 55_000_000u64 + 3_000_000;
+        for step in 0..3u64 {
+            let drawn = second - BEAT_PERIOD_US + step * 200_000;
+            let clock = scene_clock_ms(drawn, true);
+            assert_eq!(clock % 32_000 / 200, 15 + step, "7 is steps 15 to 19");
+            assert_eq!(next_beat_target_us(drawn + 45_000, BEAT_PERIOD_US), second);
+        }
+        assert_eq!(scene_clock_ms(second, false) % 32_000, 3_000);
+    }
+
+    /// The song's place in its loop is the clock's (`computeMusicOffsetSec`), and so is the
+    /// countdown's: the number k from the start of second 10 - k of every 32 s, whenever the scene
+    /// was chosen and however long the host stood still.
+    #[test]
+    fn new_years_numbers_turn_on_the_clocks_seconds() {
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        assert_eq!(
+            u64::from(NEW_YEAR_STEPS) * SCENE_STEP.as_millis() as u64,
+            32_000
+        );
+        for chosen_ms in [7_300u64, 31_990, 12_040] {
+            let mut s = ShowSessionState::new();
+            for ms in (0..90_000)
+                .step_by(50)
+                .filter(|ms| !(40_000..43_000).contains(ms))
+            {
+                let clock = 32_000 * 55_000_000 + chosen_ms + ms;
+                s.pending.clear();
+                s.refresh_at(
+                    t0 + Duration::from_millis(ms),
+                    clock,
+                    2,
+                    NEW_YEAR_SCENE,
+                    &dark,
+                    50,
+                );
+                let exact = (clock % 32_000) as f64 / 200.0;
+                let off = (f64::from(s.show_step) - exact + 80.0).rem_euclid(160.0) - 80.0;
+                assert!(
+                    (-1.0..=0.2).contains(&off),
+                    "{clock}: step {} at {exact}",
+                    s.show_step
+                );
+            }
+        }
+    }
+
+    /// Ticks come every 50 ms, some a little early. No step is lost or gained.
     #[test]
     fn a_scene_steps_every_200_ms_though_ticks_come_a_little_early_or_late() {
         let mut s = ShowSessionState::new();
         let dark = vec![0u8; BOARD_TILES * 4];
         let t0 = Instant::now();
-        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        s.refresh_at(t0, 0, 2, 3, &dark, 50);
         let mut stepped = Vec::new();
         for tick in 1..=200u64 {
             s.pending.clear();
             let before = s.show_step;
             let early = [0, 900, 0, 400][(tick % 4) as usize] + tick % 7 * 100;
             let now = t0 + Duration::from_micros(tick * 50_000 - early);
-            s.refresh_at(now, 2, NEW_YEAR_SCENE, &dark, 50);
+            s.refresh_at(now, 0, 2, 3, &dark, 50);
             if s.show_step != before {
                 stepped.push(tick);
             }
@@ -6837,14 +6914,14 @@ exit 1
         let dark = vec![0u8; BOARD_TILES * 4];
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        s.refresh_at(t0, 0, 2, 3, &dark, 50);
         assert!(s.pending.len() >= 50);
-        s.refresh_at(at(1000), 2, NEW_YEAR_SCENE, &dark, 50);
+        s.refresh_at(at(1000), 0, 2, 3, &dark, 50);
         assert_eq!(s.show_step, 0, "stepped with flaps still waiting");
         let steps: Vec<u32> = [1050, 1100, 1200, 1250, 1450]
             .map(|ms| {
                 s.pending.clear();
-                s.refresh_at(at(ms), 2, NEW_YEAR_SCENE, &dark, 50);
+                s.refresh_at(at(ms), 0, 2, 3, &dark, 50);
                 s.show_step
             })
             .to_vec();
@@ -7178,7 +7255,7 @@ exit 1
         // 100 ticks of the 53 starts of 1,050/s, with 10,000 dabs before each.
         let (mut dabbed, mut waved) = (0, 0);
         for _ in 0..100 {
-            show.refresh(1, FULL_BOARD_SCENE, &board, 53);
+            show.refresh(0, 1, FULL_BOARD_SCENE, &board, 53);
             show.dab(dabs(10_000));
             assert!(
                 show.queued() <= SHOW_PENDING_CAP + BOARD_TILES,
