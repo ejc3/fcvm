@@ -168,6 +168,10 @@ Each of these was a difference between the VM that was saved and the VM that cam
 
 ### Many VMs at once
 
+- **A start asks the kernel for its random bytes.** Upstream takes them from aws-lc, which first
+  collects entropy from the CPU's timing in every new process. That was 40 ms of CPU time and 38 of
+  the 69 ms until a small restored VM answered
+  ([`d7aab0d80`](https://github.com/ejc3/firecracker/commit/d7aab0d80)).
 - **Exited VMs avoid a single-worker queue.** Since Linux 6.16, a process with threads gets its own futex
   table. If Firecracker exits soon after that table was replaced, the kernel tears the VM down on one
   worker thread, one VM at a time. At 200 starts a second on 96 CPUs, 13,242 exited VMs had not been

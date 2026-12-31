@@ -3210,6 +3210,11 @@ pub fn report_store(store: &Path, kind: &crate::paths::DataDirKind) {
 /// A clone holds privately only the pages it writes, so the size costs little per clone.
 const BASE_MEMORY_MIB: u32 = 256;
 
+/// The base VM's name server, itself, where nothing serves names. A start answers one PING over
+/// vsock and looks no name up. Without a server of its own, each start asks the host's which of
+/// them answer, and the guest is not told to go on before a silent one has had its 100 ms.
+const BASE_DNS: &str = "127.0.0.1";
+
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
 /// uses them, and in its 128 MiB they left so little memory that the guest read its programs
 /// back from the disk again and again, the OOM killer ran, and the boot could take longer than
@@ -3291,7 +3296,10 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
 /// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
 /// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
 /// demo may be cloning from it.
-async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+///
+/// Returns what to tell the operator of one that works and is slower: made without a name server
+/// (`BASE_DNS`), it has each start ask the host's.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<Option<String>> {
     let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
         .load_snapshot(tag)
         .await
@@ -3310,7 +3318,14 @@ async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
             store = store_dir.display(),
         );
     }
-    Ok(())
+    Ok(made.source_dns_override().is_none().then(|| {
+        format!(
+            "snapshot {tag} in {store} was made without --dns, so each start asks the host's name \
+             servers, 100 ms when one is silent: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            store = store_dir.display(),
+        )
+    }))
 }
 
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
@@ -3328,7 +3343,9 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
-        check_base_snapshot(store_dir, tag).await?;
+        if let Some(slower) = check_base_snapshot(store_dir, tag).await? {
+            warn!("{slower}");
+        }
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -3358,6 +3375,8 @@ async fn ensure_base_snapshot(
         &BASE_MEMORY_MIB.to_string(),
         "--cpu",
         "1",
+        "--dns",
+        BASE_DNS,
     ])
     .arg("--vsock-dir")
     .arg(vsock_tmp.path())
@@ -4135,7 +4154,7 @@ mod tests {
         let made = dir.path().join("snapshots/starts-base");
         std::fs::create_dir_all(&made).unwrap();
         // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
-        let reuse = |network: &'static str, memory_mib: u32| {
+        let reuse = |network: &'static str, memory_mib: u32, dns: Option<&str>| {
             let config = serde_json::json!({
                 "name": "starts-base",
                 "vm_id": "x",
@@ -4154,6 +4173,7 @@ mod tests {
                     "vcpu": 1,
                     "memory_mib": memory_mib,
                     "network_mode": network,
+                    "dns_override": dns,
                     "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
                 }
             })
@@ -4175,9 +4195,19 @@ mod tests {
                 reused.map_err(|e| format!("{e:#}"))
             }
         };
-        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        reuse("rootless", BASE_MEMORY_MIB, None).await.unwrap();
+        // One made before the base VM had a name server of its own works, and the operator is told.
+        let told = check_base_snapshot(dir.path(), "starts-base")
+            .await
+            .unwrap();
+        assert!(told.is_some_and(|told| told.contains("snapshots delete starts-base")));
+        reuse("rootless", BASE_MEMORY_MIB, Some(BASE_DNS))
+            .await
+            .unwrap();
+        let told = check_base_snapshot(dir.path(), "starts-base").await;
+        assert_eq!(told.unwrap(), None);
         for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
-            let refused = reuse(network, memory_mib)
+            let refused = reuse(network, memory_mib, Some(BASE_DNS))
                 .await
                 .expect_err("a snapshot made another way was reused");
             for said in [
@@ -6119,6 +6149,7 @@ exec sleep 30
         let vsock_record = dir.path().join("vsock-dir.txt");
         let boot_args_record = dir.path().join("boot-args.txt");
         let mem_record = dir.path().join("mem.txt");
+        let dns_record = dir.path().join("dns.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -6138,6 +6169,9 @@ if [ "$sub" = "podman" ]; then
       shift 2
     elif [ "$1" = "--mem" ]; then
       printf '%s' "$2" > "{mem_record}"
+      shift 2
+    elif [ "$1" = "--dns" ]; then
+      printf '%s' "$2" > "{dns_record}"
       shift 2
     else
       shift
@@ -6166,6 +6200,7 @@ exit 1
 "#,
             boot_args_record = boot_args_record.display(),
             mem_record = mem_record.display(),
+            dns_record = dns_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -6215,6 +6250,9 @@ exit 1
             .parse()
             .unwrap();
         assert!(mem >= 256, "the base VM boots with {mem} MiB");
+        // Its own name server, so that no start waits for one of the host's that is silent.
+        let dns = std::fs::read_to_string(&dns_record).unwrap_or_default();
+        assert_eq!(dns, "127.0.0.1", "the base VM's --dns");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");

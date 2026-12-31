@@ -6,6 +6,9 @@ Subject: [PATCH] fuse: add remap_file_range support for FICLONE
 Enables FICLONE/reflink through FUSE, which fuse-pipe volumes rely on.
 Ported to 7.3.1: the fuse_conn flag and the fuse_file_operations entry
 needed new context.
+
+The opcode is not in mainline. 0xfc54 is far above mainline's last number:
+54, used before, is FUSE_OPEN_ATOMIC in Linux 7.5.
 ---
  fs/fuse/file.c            | 126 ++++++++++++++++++++++++++++++++++++++
  fs/fuse/fuse_i.h          |   3 +
@@ -178,7 +181,7 @@ index 7435e09..e6c0139 100644
  	FUSE_TMPFILE		= 51,
  	FUSE_STATX		= 52,
  	FUSE_COPY_FILE_RANGE_64	= 53,
-+	FUSE_REMAP_FILE_RANGE	= 54,
++	FUSE_REMAP_FILE_RANGE	= 0xfc54,
  
  	/* CUSE specific operations */
  	CUSE_INIT		= 4096,
