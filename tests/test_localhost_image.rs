@@ -71,10 +71,7 @@ async fn test_podman_store_file_runs_without_the_image_on_the_host() -> Result<(
     let id = podman_image_id(&image_name).await?;
     fcvm::commands::podman::export_image_archive(&id, &image_name, &archive, None).await?;
     fcvm::commands::podman::build_storage_image(&archive, &store).await?;
-    let untagged = tokio::process::Command::new("podman")
-        .args(["untag", &image_name])
-        .output()
-        .await?;
+    let untagged = common::podman_remove(&["untag", &image_name]).await?;
     anyhow::ensure!(untagged.status.success(), "podman untag: {untagged:?}");
     let image = format!("podman-store:{}", store.display());
     run_on_the_store(&image, "1000:1000", suffix, false).await
@@ -416,10 +413,7 @@ async fn build_image(image_name: &str, containerfile: &str, files: &[(&str, &str
     for (name, content) in files {
         std::fs::write(temp_dir.path().join(name), content)?;
     }
-    let output = tokio::process::Command::new("podman")
-        .args(["build", "-t", image_name])
-        .arg(temp_dir.path())
-        .output()
+    let output = common::podman_build(&["-t", image_name, &temp_dir.path().to_string_lossy()])
         .await
         .context("running podman build")?;
     anyhow::ensure!(
@@ -892,10 +886,7 @@ async fn test_export_pins_immutable_content_across_tag_rebuild() -> Result<()> {
         repo_tags
     );
 
-    let _ = tokio::process::Command::new("podman")
-        .args(["rmi", "-f", &image_name, &v1_id, &v2_id])
-        .output()
-        .await;
+    let _ = common::podman_remove(&["rmi", "-f", &image_name, &v1_id, &v2_id]).await;
     println!("✅ export pinned v1 content across tag rebuild (#598)");
     Ok(())
 }
@@ -1037,7 +1028,8 @@ async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<(
     let tagged = format!("{REPOSITORY}:1.36");
     host_podman(&["pull", "--quiet", &tagged]).await?;
     let digest = host_podman(&["image", "inspect", &tagged, "--format", "{{.Digest}}"]).await?;
-    host_podman(&["rmi", "--force", &tagged]).await?;
+    let removed = common::podman_remove(&["rmi", "--force", &tagged]).await?;
+    anyhow::ensure!(removed.status.success(), "podman rmi: {removed:?}");
     let key = digest.trim_start_matches("sha256:");
     for entry in std::fs::read_dir(fcvm::paths::image_cache_dir())? {
         let entry = entry?;
@@ -1093,7 +1085,7 @@ async fn test_pull_host_runs_a_registry_image_from_the_image_store() -> Result<(
     let registry_name = format!("docker.io/library/{short}");
     host_podman(&["tag", &built, &registry_name]).await?;
     let result = run_pulled_by_the_host(&short, "overlay", &[], suffix, true).await;
-    host_podman(&["untag", &registry_name]).await.ok();
+    common::podman_remove(&["untag", &registry_name]).await.ok();
     result
 }
 

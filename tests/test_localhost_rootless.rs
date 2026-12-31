@@ -39,18 +39,15 @@ async fn build_test_image(image_name: &str) -> Result<()> {
 CMD ["sh", "-c", "echo 'btrfs-rootless-test-ok {image_name}' && sleep 600"]"#
     )?;
 
-    let output = tokio::process::Command::new("podman")
-        .args([
-            "build",
-            "-t",
-            image_name,
-            "-f",
-            &containerfile_path.to_string_lossy(),
-            temp_dir.path().to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .context("running podman build")?;
+    let output = common::podman_build(&[
+        "-t",
+        image_name,
+        "-f",
+        &containerfile_path.to_string_lossy(),
+        &temp_dir.path().to_string_lossy(),
+    ])
+    .await
+    .context("running podman build")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -690,13 +687,15 @@ async fn build_private_dir_image(image_name: &str, marker: &str) -> Result<()> {
 RUN mkdir /private && echo '{marker}' > /private/file && chown -R 42:42 /private && chmod 0700 /private && chmod 0600 /private/file
 CMD ["sleep", "600"]"#
     )?;
-    let output = tokio::process::Command::new("podman")
-        .args(["build", "-t", image_name, "-f"])
-        .arg(&containerfile_path)
-        .arg(temp_dir.path())
-        .output()
-        .await
-        .context("running podman build")?;
+    let output = common::podman_build(&[
+        "-t",
+        image_name,
+        "-f",
+        &containerfile_path.to_string_lossy(),
+        &temp_dir.path().to_string_lossy(),
+    ])
+    .await
+    .context("running podman build")?;
     anyhow::ensure!(
         output.status.success(),
         "podman build failed: {}",
@@ -706,10 +705,7 @@ CMD ["sleep", "600"]"#
 }
 
 async fn remove_image(image_name: &str) {
-    let _ = tokio::process::Command::new("podman")
-        .args(["rmi", "-f", image_name])
-        .output()
-        .await;
+    let _ = common::podman_remove(&["rmi", "-f", image_name]).await;
 }
 
 /// A rootless run of a `localhost/` image with a directory private to a container uid

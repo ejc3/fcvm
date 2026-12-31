@@ -97,7 +97,7 @@ applies.
 | `patches-arm64/0006-nfs-give-restored-clients-identities-of-their-own.vm.patch` | below | nested |
 | `patches-default-7.3/0002-af_unix-read-a-seqpacket-message-queued-before-the-peer-closed.patch` | a SEQPACKET receive that finds the queue empty and the socket shut down reads a message the peer queued after the look and before closing, where it returned the end of the stream with the message still queued; podman exec lost a command's output that way (#2447; `a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end`) | every 7.3 guest profile (`.vm.patch` in the nested sets) |
 | `patches-arm64/mmfr4-override.vm.patch` | the `arm64.nv2` boot parameter sets `ID_AA64MMFR4_EL1.NV_frac` to 1 (NV2_ONLY), so L1's KVM sees the NV2 support its host emulates and can run L2 (`the_nv2_boot_parameter_claims_nv2_only`) | nested arm64 |
-| `patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` | a trapped debug-register access hands the debug registers to the guest only while it has debug enabled, so a nested stack without FEAT_FGT does not save and restore them on every world switch (`a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled`) | nested arm64 |
+| `patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` | on a CPU without FEAT_FGT, a guest hypervisor's trapped debug-register access hands it the debug registers only while it has debug enabled: its accesses trap whoever owns them, and the hand-over made every level above save and restore them on each world switch. Any other guest gets them at its first access, as upstream (#3250; `a_trapped_debug_access_hands_the_registers_over_unless_it_traps_anyway`) | nested arm64 |
 | `patches-arm64/nv-treat-s1ptw-permission-faults-specially.patch` | port of a patch posted to kvmarm: a stage-1 walk permission fault goes to the guest hypervisor when its stage-2 forbids the walk, where L2 used to refault without end (#2476; `an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbids_the_walk`) | nested arm64, arm64 host |
 | `patches-arm64/nv2-targeted-shadow-s2-unmap.patch` | port of the v7.4-rc1 series that unmaps only the shadow stage-2 ranges an invalidation covers, instead of every shadow stage-2 of the VM (#1264, #1274; `nv2_invalidation_unmaps_only_the_shadow_mappings_of_the_invalidated_range`) | nested arm64, arm64 host |
 | `patches-arm64-host/vgic-v3-keep-hcr-on-quiet-exits.patch` | below | arm64 host |
@@ -122,7 +122,9 @@ NMI until upstream took it as 81d99abe2bd8 (6.18.59 and later).
 Linux. With the FUSE writeback cache, upstream keeps the kernel's own size and times of a cached
 regular file for the life of the inode, so a file the host changed under a read-write `--map`
 was read cut off at the old size (#1041). The patch keeps them only while the file is open for
-writing. The nested directories link it as a `.vm.patch`.
+writing. A reply asked for before the last writer closed the file leaves the inode alone, and the
+`stat()` that asked gets the inode's size, not the reply's (#3262;
+`a_stat_that_overlaps_the_last_writers_close_returns_the_written_size`). The nested directories link it as a `.vm.patch`.
 
 ### NFS client identities after a restore
 
