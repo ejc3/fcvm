@@ -115,7 +115,9 @@ fn entry_is_from(snapshots: &Path, entry: &str, vm_id: &str) -> bool {
 /// snapshot records the vm_id of the VM it was taken from.
 async fn vm_id_of(child: &mut tokio::process::Child) -> Result<String> {
     let fcvm = common::find_fcvm_binary()?;
-    let pid = child.id().context("fcvm exited before its VM was looked up")?;
+    let pid = child
+        .id()
+        .context("fcvm exited before its VM was looked up")?;
     wait_until_listed(child, || async {
         let output = tokio::process::Command::new(&fcvm)
             .args(["ls", "--json", "--pid", &pid.to_string()])
