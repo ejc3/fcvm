@@ -24,6 +24,7 @@ pub const HOST_POINTS: &[&str] = &[
     "restore.pre_spawn_vmm",
     "restore.pre_load",
     "restore.post_network_pre_resume",
+    "restore.post_resume_pre_mmds",
     "restore.pre_resume",
     "restore.unlocked",
     "snapshot.create.locked",

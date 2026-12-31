@@ -288,9 +288,10 @@ constexpr Step kExplorer[] = {chord2(SC_LWIN, SC_KEY_E)};
 constexpr Step kTaskManager[] = {chord3(SC_LCONTROL, SC_LSHIFT, SC_ESCAPE)};
 constexpr Step kAbout[] = {chord2(SC_LWIN, SC_KEY_R), wait_run(), text("winver"), chord1(SC_RETURN)};
 // powershell -NoExit -Command Get-ComputerInfo -Property OsName,OsVersion,CsProcessors,
-// CsTotalPhysicalMemory, written so that it and Enter fit KEY_RING_EVENTS.
+// CsTotalPhysicalMemory | Format-List, written so that it and Enter fit KEY_RING_EVENTS. A list:
+// a table of the four does not fit the console's 120 columns and cut the memory (#3264).
 constexpr Step kTerminal[] = {chord2(SC_LWIN, SC_KEY_R), wait_run(),
-                              text("powershell -noe gin osname,osv*,cspro*,csto*"), chord1(SC_RETURN)};
+                              text("powershell -noe gin osname,osv*,cspro*,csto*|fl"), chord1(SC_RETURN)};
 constexpr Step kCloseAll[] = {Step{STEP_CLOSE_UNTIL_DESKTOP, {0, 0, 0}, 0, nullptr, CLOSE_ALL_ROUNDS}};
 
 template <size_t N>
@@ -362,7 +363,8 @@ bool us_key(char c, uint16_t* sc, bool* shift) {
     case ',': *sc = 0x33; return true;
     case '.': *sc = 0x34; return true;
     case ' ': *sc = SC_SPACE; return true;
-    case '*': *sc = 0x09; *shift = true; return true;
+    case '*': *sc = 0x37; return true;  // the number pad's: no Shift, two events fewer than Shift+8
+    case '|': *sc = 0x2B; *shift = true; return true;
     default: return false;
   }
 }
