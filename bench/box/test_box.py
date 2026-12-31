@@ -12,7 +12,7 @@ class FakeBox:
 
     def __init__(self, job, fails=(), owner=None, down=True, lose=False):
         self.job, self.fails, self.other, self.goes_down, self.lose = job, dict(fails), owner, down, lose
-        self.launches, self.downs, self.steps, self.boots, self.going = 0, [], [], 0, False
+        self.launches, self.downs, self.steps, self.boots, self.going, self.release = 0, [], [], 0, False, "7.3.8-fcvm-0"
 
     def owner(self): return "bench-t"
 
@@ -44,18 +44,18 @@ class FakeBox:
         if "rm -f bench/results" in command:
             self.going = False
         if "uname -r" in command:
-            return 0, "7.3.8-fcvm-0" if self.boots else "7.0.0-stock"
+            return 0, self.release if self.boots else "7.0.0-stock"
         if "boot_id" in command:
             return 0, str(self.boots)
         if "reboot" in command:
             self.boots += 1
-        for step, words in {"setup": "bash bench/setup.sh 2", "build": "setup.sh build", "kernel": "setup.sh kernel", "store": "setup.sh store",
+        for step, words in {"setup": "bash bench/setup.sh 2", "build": "setup.sh build", "kernel": "setup.sh kernel", "own": "job.sh kernel", "store": "setup.sh store",
                             "smoke": "job.sh smoke", "run": "job.sh run"}.items():
             if words in command:
                 self.steps.append(step)
                 self.going = step == "run"
                 # A step that fails can still exit 0, and one that is not finished prints nothing.
-                return 0, "" if self.failing(step) else f"{step.upper()}-DONE"
+                return 0, "" if self.failing(step) else f"{'KERNEL' if step == 'own' else step.upper()}-DONE"
         return 0, ""
 
 
@@ -91,6 +91,17 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.drive(FakeBox(self.job)), "DONE")
         self.assertEqual(self.machine.steps, ["setup", "build", "build", "kernel", "store", "smoke", "run"])
         self.assertEqual(self.machine.downs, ["i-0"])
+
+    def test_a_job_can_bring_its_own_kernel(self):
+        self.job.conf.update(kernel="job", revs={})
+        for release, end, steps in (("7.5.0-bench", "DONE", ["store", "smoke", "run"]), ("7.0.0-stock", "FAILED", [])):
+            with self.subTest(release):
+                machine = FakeBox(self.job)
+                machine.release = release
+                self.assertEqual(self.drive(machine), end)
+                self.assertEqual(machine.steps, ["setup", "own", *steps])
+                self.setUp()
+                self.job.conf.update(kernel="job", revs={})
 
     def test_a_failed_step_is_repaired_on_the_same_machine(self):
         for step in ("setup", "build", "kernel", "store", "smoke", "result"):
