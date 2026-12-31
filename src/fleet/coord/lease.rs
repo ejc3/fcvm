@@ -552,6 +552,10 @@ async fn take(obj: &S3Object, keeper: &Keeper, bytes: &[u8]) -> Result<()> {
         Ok(r) => r?,
         Err(_) => bail!("the write got no answer in {} s", WRITE_LIMIT.as_secs()),
     }
+    // After a stall the answer can be older than the limit, and another may have the lease now.
+    if !keeper.fence.timing.may_begin(keeper.fence.now(), sent) {
+        bail!("the answer to the write came too late to use");
+    }
     keeper.fence.stored(sent);
     Ok(())
 }
