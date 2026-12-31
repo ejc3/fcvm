@@ -573,15 +573,16 @@ pub async fn wait_out(obj: &S3Object) -> Result<Option<State>> {
     Ok(state)
 }
 
+/// Connections a standby passes on at once: more than the viewers a coordinator admits, so that
+/// the holder refuses one, not the standby, which would drop its own health check with it.
+const FORWARDED: usize = 2 * super::live::MAX_SOCKETS;
+
 /// Pass each connection on `listener` to `holder`, byte for byte, and answer 503 while there is
 /// none that answers. Every connection it passed on ends with this future.
 pub async fn forward(
     listener: &tokio::net::TcpListener,
     holder: watch::Receiver<Option<SocketAddr>>,
 ) -> std::convert::Infallible {
-    /// Connections passed on at once: more than the viewers a coordinator admits, so that the
-    /// holder refuses one, not the standby, which would drop its own health check with it.
-    const MOST: usize = 2 * super::live::MAX_SOCKETS;
     let mut open = tokio::task::JoinSet::new();
     loop {
         while open.try_join_next().is_some() {}
@@ -593,7 +594,7 @@ pub async fn forward(
                 continue;
             }
         };
-        if open.len() >= MOST {
+        if open.len() >= FORWARDED {
             continue; // dropped: closed at once
         }
         let to = *holder.borrow();

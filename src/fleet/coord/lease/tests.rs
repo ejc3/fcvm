@@ -507,6 +507,14 @@ async fn a_handover_begins_no_request_but_its_own() {
     assert!(f.handing_over(f.pass()).await.is_err());
 }
 
+/// A standby past its cap drops every connection, its health check among them, so the holder's
+/// cap on viewers comes first.
+#[test]
+fn a_standby_passes_on_more_connections_than_the_holder_admits() {
+    let holder = crate::fleet::coord::live::SocketCaps::default();
+    assert!(FORWARDED > holder.total, "{FORWARDED} of {}", holder.total);
+}
+
 /// The lease is beside the state's own fields: a release that knows no lease reads the same
 /// state, and one that does reads both.
 #[test]
