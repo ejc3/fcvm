@@ -7770,7 +7770,8 @@ pub(crate) async fn with_the_vmms_exit(
 /// It sees the same when the request ran into its timeout and when Firecracker died on its
 /// own during the load, so a restore from a `snapshot serve` that failed that way names the
 /// server's kill as a possibility and points at the server's log. A load that Firecracker
-/// answered with an error was not ended by a kill.
+/// answered with an error was not ended by a kill, and neither was a VMM that exited on a
+/// signal it caught: the server kills with SIGKILL.
 fn restore_failure_with_its_memory_server(
     error: anyhow::Error,
     recorded: Option<String>,
@@ -7788,7 +7789,10 @@ fn restore_failure_with_its_memory_server(
     let answered = error
         .chain()
         .any(|cause| cause.is::<crate::firecracker::api::ApiRefusal>());
-    if !during_the_load || answered {
+    let crashed = error
+        .downcast_ref::<VmmExited>()
+        .is_some_and(|VmmExited(status)| firecracker_signal(status).is_some());
+    if !during_the_load || answered || crashed {
         return error;
     }
     error.context(format!(
@@ -13985,6 +13989,27 @@ mod watchdog_exit_classification_tests {
         }
         let reason = clone_failure_after_vmm_exit(&exited(149), false, false, None).unwrap();
         assert!(reason.contains("SIGBUS"), "{reason}");
+    }
+
+    /// The memory server ends a VMM with SIGKILL, so a load whose VMM exited on a signal it
+    /// caught does not suggest the server. An exit that does not say keeps the suggestion.
+    #[test]
+    fn a_load_a_crashed_vmm_never_answered_does_not_suggest_its_memory_server() {
+        let line = |status: ExitStatus| {
+            let error = anyhow::anyhow!("connection closed before message completed")
+                .context(super::super::common::LOADING_SNAPSHOT)
+                .context(super::VmmExited(status));
+            let error = super::restore_failure_with_its_memory_server(error, None, Some(4242));
+            format!("{error:#}")
+        };
+        for code in [148, 149, 150, 151, 154, 156, 157] {
+            let line = line(ExitStatus::from_raw(code << 8));
+            assert!(!line.contains("memory server"), "{line}");
+        }
+        for status in [ExitStatus::from_raw(9), ExitStatus::from_raw(1 << 8)] {
+            let line = line(status);
+            assert!(line.contains("If the memory server"), "{line}");
+        }
     }
 
     /// The explanation of SIGBUS is for a VMM that ended on SIGBUS: a SIGSEGV has no missing
