@@ -2,7 +2,7 @@
  * Verbatim line range from Linux v7.3.8 fs/fuse/file.c, which the fcvm guest kernels pin:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/fs/fuse/file.c
  * Complete source SHA256: 30176dd230c07e05eb7ef91b9234af68fc4de8d28a22fd59dcd8c77c6b22969a
- * Lines 308-351.
+ * Lines 308-351, then 3145-3164, which the patch changes and the harness does not run.
  * tests/test_kernel_patch_invariants.rs applies
  * kernel/patches-default/0002-fuse-trust-server-attributes-without-writers.patch to this
  * file, then compiles the functions in it into a C harness.
@@ -52,3 +52,26 @@ static void fuse_prepare_release(struct fuse_inode *fi, struct fuse_file *ff,
 	 */
 	ra->inode = sync ? NULL : igrab(&fi->inode);
 }
+
+#if 0
+void fuse_init_file_inode(struct inode *inode, unsigned int flags)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	struct fuse_conn *fc = get_fuse_conn(inode);
+
+	inode->i_fop = &fuse_file_operations;
+	inode->i_data.a_ops = &fuse_file_aops;
+	if (fc->writeback_cache)
+		mapping_set_writeback_may_deadlock_on_reclaim(&inode->i_data);
+
+	INIT_LIST_HEAD(&fi->write_files);
+	INIT_LIST_HEAD(&fi->queued_writes);
+	fi->writectr = 0;
+	fi->iocachectr = 0;
+	init_waitqueue_head(&fi->page_waitq);
+	init_waitqueue_head(&fi->direct_io_waitq);
+
+	if (IS_ENABLED(CONFIG_FUSE_DAX))
+		fuse_dax_inode_init(inode, flags);
+}
+#endif

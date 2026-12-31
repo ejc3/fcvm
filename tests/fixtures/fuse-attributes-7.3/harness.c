@@ -74,6 +74,7 @@ struct fuse_inode {
 	u64 attr_version;
 	unsigned long state;
 	struct list_head write_files;
+	u64 writers_gone_version;
 };
 struct fuse_mount { struct fuse_conn *fc; };
 struct fuse_release_in { u64 fh; u32 flags; };
@@ -214,6 +215,13 @@ int main(int argc, char **argv)
 	start(true, 10);
 	reply("a stat() of a file the host has changed, with no writer", conn.attr_version, 70, 300,
 	      70, 70, 300);
+
+	/* what fuse_reverse_inval_inode() does before the server answers with the change it saw */
+	start(true, 10);
+	asked = conn.attr_version;
+	fi.attr_version = ++conn.attr_version;
+	reply("a stat() that made the server see a host change and invalidate the inode", asked, 10,
+	      300, 10, 10, 300);
 
 	start(false, 10);
 	asked = conn.attr_version;

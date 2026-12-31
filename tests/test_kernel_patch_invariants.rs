@@ -692,18 +692,22 @@ const FUSE_ATTRIBUTES_PATCH: &str =
 ///
 /// `stat()` returns what is left in the reply. The patch once left the server's old size there
 /// when the last writer had closed the file after the `stat()` asked, so it returned a size older
-/// than a finished `write()` (#3262: 4 of 54,102 in a guest). Without the patch the harness fails
-/// on the two rows of a file the host has changed (#1041).
+/// than a finished `write()` (#3262: 31 of 1.3 million in a guest). A reply that is newer than the
+/// inode, as after an invalidation, still reaches `stat()`. Without the patch the harness fails on
+/// the rows of a file the host has changed (#1041).
 #[test]
 fn a_stat_that_overlaps_the_last_writers_close_returns_the_written_size() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let patch = fs::canonicalize(root.join(FUSE_ATTRIBUTES_PATCH)).expect("resolve the patch");
     let fixture = root.join("tests/fixtures/fuse-attributes-7.3");
-    let files = ["fs/fuse/inode.c", "fs/fuse/file.c"];
+    let files = ["fs/fuse/inode.c", "fs/fuse/file.c", "fs/fuse/fuse_i.h"];
     for (table, release, dir) in seqpacket_eof_tables() {
+        // The build applies *.patch and nothing else in the directory.
         let applied = fs::read_dir(root.join(&dir))
             .unwrap_or_else(|e| panic!("read {dir}: {e}"))
-            .any(|entry| fs::canonicalize(entry.unwrap().path()).ok().as_ref() == Some(&patch));
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "patch"))
+            .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&patch));
         assert!(
             applied,
             "[{table}] applies {dir}, which has no link to {FUSE_ATTRIBUTES_PATCH}"
