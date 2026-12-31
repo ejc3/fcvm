@@ -579,8 +579,9 @@ pub async fn forward(
     listener: &tokio::net::TcpListener,
     holder: watch::Receiver<Option<SocketAddr>>,
 ) -> std::convert::Infallible {
-    /// Connections passed on at once.
-    const MOST: usize = 1024;
+    /// Connections passed on at once: more than the viewers a coordinator admits, so that the
+    /// holder refuses one, not the standby, which would drop its own health check with it.
+    const MOST: usize = 2 * super::live::MAX_SOCKETS;
     let mut open = tokio::task::JoinSet::new();
     loop {
         while open.try_join_next().is_some() {}

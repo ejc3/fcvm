@@ -545,6 +545,8 @@ fn the_lease_is_an_argument_with_no_variable() {
     assert_eq!(parse(&[]).unwrap(), None);
     assert!(parse(&["--lease", "standby"]).is_err(), "no state object");
     let bucket = ["--state-bucket", "b", "--lease", "standby"];
+    assert!(parse(&bucket).is_err(), "each viewer would be the standby");
+    let bucket = [&bucket[..], &["--trust-cf-connecting-ip"]].concat();
     assert_eq!(
         parse(&bucket).unwrap(),
         Some(crate::cli::FleetLease::Standby)

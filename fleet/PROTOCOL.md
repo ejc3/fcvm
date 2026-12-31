@@ -1022,7 +1022,8 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   writes the object at least every 5 s, begins no AWS or Cloudflare request once its last stored
   write is 10 s old, and at 40 s logs `FLEET_LEASE_LAPSED` and ends. `standby` refuses an object
   with no lease, whose writer may still run; `hold` takes it, and is for the first start with a
-  lease, with no other coordinator running. Without `--lease` a coordinator writes no lease, and
+  lease, with no other coordinator running. It needs `--trust-cf-connecting-ip`: a connection
+  passed on comes from the standby's address, with its headers unchanged. Without `--lease` a coordinator writes no lease, and
   one that starts on a held object waits until it is released or 45 s old. `docs/fleet/ARCHITECTURE.md`,
   "Two coordinators and the lease", has the invariants, the sequence and the failure states.
 - `--fcvm-tiles` (default 8, at most `--max-tiles`) is the fcvm side's places: with fewer

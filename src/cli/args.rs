@@ -467,11 +467,13 @@ pub struct FleetCoordArgs {
     /// and do nothing else until the holder releases it (SIGTERM) or has not written it for 45 s
     /// (docs/fleet/ARCHITECTURE.md, "Two coordinators and the lease"). There is no environment
     /// variable for it: a release from before the lease ignores a variable and would act beside
-    /// the holder, and refuses to start with an argument it does not know. Needs --state-bucket
+    /// the holder, and refuses to start with an argument it does not know. Needs --state-bucket,
+    /// and --trust-cf-connecting-ip, since a connection passed on comes from the standby's address
     #[arg(
         long,
         value_enum,
         requires = "state_bucket",
+        requires = "trust_cf_connecting_ip",
         conflicts_with = "agent_cmds"
     )]
     pub lease: Option<FleetLease>,

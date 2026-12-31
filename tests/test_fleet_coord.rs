@@ -8702,7 +8702,13 @@ impl LeasedProcess {
             "1",
         ])
         .args(["--state-bucket", "fleet-state", "--state-key", "state.json"])
-        .args(["--state-region", "us-east-2", "--state-endpoint", s3])
+        .args([
+            "--state-region",
+            "us-east-2",
+            "--trust-cf-connecting-ip",
+            "--state-endpoint",
+            s3,
+        ])
         .args(extra)
         .env("AWS_ACCESS_KEY_ID", "AKIDFORTESTS")
         .env("AWS_SECRET_ACCESS_KEY", "secret-for-tests")
