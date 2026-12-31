@@ -193,14 +193,21 @@ impl InPlace {
                             .write_all_at(bytes, at)
                             .with_context(|| format!("writing the VM's memory at {at}"))
                     };
-                    let within = |(from, len): &(u64, u64)| (*from..from + len).contains(at);
-                    if !self.free.iter().any(within) {
+                    let is_free = |at: u64, len: u64| {
+                        let meets =
+                            |(from, free): &(u64, u64)| at < from + free && *from < at + len;
+                        self.free.iter().any(meets)
+                    };
+                    if !is_free(*at, *len) {
                         write(bytes, *at)?;
                         continue;
                     }
+                    // A run can go on past a hole, to where the file has bytes: zeros are left
+                    // out only in the hole.
                     for (page, bytes) in bytes.chunks(PAGE as usize).enumerate() {
-                        if bytes.iter().any(|byte| *byte != 0) {
-                            write(bytes, at + page as u64 * PAGE)?;
+                        let at = at + page as u64 * PAGE;
+                        if bytes.iter().any(|byte| *byte != 0) || !is_free(at, PAGE) {
+                            write(bytes, at)?;
                         }
                     }
                 }
@@ -491,11 +498,24 @@ mod tests {
             )
         };
         assert_ne!(fresh, libc::MAP_FAILED);
+        // A huge page would be the VM's own from its start: the runs are to start where the test
+        // writes, so that one crosses the end of the hole within a piece.
+        // SAFETY: the range is the mapping that was just made.
+        assert_eq!(
+            unsafe { libc::madvise(fresh, block, libc::MADV_NOHUGEPAGE) },
+            0
+        );
         vm.memory[9 * P + 1] = 44;
         // Written with zeros: the VM's own, and nothing that the file needs.
         vm.memory[20 * P..30 * P].fill(0);
+        // The same in one run with pages after the hole, where the file has bytes.
+        vm.memory[500 * P..520 * P].fill(0);
         vm.memory[700 * P] = 45;
-        let had = vm.memory.to_vec();
+        // Not read from the VM's memory: a page that is only read there is its own from then on.
+        let mut had: Vec<u8> = (0..PAGES).flat_map(|page| [byte(page); P]).collect();
+        had[..520 * P].fill(0);
+        had[9 * P + 1] = 44;
+        had[700 * P] = 45;
         vm.write(vm.prepare().unwrap()).unwrap();
         let link = vm.staging.join("memory.bin");
         assert!(std::fs::read(&link).unwrap() == had, "the memory changed");

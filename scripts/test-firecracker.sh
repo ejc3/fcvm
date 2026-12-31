@@ -8,7 +8,7 @@
 set -euo pipefail
 [ -f "${1:-}/src/vmm/Cargo.toml" ] || { echo "usage: $0 FIRECRACKER_CHECKOUT [nextest options]" >&2; exit 2; }
 cd "$1"; shift
-for tool in cargo-nextest sudo unshare prlimit; do
+for tool in cargo-nextest sudo setpriv unshare prlimit; do
     command -v "$tool" >/dev/null || { echo "BLOCKED: $tool is missing" >&2; exit 2; }
 done
 if [ -z "${RUSTFLAGS:-}" ]; then
@@ -18,5 +18,6 @@ if [ -z "${RUSTFLAGS:-}" ]; then
 fi
 target=$(rustc -vV | sed -n 's/^host: //p')
 runner="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$target")_RUNNER"
-export "$runner=sudo -E unshare --net prlimit --nofile=65536"
+# setpriv: a test must not outlive the sudo that nextest kills (scripts/root-test-runner.sh).
+export "$runner=sudo -E setpriv --pdeathsig KILL unshare --net prlimit --nofile=65536"
 exec cargo nextest run -p vmm --lib --no-fail-fast "$@"
