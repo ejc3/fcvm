@@ -902,9 +902,18 @@ class Pipeline:
                 "artifact has an invalid size")
         source = {"Bucket": self.config["bucket"], "Key": self.builder_prefixes[slot] + name,
                   "VersionId": receipt["version_id"]}
-        result = self.worker.client("s3", self.config["asset_region"]).copy_object(
-            Bucket=self.config["bucket"], Key=self.prefix + name, CopySource=source,
-            MetadataDirective="COPY", ChecksumAlgorithm="SHA256")
+        for wait in (5, 20, None):
+            try:
+                result = self.worker.client("s3", self.config["asset_region"]).copy_object(
+                    Bucket=self.config["bucket"], Key=self.prefix + name, CopySource=source,
+                    MetadataDirective="COPY", ChecksumAlgorithm="SHA256")
+                break
+            except Exception as error:
+                # No answer came (botocore's HTTPClientError: a closed connection, a timeout). The source is
+                # one version and the answer names the copy's, so a second copy is as good as the first.
+                if wait is None or not any(c.__name__ == "HTTPClientError" for c in type(error).__mro__):
+                    raise
+                self.sleep(wait)
         require(result.get("CopySourceVersionId") == receipt["version_id"], "staging did not copy the pinned artifact version")
         checksum = base64.b64encode(bytes.fromhex(receipt["sha256"])).decode()
         require(result.get("CopyObjectResult", {}).get("ChecksumSHA256") == checksum,

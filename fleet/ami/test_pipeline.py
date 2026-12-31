@@ -167,7 +167,7 @@ class Worker:
         self.stale_boots = False
         self.invalidated = 0
         self.tls = {}
-        self.artifact_fault = None
+        self.artifact_fault, self.closed_copies = None, 0
         self.renders_asks = []
         self.renders_drop = ()
         self.renders_kernel = RENDERS_RECORD["kernel_release"]
@@ -214,6 +214,9 @@ class Worker:
         assert arguments["Key"].startswith("runs/")
         version = arguments["CopySource"]["VersionId"]
         assert version and version != "null"
+        if self.closed_copies:
+            self.closed_copies -= 1
+            raise type("ConnectionClosedError", (type("HTTPClientError", (Exception,), {}),), {})("closed before an answer")
         if self.artifact_fault == "uncertain-copy":
             raise TimeoutError("copy delivery unknown")
         if self.artifact_fault == "different-source":
@@ -2142,7 +2145,21 @@ print("warm-log-permissions-pass")
             self.run_driver()
         self.no_manifest()
 
-    def test_artifact_versions_are_immutable_and_an_uncertain_copy_is_not_replayed(self):
+    def test_a_copy_whose_connection_closed_is_made_again_twice_at_most(self):
+        # A renders build failed after 45 minutes when S3 closed one copy's connection (2026-12-31).
+        for closed, built in ((2, True), (3, False)):
+            with self.subTest(closed=closed):
+                self.setUp()
+                self.worker.closed_copies = closed
+                if built:
+                    self.run_driver()
+                    self.assertTrue(any(key.endswith("manifest.json") for key in self.worker.objects))
+                else:
+                    with self.assertRaisesRegex(Exception, "closed before an answer"):
+                        self.run_driver()
+                    self.no_manifest()
+
+    def test_artifact_versions_are_immutable_and_another_failure_of_a_copy_is_not_replayed(self):
         for fault in ("unversioned", "different-source", "uncertain-copy", "bad-checksum"):
             with self.subTest(fault=fault):
                 self.setUp()
