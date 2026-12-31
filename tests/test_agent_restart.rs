@@ -874,13 +874,16 @@ async fn the_next_agent_ends_the_health_check_the_dead_one_left() -> Result<()> 
             common::ALPINE_IMAGE
         ),
     )?;
-    let build = tokio::process::Command::new("podman")
-        .args(["build", "--format=docker", "-t", &image, "-f"])
-        .arg(&containerfile)
-        .arg(context.path())
-        .output()
-        .await
-        .context("building the test image")?;
+    let build = common::podman_build(&[
+        "--format=docker",
+        "-t",
+        &image,
+        "-f",
+        &containerfile.to_string_lossy(),
+        &context.path().to_string_lossy(),
+    ])
+    .await
+    .context("building the test image")?;
     anyhow::ensure!(
         build.status.success(),
         "image build failed: {}",
