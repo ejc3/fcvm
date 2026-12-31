@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { MockStartsHost } from "../../mock/starts-host.ts";
+import { sceneNamed } from "../../core/starts-scenes.ts";
 import { StartsClient } from "../_wall/starts-client.ts";
 
 // What the page shows and asks for around the host's default board: before its first keyframe,
@@ -251,6 +252,40 @@ describe("StartsClient, a move to a host whose board somebody chose", () => {
     expect(second.received.filter((m) => m["type"] === "mode")).toEqual([{ type: "mode", mode: "remember" }]);
     expect(client.state.mode).toBe("remember");
     other.close();
+  });
+});
+
+describe("StartsClient, opened by a link that names a scene", () => {
+  it("asks a board that shows another mode and scene for it, once, and a board that shows it for nothing", async () => {
+    const other = await open({ mode: "ping", sceneId: 0 });
+    other.client.openOn(6);
+    other.client.start();
+    await until(other.client, "the link's scene", () => other.client.state.appliedBoardMode === "show" && other.client.state.sceneId === 6 && other.client.state.asked === null);
+    expect(other.host.received.filter((m) => m["type"] === "mode" || m["type"] === "scene")).toEqual([{ type: "mode", mode: "show" }, { type: "scene", scene_id: 6 }]);
+
+    const same = await open();
+    same.client.openOn(6);
+    same.client.start();
+    await until(same.client, "the board", () => same.client.state.appliedBoardMode === "show");
+    await later(same.client);
+    expect(chosen(same.host)).toEqual([]);
+  });
+
+  it("leaves the viewer's later press alone", async () => {
+    const { host, client } = await open({ mode: "show", sceneId: 0 });
+    client.openOn(6);
+    client.start();
+    await until(client, "the link's scene", () => client.state.sceneId === 6 && client.state.asked === null);
+    client.choose({ sceneId: 1 });
+    await until(client, "the pressed scene", () => client.state.sceneId === 1);
+    await blip(host, client);
+    await until(client, "the board again", () => client.state.asked === null);
+    await later(client);
+    expect(client.state.sceneId).toBe(1);
+  });
+
+  it("knows the scenes by their keys and nothing else", () => {
+    expect([sceneNamed("new-year"), sceneNamed("full"), sceneNamed("nope"), sceneNamed(undefined), sceneNamed(["new-year", "full"])]).toEqual([6, 5, null, null, null]);
   });
 });
 

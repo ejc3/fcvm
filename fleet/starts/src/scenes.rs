@@ -276,6 +276,8 @@ const COUNT_STEPS: u32 = 5;
 const MIDNIGHT: u32 = 10 * COUNT_STEPS;
 /// The steps of the year and its fireworks after midnight.
 const PARTY_STEPS: u32 = 110;
+/// The steps after which it starts again.
+pub const NEW_YEAR_STEPS: u32 = MIDNIGHT + PARTY_STEPS;
 
 /// Each digit as five rows of three cells, a bit a cell.
 const DIGITS: [[u8; 5]; 10] = [
@@ -300,6 +302,18 @@ const GOLD: [(u8, u8, u8); 5] = [
 ];
 
 const NIGHT: (u8, u8, u8) = (9, 11, 26);
+
+/// How soon a New Year flap is flipped: 0 a number (gold, with nothing written on it), 1 the
+/// greeting, 2 the sparkles, which are all a host short of starts may leave out.
+pub fn new_year_rank(r: u8, glyph: u8) -> u8 {
+    if glyph == b' ' && r > 200 {
+        0
+    } else if glyph.is_ascii_uppercase() {
+        1
+    } else {
+        2
+    }
+}
 
 /// Fired from four steps before midnight, so that the first ones open on it.
 const NEW_YEAR_BURSTS: [Burst; 7] = [

@@ -20,9 +20,9 @@ function digest(scene: number, steps: Iterable<number>): number {
 }
 
 describe("the New Year scene", () => {
-  it("is in the scene table, with the Fireworks song", () => {
+  it("is in the scene table, with a song of its own as long as its loop", () => {
     const scene = SHOW_SCENES[NEW_YEAR_SCENE]!;
-    expect([scene.id, scene.key, scene.label, scene.music]).toEqual([6, "new-year", "New Year", SHOW_SCENES[FIREWORKS]!.music]);
+    expect([scene.id, scene.key, scene.label, scene.music]).toEqual([6, "new-year", "New Year", { url: "/audio/starts-new-year.mp3", loopSec: (LOOP[NEW_YEAR_SCENE]! * 200) / 1000 }]);
   });
 
   // Every changed flap is a microVM, and a host may start only 150 a second.
