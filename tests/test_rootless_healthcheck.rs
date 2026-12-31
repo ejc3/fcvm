@@ -28,19 +28,16 @@ async fn test_rootless_podman_healthcheck_becomes_healthy() -> Result<()> {
         ),
     )?;
 
-    let build = tokio::process::Command::new("podman")
-        .args([
-            "build",
-            "--format=docker",
-            "-t",
-            &image_name,
-            "-f",
-            &containerfile.to_string_lossy(),
-            &tmpdir.path().to_string_lossy(),
-        ])
-        .output()
-        .await
-        .context("building test image")?;
+    let build = common::podman_build(&[
+        "--format=docker",
+        "-t",
+        &image_name,
+        "-f",
+        &containerfile.to_string_lossy(),
+        &tmpdir.path().to_string_lossy(),
+    ])
+    .await
+    .context("building test image")?;
 
     if !build.status.success() {
         let stderr = String::from_utf8_lossy(&build.stderr);
@@ -129,13 +126,16 @@ async fn a_restored_clone_runs_its_healthcheck_without_podman() -> Result<()> {
             common::ALPINE_IMAGE
         ),
     )?;
-    let build = tokio::process::Command::new("podman")
-        .args(["build", "--format=docker", "-t", &image_name, "-f"])
-        .arg(&containerfile)
-        .arg(tmpdir.path())
-        .output()
-        .await
-        .context("building test image")?;
+    let build = common::podman_build(&[
+        "--format=docker",
+        "-t",
+        &image_name,
+        "-f",
+        &containerfile.to_string_lossy(),
+        &tmpdir.path().to_string_lossy(),
+    ])
+    .await
+    .context("building test image")?;
     anyhow::ensure!(
         build.status.success(),
         "image build failed: {}",

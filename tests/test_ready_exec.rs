@@ -88,10 +88,11 @@ fn user_image() -> Result<String> {
         ),
     )?;
     let _lock = common::podman_build_lock()?;
-    let built = Command::new("podman")
-        .args(["build", "-t", image])
-        .arg(context.path())
-        .output()?;
+    let built = common::podman_build_blocking(&[
+        "-t",
+        image,
+        context.path().to_str().context("a path in UTF-8")?,
+    ])?;
     ensure!(built.status.success(), "podman build: {:?}", text(&built));
     Ok(image.to_string())
 }

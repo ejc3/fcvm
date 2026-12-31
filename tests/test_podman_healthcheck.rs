@@ -19,20 +19,16 @@ async fn test_podman_healthcheck_healthy() -> Result<()> {
 
     // Build the test-healthy image with docker format (preserves HEALTHCHECK)
     println!("Building localhost/test-healthy image...");
-    let build_output = tokio::process::Command::new("sudo")
-        .args([
-            "podman",
-            "build",
-            "--format=docker",
-            "-t",
-            "localhost/test-healthy",
-            "-f",
-            "Containerfile.test",
-            ".",
-        ])
-        .output()
-        .await
-        .context("building test-healthy image")?;
+    let build_output = common::podman_build(&[
+        "--format=docker",
+        "-t",
+        "localhost/test-healthy",
+        "-f",
+        "Containerfile.test",
+        ".",
+    ])
+    .await
+    .context("building test-healthy image")?;
 
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
@@ -88,20 +84,16 @@ async fn test_podman_healthcheck_unhealthy() -> Result<()> {
 
     // Build the test-unhealthy image with docker format
     println!("Building localhost/test-unhealthy image...");
-    let build_output = tokio::process::Command::new("sudo")
-        .args([
-            "podman",
-            "build",
-            "--format=docker",
-            "-t",
-            "localhost/test-unhealthy",
-            "-f",
-            "Containerfile.unhealthy",
-            ".",
-        ])
-        .output()
-        .await
-        .context("building test-unhealthy image")?;
+    let build_output = common::podman_build(&[
+        "--format=docker",
+        "-t",
+        "localhost/test-unhealthy",
+        "-f",
+        "Containerfile.unhealthy",
+        ".",
+    ])
+    .await
+    .context("building test-unhealthy image")?;
 
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
