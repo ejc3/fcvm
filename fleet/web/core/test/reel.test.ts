@@ -31,6 +31,29 @@ describe("wall-reel.json", () => {
   });
 });
 
+describe("the caption of a recording of the wall", () => {
+  const caption = (measured: unknown) =>
+    reelView({
+      base: "/media/",
+      meta: parseReelMeta({ ...RAW, kind: "recorded", measured }),
+      power: "asleep",
+      reelOn: true,
+      allLive: false,
+      reducedMotion: false,
+      saveData: false,
+      boxHeight: 720,
+      dpr: 1,
+      downlinkMbps: null,
+    })!.caption;
+
+  it("gives fcvm's time alone when the recording has no EC2 time", () => {
+    const only = "In this recording 8 GPUs restart: fcvm is back in 2.8 s.";
+    expect(caption({ gpus: 8, fcvm_ms: 2800, ec2_ms: null })).toBe(only);
+    expect(caption({ gpus: 8, fcvm_ms: 2800 })).toBe(only);
+    expect(caption({ gpus: 8, fcvm_ms: 2800, ec2_ms: 49_000 })).toBe("In this recording 8 GPUs restart: fcvm is back in 2.8 s, EC2 in 49 s.");
+  });
+});
+
 describe("the tier a viewer gets", () => {
   const pick = (cssHeight: number, dpr: number, saveData = false, downlinkMbps: number | null = null) =>
     pickTier(TIERS, { cssHeight, dpr, saveData, downlinkMbps }).height;

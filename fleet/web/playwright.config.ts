@@ -31,7 +31,8 @@ export const mockServer = {
     FLEET_MOCK_FCVM_MS: "3000",
     FLEET_MOCK_EC2_MS: "12000",
     FLEET_MOCK_FCVM_GPUS: "8",
-    FLEET_MOCK_EC2_GPUS: "7",
+    // 0 for the screenshots of the site with the EC2 comparison off.
+    FLEET_MOCK_EC2_GPUS: process.env.FLEET_MOCK_EC2_GPUS ?? "7",
     FLEET_MOCK_GPUS_PER_HOST: "4",
     // Races only when a test starts one; no cooldown or capacity wait unless a test asks.
     FLEET_MOCK_RACE_EVERY_S: "0",
@@ -68,7 +69,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only)\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport, deviceScaleFactor: 1 },
     },
     // WebKit (Playwright's Linux build, not Apple's Safari) runs the tests tagged
@@ -76,7 +77,7 @@ export default defineConfig({
     {
       name: "webkit",
       grep: /@engines/,
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only)\.spec\.ts/,
       dependencies: ["chromium"],
       use: {
         ...devices["Desktop Safari"],

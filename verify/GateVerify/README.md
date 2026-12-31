@@ -377,8 +377,7 @@ Each abstraction, and whether it can hide a break:
    tracker and a little longer", entries for the modelled inbound tuples only, no timeouts. The
    runs that reproduce #2106 depend on exactly these rules. The kernel functions are cited and
    were read at v6.18.60; none was driven by a harness as the first model's were. The faithfulness
-   review compared the cited functions in 7.3.3 (every kernel profile now pins 7.3.8 but the
-   mountinfo pair, which pins 6.16.1) and found them the same in substance, with one timeout
+   review compared the cited functions in 7.3.3 (every kernel profile now pins 7.3.8) and found them the same in substance, with one timeout
    different (`BREAKS.md`, `reusedTuple`).
 3. **A clone of an image taken inside a restore** (`State.again`): the old restore goes on and
    the watcher then begins the new epoch's. Whether the old restore's completion acknowledges
