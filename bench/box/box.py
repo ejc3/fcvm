@@ -102,7 +102,8 @@ class Box:
             raise Failed(f"copying {source} to the machine: {tail(text)}")
 
     def pull(self):
-        return sh(["rsync", "-a", "-e", shlex.join(self._ssh()), f"ubuntu@{self.job.state['ip']}:bench/results/", f"{self.job.dir}/results/"], timeout=600)[0] == 0
+        # 24 is rsync's "a file vanished before it could be copied": a running job removes its own logs, and the rest was copied.
+        return sh(["rsync", "-a", "-e", shlex.join(self._ssh()), f"ubuntu@{self.job.state['ip']}:bench/results/", f"{self.job.dir}/results/"], timeout=600)[0] in (0, 24)
 
     def launched(self, slot, text):
         if got := re.search(rf"^(?:launched|running) box={slot} .*?type=(\S+) ip=(\S+) id=(\S+)", text, re.M):

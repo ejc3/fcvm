@@ -213,6 +213,14 @@ class BoxTest(unittest.TestCase):
         machine.pull = pull
         self.assertEqual(self.drive(machine), "DONE")
 
+    def test_a_file_removed_while_it_was_copied_is_not_a_lost_machine(self):
+        # A running measurement deletes its own logs, and rsync exits 24 for a file that vanished.
+        machine = box.Box(self.job)
+        self.job.note(ip="192.0.2.1")
+        for code, copied in ((0, True), (24, True), (23, False), (255, False)):
+            with patch.object(box, "sh", return_value=(code, "")):
+                self.assertIs(machine.pull(), copied, code)
+
     def test_results_that_cannot_be_copied_are_not_done(self):
         machine = FakeBox(self.job)
         real, after = machine.pull, []
