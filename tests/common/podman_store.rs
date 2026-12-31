@@ -12,36 +12,60 @@ use std::process::{Command, Output};
 
 const STORE_LOCK: &str = "/tmp/fcvm-image-store.lock";
 
-fn locked(shared: bool, args: &[&str]) -> Result<Output> {
-    let lock = fcvm::utils::open_lock_file_for_all_users(Path::new(STORE_LOCK))
-        .context("opening the podman store lock")?;
-    if shared {
-        lock.lock_shared()
-    } else {
-        lock.lock()
+/// The store's lock file and the program that works on the store. Every test uses the one
+/// shared by the lane; only the test of the lock makes another.
+pub struct Store<'a> {
+    pub lock: &'a Path,
+    pub podman: &'a Path,
+}
+
+fn shared_store() -> Store<'static> {
+    Store {
+        lock: Path::new(STORE_LOCK),
+        podman: Path::new("podman"),
     }
-    .context("locking the podman store")?;
-    Command::new("podman")
-        .args(args)
-        .output()
-        .with_context(|| format!("running podman {args:?}"))
+}
+
+impl Store<'_> {
+    fn locked(&self, shared: bool, args: &[&str]) -> Result<Output> {
+        let lock = fcvm::utils::open_lock_file_for_all_users(self.lock)
+            .context("opening the podman store lock")?;
+        if shared {
+            lock.lock_shared()
+        } else {
+            lock.lock()
+        }
+        .context("locking the podman store")?;
+        Command::new(self.podman)
+            .args(args)
+            .output()
+            .with_context(|| format!("running podman {args:?}"))
+    }
+
+    pub fn build(&self, args: &[&str]) -> Result<Output> {
+        let mut line = vec!["build"];
+        line.extend_from_slice(args);
+        self.locked(true, &line)
+    }
+
+    pub fn remove(&self, args: &[&str]) -> Result<Output> {
+        ensure!(
+            matches!(args, ["rmi" | "untag", ..] | ["system", "prune", ..]),
+            "not a removal: podman {args:?}"
+        );
+        self.locked(false, args)
+    }
 }
 
 /// `podman build` with `args`, on this thread. The output is returned whatever the status.
 pub fn podman_build_blocking(args: &[&str]) -> Result<Output> {
-    let mut line = vec!["build"];
-    line.extend_from_slice(args);
-    locked(true, &line)
+    shared_store().build(args)
 }
 
 /// A removal from the store (`rmi`, `untag` or `system prune`, with its arguments), on this
 /// thread. The output is returned whatever the status.
 pub fn podman_remove_blocking(args: &[&str]) -> Result<Output> {
-    ensure!(
-        matches!(args, ["rmi" | "untag", ..] | ["system", "prune", ..]),
-        "not a removal: podman {args:?}"
-    );
-    locked(false, args)
+    shared_store().remove(args)
 }
 
 async fn off_the_runtime(run: fn(&[&str]) -> Result<Output>, args: &[&str]) -> Result<Output> {
