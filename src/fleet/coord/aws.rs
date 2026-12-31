@@ -31,7 +31,7 @@ impl Cached {
 
 pub struct CredentialChain {
     http: reqwest::Client,
-    cache: Mutex<Option<Cached>>,
+    cache: Mutex<Option<Box<Cached>>>,
     /// Whether requests signed with it pass the lease's gate ([`super::lease::pass`]).
     fenced: bool,
 }
@@ -104,7 +104,7 @@ impl CredentialChain {
             self.instance().await?
         };
         let creds = fetched.creds();
-        *cache = Some(fetched);
+        *cache = Some(Box::new(fetched));
         Ok(creds)
     }
 
