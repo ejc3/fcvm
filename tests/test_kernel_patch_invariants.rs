@@ -1359,6 +1359,45 @@ fn kernel_patch_edit_finds_a_patch_by_its_name_or_a_unique_prefix() {
     );
 }
 
+/// `edit` and `finish` of a patch that applies at an offset and is a link to a shared file. patch
+/// leaves a.c.orig beside a file it changed at an offset, and that went into the finished patch.
+/// `finish` also put a copy in the link's place, so the other profiles kept the old patch.
+#[test]
+fn kernel_patch_finish_leaves_backups_out_and_writes_through_a_link() {
+    let fixture = KernelPatchFixture::new();
+    let tree = fixture.work.path().join("linux-9.9.9/a.c");
+    fs::write(&tree, format!("l0\n{}", fixture.source())).unwrap();
+    let link = fixture
+        .root
+        .path()
+        .join("kernel/patches-arm64-host/0002-second.patch");
+    let shared = fixture.root.path().join("kernel/second.patch");
+    fs::rename(&link, &shared).unwrap();
+    std::os::unix::fs::symlink("../second.patch", &link).unwrap();
+
+    let out = fixture.run(&["edit", "nested.host_kernel", "0002"], "");
+    assert!(out.status.success(), "{}", output_text(&out));
+    fs::write(&tree, fixture.source().replace("\nl13\n", "\nthirteen-e\n")).unwrap();
+    let work = fixture.work.path().to_str().unwrap();
+    let out = fixture.run(
+        &["finish", "nested.host_kernel", "0002-second.patch", work],
+        "subject\nbody\n",
+    );
+    assert!(out.status.success(), "{}", output_text(&out));
+
+    let patch = fixture.patch("0002-second.patch");
+    let files: Vec<&str> = patch
+        .lines()
+        .filter(|line| line.starts_with("diff --git"))
+        .collect();
+    let linked = fs::symlink_metadata(&link).unwrap().is_symlink();
+    assert!(
+        files == ["diff --git a/a.c b/a.c"] && linked,
+        "the finished patch changes {files:?}, and is still a link: {linked}"
+    );
+    assert!(fs::read_to_string(&shared).unwrap().contains("+thirteen-e"));
+}
+
 /// `finish` after `edit` writes the whole patch: what it held before the edit and the
 /// edit. It used to write only the newest commit, the edit alone, and so replaced the
 /// patch with the change made to it.
