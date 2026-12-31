@@ -568,8 +568,7 @@ fn guest_kernel_tables() -> Vec<(String, String, String)> {
     tables
 }
 
-/// The guest tables on the series the patch is cut from. The mountinfo pair pins
-/// 6.16.1 to measure one mountinfo patch and is not on it.
+/// The guest tables on the series the patch is cut from.
 fn seqpacket_eof_tables() -> Vec<(String, String, String)> {
     let tables: Vec<_> = guest_kernel_tables()
         .into_iter()
