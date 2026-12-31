@@ -1,7 +1,7 @@
 {
     "fork": {
         "repo": "ejc3/firecracker",
-        "commit": "ff51fc62edf91340d04827bab19b2f7d187ef9cb",
+        "commit": "d7aab0d800ab066d284fce29200f4faf7511dc71",
         "files": "resources/seccomp/fork-<arch>-unknown-linux-musl.json, the fork's resources/seccomp/<arch>-unknown-linux-musl.json at that commit"
     },
     "remove": [
