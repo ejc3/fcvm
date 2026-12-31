@@ -2679,7 +2679,7 @@ Measured above, and each a later PR of this stack, to be measured on the ring:
 ## Pages mode
 
 "One VM per page" (`?mode=pages`): a renders host renders a fixed set of replayed web pages on
-two sides at once, a new microVM running unmodified Chromium for every render and Kitesurf
+two sides at once, a new microVM running [our Chromium build](../../bench/chromium-min) for every render and Kitesurf
 engines on workerd, each side on its own equal set of pinned CPUs. The protocol, the
 coordinator's state and the `/live` view are in `fleet/PROTOCOL.md`, "Pages mode". The
 coordinator launches and terminates the host as a host group of its own ("Hosts and

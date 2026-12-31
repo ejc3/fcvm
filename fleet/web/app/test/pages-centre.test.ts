@@ -46,6 +46,8 @@ function minimalView(overrides: Partial<PagesView["centre"]>): PagesView {
       rows: [],
       none: null,
       line: { before: "", link: "", after: "" },
+      build: { before: "", link: "", after: "" },
+      buildHref: "",
     },
     whatIs: { label: "What is this?", lines: [] },
     sleep: null,

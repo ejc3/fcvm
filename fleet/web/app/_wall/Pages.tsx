@@ -494,6 +494,13 @@ function Reference({ v }: { v: PagesView }) {
         </tbody>
       </table>
       )}
+      <p className="pg-build" data-pt="">
+        {r.build.before}
+        <a href={r.buildHref} target="_blank" rel="noopener noreferrer">
+          {r.build.link}
+        </a>
+        {r.build.after}
+      </p>
       <p className="pg-hosted" data-pt="">
         {r.line.before}
         <a href={r.href} target="_blank" rel="noopener noreferrer">

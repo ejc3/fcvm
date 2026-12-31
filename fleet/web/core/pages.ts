@@ -192,6 +192,8 @@ export interface ReferenceView {
   rows: Pair[] | null;
   none: string | null;
   line: T.Linked;
+  build: T.Linked;
+  buildHref: string;
 }
 
 export interface WhatIsView {
@@ -267,6 +269,8 @@ export function referenceView(ref: Reference = RENDERS_REFERENCE): ReferenceView
     rows,
     none: rows === null ? T.NO_RECORDED_RUN : null,
     line: T.HOSTED_LINE,
+    build: T.BUILD_LINE,
+    buildHref: T.BUILD_URL,
   };
 }
 
