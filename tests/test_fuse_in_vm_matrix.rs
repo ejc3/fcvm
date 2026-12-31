@@ -59,18 +59,10 @@ async fn run_category_in_vm(category: &str) -> Result<()> {
 
     if !check.status.success() {
         // Build pjdfstest container
-        let build = tokio::process::Command::new("podman")
-            .args([
-                "build",
-                "-t",
-                "pjdfstest",
-                "-f",
-                "Containerfile.pjdfstest",
-                ".",
-            ])
-            .output()
-            .await
-            .context("building pjdfstest container")?;
+        let build =
+            common::podman_build(&["-t", "pjdfstest", "-f", "Containerfile.pjdfstest", "."])
+                .await
+                .context("building pjdfstest container")?;
 
         if !build.status.success() {
             // lock_file is dropped here, releasing lock
