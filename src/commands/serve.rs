@@ -633,6 +633,21 @@ async fn create_sandbox(
         .name
         .unwrap_or_else(|| format!("csdk-{}", &uuid::Uuid::new_v4().to_string()[..8]));
 
+    // Each of these goes to `fcvm podman run` as an argument of its own. The parser reads one
+    // that starts with a dash as a flag, and the create would answer only the exit status.
+    if let Err(e) = crate::state::validate_vm_name(&name) {
+        return gateway_error(StatusCode::BAD_REQUEST, format!("Invalid name: {e}"));
+    }
+    if image.starts_with('-') {
+        return gateway_error(StatusCode::BAD_REQUEST, "Invalid image: starts with a dash");
+    }
+    if req.labels.iter().flatten().any(|(k, _)| k.starts_with('-')) {
+        return gateway_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid label key: starts with a dash",
+        );
+    }
+
     let env_map = req.env.unwrap_or_default();
     for k in env_map.keys() {
         if !is_valid_env_key(k) {
@@ -2072,6 +2087,54 @@ mod tests {
         vm.exit_code = Some(3);
         let refused = accept_notice(&vm, &mut gone).unwrap_err();
         assert!(refused.contains("exit code Some(3)"), "{refused}");
+    }
+
+    /// A value the run's parser would read as a flag is refused before anything is started.
+    #[tokio::test]
+    async fn a_value_the_parser_would_read_as_a_flag_is_refused() {
+        use clap::Parser;
+        let state: SharedState = Arc::new(AppState {
+            sandboxes: RwLock::new(HashMap::new()),
+            port: 1,
+            fcvm_bin: "/nonexistent/fcvm".into(),
+            no_snapshot: true,
+            create_timeout: Duration::from_secs(120),
+            pool: None,
+            rootless_stack: crate::cli::RootlessStack::Tun,
+            pull: crate::cli::PullSide::Guest,
+            host_images: crate::commands::podman::HostImages::new("/nonexistent/podman"),
+            write_sets: None,
+        });
+        for (body, field) in [
+            (r#"{"name": "-x"}"#, "name"),
+            (r#"{"image": "--privileged"}"#, "image"),
+            (r#"{"labels": {"-x": "y"}}"#, "label"),
+        ] {
+            let request: CreateSandboxRequest = serde_json::from_str(body).unwrap();
+            let args = podman_run_args(
+                request.name.as_deref().unwrap_or("a"),
+                request.image.as_deref().unwrap_or("alpine"),
+                2,
+                2048,
+                &[],
+                &key_value_flags(request.labels.clone().unwrap_or_default()),
+                None,
+                None,
+                true,
+                crate::cli::PullSide::Guest,
+            );
+            let line = std::iter::once("fcvm".to_string()).chain(args);
+            assert!(crate::cli::Cli::try_parse_from(line).is_err(), "{body}");
+
+            let response = create_sandbox(State(state.clone()), Json(request)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let answer = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            let error = answer["error"].as_str().unwrap();
+            assert!(error.to_lowercase().contains(field), "{body}: {error}");
+        }
     }
 
     /// A podman that hangs ends the create at its deadline: no sandbox is started after it, and
