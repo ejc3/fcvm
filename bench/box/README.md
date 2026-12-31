@@ -22,7 +22,7 @@ A job is a directory outside the worktree's tracked files (`.scratch/`, say):
   new = "origin/main"
   ```
 
-  `kernel = "stock"` keeps the machine's own kernel. `smoke_minutes` (20) is the smoke test's limit, for a job that builds or downloads a lot in it. `hold_minutes` (20) is how long a failed step waits for a repair.
+  `kernel = "stock"` keeps the machine's own kernel. With `kernel = "job"`, `job.sh kernel` installs one whose release ends in `-bench`, as what the boot loader starts next, and prints `KERNEL-DONE`; `box.py` then reboots and checks it. `smoke_minutes` (20) is the smoke test's limit, for a job that builds or downloads a lot in it. `hold_minutes` (20) is how long a failed step waits for a repair.
 - `job.sh`, with three verbs. The last line each prints when it worked is what `box.py` looks for, so a step that prints nothing has failed.
   - `check` runs here before the launch and prints `CHECK-DONE`. Test every option and probe the job uses: run each version's `--help`, parse a sample of the output.
   - `smoke` runs on the machine and prints `SMOKE-DONE`. It is the real job, one short round of each arm, through to the summary.

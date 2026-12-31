@@ -114,18 +114,32 @@ impl GuestMemory {
 
     /// The pages that are the VM's own, in memory or swapped out, as runs in the order of the
     /// image. Every other page is as it is in the file that `mappings` say the memory maps, at the
-    /// same place there: an error when they do not say so for all of it.
-    pub(crate) fn own_pages(&self, mappings: &[Mapping]) -> Result<Vec<(u64, u64)>> {
+    /// same place there: an error when they do not say so for all of it but the parts in `free`,
+    /// which are holes in the file.
+    pub(crate) fn own_pages(
+        &self,
+        mappings: &[Mapping],
+        free: &[(u64, u64)],
+    ) -> Result<Vec<(u64, u64)>> {
         for region in &self.table.regions {
             let (mut at, mut left) = (region.base_host_virt_addr, region.size as u64);
             while left > 0 {
                 let offset = region.offset + region.size as u64 - left;
                 let mapped = mappings
                     .iter()
-                    .find(|it| (it.address..it.address + it.len).contains(&at))
-                    .filter(|it| it.offset + (at - it.address) == offset)
-                    .with_context(|| format!("the VM's memory at {offset} is not the file's"))?;
-                let len = left.min(mapped.address + mapped.len - at);
+                    .find(|it| (it.address..it.address + it.len).contains(&at));
+                let len = match mapped {
+                    Some(it) if it.offset + (at - it.address) == offset => {
+                        Some(it.address + it.len - at)
+                    }
+                    Some(_) => None,
+                    None => free
+                        .iter()
+                        .find(|(from, len)| (*from..from + len).contains(&offset))
+                        .map(|(from, len)| from + len - offset),
+                }
+                .with_context(|| format!("the VM's memory at {offset} is not the file's"))?
+                .min(left);
                 (at, left) = (at + len, left - len);
             }
         }

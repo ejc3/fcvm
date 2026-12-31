@@ -1766,6 +1766,17 @@ impl ShowSessionState {
     }
 
     fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
+        self.refresh_at(Instant::now(), board_rev, scene_id, cur_board, min_pending);
+    }
+
+    fn refresh_at(
+        &mut self,
+        now: Instant,
+        board_rev: u64,
+        scene_id: u16,
+        cur_board: &[u8],
+        min_pending: usize,
+    ) {
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
             self.last_scene_id = scene_id;
@@ -1796,7 +1807,7 @@ impl ShowSessionState {
                     self.pending.push_back(target);
                 }
             }
-            self.last_advance = Instant::now();
+            self.last_advance = now;
         } else if scene_id == FULL_BOARD_SCENE {
             // The next frame is queued before this one runs out, with no pause between frames.
             let ready = self.pending.iter().filter(|p| !self.is_flying(p.tile));
@@ -1810,10 +1821,17 @@ impl ShowSessionState {
             }
         } else if scene_id != 4
             && self.pending.len() < min_pending
-            && self.last_advance.elapsed() >= Duration::from_millis(200)
+            && now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP
         {
             self.show_step = self.show_step.wrapping_add(1);
-            self.last_advance = Instant::now();
+            // Counted from when the step was due, so that a tick a little early or late moves no
+            // later step. A host that needed longer for this one goes on from now.
+            let due = self.last_advance + SCENE_STEP;
+            self.last_advance = if now < due + LAUNCH_TICK / 2 {
+                due
+            } else {
+                now
+            };
             let target_buf = render_scene_frame(scene_id, self.show_step);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
@@ -1833,6 +1851,9 @@ impl ShowSessionState {
 
 /// The launcher's pacing tick: each tick grants `rate / 20` starts.
 const LAUNCH_TICK: Duration = Duration::from_millis(50);
+
+/// The time between two steps of a Show scene, on a host that starts a step's VMs in less.
+const SCENE_STEP: Duration = Duration::from_millis(200);
 
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
@@ -3770,6 +3791,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_starts::scenes::NEW_YEAR_SCENE;
     use futures_util::FutureExt;
 
     fn test_cfg(
@@ -6776,7 +6798,7 @@ exit 1
         s.pending.clear();
         s.refresh(2, 1, &dark, 50);
         assert!(s.pending.is_empty(), "stepped inside the floor");
-        s.last_advance = Instant::now() - Duration::from_millis(200);
+        s.last_advance = Instant::now() - SCENE_STEP;
         let shown = render_scene_frame(1, 0);
         s.refresh(2, 1, &shown, 50);
         let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
@@ -6785,6 +6807,48 @@ exit 1
             .collect();
         assert!(!want.is_empty() && want.len() < BOARD_TILES);
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
+    }
+
+    /// Ticks come every 50 ms, some a little early. New Year's numbers stay five steps, a second.
+    #[test]
+    fn a_scene_steps_every_200_ms_though_ticks_come_a_little_early_or_late() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        let mut stepped = Vec::new();
+        for tick in 1..=200u64 {
+            s.pending.clear();
+            let before = s.show_step;
+            let early = [0, 900, 0, 400][(tick % 4) as usize] + tick % 7 * 100;
+            let now = t0 + Duration::from_micros(tick * 50_000 - early);
+            s.refresh_at(now, 2, NEW_YEAR_SCENE, &dark, 50);
+            if s.show_step != before {
+                stepped.push(tick);
+            }
+        }
+        assert_eq!(stepped, (1..=50).map(|n| n * 4).collect::<Vec<u64>>());
+    }
+
+    /// A host that needed longer for a step goes on from there. It does not hurry to catch up.
+    #[test]
+    fn a_scene_that_fell_behind_does_not_catch_up() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        assert!(s.pending.len() >= 50);
+        s.refresh_at(at(1000), 2, NEW_YEAR_SCENE, &dark, 50);
+        assert_eq!(s.show_step, 0, "stepped with flaps still waiting");
+        let steps: Vec<u32> = [1050, 1100, 1200, 1250, 1450]
+            .map(|ms| {
+                s.pending.clear();
+                s.refresh_at(at(ms), 2, NEW_YEAR_SCENE, &dark, 50);
+                s.show_step
+            })
+            .to_vec();
+        assert_eq!(steps, [1, 1, 1, 2, 3]);
     }
 
     #[tokio::test]

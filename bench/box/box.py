@@ -189,11 +189,17 @@ class Driver:
             self.step("build", f"bash bench/setup.sh build {shlex.quote(arm)} 2>&1", 1800, "BUILD-DONE")
 
     def kernel(self):
-        if self.job.conf["kernel"] != "fcvm":
+        own = self.job.conf["kernel"] == "job"  # `job.sh kernel` installs one whose release ends in -bench
+        if not own and self.job.conf["kernel"] != "fcvm":
             return
-        arm = list(self.job.conf["revs"])[-1]
-        if self.box.ssh("uname -r")[1].find("-fcvm-") < 0:
-            self.step("kernel", f"bash bench/setup.sh kernel {shlex.quote(arm)} 2>&1", 3000, "KERNEL-DONE")
+        mark = "-bench" if own else "-fcvm-"
+        if mark not in self.box.ssh("uname -r")[1]:
+            if own:
+                self.inputs()
+                self.step("kernel", "cd bench && bash job.sh kernel 2>&1", 3000, "KERNEL-DONE")
+            else:
+                arm = list(self.job.conf["revs"])[-1]
+                self.step("kernel", f"bash bench/setup.sh kernel {shlex.quote(arm)} 2>&1", 3000, "KERNEL-DONE")
             before = self.box.ssh("cat /proc/sys/kernel/random/boot_id")[1].strip()
             self.box.ssh("sudo systemctl reboot")
             for _ in range(90):
@@ -202,8 +208,8 @@ class Driver:
                 if code == 0 and text.strip() != before:
                     break
         text = self.box.ssh("uname -r")[1]
-        if "-fcvm-" not in text:
-            raise Failed(f"the machine runs {text.strip() or 'nothing we can reach'}, not fcvm's kernel")
+        if mark not in text:
+            raise Failed(f"the machine runs {text.strip() or 'nothing we can reach'}, not the {'job' if own else 'fcvm'}'s kernel")
 
     def store(self):
         self.step("store", "timeout 600 cloud-init status --wait > /dev/null 2>&1; bash bench/setup.sh store 2>&1", 900, "STORE-DONE")
