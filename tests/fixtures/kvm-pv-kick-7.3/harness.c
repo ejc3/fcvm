@@ -6,9 +6,7 @@
  * with or without that kernel's PV kick patch, into extracted.c, which this
  * file includes after the stubs below.
  *
- * One harness serves every release fcvm builds KVM from. The fixtures of the
- * other releases link to this file, and each runs with the patch of the
- * kernels that pin its release:
+ * It runs with the patch of the kernels that pin this release:
  *
  *   kvm-pv-kick-7.3   kernel/patches-x86-host/0003-... (the x86_64 host kernel;
  *                     nested.amd64 links to it from kernel/patches-x86 and
