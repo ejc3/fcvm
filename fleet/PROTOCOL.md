@@ -4768,7 +4768,7 @@ it is sent in, and at once to a new stream.
 | `explorer` | Win+E |
 | `task_manager` | Ctrl+Shift+Esc |
 | `about` | Win+R, the same wait, `winver`, Enter |
-| `terminal` | Win+R, the same wait, `powershell -noe gin osname,osv*,cspro*,csto*`, Enter (`Get-ComputerInfo` for OsName, OsVersion, CsProcessors and CsTotalPhysicalMemory) |
+| `terminal` | Win+R, the same wait, `powershell -noe gin osname,osv*,cspro*,csto*\|fl`, Enter (`Get-ComputerInfo` for OsName, OsVersion, CsProcessors and CsTotalPhysicalMemory, as a list; `*` is the number pad's, which needs no Shift) |
 | `close_all` | rounds of Esc, Alt+Space, C, N and Alt+Tab (40, 150, 300, 250 and 200 ms apart), looking for the desktop reference (or the settled desktop) before every key and stopping there, at most 12 rounds; on Windows' sign-out screen a round is Esc alone, which cancels it; never Alt+F4, which signs the user out when the focus is on the desktop; the reply carries `presses` |
 
 Text is typed as US-layout scancodes. Every key pressed is released within its step. An action

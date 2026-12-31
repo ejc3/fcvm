@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -346,8 +347,28 @@ int main() {
     CHECK(texts_of(*a) == std::vector<std::string>({"notepad", "fcvm Windows sandbox"}), "notepad types its fixed line only");
     CHECK(texts_of(*action_find("about")) == std::vector<std::string>({"winver"}), "about runs winver");
     CHECK(texts_of(*action_find("terminal")) ==
-              std::vector<std::string>({"powershell -noe gin osname,osv*,cspro*,csto*"}),
+              std::vector<std::string>({"powershell -noe gin osname,osv*,cspro*,csto*|fl"}),
           "terminal runs Get-ComputerInfo for the OS fields");
+    {
+      // The console PowerShell opens in is 120 columns wide (Windows Terminal's default), and a
+      // table cuts the columns that do not fit: with these values the memory read "...8048"
+      // (#3264). A list (Format-List) prints a field on each line, "name : value".
+      const std::pair<const char*, const char*> fields[] = {
+          {"OsName", "Microsoft Windows Server 2025 Datacenter Evaluation"},
+          {"OsVersion", "10.0.26100"},
+          {"CsProcessors", "{Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz}"},
+          {"CsTotalPhysicalMemory", "405536768048"}};
+      const std::string cmd = texts_of(*action_find("terminal")).at(0);
+      const bool list = cmd.size() > 3 && cmd.compare(cmd.size() - 3, 3, "|fl") == 0;
+      size_t table = 0, label = 0, value = 0;
+      for (const auto& [name, v] : fields) {
+        table += std::max(strlen(name), strlen(v)) + (table ? 1 : 0);
+        label = std::max(label, strlen(name));
+        value = std::max(value, strlen(v));
+      }
+      const size_t need = list ? label + 3 + value : table;
+      CHECK(need <= 120, "terminal's output needs %zu columns of the console's 120", need);
+    }
     // Windows' ring of unread key events holds 100: more in one burst writes over its start
     for (const char* n : names)
       CHECK(action_burst(*action_find(n)) <= KEY_RING_EVENTS, "%s sends %d key events in one burst", n,
@@ -383,6 +404,12 @@ int main() {
                                                           {0x30, true}, {0x30, false}, {0x02, true}, {0x02, false},
                                                           {0x0C, true}, {0x0C, false}, {0x33, true}, {0x33, false}}),
           "US scancodes");
+    // the number pad's * needs no Shift, which is what leaves terminal room in Windows' ring
+    k.clear();
+    Step pipe{STEP_TEXT, {0, 0, 0}, 0, "*|", 0};
+    CHECK(step_keys(pipe, &k) && k == std::vector<KeyEvent>({{0x37, true}, {0x37, false}, {SC_LSHIFT, true}, {0x2B, true},
+                                                             {0x2B, false}, {SC_LSHIFT, false}}),
+          "number pad * and Shift+backslash");
     k.clear();
     Step bad{STEP_TEXT, {0, 0, 0}, 0, "a;b", 0};
     CHECK(!step_keys(bad, &k), "a character the map lacks is refused, not skipped");
