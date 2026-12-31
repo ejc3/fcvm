@@ -364,15 +364,23 @@ impl PeerVmm {
 
     /// Whether the process `pidfd` pins has not exited. Asked of the pidfd, so another process
     /// with the same PID is never taken for it. A pidfd is readable from the exit on; signal 0
-    /// still succeeds then, until the process is reaped.
+    /// still succeeds then, until the process is reaped. A signal to this thread ends even a
+    /// poll that does not wait, with no answer, so that poll is made again.
     fn still_runs(pidfd: &OwnedFd) -> bool {
         let mut poll = libc::pollfd {
             fd: pidfd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
-        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+        loop {
+            // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            if ready >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return ready == 0;
+            }
+        }
     }
 
     /// Look up the clone this VMM belongs to, for [`PeerVmm::record_failure`]. The state files
@@ -10683,6 +10691,41 @@ mod tests {
         assert_vmm_was_killed(victim).await;
     }
 
+    /// The server handles SIGTERM and SIGINT, and a signal ends a poll of the pidfd without an
+    /// answer. Taken for an exit, it would lose the reason a running VMM is killed for.
+    #[test]
+    fn a_signal_during_the_check_is_not_an_exit() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: an all-zero sigaction is valid. The handler does nothing, and it stays: a
+        // signal sent last could still be on its way when the default action came back.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            let set = libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+            assert_eq!(set, 0);
+        }
+        let victim = spawn_victim();
+        let peer = PeerVmm::from_pid(victim.id()).unwrap();
+        // SAFETY: this thread's own handle.
+        let checking = unsafe { libc::pthread_self() };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let taken_for_an_exit = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: the scope keeps the checking thread until this one has ended.
+                    unsafe { libc::pthread_kill(checking, libc::SIGUSR2) };
+                }
+            });
+            let exits = (0..100_000)
+                .filter(|_| !PeerVmm::still_runs(&peer.pidfd))
+                .count();
+            done.store(true, Ordering::Relaxed);
+            exits
+        });
+        assert_eq!(taken_for_an_exit, 0, "of 100000 checks of a running VMM");
+    }
+
     /// The log lines written while it is a thread's subscriber's writer.
     #[derive(Clone, Default)]
     struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -11266,6 +11309,7 @@ mod tests {
 
             let recorded = read_failure(&runtime_dir);
             if exited {
+                vmm.wait().unwrap();
                 assert_eq!(
                     recorded, None,
                     "a VMM that exited by itself is reported as ended by its memory server \
@@ -11281,8 +11325,8 @@ mod tests {
                     recorded.as_deref().is_some_and(|r| r.contains(failed)),
                     "not the reason for the kill of a running VMM: {recorded:?}"
                 );
+                assert_vmm_was_killed(vmm).await;
             }
-            vmm.wait().unwrap();
         }
     }
 
