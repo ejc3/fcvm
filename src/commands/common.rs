@@ -14730,6 +14730,19 @@ mod tests {
         );
     }
 
+    /// A VMM that ends on a signal it catches exits with a code of its own, so a restore whose
+    /// request it never answered names the signal beside the status.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_request_a_crashed_vmm_never_answered_names_its_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigsegv = std::process::ExitStatus::from_raw(150 << 8);
+        let unanswered =
+            anyhow::anyhow!("connection closed before message completed").context(LOADING_SNAPSHOT);
+        let error = with_a_failed_restores_vmm_exit(unanswered, async { Ok(sigsegv) }).await;
+        let line = format!("{error:#}");
+        assert!(line.contains("SIGSEGV (exit status: 150)"), "{line}");
+    }
+
     /// A failed PATCH of the balloon target always says what was being done. It
     /// explains what Firecracker refuses, and names --no-snapshot, only when
     /// Firecracker answered 400: a timeout or another status has other causes.
