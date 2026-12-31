@@ -4700,6 +4700,9 @@ async fn cmd_snapshot_run_inner(
             &snapshot_name,
             &crate::setup::rootfs::host_kernel_release()?,
         )?;
+        snapshot_config
+            .metadata
+            .check_host_cpu(&snapshot_name, crate::utils::amd_host_cpu().as_ref())?;
     }
 
     // Which host directories this clone serves, settled before anything is allocated and
@@ -10618,6 +10621,16 @@ mod tests {
         assert!(check < body.find("SnapshotRestoreConfig {").unwrap());
         let builder = include_str!("common.rs");
         assert!(builder.contains("host_kernel: crate::setup::rootfs::guest_kvm_host_kernel("));
+        // The CPU of an AMD host is recorded, keyed and checked at the same places.
+        let cpu = body
+            .find(".check_host_cpu(&snapshot_name,")
+            .expect("no host CPU check");
+        assert!(body.find("load_snapshot_for_restore(").unwrap() < cpu);
+        assert!(cpu < body.find("clone_volumes(").unwrap());
+        assert!(builder.contains("host_cpu: crate::utils::amd_host_cpu(),"));
+        assert!(
+            include_str!("podman/snapshot.rs").contains("host_cpu: crate::utils::amd_host_cpu(),")
+        );
     }
 
     /// A snapshot's metadata, for the tests that read it back.
@@ -10667,6 +10680,7 @@ mod tests {
             health_port: None,
             firmware: None,
             host_kernel: None,
+            host_cpu: None,
         }
     }
 

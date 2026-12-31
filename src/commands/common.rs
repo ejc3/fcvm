@@ -6989,6 +6989,7 @@ pub fn build_snapshot_config(
             host_kernel: crate::setup::rootfs::guest_kvm_host_kernel(
                 vm_state.config.kernel_profile.as_deref(),
             )?,
+            host_cpu: crate::utils::amd_host_cpu(),
             image_mode: vm_state.config.image_mode.clone(),
             image_disk_path: vm_state.config.image_disk_path.clone(),
             image_disk_identity: vm_state.config.image_disk_identity.clone(),
