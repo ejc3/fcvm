@@ -382,7 +382,7 @@ async fn test_podman_snapshot_miss_creates_snapshot() -> Result<()> {
         vm_name, unique_msg
     );
 
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
@@ -720,7 +720,7 @@ async fn test_podman_no_snapshot_flag() -> Result<()> {
 
     // Run with --no-snapshot
     let (vm_name, _, _, _) = common::unique_names("no-snapshot");
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
@@ -879,7 +879,7 @@ async fn test_podman_snapshot_type_is_system() -> Result<()> {
         vm_name, unique_msg
     );
 
-    let (mut child, pid) = common::spawn_fcvm(&[
+    let (mut child, _) = common::spawn_fcvm(&[
         "podman",
         "run",
         "--name",
