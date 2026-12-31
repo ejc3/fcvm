@@ -440,6 +440,35 @@ test("one side with no GPUs: the other takes the full width, and a small label s
   await expect(page.getByTestId("empty-ec2")).toHaveCount(0);
 });
 
+// The renderer writes into the picture itself (fleet/renderer/src/scene.cpp text_layout), in rows of
+// the image's height from the top: a history line's cap top at 0.08, or 0.02 when it wraps onto two
+// lines, and the clock under it with its baseline at 0.202. A line is up to 96% of the width wide, so
+// a side tag clear of those rows is clear of it wherever the tag is (#3265).
+const WORDS_TOP = 0.02;
+const CLOCK_BASE = 0.202;
+
+for (const [name, size] of [
+  ["a 1728x996 desktop", { viewport: { width: 1728, height: 996 }, deviceScaleFactor: 1 }],
+  ["a phone", { ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 }],
+] as const) {
+  test(`the side tags cover neither the history line nor the clock on ${name}`, async ({ browser }) => {
+    const ctx = await browser.newContext(size);
+    const page = await ctx.newPage();
+    try {
+      await openWall(page, 1);
+      const image = (await view(page)).image!;
+      for (const half of ["fcvm", "ec2"]) {
+        const tag = (await page.getByTestId(`side-${half}`).boundingBox())!;
+        const covered = Math.min(tag.y + tag.height, image.y + CLOCK_BASE * image.h) - Math.max(tag.y, image.y + WORDS_TOP * image.h);
+        expect(Math.max(0, covered), `rows of the line and clock under the ${half} tag, which spans ${tag.y}..${tag.y + tag.height} over an image at ${image.y} of height ${image.h}`).toBe(0);
+        expect(tag.y + tag.height, `the ${half} tag stays on the picture`).toBeLessThanOrEqual(image.y + image.h);
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+}
+
 test("hovering the image fades in every seam, outlines the tile and labels it, off every label", { tag: "@engines" }, async ({ page }) => {
   await openWall(page, 15);
   const v = await view(page);

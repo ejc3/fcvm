@@ -2621,6 +2621,7 @@ impl NetworkManager for PastaNetwork {
             guest_mac,
             guest_ip: Some(format!("{}/24", self.guest_ip)),
             host_ip: Some(GUEST_GATEWAY.to_string()),
+            guest_gateway_ip: None,
             host_veth: None,
             loopback_ip: self.loopback_ip.clone(),
             // Don't use pasta's DNS forwarder (10.0.2.3) — it's unreachable from the VM

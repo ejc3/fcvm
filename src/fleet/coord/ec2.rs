@@ -12,6 +12,10 @@
 //! whose instance was started from the driver's pool of stopped instances
 //! ([`Ec2Driver::resume`], a wake a tile with no instance, never the relaunch of a running
 //! one) also reports `resumed` = 1.
+//!
+//! A running tile whose renderer reports EC2's spot interruption notice ([`noticed`]) gets its
+//! replacement while its instance still serves ([`replace`]): the tile stays running on the old
+//! instance until the new one has its scene, and is then reported running on that one.
 
 use super::Handle;
 use anyhow::Result;
@@ -21,7 +25,7 @@ use fleet_core::protocol::{
     SlotReport,
 };
 use fleet_core::Event;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +40,14 @@ const LIVENESS_EVERY: Duration = Duration::from_secs(15);
 /// How many checks in a row a running tile's renderer may leave unanswered before the tile
 /// is launched again (45 s at [`LIVENESS_EVERY`]): one lost probe is not a crash.
 const RENDERER_SILENT_LIMIT: u32 = 3;
+
+/// How long an interrupted tile's old instance serves on after its replacement is reported, for
+/// the viewers and aggregators to open the new one's stream.
+const HANDOVER: Duration = Duration::from_secs(15);
+
+/// How often the termination of an instance no tile runs on is asked for, every
+/// [`CAPACITY_RETRY`]: 5 minutes.
+const TERMINATE_TRIES: u32 = 30;
 
 /// How long the EC2 side waits before trying a failed sweep again.
 const SWEEP_RETRY: Duration = Duration::from_secs(10);
@@ -201,6 +213,10 @@ pub trait Ec2Driver: Send + Sync {
     fn liveness_every(&self) -> Duration {
         LIVENESS_EVERY
     }
+    /// How long an interrupted instance serves on beside its running replacement.
+    fn handover(&self) -> Duration {
+        HANDOVER
+    }
 }
 
 /// Instances that exist only in memory: a launch is accepted after `launch_delay` and
@@ -331,6 +347,138 @@ async fn give_scene(
         )))
 }
 
+/// The instances whose renderer reported a spot interruption notice: written by the posters,
+/// which read every tile's `/health` once a second, and awaited by the tile tasks. An entry
+/// goes when a tile takes the instance up: a pooled one is started again under its id.
+type Notices = Arc<watch::Sender<HashSet<String>>>;
+
+/// Whether a renderer's `/health` says that EC2 has scheduled its instance's interruption
+/// (fleet/ami/tile/spot-notice.py reads the notice on the instance).
+fn interrupted(health: &serde_json::Value) -> bool {
+    health["spot_interruption"] == serde_json::Value::Bool(true)
+}
+
+/// Resolves once `instance` has reported its notice; never without an instance.
+async fn noticed(notices: &mut watch::Receiver<HashSet<String>>, instance: Option<&str>) {
+    if let Some(i) = instance {
+        if notices.wait_for(|n| n.contains(i)).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// A replacement that serves and has its scene.
+struct Replacement {
+    launched: Launched,
+    given: Option<Given>,
+    timings: BTreeMap<String, u64>,
+}
+
+/// Bring up another instance for a tile whose own was given an interruption notice, reporting
+/// nothing: the tile still runs on the old one. One that does not serve is terminated here, and
+/// so is one the tile no longer needs (`want` changed: it left, or was relaunched), at once.
+async fn replace(
+    driver: Arc<dyn Ec2Driver>,
+    id: String,
+    generation: u64,
+    token: u64,
+    mut want: watch::Receiver<u64>,
+    assign: watch::Receiver<Vec<AssignSlot>>,
+    scene: watch::Receiver<Option<SharedScene>>,
+) -> Result<Replacement> {
+    // Asked again after the pool's answer, and for as long as the instance starts.
+    let unneeded = || anyhow::anyhow!("the tile needs no replacement any more");
+    if !still(&want) {
+        return Err(unneeded());
+    }
+    let t0 = Instant::now();
+    let mut timings = BTreeMap::new();
+    let l = match driver.resume(&id).await {
+        Some(l) => {
+            timings.insert("resumed".into(), 1);
+            l
+        }
+        None if !still(&want) => return Err(unneeded()),
+        None => match driver.launch_owned(&id, generation, token).await {
+            Ok(l) => l,
+            Err(LaunchError::NoCapacity(why)) => anyhow::bail!("no capacity: {why}"),
+            Err(LaunchError::Failed(e)) => return Err(e),
+        },
+    };
+    timings.insert("launch_ms".into(), t0.elapsed().as_millis() as u64);
+    let accepted = Instant::now();
+    let needed = want.clone();
+    let serve = async {
+        let up = driver.ready(&id, &l).await?;
+        let given = give_scene(&*driver, &id, &up, &needed, &assign, &scene).await?;
+        anyhow::Ok((up, given))
+    };
+    let up = tokio::select! {
+        up = serve => up,
+        _ = want.changed() => Err(unneeded()),
+    };
+    match up {
+        Ok((launched, given)) => {
+            timings.insert("ready_ms".into(), accepted.elapsed().as_millis() as u64);
+            timings.insert("total_ms".into(), t0.elapsed().as_millis() as u64);
+            Ok(Replacement {
+                launched,
+                given,
+                timings,
+            })
+        }
+        Err(e) => {
+            give_up(driver, l.instance);
+            Err(e)
+        }
+    }
+}
+
+/// Whether the tile still wants the generation last read from `want`.
+fn still(want: &watch::Receiver<u64>) -> bool {
+    matches!(want.has_changed(), Ok(false))
+}
+
+/// Terminate an instance that no tile runs on, on its own: asked again while EC2 refuses, since
+/// it may not know a new instance's id yet and nothing else ends this one before a sweep.
+fn give_up(driver: Arc<dyn Ec2Driver>, instance: String) {
+    tokio::spawn(async move {
+        for _ in 0..TERMINATE_TRIES {
+            match driver.terminate(&instance).await {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::warn!(%instance, error = %e, "terminate failed; trying again")
+                }
+            }
+            tokio::time::sleep(driver.capacity_retry()).await;
+        }
+        tracing::error!(%instance, "an instance no tile runs on was not terminated");
+    });
+}
+
+/// A replacement under way. It runs on its own, so a tile that needs it no longer can leave it
+/// to be terminated once its launch has named an instance.
+type Replacing = tokio::task::JoinHandle<Result<Replacement>>;
+
+/// Terminate what `task` launches, whenever that is done.
+fn discard(driver: &Arc<dyn Ec2Driver>, task: Option<Replacing>) {
+    if let Some(task) = task {
+        let d = driver.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(r)) = task.await {
+                give_up(d, r.launched.instance);
+            }
+        });
+    }
+}
+
+async fn terminate(driver: &dyn Ec2Driver, instance: &str) {
+    if let Err(e) = driver.terminate(instance).await {
+        tracing::warn!(%instance, error = %e, "terminate failed");
+    }
+}
+
 /// A distinct token for every tile task.
 fn task_token() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -364,6 +512,7 @@ async fn post_scenes(
     scene: watch::Receiver<Option<SharedScene>>,
     budget: watch::Receiver<Option<BudgetPlan>>,
     running: Running,
+    notices: Notices,
     handle: Handle,
 ) {
     let mut posters: HashMap<String, Owned> = HashMap::new();
@@ -383,6 +532,7 @@ async fn post_scenes(
                     scene.clone(),
                     budget.clone(),
                     running.clone(),
+                    notices.clone(),
                     handle.clone(),
                 )))
             });
@@ -402,6 +552,7 @@ async fn post_scenes(
 /// has lost its scene: the scene and the budget are posted again. A new instance's first
 /// scene is posted by its tile task ([`give_scene`]), which read `/health` first, so a
 /// restart between that read and any later one is seen.
+#[allow(clippy::too_many_arguments)]
 async fn post_tile(
     driver: Arc<dyn Ec2Driver>,
     id: String,
@@ -409,6 +560,7 @@ async fn post_tile(
     mut scene: watch::Receiver<Option<SharedScene>>,
     mut budget: watch::Receiver<Option<BudgetPlan>>,
     running: Running,
+    notices: Notices,
     handle: Handle,
 ) {
     let mut has = Has::default();
@@ -433,6 +585,7 @@ async fn post_tile(
                 grid.as_ref(),
                 now,
                 read_health,
+                &notices,
                 &handle,
             )
             .await;
@@ -470,6 +623,7 @@ impl Has {
         grid: Option<&BudgetPlan>,
         (token, l, given): (u64, Launched, Option<Given>),
         read_health: bool,
+        notices: &Notices,
         handle: &Handle,
     ) {
         // What the tile task gave this instance is what it has: start from it.
@@ -493,6 +647,9 @@ impl Has {
         if read_health || known.is_none() {
             match driver.health(&a.id, &l).await {
                 Ok(h) => {
+                    if driver.backing() == Backing::Ec2 && interrupted(&h) {
+                        notices.send_if_modified(|n| n.insert(l.instance.clone()));
+                    }
                     let boot = boot_id(&h);
                     if known.is_some_and(|b| b != boot) {
                         tracing::info!(tile = %a.id, instance = %l.instance, boot = ?boot, "the tile's renderer restarted; posting its scene again");
@@ -579,12 +736,14 @@ pub async fn run(
         }
     }
     let running: Running = Arc::default();
+    let notices: Notices = Arc::new(watch::channel(HashSet::new()).0);
     tokio::spawn(post_scenes(
         driver.clone(),
         assign.clone(),
         scene.clone(),
         budget,
         running.clone(),
+        notices.clone(),
         handle.clone(),
     ));
     let mut tiles: HashMap<String, watch::Sender<u64>> = HashMap::new();
@@ -609,6 +768,7 @@ pub async fn run(
                         rx,
                         handle.clone(),
                         running.clone(),
+                        notices.clone(),
                         (assign.clone(), scene.clone()),
                     ));
                     tiles.insert(id, tx);
@@ -681,6 +841,7 @@ async fn tile(
     mut want: watch::Receiver<u64>,
     handle: Handle,
     running: Running,
+    notices: Notices,
     // The assignment and the shared scene, for a new instance's first scene.
     (assign, scene): (
         watch::Receiver<Vec<AssignSlot>>,
@@ -688,6 +849,7 @@ async fn tile(
     ),
 ) {
     let token = task_token();
+    let mut told = notices.subscribe();
     // Before any launch: the tile is this task's, and an earlier task's cleanup no longer
     // touches it.
     driver.claim(&id, token).await;
@@ -697,6 +859,27 @@ async fn tile(
     let mut timed_out: u32 = 0;
     // The generation that is waiting for capacity, and since when.
     let mut waiting: Option<(u64, Instant)> = None;
+    // Take up a replacement: the tile runs on it from here on.
+    let take_up = async |r: Replacement, generation: u64, want: &watch::Receiver<u64>| {
+        notices.send_if_modified(|n| n.remove(&r.launched.instance));
+        running
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (token, r.launched.clone(), r.given));
+        report(
+            driver.backing(),
+            &handle,
+            want,
+            &id,
+            "running",
+            generation,
+            Some(&r.launched),
+            &r.timings,
+            None,
+        )
+        .await;
+        (r.launched, generation)
+    };
     loop {
         let generation = *want.borrow_and_update();
         if current.as_ref().is_none_or(|(_, g)| *g < generation) {
@@ -781,6 +964,7 @@ async fn tile(
                         // entry: this instance is only terminated, below.
                         Ok((l, _)) if want.has_changed().is_err() => l,
                         Ok((l, given)) => {
+                            notices.send_if_modified(|n| n.remove(&l.instance));
                             running
                                 .lock()
                                 .unwrap()
@@ -899,16 +1083,66 @@ async fn tile(
         }
         // Renderer checks left unanswered in a row.
         let mut silent = 0;
+        let mut next_check = tokio::time::Instant::now() + driver.liveness_every();
+        // The instance was given a notice: its replacement, or when to try for one again.
+        let mut interrupted = false;
+        let mut replacing: Option<Replacing> = None;
+        let mut replace_at: Option<tokio::time::Instant> = None;
         let gone = loop {
-            let check = tokio::time::sleep(driver.liveness_every());
+            let instance = current.as_ref().map(|(l, _)| l.instance.clone());
             tokio::select! {
+                // A tile that left or was relaunched takes up no replacement that is ready too.
+                biased;
                 r = want.changed() => {
                     if r.is_err() {
                         break None;
                     }
                     break Some(None);
                 }
-                _ = check => {
+                _ = noticed(&mut told, instance.as_deref()), if !interrupted => {
+                    tracing::info!(tile = %id, ?instance, "a tile's instance has a spot interruption notice; launching its replacement");
+                    interrupted = true;
+                    replace_at = Some(tokio::time::Instant::now());
+                }
+                _ = async { tokio::time::sleep_until(replace_at.expect("a time")).await }, if replace_at.is_some() => {
+                    replace_at = None;
+                    let Some((_, generation)) = &current else { continue };
+                    replacing = Some(tokio::spawn(replace(
+                        driver.clone(),
+                        id.clone(),
+                        *generation,
+                        token,
+                        want.clone(),
+                        assign.clone(),
+                        scene.clone(),
+                    )));
+                }
+                r = async { replacing.as_mut().expect("a replacement").await }, if replacing.is_some() => {
+                    replacing = None;
+                    match r.map_err(anyhow::Error::from).and_then(|r| r) {
+                        Ok(r) if !still(&want) => give_up(driver.clone(), r.launched.instance),
+                        Ok(r) => {
+                            let (old, generation) = current.take().expect("checked a current instance");
+                            tracing::info!(
+                                tile = %id, old = %old.instance, new = %r.launched.instance,
+                                "an interrupted tile's replacement runs"
+                            );
+                            current = Some(take_up(r, generation, &want).await);
+                            interrupted = false;
+                            silent = 0;
+                            let d = driver.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(d.handover()).await;
+                                give_up(d, old.instance);
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(tile = %id, error = %format!("{e:#}"), "an interrupted tile's replacement did not start; trying again");
+                            replace_at = Some(tokio::time::Instant::now() + driver.capacity_retry());
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(next_check) => {
                     let Some((l, _)) = &current else { continue };
                     match driver.alive(&id, l).await {
                         Ok(Liveness::Alive) => silent = 0,
@@ -925,12 +1159,16 @@ async fn tile(
                         }
                         Err(e) => tracing::debug!(tile = %id, error = %format!("{e:#}"), "tile liveness unknown"),
                     }
+                    next_check = tokio::time::Instant::now() + driver.liveness_every();
                 }
             }
         };
         match gone {
-            None => break,
-            Some(None) => {}
+            None => {
+                discard(&driver, replacing);
+                break;
+            }
+            Some(None) => discard(&driver, replacing),
             Some(Some(why)) => {
                 // The instance went away under a running tile (a spot reclaim), or its
                 // renderer stopped: report it, terminate the instance, and launch the same
@@ -954,11 +1192,46 @@ async fn tile(
                     generation,
                     Some(&l),
                     &BTreeMap::new(),
-                    Some((why, Some(wait))),
+                    Some((why, replacing.is_none().then_some(wait))),
                 )
                 .await;
-                if let Err(e) = driver.terminate(&l.instance).await {
-                    tracing::warn!(instance = %l.instance, error = %e, "terminate failed");
+                // A replacement its notice started is waited for, not launched beside.
+                if let Some(mut task) = replacing {
+                    give_up(driver.clone(), l.instance);
+                    let done = tokio::select! {
+                        biased;
+                        _ = want.changed() => None,
+                        r = &mut task => Some(r),
+                    };
+                    match done {
+                        Some(Ok(Ok(r))) if !still(&want) => {
+                            give_up(driver.clone(), r.launched.instance);
+                            if want.has_changed().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(Ok(Ok(r))) => {
+                            current = Some(take_up(r, generation, &want).await);
+                            continue;
+                        }
+                        Some(Ok(Err(e))) => {
+                            tracing::warn!(tile = %id, error = %format!("{e:#}"), "an interrupted tile's replacement did not start")
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!(tile = %id, error = %e, "an interrupted tile's replacement did not start")
+                        }
+                        // Relaunched, or it left the assignment.
+                        None => {
+                            discard(&driver, Some(task));
+                            if want.has_changed().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    terminate(&*driver, &l.instance).await;
                 }
                 if wait_or_removed(&mut want, wait).await {
                     break;
@@ -1093,6 +1366,7 @@ mod tests {
             scene_rx,
             budget,
             running,
+            Arc::new(watch::channel(HashSet::new()).0),
             quiet_handle(),
         ));
         let mut seen = Vec::new();
@@ -1162,6 +1436,7 @@ mod tests {
             scene_rx,
             budget,
             running,
+            Arc::new(watch::channel(HashSet::new()).0),
             quiet_handle(),
         ));
         let mut seen = Vec::new();

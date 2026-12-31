@@ -7748,7 +7748,7 @@ const VMM_EXIT_WAIT: Duration = Duration::from_millis(500);
 /// An exiting process closes its sockets before it can be reaped, so an `--exec` connection
 /// ends a moment before the exit shows. A VMM that is still running costs the failed command
 /// [`VMM_EXIT_WAIT`].
-async fn with_the_vmms_exit(
+pub(crate) async fn with_the_vmms_exit(
     error: anyhow::Error,
     exit: impl std::future::Future<Output = Result<std::process::ExitStatus>>,
 ) -> anyhow::Error {

@@ -130,6 +130,7 @@ async fn test_health_monitor_behaviors() {
             guest_mac: "02:00:00:00:00:01".to_string(),
             guest_ip: Some("192.168.1.100".to_string()),
             host_ip: Some("192.168.1.1".to_string()),
+            guest_gateway_ip: None,
             host_veth: Some("veth-test".to_string()),
             loopback_ip: None,
             dns_server: None,

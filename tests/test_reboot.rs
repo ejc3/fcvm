@@ -619,6 +619,78 @@ async fn test_restored_clone_reboot_comes_back_healthy() -> Result<()> {
     Ok(())
 }
 
+/// The guest's default route, empty when it has none.
+#[cfg(feature = "privileged-tests")]
+async fn default_route(pid: u32) -> Result<String> {
+    common::exec_in_vm(pid, &["/usr/sbin/ip", "-4", "route", "show", "default"])
+        .await
+        .map(|route| route.trim().to_string())
+}
+
+/// A bridged clone that reboots keeps the default route its snapshot's guest had. The
+/// relaunch once named the clone's own veth address as the gateway, which is outside the
+/// guest's subnet, and the guest came back with no route out (#3269).
+#[cfg(feature = "privileged-tests")]
+#[tokio::test]
+async fn test_bridged_clone_reboot_keeps_its_default_route() -> Result<()> {
+    let (name, clone_name, snap, _serve) = common::unique_names("reboot-bridged");
+    let (mut child, pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--network",
+            "bridged",
+            common::TEST_IMAGE,
+        ],
+        "reboot-bridged-base",
+    )
+    .await?;
+    common::poll_health_by_pid(pid, 120).await?;
+    let token = format!("reboot-bridged-token-{}", std::process::id());
+    write_work_marker(pid, &token).await?;
+    common::create_snapshot_by_pid(pid, &snap)
+        .await
+        .context("creating the snapshot")?;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+
+    let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snap,
+            "--name",
+            &clone_name,
+        ],
+        "reboot-bridged-clone",
+    )
+    .await?;
+    common::poll_health_by_pid(clone_pid, 120).await?;
+    let before = default_route(clone_pid).await?;
+    assert!(
+        before.starts_with("default via 172.30."),
+        "the restored clone's default route: {before:?}"
+    );
+
+    reboot_and_assert_relaunch(clone_pid, &token).await?;
+    let after = default_route(clone_pid).await?;
+    // The boot sets the route from the kernel command line, so only the next hop compares.
+    let next_hop = |route: &str| route.split_whitespace().nth(2).map(str::to_string);
+    assert_eq!(
+        next_hop(&after),
+        next_hop(&before),
+        "the rebooted clone's default route: {after:?}, before: {before:?}"
+    );
+
+    common::kill_process(clone_pid).await;
+    let _ = clone.wait().await;
+    let _ = std::fs::remove_dir_all(fcvm::paths::snapshot_dir().join(&snap));
+    Ok(())
+}
+
 /// A clone restored from a snapshot of a `--balloon` VM keeps its balloon device
 /// across a guest reboot. The relaunch is a cold boot from the clone's disk, and it
 /// used to attach no balloon device whatever the source VM had (#1052). The source

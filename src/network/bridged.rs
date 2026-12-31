@@ -827,6 +827,7 @@ impl NetworkManager for BridgedNetwork {
             guest_mac,
             guest_ip: Some(guest_ip.clone()),
             host_ip: Some(host_ip.clone()),
+            guest_gateway_ip,
             host_veth: self.host_veth.clone(),
             loopback_ip: None,
             dns_server,
