@@ -2149,8 +2149,10 @@ print("warm-log-permissions-pass")
     def test_a_copy_whose_connection_failed_is_made_again_twice_at_most(self):
         # A renders build failed after 45 minutes when S3 closed one copy's connection (2026-12-31).
         closed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
-        unanswered = botocore_error("ConnectTimeoutError", BotocoreConnectionError)
-        for error, failures, built in ((closed, 2, True), (unanswered, 2, True), (closed, 3, False)):
+        # As in botocore, whose timeouts are requests' and so OSErrors.
+        unanswered = botocore_error("ConnectTimeoutError", BotocoreConnectionError, OSError)
+        late = botocore_error("ReadTimeoutError", BotocoreHTTPClientError, OSError)
+        for error, failures, built in ((closed, 2, True), (unanswered, 2, True), (late, 2, True), (closed, 3, False)):
             with self.subTest(error=error.__name__, failures=failures):
                 self.setUp()
                 self.worker.closed_copies, self.worker.copy_error = failures, error
