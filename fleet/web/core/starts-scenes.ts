@@ -534,6 +534,9 @@ const MIDNIGHT = 10 * COUNT_STEPS;
 /** The steps of the year and its fireworks after midnight. */
 const PARTY_STEPS = 110;
 
+/** The New Year step a host draws at a clock's time, so that its song, which every page plays by that clock, ticks with the numbers. */
+export const newYearStep = (clockMs: number): number => Math.floor(clockMs / 200) % (MIDNIGHT + PARTY_STEPS);
+
 /** Each digit as five rows of three cells, a bit a cell. */
 const DIGITS: readonly (readonly number[])[] = [
   [7, 5, 5, 5, 7],

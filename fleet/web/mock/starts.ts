@@ -33,6 +33,8 @@ import {
   DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
+  NEW_YEAR_SCENE,
+  newYearStep,
   REMEMBER_COUNT,
   rememberTileIndex,
   renderSceneFrame,
@@ -233,9 +235,9 @@ export class MockStarts {
   }
 
   private showScene(): void {
-    this.sceneStep = 0;
+    this.sceneStep = this.sceneId === NEW_YEAR_SCENE ? newYearStep(this.coordNowMs()) : 0;
     this.dabs.clear();
-    this.pendingDeltas = this.sceneDeltas(0);
+    this.pendingDeltas = this.sceneDeltas(this.sceneStep);
     this.lastSceneAdvanceMs = this.coordNowMs();
   }
 
@@ -633,8 +635,9 @@ export class MockStarts {
       if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
         // A scene of every flap has its next picture ready as soon as this one runs low.
         const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
-        if (nowMs - this.lastSceneAdvanceMs >= frameIntervalMs) {
-          this.sceneStep += 1;
+        const byClock = scene.id === NEW_YEAR_SCENE ? newYearStep(nowMs) : null;
+        if (byClock === null ? nowMs - this.lastSceneAdvanceMs >= frameIntervalMs : byClock !== this.sceneStep) {
+          this.sceneStep = byClock ?? this.sceneStep + 1;
           this.lastSceneAdvanceMs = nowMs;
           this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
         }
