@@ -5763,6 +5763,7 @@ async fn cmd_snapshot_run_inner(
         MemoryBackend::File {
             memory_path: snapshot_config.memory_path.clone(),
             write_set: None,
+            free_ranges: None,
         }
     } else if let Some(ref uffd_socket_path) = uffd_socket {
         // Explicit UFFD mode (--pid): connect to existing serve process, speaking whichever
@@ -6035,6 +6036,7 @@ async fn cmd_snapshot_run_inner(
             MemoryBackend::File {
                 memory_path: snapshot_config.memory_path.clone(),
                 write_set,
+                free_ranges: snapshot_config.free_ranges.clone(),
             }
         }
     };
@@ -8436,6 +8438,7 @@ async fn cmd_snapshot_run_raw(
         memory_backend: MemoryBackend::File {
             memory_path: snapshot_config.memory_path.clone(),
             write_set: None,
+            free_ranges: None,
         },
         source_disk_path: snapshot_config.disk_path.clone(),
         disk_extents: snapshot_config.disk_extents,

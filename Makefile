@@ -1626,6 +1626,10 @@ test-computesdk:
 test-bench-box:
 	@python3 -B bench/box/test_box.py
 
+# The unit tests of a Firecracker checkout, each as root in a network namespace of its own.
+test-firecracker:
+	@./scripts/test-firecracker.sh "$(FIRECRACKER_DIR)"
+
 # bench/boot-race: the workload is its own crate (not a workspace member) with its own target
 # dir, which its Cargo commands lease like every other (scripts/cargo-target-run.sh).
 BOOT_RACE_TARGET ?= bench/boot-race/workload/target
