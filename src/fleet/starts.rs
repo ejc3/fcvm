@@ -28,8 +28,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
-    diff_board_frames, remember_tile_index, render_scene_frame, wave_order, FULL_BOARD_SCENE,
-    REMEMBER_COUNT, SCENE_COUNT,
+    diff_board_frames, new_year_rank, remember_tile_index, render_scene_frame, wave_order,
+    FULL_BOARD_SCENE, NEW_YEAR_SCENE, NEW_YEAR_STEPS, REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
@@ -111,6 +111,12 @@ fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
 /// Next beat-grid timestamp strictly after `now_us` for `period_us` beat spacing.
 fn next_beat_target_us(now_us: u64, period_us: u64) -> u64 {
     ((now_us / period_us) + 1) * period_us
+}
+
+/// The clock a scene with a song is drawn by, in ms: with music on (`armed`) a beat ahead, as its
+/// VMs hold their flaps for the beat after they are ready.
+fn scene_clock_ms(now_us: u64, armed: bool) -> u64 {
+    (now_us + if armed { BEAT_PERIOD_US } else { 0 }) / 1000
 }
 
 fn unix_us_now() -> u64 {
@@ -1765,11 +1771,38 @@ impl ShowSessionState {
         }
     }
 
-    fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
+    fn refresh(
+        &mut self,
+        clock_ms: u64,
+        board_rev: u64,
+        scene_id: u16,
+        cur_board: &[u8],
+        min_pending: usize,
+    ) {
+        let now = Instant::now();
+        self.refresh_at(now, clock_ms, board_rev, scene_id, cur_board, min_pending);
+    }
+
+    fn refresh_at(
+        &mut self,
+        now: Instant,
+        clock_ms: u64,
+        board_rev: u64,
+        scene_id: u16,
+        cur_board: &[u8],
+        min_pending: usize,
+    ) {
+        // New Year's step is the clock's, as the place in its song is on every page, so that the
+        // song ticks with the numbers. Half a tick ahead: a step is taken at the tick nearest it.
+        let by_clock = (scene_id == NEW_YEAR_SCENE).then(|| {
+            let steps =
+                (clock_ms + LAUNCH_TICK.as_millis() as u64 / 2) / SCENE_STEP.as_millis() as u64;
+            (steps % u64::from(NEW_YEAR_STEPS)) as u32
+        });
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
             self.last_scene_id = scene_id;
-            self.show_step = 0;
+            self.show_step = by_clock.unwrap_or(0);
             self.pending.clear();
             self.dabs.clear();
             self.paint_desired.clear();
@@ -1778,7 +1811,7 @@ impl ShowSessionState {
                 self.push_wave();
                 return;
             }
-            let target_buf = render_scene_frame(scene_id, 0);
+            let target_buf = render_scene_frame(scene_id, self.show_step);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
                     break;
@@ -1796,7 +1829,7 @@ impl ShowSessionState {
                     self.pending.push_back(target);
                 }
             }
-            self.last_advance = Instant::now();
+            self.last_advance = now;
         } else if scene_id == FULL_BOARD_SCENE {
             // The next frame is queued before this one runs out, with no pause between frames.
             let ready = self.pending.iter().filter(|p| !self.is_flying(p.tile));
@@ -1809,13 +1842,37 @@ impl ShowSessionState {
                 self.push_wave();
             }
         } else if scene_id != 4
-            && self.pending.len() < min_pending
-            && self.last_advance.elapsed() >= Duration::from_millis(200)
+            && (by_clock.is_some_and(|step| step != self.show_step)
+                || self.pending.len() < min_pending
+                    && now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP)
         {
-            self.show_step = self.show_step.wrapping_add(1);
-            self.last_advance = Instant::now();
+            self.show_step = by_clock.unwrap_or(self.show_step.wrapping_add(1));
+            // Counted from when the step was due, so that a tick a little early or late moves no
+            // later step. A host that needed longer for this one goes on from now.
+            let due = self.last_advance + SCENE_STEP;
+            self.last_advance = if now < due + LAUNCH_TICK / 2 {
+                due
+            } else {
+                now
+            };
             let target_buf = render_scene_frame(scene_id, self.show_step);
-            for d in diff_board_frames(cur_board, &target_buf) {
+            let mut changed = diff_board_frames(cur_board, &target_buf);
+            if by_clock.is_some() {
+                // What a slow host still had to flip is in this too. The number goes first, then
+                // the greeting; the sparkles start lower at each step, so that none of the board
+                // goes without. A flap in flight, up to a beat with music on, waits for a step
+                // after it has landed.
+                self.pending.clear();
+                changed.retain(|d| !self.is_flying(d.tile));
+                let first = self.show_step as usize * 280 % BOARD_TILES;
+                changed.sort_by_key(|d| {
+                    let tile = usize::from(d.tile);
+                    let rank = new_year_rank(d.r, d.glyph)
+                        .min(new_year_rank(cur_board[tile * 4], cur_board[tile * 4 + 3]));
+                    (rank, (tile + BOARD_TILES - first) % BOARD_TILES)
+                });
+            }
+            for d in changed {
                 if self.pending.len() >= SHOW_PENDING_CAP {
                     break;
                 }
@@ -1833,6 +1890,9 @@ impl ShowSessionState {
 
 /// The launcher's pacing tick: each tick grants `rate / 20` starts.
 const LAUNCH_TICK: Duration = Duration::from_millis(50);
+
+/// The time between two steps of a Show scene, on a host that starts a step's VMs in less.
+const SCENE_STEP: Duration = Duration::from_millis(200);
 
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
@@ -1944,7 +2004,8 @@ async fn run_launcher(
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && MUSIC_SCENES.contains(&scene_id);
                 let cur = engine.board_copy();
-                show_state.refresh(board_rev, scene_id, &cur, count as usize);
+                let clock_ms = scene_clock_ms(unix_us_now(), armed);
+                show_state.refresh(clock_ms, board_rev, scene_id, &cur, count as usize);
                 {
                     let mut outcomes = engine.paint_outcomes.lock().unwrap();
                     while let Some(o) = outcomes.pop_front() {
@@ -1985,7 +2046,7 @@ async fn run_launcher(
                     let Some((store_slot, permit)) = slot else {
                         break;
                     };
-                    let next = if full_board {
+                    let next = if full_board || scene_id == NEW_YEAR_SCENE {
                         show_state.pop_wave().map(|(t, flying)| (t, Some(flying)))
                     } else {
                         show_state.pop_next(is_paint).map(|t| (t, None))
@@ -3210,6 +3271,11 @@ pub fn report_store(store: &Path, kind: &crate::paths::DataDirKind) {
 /// A clone holds privately only the pages it writes, so the size costs little per clone.
 const BASE_MEMORY_MIB: u32 = 256;
 
+/// The base VM's name server, itself, where nothing serves names. A start answers one PING over
+/// vsock and looks no name up. Without a server of its own, each start asks the host's which of
+/// them answer, and the guest is not told to go on before a silent one has had its 100 ms.
+const BASE_DNS: &str = "127.0.0.1";
+
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
 /// uses them, and in its 128 MiB they left so little memory that the guest read its programs
 /// back from the disk again and again, the OOM killer ran, and the boot could take longer than
@@ -3291,7 +3357,10 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
 /// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
 /// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
 /// demo may be cloning from it.
-async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+///
+/// Returns what to tell the operator of one that works and is slower: made without a name server
+/// (`BASE_DNS`), it has each start ask the host's.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<Option<String>> {
     let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
         .load_snapshot(tag)
         .await
@@ -3310,7 +3379,14 @@ async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
             store = store_dir.display(),
         );
     }
-    Ok(())
+    Ok(made.source_dns_override().is_none().then(|| {
+        format!(
+            "snapshot {tag} in {store} was made without --dns, so each start asks the host's name \
+             servers, 100 ms when one is silent: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            store = store_dir.display(),
+        )
+    }))
 }
 
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
@@ -3328,7 +3404,9 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
-        check_base_snapshot(store_dir, tag).await?;
+        if let Some(slower) = check_base_snapshot(store_dir, tag).await? {
+            warn!("{slower}");
+        }
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -3358,6 +3436,8 @@ async fn ensure_base_snapshot(
         &BASE_MEMORY_MIB.to_string(),
         "--cpu",
         "1",
+        "--dns",
+        BASE_DNS,
     ])
     .arg("--vsock-dir")
     .arg(vsock_tmp.path())
@@ -3491,6 +3571,77 @@ async fn ensure_base_snapshot(
     Ok(())
 }
 
+/// How long the recording restore may run: a hang guard, not a budget.
+const RECORD_GUARD: Duration = Duration::from_secs(60);
+
+/// Records the base snapshot's write set from a clone that answers PINGs, before the board starts
+/// VMs from it. `snapshot create`'s probe is asked nothing, so its set lacks the pages the guest
+/// writes for its first answer, and each start copies them on demand. The first clone that lives
+/// for `write_set::RECORD_AFTER` would replace that set, but no start here lives that long. Flat
+/// out on a c8gd.metal-48xl the recorded set gave 1,439 verified starts a second against
+/// 1,276 (four one-minute rounds each).
+///
+/// A set is a hint: without one the board runs as before, so a failure is logged.
+async fn record_base_write_set(
+    fcvm_bin: &Path,
+    store_dir: &Path,
+    tag: &str,
+    run_id: &str,
+    guest_key: &[u8; 32],
+) {
+    let recorded = async {
+        let dir = store_dir.join("snapshots").join(tag);
+        if !crate::storage::write_set::Target::installed(&dir)?.unrecorded() {
+            return Ok(None);
+        }
+        let vsock = tempfile::tempdir().context("create tempdir for the recording's vsock")?;
+        let name = format!("starts-record-{run_id}");
+        let mut cmd = crate::commands::podman::restore_probe_command(fcvm_bin, tag, &name);
+        cmd.args(["--record-write-set", "--publish"])
+            .arg(crate::commands::snapshot::PUBLISH_NONE)
+            .arg("--vsock-dir")
+            .arg(vsock.path())
+            .env("FCVM_DATA_DIR", store_dir);
+        let sock = vsock.path().join("vsock.sock");
+        let never = tokio_util::sync::CancellationToken::new();
+        let mut answers = 0u64;
+        {
+            let restore = crate::commands::podman::run_recording(&mut cmd, RECORD_GUARD, &never);
+            let ask = async {
+                loop {
+                    let req = GuestReq::ping(answers + 1, 0, 0x00FF_FFFF, b'*');
+                    let wait = Duration::from_millis(500);
+                    if let Ok(reply) = vsock_guest_rpc(&sock, GUEST_VSOCK_PORT, req, wait).await {
+                        answers += u64::from(reply.verify_mac(guest_key, answers + 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                done = restore => done?,
+                () = ask => unreachable!("asking never ends"),
+            }
+        }
+        anyhow::ensure!(
+            crate::storage::write_set::Target::installed(&dir)?
+                .recorded()
+                .is_some(),
+            "the recording restore left no set"
+        );
+        anyhow::ensure!(answers > 0, "the recording clone answered no PING");
+        Ok(Some(answers))
+    };
+    match recorded.await {
+        Ok(None) => {}
+        Ok(Some(answers)) => {
+            info!(store = %store_dir.display(), %tag, answers, "recorded the starts base write set")
+        }
+        Err(e) => {
+            warn!(store = %store_dir.display(), %tag, error = %format!("{e:#}"), "could not record the starts base write set")
+        }
+    }
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
         bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
@@ -3586,6 +3737,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
             )
             .await?;
         }
+        // Before any start: a start that holds a generation's recording runs without a set.
+        futures_util::future::join_all(seen.iter().map(|store_dir| {
+            record_base_write_set(&fcvm_bin, store_dir, &tag, &run_id, &DEFAULT_GUEST_KEY)
+        }))
+        .await;
         Some(tag)
     } else {
         args.snapshot
@@ -4059,7 +4215,7 @@ mod tests {
         let made = dir.path().join("snapshots/starts-base");
         std::fs::create_dir_all(&made).unwrap();
         // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
-        let reuse = |network: &'static str, memory_mib: u32| {
+        let reuse = |network: &'static str, memory_mib: u32, dns: Option<&str>| {
             let config = serde_json::json!({
                 "name": "starts-base",
                 "vm_id": "x",
@@ -4078,6 +4234,7 @@ mod tests {
                     "vcpu": 1,
                     "memory_mib": memory_mib,
                     "network_mode": network,
+                    "dns_override": dns,
                     "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
                 }
             })
@@ -4099,9 +4256,19 @@ mod tests {
                 reused.map_err(|e| format!("{e:#}"))
             }
         };
-        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        reuse("rootless", BASE_MEMORY_MIB, None).await.unwrap();
+        // One made before the base VM had a name server of its own works, and the operator is told.
+        let told = check_base_snapshot(dir.path(), "starts-base")
+            .await
+            .unwrap();
+        assert!(told.is_some_and(|told| told.contains("snapshots delete starts-base")));
+        reuse("rootless", BASE_MEMORY_MIB, Some(BASE_DNS))
+            .await
+            .unwrap();
+        let told = check_base_snapshot(dir.path(), "starts-base").await;
+        assert_eq!(told.unwrap(), None);
         for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
-            let refused = reuse(network, memory_mib)
+            let refused = reuse(network, memory_mib, Some(BASE_DNS))
                 .await
                 .expect_err("a snapshot made another way was reused");
             for said in [
@@ -5015,7 +5182,7 @@ mod tests {
         let mut show = ShowSessionState::new();
         let paint_base = render_scene_frame(4, 0);
         // Enter Paint (scene 4, rev 2) on a board already matching Paint -> no pending deltas.
-        show.refresh(2, 4, &paint_base, 20);
+        show.refresh(0, 2, 4, &paint_base, 20);
         assert!(show.pending.is_empty());
 
         // Switch to Ping (rev 3) which mutates tile 10, then return to Show/Paint (rev 4).
@@ -5023,7 +5190,7 @@ mod tests {
         mutated[10 * 4] = 235;
         mutated[10 * 4 + 1] = 75;
         mutated[10 * 4 + 2] = 65;
-        show.refresh(4, 4, &mutated, 20);
+        show.refresh(0, 4, 4, &mutated, 20);
         assert!(
             show.pending.iter().any(|t| t.tile == 10),
             "returning to Show/Paint with a new board_rev must rebuild deltas for tiles changed by Ping"
@@ -5223,7 +5390,7 @@ mod tests {
     fn show_session_retries_failed_paint_deltas_with_bound_and_never_relaunches_succeeded() {
         let mut show = ShowSessionState::new();
         let paint_base = render_scene_frame(4, 0);
-        show.refresh(2, 4, &paint_base, 20);
+        show.refresh(0, 2, 4, &paint_base, 20);
         let target = TileTarget {
             tile: 15,
             r: 235,
@@ -5950,6 +6117,88 @@ exec sleep 30
         assert_eq!(given, format!("loglevel=7 {}", base_boot_args(None)));
     }
 
+    /// The base's write set is recorded once, from a clone that has answered a PING. The probe of
+    /// `snapshot create` is asked nothing and no start lives long enough to record one, so the
+    /// board ran on a set without the pages of the guest's first answer.
+    #[tokio::test]
+    async fn the_base_write_set_is_recorded_from_a_clone_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let base = store.join("snapshots/starts-base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("memory.bin"), "m").unwrap();
+        let config = serde_json::json!({
+            "name": "starts-base",
+            "generation_id": uuid::Uuid::new_v4(),
+            "network_boundary_version":
+                crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+            "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "vm_id": "vm-1",
+            "memory_path": base.join("memory.bin"),
+            "vmstate_path": "/v",
+            "disk_path": "/d",
+            "created_at": "2024-01-15T10:30:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "localhost/fcvm-starts:test",
+                "vcpu": 1,
+                "memory_mib": BASE_MEMORY_MIB,
+                "network_mode": "rootless",
+                "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+            }
+        });
+        std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+        let set = crate::storage::write_set::Target::installed(&base).unwrap();
+        let (guest, front) = (dir.path().join("guest.sock"), dir.path().join("front.sock"));
+        let (answered, runs) = (dir.path().join("answered"), dir.path().join("runs"));
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            DEFAULT_GUEST_KEY,
+        ));
+        let listener = UnixListener::bind(&front).unwrap();
+        tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                while let Ok((mut host, _)) = listener.accept().await {
+                    let mut vm = UnixStream::connect(&guest).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut host, &mut vm).await;
+                    std::fs::write(&answered, "").unwrap();
+                }
+            }
+        });
+        // The clone records its set, and is gone, only after its guest has answered.
+        let fake = fake_fcvm(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$FCVM_DATA_DIR $*\" >> '{runs}'\n\
+                 while [ \"$1\" != --vsock-dir ]; do shift; done\nln -s '{front}' \"$2/vsock.sock\"\n\
+                 while [ ! -e '{answered}' ]; do sleep 0.02; done\necho '0 4096' > '{set}'\n",
+                runs = runs.display(),
+                front = front.display(),
+                answered = answered.display(),
+                set = set.sidecar().display(),
+            ),
+        );
+        for _ in 0..2 {
+            let record =
+                record_base_write_set(&fake, &store, "starts-base", "run1", &DEFAULT_GUEST_KEY);
+            tokio::time::timeout(HANG_GUARD, record).await.unwrap();
+        }
+        assert!(set.recorded().is_some());
+        let runs = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(runs.lines().count(), 1, "recorded once: {runs}");
+        assert!(runs.starts_with(&format!("{} snapshot run", store.display())));
+        assert!(runs.contains("--record-write-set") && runs.contains("--publish none"));
+        // Every store's, before the board takes a start.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..];
+        assert!(
+            body.find("record_base_write_set(").unwrap() < body.find("start_store_pools(").unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn ensure_base_snapshot_masks_unused_units_and_drains_large_stderr() {
         use std::os::unix::fs::PermissionsExt;
@@ -5961,6 +6210,7 @@ exec sleep 30
         let vsock_record = dir.path().join("vsock-dir.txt");
         let boot_args_record = dir.path().join("boot-args.txt");
         let mem_record = dir.path().join("mem.txt");
+        let dns_record = dir.path().join("dns.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -5980,6 +6230,9 @@ if [ "$sub" = "podman" ]; then
       shift 2
     elif [ "$1" = "--mem" ]; then
       printf '%s' "$2" > "{mem_record}"
+      shift 2
+    elif [ "$1" = "--dns" ]; then
+      printf '%s' "$2" > "{dns_record}"
       shift 2
     else
       shift
@@ -6008,6 +6261,7 @@ exit 1
 "#,
             boot_args_record = boot_args_record.display(),
             mem_record = mem_record.display(),
+            dns_record = dns_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -6057,6 +6311,9 @@ exit 1
             .parse()
             .unwrap();
         assert!(mem >= 256, "the base VM boots with {mem} MiB");
+        // Its own name server, so that no start waits for one of the host's that is silent.
+        let dns = std::fs::read_to_string(&dns_record).unwrap_or_default();
+        assert_eq!(dns, "127.0.0.1", "the base VM's --dns");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
@@ -6553,7 +6810,7 @@ exit 1
         let mut s = ShowSessionState::new();
         let dark = vec![0u8; BOARD_TILES * 4];
         let order = wave_order();
-        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        s.refresh(0, 2, FULL_BOARD_SCENE, &dark, 50);
         let (first, flying) = s.pop_wave().unwrap();
         assert_eq!(first.tile, order[0]);
         let mut rest = Vec::new();
@@ -6563,7 +6820,7 @@ exit 1
         }
         assert_eq!(rest, order[1..]);
         // The next frame is queued before this one runs out, and starts with the busy flap.
-        s.refresh(2, FULL_BOARD_SCENE, &dark, 50);
+        s.refresh(0, 2, FULL_BOARD_SCENE, &dark, 50);
         assert_eq!(s.pending.len(), BOARD_TILES);
         let (next, _guard) = s.pop_wave().unwrap();
         assert_eq!(next.tile, order[1], "the busy flap is passed over");
@@ -6576,19 +6833,165 @@ exit 1
     fn the_other_scenes_still_step_at_most_every_200_ms() {
         let mut s = ShowSessionState::new();
         let dark = vec![0u8; BOARD_TILES * 4];
-        s.refresh(2, 1, &dark, 50);
+        s.refresh(0, 2, 1, &dark, 50);
         s.pending.clear();
-        s.refresh(2, 1, &dark, 50);
+        s.refresh(0, 2, 1, &dark, 50);
         assert!(s.pending.is_empty(), "stepped inside the floor");
-        s.last_advance = Instant::now() - Duration::from_millis(200);
+        s.last_advance = Instant::now() - SCENE_STEP;
         let shown = render_scene_frame(1, 0);
-        s.refresh(2, 1, &shown, 50);
+        s.refresh(0, 2, 1, &shown, 50);
         let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
             .iter()
             .map(|d| d.tile)
             .collect();
         assert!(!want.is_empty() && want.len() < BOARD_TILES);
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
+    }
+
+    /// The shared GPU host starts 150 VMs a second, half of what every step of New Year takes. 10
+    /// has 180 flaps and 9 changes 156 of them; from 8 on, each number is whole within its second,
+    /// also with music on, when a VM holds its flap and its slot for the beat and the slots allow
+    /// 256 starts a second at most. The greeting stands from two seconds after midnight to the
+    /// loop's last second, which takes it down.
+    #[test]
+    fn a_host_too_slow_for_every_step_still_shows_the_numbers() {
+        let of_rank = |frame: &[u8], rank: u8| -> Vec<u8> {
+            let shown = |c: &[u8]| (new_year_rank(c[0], c[3]) == rank) as u8 * c[3];
+            frame.chunks(4).map(shown).collect()
+        };
+        for (rate, armed) in [(150, false), (150, true), (1300, true)] {
+            let mut s = ShowSessionState::new();
+            let mut board = vec![0u8; BOARD_TILES * 4];
+            let (t0, start) = (Instant::now(), (32_000 * 55_000_000u64 + 7_300) * 1000);
+            let (mut accum, mut flying, mut whole) = (0, Vec::new(), 0);
+            for ms in (0..100_000u64).step_by(50) {
+                let now_us = start + ms * 1000;
+                flying.retain(|(lands, t, _): &(u64, TileTarget, InFlight)| {
+                    if *lands <= now_us {
+                        let o = usize::from(t.tile) * 4;
+                        board[o..o + 4].copy_from_slice(&[t.r, t.g, t.b, t.glyph]);
+                    }
+                    *lands > now_us
+                });
+                let at = now_us / 1000 % 32_000;
+                let rank = match at {
+                    2_000..10_000 => 0,
+                    12_000..31_000 => 1,
+                    _ => 2,
+                };
+                if ms > 10_000 && rank < 2 && at % 1000 == 950 {
+                    let want = render_scene_frame(NEW_YEAR_SCENE, (at / 1000) as u32 * 5 + 4);
+                    let same = of_rank(&board, rank) == of_rank(&want, rank);
+                    assert!(same, "{rate}/s, music {armed}, {at} ms of the song");
+                    whole += 1;
+                }
+                let count = tick_dispatch_count(rate, &mut accum) as usize;
+                let (now, clock) = (
+                    t0 + Duration::from_millis(ms),
+                    scene_clock_ms(now_us, armed),
+                );
+                s.refresh_at(now, clock, 2, NEW_YEAR_SCENE, &board, count);
+                for _ in 0..count.min(MAX_DEFAULT_SLOTS - flying.len()) {
+                    let Some((target, guard)) = s.pop_wave() else {
+                        break;
+                    };
+                    let ready = now_us + 45_000;
+                    let beat = next_beat_target_us(ready, BEAT_PERIOD_US);
+                    flying.push((if armed { beat } else { ready }, target, guard));
+                }
+            }
+            assert!(whole >= 67, "{whole}");
+        }
+    }
+
+    /// With music on, the rows of a number come in three steps and all wait for one beat: the
+    /// second the song ticks on. A VM is ready some 45 ms after its step.
+    #[test]
+    fn with_music_on_a_number_lands_on_its_tick() {
+        let second = 32_000_000 * 55_000_000u64 + 3_000_000;
+        for step in 0..3u64 {
+            let drawn = second - BEAT_PERIOD_US + step * 200_000;
+            let clock = scene_clock_ms(drawn, true);
+            assert_eq!(clock % 32_000 / 200, 15 + step, "7 is steps 15 to 19");
+            assert_eq!(next_beat_target_us(drawn + 45_000, BEAT_PERIOD_US), second);
+        }
+        assert_eq!(scene_clock_ms(second, false) % 32_000, 3_000);
+    }
+
+    /// The song's place in its loop is the clock's (`computeMusicOffsetSec`), and so is the
+    /// countdown's: the number k from the start of second 10 - k of every 32 s, whenever the scene
+    /// was chosen and however long the host stood still.
+    #[test]
+    fn new_years_numbers_turn_on_the_clocks_seconds() {
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        for chosen_ms in [7_300u64, 31_990, 12_040] {
+            let mut s = ShowSessionState::new();
+            for ms in (0..90_000)
+                .step_by(50)
+                .filter(|ms| !(40_000..43_000).contains(ms))
+            {
+                let clock = 32_000 * 55_000_000 + chosen_ms + ms;
+                s.pending.clear();
+                s.refresh_at(
+                    t0 + Duration::from_millis(ms),
+                    clock,
+                    2,
+                    NEW_YEAR_SCENE,
+                    &dark,
+                    50,
+                );
+                let exact = (clock % 32_000) as f64 / 200.0;
+                let off = (f64::from(s.show_step) - exact + 80.0).rem_euclid(160.0) - 80.0;
+                assert!(
+                    (-1.0..=0.2).contains(&off),
+                    "{clock}: step {} at {exact}",
+                    s.show_step
+                );
+            }
+        }
+    }
+
+    /// Ticks come every 50 ms, some a little early. No step is lost or gained.
+    #[test]
+    fn a_scene_steps_every_200_ms_though_ticks_come_a_little_early_or_late() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        s.refresh_at(t0, 0, 2, 3, &dark, 50);
+        let mut stepped = Vec::new();
+        for tick in 1..=200u64 {
+            s.pending.clear();
+            let before = s.show_step;
+            let early = [0, 900, 0, 400][(tick % 4) as usize] + tick % 7 * 100;
+            let now = t0 + Duration::from_micros(tick * 50_000 - early);
+            s.refresh_at(now, 0, 2, 3, &dark, 50);
+            if s.show_step != before {
+                stepped.push(tick);
+            }
+        }
+        assert_eq!(stepped, (1..=50).map(|n| n * 4).collect::<Vec<u64>>());
+    }
+
+    /// A host that needed longer for a step goes on from there. It does not hurry to catch up.
+    #[test]
+    fn a_scene_that_fell_behind_does_not_catch_up() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        s.refresh_at(t0, 0, 2, 3, &dark, 50);
+        assert!(s.pending.len() >= 50);
+        s.refresh_at(at(1000), 0, 2, 3, &dark, 50);
+        assert_eq!(s.show_step, 0, "stepped with flaps still waiting");
+        let steps: Vec<u32> = [1050, 1100, 1200, 1250, 1450]
+            .map(|ms| {
+                s.pending.clear();
+                s.refresh_at(at(ms), 0, 2, 3, &dark, 50);
+                s.show_step
+            })
+            .to_vec();
+        assert_eq!(steps, [1, 1, 1, 2, 3]);
     }
 
     #[tokio::test]
@@ -6918,7 +7321,7 @@ exit 1
         // 100 ticks of the 53 starts of 1,050/s, with 10,000 dabs before each.
         let (mut dabbed, mut waved) = (0, 0);
         for _ in 0..100 {
-            show.refresh(1, FULL_BOARD_SCENE, &board, 53);
+            show.refresh(0, 1, FULL_BOARD_SCENE, &board, 53);
             show.dab(dabs(10_000));
             assert!(
                 show.queued() <= SHOW_PENDING_CAP + BOARD_TILES,

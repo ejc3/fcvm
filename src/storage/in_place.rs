@@ -28,7 +28,10 @@
 //! - a page the VM never wrote, or that was given back with `MADV_DONTNEED`, is read from the file
 //!   again by a private mapping. The file's bytes are its content, and it is not written;
 //! - a page that is swapped out is the VM's own like one in memory;
-//! - a page the VM filled with zeros is written as zeros. The file may have other bytes there.
+//! - a page the VM filled with zeros is written as zeros. The file may have other bytes there;
+//! - memory that the VM's snapshot had no bytes for is a hole in the file, and Firecracker maps
+//!   whole 2 MiB blocks of it as fresh memory. What the VM has there is its own. A page of it that
+//!   is all zeros is not written, so the file keeps its hole.
 //!
 //! [`InPlace::prepare`] says no while the VM still runs, and the caller then writes a whole new
 //! file: a VM with a balloon or on huge pages, one whose memory comes from a memory server, one
@@ -45,6 +48,7 @@ use anyhow::{ensure, Context, Result};
 use super::consume::CONSUMED_FILE;
 use super::disk::LINKED_MEMORY_PREFIX;
 use super::guest_memory::{GuestMemory, VmmMemory};
+use super::memory_runs::PAGE;
 use super::overlay::{on_threads, Bytes};
 use super::snapshot::SNAPSHOT_MEMORY_FILE;
 use super::write_set::{private_mappings, Mapping};
@@ -62,6 +66,8 @@ pub struct InPlace {
     path: PathBuf,
     /// Where Firecracker has the file mapped.
     mappings: Vec<Mapping>,
+    /// The parts of the file that it does not map, which are holes.
+    free: Vec<(u64, u64)>,
     vmm: VmmMemory,
 }
 
@@ -97,8 +103,9 @@ impl InPlace {
         let maps = std::fs::read_to_string(format!("/proc/{vmm}/maps"))
             .context("reading what the VM's Firecracker maps")?;
         let mappings = private_mappings(&maps, &path, meta.ino());
+        let free = unmapped(&mappings, memory_bytes);
         ensure!(
-            mappings.iter().map(|it| it.len).sum::<u64>() == memory_bytes,
+            !mappings.is_empty() && free.iter().all(|part| is_hole(&file, *part)),
             "the VM's Firecracker does not map all of {}",
             path.display()
         );
@@ -107,6 +114,7 @@ impl InPlace {
             file,
             path,
             mappings,
+            free,
             vmm: VmmMemory::open(vmm)?,
         })
     }
@@ -133,7 +141,7 @@ impl InPlace {
         let started = Instant::now();
         let memory = GuestMemory::open(self.vmm, map)?;
         let own: Vec<(u64, u64)> = memory
-            .own_pages(&self.mappings)
+            .own_pages(&self.mappings, &self.free)
             .context("reading which pages the VM wrote")?;
         let lookup_us = started.elapsed().as_micros() as u64;
         std::fs::remove_file(map).context("removing the map of the VM's memory")?;
@@ -180,9 +188,28 @@ impl InPlace {
                     memory
                         .read_at(bytes, *at)
                         .with_context(|| format!("reading the VM's memory at {at}"))?;
-                    self.file
-                        .write_all_at(bytes, *at)
-                        .with_context(|| format!("writing the VM's memory at {at}"))?;
+                    let write = |bytes: &[u8], at: u64| {
+                        self.file
+                            .write_all_at(bytes, at)
+                            .with_context(|| format!("writing the VM's memory at {at}"))
+                    };
+                    let is_free = |at: u64, len: u64| {
+                        let meets =
+                            |(from, free): &(u64, u64)| at < from + free && *from < at + len;
+                        self.free.iter().any(meets)
+                    };
+                    if !is_free(*at, *len) {
+                        write(bytes, *at)?;
+                        continue;
+                    }
+                    // A run can go on past a hole, to where the file has bytes: zeros are left
+                    // out only in the hole.
+                    for (page, bytes) in bytes.chunks(PAGE as usize).enumerate() {
+                        let at = at + page as u64 * PAGE;
+                        if bytes.iter().any(|byte| *byte != 0) || !is_free(at, PAGE) {
+                            write(bytes, at)?;
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -204,6 +231,33 @@ impl InPlace {
             },
             recorded,
         ))
+    }
+}
+
+/// The parts of a file of `len` bytes that `mappings` leave out, as offsets and lengths.
+fn unmapped(mappings: &[Mapping], len: u64) -> Vec<(u64, u64)> {
+    let mut mapped: Vec<(u64, u64)> = mappings.iter().map(|it| (it.offset, it.len)).collect();
+    mapped.sort_unstable();
+    mapped.push((len, 0));
+    let mut free = Vec::new();
+    let mut end = 0;
+    for (offset, len) in mapped {
+        if offset > end {
+            free.push((end, offset - end));
+        }
+        end = end.max(offset + len);
+    }
+    free
+}
+
+/// Whether `file` has no data in the `len` bytes at `from`.
+fn is_hole(file: &File, (from, len): (u64, u64)) -> bool {
+    use nix::unistd::{lseek, Whence};
+    match lseek(file, from as i64, Whence::SeekData) {
+        Ok(data) => data as u64 >= from + len,
+        // No data from there to the end.
+        Err(nix::errno::Errno::ENXIO) => true,
+        Err(_) => false,
     }
 }
 
@@ -277,7 +331,6 @@ pub fn is_lost_at_a_reboot(dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::storage::consume::ensure_not_consumed;
-    use crate::storage::memory_runs::PAGE;
     use memmap2::{MmapMut, MmapOptions, UncheckedAdvice};
 
     const P: usize = PAGE as usize;
@@ -362,7 +415,7 @@ mod tests {
                 &[
                     "File::create_new(&mark)",
                     "take_the_file(&self.parent",
-                    ".write_all_at(bytes, *at)",
+                    ".write_all_at(bytes, at)",
                     "self.file.sync_data()",
                     "flushing the memory file's new name",
                 ][..],
@@ -417,6 +470,78 @@ mod tests {
         crate::storage::disk::remove_linked_memory_file(&vm.parent).unwrap();
         assert!(link.exists());
         assert!(!vm.staging.join("memory.map").exists());
+    }
+
+    /// Firecracker maps 2 MiB blocks that are holes in the file as fresh memory. What the VM wrote
+    /// there is saved, and the rest stays a hole.
+    #[test]
+    fn fresh_memory_over_a_hole_is_saved_too() {
+        let mut vm = fixture();
+        // The first 2 MiB are free.
+        let file = File::options().write(true).open(&vm.target).unwrap();
+        let block = 512 * P;
+        let punch = |at: usize, len: usize| {
+            use nix::fcntl::{fallocate, FallocateFlags as F};
+            let how = F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE;
+            fallocate(&file, how, at as i64, len as i64).unwrap();
+        };
+        punch(0, block);
+        // SAFETY: the range is the first half of the test's own mapping, which nothing borrows.
+        let fresh = unsafe {
+            libc::mmap(
+                vm.memory.as_mut_ptr().cast(),
+                block,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(fresh, libc::MAP_FAILED);
+        // A huge page would be the VM's own from its start: the runs are to start where the test
+        // writes, so that one crosses the end of the hole within a piece.
+        // SAFETY: the range is the mapping that was just made.
+        assert_eq!(
+            unsafe { libc::madvise(fresh, block, libc::MADV_NOHUGEPAGE) },
+            0
+        );
+        vm.memory[9 * P + 1] = 44;
+        // Written with zeros: the VM's own, and nothing that the file needs.
+        vm.memory[20 * P..30 * P].fill(0);
+        // The same in one run with pages after the hole, where the file has bytes.
+        vm.memory[500 * P..520 * P].fill(0);
+        vm.memory[700 * P] = 45;
+        // Not read from the VM's memory: a page that is only read there is its own from then on.
+        let mut had: Vec<u8> = (0..PAGES).flat_map(|page| [byte(page); P]).collect();
+        had[..520 * P].fill(0);
+        had[9 * P + 1] = 44;
+        had[700 * P] = 45;
+        vm.write(vm.prepare().unwrap()).unwrap();
+        let link = vm.staging.join("memory.bin");
+        assert!(std::fs::read(&link).unwrap() == had, "the memory changed");
+        let saved = File::open(&link).unwrap();
+        assert!(is_hole(&saved, (0, 9 * PAGE)) && is_hole(&saved, (10 * PAGE, 500 * PAGE)));
+        assert!(!is_hole(&saved, (9 * PAGE, PAGE)));
+    }
+
+    /// Memory that is not the file's is refused where the file has bytes for it.
+    #[test]
+    fn fresh_memory_over_data_is_refused() {
+        let mut vm = fixture();
+        // SAFETY: as above.
+        let fresh = unsafe {
+            libc::mmap(
+                vm.memory.as_mut_ptr().cast(),
+                512 * P,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(fresh, libc::MAP_FAILED);
+        let error = format!("{:#}", vm.prepare().unwrap_err());
+        assert!(error.contains("does not map all of"), "{error}");
     }
 
     /// A save that fails before the file has its new path leaves a parent that can be restored:

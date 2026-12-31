@@ -53,7 +53,12 @@ pub struct Frame {
 }
 
 pub const FCVF_HEADER: usize = 22;
-/// A bit of the flags byte that an aggregator sets on a picture with a tile drawn black.
+/// A tile's frame this far before or after a picture's time (5 frames) still belongs to it:
+/// the camera moves slowly at a stop. An older or later one is another picture.
+pub const SAME_PICTURE_SECS: f64 = 5.0 / 30.0;
+/// A bit of the flags byte that an aggregator sets on a picture that is not the layout's
+/// current one: a tile drawn black or from a frame more than [`SAME_PICTURE_SECS`] old, or a
+/// composite that goes on past a newer layout's frame.
 pub const FLAG_HOLED: u8 = 0x02;
 
 impl Frame {

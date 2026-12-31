@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { cookies, headers } from "next/headers";
 import { NO_FLEET, pagesText } from "../core/index.ts";
+import { sceneNamed } from "../core/starts-scenes.ts";
 import { explainedFrom, explainerModeOf, explainerOpensItself } from "../core/explainer.ts";
 import { pageDirectLiveUrl, pageDirectStartsUrl, pageLiveUrl, pageStartsUrl, startsProxy } from "../core/live-proxy.ts";
 import { Phones } from "./_wall/Phones.tsx";
@@ -28,8 +29,8 @@ export async function generateMetadata({ searchParams }: { searchParams: Promise
 }
 
 export default async function Page({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
-  const { mode } = await searchParams;
-  const view = await modeView(mode);
+  const { mode, scene } = await searchParams;
+  const view = await modeView(mode, scene);
   if (view === null) return <p style={{ padding: 24 }}>{NO_FLEET}</p>;
   // A mode's explainer card is in the HTML only for a visitor who has not dismissed it, so it
   // never appears after the page has drawn and never flashes for one who has (core/explainer.ts).
@@ -44,7 +45,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<Rec
 }
 
 /** The view `?mode=` asks for, or null when no fleet serves it. */
-async function modeView(mode: string | string[] | undefined) {
+async function modeView(mode: string | string[] | undefined, scene: string | string[] | undefined) {
   const h = await headers();
   const host = h.get("host");
   const proto = h.get("x-forwarded-proto");
@@ -62,6 +63,7 @@ async function modeView(mode: string | string[] | undefined) {
         startsUrl={startsUrl !== "" ? startsUrl : null}
         startsDirectUrl={startsDirectUrl}
         showStarts
+        openScene={sceneNamed(scene)}
       />
     );
   }

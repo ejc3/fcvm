@@ -9,13 +9,15 @@
 //!
 //! So the server writes the reason into the clone's runtime directory before it sends the
 //! signal, and the clone reads that file after it has reaped its VMM. The write comes first,
-//! so a clone that reaps a VMM the server killed always finds it.
+//! so a clone that reaps a VMM the server killed always finds it. A VMM can also exit by
+//! itself on a page the server could not fill ([`reason_after_exit`]).
 //!
 //! The server knows the VMM only by the pidfd its connection handed over. The VMM's parent
-//! is the clone's fcvm process, whose state names the clone's runtime directory: the server
-//! reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory), checks the pidfd
-//! still pins a live VMM after that read so the PID was not reused under it, and picks the
-//! state whose `(pid, pid_start_time)` is that parent.
+//! is the clone's fcvm process, whose state names the clone's runtime directory: when the VMM
+//! connects, the server reads the parent from `/proc/<vmm>/stat` (never from the VMM's memory),
+//! picks the state whose `(pid, pid_start_time)` is that parent ([`clone_of_vmm`]), and checks
+//! that the pidfd still pins a live VMM after those reads, so neither a reused PID nor another
+//! VM of that process was found. A record goes to that clone or nowhere.
 
 use std::path::{Path, PathBuf};
 
@@ -80,6 +82,33 @@ pub(crate) async fn states_of_parent(
     Ok((listed, true))
 }
 
+/// The clone a VMM belongs to: where the reason for its end is written.
+#[derive(Debug)]
+pub(crate) struct BoundClone {
+    pub(crate) vm_id: String,
+    pub(crate) runtime_dir: PathBuf,
+}
+
+/// The clone whose VMM is `vmm`, from its fcvm process's saved state. The caller checks that
+/// the VMM still runs afterwards.
+pub(crate) async fn clone_of_vmm(vmm: u32, state_dir: PathBuf) -> Result<BoundClone> {
+    let parent = parent_pid(vmm).with_context(|| format!("reading the parent of VMM PID {vmm}"))?;
+    let parent_start = crate::utils::process_start_time(parent)
+        .with_context(|| format!("reading the start time of fcvm PID {parent}"))?;
+    // Through the PID index: the clone's own state, not every VM's.
+    let manager = crate::state::StateManager::new(state_dir);
+    let (states, _) = states_of_parent(&manager, parent, parent_start).await?;
+    let vm_id = clone_of_parent(&states, parent, parent_start)
+        .with_context(|| format!("no single VM state names fcvm PID {parent} as its process"))?;
+    // The clone's runtime directory as its state recorded it.
+    let runtime_dir = states
+        .iter()
+        .find(|state| state.vm_id == vm_id)
+        .map(crate::state::VmState::vm_runtime_dir)
+        .with_context(|| format!("no VM state for {vm_id}"))?;
+    Ok(BoundClone { vm_id, runtime_dir })
+}
+
 /// Write `reason` to `dir`'s failure file, atomically.
 pub(crate) fn write_failure(dir: &Path, reason: &str) -> Result<PathBuf> {
     let path = dir.join(FAILURE_FILE);
@@ -95,9 +124,113 @@ pub fn read_failure(dir: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join(FAILURE_FILE)).ok()
 }
 
+/// Firecracker's exit status after a SIGBUS (`FcExitCode::SIGBUS`): the host had no page for
+/// an address its guest or it touched.
+const FIRECRACKER_SIGBUS: i32 = 149;
+
+/// How long [`reason_after_exit`] waits: the server's bound on one record (2 s) and the time to
+/// get to it.
+const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`read_failure`] for a clone whose VMM has exited with `status`.
+///
+/// A memory server that finds the huge page pool empty leaves a marker on the page
+/// (`ReplayGate::is_there`), and a vCPU that touches it ends the VMM before the server has
+/// recorded why. So after a VMM that ended on SIGBUS the reason may still be on its way, and
+/// this waits for it when the clone has a memory server (`served`).
+pub(crate) async fn reason_after_exit(
+    dir: &Path,
+    status: &Result<std::process::ExitStatus>,
+    served: bool,
+) -> Option<String> {
+    let on_its_way =
+        served && matches!(status, Ok(status) if status.code() == Some(FIRECRACKER_SIGBUS));
+    let deadline = tokio::time::Instant::now() + REASON_WAIT;
+    loop {
+        let reason = read_failure(dir);
+        if reason.is_some() || !on_its_way || tokio::time::Instant::now() >= deadline {
+            return reason;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// In the chain of an error that the VMM's exit caused: how it exited.
+#[derive(Debug)]
+pub(crate) struct VmmExited(pub(crate) std::process::ExitStatus);
+
+impl std::fmt::Display for VmmExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the VMM exited ({})", self.0)
+    }
+}
+
+impl std::error::Error for VmmExited {}
+
+/// [`reason_after_exit`] for a start that ended with `error`, which holds a [`VmmExited`] when
+/// it was the VMM's exit that ended it.
+pub(crate) async fn reason_for_error(
+    dir: &Path,
+    error: &anyhow::Error,
+    served: bool,
+) -> Option<String> {
+    match error.downcast_ref::<VmmExited>() {
+        Some(VmmExited(status)) => reason_after_exit(dir, &Ok(*status), served).await,
+        None => read_failure(dir),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3137: the reason of a VMM that a marker ended is written after its exit.
+    #[tokio::test(start_paused = true)]
+    async fn the_reason_of_a_vmm_that_ended_on_sigbus_is_waited_for() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        let dir = tempfile::tempdir().unwrap();
+        let started = tokio::time::Instant::now();
+        // Neither an orderly exit nor a clone without a memory server waits.
+        for (code, served) in [(0, true), (1, true), (FIRECRACKER_SIGBUS, false)] {
+            assert_eq!(
+                reason_after_exit(dir.path(), &exited(code), served).await,
+                None
+            );
+        }
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let sigbus = exited(FIRECRACKER_SIGBUS);
+        let (reason, ()) = tokio::join!(reason_after_exit(dir.path(), &sigbus, true), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            write_failure(dir.path(), "the pool is used up").unwrap();
+        });
+        assert_eq!(reason.as_deref(), Some("the pool is used up"));
+
+        // A SIGBUS with another cause: no reason comes, and the wait ends.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(reason_after_exit(empty.path(), &sigbus, true).await, None);
+    }
+
+    /// #3224: a start that a marker ended names the server's reason, also when the reason is
+    /// written after the exit was seen. An error that is not the VMM's exit does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn the_reason_of_a_vmm_that_ended_during_its_start_is_waited_for() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigbus = VmmExited(std::process::ExitStatus::from_raw(FIRECRACKER_SIGBUS << 8));
+        let dir = tempfile::tempdir().unwrap();
+        let started = tokio::time::Instant::now();
+        let other = anyhow::anyhow!("no such command");
+        assert_eq!(reason_for_error(dir.path(), &other, true).await, None);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let error = anyhow::Error::new(sigbus).context("VM exited before the ACK");
+        let (reason, ()) = tokio::join!(reason_for_error(dir.path(), &error, true), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            write_failure(dir.path(), "the pool is used up").unwrap();
+        });
+        assert_eq!(reason.as_deref(), Some("the pool is used up"));
+    }
 
     #[test]
     fn the_parent_pid_is_read_from_stat() {

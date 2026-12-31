@@ -4697,7 +4697,8 @@ doubling to 2 s, for ever: it starts before the sandbox restores.
   pressed is released, and the link reconnects when a release fails; the connection ended; or they
   were not sent within 5 s; keys not yet sent are then dropped, never sent later, and a new
   step is refused while an earlier one is still being sent), `504` when a step that waits for
-  the screen to change saw no change. Nothing a
+  the Run dialog or for the screen to change did not see it, or when Windows is signing out at the
+  end of `close_all`. Nothing a
   caller sends reaches Windows: the name selects a sequence written in the source
   (`kActions`, `fleet/windows/bridge/logic.cpp`), other fields are ignored, and no free keys,
   text or clicks exist. An action never holds up frames.
@@ -4770,14 +4771,16 @@ it is sent in, and at once to a new stream.
 | name | keys sent |
 |---|---|
 | `start_menu` | Win |
-| `notepad` | Win+R, 800 ms, `notepad`, Enter, then waits up to 5 s for the screen to change, 500 ms, then types `fcvm Windows sandbox` |
+| `notepad` | Win+R, waits up to 5 s for the Run dialog, `notepad`, Enter, then waits up to 5 s for the screen to change, 500 ms, then types `fcvm Windows sandbox` |
 | `explorer` | Win+E |
 | `task_manager` | Ctrl+Shift+Esc |
-| `about` | Win+R, 800 ms, `winver`, Enter |
-| `terminal` | Win+R, 800 ms, `powershell -NoExit -Command Get-ComputerInfo -Property OsName,OsVersion,CsProcessors,CsTotalPhysicalMemory`, Enter |
-| `close_all` | rounds of Esc, Alt+F4 and N (300, 700 and 400 ms apart), looking for the desktop reference (or the settled desktop) before every key and stopping there, at most 5 rounds; the reply carries `presses` |
+| `about` | Win+R, the same wait, `winver`, Enter |
+| `terminal` | Win+R, the same wait, `powershell -noe gin osname,osv*,cspro*,csto*`, Enter (`Get-ComputerInfo` for OsName, OsVersion, CsProcessors and CsTotalPhysicalMemory) |
+| `close_all` | rounds of Esc, Alt+Space, C, N and Alt+Tab (40, 150, 300, 250 and 200 ms apart), looking for the desktop reference (or the settled desktop) before every key and stopping there, at most 12 rounds; on Windows' sign-out screen a round is Esc alone, which cancels it; never Alt+F4, which signs the user out when the focus is on the desktop; the reply carries `presses` |
 
-Text is typed as US-layout scancodes. Every key pressed is released within its step.
+Text is typed as US-layout scancodes. Every key pressed is released within its step. An action
+sends at most 100 key events between two waits for the screen: Windows keeps the last 100 unread
+events of a session and drops the older ones without telling the sender.
 
 ### Process
 

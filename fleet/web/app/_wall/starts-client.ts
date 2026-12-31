@@ -338,15 +338,20 @@ export class StartsClient {
     this.releaseSockets();
   }
 
+  /** Stop holding the board for an answer: the socket that was asked is gone. */
+  private dropHold(): void {
+    if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
+    this.state.holdIdentity = null;
+  }
+
   /** Close every socket and timer; the board and the counts stay. */
   private releaseSockets(): void {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.cancelAttempt();
     this.dropConnecting();
-    if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
-    this.adoptTimer = null;
-    this.state.holdIdentity = null;
+    this.dropHold();
     if (this.serving) {
       this.close(this.serving);
       this.serving = null;
@@ -405,6 +410,25 @@ export class StartsClient {
     this.sendJson({ type: "scene", scene_id: sceneId });
   }
 
+  /** The page's link names a scene: it counts as this viewer's press, sent when a host's first keyframe is in. */
+  openOn(sceneId: number): void {
+    const pick = { mode: "show" as const, sceneId };
+    Object.assign(this.own, pick);
+    this.pressed = pick;
+    this.state.asked = pick;
+    this.emitHud();
+  }
+
+  /** What was pressed shows on its button until the host answers, or this long. */
+  private awaitAnswer(): void {
+    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
+    this.askedTimer = setTimeout(() => {
+      this.askedTimer = null;
+      this.state.asked = null;
+      this.emitHud();
+    }, ASKED_DEADLINE_MS);
+  }
+
   /** This viewer pressed a mode or a scene: its button shows it now, the board when the host answers. */
   choose(pick: { mode?: StartsSubMode; sceneId?: number }): void {
     Object.assign(this.own, pick);
@@ -412,12 +436,7 @@ export class StartsClient {
     const mode = pick.mode ?? now.mode;
     const sceneId = pick.sceneId ?? now.sceneId;
     if (mode === now.mode && sceneId === now.sceneId) return;
-    if (this.askedTimer !== null) clearTimeout(this.askedTimer);
-    this.askedTimer = setTimeout(() => {
-      this.askedTimer = null;
-      this.state.asked = null;
-      this.emitHud();
-    }, ASKED_DEADLINE_MS);
+    this.awaitAnswer();
     this.pressed = { ...(this.state.asked === null ? {} : this.pressed), ...pick };
     this.state.asked = { mode, sceneId };
     // A board held for the host's answer waits for this one now.
@@ -674,6 +693,7 @@ export class StartsClient {
         }
         if (conn.pendingReturn && frame.kind === "keyframe") {
           conn.pendingReturn = false;
+          this.dropHold();
           this.askForBeat();
           // Only the host knows that nobody else was watching and it put the board back. Any
           // other board is one somebody chose, the default included, and the page takes it.
@@ -849,6 +869,8 @@ export class StartsClient {
     if (this.state.asked === null) return;
     const { mode = first.mode, sceneId = first.sceneId } = this.pressed;
     this.state.asked = { mode, sceneId };
+    // A link's scene has waited for this host without a deadline: its machine may have been starting.
+    if (this.askedTimer === null) this.awaitAnswer();
     if (mode !== first.mode) this.sendJson({ type: "mode", mode });
     if (sceneId !== first.sceneId) this.sendJson({ type: "scene", scene_id: sceneId });
   }
@@ -893,7 +915,6 @@ export class StartsClient {
     }
     if (first.mode !== prev.mode || first.sceneId !== sceneId) {
       this.state.holdIdentity = { mode: prev.mode, sceneId };
-      if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
       this.adoptTimer = setTimeout(() => {
         this.adoptTimer = null;
         this.state.holdIdentity = null;
@@ -906,6 +927,7 @@ export class StartsClient {
   private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
     const old = this.serving;
     const prev = this.choices();
+    this.dropHold();
     this.attempt = null;
     this.switchRounds = 0;
     if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);

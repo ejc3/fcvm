@@ -130,12 +130,15 @@ export function Starts({
   startsUrl = null,
   startsDirectUrl = null,
   showStarts = true,
+  openScene = null,
 }: {
   coordUrl: string;
   directUrl: string | null;
   startsUrl?: string | null;
   startsDirectUrl?: string | null;
   showStarts?: boolean;
+  /** The scene the page's link names (`&scene=`), by its id. */
+  openScene?: number | null;
 }) {
   // When an explicit `startsUrl` is not supplied (production / staging fleet), connect to the
   // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
@@ -281,6 +284,10 @@ export function Starts({
   useEffect(() => {
     document.title = "Starts · Solari MicroVM Board · fcvm.dev";
   }, []);
+
+  useEffect(() => {
+    if (openScene !== null) client.openOn(openScene);
+  }, [client, openScene]);
 
   useEffect(() => {
     client.start();

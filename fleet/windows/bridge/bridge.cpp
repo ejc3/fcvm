@@ -103,6 +103,7 @@ void Bridge::on_frame(const uint8_t* bgrx, int w, int h, size_t stride, double m
     surf_seq_++;
     surf_ms_ = ms;
   }
+  scv_.notify_all();
   {
     std::lock_guard<std::mutex> l(hmu_);
     if (times_.first_frame < 0) times_.first_frame = ms;
@@ -362,10 +363,19 @@ void Bridge::encode_loop() {
 
 // ---- actions
 
-Thumb Bridge::current_thumb() {
-  std::lock_guard<std::mutex> l(smu_);
+Thumb Bridge::thumb_locked() {
   if (!surf_w_) return Thumb();
   return thumb_from_bgrx(surf_.data(), surf_w_, surf_h_, (size_t)surf_w_ * 4);
+}
+
+Thumb Bridge::current_thumb() {
+  std::lock_guard<std::mutex> l(smu_);
+  return thumb_locked();
+}
+
+bool Bridge::wait_surface(int ms, const std::function<bool()>& ok_locked) {
+  std::unique_lock<std::mutex> l(smu_);
+  return scv_.wait_for(l, std::chrono::milliseconds(ms), ok_locked);
 }
 
 int Bridge::post_action(const std::string& body, std::string* reply) {
@@ -402,15 +412,14 @@ int Bridge::play(const Action& a, std::string* reply) {
       case STEP_WAIT:
         std::this_thread::sleep_for(std::chrono::milliseconds(s.ms));
         break;
-      case STEP_WAIT_CHANGE: {
-        double until = mono_ms_now() + s.ms;
-        while (thumb_rmse(current_thumb(), before) <= CHANGE_RMSE) {
-          if (mono_ms_now() >= until)
-            return fail(504, "the screen did not change within " + std::to_string(s.ms) + " ms; the rest of the action was not sent");
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+      case STEP_WAIT_RUN:
+        if (!wait_surface(s.ms, [&] { return run_dialog_focused(surf_.data(), surf_w_, surf_h_, (size_t)surf_w_ * 4); }))
+          return fail(504, "the Run dialog did not open within " + std::to_string(s.ms) + " ms; the rest of the action was not sent");
         break;
-      }
+      case STEP_WAIT_CHANGE:
+        if (!wait_surface(s.ms, [&] { return thumb_rmse(thumb_locked(), before) > CHANGE_RMSE; }))
+          return fail(504, "the screen did not change within " + std::to_string(s.ms) + " ms; the rest of the action was not sent");
+        break;
       case STEP_CLOSE_UNTIL_DESKTOP: {
         Thumb ref;
         {
@@ -418,17 +427,27 @@ int Bridge::play(const Action& a, std::string* reply) {
           ref = detector_.has_reference() ? detector_.reference() : detector_.desktop_thumb();
         }
         presses = 0;
-        auto at_desktop = [&] { return !ref.empty() && thumb_rmse(current_thumb(), ref) <= DESKTOP_RMSE; };
-        for (int round = 0; round < s.ms && !at_desktop(); round++) {
-          for (int k = 0; k < CLOSE_ROUND_KEYS && !at_desktop(); k++) {
+        // both with smu_ held, by wait_surface
+        auto at_desktop = [&] { return !ref.empty() && thumb_rmse(thumb_locked(), ref) <= DESKTOP_RMSE; };
+        auto leaving = [&] { return signing_out(surf_.data(), surf_w_, surf_h_, (size_t)surf_w_ * 4); };
+        bool done = wait_surface(0, at_desktop);
+        for (int round = 0; round < s.ms && !done; round++) {
+          for (int k = 0; k < CLOSE_ROUND_KEYS && !done; k++) {
+            const bool cancel = wait_surface(0, leaving);
+            if (cancel && k > 0) break;  // the next round's Esc
             keys.clear();
             step_keys(kCloseRound[k], &keys);
             std::string e;
             if (!link_.send_keys(keys, &e)) return fail(503, e);
             presses++;
-            std::this_thread::sleep_for(std::chrono::milliseconds(kCloseRoundWaitMs[k]));
+            if (cancel) {
+              wait_surface(CANCEL_SIGN_OUT_MS, [&] { return !leaving(); });
+              break;
+            }
+            done = wait_surface(kCloseRoundWaitMs[k], at_desktop);
           }
         }
+        if (wait_surface(0, leaving)) return fail(504, "Windows is signing out and Esc did not cancel it");
         break;
       }
     }

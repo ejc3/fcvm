@@ -688,6 +688,8 @@ pub(super) fn build_firecracker_config(
         drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args,
+        // Decided from the Firecracker arguments (`on_pci`).
+        pci_transport: false,
         image_disk_identity,
         // Decided from the disk's file (`with_pmem_image_disk`).
         image_disk_pmem: false,

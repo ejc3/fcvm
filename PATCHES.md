@@ -8,7 +8,7 @@ Pinned versions, as of 2026-12-26: Linux 7.3.8, and Firecracker's main branch of
 - The kernel patches are files under [`kernel/`](kernel). [kernel/README.md](kernel/README.md) says
   which kernel applies which one, and how each is tested.
 - The Firecracker commits are on the branch
-  [`fcvm/copy-ahead-12ae9a5c`](https://github.com/ejc3/firecracker/commits/fcvm/copy-ahead-12ae9a5c)
+  [`fcvm/os-random-free-memory-ff51fc62`](https://github.com/ejc3/firecracker/commits/fcvm/os-random-free-memory-ff51fc62)
   of our fork. [rootfs-config.toml](rootfs-config.toml) pins the commit.
 
 ## Linux
@@ -163,11 +163,20 @@ Each of these was a difference between the VM that was saved and the VM that cam
 - **Memory can be written before the pause.** A snapshot paused the VM while its memory was written.
   Firecracker can now copy it while the VM runs, and write only what changed since in the pause
   ([`ff51fc62e`](https://github.com/ejc3/firecracker/commit/ff51fc62e)).
+- **A restored VM gets free memory in 2 MiB pages.** Its first write to each 4 KiB page of memory it
+  never used read the snapshot's file and copied the page. Firecracker now maps those parts as fresh
+  memory ([`ba300c045`](https://github.com/ejc3/firecracker/commit/ba300c045)). The snapshot's
+  maker names them once, because a search by each of 100 restores at a time took 183 ms
+  ([`a796542a5`](https://github.com/ejc3/firecracker/commit/a796542a5)).
 - **A snapshot in another build's format is refused** before any of it is read
   ([`17c582658`](https://github.com/ejc3/firecracker/commit/17c582658)).
 
 ### Many VMs at once
 
+- **A start asks the kernel for its random bytes.** Upstream takes them from aws-lc, which first
+  collects entropy from the CPU's timing in every new process. That was 40 ms of CPU time and 38 of
+  the 69 ms until a small restored VM answered
+  ([`d7aab0d80`](https://github.com/ejc3/firecracker/commit/d7aab0d80)).
 - **Exited VMs avoid a single-worker queue.** Since Linux 6.16, a process with threads gets its own futex
   table. If Firecracker exits soon after that table was replaced, the kernel tears the VM down on one
   worker thread, one VM at a time. At 200 starts a second on 96 CPUs, 13,242 exited VMs had not been

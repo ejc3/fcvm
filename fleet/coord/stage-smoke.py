@@ -201,7 +201,9 @@ class Socket:
                 chunk = self.s.recv(1)
             except TimeoutError:
                 raise TimeoutError("the WebSocket upgrade got no answer in time") from None
-            if not chunk or len(head) > 16384:
+            if not chunk:
+                raise WebSocketClosed("the connection closed before the WebSocket upgrade was answered")
+            if len(head) > 16384:
                 raise RuntimeError("invalid WebSocket upgrade")
             head += chunk
         lines = head.decode().split("\r\n")
@@ -1371,6 +1373,15 @@ def prove_audit(connection, probe, connect, fetch, admit, always=False, expiry=F
 STARTS_WARM_SECONDS = 30
 STARTS_WINDOW_SECONDS = 30
 STARTS_LEAST_PER_SECOND = 1000
+
+
+def starts_least(rate):
+    """The mean the probe requires of a Starts host that says it aims at `rate` a second (its entry's
+    `rate`): 95% of it, and never less than STARTS_LEAST_PER_SECOND."""
+    aimed = rate if isinstance(rate, int) and not isinstance(rate, bool) else 0
+    return max(STARTS_LEAST_PER_SECOND, aimed * 95 // 100)
+
+
 # The most a rate probe waits for its stream beyond the seconds it measures: a hang guard.
 STARTS_RATE_HANG_SECONDS = STARTS_WARM_SECONDS + STARTS_WINDOW_SECONDS + 120
 
@@ -1990,7 +2001,8 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
                 probe.detail.update(prove_pages_grants(connection, probe, lambda: Socket(socket_url, opener=open_tls),
                                                        content_fetcher(open_tls, host, port), admit))
             elif mode == "starts":
-                probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe) if rate
+                probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe,
+                                                  least=starts_least(tile.get("rate"))) if rate
                                 else prove_starts(connection, deadline, probe))
                 probe.detail.update(prove_audit(connection, probe, lambda: Socket(socket_url, opener=open_tls),
                                                 content_fetcher(open_tls, host, port), admit, always=rate, expiry=rate))
@@ -3178,6 +3190,19 @@ def unverified_probe(family, watch_seconds=20):
                       "power": power if power in ("asleep", "waking", "awake") else None}), flush=True)
 
 
+def refused_the_pages_request(probes):
+    """The wall probes whose tile answered the page's request with 400."""
+    return [p for p in probes if p.mode == "wall" and p.quality != "std" and p.seen == {"status": 400}]
+
+
+def plain_answer_decides(refused_mid, plain):
+    """A tile's 400 to the page's request counts against its image when the plain request, to the
+    same instance, does."""
+    for p in refused_mid:
+        same = (p.tile, p.hosts, p.instances) == (plain.tile, plain.hosts, plain.instances)
+        p.image_failure = p.image_failure or (same and plain.image_failure)
+
+
 def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_seconds=SETTLE_SECONDS,
                 watchers=None):
     """Every tile of every mode over `family`, as a viewer's browser reaches it; prints a line per
@@ -3226,7 +3251,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     # renderer keeps one stream a viewer, so these are opened after the rest, at once: each is another tile's renderer. It is the
     # plain request, the one whose 400 counts against an image, so every tile that refused the
     # page's request with 400 is asked too, and its answer decides for that tile.
-    refused_mid = [p for p in swept if p.mode == "wall" and p.seen == {"status": 400}]
+    refused_mid = refused_the_pages_request(swept)
     chosen = {p.tile for p in refused_mid} or {p.tile for p in swept if p.mode == "wall" and p.ok}
     if chosen:
         # The tiles' sockets were read outside /live: take what came meanwhile, and the tile as
@@ -3244,9 +3269,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         for plain, job in zip(probe_all(walls, std=True), walls):
             swept.append(plain)
             vm_of[plain] = job[2].get("vm")
-            for p in refused_mid:
-                same = (p.tile, p.hosts, p.instances) == (plain.tile, plain.hosts, plain.instances)
-                p.image_failure = p.image_failure or (same and plain.image_failure)
+            plain_answer_decides(refused_mid, plain)
     probes = swept + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
@@ -3288,6 +3311,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         again = [job for job in sweep_jobs(later, ("wall",), family, (granted.get("direct") or {}).get("value"), viewer_now, resolvers)[0]
                  if job[0] == "wall" and job[2].get("id") in running]
         step("viewer path")
+        plain_asked = set()
         # The plain request after the page's: a renderer keeps one stream a viewer.
         for std in (False, True):
             firsts = {p.tile: p for p in lost if (p.quality == "std") == std}
@@ -3296,10 +3320,20 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
                 print(json.dumps({**first.line(), "ok": None, "retried": True}), flush=True)
                 probes[probes.index(first)] = second
                 retried.append(second.tile)
+                if std:
+                    plain_asked.add(second.tile)
+        # As in the sweep: a replacement that refused the page's request is asked for the plain one,
+        # whose answer decides for it.
+        refused_mid = [p for p in refused_the_pages_request(probes) if p.tile in retried]
+        plain_jobs = [job for job in again if job[2].get("id") in {p.tile for p in refused_mid} - plain_asked]
         # With every wall tile lost in the sweep, none was asked for the plain request.
-        if not any(p.mode == "wall" and p.quality == "std" for p in probes):
+        if not plain_jobs and not any(p.mode == "wall" and p.quality == "std" for p in probes):
             served = {p.tile for p in probes if p.mode == "wall" and p.ok}
-            probes += probe_all([job for job in again if job[2].get("id") in served][:1], std=True)
+            plain_jobs = [job for job in again if job[2].get("id") in served][:1]
+        probes += probe_all(plain_jobs, std=True)
+        for plain in probes:
+            if plain.mode == "wall" and plain.quality == "std":
+                plain_answer_decides(refused_mid, plain)
     if watchers is not None:
         watchers.remove(replacements.see)
     for p in probes:
@@ -3365,7 +3399,7 @@ def met_no_instance(probe):
 def starts_host_probe(entry, family, resolvers, until, admission, viewer):
     """The probe of one Starts host's stream and rate, with the viewer's seat held meanwhile."""
     tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
-            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
+            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"], "rate": entry.get("rate")}
     step("viewer path")
     token = (admission.get("direct") or {}).get("value")
     return while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))
