@@ -4582,7 +4582,7 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "ff51fc62edf91340d04827bab19b2f7d187ef9cb",
+        "d7aab0d800ab066d284fce29200f4faf7511dc71",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4596,7 +4596,7 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "ff51fc62edf91340d04827bab19b2f7d187ef9cb",
+        "d7aab0d800ab066d284fce29200f4faf7511dc71",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4607,7 +4607,7 @@ branch = "agent/nv2"
     /// asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
     const SAVES_SPI_LINES_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs and nested profiles.
-        "ff51fc62edf91340d04827bab19b2f7d187ef9cb",
+        "d7aab0d800ab066d284fce29200f4faf7511dc71",
         // gpu.arm64: the same commit cherry-picked onto the gpu chain.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
