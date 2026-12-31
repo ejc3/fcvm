@@ -14,6 +14,8 @@ export * from "./stream.ts";
 export * from "./bandwidth.ts";
 export * from "./mode.ts";
 export * from "./store.ts";
+export * from "./flags.ts";
+export * from "./aws.ts";
 export * from "./race.ts";
 export * from "./reel.ts";
 export * from "./broadcast.ts";

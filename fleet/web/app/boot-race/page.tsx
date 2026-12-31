@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import { EC2_COMPARISON } from "../../core/flags.ts";
 import { laneTime, parseBootRaceSummary, utc } from "../../core/boot-race.ts";
 import raw from "./summary.json";
 import "./boot-race.css";
@@ -9,14 +11,18 @@ export const dynamic = "force-static";
 
 const summary = parseBootRaceSummary(raw);
 
-export const metadata: Metadata = {
-  title: "Boot race (recorded results)",
-  description: `Recorded results of boot-race campaign ${summary.campaign}: time from asking for compute to a workload answering, fcvm restores against EC2, ECS and Lambda.`,
-};
+export const metadata: Metadata = EC2_COMPARISON
+  ? {
+      title: "Boot race (recorded results)",
+      description: `Recorded results of boot-race campaign ${summary.campaign}: time from asking for compute to a workload answering, fcvm restores against EC2, ECS and Lambda.`,
+    }
+  : {};
 
 const REPO = "https://github.com/ejc3/fcvm";
 
 export default function BootRacePage() {
+  // The comparison is switched off (core/flags.ts): there is no such page.
+  if (!EC2_COMPARISON) notFound();
   const s = summary;
   return (
     <main className="br-page" data-testid="boot-race">

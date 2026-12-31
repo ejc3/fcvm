@@ -4,6 +4,7 @@ import { DETAIL_TILE_PX, layoutMosaic, neighbour, readingOrder, streamHeightFor,
 import { ZOOM_DIM_NEAR, ZOOM_SHEET_W, zoomInsetsFor } from "../core/view.ts";
 import { IVS_PLAYER_URL } from "../core/broadcast.ts";
 import { streamBitrate } from "../core/bandwidth.ts";
+import { EC2_COMPARISON } from "../core/flags.ts";
 import { COORD, SEAM_MIN_PAIRS, admin, expectLanding, fleetNow, focusError, holdSeamCamera, mockState, openWall, raceOver, seamReport, setSkew, setTimeOfDay, wholeSnapshots } from "./helpers.ts";
 
 const view = (page: Page) =>
@@ -421,7 +422,7 @@ test("a re-tile the page hears of after its frame has passed still draws nothing
   await retile(page, 8, 7, 15);
 });
 
-test("one side with no GPUs: the other takes the full width, and a small label says the side is empty", async ({ page }) => {
+test("with no EC2 GPU and no half for them, fcvm takes the full width with no tag or label", async ({ page }) => {
   await openWall(page, 15);
   try {
     const r = await retile(page, 8, 0, 8);
@@ -430,14 +431,12 @@ test("one side with no GPUs: the other takes the full width, and a small label s
     expect(L.halfLineX).toBeNull();
     const boxes = await page.evaluate(() => window.__fleet!.view().tiles.map((t) => t.box!));
     expect(Math.max(...boxes.map((b) => b.x + b.w))).toBeCloseTo(L.image.x + L.image.w, 0);
-    await expect(page.getByTestId("empty-ec2")).toHaveText("EC2: no GPUs live right now");
-    await expect(page.getByTestId("side-ec2")).toHaveCount(0);
-    await expect(page.getByTestId("side-fcvm")).toHaveText("FCVM · restored from a snapshot");
+    for (const id of ["empty-ec2", "side-ec2", "side-fcvm"]) await expect(page.getByTestId(id)).toHaveCount(0);
     await expect(page.locator(".half-line")).toHaveCount(0);
   } finally {
     await retile(page, 8, 7, 15);
   }
-  await expect(page.getByTestId("empty-ec2")).toHaveCount(0);
+  await expect(page.getByTestId("side-ec2")).toBeVisible();
 });
 
 // The renderer writes into the picture itself (fleet/renderer/src/scene.cpp text_layout), in rows of
@@ -2004,7 +2003,7 @@ test("asleep: the recording plays over the poster with its badge, the scores are
   expect(await page.getByTestId("reel-video").evaluate((v) => (v as HTMLVideoElement).currentTime)).not.toBe(t0);
   expect(await page.getByTestId("reel-video").evaluate((v) => { const x = v as HTMLVideoElement; return [x.muted, x.loop, x.playsInline, x.textTracks[0]?.mode]; })).toEqual([true, true, true, "showing"]);
   await expect(page.getByTestId("reel-badge")).toContainText(`◉ RECORDING · ${await reelDate()}`);
-  await expect(page.getByTestId("last-race")).toHaveText(/^Last race: fcvm back in .+ · measured \d+ \w+ \d{4}, \d\d:\d\d UTC$/);
+  await expect(page.getByTestId("last-race")).toHaveText(/^Last (race|restart): fcvm back in .+ · measured \d+ \w+ \d{4}, \d\d:\d\d UTC$/);
   await expect(page.getByTestId("restart-note")).toHaveText("works once the GPUs are awake");
   await expect(page.getByTestId("own-note")).toHaveText("works once the GPUs are awake");
   await expect(page.getByTestId("restart-all")).toBeDisabled();
@@ -2212,23 +2211,27 @@ for (const width of [390, 360, 320]) {
 }
 
 for (const size of [{ width: 390, height: 844 }, { width: 800, height: 600 }]) {
-  test(`asleep at ${size.width}x${size.height}, the badge and the FCVM and EC2 tags do not cover each other`, async ({ page }) => {
+  // Asleep no tile is placed, so the EC2 switch says whether there are sides to tag (core/aws.ts).
+  const tags = EC2_COMPARISON ? ["side-fcvm", "side-ec2"] : [];
+  const what = EC2_COMPARISON ? "the badge and the FCVM and EC2 tags do not cover each other" : "the badge shows and there are no side tags";
+  test(`asleep at ${size.width}x${size.height}, ${what}`, async ({ page }) => {
     await page.setViewportSize(size);
     await openWall(page, 15);
     await sleepNow();
     try {
       await expect(page.getByTestId("reel-badge")).toBeVisible({ timeout: 15_000 });
       // Each pair that intersects, read in one frame once the layout has both.
+      if (!EC2_COMPARISON) await expect(page.locator(".side-tag")).toHaveCount(0);
       const covered = () =>
-        page.evaluate(() => {
+        page.evaluate((ids) => {
           const box = (id: string) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
           const badge = document.querySelector('[data-testid="reel-badge"] .mark')!.getBoundingClientRect();
-          return ["side-fcvm", "side-ec2"].filter((id) => {
+          return ids.filter((id) => {
             const t = box(id);
             if (!t) return true;
             return badge.left < t.right && t.left < badge.right && badge.top < t.bottom && t.top < badge.bottom;
           });
-        });
+        }, tags);
       await expect.poll(covered).toEqual([]);
     } finally {
       await wakeUp(page);

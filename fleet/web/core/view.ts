@@ -1,6 +1,7 @@
 // View models: everything the page draws, every word it shows, every number it
 // prints. React and the frame drawer read these and compute nothing themselves.
 
+import { hasAwsHalf } from "./aws.ts";
 import { serverNow } from "./clock.ts";
 import { STARTS_BOOT_STEPS } from "./starts-notice.ts";
 import * as fmt from "./format.ts";
@@ -1465,13 +1466,20 @@ export const EMPTY_SIDE: Record<Half, string> = {
   ec2: "EC2: no GPUs live right now",
 };
 
-/** `awake`: a side with no GPUs is only "empty" once the fleet is up; asleep or waking it is still to come. */
-function stageLabels(layout: MosaicLayout | null, awake: boolean, phone: boolean): StageLabels {
+/**
+ * `awake`: a side with no GPUs is only "empty" once the fleet is up; asleep or waking it is still
+ * to come. Without an AWS half there are no sides to tag: only an fcvm wall with no GPU says so.
+ */
+function stageLabels(layout: MosaicLayout | null, awake: boolean, phone: boolean, aws: boolean): StageLabels {
   if (!layout) return { sides: [], empty: null };
   const img = layout.image;
   const mid = layout.halfLineX;
   const under = img.y + Math.ceil(img.h * SIDE_TAG_TOP);
   const y = phone ? under : Math.max(under, HUD_BAND);
+  if (!aws) {
+    const none = awake && layout.tiles.length === 0;
+    return { sides: [], empty: none ? { half: "fcvm", text: EMPTY_SIDE.fcvm, x: img.x + 12, y: y + 32, align: "left" } : null };
+  }
   // A half too narrow for its whole tag (a phone held upright, or a side with few GPUs) says only whose half it is.
   const widthOf = (half: Half) => (mid === null ? img.w : half === "fcvm" ? mid - img.x : img.x + img.w - mid);
   const side = (half: Half, x: number, align: "left" | "right"): SideTag => ({
@@ -1718,10 +1726,15 @@ export function outOfRotationLine(st: FleetState): string {
  * the newest race with any time, else each half's newest single restart, else "". Asleep or
  * waking, dated.
  */
-export function lastRaceLine(st: FleetState): string {
+export function lastRaceLine(fleet: FleetState): string {
+  // Without an AWS half, what earlier races timed on one is left out.
+  const aws = hasAwsHalf(fleet);
+  const st: FleetState = aws
+    ? fleet
+    : { ...fleet, scoreboard: { fcvm: fleet.scoreboard.fcvm, ec2: null }, races: fleet.races.map((r) => ({ ...r, ec2: null, lambda: null })) };
   const asleep = st.fleet.power.state !== "awake";
   const line = (f: number | null, e: number | null, l: number | null, at: number | null): string =>
-    `Last race: ${resultLine(f, e, l) ?? ""}${asleep && at !== null ? ` · measured ${fmt.utcDate(at)}` : ""}`;
+    `Last ${aws ? "race" : "restart"}: ${resultLine(f, e, l) ?? ""}${asleep && at !== null ? ` · measured ${fmt.utcDate(at)}` : ""}`;
   const of = (r: RaceRecord): string => line(r.fcvm?.time_ms ?? null, r.ec2?.time_ms ?? null, r.lambda?.time_ms ?? null, r.started_at);
   const newest = [...st.races].reverse();
   const both = newest.find((r) => r.fcvm?.time_ms != null && (r.ec2?.time_ms != null || r.lambda?.time_ms != null));
@@ -1798,7 +1811,11 @@ export function wallView(input: WallInput): WallView {
   const common = {
     title: TITLE,
     site: SITE,
-    landing: landingView("wall", { lambda: s.accepted?.tiles.some((t) => t.half === "lambda") === true }),
+    landing: landingView("wall", {
+      lambda: s.accepted?.tiles.some((t) => t.half === "lambda") === true,
+      // Before the first state the switch says (landingView's default).
+      ...(s.accepted ? { comparison: hasAwsHalf(s.accepted) } : {}),
+    }),
     version: s.version,
     online,
     banners,
@@ -1852,7 +1869,10 @@ export function wallView(input: WallInput): WallView {
   // streams open now), and the overlays follow the one the canvas still draws.
   const shownTiles = shownTilesOf(s, input.canDecode);
   const planLayout = area ? layoutMosaic(area, st.tiles, input.dpr, st.image_aspect) : null;
-  const layout = shownTiles === st.tiles ? planLayout : area ? layoutMosaic(area, shownTiles, input.dpr, st.image_aspect) : null;
+  const placedLayout = shownTiles === st.tiles ? planLayout : area ? layoutMosaic(area, shownTiles, input.dpr, st.image_aspect) : null;
+  // Without an AWS half the picture is one side: no line divides it, even with nothing placed.
+  const aws = hasAwsHalf(st);
+  const layout = placedLayout && !aws ? { ...placedLayout, halfLineX: null, split: 1 } : placedLayout;
   const placedById = new Map<string, PlacedTile>(layout?.tiles.map((p) => [p.id, p]) ?? []);
   const placedPlan = new Map<string, PlacedTile>(planLayout?.tiles.map((p) => [p.id, p]) ?? []);
   // Asleep or waking, a tile that is not rendering yet shows the poster, not a dark square.
@@ -1983,7 +2003,7 @@ export function wallView(input: WallInput): WallView {
   const pictureWhole = broadcast ? input.broadcastLatencyMs !== undefined && input.broadcastLatencyMs !== null : imageWhole(plan, s.frames);
   const returning = stillReturning(st, s.ui.returning, srvNow);
   const latestNudge = [...s.notices].reverse().find((n) => n.intent === "nudge")?.id ?? null;
-  const labels = stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone);
+  const labels = stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone, aws);
   return {
     ...common,
     ready: true,
@@ -2050,7 +2070,7 @@ export function wallView(input: WallInput): WallView {
       const text = noticeText(n, { nudges: st.nudges, srvNow, srvAt: applied?.at ?? serverNow(s.clock, n.at) });
       return text === null ? [] : [{ key: n.id, text }];
     }),
-    gridLabel: `The image, ${fmt.count(st.tiles.length, "square", "squares")}: fcvm on the left, EC2 on the right. Arrow keys move between squares, Enter opens one.`,
+    gridLabel: `The image, ${fmt.count(st.tiles.length, "square", "squares")}${aws ? ": fcvm on the left, EC2 on the right" : ""}. Arrow keys move between squares, Enter opens one.`,
   };
 }
 

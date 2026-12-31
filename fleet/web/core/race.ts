@@ -3,6 +3,7 @@
 // what a screen reader hears when a side comes back. Every figure is the coordinator's
 // measurement; the page only formats it and draws it to scale.
 
+import { hasAwsHalf } from "./aws.ts";
 import * as fmt from "./format.ts";
 import type { Backing, FleetState, HalfScore, IntentMsg, RelaunchAll, Tile } from "./protocol.ts";
 
@@ -82,7 +83,8 @@ export interface ScoreView {
   racing: boolean;
   title: string;
   fcvm: BarView;
-  ec2: BarView;
+  /** Null without an AWS half. */
+  ec2: BarView | null;
   /** The Lambda tiles' own bar, when the AWS half has Lambda tiles or a race timed them. */
   lambda: BarView | null;
   countdown: CountdownView;
@@ -222,7 +224,7 @@ export function raceAnnouncement(st: FleetState): string {
     const { gpus } = raceCounts(st, ra, "fcvm");
     parts.push(`fcvm: ${backLine(gpus, gpus, true)} ${fmt.seconds(halfTimeMs(st, ra, "fcvm")!)} after the restart.`);
   }
-  for (const h of ["ec2", "lambda"] as const) {
+  for (const h of hasAwsHalf(st) ? (["ec2", "lambda"] as const) : []) {
     const doneAt = doneAtOf(ra, h);
     if (doneAt === null || (h === "lambda" && !hasLambda(ra))) continue;
     const { gpus } = raceCounts(st, ra, h);
@@ -278,20 +280,21 @@ export function scoreView(i: ScoreInput): ScoreView {
   const ra = runningRace(st);
   const sb = st.scoreboard;
   let fcvm: BarView;
-  let ec2: BarView;
+  let ec2: BarView | null = null;
   let lambda: BarView | null = null;
+  const aws = hasAwsHalf(st);
   // A Lambda bar once the AWS half has Lambda tiles, or a race has timed some.
-  const lambdaShown = sb.lambda != null || st.tiles.some((t) => t.half === "lambda") || (ra !== null && hasLambda(ra));
+  const lambdaShown = aws && (sb.lambda != null || st.tiles.some((t) => t.half === "lambda") || (ra !== null && hasLambda(ra)));
   let countdown: CountdownView;
   if (ra) {
     // The AWS bars grow across the panel; the axis is what the slower of them usually
     // takes, or longer once this race passes it.
     const usual = (s: HalfScore | null) => (s ? s.median_ms + s.last_capacity_wait_ms : FIRST_RACE_AXIS_MS);
-    const expected = Math.max(usual(sb.ec2), lambdaShown && hasLambda(ra) ? usual(sb.lambda ?? null) : 0);
+    const expected = Math.max(aws ? usual(sb.ec2) : usual(sb.fcvm), lambdaShown && hasLambda(ra) ? usual(sb.lambda ?? null) : 0);
     const ran = (h: Backing) => (doneAtOf(ra, h) ?? now) - ra.started_at;
-    const axis = Math.max(expected, ran("ec2"), ran("fcvm"), hasLambda(ra) ? ran("lambda") : 0, 1000);
+    const axis = Math.max(expected, aws ? ran("ec2") : 0, ran("fcvm"), hasLambda(ra) ? ran("lambda") : 0, 1000);
     fcvm = raceBar(st, ra, "fcvm", now, axis);
-    ec2 = raceBar(st, ra, "ec2", now, axis);
+    if (aws) ec2 = raceBar(st, ra, "ec2", now, axis);
     if (lambdaShown) lambda = hasLambda(ra) ? raceBar(st, ra, "lambda", now, axis) : restBar("lambda", sb.lambda ?? null, axis);
     countdown = {
       label: ra.by === "schedule" ? "Scheduled restart, running" : "Restart running",
@@ -305,20 +308,20 @@ export function scoreView(i: ScoreInput): ScoreView {
       1000,
       sb.fcvm?.median_ms ?? 0,
       sb.fcvm?.last_ms ?? 0,
-      (sb.ec2?.median_ms ?? 0) + (sb.ec2?.last_capacity_wait_ms ?? 0),
-      sb.ec2?.last_ms ?? 0,
+      aws ? (sb.ec2?.median_ms ?? 0) + (sb.ec2?.last_capacity_wait_ms ?? 0) : 0,
+      aws ? sb.ec2?.last_ms ?? 0 : 0,
       lambdaShown ? (sb.lambda?.median_ms ?? 0) + (sb.lambda?.last_capacity_wait_ms ?? 0) : 0,
       lambdaShown ? sb.lambda?.last_ms ?? 0 : 0,
     );
     fcvm = restBar("fcvm", sb.fcvm, axis);
-    ec2 = restBar("ec2", sb.ec2, axis);
+    if (aws) ec2 = restBar("ec2", sb.ec2, axis);
     if (lambdaShown) lambda = restBar("lambda", sb.lambda ?? null, axis);
     countdown =
       st.fleet.power.state !== "awake"
         ? { label: "Restarts resume once the GPUs are awake", value: "", note: "", racing: false, show: false }
         : st.next_race_at === null
         ? { label: "", value: "", note: "none scheduled", racing: false, show: false }
-        : { label: "auto in", value: fmt.countdown(st.next_race_at - now), note: "every GPU, both sides at once", racing: false, show: true };
+        : { label: "auto in", value: fmt.countdown(st.next_race_at - now), note: aws ? "every GPU, both sides at once" : "every GPU at once", racing: false, show: true };
   }
   // Asleep or waking, the bars are the last measured ones: say when.
   const last = st.relaunch_all?.started_at ?? null;
@@ -481,7 +484,8 @@ export function ratioText(fcvmMs: number, ec2Ms: number): string {
 export function raceResult(st: FleetState, ra: RelaunchAll): string | null {
   if (!raceOver(ra)) return null;
   const time = (h: Backing) => (raceCounts(st, ra, h).gpus > 0 ? halfTimeMs(st, ra, h) : null);
-  return resultLine(time("fcvm"), time("ec2"), hasLambda(ra) ? time("lambda") : null);
+  const aws = hasAwsHalf(st);
+  return resultLine(time("fcvm"), aws ? time("ec2") : null, aws && hasLambda(ra) ? time("lambda") : null);
 }
 
 /**
@@ -516,7 +520,7 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
   const under = Math.max(top, image?.y ?? 0);
   const room = image ? { ...image, y: under, h: image.y + image.h - under } : null;
   const fcvmMs = halfTimeMs(st, ra, "fcvm");
-  const backings: Backing[] = hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
+  const backings: Backing[] = !hasAwsHalf(st) ? ["fcvm"] : hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
   for (const h of backings) {
     const { gpus, back } = raceCounts(st, ra, h);
     if (gpus === 0 || !image) continue;

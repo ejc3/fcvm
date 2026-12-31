@@ -32,6 +32,7 @@
 //
 // core/test/explainer.test.ts holds every card to its bounds and the cookie to its format.
 
+import { EC2_COMPARISON } from "./flags.ts";
 import { SHARED_LINE } from "./landing.ts";
 
 /** The seven views of the page, as `?mode=` names them; anything else is the wall. */
@@ -64,21 +65,26 @@ export const REOPEN = "About this demo";
 
 const TRY = "Try";
 
-export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
-  wall: {
+/** The wall's card, with or without the comparison with AWS's GPUs (core/flags.ts). */
+export function wallExplainer(comparison: boolean): Explainer {
+  return {
     title: "The wall",
     body: [
-      "This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. Left: each GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.",
-      "Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running.",
+      `This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. ${comparison ? "Left: each" : "Each"} GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.`,
+      ...(comparison ? ["Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running."] : []),
       "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them; a video plays meanwhile.",
     ],
     listTitle: TRY,
     list: [
-      "Press Restart all and compare how long each half takes to return.",
+      comparison ? "Press Restart all and compare how long each half takes to return." : "Press Restart all and see how long the GPUs take to return.",
       "On desktop, where offered, borrow a GPU with your own camera.",
       "Open Direct the scene to write a word into the picture.",
     ],
-  },
+  };
+}
+
+export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
+  wall: wallExplainer(EC2_COMPARISON),
   phones: {
     title: "Phones",
     body: [

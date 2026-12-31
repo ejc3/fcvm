@@ -32,7 +32,7 @@ export interface ReelMeta {
   recorded_at: number;
   duration_s: number;
   /** The numbers measured in a recording, or null when it shows no race. */
-  measured: { gpus: number; fcvm_ms: number; ec2_ms: number } | null;
+  measured: { gpus: number; fcvm_ms: number; ec2_ms: number | null } | null;
   /** The video's first frame, a file name beside wall-reel.json. */
   poster: string;
   tiers: ReelTier[];
@@ -83,7 +83,8 @@ export function parseReelMeta(v: unknown): ReelMeta | null {
     const g = num(m["gpus"]);
     const f = num(m["fcvm_ms"]);
     const e = num(m["ec2_ms"]);
-    if (g !== null && f !== null && e !== null) measured = { gpus: g, fcvm_ms: f, ec2_ms: e };
+    // A recording of a wall with no EC2 half has no EC2 time.
+    if (g !== null && f !== null) measured = { gpus: g, fcvm_ms: f, ec2_ms: e };
   }
   return { kind, recorded_at: at, duration_s: dur, measured, poster, tiers };
 }
@@ -199,7 +200,7 @@ export function reelView(i: ReelInput): ReelView {
     caption:
       rendered || !m?.measured
         ? ""
-        : `In this recording ${fmt.count(m.measured.gpus, "GPU", "GPUs")} restart: fcvm is back in ${fmt.seconds(m.measured.fcvm_ms)}, EC2 in ${fmt.seconds(m.measured.ec2_ms)}.`,
+        : `In this recording ${fmt.count(m.measured.gpus, "GPU", "GPUs")} restart: fcvm is back in ${fmt.seconds(m.measured.fcvm_ms)}${m.measured.ec2_ms === null ? "" : `, EC2 in ${fmt.seconds(m.measured.ec2_ms)}`}.`,
     play: rendered ? "Play the video" : "Play the recording",
     manualNote: i.reducedMotion ? "Not started by itself, as your device asks for less motion." : "Not started by itself, as your browser asks to save data.",
   };
