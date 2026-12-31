@@ -607,6 +607,8 @@ struct Live {
     until: watch::Sender<i64>,
     /// It goes on past a new generation's frame, until [`take_over`] sets `until`.
     outlive: watch::Sender<Option<Outlive>>,
+    /// The first slot a newer layout has: from there on, what it composes is not for a poster.
+    newer_from: Arc<AtomicI64>,
     /// The slot after the last one it has begun. It changes only while `until` is borrowed, so
     /// whoever sets `until` knows which slots are still to come.
     reached: Arc<AtomicI64>,
@@ -648,6 +650,13 @@ impl Live {
     /// `next` is to take over at its generation's frame: compose up to there, or with
     /// `until_ready` on until it is ready. Says whether `next` is to wait for its first slot.
     fn give_way(&self, next: &Layout, until_ready: bool) -> bool {
+        // Before `until`, which lets the compositor go on. The slots of another epoch are not
+        // this one's, so then every slot from here on is the newer layout's.
+        let newer_from = match next.epoch_unix_ms == self.layout.epoch_unix_ms {
+            true => next.from_frame,
+            false => i64::MIN,
+        };
+        self.newer_from.fetch_min(newer_from, SeqCst);
         // The slots of another epoch are not this one's.
         if !until_ready || next.epoch_unix_ms != self.layout.epoch_unix_ms {
             self.outlive.send_replace(None);
@@ -691,11 +700,13 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
     let (start_tx, start_rx) = watch::channel(Some(OWN_FIRST));
     let reached = Arc::new(AtomicI64::new(i64::MIN));
     let first = Arc::new(AtomicI64::new(i64::MIN));
+    let newer_from = Arc::new(AtomicI64::new(i64::MAX));
     let (ready_tx, ready_rx) = oneshot::channel();
     let gate = Gate {
         publish: publish_rx,
         until: until_rx,
         outlive: outlive_rx,
+        newer_from: newer_from.clone(),
         reached: reached.clone(),
         first: first.clone(),
         start: start_rx,
@@ -710,6 +721,7 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
         publish: publish_tx,
         until: until_tx,
         outlive: outlive_tx,
+        newer_from,
         reached,
         first,
         start: start_tx,
@@ -968,6 +980,7 @@ struct Gate {
     publish: watch::Receiver<u64>,
     until: watch::Receiver<i64>,
     outlive: watch::Receiver<Option<Outlive>>,
+    newer_from: Arc<AtomicI64>,
     reached: Arc<AtomicI64>,
     first: Arc<AtomicI64>,
     start: watch::Receiver<Option<i64>>,
@@ -1377,7 +1390,7 @@ async fn composite(
             let mut canvas = kept.unwrap_or_else(|| Picture::filled(g.width, g.height, BLACK));
             let (mut exact, mut held, mut black) = (0, 0, 0);
             // An old composite that goes on keeps rectangles and pictures of its own layout.
-            let mut stale = outlive.is_some_and(|o| k >= o.from);
+            let mut stale = k >= gate.newer_from.load(SeqCst);
             let mut first: Option<Instant> = None;
             let mut last: Option<Instant> = None;
             let mut last_decoded: Option<Instant> = None;
@@ -2807,6 +2820,42 @@ mod tests {
         old.token.cancel();
     }
 
+    /// A region's old composite stops at a newer layout's frame, and goes on past it only when
+    /// that layout's pipeline has stopped. The page has moved to the newer layout there, so
+    /// what the old composite sends from that frame on is not for a poster.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_re_tile_marks_a_regions_old_composite_for_the_poster() {
+        const FROM: i64 = 105;
+        let opts = Options {
+            old_until_ready: false,
+            ..broadcast_options()[1].clone()
+        };
+        let now = paused_clock();
+        let shared = Shared::new();
+        let mut out = shared.out.subscribe();
+        let (events, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+        let enc = encoder(4, |_| Duration::ZERO);
+        let layout = halves(1, 0, [true; 2]);
+        let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+        assert!(!old.give_way(&halves(2, FROM, [true; 2]), false));
+        // The newer layout's pipeline has stopped.
+        old.go_on();
+        let mut last = 0;
+        while last < FROM + 30 {
+            let m = next_out(&mut out).await;
+            let Out::Frame { bytes, .. } = &*m else {
+                continue;
+            };
+            let (k, at) = drawn(bytes);
+            if at.contains(&None) {
+                continue;
+            }
+            assert_eq!(bytes[5] & frame::FLAG_HOLED != 0, k >= FROM, "slot {k}");
+            last = k;
+        }
+        old.token.cancel();
+    }
+
     /// A tile that reconnects while the compositor waits for the encoder is another stream:
     /// its own late frames are logged, though the old stream's were about to be.
     #[tokio::test(start_paused = true)]
@@ -3700,6 +3749,7 @@ mod tests {
             publish,
             until,
             outlive: watch::channel(None).1,
+            newer_from: Arc::new(AtomicI64::new(i64::MAX)),
             reached: Arc::default(),
             first: Arc::default(),
             start: watch::channel(Some(OWN_FIRST)).1,
@@ -3887,6 +3937,7 @@ mod tests {
             publish,
             until,
             outlive: watch::channel(None).1,
+            newer_from: Arc::new(AtomicI64::new(i64::MAX)),
             reached: Arc::default(),
             first: Arc::default(),
             start: watch::channel(Some(OWN_FIRST)).1,
