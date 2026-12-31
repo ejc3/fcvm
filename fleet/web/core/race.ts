@@ -520,7 +520,8 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
   const under = Math.max(top, image?.y ?? 0);
   const room = image ? { ...image, y: under, h: image.y + image.h - under } : null;
   const fcvmMs = halfTimeMs(st, ra, "fcvm");
-  const backings: Backing[] = !hasAwsHalf(st) ? ["fcvm"] : hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
+  const aws = hasAwsHalf(st);
+  const backings: Backing[] = !aws ? ["fcvm"] : hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
   for (const h of backings) {
     const { gpus, back } = raceCounts(st, ra, h);
     if (gpus === 0 || !image) continue;
@@ -563,8 +564,12 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     const width = Math.min(maxW, Math.max(size * CLOCK_EM + CLOCK_PAD, steps.length > 0 ? STEPS_W : 0, own && ht.w > 0 ? ht.w + CLOCK_PAD : 0));
     // A half narrower than the card: the card moves in from the image's edge rather than off it.
     const x = Math.min(Math.max(x0 + w / 2, image.x + width / 2), image.x + image.w - width / 2);
-    // Low in the half, or in the middle of its own tiles, and on the image.
-    const yc = own ? y0 + boxH / 2 : image.y + image.h * 0.62;
+    // Low in the half, or in the middle of its own tiles, and on the image. With one side only the
+    // card spans the middle tiles, so it sits between two rows, clear of each tile's own clock.
+    const low = 0.62;
+    const rows = aws ? [] : halfTiles(st, h).map((t) => t.rect.y).filter((y) => y > 0);
+    const at = rows.length > 0 ? rows.reduce((a, b) => (Math.abs(b - low) < Math.abs(a - low) ? b : a)) : low;
+    const yc = own ? y0 + boxH / 2 : image.y + image.h * at;
     const y = Math.min(Math.max(yc, under + height / 2), image.y + image.h - height / 2);
     clocks.push({
       half: h,

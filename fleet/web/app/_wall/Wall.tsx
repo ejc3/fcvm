@@ -1049,7 +1049,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           {view.toast.text}
         </div>
       ) : null}
-      {hint === "showing" && !covered && !phone ? (
+      {hint === "showing" && !covered && !phone && !view.race?.clocks.length ? (
         <div className="hint" data-testid="hint">
           {view.hint}
         </div>

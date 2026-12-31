@@ -40,3 +40,14 @@ test("the wall with no EC2 GPU names only fcvm, takes the whole width and restar
   await expect(page.getByTestId("end-card")).toHaveText(/^fcvm back in [0-9.]+ s$/, { timeout: 30_000 });
   expect(await words(page)).not.toMatch(NAMES);
 });
+
+test("the first-visit hint gives the middle of the page to a restart's clock", async ({ page }) => {
+  await openWall(page, 8);
+  const { image } = await page.evaluate(() => window.__fleet!.view().layout!);
+  await page.mouse.move(image.x + image.w / 4, image.y + image.h / 4);
+  await expect(page.getByTestId("hint")).toBeVisible();
+  await page.getByTestId("restart-all").click();
+  await expect(page.getByTestId("race-clock-fcvm")).toBeVisible();
+  // Well before the hint's own four seconds are up.
+  await expect(page.getByTestId("hint")).toHaveCount(0, { timeout: 500 });
+});

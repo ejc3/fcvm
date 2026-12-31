@@ -695,6 +695,6 @@ no vector ends with (a borrowed tile's `borrowed`, `gpu_stats`, the agent's `ack
 The mock encodes H.264 baseline with libx264 (`q` as constant quality 14, 18, 22 or 26) rather
 than High with NVENC, lays each side out in proportion to its GPUs (the fcvm side in one
 full-width band per host; `/mock/fault {fcvm_gpus, ec2_gpus}` re-tiles), runs one aggregator
-per fcvm host and one for the EC2 side, draws the UTC clock once in each half, renders a
+per fcvm host and one for the EC2 side, draws the UTC clock once in each half (once in all with no EC2 GPU), renders a
 viewer's own GPU as the whole image from its own camera, and shows `relaunching` for 150 ms
 before a tile's first reported phase.

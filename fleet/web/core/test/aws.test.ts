@@ -87,9 +87,17 @@ describe("the Wall with fcvm's GPUs alone", () => {
       t.phase = "restoring";
       t.last_relaunch = { clicked_at: start, first_frame_at: null, phases: {} };
     }
+    // Two rows of four, as the coordinator lays out a host's eight GPUs.
+    st.tiles.forEach((t, i) => (t.rect = { x: (i % 4) / 4, y: i < 4 ? 0 : 0.5, w: 0.25, h: 0.5 }));
     const mid = view(st, start + 1500);
     expect(mid.race!.clocks.map((c) => c.half)).toEqual(["fcvm"]);
     expect(mid.score!.ec2).toBeNull();
+    // The large clock sits on the line between two rows, clear of each tile's own clock.
+    const card = mid.race!.clocks[0]!;
+    const rows = new Set(mid.tiles.map((t) => t.box!.y));
+    expect(rows.size).toBeGreaterThan(1);
+    expect([...rows].some((y) => Math.abs(y - card.y) < 1)).toBe(true);
+    for (const t of mid.tiles) expect(Math.abs(t.box!.y + t.box!.h / 2 - card.y)).toBeGreaterThan(card.height / 2);
 
     const done = fleetSplit(8, 0, 1, { scoreboard: HISTORY, relaunch_all: restart(start, { fcvm_done_at: start + 2800, fcvm_pending: 0, fcvm_ms: 2800 }) });
     for (const t of done.tiles) t.last_relaunch = { clicked_at: start, first_frame_at: start + 2800, phases: {} };
