@@ -4581,7 +4581,7 @@ branch = "agent/nv2"
     /// in a flag no ioctl reads, so a snapshot does not hold it, and a clone restored
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
-        // [firecracker]: the default, btrfs, mountinfo and nested profiles.
+        // [firecracker]: the default, btrfs and nested profiles.
         "f4e00ba7193b6238286927da73bb062aaf81435a",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
