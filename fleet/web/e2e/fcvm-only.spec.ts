@@ -51,3 +51,16 @@ test("the first-visit hint gives the middle of the page to a restart's clock", a
   // Well before the hint's own four seconds are up.
   await expect(page.getByTestId("hint")).toHaveCount(0, { timeout: 500 });
 });
+
+test("a first visitor who moves over the picture during a restart still gets the hint after it", async ({ page }) => {
+  await openWall(page, 8);
+  const { image } = await page.evaluate(() => window.__fleet!.view().layout!);
+  await page.getByTestId("restart-all").click();
+  await expect(page.getByTestId("race-clock-fcvm")).toBeVisible();
+  await page.mouse.move(image.x + image.w / 4, image.y + image.h / 4);
+  await expect.poll(() => page.evaluate(() => window.__fleet!.client.getState().ui.pointerOverImage)).toBe(true);
+  // Not remembered as seen while the clock hides it: a restart longer than the hint's four seconds would use it up.
+  expect(await page.evaluate(() => localStorage.getItem("fleet-wall.hint-seen"))).toBeNull();
+  await expect.poll(() => page.evaluate(() => window.__fleet!.view().race?.clocks.length ?? 0), { timeout: 60_000 }).toBe(0);
+  await expect(page.getByTestId("hint")).toBeVisible();
+});
