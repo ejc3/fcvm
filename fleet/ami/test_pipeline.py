@@ -168,6 +168,7 @@ class Worker:
         self.invalidated = 0
         self.tls = {}
         self.artifact_fault, self.closed_copies = None, 0
+        self.copy_error = BotocoreHTTPClientError
         self.renders_asks = []
         self.renders_drop = ()
         self.renders_kernel = RENDERS_RECORD["kernel_release"]
@@ -216,7 +217,7 @@ class Worker:
         assert version and version != "null"
         if self.closed_copies:
             self.closed_copies -= 1
-            raise type("ConnectionClosedError", (type("HTTPClientError", (Exception,), {}),), {})("closed before an answer")
+            raise self.copy_error("no answer to the copy")
         if self.artifact_fault == "uncertain-copy":
             raise TimeoutError("copy delivery unknown")
         if self.artifact_fault == "different-source":
@@ -2145,19 +2146,24 @@ print("warm-log-permissions-pass")
             self.run_driver()
         self.no_manifest()
 
-    def test_a_copy_whose_connection_closed_is_made_again_twice_at_most(self):
+    def test_a_copy_whose_connection_failed_is_made_again_twice_at_most(self):
         # A renders build failed after 45 minutes when S3 closed one copy's connection (2026-12-31).
-        for closed, built in ((2, True), (3, False)):
-            with self.subTest(closed=closed):
+        closed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
+        unanswered = botocore_error("ConnectTimeoutError", BotocoreConnectionError)
+        for error, failures, built in ((closed, 2, True), (unanswered, 2, True), (closed, 3, False)):
+            with self.subTest(error=error.__name__, failures=failures):
                 self.setUp()
-                self.worker.closed_copies = closed
+                self.worker.closed_copies, self.worker.copy_error = failures, error
+                waits = []
+                self.driver.sleep = lambda seconds: (waits.append(seconds), self.advance(seconds))
                 if built:
                     self.run_driver()
                     self.assertTrue(any(key.endswith("manifest.json") for key in self.worker.objects))
                 else:
-                    with self.assertRaisesRegex(Exception, "closed before an answer"):
+                    with self.assertRaisesRegex(Exception, "no answer to the copy"):
                         self.run_driver()
                     self.no_manifest()
+                self.assertIn((5, 20), list(zip(waits, waits[1:])))
 
     def test_artifact_versions_are_immutable_and_another_failure_of_a_copy_is_not_replayed(self):
         for fault in ("unversioned", "different-source", "uncertain-copy", "bad-checksum"):

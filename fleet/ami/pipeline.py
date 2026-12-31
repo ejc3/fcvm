@@ -903,15 +903,16 @@ class Pipeline:
         source = {"Bucket": self.config["bucket"], "Key": self.builder_prefixes[slot] + name,
                   "VersionId": receipt["version_id"]}
         for wait in (5, 20, None):
+            s3 = self.worker.client("s3", self.config["asset_region"])
             try:
-                result = self.worker.client("s3", self.config["asset_region"]).copy_object(
+                result = s3.copy_object(
                     Bucket=self.config["bucket"], Key=self.prefix + name, CopySource=source,
                     MetadataDirective="COPY", ChecksumAlgorithm="SHA256")
                 break
             except Exception as error:
-                # No answer came (botocore's HTTPClientError: a closed connection, a timeout). The source is
-                # one version and the answer names the copy's, so a second copy is as good as the first.
-                if wait is None or not any(c.__name__ == "HTTPClientError" for c in type(error).__mro__):
+                # The connection failed or closed. The source is one version and the answer names the
+                # copy's, so a second copy is as good as the first.
+                if wait is None or isinstance(error, OSError) or not is_transport_error(error):
                     raise
                 self.sleep(wait)
         require(result.get("CopySourceVersionId") == receipt["version_id"], "staging did not copy the pinned artifact version")
