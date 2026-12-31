@@ -51,7 +51,7 @@ install_units() {
   bash "$HERE/../common/install-ip-options.sh"
   install -d /usr/local/lib/fcvm-fleet /etc/fcvm-fleet/tls
   install -d -m 0700 /etc/fcvm-fleet/scene
-  install -m 0755 "$HERE/fetch-cert.py" "$HERE/first-frame.sh" "$HERE/resident.py" /usr/local/lib/fcvm-fleet/
+  install -m 0755 "$HERE/fetch-cert.py" "$HERE/first-frame.sh" "$HERE/resident.py" "$HERE/spot-notice.py" /usr/local/lib/fcvm-fleet/
   # The prefetch is a static binary: it is the first thing a boot runs from the root volume,
   # and an interpreter or a dynamic loader would fetch tens of files of its own first.
   gcc -O2 -Wall -static -pthread -o /usr/local/lib/fcvm-fleet/prefetch "$HERE/prefetch.c"
@@ -63,7 +63,7 @@ install_units() {
   systemctl disable --now nginx.service
   systemctl mask nginx.service
   systemctl daemon-reload
-  systemctl enable fcvm-fleet-prefetch.service nvidia-persistenced.service fcvm-fleet-tls.service fcvm-fleet-renderer.service fcvm-fleet-first-frame.service fcvm-fleet-nginx.service
+  systemctl enable fcvm-fleet-prefetch.service nvidia-persistenced.service fcvm-fleet-tls.service fcvm-fleet-renderer.service fcvm-fleet-first-frame.service fcvm-fleet-nginx.service fcvm-fleet-spot-notice.service
 }
 
 case "$PHASE" in

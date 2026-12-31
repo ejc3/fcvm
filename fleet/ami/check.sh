@@ -13,7 +13,7 @@ if command -v shellcheck >/dev/null; then
 else
   no "shellcheck is not installed"
 fi
-python3 -m py_compile fleet/ami/common/cve-2026-98432-mitigation.py fleet/ami/renders/host-check.py fleet/ami/host/s3-cat.py fleet/ami/host/store-pack.py fleet/ami/tile/fetch-cert.py fleet/ami/tile/resident.py || no "py_compile"
+python3 -m py_compile fleet/ami/common/cve-2026-98432-mitigation.py fleet/ami/renders/host-check.py fleet/ami/host/s3-cat.py fleet/ami/host/store-pack.py fleet/ami/tile/fetch-cert.py fleet/ami/tile/resident.py fleet/ami/tile/spot-notice.py || no "py_compile"
 python3 -B fleet/ami/test_ip_options.py || no "fleet image IP-options guard tests"
 python3 -B fleet/ami/test_pipeline.py || no "fleet image pipeline tests"
 python3 -B fleet/ami/test_request.py || no "fleet image request tests"
@@ -150,7 +150,7 @@ rm -rf "$st"
 # done (about 8 s into a tile's first boot, issue #1257). The distribution's nginx.service is
 # ordered after network-online.target, so the tile must run fcvm-fleet-nginx.service instead.
 late='network-online.target|sysinit.target|basic.target|multi-user.target|cloud-[a-z-]*\.(service|target)|nginx\.service'
-for u in fcvm-fleet-tls fcvm-fleet-renderer fcvm-fleet-nginx fcvm-fleet-first-frame; do
+for u in fcvm-fleet-tls fcvm-fleet-renderer fcvm-fleet-nginx fcvm-fleet-first-frame fcvm-fleet-spot-notice; do
   f=fleet/ami/tile/$u.service
   [ -f "$f" ] || { no "$f is missing"; continue; }
   unit=$(sed -n '/^\[Unit\]/,/^\[/p' "$f")
@@ -187,6 +187,35 @@ unit=fleet/ami/tile/fcvm-fleet-renderer.service
 grep -q -- '-v /etc/fcvm-fleet/scene:/run/fleet-scene:ro -e SCENE_TOKEN_FILE=/run/fleet-scene/token' "$unit" ||
   no "the renderer unit does not give the renderer its scene token"
 grep -q '/etc/fcvm-fleet/tls' <<<"$(grep '^ExecStart=' "$unit")" && no "the renderer unit mounts the certificate's key"
+
+# The tile's spot interruption notice (#3189): spot-notice.py asks IMDSv2 until there is one, then
+# writes the file the renderer's unit mounts read-only and names. The fake answers 404 twice.
+grep -qw 'fcvm-fleet-spot-notice.service' <<<"$enable" || no "tile/build.sh does not enable fcvm-fleet-spot-notice.service"
+grep -q -- '-v /run/fcvm-fleet-spot:/run/fleet-spot:ro -e SPOT_NOTICE_FILE=/run/fleet-spot/notice' "$unit" ||
+  no "the renderer unit does not give the renderer the spot notice"
+sn=$(mktemp -d)
+timeout 60 python3 -I - fleet/ami/tile/spot-notice.py "$sn/notice" <<'PY' || no "spot-notice.py does not write EC2's notice, or writes one before there is any"
+import http.server, os, subprocess, sys, threading
+script, path = sys.argv[1:]
+asked = []
+class Metadata(http.server.BaseHTTPRequestHandler):
+    def answer(self, status, body=b""):
+        self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_PUT(self):
+        self.answer(200 if self.path == "/latest/api/token" else 404, b"t-1")
+    def do_GET(self):
+        if self.path != "/latest/meta-data/spot/instance-action" or self.headers["X-aws-ec2-metadata-token"] != "t-1":
+            return self.answer(401)
+        asked.append(os.path.exists(path))
+        self.answer(404) if len(asked) < 3 else self.answer(200, b'{"action": "stop", "time": "2026-12-29T15:47:00Z"}')
+    def log_message(self, *a): pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Metadata)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+subprocess.run([sys.executable, "-I", script], check=True, timeout=50, stderr=subprocess.DEVNULL,
+               env={"SPOT_METADATA_URL": f"http://127.0.0.1:{server.server_port}", "SPOT_NOTICE_FILE": path, "SPOT_POLL_SECONDS": "0.01"})
+assert asked == [False] * 3 and '"stop"' in open(path).read()
+PY
+rm -rf "$sn"
 
 # issue-cert.sh keeps the secret's scene token, and stores nothing when it cannot read the
 # secret (a certificate without the token would leave every renderer refusing scenes). Fakes

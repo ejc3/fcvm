@@ -76,7 +76,7 @@ struct ServerTest {
       return true;
     }
     bool allows_fleet_still() const override { return public_poster; }
-    std::string health_json() override { return "{}"; }
+    std::string health_json() override { return "{\"ready\":true}"; }
     // Any token shaped like one is admitted: these tests are about what follows admission.
     bool admits(const std::string& token) override { return !admit_token_viewer(token).empty(); }
     bool requires_admit() override { return admission; }
@@ -196,6 +196,23 @@ struct ServerTest {
       rmdir(dir);
     }
   };
+
+  // A spot tile's /health says that its instance has an interruption notice, from the file its
+  // unit names and from nothing a client sends.
+  static void health_reports_the_spot_notice() {
+    TokenFile notice;  // any file
+    auto health = [](Server& s, const std::string& target) {
+      std::string r = request(s, "GET", target, "X-Spot-Interruption: true\r\n");
+      return r.substr(r.find("\r\n\r\n") + 4);
+    };
+    FakeSource source(false);
+    Server tile(source);
+    CHECK(health(tile, "/health?spot_interruption=true") == "{\"ready\":true}", "a renderer given no notice file reports none");
+    tile.set_spot_notice(notice.path + ".absent");
+    CHECK(health(tile, "/health?spot_interruption=true") == "{\"ready\":true}", "a tile without a notice reports none");
+    tile.set_spot_notice(notice.path);
+    CHECK(health(tile, "/health") == "{\"ready\":true,\"spot_interruption\":true}", "a tile with a notice reports it");
+  }
 
   static void still_never_reads_a_private_fleet_frame() {
     // The configured path need not hold a token yet for the listener to be a fleet listener.
@@ -809,6 +826,7 @@ int main() {
     CHECK(!none.configured(), "no token file: not a fleet renderer");
   }
   ServerTest::still_never_reads_a_private_fleet_frame();
+  ServerTest::health_reports_the_spot_notice();
   ServerTest::still_and_raw_need_the_scene_token_on_a_fleet_server();
   ServerTest::fleet_streams_ask_no_more_than_the_page();
   ServerTest::a_fleet_server_streams_once_per_viewer_and_up_to_its_cap();

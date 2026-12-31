@@ -1041,7 +1041,14 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   wait, to 600 s at most, until one serves or the tile leaves the assignment. So does a
   running tile whose instance is found shutting down, stopped or terminated (a spot
   reclaim), whose renderer's `/health` carries an `error`, or whose renderer leaves
-  `/health` unanswered three checks in a row (checked every 15 s). A renderer that
+  `/health` unanswered three checks in a row (checked every 15 s). A running tile whose
+  `/health` carries `"spot_interruption": true` (EC2's interruption notice, normally two minutes
+  ahead, which `fcvm-fleet-spot-notice.service` reads on the instance) gets its replacement
+  first: the tile stays `running` on its instance until the new one serves and has its scene,
+  is then reported `running` on that one at the same generation, and the old instance is
+  terminated 15 s later. While EC2 has no capacity the replacement is asked for again every
+  10 s; an instance that stops first is reported failed, and a replacement already launched is
+  the one waited for. A renderer that
   restarts on its instance (`fcvm-fleet-renderer.service` restarts it) answers with a new
   `boot_id`: the coordinator reads each tile's `/health` once a second (and once before the
   first scene post on an instance) and posts the scene and the budget again when the
