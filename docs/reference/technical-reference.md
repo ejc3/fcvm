@@ -5,7 +5,7 @@
 fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hypervisor/`), selected with `--hypervisor firecracker|cloud-hypervisor` (default: firecracker). Both cold-boot fcvm's kernel + initrd + rootfs and run a Podman container; fc-agent is injected at boot via initrd in both cases. Rootfs is Ubuntu 24.04 with systemd, Podman, and iproute2 for both.
 
 **Firecracker** (default)
-- **Kernel**: vmlinux or bzImage, boot args: `console=ttyS0 reboot=t panic=1 pci=off` on x86_64 (`reboot=k` on arm64)
+- **Kernel**: vmlinux or bzImage, boot args: `console=ttyS0 reboot=t panic=1 net.ifnames=0` on x86_64 (`reboot=k` on arm64). The virtio devices are on PCI (`--enable-pci`, from the kernel profile); `pci=off` replaces `net.ifnames=0` for a profile without it
 - **Rootfs**: ext4 or btrfs (via `--rootfs-type`)
 
 **Cloud Hypervisor** (ARM64)

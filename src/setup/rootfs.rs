@@ -4558,34 +4558,21 @@ branch = "agent/nv2"
         );
     }
 
-    /// A profile on the PCI transport keeps the guest's NIC named eth0: virtio-net is a
-    /// PCI device there and udev would rename it, and fc-agent and fcvm configure eth0
-    /// (a routed guest restored on the gpu profile came up with no global IPv6 at all).
+    /// A VM started without a kernel profile, or with the btrfs one, has its devices on PCI.
+    /// btrfs names no Firecracker of its own, and a restore of it takes the default profile's
+    /// arguments only when it sets none, so both set them.
     #[test]
-    fn every_pci_transport_profile_keeps_the_guest_nic_eth0() {
+    fn the_default_and_btrfs_profiles_run_on_pci() {
         let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
-        let mut pci = 0;
-        for (name, arches) in &plan.kernel_profiles {
-            for (arch, profile) in arches {
-                let on_pci = profile
-                    .firecracker_args
-                    .as_deref()
-                    .is_some_and(|a| a.split_whitespace().any(|w| w == "--enable-pci"));
-                if !on_pci {
-                    continue;
-                }
-                pci += 1;
-                let args = profile.boot_args.as_deref().unwrap_or("");
+        for name in ["default", "btrfs"] {
+            for arch in ["arm64", "amd64"] {
+                let args = plan.kernel_profiles[name][arch].firecracker_args.as_deref();
                 assert!(
-                    args.split_whitespace().any(|w| w == "net.ifnames=0"),
-                    "kernel_profiles.{name}.{arch} is on the PCI transport without net.ifnames=0 in boot_args ({args:?})"
+                    crate::gpu::pci_transport_enabled(args),
+                    "kernel_profiles.{name}.{arch}: {args:?}"
                 );
             }
         }
-        assert!(
-            pci > 0,
-            "no profile on the PCI transport: the check saw nothing"
-        );
     }
 
     /// The fork commits whose x86_64 snapshot load ends with a paravirtual kick for every
