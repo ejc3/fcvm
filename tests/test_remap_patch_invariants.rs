@@ -93,7 +93,10 @@ fn remap_opcode_is_out_of_mainlines_reach() {
     let kernel = remap_opcode("kernel/patches/0001-fuse-add-remap_file_range-support.patch");
     let libfuse = remap_opcode("fuse-pipe/tests/libfuse_remap/libfuse-remap.patch");
     assert_eq!(kernel, 0xfc54, "the kernel patch and the fuser fork differ");
-    assert_eq!(libfuse, kernel, "the libfuse patch and the kernel patch differ");
+    assert_eq!(
+        libfuse, kernel,
+        "the libfuse patch and the kernel patch differ"
+    );
 }
 
 /// The clone length must be derived from the REQUEST, not from the 32-bit reply.

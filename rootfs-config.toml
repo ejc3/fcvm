@@ -847,7 +847,7 @@ default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "41b27bd16305"
-kernel_artifact_sha256 = "f2929367749afcc7006249a9b72e1beb6ef0f393f24ade74ea5480ae479f763a"
+kernel_artifact_sha256 = "a02960d485fbd27efabc2fc1a010872605c0d6d1559afeee900f78eb3b2e4410"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
