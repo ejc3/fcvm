@@ -1,10 +1,12 @@
-//! How an `fcvm` child tells the process that started it that its VM is healthy.
+//! How an `fcvm` child tells the process that started it that its VM is healthy, or why it is
+//! ending without one.
 //!
 //! The parent gives the child the write end of a pipe as its stdin and sets
 //! [`NOTICE_ENV`]. The child takes the pipe before it starts anything of its own, leaves
 //! /dev/null as its stdin, and writes the VM's state (one JSON object) once the state file says
 //! Healthy or Stopped. It is written once and then closed, so the parent reads to the end of
-//! the pipe. An end with nothing before it means the child went without either.
+//! the pipe. A child that ends with an error before that writes the error's last line instead,
+//! as `{"failed": "..."}`. An end with nothing before it means the child went without any of these.
 //!
 //! The pipe is passed as stdin because std places it there itself. Any other descriptor would
 //! need a `pre_exec` hook, and with one std forks instead of using `posix_spawn` (see
@@ -12,6 +14,7 @@
 
 use crate::state::VmState;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
@@ -22,6 +25,24 @@ pub const NOTICE_ENV: &str = "FCVM_READY_NOTICE_ON_STDIN";
 
 /// This process's side of the pipe, until the notice is sent.
 static NOTICE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// The most characters of an error that [`send_failure`] sends.
+const FAILURE_CHARS: usize = 500;
+
+/// What a child wrote about itself.
+#[derive(Debug)]
+pub enum Notice {
+    /// The state of its VM, Healthy or Stopped.
+    State(Box<VmState>),
+    /// The last line of the error it is ending with.
+    Failed(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Failure {
+    failed: String,
+}
 
 /// The parent's end of a child's pipe.
 pub struct ReadyNotice(tokio::net::unix::pipe::Receiver);
@@ -36,8 +57,8 @@ pub fn channel() -> Result<(ReadyNotice, std::process::Stdio)> {
 }
 
 impl ReadyNotice {
-    /// The state the child reported, or None when it closed the pipe without one.
-    pub async fn received(mut self) -> Result<Option<VmState>> {
+    /// What the child reported, or None when it closed the pipe without a word.
+    pub async fn received(mut self) -> Result<Option<Notice>> {
         let mut json = Vec::new();
         self.0
             .read_to_end(&mut json)
@@ -46,9 +67,12 @@ impl ReadyNotice {
         if json.is_empty() {
             return Ok(None);
         }
+        if let Ok(failure) = serde_json::from_slice::<Failure>(&json) {
+            return Ok(Some(Notice::Failed(failure.failed)));
+        }
         serde_json::from_slice(&json)
             .context("parsing a ready notice")
-            .map(Some)
+            .map(|state| Some(Notice::State(Box::new(state))))
     }
 }
 
@@ -100,8 +124,36 @@ pub fn send(state: &VmState) {
     }
 }
 
-fn write_notice(mut pipe: std::fs::File, state: &VmState) -> Result<()> {
-    let json = serde_json::to_vec(state).context("encoding the VM's state")?;
+/// Send a waiting parent the last line of the error this process is ending with. `said` must
+/// already have its URL queries cut.
+pub fn send_failure(said: &str) {
+    let Some(pipe) = NOTICE.lock().unwrap().take() else {
+        return;
+    };
+    let failure = Failure {
+        failed: last_line(said),
+    };
+    if let Err(error) = write_notice(pipe, &failure) {
+        tracing::debug!(error = %format!("{error:#}"), "sending the failure to the parent");
+    }
+}
+
+/// The last line of `said` that says something, without control characters, cut to
+/// [`FAILURE_CHARS`].
+fn last_line(said: &str) -> String {
+    said.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(FAILURE_CHARS)
+        .collect()
+}
+
+fn write_notice(mut pipe: std::fs::File, notice: &impl Serialize) -> Result<()> {
+    let json = serde_json::to_vec(notice).context("encoding the notice")?;
     pipe.write_all(&json).context("writing to the parent")
 }
 
@@ -115,6 +167,20 @@ mod tests {
         state
     }
 
+    fn state_of(notice: Option<Notice>) -> VmState {
+        match notice {
+            Some(Notice::State(state)) => *state,
+            other => panic!("not a state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_is_the_last_line_cut_short() {
+        assert_eq!(last_line("Error: a: b\nwhy it failed\n\n"), "why it failed");
+        assert_eq!(last_line("one\x1b[31m"), "one[31m");
+        assert_eq!(last_line(&"é".repeat(600)).chars().count(), FAILURE_CHARS);
+    }
+
     /// The parent hears the state as it was written, from a child that got the pipe as stdin.
     #[tokio::test]
     async fn the_parent_receives_what_the_child_wrote() {
@@ -126,7 +192,7 @@ mod tests {
             .stdin(stdin)
             .spawn()
             .unwrap();
-        let heard = notice.received().await.unwrap().expect("a state");
+        let heard = state_of(notice.received().await.unwrap());
         assert_eq!(serde_json::to_string(&heard).unwrap(), json);
         assert!(child.wait().await.unwrap().success());
     }
@@ -162,6 +228,6 @@ mod tests {
         let heard = ReadyNotice(
             tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(reader)).unwrap(),
         );
-        assert_eq!(heard.received().await.unwrap().unwrap().vm_id, "vm-notice");
+        assert_eq!(state_of(heard.received().await.unwrap()).vm_id, "vm-notice");
     }
 }
