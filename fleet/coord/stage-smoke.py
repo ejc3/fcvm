@@ -1373,6 +1373,15 @@ def prove_audit(connection, probe, connect, fetch, admit, always=False, expiry=F
 STARTS_WARM_SECONDS = 30
 STARTS_WINDOW_SECONDS = 30
 STARTS_LEAST_PER_SECOND = 1000
+
+
+def starts_least(rate):
+    """The mean the probe requires of a Starts host that says it aims at `rate` a second (its entry's
+    `rate`): 95% of it, and never less than STARTS_LEAST_PER_SECOND."""
+    aimed = rate if isinstance(rate, int) and not isinstance(rate, bool) else 0
+    return max(STARTS_LEAST_PER_SECOND, aimed * 95 // 100)
+
+
 # The most a rate probe waits for its stream beyond the seconds it measures: a hang guard.
 STARTS_RATE_HANG_SECONDS = STARTS_WARM_SECONDS + STARTS_WINDOW_SECONDS + 120
 
@@ -1992,7 +2001,8 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
                 probe.detail.update(prove_pages_grants(connection, probe, lambda: Socket(socket_url, opener=open_tls),
                                                        content_fetcher(open_tls, host, port), admit))
             elif mode == "starts":
-                probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe) if rate
+                probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe,
+                                                  least=starts_least(tile.get("rate"))) if rate
                                 else prove_starts(connection, deadline, probe))
                 probe.detail.update(prove_audit(connection, probe, lambda: Socket(socket_url, opener=open_tls),
                                                 content_fetcher(open_tls, host, port), admit, always=rate, expiry=rate))
@@ -3389,7 +3399,7 @@ def met_no_instance(probe):
 def starts_host_probe(entry, family, resolvers, until, admission, viewer):
     """The probe of one Starts host's stream and rate, with the viewer's seat held meanwhile."""
     tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
-            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
+            "frame_url": entry["url"], "frame_url_v4": entry["v4_url"], "rate": entry.get("rate")}
     step("viewer path")
     token = (admission.get("direct") or {}).get("value")
     return while_seated(until, lambda: probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True))

@@ -6916,6 +6916,21 @@ class StartsHostTests(unittest.TestCase):
         params = inspect.signature(smoke.prove_starts_rate).parameters
         self.assertEqual((params["warm"].default, params["seconds"].default, params["least"].default), (30, 30, 1000))
 
+    def test_the_probe_requires_95_percent_of_the_rate_the_host_aims_at(self):
+        for rate, least in ((1300, 1235), (1050, 1000), (150, 1000), (None, 1000), ("1300", 1000), (True, 1000)):
+            with self.subTest(rate=rate):
+                self.assertEqual(smoke.starts_least(rate), least)
+        asked = []
+        def prove(*args, **kw):
+            asked.append(kw.get("least"))
+            raise AssertionError("measured")
+        for rate in (1300, None):
+            tile = {"id": "starts-host", "frame_url": self.entry()["url"], "frame_url_v4": self.entry()["v4_url"], "rate": rate}
+            with patch.object(smoke, "Socket", lambda *a, **k: unittest.mock.MagicMock()), patch.object(smoke, "opener", lambda *a: None), \
+                    patch.object(smoke, "prove_starts_rate", prove):
+                smoke.probe_tile("starts", "fcvm", tile, "v6", None, "v-1", [], rate=True)
+        self.assertEqual(asked, [1235, 1000])
+
     # ---- finding the host, and what the viewer leaves behind ----
 
     def entry(self, **kw):
@@ -6962,7 +6977,7 @@ class StartsHostTests(unittest.TestCase):
         return probe
 
     def test_a_host_with_both_names_is_probed_for_the_rate_over_the_family(self):
-        state = {"starts": {"hosts": [self.entry(), self.gpu()]}}
+        state = {"starts": {"hosts": [self.entry(rate=1300), self.gpu()]}}
         failed, lines, probes = self.path(state, self.passing(), family="v6")
         self.assertEqual(failed, 0)
         (args, kw), = probes
@@ -6971,6 +6986,7 @@ class StartsHostTests(unittest.TestCase):
         self.assertTrue(kw["rate"])
         self.assertEqual(args[2]["frame_url"], self.entry()["url"])
         self.assertEqual(args[2]["frame_url_v4"], self.entry()["v4_url"])
+        self.assertEqual(args[2]["rate"], 1300)
         self.assertEqual(lines[0]["meanPerS"], 1100)
         self.assertEqual(lines[-2]["failed"], 0)
         self.assertEqual(lines[-1], {"family": "v6", "startsOwnHost": "passed"})
