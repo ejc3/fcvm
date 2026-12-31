@@ -303,6 +303,18 @@ const GOLD: [(u8, u8, u8); 5] = [
 
 const NIGHT: (u8, u8, u8) = (9, 11, 26);
 
+/// How soon a New Year flap is flipped: 0 a number (gold, with nothing written on it), 1 the
+/// greeting, 2 the sparkles, which are all a host short of starts may leave out.
+pub fn new_year_rank(r: u8, glyph: u8) -> u8 {
+    if glyph == b' ' && r > 200 {
+        0
+    } else if glyph.is_ascii_uppercase() {
+        1
+    } else {
+        2
+    }
+}
+
 /// Fired from four steps before midnight, so that the first ones open on it.
 const NEW_YEAR_BURSTS: [Burst; 7] = [
     burst(7.0, 5.0, 0, (245, 82, 86)),
@@ -340,11 +352,6 @@ fn mark_digits(
 }
 
 /// Draw the marked digits, and one flap of sky around them so that nothing changes their shape.
-/// Whether a New Year flap is part of a number: gold, with nothing written on it.
-pub fn is_digit(r: u8, glyph: u8) -> bool {
-    glyph == b' ' && r > 200
-}
-
 fn draw_marks(buf: &mut [u8], marks: &[u8]) {
     let (cols, rows) = (i32::from(BOARD_COLS), i32::from(BOARD_ROWS));
     let at = |x: i32, y: i32| {

@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
-    diff_board_frames, is_digit, remember_tile_index, render_scene_frame, wave_order,
+    diff_board_frames, new_year_rank, remember_tile_index, render_scene_frame, wave_order,
     FULL_BOARD_SCENE, NEW_YEAR_SCENE, NEW_YEAR_STEPS, REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
@@ -1858,11 +1858,18 @@ impl ShowSessionState {
             let target_buf = render_scene_frame(scene_id, self.show_step);
             let mut changed = diff_board_frames(cur_board, &target_buf);
             if by_clock.is_some() {
-                // What a slow host still had to flip is in this too. The number goes first.
+                // What a slow host still had to flip is in this too. The number goes first, then
+                // the greeting; the sparkles start lower at each step, so that none of the board
+                // goes without. A flap in flight, up to a beat with music on, waits for a step
+                // after it has landed.
                 self.pending.clear();
+                changed.retain(|d| !self.is_flying(d.tile));
+                let first = self.show_step as usize * 280 % BOARD_TILES;
                 changed.sort_by_key(|d| {
-                    let shown = &cur_board[usize::from(d.tile) * 4..];
-                    !is_digit(d.r, d.glyph) && !is_digit(shown[0], shown[3])
+                    let tile = usize::from(d.tile);
+                    let rank = new_year_rank(d.r, d.glyph)
+                        .min(new_year_rank(cur_board[tile * 4], cur_board[tile * 4 + 3]));
+                    (rank, (tile + BOARD_TILES - first) % BOARD_TILES)
                 });
             }
             for d in changed {
@@ -2039,7 +2046,7 @@ async fn run_launcher(
                     let Some((store_slot, permit)) = slot else {
                         break;
                     };
-                    let next = if full_board {
+                    let next = if full_board || scene_id == NEW_YEAR_SCENE {
                         show_state.pop_wave().map(|(t, flying)| (t, Some(flying)))
                     } else {
                         show_state.pop_next(is_paint).map(|t| (t, None))
@@ -6842,39 +6849,59 @@ exit 1
     }
 
     /// The shared GPU host starts 150 VMs a second, half of what every step of New Year takes. 10
-    /// has 180 flaps and 9 changes 156 of them; from 8 on, each number is whole within its second.
+    /// has 180 flaps and 9 changes 156 of them; from 8 on, each number is whole within its second,
+    /// also with music on, when a VM holds its flap and its slot for the beat and the slots allow
+    /// 256 starts a second at most. The greeting stands from two seconds after midnight to the
+    /// loop's last second, which takes it down.
     #[test]
     fn a_host_too_slow_for_every_step_still_shows_the_numbers() {
-        let gold =
-            |frame: &[u8]| -> Vec<bool> { frame.chunks(4).map(|c| is_digit(c[0], c[3])).collect() };
-        let mut s = ShowSessionState::new();
-        let mut board = vec![0u8; BOARD_TILES * 4];
-        let (t0, start) = (Instant::now(), 32_000 * 55_000_000u64 + 7_300);
-        let (mut accum, mut flying, mut whole) = (0, Vec::<TileTarget>::new(), 0);
-        for ms in (0..100_000).step_by(50) {
-            for t in flying.drain(..) {
-                let o = usize::from(t.tile) * 4;
-                board[o..o + 4].copy_from_slice(&[t.r, t.g, t.b, t.glyph]);
+        let of_rank = |frame: &[u8], rank: u8| -> Vec<u8> {
+            let shown = |c: &[u8]| (new_year_rank(c[0], c[3]) == rank) as u8 * c[3];
+            frame.chunks(4).map(shown).collect()
+        };
+        for (rate, armed) in [(150, false), (150, true), (1300, true)] {
+            let mut s = ShowSessionState::new();
+            let mut board = vec![0u8; BOARD_TILES * 4];
+            let (t0, start) = (Instant::now(), (32_000 * 55_000_000u64 + 7_300) * 1000);
+            let (mut accum, mut flying, mut whole) = (0, Vec::new(), 0);
+            for ms in (0..100_000u64).step_by(50) {
+                let now_us = start + ms * 1000;
+                flying.retain(|(lands, t, _): &(u64, TileTarget, InFlight)| {
+                    if *lands <= now_us {
+                        let o = usize::from(t.tile) * 4;
+                        board[o..o + 4].copy_from_slice(&[t.r, t.g, t.b, t.glyph]);
+                    }
+                    *lands > now_us
+                });
+                let at = now_us / 1000 % 32_000;
+                let rank = match at {
+                    2_000..10_000 => 0,
+                    12_000..31_000 => 1,
+                    _ => 2,
+                };
+                if ms > 10_000 && rank < 2 && at % 1000 == 950 {
+                    let want = render_scene_frame(NEW_YEAR_SCENE, (at / 1000) as u32 * 5 + 4);
+                    let same = of_rank(&board, rank) == of_rank(&want, rank);
+                    assert!(same, "{rate}/s, music {armed}, {at} ms of the song");
+                    whole += 1;
+                }
+                let count = tick_dispatch_count(rate, &mut accum) as usize;
+                let (now, clock) = (
+                    t0 + Duration::from_millis(ms),
+                    scene_clock_ms(now_us, armed),
+                );
+                s.refresh_at(now, clock, 2, NEW_YEAR_SCENE, &board, count);
+                for _ in 0..count.min(MAX_DEFAULT_SLOTS - flying.len()) {
+                    let Some((target, guard)) = s.pop_wave() else {
+                        break;
+                    };
+                    let ready = now_us + 45_000;
+                    let beat = next_beat_target_us(ready, BEAT_PERIOD_US);
+                    flying.push((if armed { beat } else { ready }, target, guard));
+                }
             }
-            let clock = start + ms;
-            let at = clock % 32_000;
-            if ms > 10_000 && (2_000..10_000).contains(&at) && at % 1000 == 950 {
-                let want = render_scene_frame(NEW_YEAR_SCENE, (at / 1000) as u32 * 5 + 4);
-                assert!(gold(&board) == gold(&want), "at {at} ms of the song");
-                whole += 1;
-            }
-            let count = tick_dispatch_count(150, &mut accum) as usize;
-            s.refresh_at(
-                t0 + Duration::from_millis(ms),
-                clock,
-                2,
-                NEW_YEAR_SCENE,
-                &board,
-                count,
-            );
-            flying.extend(s.pending.drain(..count.min(s.pending.len())));
+            assert!(whole >= 67, "{whole}");
         }
-        assert_eq!(whole, 24);
     }
 
     /// With music on, the rows of a number come in three steps and all wait for one beat: the

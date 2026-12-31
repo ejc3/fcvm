@@ -33,7 +33,7 @@ import {
   DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
-  isDigit,
+  newYearRank,
   NEW_YEAR_SCENE,
   newYearStep,
   REMEMBER_COUNT,
@@ -643,9 +643,11 @@ export class MockStarts {
         const changed = this.sceneDeltas(this.sceneStep);
         if (byClock === null) this.pendingDeltas.push(...changed);
         else {
-          // What a slow host still had to flip is in this too. The number goes first.
-          const digit = (d: (typeof changed)[number]) => isDigit(d.r, d.glyph) || isDigit(this.board[d.tile * 4]!, this.board[d.tile * 4 + 3]!);
-          this.pendingDeltas = [...changed.filter(digit), ...changed.filter((d) => !digit(d))];
+          // What a slow host still had to flip is in this too. The number goes first, then the greeting; the sparkles
+          // start lower at each step, so that none of the board goes without.
+          const order = ({ tile, r, glyph }: TileDelta): number =>
+            Math.min(newYearRank(r, glyph), newYearRank(this.board[tile * 4]!, this.board[tile * 4 + 3]!)) * BOARD_TILES + ((tile + BOARD_TILES - ((this.sceneStep * 280) % BOARD_TILES)) % BOARD_TILES);
+          this.pendingDeltas = changed.sort((a, b) => order(a) - order(b));
         }
       }
       const batch = this.takeFlips(perTick);

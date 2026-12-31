@@ -534,8 +534,11 @@ const MIDNIGHT = 10 * COUNT_STEPS;
 /** The steps of the year and its fireworks after midnight. */
 const PARTY_STEPS = 110;
 
-/** Whether a New Year flap is part of a number: gold, with nothing written on it. */
-export const isDigit = (r: number, glyph: number): boolean => glyph === 32 && r > 200;
+/**
+ * How soon a New Year flap is flipped: 0 a number (gold, with nothing written on it), 1 the greeting, 2 the sparkles,
+ * which are all a host short of starts may leave out.
+ */
+export const newYearRank = (r: number, glyph: number): number => (glyph === 32 && r > 200 ? 0 : glyph >= 65 && glyph <= 90 ? 1 : 2);
 
 /** The New Year step a host draws at a clock's time, so that its song, which every page plays by that clock, ticks with the numbers. */
 export const newYearStep = (clockMs: number): number => Math.floor(clockMs / 200) % (MIDNIGHT + PARTY_STEPS);
