@@ -356,32 +356,32 @@ libc = "libc-2.39"
 sha256 = "3f563ca4de7c3c6364aa392f7ff0ea45941be89b913edd50911c6a1ffa24a0dd"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-0e99002a9217.bin"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "f4e92e7b4862d8c5e30d7171ab277cafbb1f2a82d5ded31f962fc019726a0993"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-2c8edca78b5c.bin"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "24e6deb03cd7dfafa3949e9b6b6f7e21cf0ee5edf2d98c4d692a4cc448bcaca8"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-7d64cbe11f4c.bin"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
+name = "firecracker-default-05c3d27a3159.bin"
+commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "bb9eabe06bfd97c3e4ad631f077fb6bcaa84d1eb119d05451e078816ac197e6c"
+sha256 = "03d535b87358f50795e09257547e4395575d6001aecd2bde7ec0c63cfb00f83f"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-85132ad9d1da.bin"
-commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
+name = "firecracker-default-1ee3ec036696.bin"
+commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "7bf7dc779178438cad824d919dde5734a1ea59caf62f5e3c56aa7e8a45aa0f8a"
+sha256 = "6edc85d867445336c49bd87900be3cf773623707912a66d714a42843c59d58fb"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-591367513fd5.bin"
+commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "eb35f13c499ff5408fac86d843a66605a8d4115abaee59364ff2d14b0583c500"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-a456a445f9c9.bin"
+commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "786b4750a9aa6012a129f313224b89716001cbd0eab65f53a3b5c24f2270f392"
 
 # Rootfs Modification Plan
 #
