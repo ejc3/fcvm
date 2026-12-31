@@ -18,6 +18,12 @@ RUN git clone --depth 1 -b remap-file-range https://github.com/ejc3/libfuse.git
 
 WORKDIR /build/libfuse
 
+# The opcode the nested kernel sends (kernel/patches), and an operation table long enough for it
+RUN sed -i 's/FUSE_REMAP_FILE_RANGE\t= 54,/FUSE_REMAP_FILE_RANGE\t= 0xfc54,/' include/fuse_kernel.h && \
+    sed -i 's/define FUSE_MAXOP (CUSE_INIT + 1)/define FUSE_MAXOP (FUSE_REMAP_FILE_RANGE + 1)/' lib/fuse_lowlevel.c && \
+    grep -q 'FUSE_REMAP_FILE_RANGE.= 0xfc54,' include/fuse_kernel.h && \
+    grep -q 'FUSE_MAXOP (FUSE_REMAP_FILE_RANGE + 1)' lib/fuse_lowlevel.c
+
 # Build libfuse static library
 RUN meson setup build --default-library=static -Dexamples=false -Dtests=false -Duseroot=false && \
     ninja -C build
