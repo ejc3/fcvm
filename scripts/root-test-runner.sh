@@ -39,4 +39,9 @@ if [ -n "${FCVM_CONFIG_DIR:-}" ] || [ -n "${XDG_CONFIG_HOME:-}" ]; then
 	unset SUDO_USER
 fi
 
+# `sudo -E` keeps the invoking user's XDG_RUNTIME_DIR. A root `podman build` under it
+# makes $XDG_RUNTIME_DIR/crun owned by root, and that user's rootless containers then fail
+# with "Permission denied" until it is removed (#3227). Root's own default is /run/crun.
+unset XDG_RUNTIME_DIR
+
 exec setpriv --pdeathsig KILL "$@"

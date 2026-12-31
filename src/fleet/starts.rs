@@ -1766,6 +1766,17 @@ impl ShowSessionState {
     }
 
     fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
+        self.refresh_at(Instant::now(), board_rev, scene_id, cur_board, min_pending);
+    }
+
+    fn refresh_at(
+        &mut self,
+        now: Instant,
+        board_rev: u64,
+        scene_id: u16,
+        cur_board: &[u8],
+        min_pending: usize,
+    ) {
         if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
             self.last_show_rev = board_rev;
             self.last_scene_id = scene_id;
@@ -1796,7 +1807,7 @@ impl ShowSessionState {
                     self.pending.push_back(target);
                 }
             }
-            self.last_advance = Instant::now();
+            self.last_advance = now;
         } else if scene_id == FULL_BOARD_SCENE {
             // The next frame is queued before this one runs out, with no pause between frames.
             let ready = self.pending.iter().filter(|p| !self.is_flying(p.tile));
@@ -1810,10 +1821,17 @@ impl ShowSessionState {
             }
         } else if scene_id != 4
             && self.pending.len() < min_pending
-            && self.last_advance.elapsed() >= Duration::from_millis(200)
+            && now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP
         {
             self.show_step = self.show_step.wrapping_add(1);
-            self.last_advance = Instant::now();
+            // Counted from when the step was due, so that a tick a little early or late moves no
+            // later step. A host that needed longer for this one goes on from now.
+            let due = self.last_advance + SCENE_STEP;
+            self.last_advance = if now < due + LAUNCH_TICK / 2 {
+                due
+            } else {
+                now
+            };
             let target_buf = render_scene_frame(scene_id, self.show_step);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
@@ -1833,6 +1851,9 @@ impl ShowSessionState {
 
 /// The launcher's pacing tick: each tick grants `rate / 20` starts.
 const LAUNCH_TICK: Duration = Duration::from_millis(50);
+
+/// The time between two steps of a Show scene, on a host that starts a step's VMs in less.
+const SCENE_STEP: Duration = Duration::from_millis(200);
 
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
@@ -3210,6 +3231,11 @@ pub fn report_store(store: &Path, kind: &crate::paths::DataDirKind) {
 /// A clone holds privately only the pages it writes, so the size costs little per clone.
 const BASE_MEMORY_MIB: u32 = 256;
 
+/// The base VM's name server, itself, where nothing serves names. A start answers one PING over
+/// vsock and looks no name up. Without a server of its own, each start asks the host's which of
+/// them answer, and the guest is not told to go on before a silent one has had its 100 ms.
+const BASE_DNS: &str = "127.0.0.1";
+
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
 /// uses them, and in its 128 MiB they left so little memory that the guest read its programs
 /// back from the disk again and again, the OOM killer ran, and the boot could take longer than
@@ -3291,7 +3317,10 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
 /// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
 /// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
 /// demo may be cloning from it.
-async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+///
+/// Returns what to tell the operator of one that works and is slower: made without a name server
+/// (`BASE_DNS`), it has each start ask the host's.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<Option<String>> {
     let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
         .load_snapshot(tag)
         .await
@@ -3310,7 +3339,14 @@ async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
             store = store_dir.display(),
         );
     }
-    Ok(())
+    Ok(made.source_dns_override().is_none().then(|| {
+        format!(
+            "snapshot {tag} in {store} was made without --dns, so each start asks the host's name \
+             servers, 100 ms when one is silent: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            store = store_dir.display(),
+        )
+    }))
 }
 
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
@@ -3328,7 +3364,9 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
-        check_base_snapshot(store_dir, tag).await?;
+        if let Some(slower) = check_base_snapshot(store_dir, tag).await? {
+            warn!("{slower}");
+        }
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -3358,6 +3396,8 @@ async fn ensure_base_snapshot(
         &BASE_MEMORY_MIB.to_string(),
         "--cpu",
         "1",
+        "--dns",
+        BASE_DNS,
     ])
     .arg("--vsock-dir")
     .arg(vsock_tmp.path())
@@ -3491,6 +3531,77 @@ async fn ensure_base_snapshot(
     Ok(())
 }
 
+/// How long the recording restore may run: a hang guard, not a budget.
+const RECORD_GUARD: Duration = Duration::from_secs(60);
+
+/// Records the base snapshot's write set from a clone that answers PINGs, before the board starts
+/// VMs from it. `snapshot create`'s probe is asked nothing, so its set lacks the pages the guest
+/// writes for its first answer, and each start copies them on demand. The first clone that lives
+/// for `write_set::RECORD_AFTER` would replace that set, but no start here lives that long. Flat
+/// out on a c8gd.metal-48xl the recorded set gave 1,439 verified starts a second against
+/// 1,276 (four one-minute rounds each).
+///
+/// A set is a hint: without one the board runs as before, so a failure is logged.
+async fn record_base_write_set(
+    fcvm_bin: &Path,
+    store_dir: &Path,
+    tag: &str,
+    run_id: &str,
+    guest_key: &[u8; 32],
+) {
+    let recorded = async {
+        let dir = store_dir.join("snapshots").join(tag);
+        if !crate::storage::write_set::Target::installed(&dir)?.unrecorded() {
+            return Ok(None);
+        }
+        let vsock = tempfile::tempdir().context("create tempdir for the recording's vsock")?;
+        let name = format!("starts-record-{run_id}");
+        let mut cmd = crate::commands::podman::restore_probe_command(fcvm_bin, tag, &name);
+        cmd.args(["--record-write-set", "--publish"])
+            .arg(crate::commands::snapshot::PUBLISH_NONE)
+            .arg("--vsock-dir")
+            .arg(vsock.path())
+            .env("FCVM_DATA_DIR", store_dir);
+        let sock = vsock.path().join("vsock.sock");
+        let never = tokio_util::sync::CancellationToken::new();
+        let mut answers = 0u64;
+        {
+            let restore = crate::commands::podman::run_recording(&mut cmd, RECORD_GUARD, &never);
+            let ask = async {
+                loop {
+                    let req = GuestReq::ping(answers + 1, 0, 0x00FF_FFFF, b'*');
+                    let wait = Duration::from_millis(500);
+                    if let Ok(reply) = vsock_guest_rpc(&sock, GUEST_VSOCK_PORT, req, wait).await {
+                        answers += u64::from(reply.verify_mac(guest_key, answers + 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                done = restore => done?,
+                () = ask => unreachable!("asking never ends"),
+            }
+        }
+        anyhow::ensure!(
+            crate::storage::write_set::Target::installed(&dir)?
+                .recorded()
+                .is_some(),
+            "the recording restore left no set"
+        );
+        anyhow::ensure!(answers > 0, "the recording clone answered no PING");
+        Ok(Some(answers))
+    };
+    match recorded.await {
+        Ok(None) => {}
+        Ok(Some(answers)) => {
+            info!(store = %store_dir.display(), %tag, answers, "recorded the starts base write set")
+        }
+        Err(e) => {
+            warn!(store = %store_dir.display(), %tag, error = %format!("{e:#}"), "could not record the starts base write set")
+        }
+    }
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
         bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
@@ -3586,6 +3697,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
             )
             .await?;
         }
+        // Before any start: a start that holds a generation's recording runs without a set.
+        futures_util::future::join_all(seen.iter().map(|store_dir| {
+            record_base_write_set(&fcvm_bin, store_dir, &tag, &run_id, &DEFAULT_GUEST_KEY)
+        }))
+        .await;
         Some(tag)
     } else {
         args.snapshot
@@ -3675,6 +3791,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_starts::scenes::NEW_YEAR_SCENE;
     use futures_util::FutureExt;
 
     fn test_cfg(
@@ -4059,7 +4176,7 @@ mod tests {
         let made = dir.path().join("snapshots/starts-base");
         std::fs::create_dir_all(&made).unwrap();
         // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
-        let reuse = |network: &'static str, memory_mib: u32| {
+        let reuse = |network: &'static str, memory_mib: u32, dns: Option<&str>| {
             let config = serde_json::json!({
                 "name": "starts-base",
                 "vm_id": "x",
@@ -4078,6 +4195,7 @@ mod tests {
                     "vcpu": 1,
                     "memory_mib": memory_mib,
                     "network_mode": network,
+                    "dns_override": dns,
                     "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
                 }
             })
@@ -4099,9 +4217,19 @@ mod tests {
                 reused.map_err(|e| format!("{e:#}"))
             }
         };
-        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        reuse("rootless", BASE_MEMORY_MIB, None).await.unwrap();
+        // One made before the base VM had a name server of its own works, and the operator is told.
+        let told = check_base_snapshot(dir.path(), "starts-base")
+            .await
+            .unwrap();
+        assert!(told.is_some_and(|told| told.contains("snapshots delete starts-base")));
+        reuse("rootless", BASE_MEMORY_MIB, Some(BASE_DNS))
+            .await
+            .unwrap();
+        let told = check_base_snapshot(dir.path(), "starts-base").await;
+        assert_eq!(told.unwrap(), None);
         for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
-            let refused = reuse(network, memory_mib)
+            let refused = reuse(network, memory_mib, Some(BASE_DNS))
                 .await
                 .expect_err("a snapshot made another way was reused");
             for said in [
@@ -5950,6 +6078,88 @@ exec sleep 30
         assert_eq!(given, format!("loglevel=7 {}", base_boot_args(None)));
     }
 
+    /// The base's write set is recorded once, from a clone that has answered a PING. The probe of
+    /// `snapshot create` is asked nothing and no start lives long enough to record one, so the
+    /// board ran on a set without the pages of the guest's first answer.
+    #[tokio::test]
+    async fn the_base_write_set_is_recorded_from_a_clone_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let base = store.join("snapshots/starts-base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("memory.bin"), "m").unwrap();
+        let config = serde_json::json!({
+            "name": "starts-base",
+            "generation_id": uuid::Uuid::new_v4(),
+            "network_boundary_version":
+                crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+            "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "vm_id": "vm-1",
+            "memory_path": base.join("memory.bin"),
+            "vmstate_path": "/v",
+            "disk_path": "/d",
+            "created_at": "2024-01-15T10:30:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "localhost/fcvm-starts:test",
+                "vcpu": 1,
+                "memory_mib": BASE_MEMORY_MIB,
+                "network_mode": "rootless",
+                "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+            }
+        });
+        std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+        let set = crate::storage::write_set::Target::installed(&base).unwrap();
+        let (guest, front) = (dir.path().join("guest.sock"), dir.path().join("front.sock"));
+        let (answered, runs) = (dir.path().join("answered"), dir.path().join("runs"));
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            DEFAULT_GUEST_KEY,
+        ));
+        let listener = UnixListener::bind(&front).unwrap();
+        tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                while let Ok((mut host, _)) = listener.accept().await {
+                    let mut vm = UnixStream::connect(&guest).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut host, &mut vm).await;
+                    std::fs::write(&answered, "").unwrap();
+                }
+            }
+        });
+        // The clone records its set, and is gone, only after its guest has answered.
+        let fake = fake_fcvm(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$FCVM_DATA_DIR $*\" >> '{runs}'\n\
+                 while [ \"$1\" != --vsock-dir ]; do shift; done\nln -s '{front}' \"$2/vsock.sock\"\n\
+                 while [ ! -e '{answered}' ]; do sleep 0.02; done\necho '0 4096' > '{set}'\n",
+                runs = runs.display(),
+                front = front.display(),
+                answered = answered.display(),
+                set = set.sidecar().display(),
+            ),
+        );
+        for _ in 0..2 {
+            let record =
+                record_base_write_set(&fake, &store, "starts-base", "run1", &DEFAULT_GUEST_KEY);
+            tokio::time::timeout(HANG_GUARD, record).await.unwrap();
+        }
+        assert!(set.recorded().is_some());
+        let runs = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(runs.lines().count(), 1, "recorded once: {runs}");
+        assert!(runs.starts_with(&format!("{} snapshot run", store.display())));
+        assert!(runs.contains("--record-write-set") && runs.contains("--publish none"));
+        // Every store's, before the board takes a start.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..];
+        assert!(
+            body.find("record_base_write_set(").unwrap() < body.find("start_store_pools(").unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn ensure_base_snapshot_masks_unused_units_and_drains_large_stderr() {
         use std::os::unix::fs::PermissionsExt;
@@ -5961,6 +6171,7 @@ exec sleep 30
         let vsock_record = dir.path().join("vsock-dir.txt");
         let boot_args_record = dir.path().join("boot-args.txt");
         let mem_record = dir.path().join("mem.txt");
+        let dns_record = dir.path().join("dns.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -5980,6 +6191,9 @@ if [ "$sub" = "podman" ]; then
       shift 2
     elif [ "$1" = "--mem" ]; then
       printf '%s' "$2" > "{mem_record}"
+      shift 2
+    elif [ "$1" = "--dns" ]; then
+      printf '%s' "$2" > "{dns_record}"
       shift 2
     else
       shift
@@ -6008,6 +6222,7 @@ exit 1
 "#,
             boot_args_record = boot_args_record.display(),
             mem_record = mem_record.display(),
+            dns_record = dns_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -6057,6 +6272,9 @@ exit 1
             .parse()
             .unwrap();
         assert!(mem >= 256, "the base VM boots with {mem} MiB");
+        // Its own name server, so that no start waits for one of the host's that is silent.
+        let dns = std::fs::read_to_string(&dns_record).unwrap_or_default();
+        assert_eq!(dns, "127.0.0.1", "the base VM's --dns");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
@@ -6580,7 +6798,7 @@ exit 1
         s.pending.clear();
         s.refresh(2, 1, &dark, 50);
         assert!(s.pending.is_empty(), "stepped inside the floor");
-        s.last_advance = Instant::now() - Duration::from_millis(200);
+        s.last_advance = Instant::now() - SCENE_STEP;
         let shown = render_scene_frame(1, 0);
         s.refresh(2, 1, &shown, 50);
         let want: Vec<u16> = diff_board_frames(&shown, &render_scene_frame(1, 1))
@@ -6589,6 +6807,48 @@ exit 1
             .collect();
         assert!(!want.is_empty() && want.len() < BOARD_TILES);
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
+    }
+
+    /// Ticks come every 50 ms, some a little early. New Year's numbers stay five steps, a second.
+    #[test]
+    fn a_scene_steps_every_200_ms_though_ticks_come_a_little_early_or_late() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        let mut stepped = Vec::new();
+        for tick in 1..=200u64 {
+            s.pending.clear();
+            let before = s.show_step;
+            let early = [0, 900, 0, 400][(tick % 4) as usize] + tick % 7 * 100;
+            let now = t0 + Duration::from_micros(tick * 50_000 - early);
+            s.refresh_at(now, 2, NEW_YEAR_SCENE, &dark, 50);
+            if s.show_step != before {
+                stepped.push(tick);
+            }
+        }
+        assert_eq!(stepped, (1..=50).map(|n| n * 4).collect::<Vec<u64>>());
+    }
+
+    /// A host that needed longer for a step goes on from there. It does not hurry to catch up.
+    #[test]
+    fn a_scene_that_fell_behind_does_not_catch_up() {
+        let mut s = ShowSessionState::new();
+        let dark = vec![0u8; BOARD_TILES * 4];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        s.refresh_at(t0, 2, NEW_YEAR_SCENE, &dark, 50);
+        assert!(s.pending.len() >= 50);
+        s.refresh_at(at(1000), 2, NEW_YEAR_SCENE, &dark, 50);
+        assert_eq!(s.show_step, 0, "stepped with flaps still waiting");
+        let steps: Vec<u32> = [1050, 1100, 1200, 1250, 1450]
+            .map(|ms| {
+                s.pending.clear();
+                s.refresh_at(at(ms), 2, NEW_YEAR_SCENE, &dark, 50);
+                s.show_step
+            })
+            .to_vec();
+        assert_eq!(steps, [1, 1, 1, 2, 3]);
     }
 
     #[tokio::test]

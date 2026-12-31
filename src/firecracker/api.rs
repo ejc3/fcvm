@@ -677,6 +677,11 @@ pub struct MemBackend {
     /// (`crate::storage::write_set`). Left out of the request when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_set_path: Option<String>,
+    /// File backend: the parts of the memory file that hold only zeros, as offset and length
+    /// (`crate::storage::SnapshotConfig::free_ranges`). Only a build whose version says
+    /// `free-ranges` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_ranges: Option<Vec<[u64; 2]>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

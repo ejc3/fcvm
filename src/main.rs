@@ -3,6 +3,7 @@ use clap::Parser;
 use fcvm::cli::Commands;
 use fcvm::utils::without_queries;
 use fcvm::{cli, commands, paths};
+use std::io::Write as _;
 use tracing::error;
 use tracing_log::LogTracer;
 use tracing_subscriber::EnvFilter;
@@ -58,7 +59,8 @@ fn raise_resource_limits() {
             return;
         }
     }
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "[fcvm] warning: failed to raise RLIMIT_NOFILE: {}",
         std::io::Error::last_os_error()
     );
@@ -86,7 +88,8 @@ fn fail(error: anyhow::Error) -> ! {
         match without_queries(&said, &arguments) {
             std::borrow::Cow::Borrowed(_) => parser.exit(),
             std::borrow::Cow::Owned(shown) => {
-                eprint!("{shown}");
+                // Ignored: `eprint!` panics on a broken stderr, which would change the status.
+                let _ = write!(std::io::stderr(), "{shown}");
                 std::process::exit(parser.exit_code())
             }
         }
@@ -98,7 +101,7 @@ fn fail(error: anyhow::Error) -> ! {
     if tracing::dispatcher::has_been_set() {
         error!("{shown}");
     } else {
-        eprintln!("{shown}");
+        let _ = writeln!(std::io::stderr(), "{shown}");
     }
     std::process::exit(commands::podman::process_exit_status(&error))
 }

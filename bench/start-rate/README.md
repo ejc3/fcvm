@@ -250,7 +250,9 @@ sudo BPFTRACE_MAX_MAP_KEYS=100000 bpftrace bench/start-rate/mmio.bt > $OUT.trace
 A page is one device. In a guest of the same snapshot, `/proc/iomem` (as root) names the serial
 console and each `virtio_mmio` device by address, and `/sys/bus/virtio/devices/virtioN/device`
 gives each one's kind (1 net, 2 block, 5 balloon, 19 vsock). A byte written to the serial console
-is one abort that returns to the VMM, plus the driver's status reads around each burst.
+is one abort that returns to the VMM, plus the driver's status reads around each burst. That was
+measured with the devices on MMIO. The default profile has them on PCI since, where `/proc/iomem`
+names each one's BAR.
 
 ## Fault path: time per kernel function
 

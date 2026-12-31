@@ -538,11 +538,13 @@ async fn restore(args: &PieceArgs, held: &mut Held, stages: &mut Stages) -> Resu
             backend_type: "Uffd".into(),
             backend_path: socket.display().to_string(),
             write_set_path: None,
+            free_ranges: None,
         },
         None => MemBackend {
             backend_type: "File".into(),
             backend_path: snapshot.join("memory.bin").display().to_string(),
             write_set_path: None,
+            free_ranges: None,
         },
     };
     let t = Instant::now();
