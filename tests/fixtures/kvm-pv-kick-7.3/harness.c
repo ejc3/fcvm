@@ -13,8 +13,6 @@
  *   kvm-pv-kick-7.3   kernel/patches-x86-host/0003-... (the x86_64 host kernel;
  *                     nested.amd64 links to it from kernel/patches-x86 and
  *                     phone.amd64 from kernel/patches-phone-7.3)
- *   kvm-pv-kick-6.16  kernel/patches-mountinfo/0004-... (the mountinfo pair;
- *                     the control links to it from kernel/patches-mountinfo-base)
  *
  * Each excerpt's header names its release, its URL, the SHA-256 of the whole
  * upstream file and the line range. To check one again:

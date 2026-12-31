@@ -43,7 +43,7 @@ seen on hardware.
 | Repair | Change | State |
 |---|---|---|
 | 1 | #2130: the x86_64 host kernel keeps a pending kick across a page-ready completion (`kernel/patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch`) | merged; the x64 runners booted it (kernel release `7.3.3-fcvm-2a778d7a8b2d`) from 10:33 UTC on 2026-11-25. The host kernel is now 7.3.8 with the same patch |
-| 1 | #2146: the same patch in the x86 guest kernels that run KVM themselves (nested, phone, the mountinfo pair) | merged |
+| 1 | #2146: the same patch in the x86 guest kernels that run KVM themselves (nested, phone, and the mountinfo pair, removed since) | merged |
 | 2 | #2135: after a snapshot load the Firecracker fork kicks each vCPU saved RUNNABLE in a guest that was offered `KVM_FEATURE_PV_UNHALT`; `rootfs-config.toml` pinned that fork (2a33289b55b7 for the default profile); every x86_64 pin since carries the kick (`every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore`, `src/setup/rootfs.rs`) | merged |
 | 3 (`REPAIRS.md`) | the VMM never writes `mp_state` to a live VM | the comment at the fork's one call is in #2135; the assertion and the test are not written |
 
@@ -275,8 +275,8 @@ hostops` prints, and compares each resulting state with what the rule book compu
 `kernel/patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch`
 applied. Each is compared with its rule book (`V614.kernel`, `V733.kernel`,
 `V733Patched.kernel`). No other release is run: not the releases between v6.14 and v7.3.3, not a
-distribution's kernel, and not the guest kernels that carry the same patch since #2146 (7.3.8,
-6.16.1).
+distribution's kernel, and not the guest kernels that carry the same patch since #2146
+(7.3.8).
 
 **Which functions**, 21 in v7.3.3 and 19 in v6.14 (which has no `kvm_set_mp_state` and one
 function for the async page fault enable test):

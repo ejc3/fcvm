@@ -101,12 +101,6 @@ Speed:
   [skip register copies that change nothing](kernel/patches-arm64-host/nv-guest-hypervisor-exits-without-calls.patch),
   and [keep small functions inline](kernel/patches-arm64-host/world-switch-helpers-inline.patch).
 
-### Test kernel only
-
-One patch [caches a slow search](kernel/patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch)
-in `/proc/<pid>/mountinfo`. With 994 mounts, reading that file took 0.51 s in a service's mount
-namespace and 0.0016 s outside it.
-
 ## Firecracker
 
 ### Starting from a snapshot
