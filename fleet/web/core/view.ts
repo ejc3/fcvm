@@ -1983,13 +1983,14 @@ export function wallView(input: WallInput): WallView {
   const pictureWhole = broadcast ? input.broadcastLatencyMs !== undefined && input.broadcastLatencyMs !== null : imageWhole(plan, s.frames);
   const returning = stillReturning(st, s.ui.returning, srvNow);
   const latestNudge = [...s.notices].reverse().find((n) => n.intent === "nudge")?.id ?? null;
+  const labels = stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone);
   return {
     ...common,
     ready: true,
     layout,
     tiles,
     score: scoreView({ st, now: srvNow, pending: pend, online }),
-    labels: stageLabels(covered ? null : layout, st.fleet.power.state === "awake", input.phone),
+    labels,
     play,
     toast: toastView(st, srvNow, s.you),
     feed: feedView(st, srvNow, s.you, 5),
@@ -2022,7 +2023,7 @@ export function wallView(input: WallInput): WallView {
     spec: specLine(st, s, planLayout?.image ?? null, input.dpr),
     lastRace: lastRaceLine(st),
     outOfRotation: outOfRotationLine(st),
-    race: covered ? null : raceOnImage(st, srvNow, layout?.image ?? null, layout?.split ?? 0.5),
+    race: covered ? null : raceOnImage(st, srvNow, layout?.image ?? null, layout?.split ?? 0.5, labels.sides[0] ? labels.sides[0].y + SIDE_TAG_H : 0),
     plan,
     seams: seamView(s, covered ? null : layout, tiles, input, returning),
     returning,
