@@ -64,12 +64,29 @@ impl GpuDriverImage {
 
 impl RuntimeConfig {
     /// The extra arguments a Firecracker spawned from this config receives: the
-    /// configured ones, else `FCVM_FIRECRACKER_ARGS`.
+    /// configured ones and `FCVM_FIRECRACKER_ARGS`.
     pub fn effective_firecracker_args(&self) -> Option<String> {
-        self.firecracker_args
-            .clone()
-            .or_else(|| std::env::var("FCVM_FIRECRACKER_ARGS").ok())
+        let own = std::env::var("FCVM_FIRECRACKER_ARGS").ok();
+        joined_firecracker_args(self.firecracker_args.as_deref(), own.as_deref())
     }
+}
+
+/// `configured`, then the options of `own` that it does not set. Firecracker refuses an option
+/// given twice, so one that both set keeps the configured value.
+fn joined_firecracker_args(configured: Option<&str>, own: Option<&str>) -> Option<String> {
+    let mut all: Vec<&str> = configured.unwrap_or("").split_whitespace().collect();
+    let set = all.clone();
+    let mut repeated = false;
+    for arg in own.unwrap_or("").split_whitespace() {
+        if arg.starts_with("--") {
+            repeated = set.contains(&arg);
+        }
+        // A repeated option's value goes with it.
+        if !repeated {
+            all.push(arg);
+        }
+    }
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 /// Vsock base port for volume servers (used by both podman and snapshot commands)
@@ -2129,6 +2146,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         let (mut disk_arrival, mut save_base, mut prefault, mut mem_map) =
             (false, false, false, false);
         let (mut prefault_list, mut prefault_map, mut copy_ahead) = (false, false, false);
+        let mut free_ranges = false;
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2144,6 +2162,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "prefault-list" => prefault_list = true,
                     "prefault-map" => prefault_map = true,
                     "copy-ahead" => copy_ahead = true,
+                    "free-ranges" => free_ranges = true,
                     _ => {}
                 }
             }
@@ -2163,6 +2182,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             prefault_list,
             prefault_map,
             copy_ahead,
+            free_ranges,
         });
     }
 
@@ -2207,6 +2227,8 @@ pub(crate) struct FirecrackerVersion {
     pub prefault_map: bool,
     /// Whether there is `/snapshot/copy-ahead` (`copy-ahead` after `+fcvm.`).
     pub copy_ahead: bool,
+    /// Whether a File-backend load takes `mem_backend.free_ranges` (`free-ranges` after `+fcvm.`).
+    pub free_ranges: bool,
 }
 
 /// The pages that Firecracker puts in before a VM on held memory runs
@@ -3353,6 +3375,8 @@ pub enum MemoryBackend {
         /// The snapshot generation's recorded write set (`storage::write_set`), which
         /// Firecracker populates writable before the VM runs, when the file exists.
         write_set: Option<PathBuf>,
+        /// The parts of the file that hold only zeros (`SnapshotConfig::free_ranges`).
+        free_ranges: Option<Vec<[u64; 2]>>,
     },
     /// Use UFFD server for on-demand page loading (used by snapshot clones).
     /// MISSING faults on anonymous memory, resolved with UFFDIO_COPY: lazy, but every
@@ -4176,6 +4200,8 @@ pub struct RestoreParams<'a> {
     pub gpus: &'a [String],
     /// The restoring host's identity, mirrored into MMDS with the restore epoch.
     pub identity: &'a RestoreIdentity,
+    /// The guest's resolvers when they were not known yet as `identity` was made.
+    pub late_dns: Option<LateGuestDns>,
     /// For a raw guest (no fc-agent): where the restore puts the clone's namespace helper
     /// (`commands::vm::NsHelper`: its rdp.sock relay and clock line), which it starts in the
     /// clone's namespace once the namespace has its address and before the guest resumes.
@@ -4229,6 +4255,19 @@ pub struct GuestProxy {
     pub no_proxy: Option<String>,
 }
 
+/// The restore document's key for the guest's resolvers, and what it holds.
+pub const GUEST_DNS_KEY: &str = "dns";
+
+pub fn guest_dns_field(dns: &crate::commands::podman::GuestDns) -> serde_json::Value {
+    serde_json::json!({ "servers": dns.servers, "search": dns.search })
+}
+
+/// A restored guest's resolvers while the host's name servers are still being asked which of
+/// them answer. What reads the restore document waits for them, and the restore does not.
+pub type LateGuestDns = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Option<crate::commands::podman::GuestDns>>,
+>;
+
 /// The restore document's key that says this host takes fc-agent's `agent` stream;
 /// fc-agent's `LatestMetadata::agent_log`.
 pub const RESTORE_AGENT_LOG_KEY: &str = "agent-log";
@@ -4242,10 +4281,7 @@ impl RestoreIdentity {
             None => serde_json::Value::Null,
         };
         if let Some(ref dns) = self.dns {
-            document["dns"] = serde_json::json!({
-                "servers": dns.servers,
-                "search": dns.search,
-            });
+            document[GUEST_DNS_KEY] = guest_dns_field(dns);
         }
         document["proxy"] = serde_json::json!({
             "http_proxy": self.proxy.http_proxy,
@@ -5443,6 +5479,7 @@ pub async fn restore_from_snapshot(
         balloon_target_mib,
         gpus,
         identity,
+        late_dns,
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -5686,6 +5723,7 @@ pub async fn restore_from_snapshot(
             MemoryBackend::File {
                 memory_path,
                 write_set,
+                free_ranges,
             } => {
                 info!(
                     memory = %memory_path.display(),
@@ -5699,6 +5737,9 @@ pub async fn restore_from_snapshot(
                     backend_type: "File".to_string(),
                     backend_path: memory_path.display().to_string(),
                     write_set_path: write_set.map(|p| p.display().to_string()),
+                    free_ranges: free_ranges
+                        .clone()
+                        .filter(|_| firecracker_version.free_ranges),
                 }
             }
             MemoryBackend::Uffd { socket_path } | MemoryBackend::Arriving { socket_path, .. } => {
@@ -5710,6 +5751,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "Uffd".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
             MemoryBackend::UffdMinor { socket_path, .. } => {
@@ -5721,6 +5763,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "UffdMinor".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
             MemoryBackend::Prefilled { socket_path, .. } => {
@@ -5732,6 +5775,7 @@ pub async fn restore_from_snapshot(
                     backend_type: "Prefilled".to_string(),
                     backend_path: socket_path.display().to_string(),
                     write_set_path: None,
+                    free_ranges: None,
                 }
             }
         };
@@ -5930,6 +5974,11 @@ pub async fn restore_from_snapshot(
         // snapshot-old MMDS value until this acknowledgement arrives. MUST be
         // after VM resume — Firecracker accepts PUT /mmds while paused but the
         // guest-visible MMDS data isn't updated until after resume.
+        // First, so that the clock below is the one of the put.
+        let late_dns = match late_dns {
+            Some(late) => late.await,
+            None => None,
+        };
         let mut mmds_latest = serde_json::json!({
             "restore-epoch": restore_epoch
         });
@@ -5967,6 +6016,9 @@ pub async fn restore_from_snapshot(
         );
         // The same restoring-host identity the restore-only vsock document carries.
         identity.write_into(&mut mmds_latest);
+        if let Some(dns) = late_dns {
+            mmds_latest[GUEST_DNS_KEY] = guest_dns_field(&dns);
+        }
         client
             .put_mmds(serde_json::json!({ "latest": mmds_latest }))
             .await
@@ -6026,11 +6078,10 @@ pub async fn restore_from_snapshot(
         // in cmd_snapshot_run, --exec's vsock connect probe, and
         // verify_port_forwarding. Sleeping here bought nothing but 200ms per clone.
         if let Some(status) = vm_manager.try_wait()? {
-            bail!(
-                "VM crashed immediately after snapshot restore (exit status: {:?}). \
+            return Err(anyhow::Error::new(crate::uffd::failure::VmmExited(status)).context(
+                "VM crashed immediately after snapshot restore. \
                  This can happen under heavy I/O load due to memory corruption during restore.",
-                status
-            );
+            ));
         }
 
         // Persist process/network identity now; cmd_snapshot_run publishes the separate
@@ -6293,6 +6344,7 @@ pub async fn restore_from_snapshot_ch(
         balloon_target_mib,
         gpus,
         identity: _, // delivered by the caller's boot-plan vsock listener
+        late_dns: _, // the same
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -6602,38 +6654,28 @@ pub async fn restore_from_snapshot_ch(
 /// - If base exists: Diff snapshot, merge onto existing base
 /// - Result is always a complete memory.bin
 ///
-/// Copy a file using btrfs reflink (instant CoW copy).
+/// Make `dest`, which must not exist, a reflink of `source`. btrfs refuses a clone between a
+/// nodatacow file and a copy-on-write one, so `dest` takes the source's flag, whatever its
+/// directory gives new files.
 pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
-    let source_str = source
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", source.display()))?;
-    let dest_str = dest
-        .to_str()
-        .with_context(|| format!("non-UTF-8 path: {}", dest.display()))?;
-    let result = crate::utils::helper_command("cp")
-        .args(["--reflink=always", source_str, dest_str])
-        .status()
-        .await
-        .with_context(|| format!("reflink copy {} -> {}", source.display(), dest.display()))?;
-
-    if !result.success() {
-        // cp fails the same way for a missing source as for a filesystem that cannot clone.
-        if let Err(error) = std::fs::symlink_metadata(source) {
-            return Err(error).with_context(|| {
-                format!(
-                    "Reflink copy failed ({} -> {}): reading its source",
-                    source.display(),
-                    dest.display()
-                )
-            });
-        }
-        anyhow::bail!(
-            "Reflink copy failed ({} -> {}) - btrfs filesystem required",
+    let (from, to) = (source.to_path_buf(), dest.to_path_buf());
+    // The ioctl walks every extent of the source.
+    let result =
+        tokio::task::spawn_blocking(move || crate::storage::disk::reflink_file(&from, &to))
+            .await
+            .context("reflink copy task panicked")?;
+    result.with_context(|| {
+        let why = if std::fs::symlink_metadata(source).is_err() {
+            ": reading its source"
+        } else {
+            " - a filesystem that can share blocks between files (btrfs) is required"
+        };
+        format!(
+            "Reflink copy failed ({} -> {}){why}",
             source.display(),
             dest.display()
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// The `disks` directory of the VM being snapshotted, from its rootfs path: the VM's own
@@ -6903,6 +6945,7 @@ pub fn build_snapshot_config(
         vmstate_path: snapshot_dir.join("vmstate.bin"),
         disk_path: crate::storage::snapshot::snapshot_disk_dir(snapshot_dir).join("disk.raw"),
         disk_extents: None,
+        free_ranges: None,
         created_at: jiff::Timestamp::now(),
         snapshot_type,
         // Prod builder always produces Full snapshots; the disk-only path (P2)
@@ -7819,12 +7862,14 @@ fn read_extra_files(reader: Option<ExtraFilesReader>) -> Result<Vec<(String, Vec
 /// snapshot (config.json present) without its extra files: a clone restored without a volume's
 /// inode table answers an error for every inode the guest held through it. A failure removes the
 /// temp directory and fails the snapshot. `commit_free`: the snapshot's memory is in
-/// --memory-dir.
+/// --memory-dir. `memory_is_complete`: nothing more is written to the staged memory file, so what
+/// is free in it can be recorded. A restore gives the guest zeros there without a look at the file.
 async fn stage_snapshot_files(
     temp_snapshot_dir: &Path,
     snapshot_config: &crate::storage::snapshot::SnapshotConfig,
     extra_files: Vec<(String, Vec<u8>)>,
     commit_free: bool,
+    memory_is_complete: bool,
 ) -> Result<()> {
     let written: Result<()> = async {
         for (filename, contents) in extra_files {
@@ -7856,6 +7901,13 @@ async fn stage_snapshot_files(
             .await
             .context("disk extent preparation task panicked")?
             .context("preparing snapshot disk extents")?;
+        }
+        if memory_is_complete {
+            let memory = temp_snapshot_dir.join("memory.bin");
+            config_to_write.free_ranges =
+                tokio::task::spawn_blocking(move || crate::uffd::free_ranges(&memory))
+                    .await
+                    .context("the search for free guest memory panicked")?;
         }
         let config_json = serde_json::to_string_pretty(&config_to_write)
             .context("serializing snapshot config")?;
@@ -10757,6 +10809,8 @@ pub async fn create_snapshot_core(
         &snapshot_config,
         extra_files,
         memory_dir.is_some(),
+        // An in-place save writes the VM's pages below.
+        in_place.is_none(),
     )
     .await?;
     let config_ms = staged.elapsed().as_secs_f64() * 1000.0;
@@ -11237,7 +11291,15 @@ pub async fn create_snapshot_ch(
         }
     }
 
-    stage_snapshot_files(&temp_snapshot_dir, &snapshot_config, extra_files, false).await?;
+    // The memory is in Cloud Hypervisor's own files.
+    stage_snapshot_files(
+        &temp_snapshot_dir,
+        &snapshot_config,
+        extra_files,
+        false,
+        false,
+    )
+    .await?;
     publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None).await?;
 
     info!(
@@ -11250,6 +11312,34 @@ pub async fn create_snapshot_ch(
 
 #[cfg(test)]
 mod tests {
+    /// The default kernel profile sets Firecracker arguments, and FCVM_FIRECRACKER_ARGS
+    /// still reaches a VM on it.
+    #[test]
+    fn own_firecracker_arguments_add_to_the_profiles() {
+        let joined = super::joined_firecracker_args;
+        assert_eq!(
+            joined(Some("--enable-pci"), Some("--level Debug --enable-pci")).as_deref(),
+            Some("--enable-pci --level Debug")
+        );
+        assert_eq!(
+            joined(Some("--enable-pci"), None).as_deref(),
+            Some("--enable-pci")
+        );
+        assert_eq!(
+            joined(None, Some("--no-seccomp")).as_deref(),
+            Some("--no-seccomp")
+        );
+        assert_eq!(joined(None, None), None);
+        assert_eq!(
+            joined(
+                Some("--enable-pci --seccomp-filter /opt/a.bpf"),
+                Some("--seccomp-filter /opt/b.bpf --level Debug")
+            )
+            .as_deref(),
+            Some("--enable-pci --seccomp-filter /opt/a.bpf --level Debug")
+        );
+    }
+
     /// The namespace holder is not in fcvm's process group. In it, the Ctrl+C that fcvm
     /// handles also killed the holder, and the run loop could report that death and exit 1
     /// instead of shutting down cleanly (`test_ctrlc_via_terminal`).
@@ -15106,6 +15196,58 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
     }
 
+    /// A restore gives the guest zeros where config.json says the memory is free, so a memory file
+    /// that is still written after it has nothing recorded.
+    #[tokio::test]
+    async fn only_a_complete_memory_file_has_its_free_parts_recorded() {
+        let config: crate::storage::snapshot::SnapshotConfig = serde_json::from_str(
+            r#"{
+            "name": "nginx-snap",
+            "vm_id": "def456",
+            "generation_id": "fc9642dc-babd-4876-8c7f-48bccd9554e8",
+            "network_boundary_version": 1,
+            "container_start_version": 1,
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "memory_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/memory.bin",
+            "vmstate_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/vmstate.bin",
+            "disk_path": "/mnt/fcvm-btrfs/snapshots/nginx-snap/disk.raw",
+            "created_at": "2024-01-15T10:30:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "nginx:alpine",
+                "vcpu": 4,
+                "memory_mib": 1024,
+                "network_config": {
+                    "tap_device": "tap-def456",
+                    "guest_mac": "11:22:33:44:55:66",
+                    "guest_ip": "172.30.100.2",
+                    "host_ip": "172.30.100.1",
+                    "host_veth": "veth0-def456"
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let staging = tempfile::tempdir_in("/dev/shm").unwrap();
+        std::fs::write(staging.path().join("disk.raw"), b"disk").unwrap();
+        let memory = std::fs::File::create(staging.path().join("memory.bin")).unwrap();
+        memory.set_len(6 << 20).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&memory, b"guest", 2 << 20).unwrap();
+        for (complete, recorded) in [
+            (true, Some(vec![[0, 2 << 20], [4 << 20, 2 << 20]])),
+            (false, None),
+        ] {
+            stage_snapshot_files(staging.path(), &config, Vec::new(), false, complete)
+                .await
+                .unwrap();
+            let written: crate::storage::snapshot::SnapshotConfig =
+                serde_json::from_slice(&std::fs::read(staging.path().join("config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written.free_ranges, recorded, "complete: {complete}");
+        }
+    }
+
     /// The VM's own pages go over its parent's memory file only when nothing but the publication
     /// is left that can fail: a disk that could not be copied would otherwise cost both
     /// generations. `test_a_failed_disk_copy_leaves_the_parent_whole` (tests/test_consume_parent.rs)
@@ -15124,6 +15266,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "extra_files_while_paused(",
                 "read_extra_files(",
                 "stage_snapshot_files(",
+                // The pages come after config.json, so what is free is not recorded in it.
+                "in_place.is_none(),",
                 "write_in_place(",
                 "publish_snapshot_dir(",
             ],
@@ -18003,6 +18147,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 prefault_list: build.first() == Some(&"fcvm") && build.contains(&"prefault-list"),
                 prefault_map: build.first() == Some(&"fcvm") && build.contains(&"prefault-map"),
                 copy_ahead: build.first() == Some(&"fcvm") && build.contains(&"copy-ahead"),
+                free_ranges: build.first() == Some(&"fcvm") && build.contains(&"free-ranges"),
             })
         };
 
@@ -18213,6 +18358,46 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!error.contains("btrfs"), "{error}");
         assert!(error.contains("No such file or directory"), "{error}");
         assert!(error.contains(&source.display().to_string()), "{error}");
+    }
+
+    /// A store under `chattr +C`, whose directories make every new file nodatacow, with a root
+    /// disk that is copy-on-write: `snapshot create` failed with "cp: failed to clone: Invalid
+    /// argument", because btrfs clones only between files of one kind. The other way round, a
+    /// file made under `chattr +c` has the flag for compression, which nodatacow is refused beside.
+    #[tokio::test]
+    async fn a_reflink_copy_takes_its_sources_nodatacow_flag() {
+        use crate::storage::inode_flags::{
+            is_nodatacow, make_nodatacow, set_inode_flags, FS_COMPR_FL,
+        };
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").unwrap();
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            (std::fs::File::open(&path).unwrap(), path)
+        };
+        let (_, ordinary) = folder("ordinary");
+        let (flagged, plain_store) = folder("plain");
+        assert!(make_nodatacow(&flagged));
+        let (flagged, compressed) = folder("compressed");
+        set_inode_flags(&flagged, FS_COMPR_FL).unwrap();
+        let open = |path: &Path| std::fs::File::open(path).unwrap();
+        let (cow, plain) = (dir.path().join("cow.raw"), dir.path().join("plain.raw"));
+        std::fs::write(&cow, [1u8; 8192]).unwrap();
+        assert!(make_nodatacow(&std::fs::File::create(&plain).unwrap()));
+        std::fs::write(&plain, [2u8; 8192]).unwrap();
+        for (source, into) in [
+            (&cow, &plain_store),
+            (&plain, &ordinary),
+            (&plain, &compressed),
+        ] {
+            let dest = into.join("disk.raw");
+            reflink_copy(source, &dest).await.unwrap();
+            assert_eq!(
+                std::fs::read(&dest).unwrap(),
+                std::fs::read(source).unwrap()
+            );
+            assert_eq!(is_nodatacow(&open(&dest)), is_nodatacow(&open(source)));
+        }
     }
 
     /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
@@ -18697,6 +18882,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             prefault_list: false,
             prefault_map: false,
             copy_ahead: false,
+            free_ranges: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -18871,6 +19057,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let file = MemoryBackend::File {
             memory_path: "/tmp/memory.bin".into(),
             write_set: None,
+            free_ranges: None,
         };
         let prefilled = MemoryBackend::Prefilled {
             socket_path: "/tmp/prefilled.sock".into(),
@@ -18976,6 +19163,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             mem_backend: MemBackend {
                 backend_path: "/snap/memory.bin".to_string(),
                 write_set_path: None,
+                free_ranges: None,
                 backend_type: "File".to_string(),
             },
             track_dirty_pages: None,

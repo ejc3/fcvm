@@ -167,7 +167,8 @@ class Worker:
         self.stale_boots = False
         self.invalidated = 0
         self.tls = {}
-        self.artifact_fault = None
+        self.artifact_fault, self.closed_copies = None, 0
+        self.copy_error = BotocoreHTTPClientError
         self.renders_asks = []
         self.renders_drop = ()
         self.renders_kernel = RENDERS_RECORD["kernel_release"]
@@ -214,6 +215,9 @@ class Worker:
         assert arguments["Key"].startswith("runs/")
         version = arguments["CopySource"]["VersionId"]
         assert version and version != "null"
+        if self.closed_copies:
+            self.closed_copies -= 1
+            raise self.copy_error("no answer to the copy")
         if self.artifact_fault == "uncertain-copy":
             raise TimeoutError("copy delivery unknown")
         if self.artifact_fault == "different-source":
@@ -694,7 +698,7 @@ class PipelineTests(unittest.TestCase):
     def test_the_windows_image_builds_beside_the_rest_of_the_host_build(self):
         # fe5ccbfc's host build took 1 h 45 min, the Windows install 1066 s of it after the
         # media download, and the host image was sealed 3 h 15 min into the factory's fixed
-        # 4 h, leaving the tile and the validation 45 min. The Windows image depends on
+        # 4 h, leaving the tile and the validation 45 min. The Windows install depends on
         # nothing else the phase builds, so it starts right after the checkout and the phase
         # waits for it only where it installs it.
         source = (HERE / "host/build.sh").read_text()
@@ -704,7 +708,7 @@ class PipelineTests(unittest.TestCase):
         first_build = build.index('as_user "cd $SRC && make build"')
         self.assertLess(checkout, image)
         self.assertLess(image, first_build, "the Windows image starts before fcvm's own build")
-        self.assertIn('build-image.sh" /mnt/fcvm-btrfs/windows', build[image:build.index("\n", image)])
+        self.assertIn('build-image.sh" /mnt/fcvm-btrfs/windows', build[image:build.index("bg_start fleet-ami-minecraft-image")])
         env = build.index("/etc/fcvm-fleet/windows.env")
         self.assertLess(build.index("bg_wait fleet-ami-windows-image"), env)
         # The bridge stays in line: rootless podman's build runs outside a unit's cgroup, so
@@ -712,6 +716,28 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("bg_start fleet-ami-windows-bridge", build)
         self.assertLess(build.index("make -C fleet/windows bridge-image TAG=fleet"), env)
         self.assertLess(build.index("rm -rf \"$d\""), image, "an aging installation is removed before the build reuses it")
+
+    def test_the_windows_image_is_activated_with_the_vmm_its_sandboxes_run(self):
+        # Activated in QEMU, every sandbox read "expired" 10 days after its image was built
+        # (#3211). The install starts before fcvm is built, so its last boots wait for this
+        # build's fcvm and Cloud Hypervisor, and the wait must end before the phase waits for it.
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        order = [build.index(text) for text in (
+            'rm -f "$S/windows-fcvm.ready"', "bg_start fleet-ami-windows-image",
+            '--setenv=FCVM=/usr/local/bin/fcvm --setenv=FCVM_READY="$S/windows-fcvm.ready"',
+            "common/install-fcvm.sh", "make setup-cloud-hypervisor", 'touch "$S/windows-fcvm.ready"',
+            "bg_wait fleet-ami-windows-image")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(build.count("make setup-cloud-hypervisor"), 1)
+
+    def test_a_warm_launch_ends_only_its_own_fcvm(self):
+        # The Windows image's build runs fcvm as root beside them: `pkill -x fcvm` ended its VM.
+        for name in ("warm-root.sh", "warm-phone.sh"):
+            with self.subTest(script=name):
+                kills = re.findall(r"pkill [^;\n]*", (HERE / "host" / name).read_text())
+                self.assertEqual(len(kills), 1)
+                self.assertRegex(kills[0], r'^pkill -TERM -x -s "\$(wp|session)" fcvm')
 
     def test_the_store_carries_only_the_windows_installation_the_host_runs(self):
         # A build from a base image inherits its Windows installation; a new recipe installs
@@ -2120,7 +2146,28 @@ print("warm-log-permissions-pass")
             self.run_driver()
         self.no_manifest()
 
-    def test_artifact_versions_are_immutable_and_an_uncertain_copy_is_not_replayed(self):
+    def test_a_copy_whose_connection_failed_is_made_again_twice_at_most(self):
+        # A renders build failed after 45 minutes when S3 closed one copy's connection (2026-12-31).
+        closed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
+        # As in botocore, whose timeouts are requests' and so OSErrors.
+        unanswered = botocore_error("ConnectTimeoutError", BotocoreConnectionError, OSError)
+        late = botocore_error("ReadTimeoutError", BotocoreHTTPClientError, OSError)
+        for error, failures, built in ((closed, 2, True), (unanswered, 2, True), (late, 2, True), (closed, 3, False)):
+            with self.subTest(error=error.__name__, failures=failures):
+                self.setUp()
+                self.worker.closed_copies, self.worker.copy_error = failures, error
+                waits = []
+                self.driver.sleep = lambda seconds: (waits.append(seconds), self.advance(seconds))
+                if built:
+                    self.run_driver()
+                    self.assertTrue(any(key.endswith("manifest.json") for key in self.worker.objects))
+                else:
+                    with self.assertRaisesRegex(Exception, "no answer to the copy"):
+                        self.run_driver()
+                    self.no_manifest()
+                self.assertIn((5, 20), list(zip(waits, waits[1:])))
+
+    def test_artifact_versions_are_immutable_and_another_failure_of_a_copy_is_not_replayed(self):
         for fault in ("unversioned", "different-source", "uncertain-copy", "bad-checksum"):
             with self.subTest(fault=fault):
                 self.setUp()
@@ -3991,19 +4038,19 @@ class StartsRoleTests(unittest.TestCase):
 
     def test_the_environment_is_the_roles_words_with_the_rate_in_one_place(self):
         conf = self.conf()
-        self.assertEqual(conf["STARTS_RATE"], "1050")
+        self.assertEqual(conf["STARTS_RATE"], "1300")
         text = self.check.starts_env(conf)
         lines = [line for line in text.splitlines() if line and not line.startswith("#")]
         self.assertEqual(len(lines), 1)
         words = re.fullmatch(r'STARTS_AGENT_ARGS="([^"]+)"', lines[0]).group(1).split()
-        self.assertEqual(words, ["--starts-only", "--starts-image", "localhost/fcvm-starts:fleet", "--starts-rate", "1050",
+        self.assertEqual(words, ["--starts-only", "--starts-image", "localhost/fcvm-starts:fleet", "--starts-rate", "1300",
                                  "--image", "unused", "--base-port", "1", "--host-from-imds", "--publish-ip", "0.0.0.0",
                                  "--tls-publish-base", "20200", "--public-ipv4-from-imds", "--ipv6-prefix-from-imds"])
         self.assertIn("--starts-rate 900 ", self.check.starts_env({**conf, "STARTS_RATE": "900"}))
         # one place: no other file of the recipe holds the number
         for path in RENDERS.iterdir():
             if path.is_file() and path.name != "renders.conf":
-                self.assertNotRegex(path.read_text(), r"\b1050\b", path.name)
+                self.assertNotRegex(path.read_text(), r"\b1300\b", path.name)
         for bad in ({"STARTS_RATE": "fast"}, {"STARTS_RATE": "0"}, {"STARTS_IMAGE": "a b"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.check.starts_env({**conf, **bad})

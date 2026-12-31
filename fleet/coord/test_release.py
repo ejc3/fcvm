@@ -1754,16 +1754,18 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual([i for m, i, _, _ in probed if m == "wall std"], ["t:9"], lines)
 
     def run_flow(self, refuses=None, during_sweep=None, std_seen=None, shape=None, tick=1, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
-                 refused=None, modes=smoke.MODES):
+                 refused=None, refuse_probes=None, refusal=None, modes=smoke.MODES):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
         claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
         wall tile's probe is refused, and the snapshots it names are sent next (before the
-        claim's receipt), each the wall tile's fields as the coordinator then reports them."""
+        claim's receipt), each the wall tile's fields as the coordinator then reports them.
+        `refuse_probes`: which of the wall's probes are refused, by their place; the rest pass.
+        `refusal`: the step and error of a refused one, for a refused connection's."""
         clock, sent, probed, opened = [100.0], [], [], []
         claims = list(claims or [])
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
                                "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None, **k}
-        state = {"tiles": [tile(1)], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
+        state = {"tiles": [tile(1, vm="us-east-1/i-0example0tile00a")], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
                  "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}},
                  "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
                             "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"},
@@ -1819,21 +1821,20 @@ class ViewerPathFlowTests(unittest.TestCase):
         def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None, std=False):
             probed.append(("wall std" if std else mode, t["id"], admit, bool(takeover)))
             p = smoke.Probe(mode, t["id"], family, smoke.tile_attribution(t))
+            p.quality = "std" if std else None
             if std and std_seen is not None:
                 std_seen.append((t["frame_url"], admit))
             if during_sweep is not None and mode == "wall" and not std:
                 during_sweep(state, opened[-1].queue)
-            if refuses is not None and mode == "wall":
-                if ("std" if std else "mid") in refuses:
-                    return real(mode, half, t, family, admit, viewer, resolvers, std=std)
-                p.ok = True
-                return p
-            if refused is not None and mode == "wall":
-                p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
-                for fields in refused:
+            walls = sum(m.startswith("wall") for m, *_ in probed)
+            if refused is not None and mode == "wall" and (refuse_probes is None or walls in refuse_probes):
+                p.step, p.error = refusal or ("connect", ("ConnectionRefusedError", "ECONNREFUSED"))
+                for fields in refused if walls == min(refuse_probes or (1,)) else ():
                     state["tiles"][0].update(fields)
                     opened[-1].queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
                 return p
+            if refuses is not None and mode == "wall" and ("std" if std else "mid") in refuses:
+                return real(mode, half, t, family, admit, viewer, resolvers, std=std)
             p.ok = True
             return p
         env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
@@ -1868,6 +1869,111 @@ class ViewerPathFlowTests(unittest.TestCase):
         # The verdict the release gate reads is unchanged.
         summary = next(l for l in lines if "attribution" in l)
         self.assertEqual([a["verdict"] for a in summary["attribution"] if a["tile"] == "t:1"], ["inconclusive"])
+
+    GONE = "instance i-0example0tile00a is stopping"
+    INTERRUPTED = [{"phase": "failed", "error": GONE, "failure": {"kind": "relaunch_failed", "message": GONE}},
+                   {"phase": "launching", "error": None, "failure": None, "vm": None}]
+    REPLACED = [{"phase": "running", "vm": "us-east-1/i-0example0tile00b"}]
+
+    def wall_after(self, *refused, **options):
+        """How many probes failed, what the wall was asked for in turn, its verdicts and the tiles
+        the summary names as retried."""
+        failed, _, probed, lines = self.run_flow(refused=[f for part in refused for f in part], **options)
+        summary = next(l for l in lines if "attribution" in l)
+        return (failed, [m for m, *_ in probed if m.startswith("wall")],
+                [a["verdict"] for a in summary["attribution"] if a["mode"] == "wall"], summary.get("retried"))
+
+    def test_a_tile_whose_instance_was_interrupted_is_probed_again_on_its_replacement(self):
+        # #3189: two of 40 probes on 2026-12-29 fell between a spot stop and the replacement. The
+        # sweep left no wall tile to ask for the plain request, so the replacement is asked too.
+        self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,)),
+                         (0, ["wall", "wall", "wall std"], ["pass", "pass"], ["t:1"]))
+
+    def test_a_plain_request_that_met_the_interruption_is_made_again(self):
+        self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(2,)),
+                         (0, ["wall", "wall std", "wall std"], ["pass", "pass"], ["t:1"]))
+
+    def test_a_replacement_that_does_not_answer_either_fails(self):
+        self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED),
+                         (1, ["wall", "wall"], ["inconclusive"], ["t:1"]))
+
+    def test_a_replacement_that_refuses_the_plain_request_fails(self):
+        self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1, 3)),
+                         (1, ["wall", "wall", "wall std"], ["pass", "inconclusive"], ["t:1"]))
+
+    def test_a_replacement_that_refuses_both_requests_counts_against_its_image(self):
+        # As a tile of the sweep does: the plain request's 400 decides, the page's alone does not.
+        for refuse_probes in ((1,), (1, 3)):
+            with self.subTest(refuse_probes=refuse_probes):
+                failed, asked, verdicts, retried = self.wall_after(
+                    self.INTERRUPTED, self.REPLACED, refuse_probes=refuse_probes, refuses={"mid", "std"})
+                self.assertEqual((failed, asked, retried), (2, ["wall", "wall", "wall std"], ["t:1"]))
+                self.assertEqual(set(verdicts), {"image_failure"} if refuse_probes == (1,) else {"inconclusive"})
+
+    def test_a_connection_closed_before_the_upgrade_was_answered_is_a_lost_one(self):
+        for answer, name in ((b"", "WebSocketClosed"), (b"HTTP/1.1 101 Switch", "WebSocketClosed"),
+                             (b"x" * 16400, "RuntimeError"), (b"HTTP/1.1 200 OK\r\n\r\n", None)):
+            with self.subTest(answer=answer[:20]):
+                here, there = socket.socketpair()
+                there.sendall(answer)
+                there.shutdown(socket.SHUT_WR)
+                with self.assertRaises(RuntimeError) as caught:
+                    smoke.Socket("wss://x.example.test/frames", opener=lambda *a: here)
+                here.close(), there.close()
+                got = type(caught.exception).__name__
+                self.assertEqual(got == "WebSocketClosed", name == "WebSocketClosed", caught.exception)
+                p = smoke.Probe("wall", "t:1", "v4")
+                p.step, p.error = "connect", (got, str(caught.exception))
+                self.assertEqual(smoke.met_no_instance(p), name == "WebSocketClosed")
+
+    def test_an_interrupted_tile_with_no_replacement_fails_unretried(self):
+        self.assertEqual(self.wall_after(self.INTERRUPTED, refuse_probes=(1,)), (1, ["wall"], ["inconclusive"], None))
+
+    def test_a_tile_replaced_for_any_other_reason_is_not_probed_again(self):
+        silent = "the renderer on i-0example0tile00a did not answer 3 checks in a row: timed out"
+        for why in ([{"phase": "failed", "error": silent, "failure": {"kind": "relaunch_failed", "message": silent}}],
+                    [{"generation": 9}], [{}]):
+            with self.subTest(why=why):
+                self.assertEqual(self.wall_after(why, self.REPLACED, refuse_probes=(1,)), (1, ["wall"], ["inconclusive"], None))
+
+    def test_an_interrupted_tiles_other_faults_stand(self):
+        # A tile with no URL in the family, or whose stream is wrong, was not failed by the stop.
+        for refusal in (("published URL", ("AssertionError", "the coordinator publishes no URL for this tile in this family")),
+                        ("frames", ("AssertionError", "every picture the tile sent is flat"))):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,), refusal=refusal),
+                                 (1, ["wall"], ["inconclusive"], None))
+
+    def test_a_probe_that_failed_on_the_replacement_is_not_excused_by_the_first_instance(self):
+        # The page's request passed on the first instance, which then stopped; the plain one
+        # failed on the replacement, which nothing interrupted.
+        def moved(state, queue):
+            for fields in self.INTERRUPTED + self.REPLACED:
+                state["tiles"][0].update(fields)
+                queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+        self.assertEqual(self.wall_after(during_sweep=moved, refuse_probes=(2,), tick=0.1),
+                         (1, ["wall", "wall std"], ["pass", "inconclusive"], None))
+
+    def test_only_the_instance_the_coordinator_names_excuses_a_probe(self):
+        # The first replacement was missed between two snapshots, and it is the one that stopped.
+        other = "instance i-0example0tile00c is stopping"
+        named = [{"phase": "failed", "error": other, "failure": {"kind": "relaunch_failed", "message": other}}]
+        self.assertEqual(self.wall_after(named, self.REPLACED, refuse_probes=(1,)), (1, ["wall"], ["inconclusive"], None))
+
+    def test_a_silent_stream_or_a_fault_of_the_smoke_is_not_the_interruption(self):
+        # A stream with no keyframe times out after its header; EMFILE is this machine's own.
+        for refusal in (("first keyframe", ("TimeoutError", "timed out")), ("connect", ("OSError", "EMFILE")),
+                        ("decode", ("OSError", "EMFILE"))):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,), refusal=refusal),
+                                 (1, ["wall"], ["inconclusive"], None))
+
+    def test_an_interrupted_tile_that_was_unreachable_or_closed_its_stream_is_probed_again(self):
+        for refusal in (("connect", ("TimeoutError", "timed out")), ("connect", ("OSError", "EHOSTUNREACH")),
+                        ("first keyframe", ("ConnectionResetError", "ECONNRESET"))):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.wall_after(self.INTERRUPTED, self.REPLACED, refuse_probes=(1,), refusal=refusal),
+                                 (0, ["wall", "wall", "wall std"], ["pass", "pass"], ["t:1"]))
 
     def test_a_take_over_claimed_on_a_new_connection_is_that_connections(self):
         # Greptile on #2003: a claim sent again on a new connection belongs to that connection's
@@ -6810,6 +6916,21 @@ class StartsHostTests(unittest.TestCase):
         params = inspect.signature(smoke.prove_starts_rate).parameters
         self.assertEqual((params["warm"].default, params["seconds"].default, params["least"].default), (30, 30, 1000))
 
+    def test_the_probe_requires_95_percent_of_the_rate_the_host_aims_at(self):
+        for rate, least in ((1300, 1235), (1050, 1000), (150, 1000), (None, 1000), ("1300", 1000), (True, 1000)):
+            with self.subTest(rate=rate):
+                self.assertEqual(smoke.starts_least(rate), least)
+        asked = []
+        def prove(*args, **kw):
+            asked.append(kw.get("least"))
+            raise AssertionError("measured")
+        for rate in (1300, None):
+            tile = {"id": "starts-host", "frame_url": self.entry()["url"], "frame_url_v4": self.entry()["v4_url"], "rate": rate}
+            with patch.object(smoke, "Socket", lambda *a, **k: unittest.mock.MagicMock()), patch.object(smoke, "opener", lambda *a: None), \
+                    patch.object(smoke, "prove_starts_rate", prove):
+                smoke.probe_tile("starts", "fcvm", tile, "v6", None, "v-1", [], rate=True)
+        self.assertEqual(asked, [1235, 1000])
+
     # ---- finding the host, and what the viewer leaves behind ----
 
     def entry(self, **kw):
@@ -6856,7 +6977,7 @@ class StartsHostTests(unittest.TestCase):
         return probe
 
     def test_a_host_with_both_names_is_probed_for_the_rate_over_the_family(self):
-        state = {"starts": {"hosts": [self.entry(), self.gpu()]}}
+        state = {"starts": {"hosts": [self.entry(rate=1300), self.gpu()]}}
         failed, lines, probes = self.path(state, self.passing(), family="v6")
         self.assertEqual(failed, 0)
         (args, kw), = probes
@@ -6865,6 +6986,7 @@ class StartsHostTests(unittest.TestCase):
         self.assertTrue(kw["rate"])
         self.assertEqual(args[2]["frame_url"], self.entry()["url"])
         self.assertEqual(args[2]["frame_url_v4"], self.entry()["v4_url"])
+        self.assertEqual(args[2]["rate"], 1300)
         self.assertEqual(lines[0]["meanPerS"], 1100)
         self.assertEqual(lines[-2]["failed"], 0)
         self.assertEqual(lines[-1], {"family": "v6", "startsOwnHost": "passed"})

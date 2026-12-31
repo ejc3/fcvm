@@ -43,7 +43,17 @@ fn text(output: &Output) -> (Option<i32>, String, String) {
 
 /// Run `command` with `-c` once a session waits, and require that it was given to it.
 fn run_ready(pid: u32, log: &Path, command: &[&str]) -> Result<Output> {
-    common::wait_for_ready_sessions(log)?;
+    run_ready_from(pid, log, common::SessionsFrom::default(), command)
+}
+
+/// [`run_ready`], for a log that holds sessions that are gone.
+fn run_ready_from(
+    pid: u32,
+    log: &Path,
+    from: common::SessionsFrom,
+    command: &[&str],
+) -> Result<Output> {
+    common::wait_for_ready_sessions_from(log, from)?;
     let (_, before) = common::ready_sessions(log);
     let output = run(pid, &[], command)?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -193,24 +203,16 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     // Two commands at once each go to a session that waits, with their own output and status.
     common::wait_for_ready_sessions(log)?;
     let spawn = |word: &str, status: u8| {
-        exec(
-            pid,
-            &[],
-            &["sh", "-c", &format!("echo {word}; exit {status}")],
-        )
-        .stdout(Stdio::piped())
-        .spawn()
+        // Neither ends before the file appears, so the second command reaches the agent
+        // while the first is still running.
+        let script =
+            format!("echo {word}; until [ -e /tmp/go ]; do sleep 0.1; done; exit {status}");
+        exec(pid, &[], &["sh", "-c", &script])
+            .stdout(Stdio::piped())
+            .spawn()
     };
     let (_, ran_before) = common::ready_sessions(log);
     let (first, second) = (spawn("first", 3)?, spawn("second", 0)?);
-    let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
-    ensure!(
-        (first.status.code(), &first.stdout[..]) == (Some(3), b"first\n")
-            && (second.status.code(), &second.stdout[..]) == (Some(0), b"second\n"),
-        "{:?}\n{:?}",
-        text(&first),
-        text(&second)
-    );
     let deadline = Instant::now() + Duration::from_secs(120);
     while common::ready_sessions(log).1 < ran_before + 2 {
         ensure!(
@@ -220,6 +222,16 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    let go = run(pid, &[], &["touch", "/tmp/go"])?;
+    ensure!(go.status.success(), "{:?}", text(&go));
+    let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
+    ensure!(
+        (first.status.code(), &first.stdout[..]) == (Some(3), b"first\n")
+            && (second.status.code(), &second.stdout[..]) == (Some(0), b"second\n"),
+        "{:?}\n{:?}",
+        text(&first),
+        text(&second)
+    );
 
     // A client that goes leaves the command running, as for any container exec.
     common::wait_for_ready_sessions(log)?;
@@ -308,6 +320,14 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     );
     let ran = run(pid, &["-u", "0"], &["ls", "/tmp/ran"])?;
     ensure!(!ran.status.success(), "the lost command was run again");
+    // The other helper was killed while it waited. The agent drops it at the next command it
+    // offers to a session, and starts another.
+    let next = run(pid, &[], &["true"])?;
+    ensure!(next.status.success(), "{:?}", text(&next));
+    let mut from = common::SessionsFrom {
+        offset: 0,
+        ended: helpers.len() - 1,
+    };
 
     // None of the lines a command logs went over the serial console, which would cost it an
     // exit of the vCPU for each byte.
@@ -329,8 +349,13 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     }
 
     // A restarted agent does not hold the sockets: the helpers end, and others are started.
-    common::wait_for_ready_sessions(log)?;
+    common::wait_for_ready_sessions_from(log, from)?;
     let (waited, _) = common::ready_sessions(log);
+    // Everything logged so far is about the sessions of the agent that is about to go.
+    from = common::SessionsFrom {
+        offset: std::fs::read_to_string(log)?.len(),
+        ended: 0,
+    };
     let restart = run(
         pid,
         &["--vm"],
@@ -348,7 +373,7 @@ fn session_behaves(pid: u32, log: &Path, plain: u32) -> Result<()> {
     let helpers = each_helper("echo found");
     // The first command after the restart takes a new session, so count the ones that wait
     // while it runs: the one it was started in has become the command.
-    let left = run_ready(pid, log, &["sh", "-c", &helpers])?;
+    let left = run_ready_from(pid, log, from, &["sh", "-c", &helpers])?;
     let left = text(&left).1.lines().count();
     ensure!(
         left <= common::READY_SESSIONS,
