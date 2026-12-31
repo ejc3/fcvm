@@ -763,17 +763,21 @@ const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.p
 /// `tests/fixtures/nv-debug-ownership-<series>`, in a C harness that loads a vCPU and
 /// then takes one trapped debug register access per row.
 ///
-/// Without the patch a trapped access makes the debug registers guest-owned even with
-/// MDSCR_EL1.KDE and MDE clear. A VHE guest hypervisor reads and writes MDSCR_EL1 on
-/// every world switch, and on a host without FEAT_FGT each access traps, so every level
-/// above it switched all its debug registers on each entry and exit. On a Graviton4 host
-/// L4 did not come up within 54 minutes of L3 starting it; with the patch
-/// `test_nested_l4` passed in 1227 and 1424 s. The harness fails on two rows without the
-/// patch; the others pin the load-time rule, the hand-over when the trapped write itself
-/// enables debug, and host ownership, which it leaves as they were. Only the guest kernel
-/// carries the patch: the host's patch set does not.
+/// For an ordinary guest the hand-over ends the traps: a guest kernel that single-steps a
+/// program sets MDSCR_EL1.SS and neither KDE nor MDE, and accesses MDSCR_EL1 four times a step.
+/// The exception is a guest hypervisor at virtual EL2 on a CPU without FEAT_FGT. KVM traps its
+/// accesses whoever owns the registers, and a VHE one reads and writes MDSCR_EL1 on every world
+/// switch, so every level above it switched all its debug registers on each entry and exit. On
+/// a Graviton4 host L4 did not come up within 54 minutes of L3 starting it; with the patch
+/// `test_nested_l4` passed in 1227 and 1424 s. There the registers go to the guest only while
+/// it has KDE or MDE set.
+///
+/// The patch first withheld them from every guest without KDE or MDE, so that each access of a
+/// single-stepping guest trapped (#3250);
+/// `test_a_guest_that_single_steps_does_not_exit_for_every_access` counts the exits. Only the
+/// guest kernel carries the patch: the host's patch set does not.
 #[test]
-fn a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled() {
+fn a_trapped_debug_access_hands_the_registers_over_unless_it_traps_anyway() {
     let port = nested_arm64_ports(DEBUG_OWNERSHIP_PATCH, "nv-debug-ownership")
         .into_iter()
         .find(|p| p.table == "kernel_profiles.nested.arm64")
