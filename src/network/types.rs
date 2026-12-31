@@ -16,6 +16,12 @@ pub struct NetworkConfig {
     pub guest_ip: Option<String>,
     #[serde(default)]
     pub host_ip: Option<String>,
+    /// The IPv4 gateway the guest routes through, when it is not `host_ip`. A bridged clone
+    /// keeps its snapshot's guest address, whose gateway is a bridge inside the namespace,
+    /// while `host_ip` is the clone's own veth address. None when `host_ip` is the gateway,
+    /// and then left out of the JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_gateway_ip: Option<String>,
     #[serde(default)]
     pub host_veth: Option<String>,
     /// For rootless mode: unique loopback IP (127.x.y.z) for health checks

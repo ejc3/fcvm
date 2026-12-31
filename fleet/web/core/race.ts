@@ -454,16 +454,21 @@ function apart(clocks: HalfClock[], image: { x: number; y: number; w: number; h:
   const e = clocks.find((c) => c.half === "ec2");
   const l = clocks.find((c) => c.half === "lambda");
   if (!e || !l || !cardsMeet(e, l)) return clocks;
-  const lane = image.h / 2;
+  const half = image.h / 2;
   const cx = image.x + image.w * (split + (1 - split) / 2);
   const laneW = image.w * (1 - split) - 2 * CARD_INSET;
-  const place = (c: HalfClock, top: number): HalfClock => {
+  const place = (c: HalfClock, top: number, lane: number): HalfClock => {
     const ht = hatchFit(c.hatch, laneW);
     const size = Math.max(CLOCK_MIN_PX, Math.min(c.size, (laneW - CLOCK_PAD) / CLOCK_EM, lane - 2 * CARD_INSET - cardHeight(0, ht.lines, false)));
     const width = Math.min(laneW, Math.max(size * CLOCK_EM + CLOCK_PAD, ht.w > 0 ? ht.w + CLOCK_PAD : 0));
-    return { ...c, size, steps: [], bounded: true, height: cardHeight(size, ht.lines, false), width, x: cx, y: top + lane / 2 };
+    const height = cardHeight(size, ht.lines, false);
+    return { ...c, size, steps: [], bounded: true, height, width, x: cx, y: Math.min(top + lane / 2, image.y + image.h - height / 2) };
   };
-  return clocks.map((c) => (c === e ? place(c, image.y) : c === l ? place(c, image.y + lane) : c));
+  // Lambda's first: one taller than its half moves up from the image's bottom, and EC2's has
+  // what is left above it.
+  const low = place(l, image.y + half, half);
+  const high = place(e, image.y, Math.min(half, low.y - low.height / 2 - image.y));
+  return clocks.map((c) => (c === e ? high : c === l ? low : c));
 }
 
 /** How many times faster fcvm came back than EC2: "14×", "2.5×". */
@@ -495,9 +500,10 @@ export function resultLine(f: number | null, e: number | null, l: number | null)
 
 /**
  * The race drawn on the image: a big clock per half while it runs, then the result for
- * END_CARD_MS. Null between races. `image` and `split` place the clocks in their halves.
+ * END_CARD_MS. Null between races. `image` and `split` place the clocks in their halves;
+ * no card starts above `top`, where the side tags end.
  */
-export function raceOnImage(st: FleetState, now: number, image: { x: number; y: number; w: number; h: number } | null, split: number): RaceOnImage | null {
+export function raceOnImage(st: FleetState, now: number, image: { x: number; y: number; w: number; h: number } | null, split: number, top = 0): RaceOnImage | null {
   const ra = st.relaunch_all;
   if (ra === null) return null;
   const label = ra.by === "schedule" ? "Scheduled restart, running" : "Restart running";
@@ -506,6 +512,9 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     return { label: "", clocks: [], end: raceResult(st, ra) };
   }
   const clocks: HalfClock[] = [];
+  // The part of the image the cards are placed in.
+  const under = Math.max(top, image?.y ?? 0);
+  const room = image ? { ...image, y: under, h: image.y + image.h - under } : null;
   const fcvmMs = halfTimeMs(st, ra, "fcvm");
   const backings: Backing[] = hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
   for (const h of backings) {
@@ -524,8 +533,8 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     const own = h === "fcvm" || !hasLambda(ra) ? null : boundsOf(halfTiles(st, h));
     const x0 = own ? image.x + image.w * own.x : h === "fcvm" ? image.x : image.x + image.w * split;
     const w = own ? image.w * own.w : h === "fcvm" ? image.w * split : image.w * (1 - split);
-    const y0 = own ? image.y + image.h * own.y : image.y;
-    const boxH = own ? image.h * own.h : image.h;
+    const y0 = own ? Math.max(under, image.y + image.h * own.y) : under;
+    const boxH = own ? image.y + image.h * (own.y + own.h) - y0 : image.y + image.h - under;
     let sub = done ? (gpus === 1 ? "its GPU is back" : `all ${gpus} GPUs back`) : `${back} of ${fmt.count(gpus, "GPU", "GPUs")} back`;
     // Once fcvm is back and an AWS side's counted time has passed it: how far behind it is.
     if (h !== "fcvm" && !done && fcvmMs !== null && counted >= fcvmMs + 1000) sub = `+${Math.floor((counted - fcvmMs) / 1000)} s and counting`;
@@ -552,7 +561,7 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     const x = Math.min(Math.max(x0 + w / 2, image.x + width / 2), image.x + image.w - width / 2);
     // Low in the half, or in the middle of its own tiles, and on the image.
     const yc = own ? y0 + boxH / 2 : image.y + image.h * 0.62;
-    const y = Math.min(Math.max(yc, image.y + height / 2), image.y + image.h - height / 2);
+    const y = Math.min(Math.max(yc, under + height / 2), image.y + image.h - height / 2);
     clocks.push({
       half: h,
       x,
@@ -568,5 +577,5 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
       steps,
     });
   }
-  return { label, clocks: image ? apart(clocks, image, split) : clocks, end: null };
+  return { label, clocks: room ? apart(clocks, room, split) : clocks, end: null };
 }

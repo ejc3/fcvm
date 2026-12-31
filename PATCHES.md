@@ -94,7 +94,7 @@ Speed:
 - [Drop only the mappings that changed](kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch),
   where the host used to drop all of an inner VM's mappings. This is a port of a series by Wei-Lin
   Chang and Marc Zyngier that is in Linux 7.4-rc1.
-- [Switch debug registers only while a guest uses them](kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch).
+- [Give a guest hypervisor the debug registers only when it has debugging on, on CPUs without FEAT_FGT](kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch).
   Booting a VM four levels deep caused about 1.2 million register traps a second, 94% of all exits.
 - Do less work on each exit from a guest:
   [skip the interrupt controller when nothing is pending](kernel/patches-arm64-host/vgic-v3-keep-hcr-on-quiet-exits.patch),

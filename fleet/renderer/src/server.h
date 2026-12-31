@@ -54,6 +54,9 @@ class Server {
   explicit Server(FrameSource& p) : p_(p) {}
   // A fleet renderer (access.h): scene posts need the token, streams wait for a scene.
   void set_scene_token(SceneToken* t) { token_ = t; }
+  // A spot tile's interruption notice (fleet/ami/tile/spot-notice.py): while the file is there,
+  // GET /health carries "spot_interruption":true. Nothing a client sends reaches it.
+  void set_spot_notice(const std::string& path) { spot_notice_ = path; }
   // Binds and listens; returns false with a message. Then serve() accepts forever.
   bool listen(int port, std::string* err);
   bool listen_tls(int port, TlsFront* tls, std::string* err);
@@ -76,6 +79,7 @@ class Server {
   int lfd_ = -1, tfd_ = -1;
   TlsFront* tls_ = nullptr;
   SceneToken* token_ = nullptr;
+  std::string spot_notice_;
   bool fleet() const { return token_ && token_->configured(); }
   // A fleet server's GET /raw and /still (debug and poster routes, which no viewer uses) need the
   // scene token as POST /scene does: 0 to go ahead, else the response already sent.
