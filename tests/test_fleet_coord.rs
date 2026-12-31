@@ -8690,6 +8690,7 @@ impl LeasedProcess {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
         cmd.env_clear();
+        arm_test_pdeathsig(&mut cmd);
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
         }
@@ -8717,7 +8718,6 @@ impl LeasedProcess {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-        arm_test_pdeathsig(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let (tx, stderr) = tokio::sync::mpsc::unbounded_channel();
