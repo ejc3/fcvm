@@ -2445,10 +2445,12 @@ else:
                 current.write_text(str(major))
                 for command in commands:
                     actual = command.replace('/dev/nvidia-uvm-tools', str(device)).replace(
-                        '/etc/cdi/nvidia.yaml', str(cdi)).replace('/etc/fcvm-fleet/scene', str(root / 'scene'))
+                        '/etc/cdi/nvidia.yaml', str(cdi)).replace('/etc/fcvm-fleet/scene', str(root / 'scene')).replace(
+                        '/run/fcvm-fleet-spot', str(root / 'spot'))
                     actual = actual.replace('/usr/bin/nvidia-ctk', str(vendor)).replace('/usr/bin/podman', str(vendor))
                     self.assertNotIn('/dev/nvidia', actual)
                     self.assertNotIn('/etc/', actual)
+                    self.assertNotIn('/run/fcvm-fleet', actual)
                     result = subprocess.run(shlex.split(actual), env={'PATH': '/usr/bin:/bin', 'FIXTURE_ROOT': str(root)},
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

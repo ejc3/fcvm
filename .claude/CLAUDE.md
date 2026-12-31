@@ -3369,7 +3369,9 @@ ip addr add 172.16.29.1/24 dev tap-vm-c93e8   # Guest is 172.16.29.2
   that answer, in the list's order (`src/network/silent_nameservers.rs`). A guest waits 5 s for a silent
   first server on every lookup. podman's pasta puts 169.254.1.1 first in a container and forwards it only to
   an IPv4 server of the host, so on a host with IPv6 servers alone nothing answers there. A silent server
-  costs a launch 0.1 s. The snapshot key keeps the whole list. When none answers the guest gets them all
+  costs a launch 0.1 s once a minute: what was found silent is remembered for 60 s in the store's runtime
+  directory, and a launch in that time asks it and does not wait. The snapshot key keeps the whole list.
+  When none answers the guest gets them all
 - Traffic flows: Guest → NAT → Host's DNS servers
 - No dnsmasq required
 
