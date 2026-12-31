@@ -53,6 +53,7 @@ fn put_on(config: &mut SnapshotConfig, base: &SnapshotConfig, files: BTreeMap<St
     config.parent_snapshot = None;
     config.disk_path = base.disk_path.clone();
     config.disk_extents = base.disk_extents;
+    config.free_ranges = None;
 }
 
 /// Load the snapshot in `dir`, whose lock the caller holds, as the base of an overlay.

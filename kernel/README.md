@@ -91,7 +91,7 @@ applies.
 
 | Patch (where the file lives) | What it does | Applied by |
 |---|---|---|
-| `patches-arm64/0001-fuse-add-remap_file_range-support.patch` | FICLONE (reflink) through FUSE, which fuse-pipe volumes use | nested, btrfs, both hosts |
+| `patches-arm64/0001-fuse-add-remap_file_range-support.patch` | FICLONE (reflink) through FUSE, which fuse-pipe volumes use. Its opcode is 0xfc54, in the fuser fork too: Linux 7.5 took 54, the number it had, for `FUSE_OPEN_ATOMIC` (#3246) | nested, btrfs, both hosts |
 | `patches/0002-fuse-fix-utimensat-with-default-permissions.patch` | with the writeback cache, `utimensat(UTIME_NOW)` sends "set mtime to now", so a non-owner with write permission can touch a file | nested, btrfs, both hosts |
 | `patches-default/0002-fuse-trust-server-attributes-without-writers.patch` | below | every guest profile but mountinfo |
 | `patches-arm64/0006-nfs-give-restored-clients-identities-of-their-own.vm.patch` | below | nested |
