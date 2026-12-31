@@ -116,11 +116,14 @@ async fn test_a_vmm_that_ends_before_the_mmds_request_leaves_the_servers_reason(
             contains(&log, "restore failed after Firecracker start")
         })
         .await?;
-        std::fs::write(
-            runtime_dir.join(fcvm::uffd::failure::FAILURE_FILE),
-            "test: the pool is used up",
-        )
-        .context("writing the server's record")?;
+        // Renamed into place, as the server writes it: the clone takes the first read of the
+        // file, an empty one included.
+        let staged = runtime_dir.join("server-record.tmp");
+        std::fs::write(&staged, "test: the pool is used up")
+            .and_then(|()| {
+                std::fs::rename(&staged, runtime_dir.join(fcvm::uffd::failure::FAILURE_FILE))
+            })
+            .context("writing the server's record")?;
 
         let status = tokio::time::timeout(WAIT, clone.wait())
             .await
