@@ -45,6 +45,7 @@ async fn test_state_persistence() {
                 guest_mac: "02:00:00:00:00:01".to_string(),
                 guest_ip: Some("172.16.0.2".to_string()),
                 host_ip: Some("172.16.0.1".to_string()),
+                guest_gateway_ip: None,
                 host_veth: Some("veth0".to_string()),
                 loopback_ip: None,
                 dns_server: None,
