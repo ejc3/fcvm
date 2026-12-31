@@ -114,7 +114,7 @@ archives = [
 # own firecracker_repo.
 # Built from the fork's patch chain on upstream Firecracker's main branch
 # (9b58cc993, 2026-12-10, 1.19.0-dev). The branch is named for its upstream base
-# and only grows; a later base gets a new branch. What the chain adds to upstream:
+# and only grows; a later base, or a dropped patch, gets a new branch. What the chain adds to upstream:
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
 #   memory and share its clean pages (--uffd-mode minor);
@@ -133,10 +133,6 @@ archives = [
 #   set before the guest runs;
 # - host_dev_fd: a net device takes a TAP queue the process inherited, which is
 #   how a clone in a pooled namespace gets its TAP;
-# - drive backing files opened with POSIX_FADV_RANDOM, except a file on FUSE or
-#   NFS, which keeps the host's readahead: there every read asks a server, and
-#   a nested guest's drive is such a file (a three-level launch took 193.1 s
-#   with the advice on such files and 183.8 s without it);
 # - a drive on a plain file on FUSE or NFS offers no VIRTIO_BLK_F_TOPOLOGY, so
 #   a Linux guest reads ahead twice its largest request (8 MiB) on it. A drive
 #   on a local file is offered the default topology, as upstream offers every
@@ -154,8 +150,7 @@ archives = [
 #   thread, which also serves vsock and the network, and a guest's write-out
 #   holds both up: volume operations of up to 2.1 s (5.2 s under a 700 MiB
 #   write and fsync) against 0.15 s with the worker. The shipped seccomp
-#   filter's blk_worker category has the two calls the backing file's open
-#   makes;
+#   filter's blk_worker category has the call the backing file's open makes;
 # - a Diff snapshot of a VM that maps its memory file privately without dirty
 #   tracking (a File or UFFD minor restore) takes the pages the guest wrote from
 #   /proc/self/pagemap, where upstream takes every page of the file that is in
@@ -279,8 +274,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/os-random-free-memory-ff51fc62"
-commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
+branch = "fcvm/retired-9b58cc99"
+commit = "f4e00ba7193b6238286927da73bb062aaf81435a"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
