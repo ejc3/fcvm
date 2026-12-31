@@ -125,10 +125,13 @@ TRANSPORT_ERROR_NAMES = frozenset({"ConnectionError", "HTTPClientError", "Incomp
                                    "CredentialRetrievalError"})
 
 
+def is_botocore_transport_error(error):
+    return any(cls.__name__ in TRANSPORT_ERROR_NAMES and cls.__module__.startswith("botocore")
+               for cls in type(error).__mro__)
+
+
 def is_transport_error(error):
-    return isinstance(error, OSError) or any(
-        cls.__name__ in TRANSPORT_ERROR_NAMES and cls.__module__.startswith("botocore")
-        for cls in type(error).__mro__)
+    return isinstance(error, OSError) or is_botocore_transport_error(error)
 
 
 class StoreResetRefused(Exception):
@@ -911,8 +914,9 @@ class Pipeline:
                 break
             except Exception as error:
                 # The connection failed or closed. The source is one version and the answer names the
-                # copy's, so a second copy is as good as the first.
-                if wait is None or isinstance(error, OSError) or not is_transport_error(error):
+                # copy's, so a second copy is as good as the first. botocore's timeouts are OSErrors
+                # too; an OSError that is not botocore's did not come from the request.
+                if wait is None or not is_botocore_transport_error(error):
                     raise
                 self.sleep(wait)
         require(result.get("CopySourceVersionId") == receipt["version_id"], "staging did not copy the pinned artifact version")
