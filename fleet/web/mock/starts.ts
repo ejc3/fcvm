@@ -33,6 +33,7 @@ import {
   DEFAULT_BOARD,
   diffBoardFrames,
   FLAP_PALETTE,
+  isDigit,
   NEW_YEAR_SCENE,
   newYearStep,
   REMEMBER_COUNT,
@@ -632,14 +633,19 @@ export class MockStarts {
     } else {
       // Show mode: delta-driven split-flap images & animations.
       const scene = SHOW_SCENES[this.sceneId] ?? SHOW_SCENES[0]!;
-      if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
-        // A scene of every flap has its next picture ready as soon as this one runs low.
-        const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
-        const byClock = scene.id === NEW_YEAR_SCENE ? newYearStep(nowMs) : null;
-        if (byClock === null ? nowMs - this.lastSceneAdvanceMs >= frameIntervalMs : byClock !== this.sceneStep) {
-          this.sceneStep = byClock ?? this.sceneStep + 1;
-          this.lastSceneAdvanceMs = nowMs;
-          this.pendingDeltas.push(...this.sceneDeltas(this.sceneStep));
+      // A scene of every flap has its next picture ready as soon as this one runs low.
+      const frameIntervalMs = scene.everyFlap ? 0 : 1000 / scene.fps;
+      const byClock = scene.id === NEW_YEAR_SCENE ? newYearStep(nowMs) : null;
+      const due = this.pendingDeltas.length < perTick && nowMs - this.lastSceneAdvanceMs >= frameIntervalMs;
+      if (scene.fps > 0 && (due || (byClock !== null && byClock !== this.sceneStep))) {
+        this.sceneStep = byClock ?? this.sceneStep + 1;
+        this.lastSceneAdvanceMs = nowMs;
+        const changed = this.sceneDeltas(this.sceneStep);
+        if (byClock === null) this.pendingDeltas.push(...changed);
+        else {
+          // What a slow host still had to flip is in this too. The number goes first.
+          const digit = (d: (typeof changed)[number]) => isDigit(d.r, d.glyph) || isDigit(this.board[d.tile * 4]!, this.board[d.tile * 4 + 3]!);
+          this.pendingDeltas = [...changed.filter(digit), ...changed.filter((d) => !digit(d))];
         }
       }
       const batch = this.takeFlips(perTick);

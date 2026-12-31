@@ -340,6 +340,11 @@ fn mark_digits(
 }
 
 /// Draw the marked digits, and one flap of sky around them so that nothing changes their shape.
+/// Whether a New Year flap is part of a number: gold, with nothing written on it.
+pub fn is_digit(r: u8, glyph: u8) -> bool {
+    glyph == b' ' && r > 200
+}
+
 fn draw_marks(buf: &mut [u8], marks: &[u8]) {
     let (cols, rows) = (i32::from(BOARD_COLS), i32::from(BOARD_ROWS));
     let at = |x: i32, y: i32| {

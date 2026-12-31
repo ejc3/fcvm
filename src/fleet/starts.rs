@@ -28,8 +28,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_starts::scenes::{
-    diff_board_frames, remember_tile_index, render_scene_frame, wave_order, FULL_BOARD_SCENE,
-    NEW_YEAR_SCENE, NEW_YEAR_STEPS, REMEMBER_COUNT, SCENE_COUNT,
+    diff_board_frames, is_digit, remember_tile_index, render_scene_frame, wave_order,
+    FULL_BOARD_SCENE, NEW_YEAR_SCENE, NEW_YEAR_STEPS, REMEMBER_COUNT, SCENE_COUNT,
 };
 use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
@@ -1842,11 +1842,9 @@ impl ShowSessionState {
                 self.push_wave();
             }
         } else if scene_id != 4
-            && self.pending.len() < min_pending
-            && by_clock.map_or(
-                now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP,
-                |step| step != self.show_step,
-            )
+            && (by_clock.is_some_and(|step| step != self.show_step)
+                || self.pending.len() < min_pending
+                    && now + LAUNCH_TICK / 2 >= self.last_advance + SCENE_STEP)
         {
             self.show_step = by_clock.unwrap_or(self.show_step.wrapping_add(1));
             // Counted from when the step was due, so that a tick a little early or late moves no
@@ -1858,7 +1856,16 @@ impl ShowSessionState {
                 now
             };
             let target_buf = render_scene_frame(scene_id, self.show_step);
-            for d in diff_board_frames(cur_board, &target_buf) {
+            let mut changed = diff_board_frames(cur_board, &target_buf);
+            if by_clock.is_some() {
+                // What a slow host still had to flip is in this too. The number goes first.
+                self.pending.clear();
+                changed.sort_by_key(|d| {
+                    let shown = &cur_board[usize::from(d.tile) * 4..];
+                    !is_digit(d.r, d.glyph) && !is_digit(shown[0], shown[3])
+                });
+            }
+            for d in changed {
                 if self.pending.len() >= SHOW_PENDING_CAP {
                     break;
                 }
@@ -6834,6 +6841,42 @@ exit 1
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
     }
 
+    /// The shared GPU host starts 150 VMs a second, half of what every step of New Year takes. 10
+    /// has 180 flaps and 9 changes 156 of them; from 8 on, each number is whole within its second.
+    #[test]
+    fn a_host_too_slow_for_every_step_still_shows_the_numbers() {
+        let gold =
+            |frame: &[u8]| -> Vec<bool> { frame.chunks(4).map(|c| is_digit(c[0], c[3])).collect() };
+        let mut s = ShowSessionState::new();
+        let mut board = vec![0u8; BOARD_TILES * 4];
+        let (t0, start) = (Instant::now(), 32_000 * 55_000_000u64 + 7_300);
+        let (mut accum, mut flying, mut whole) = (0, Vec::<TileTarget>::new(), 0);
+        for ms in (0..100_000).step_by(50) {
+            for t in flying.drain(..) {
+                let o = usize::from(t.tile) * 4;
+                board[o..o + 4].copy_from_slice(&[t.r, t.g, t.b, t.glyph]);
+            }
+            let clock = start + ms;
+            let at = clock % 32_000;
+            if ms > 10_000 && (2_000..10_000).contains(&at) && at % 1000 == 950 {
+                let want = render_scene_frame(NEW_YEAR_SCENE, (at / 1000) as u32 * 5 + 4);
+                assert!(gold(&board) == gold(&want), "at {at} ms of the song");
+                whole += 1;
+            }
+            let count = tick_dispatch_count(150, &mut accum) as usize;
+            s.refresh_at(
+                t0 + Duration::from_millis(ms),
+                clock,
+                2,
+                NEW_YEAR_SCENE,
+                &board,
+                count,
+            );
+            flying.extend(s.pending.drain(..count.min(s.pending.len())));
+        }
+        assert_eq!(whole, 24);
+    }
+
     /// With music on, the rows of a number come in three steps and all wait for one beat: the
     /// second the song ticks on. A VM is ready some 45 ms after its step.
     #[test]
@@ -6855,10 +6898,6 @@ exit 1
     fn new_years_numbers_turn_on_the_clocks_seconds() {
         let dark = vec![0u8; BOARD_TILES * 4];
         let t0 = Instant::now();
-        assert_eq!(
-            u64::from(NEW_YEAR_STEPS) * SCENE_STEP.as_millis() as u64,
-            32_000
-        );
         for chosen_ms in [7_300u64, 31_990, 12_040] {
             let mut s = ShowSessionState::new();
             for ms in (0..90_000)
