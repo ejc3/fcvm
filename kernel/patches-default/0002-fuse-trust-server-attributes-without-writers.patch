@@ -1,6 +1,6 @@
-From b6eb05d462f034cf4d697897935eb76d83153b5d Mon Sep 17 00:00:00 2001
+From 4653c5cffa587c00d1b120c0ee950b77139f00ee Mon Sep 17 00:00:00 2001
 From: ejc3 <ejc3@users.noreply.github.com>
-Date: Fri, 6 Nov 2026 00:54:19 +0000
+Date: Thu, 31 Dec 2026 12:08:33 +0000
 Subject: [PATCH] fuse: trust the server's size and times when no file is open
  for writing
 
@@ -18,6 +18,12 @@ not empty, and bump attr_version when the last writer leaves it, so
 that a reply to a request sent before the last writes reached the
 server is dropped.
 
+The inode drops that reply, but fuse_do_getattr() and fuse_do_statx()
+fill the caller's stat from it. A stat() that overlapped the last
+writer's close so returned a size older than a write() that had
+finished. Put the inode's own size and times into a stale reply, as the
+mask did for every reply before this patch.
+
 With no writer, a changed size invalidates the page cache instead of
 truncating it: a writer that opens once fi->lock is dropped can dirty
 pages beyond the new size before the truncate would run, and
@@ -25,14 +31,14 @@ invalidate_inode_pages2() writes those back where truncate_pagecache()
 would drop them.
 ---
  fs/fuse/file.c  | 13 ++++++++++++-
- fs/fuse/inode.c | 28 ++++++++++++++++++++++++++--
- 2 files changed, 38 insertions(+), 3 deletions(-)
+ fs/fuse/inode.c | 41 +++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 49 insertions(+), 5 deletions(-)
 
 diff --git a/fs/fuse/file.c b/fs/fuse/file.c
-index c581cd1df..c457710d6 100644
+index 3073a6a..e7a3ea2 100644
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
-@@ -313,7 +313,18 @@ static void fuse_prepare_release(struct fuse_inode *fi, struct fuse_file *ff,
+@@ -317,7 +317,18 @@ static void fuse_prepare_release(struct fuse_inode *fi, struct fuse_file *ff,
  	/* Inode is NULL on error path of fuse_create_open() */
  	if (likely(fi)) {
  		spin_lock(&fi->lock);
@@ -53,10 +59,10 @@ index c581cd1df..c457710d6 100644
  	}
  	spin_lock(&fc->lock);
 diff --git a/fs/fuse/inode.c b/fs/fuse/inode.c
-index e9ed693fc..cfa061152 100644
+index e9552be..bcf6eee 100644
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
-@@ -318,10 +318,24 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+@@ -304,10 +304,24 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
  u32 fuse_get_cache_mask(struct inode *inode)
  {
  	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -81,7 +87,42 @@ index e9ed693fc..cfa061152 100644
  	return STATX_MTIME | STATX_CTIME | STATX_SIZE;
  }
  
-@@ -378,9 +392,19 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+@@ -320,14 +334,24 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 	u32 cache_mask;
+ 	loff_t oldsize;
+ 	struct timespec64 old_mtime;
++	bool stale;
+ 
+ 	spin_lock(&fi->lock);
++	stale = (attr_version != 0 && fi->attr_version > attr_version) ||
++		test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+ 	/*
+ 	 * In case of writeback_cache enabled, writes update mtime, ctime and
+ 	 * may update i_size.  In these cases trust the cached value in the
+ 	 * inode.
+ 	 */
+ 	cache_mask = fuse_get_cache_mask(inode);
++	/*
++	 * The inode ignores a stale reply, but stat() goes on to return what is
++	 * in attr.  The last writer may have closed the file since the request
++	 * was sent, and the reply's size is then older than a finished write.
++	 */
++	if (stale && fc->writeback_cache && S_ISREG(inode->i_mode))
++		cache_mask = STATX_MTIME | STATX_CTIME | STATX_SIZE;
+ 	if (cache_mask & STATX_SIZE)
+ 		attr->size = i_size_read(inode);
+ 
+@@ -340,8 +364,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 		attr->ctimensec = inode_get_ctime_nsec(inode);
+ 	}
+ 
+-	if ((attr_version != 0 && fi->attr_version > attr_version) ||
+-	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
++	if (stale) {
+ 		spin_unlock(&fi->lock);
+ 		return;
+ 	}
+@@ -364,9 +387,19 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
  		bool inval = false;
  
  		if (oldsize != attr->size) {

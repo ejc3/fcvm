@@ -122,7 +122,9 @@ NMI until upstream took it as 81d99abe2bd8 (6.18.59 and later).
 Linux. With the FUSE writeback cache, upstream keeps the kernel's own size and times of a cached
 regular file for the life of the inode, so a file the host changed under a read-write `--map`
 was read cut off at the old size (#1041). The patch keeps them only while the file is open for
-writing. The nested directories link it as a `.vm.patch`.
+writing. A reply asked for before the last writer closed the file leaves the inode alone, and the
+`stat()` that asked gets the inode's size, not the reply's (#3262;
+`a_stat_that_overlaps_the_last_writers_close_returns_the_written_size`). The nested directories link it as a `.vm.patch`.
 
 ### NFS client identities after a restore
 

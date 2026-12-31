@@ -681,6 +681,76 @@ fn a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The patch that takes the server's size and times of a file no guest process has open for
+/// writing, in the directory it lives in; every other guest patch set links to it.
+const FUSE_ATTRIBUTES_PATCH: &str =
+    "kernel/patches-default/0002-fuse-trust-server-attributes-without-writers.patch";
+
+/// Run the pinned guest kernels' `fuse_change_attributes()` and `fuse_prepare_release()`, with
+/// `FUSE_ATTRIBUTES_PATCH` applied to the excerpts in `tests/fixtures/fuse-attributes-7.3`, in a
+/// C harness that orders a write, a close and the reply to a `stat()`.
+///
+/// `stat()` returns what is left in the reply. The patch once left the server's old size there
+/// when the last writer had closed the file after the `stat()` asked, so it returned a size older
+/// than a finished `write()` (#3262: 4 of 54,102 in a guest). Without the patch the harness fails
+/// on the two rows of a file the host has changed (#1041).
+#[test]
+fn a_stat_that_overlaps_the_last_writers_close_returns_the_written_size() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let patch = fs::canonicalize(root.join(FUSE_ATTRIBUTES_PATCH)).expect("resolve the patch");
+    let fixture = root.join("tests/fixtures/fuse-attributes-7.3");
+    let files = ["fs/fuse/inode.c", "fs/fuse/file.c"];
+    for (table, release, dir) in seqpacket_eof_tables() {
+        let applied = fs::read_dir(root.join(&dir))
+            .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+            .any(|entry| fs::canonicalize(entry.unwrap().path()).ok().as_ref() == Some(&patch));
+        assert!(
+            applied,
+            "[{table}] applies {dir}, which has no link to {FUSE_ATTRIBUTES_PATCH}"
+        );
+        for file in files {
+            let text = fs::read_to_string(fixture.join(file)).expect("read the excerpt");
+            assert!(
+                text.contains(&format!("Linux v{release} {file}")),
+                "{}/{file} is not cut from Linux {release}, which [{table}] pins. Cut the same \
+                 functions again from that release and record its SHA-256 in the header.",
+                fixture.display()
+            );
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("create the FUSE fixture directory");
+    for file in files.iter().chain(&["harness.c"]) {
+        let dest = temp.path().join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(file), &dest)
+            .unwrap_or_else(|e| panic!("copy the {file} excerpt: {e}"));
+    }
+    let applied = Command::new("patch")
+        .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+        .arg(&patch)
+        .current_dir(temp.path())
+        .output()
+        .expect("run patch");
+    assert!(
+        applied.status.success(),
+        "{FUSE_ATTRIBUTES_PATCH} does not apply to the excerpts:\n{}{}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-Werror=incompatible-pointer-types"],
+        "the FUSE attributes harness",
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.patch";
 
 /// Run the nested arm64 guest kernel's `kvm_vcpu_load_debug()` and
