@@ -362,32 +362,25 @@ impl PeerVmm {
         }
     }
 
-    /// Whether the pinned process is still running — asked of the pidfd (signal 0), not of
-    /// its PID, so a recycled PID can never make a dead VMM look alive.
-    fn is_alive(&self) -> bool {
-        // SAFETY: pidfd_send_signal(2) with signal 0 (existence probe) on an owned pidfd.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.pidfd.as_raw_fd(),
-                0,
-                std::ptr::null_mut::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        rc == 0
-    }
-
-    /// Whether the process `pidfd` pins has not exited. A pidfd is readable from the exit on;
-    /// signal 0 still succeeds then, until the process is reaped.
+    /// Whether the process `pidfd` pins has not exited. Asked of the pidfd, so another process
+    /// with the same PID is never taken for it. A pidfd is readable from the exit on; signal 0
+    /// still succeeds then, until the process is reaped. A signal to this thread ends even a
+    /// poll that does not wait, with no answer, so that poll is made again.
     fn still_runs(pidfd: &OwnedFd) -> bool {
         let mut poll = libc::pollfd {
             fd: pidfd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
-        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+        loop {
+            // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            if ready >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return ready == 0;
+            }
+        }
     }
 
     /// Look up the clone this VMM belongs to, for [`PeerVmm::record_failure`]. The state files
@@ -2269,12 +2262,12 @@ async fn serve_clone_fail_closed(
                 target: "uffd",
                 vm_id = %vm_id,
                 peer_pid = peer.pid,
-                peer_alive = peer.is_alive(),
+                peer_alive = PeerVmm::still_runs(&peer.pidfd),
                 error = ?e,
                 "clone's UFFD service FAILED — killing its VMM"
             );
             let reason = format!("{e:#}");
-            if peer.is_alive() {
+            if PeerVmm::still_runs(&peer.pidfd) {
                 peer.record_failure(&reason).await;
             }
             peer.kill_now(&reason);
@@ -4458,13 +4451,13 @@ async fn handle_vm_page_faults(
                     target: "uffd",
                     vm_id = %vm_id,
                     peer_pid = peer.pid,
-                    peer_alive = peer.is_alive(),
+                    peer_alive = PeerVmm::still_runs(&peer.pidfd),
                     error = ?error,
                     "clone's UFFD service FAILED — killing its VMM before persistence"
                 );
                 // Before the kill: the clone reads the reason when it has reaped its VMM. A VMM
                 // that exited by itself is not this server's failure, unless a marker ended it.
-                if peer.is_alive() || gate.pool_had_a_page(page_size).is_err() {
+                if PeerVmm::still_runs(&peer.pidfd) || gate.pool_had_a_page(page_size).is_err() {
                     peer.record_failure(&format!("{error:#}")).await;
                 }
                 peer.kill_now(&format!("{error:#}"));
@@ -7878,7 +7871,7 @@ mod tests {
             peer.bind_clone(state_dir.clone()).await.unwrap();
             vmm.kill().unwrap();
             vmm.wait().unwrap();
-            assert!(!peer.is_alive());
+            assert!(!PeerVmm::still_runs(&peer.pidfd));
             peer
         };
         let in_time = exited_after_its_lookup().await;
@@ -10571,7 +10564,10 @@ mod tests {
             std::process::id(),
             "the pinned pidfd must refer to the connecting process"
         );
-        assert!(peer.is_alive(), "liveness must be answered by the pidfd");
+        assert!(
+            PeerVmm::still_runs(&peer.pidfd),
+            "liveness must be answered by the pidfd"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10607,7 +10603,7 @@ mod tests {
     fn test_peer_vmm_kill_targets_only_the_pinned_process() {
         let mut victim = spawn_victim();
         let peer = PeerVmm::from_pid(victim.id()).expect("pinning a live process");
-        assert!(peer.is_alive());
+        assert!(PeerVmm::still_runs(&peer.pidfd));
 
         assert!(
             peer.kill_now("test: fault handler failed"),
@@ -10622,7 +10618,7 @@ mod tests {
         // The process is reaped: its PID is now free for the OS to hand to anything. A
         // second kill through the pidfd must report "no such process" instead of signalling
         // whatever holds that number now.
-        assert!(!peer.is_alive());
+        assert!(!PeerVmm::still_runs(&peer.pidfd));
         assert!(
             !peer.kill_now("test: second attempt after the process was reaped"),
             "a pidfd for a reaped process must refuse to signal, not hit a recycled PID"
@@ -10658,10 +10654,8 @@ mod tests {
     }
 
     /// Whether process `pid` has exited. A killed child that its parent has not reaped yet
-    /// has: its state in `/proc/<pid>/stat` is `Z`. Signal 0 through a pidfd
-    /// ([`PeerVmm::is_alive`]) still reaches such a zombie, so it cannot say whether a
-    /// stand-in VMM, which is this test's child until `assert_vmm_was_killed` reaps it, has
-    /// been killed.
+    /// has: its state in `/proc/<pid>/stat` is `Z`. For the tests that hold a stand-in VMM's
+    /// PID and not its pidfd.
     fn has_exited(pid: u32) -> bool {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             return true;
@@ -10683,20 +10677,53 @@ mod tests {
         }
     }
 
-    /// The liveness check of the refusal tests tells a killed child from a running one
-    /// before anything has reaped it, which signal 0 does not.
+    /// The liveness check of the refusal tests and the server's own both tell a killed child
+    /// from a running one before anything has reaped it.
     #[tokio::test]
     async fn a_killed_child_has_exited_before_it_is_reaped() {
         let victim = spawn_victim();
         let peer = PeerVmm::from_pid(victim.id()).unwrap();
         assert!(!has_exited(victim.id()));
+        assert!(PeerVmm::still_runs(&peer.pidfd));
         assert!(peer.kill_now("test: a zombie"));
         eventually("the killed child is a zombie", || has_exited(victim.id())).await;
-        assert!(
-            peer.is_alive(),
-            "signal 0 no longer reaches an unreaped zombie: has_exited may be replaced by it"
-        );
+        assert!(!PeerVmm::still_runs(&peer.pidfd));
         assert_vmm_was_killed(victim).await;
+    }
+
+    /// The server handles SIGTERM and SIGINT, and a signal ends a poll of the pidfd without an
+    /// answer. Taken for an exit, it would lose the reason a running VMM is killed for.
+    #[test]
+    fn a_signal_during_the_check_is_not_an_exit() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: an all-zero sigaction is valid. The handler does nothing, and it stays: a
+        // signal sent last could still be on its way when the default action came back.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            let set = libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+            assert_eq!(set, 0);
+        }
+        let victim = spawn_victim();
+        let peer = PeerVmm::from_pid(victim.id()).unwrap();
+        // SAFETY: this thread's own handle.
+        let checking = unsafe { libc::pthread_self() };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let taken_for_an_exit = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: the scope keeps the checking thread until this one has ended.
+                    unsafe { libc::pthread_kill(checking, libc::SIGUSR2) };
+                }
+            });
+            let exits = (0..100_000)
+                .filter(|_| !PeerVmm::still_runs(&peer.pidfd))
+                .count();
+            done.store(true, Ordering::Relaxed);
+            exits
+        });
+        assert_eq!(taken_for_an_exit, 0, "of 100000 checks of a running VMM");
     }
 
     /// The log lines written while it is a thread's subscriber's writer.
@@ -11178,6 +11205,129 @@ mod tests {
         drop(client);
         drop(fake_uffd);
         drop(event_writer);
+    }
+
+    /// A clone whose VMM ended by itself reports that, not this server's failure, also while
+    /// its fcvm has not reaped the VMM yet. The same failures of the service are recorded for
+    /// a clone whose VMM still runs.
+    #[tokio::test]
+    async fn a_failed_service_is_recorded_only_for_a_vmm_that_still_runs() {
+        use super::super::failure::{read_failure, FAILURE_FILE};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let runtime_dir = dir.path().join("vm-clone");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        let manager = crate::state::StateManager::new(state_dir.clone());
+        manager.init().await.unwrap();
+        // This process stands for the clone's fcvm: it is the VMM's parent.
+        let mut state = crate::state::VmState::new("vm-clone".into(), "alpine".into(), 1, 128);
+        state.pid = Some(std::process::id());
+        state.config.vm_runtime_dir = Some(runtime_dir.clone());
+        manager.save_state(&state).await.unwrap();
+
+        let (mem, mem_size) = write_test_snapshot();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        // One recorded page, so the service starts with a replay. Replay reads the
+        // userfaultfd without a look at the pidfd, so its failure does not depend on which of
+        // the two is seen first.
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_size as u64,
+                &config,
+                &dir.path().join("snap.lock"),
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        let mut recorder = store.admit_recorder().unwrap();
+        recorder.insert_range_at(0, 4096, 1);
+        store.finish_recording(&recorder, [false; crate::uffd::working_set::TIERS]);
+        let mem_file = File::open(&mem).unwrap();
+        // SAFETY: the temporary snapshot file is immutable for the mapping's lifetime.
+        let mmap = Arc::new(unsafe { MmapOptions::new().len(mem_size).map(&mem_file).unwrap() });
+        std::fs::remove_file(&mem).unwrap();
+
+        for (fault_service, exited) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let _ = std::fs::remove_file(runtime_dir.join(FAILURE_FILE));
+            let mut vmm = spawn_victim();
+            let peer = PeerVmm::from_pid(vmm.id()).unwrap();
+            peer.bind_clone(state_dir.clone()).await.unwrap();
+            assert!(peer.clone.get().is_some(), "the clone was not found");
+
+            let (server_side, client_side) = UnixStream::pair().unwrap();
+            let client = client_side.into_std().unwrap();
+            // A socket in place of the userfaultfd. One byte is shorter than an event, so the
+            // first read fails, in the fault service.
+            let (fake_uffd, mut events) = std::os::unix::net::UnixStream::pair().unwrap();
+            events.write_all(&[0x12]).unwrap();
+            if fault_service {
+                let mappings =
+                    r#"[{"base_host_virt_addr":4096,"size":4096,"offset":0,"page_size":4096}]"#;
+                client
+                    .send_with_fd(mappings.as_bytes(), fake_uffd.as_raw_fd())
+                    .unwrap();
+            }
+            // Without a message the handshake fails, ahead of the fault service.
+            drop(client);
+
+            if exited {
+                vmm.kill().unwrap();
+                eventually("the VMM is a zombie", || has_exited(vmm.id())).await;
+            }
+            let source = Arc::new(PageSource::Copy {
+                mmap: Arc::clone(&mmap),
+                fault_around: 0,
+                replay: ReplayPoolSlot::new(1),
+                faults: FaultPoolSlot::default(),
+                holes: FileHoles::default(),
+                nv2: false,
+                residency: true,
+                written: None,
+                track: None,
+            });
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: Duration::ZERO,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            serve_clone_fail_closed(
+                "vm-clone",
+                server_side,
+                source,
+                working_set,
+                mem_size,
+                &peer,
+            )
+            .await;
+
+            let recorded = read_failure(&runtime_dir);
+            if exited {
+                vmm.wait().unwrap();
+                assert_eq!(
+                    recorded, None,
+                    "a VMM that exited by itself is reported as ended by its memory server \
+                     (fault service: {fault_service})"
+                );
+            } else {
+                let failed = if fault_service {
+                    "reading userfaultfd events"
+                } else {
+                    "UFFD handshake failed"
+                };
+                assert!(
+                    recorded.as_deref().is_some_and(|r| r.contains(failed)),
+                    "not the reason for the kill of a running VMM: {recorded:?}"
+                );
+                assert_vmm_was_killed(vmm).await;
+            }
+        }
     }
 
     #[test]
