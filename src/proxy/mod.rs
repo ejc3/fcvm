@@ -286,6 +286,22 @@ mod tests {
         }
     }
 
+    /// What a host is told again rests on a file that its first question wrote, which a power cut
+    /// can take back until the directory is synced.
+    #[test]
+    fn an_answer_that_is_given_again_is_on_the_disk() {
+        let open = body(include_str!("server.rs"), "async fn open(");
+        in_order(
+            &open,
+            &["iffound==new", "store.sync()", "Ok((address,document))"],
+        );
+        let change = body(include_str!("document.rs"), "pub fn change(");
+        in_order(
+            &change,
+            &["*next==document", "self.sync()?;", "returnOk(next);"],
+        );
+    }
+
     #[test]
     fn a_network_gives_its_own_addresses_but_the_first_and_the_last() {
         let network: Network = "10.118.0.0/30".parse().unwrap();

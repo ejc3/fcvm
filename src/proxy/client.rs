@@ -495,3 +495,42 @@ async fn say_alive(live: &Live) -> std::io::Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that takes connections and says nothing, as a hung proxy does, is asked first.
+    #[tokio::test]
+    async fn a_silent_proxy_does_not_keep_the_others_from_hearing_of_a_vms_end() {
+        let directory = tempfile::tempdir().unwrap();
+        super::super::tls::make(directory.path(), &["a".to_string()]).unwrap();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxies = Proxies {
+            addresses: [&silent, &other]
+                .map(|it| it.local_addr().unwrap().to_string())
+                .to_vec(),
+            tls: directory.path().join("a"),
+        };
+        let acceptor = super::super::tls::server(&directory.path().join("proxy")).unwrap();
+        let hears = tokio::spawn(async move {
+            let (stream, _) = other.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let _: u32 = wire::read_json(&mut stream, Kind::Hello).await.unwrap();
+            let ask: Ask = wire::read_json(&mut stream, Kind::Ask).await.unwrap();
+            wire::write_json(&mut stream, Kind::Answer, &Answer::Ended)
+                .await
+                .unwrap();
+            matches!(ask, Ask::End { .. })
+        });
+        let session = proxies.session(Place {
+            address: std::net::Ipv4Addr::new(100, 64, 0, 9),
+            id: "vm".to_string(),
+            epoch: 1,
+        });
+        session.end().await;
+        assert!(hears.is_finished(), "the second proxy was not told");
+        assert!(hears.await.unwrap());
+    }
+}
