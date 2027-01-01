@@ -54,7 +54,8 @@ const WINDOW_LOG_MAX: u32 = 23;
 const LEVEL: i32 = 3;
 /// How much of a file is read or written at a time.
 const PIECE: u64 = 1 << 20;
-/// How many runs one thread compares at a time.
+/// How much one thread compares at a time, and in how many runs at most.
+const COMPARED: u64 = 16 << 20;
 const RUNS_AT_ONCE: usize = 256;
 const THREADS: usize = 32;
 /// How much of a file one thread digests at a time.
@@ -533,6 +534,29 @@ pub(crate) fn write(
 
 type Runs = Vec<(u64, u64)>;
 
+/// `ranges` in parts for the threads to compare. A long range is in several, or a VM that has
+/// written its memory in few long runs is compared by one thread while it is paused.
+fn compare_jobs(ranges: &[(u64, u64)]) -> Vec<Runs> {
+    let pieces = ranges.iter().flat_map(|(start, len)| {
+        let end = start + len;
+        let pieces = (*start..end).step_by(COMPARED as usize);
+        pieces.map(move |at| (at, COMPARED.min(end - at)))
+    });
+    let mut jobs: Vec<Runs> = Vec::new();
+    let mut bytes = 0;
+    for (at, len) in pieces {
+        bytes += len;
+        match jobs.last_mut() {
+            Some(job) if bytes <= COMPARED && job.len() < RUNS_AT_ONCE => job.push((at, len)),
+            _ => {
+                jobs.push(vec![(at, len)]);
+                bytes = len;
+            }
+        }
+    }
+    jobs
+}
+
 /// The pages of `ranges` in which `changed` differs from `base`: those with data, and those that
 /// are zeros now.
 pub(super) fn differences(
@@ -540,12 +564,12 @@ pub(super) fn differences(
     changed: &dyn Bytes,
     ranges: &[(u64, u64)],
 ) -> Result<(Runs, Runs)> {
-    let jobs: Vec<_> = ranges.chunks(RUNS_AT_ONCE).collect();
+    let jobs = compare_jobs(ranges);
     let found = Mutex::new(Vec::with_capacity(jobs.len()));
     let buffers = || Ok((vec![0; PIECE as usize], vec![0; PIECE as usize]));
     on_threads(jobs.len(), buffers, |(before, now), job| {
         let (mut runs, mut zeros) = (Runs::new(), Runs::new());
-        for (start, len) in jobs[job] {
+        for (start, len) in &jobs[job] {
             for at in (*start..start + len).step_by(PIECE as usize) {
                 let have = (start + len - at).min(PIECE) as usize;
                 base.read_exact_at(&mut before[..have], at)
@@ -782,6 +806,40 @@ mod tests {
             shared: true,
             encoded,
         }
+    }
+
+    /// A long range is compared by several threads, and what differs over the place where it was
+    /// cut is one run.
+    ///
+    /// RED BEFORE THE FIX: a range was one job, however long it was.
+    #[test]
+    fn a_long_range_is_compared_in_parts() {
+        let len = 4 * COMPARED + PAGE;
+        let base = tempfile::tempfile().unwrap();
+        base.set_len(len).unwrap();
+        let changed = tempfile::tempfile().unwrap();
+        changed.set_len(len).unwrap();
+        let over_the_cut = (COMPARED - PAGE, 2 * PAGE);
+        changed
+            .write_all_at(&[7; 2 * PAGE as usize], over_the_cut.0)
+            .unwrap();
+        changed.write_all_at(&[7], len - 1).unwrap();
+
+        let jobs = compare_jobs(&[(0, len)]);
+        assert_eq!(jobs.len(), 5, "{jobs:?}");
+        let (runs, zeros) = differences(&base, &changed, &[(0, len)]).unwrap();
+        assert_eq!(runs, [over_the_cut, (len - PAGE, PAGE)]);
+        assert!(zeros.is_empty(), "{zeros:?}");
+
+        // Short ones share a job, as many as it may have.
+        let short: Runs = (0..600).map(|number| (number * 2 * PAGE, PAGE)).collect();
+        let jobs = compare_jobs(&short);
+        assert_eq!(
+            jobs.iter().map(Vec::len).collect::<Vec<_>>(),
+            [256, 256, 88]
+        );
+        assert_eq!(jobs.concat(), short);
+        assert!(compare_jobs(&[]).is_empty());
     }
 
     #[test]
