@@ -115,29 +115,9 @@ pub(crate) async fn cmd(args: SnapshotPrefaultListArgs) -> Result<()> {
         .context("writing the record to stdout")
 }
 
-/// Write the list of what `vm` used to its snapshot's directory, and name that snapshot.
-async fn record(vm: &VmState) -> Result<(String, prefault_list::Used)> {
-    ensure!(
-        vm.config.hypervisor == Backend::Firecracker,
-        "only a Firecracker VM starts on held memory"
-    );
-    let name = vm
-        .config
-        .snapshot_name
-        .clone()
-        .context("the VM was made from no snapshot")?;
-    crate::storage::validate_snapshot_name(&name)?;
-    let dir = paths::snapshot_dir().join(&name);
-    let _lock = common::acquire_snapshot_dir_lock(&dir, false).await?;
-    ensure!(
-        common::parent_generation_matches(&dir, vm.config.snapshot_generation),
-        "the snapshot {name} was deleted or made again since the VM was made from it"
-    );
-    ensure!(
-        base_dir(&dir).is_none(),
-        "the snapshot {name} is an overlay, and its VMs use the list of the snapshot that it is on: \
-         record in a VM of that one"
-    );
+/// The Firecracker of `vm`, and the file that says where its memory is. An error when that is not held
+/// memory, where the kernel knows which pages the VM wrote.
+pub(crate) async fn held_memory(vm: &VmState) -> Result<(u32, PathBuf)> {
     let runtime = vm.vm_runtime_dir();
     let vmm = common::api_socket_peer_pid(&runtime.join("firecracker.sock"))
         .await
@@ -146,8 +126,35 @@ async fn record(vm: &VmState) -> Result<(String, prefault_list::Used)> {
     ensure!(
         map.exists(),
         "the VM's Firecracker does not run on held memory, where the kernel knows which pages the VM \
-         wrote: start the VM with `snapshot run --memory-base`, and record before it reboots"
+         wrote: it is a VM that `snapshot run --memory-base` started, until it reboots"
     );
+    Ok((vmm, map))
+}
+
+/// Write the list of what `vm` used to the directory of the snapshot whose held memory it runs on, and
+/// name that snapshot.
+async fn record(vm: &VmState) -> Result<(String, prefault_list::Used)> {
+    ensure!(
+        vm.config.hypervisor == Backend::Firecracker,
+        "only a Firecracker VM starts on held memory"
+    );
+    let (name, generation) = vm
+        .config
+        .whole_snapshot()
+        .context("the VM was made from no snapshot")?;
+    let name = name.to_string();
+    crate::storage::validate_snapshot_name(&name)?;
+    let dir = paths::snapshot_dir().join(&name);
+    let _lock = common::acquire_snapshot_dir_lock(&dir, false).await?;
+    ensure!(
+        common::parent_generation_matches(&dir, generation),
+        "the snapshot {name} was deleted or made again since the VM was made from it"
+    );
+    ensure!(
+        base_dir(&dir).is_none(),
+        "the snapshot {name} is an overlay, and the VM's state does not say on which snapshot"
+    );
+    let (vmm, map) = held_memory(vm).await?;
     let used = tokio::task::spawn_blocking(move || {
         prefault_list::record(&dir, &PageTable::open(vmm, &map)?)
     })

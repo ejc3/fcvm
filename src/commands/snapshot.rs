@@ -2565,7 +2565,18 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     }
     let image_disk = vm_state.config.image_disk_path.as_deref();
     super::common::ensure_the_vms_disks_are_whole(&vm_disk_path, image_disk)?;
-    if let Some(parent) = &vm_state.config.snapshot_name {
+    // An overlay is on a snapshot with memory and disks of its own.
+    let parent_of = |vm: &VmState| -> (Option<String>, Option<uuid::Uuid>) {
+        let config = &vm.config;
+        if args.overlay {
+            let (name, generation) = config.whole_snapshot().unzip();
+            return (name.map(String::from), generation.flatten());
+        }
+        (config.snapshot_name.clone(), config.snapshot_generation)
+    };
+    let (parent_name, _) = parent_of(&vm_state);
+    // The list beside an overlay's memory is its own, and it has no memory file either.
+    if let Some(parent) = &parent_name {
         let memory = paths::snapshot_dir().join(parent).join("memory.bin");
         anyhow::ensure!(
             crate::storage::memory_runs::beside(&memory).is_none(),
@@ -2634,9 +2645,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
-    let mut expected_parent_name = vm_state.config.snapshot_name.clone();
+    let mut expected_parent_name = parent_name;
     let mut lineage_retries = 0;
-    let (_generation_locks, _vm_lock, parent_dir, vsock_socket_path) = loop {
+    let (_generation_locks, _vm_lock, parent_dir, vsock_socket_path, locked_state) = loop {
         if let Some(name) = expected_parent_name.as_deref() {
             validate_snapshot_name(name).context("invalid parent snapshot name in VM state")?;
         }
@@ -2681,20 +2692,21 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         // The state of the process this create is about to snapshot: nothing below
         // reaches its guest or its VMM unless its restore, if it had one, was acknowledged.
         super::common::ensure_restore_acknowledged(&fresh_state)?;
-        if let Some(name) = fresh_state.config.snapshot_name.as_deref() {
+        let (parent_name, generation) = parent_of(&fresh_state);
+        if let Some(name) = parent_name.as_deref() {
             validate_snapshot_name(name).context("invalid parent snapshot name in VM state")?;
         }
-        if fresh_state.config.snapshot_name != expected_parent_name {
+        if parent_name != expected_parent_name {
             record_snapshot_lineage_retry(&mut lineage_retries)?;
             info!(
                 vm_id = %vm_state.vm_id,
                 retry = lineage_retries,
                 retry_limit = SNAPSHOT_LINEAGE_RETRY_LIMIT,
                 expected_parent = ?expected_parent_name,
-                current_parent = ?fresh_state.config.snapshot_name,
+                current_parent = ?parent_name,
                 "snapshot lineage advanced while acquiring locks; retrying"
             );
-            expected_parent_name = fresh_state.config.snapshot_name;
+            expected_parent_name = parent_name;
             drop(vm_lock);
             drop(generation_locks);
             continue;
@@ -2706,7 +2718,6 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         } else {
             None
         };
-        let generation = fresh_state.config.snapshot_generation;
         break (
             generation_locks,
             vm_lock,
@@ -2715,6 +2726,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 args.disk_only || super::common::parent_generation_matches(dir, generation)
             }),
             vsock_socket_path,
+            fresh_state,
         );
     };
 
@@ -2764,8 +2776,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
 
     if args.overlay {
         use super::snapshot_overlay::{ensure_parent, Untouched};
-        let hypervisor = vm_state.config.hypervisor;
-        ensure_parent(hypervisor, parent_dir.as_deref(), &snapshot_dir).context(Untouched)?;
+        ensure_parent(&locked_state, parent_dir.as_deref(), &snapshot_dir)
+            .await
+            .context(Untouched)?;
     }
 
     // The parent generation's write set, read now, while this create pins that generation:
@@ -4978,6 +4991,7 @@ async fn cmd_snapshot_run_inner(
     // Save snapshot tracking info in clone state
     vm_state.config.snapshot_name = Some(snapshot_name.clone());
     vm_state.config.snapshot_generation = Some(snapshot_config.generation_id);
+    vm_state.config.overlay_base = super::snapshot_overlay::base_of(&snapshot_config)?;
     vm_state.config.process_type = Some(crate::state::ProcessType::Clone);
     vm_state.config.serve_pid = serve_pid; // Track which serve spawned us (None for direct mode)
     vm_state.config.labels = super::podman::parse_labels(&args.label);
