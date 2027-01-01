@@ -2960,10 +2960,16 @@ pub(crate) async fn run_streamed(
     })
 }
 
-/// Run `one` up to `attempts` times, until a run ends on its own (with any exit status) before
-/// its limit. A run that reached its limit is reported by name, with its last output, and run
-/// again; when every attempt reached it, the error says so. `limit` and `limit_var` (the
-/// variable that sets it) are only for the messages: `one` applies the limit.
+/// The exit status of a `podman run` that failed before its container ran: an image that could
+/// not be pulled, say.
+const PODMAN_NEVER_RAN: i32 = 125;
+
+/// Run `one`, a container, up to `attempts` times, until a run of the container ends on its own
+/// (with any exit status) before its limit. A run that reached its limit is reported by name,
+/// with its last output, and run again; when every attempt reached it, the error says so. A
+/// container podman could not run is tried again after attempt*10 s, and the last attempt's
+/// status is returned. `limit` and `limit_var` (the variable that sets it) are only for the
+/// messages: `one` applies the limit.
 async fn run_attempts<T, F, Fut>(
     what: &str,
     attempts: u32,
@@ -2977,10 +2983,24 @@ where
 {
     for attempt in 1..=attempts {
         let (run, held) = one(attempt).await?;
-        if run.status.is_some() {
+        let never_ran = run.status.and_then(|s| s.code()) == Some(PODMAN_NEVER_RAN);
+        if run.status.is_some() && (!never_ran || attempt == attempts) {
             return Ok((attempt, run, held));
         }
         let last_lines = run.tail.join("\n");
+        if never_ran {
+            let wait = std::time::Duration::from_secs(u64::from(attempt) * 10);
+            warn!(
+                attempt,
+                attempts,
+                "{what} attempt {attempt}/{attempts} did not start its container; trying again in \
+                 {}s. Its output ended with:\n{last_lines}",
+                wait.as_secs()
+            );
+            drop(held);
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         let phases = run
             .phases
             .as_deref()
@@ -4118,6 +4138,33 @@ mod tests {
             "still stuck",
         ] {
             assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// Podman exits 125 when it never ran the container. A registry's 502 on the image's
+    /// manifest ended setup at the first of its three attempts this way. The step's own
+    /// failures are not tried again, and the last attempt's are returned.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_podman_never_started_is_tried_again() {
+        let limit = std::time::Duration::from_secs(7);
+        for (codes, used) in [(vec![125, 0], 2), (vec![125, 125, 125], 3), (vec![100], 1)] {
+            let (attempt, run, ()) = run_attempts("the step", 3, limit, "EXAMPLE_SECS", |a| {
+                let code = codes[a as usize - 1];
+                async move {
+                    use std::os::unix::process::ExitStatusExt;
+                    let run = StreamedRun {
+                        status: Some(std::process::ExitStatus::from_raw(code << 8)),
+                        tail: vec!["502 Bad Gateway".to_string()],
+                        elapsed: std::time::Duration::ZERO,
+                        phases: None,
+                    };
+                    Ok((run, ()))
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempt, used, "{codes:?}");
+            assert_eq!(run.status.unwrap().code(), codes.last().copied());
         }
     }
 
