@@ -938,6 +938,10 @@ fn guest_proxies(
     network_mode: crate::firecracker::FcNetworkMode,
     env: impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, Option<String>) {
+    if network_config.proxy.is_some() {
+        // The host's proxies are for the host's network, which a guest with `--proxy` is not on.
+        return (None, None);
+    }
     let reachable = |url: String| reachable_from_guest(url, network_config, network_mode);
     let http_proxy = network_config
         .http_proxy
@@ -2529,6 +2533,16 @@ mod tests {
         let (http, https) = guest_proxies(&rootless, FcNetworkMode::Rootless, env);
         assert_eq!(http, None);
         assert_eq!(https.as_deref(), Some("http://10.0.2.2:3128/"));
+        let proxied = crate::network::NetworkConfig {
+            proxy: Some(crate::proxy::Place {
+                address: std::net::Ipv4Addr::new(100, 64, 0, 9),
+                id: "vm".to_string(),
+                epoch: 1,
+            }),
+            ..rootless.clone()
+        };
+        let given = guest_proxies(&proxied, FcNetworkMode::Rootless, env);
+        assert_eq!(given, (None, None), "--proxy");
         // A proxy elsewhere is left alone.
         let remote = crate::network::NetworkConfig {
             http_proxy: Some("http://192.0.2.7:3128".to_string()),

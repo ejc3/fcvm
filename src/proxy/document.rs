@@ -190,7 +190,7 @@ impl Store {
 
     /// Have what was renamed in the directory survive a power cut: a grant that is forgotten is
     /// given again, to another host.
-    fn sync(&self) -> Result<()> {
+    pub fn sync(&self) -> Result<()> {
         std::fs::File::open(&self.directory)
             .and_then(|directory| directory.sync_all())
             .with_context(|| format!("syncing {}", self.directory.display()))
@@ -225,15 +225,16 @@ impl Store {
         Ok(true)
     }
 
-    /// Forget a session, and with it that its address was taken.
-    pub fn forget(&self, address: Ipv4Addr) -> Result<bool> {
+    /// Forget the session that was read at `over`, and with it that its address was taken. False
+    /// if something else is there by now.
+    pub fn forget(&self, address: Ipv4Addr, over: &Version) -> Result<bool> {
         let _lock = self.lock()?;
-        let path = self.path(address);
-        match std::fs::remove_file(&path) {
-            Ok(()) => self.sync().map(|()| true),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+        if self.bytes(address)?.as_ref() != Some(&over.0) {
+            return Ok(false);
         }
+        let path = self.path(address);
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        self.sync().map(|()| true)
     }
 
     /// The address of every session.
@@ -396,9 +397,11 @@ mod tests {
         assert!(!store.write(ADDRESS, Some(&read), &late).unwrap());
         assert_eq!(store.read(ADDRESS).unwrap().unwrap().0, moved);
         assert_eq!(store.addresses().unwrap(), [ADDRESS]);
-        assert!(store.forget(ADDRESS).unwrap());
-        assert!(!store.write(ADDRESS, Some(&read), &moved).unwrap());
-        assert!(!store.forget(ADDRESS).unwrap());
+        assert!(!store.forget(ADDRESS, &read).unwrap());
+        let (_, now) = store.read(ADDRESS).unwrap().unwrap();
+        assert!(store.forget(ADDRESS, &now).unwrap());
+        assert!(!store.write(ADDRESS, Some(&now), &moved).unwrap());
+        assert!(!store.forget(ADDRESS, &now).unwrap());
     }
 
     /// The host did not hear the answer, and the proxy it asks next has never heard of it.

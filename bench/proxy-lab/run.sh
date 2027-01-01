@@ -10,6 +10,9 @@ mkdir -p "$work"
 gcc -O2 -static -o "$work/echo" bench/proxy-lab/echo.c
 podman build -q -t localhost/fcvm-proxy-lab:latest -f bench/proxy-lab/Containerfile "$work" >/dev/null
 declare -A runs
+# A scenario that is stopped takes its network and its processes down.
+trap 'for run in "${runs[@]}"; do sudo kill "$run" 2>/dev/null || true; done; wait' EXIT
+trap 'exit 1' INT TERM
 for scenario in ${*:-moves proxies faults routing loss many speed}; do
     sudo env IMAGE=localhost/fcvm-proxy-lab:latest BIRD="$BIRD" PATH="$PATH:/usr/sbin:/sbin" \
         python3 bench/proxy-lab/lab.py "$scenario" >"$work/$scenario.log" 2>&1 &
@@ -19,6 +22,7 @@ failed=0
 for scenario in "${!runs[@]}"; do
     status=ok
     wait "${runs[$scenario]}" || { status=FAILED; failed=1; }
+    unset "runs[$scenario]"
     printf '== %s: %s\n' "$scenario" "$status"
     cat "$work/$scenario.log"
 done

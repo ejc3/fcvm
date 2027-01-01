@@ -305,16 +305,7 @@ impl Proxy {
         nonce: String,
         published: Vec<PortMapping>,
     ) -> Result<(Ipv4Addr, Document), No> {
-        if let Some(mapping) = published.iter().find(|mapping| {
-            let elsewhere = !matches!(mapping.host_ip.as_deref(), None | Some("0.0.0.0"));
-            !self.config.nat && (elsewhere || mapping.host_port != mapping.guest_port)
-        }) {
-            return Err(No::Refused(format!(
-                "the VM's ports are on an address of its own here, so --publish takes {port}:{port} \
-                 and no address",
-                port = mapping.guest_port
-            )));
-        }
+        servable(&published, self.config.nat).map_err(No::Refused)?;
         let _one = self.opening.lock().await;
         let document = Document {
             id,
@@ -341,7 +332,9 @@ impl Proxy {
             let made = on_disk(move || {
                 Ok(match store.read(address)? {
                     None => store.write(address, None, &new)?,
-                    Some((found, _)) => found == new,
+                    // Written by the host's first question, and maybe not yet there to stay.
+                    Some((found, _)) if found == new => store.sync().map(|()| true)?,
+                    Some(_) => false,
                 })
             });
             if made.await? {
@@ -409,47 +402,35 @@ impl Proxy {
         }
     }
 
-    /// Learn from the documents which VMs there are. One with a tunnel has a host that says so.
+    /// Learn from the documents which VMs there are.
     async fn look(&self) -> Result<()> {
         let mut before: Vec<Ipv4Addr> = self.ways().open.keys().copied().collect();
-        let carried: Vec<Ipv4Addr> = {
+        {
             let tunnels = self.tunnels.read().unwrap_or_else(PoisonError::into_inner);
-            tunnels.keys().copied().collect()
-        };
-        before.extend(&carried);
-        let store = self.store.clone();
-        let (there, open) = on_disk(move || {
-            let (there, mut open) = (store.addresses()?, Vec::new());
-            for address in &there {
-                if carried.contains(address) {
-                    continue;
-                }
-                match store.read(*address) {
-                    Ok(Some((document, _))) if !document.ended => {
-                        open.push((*address, document.published));
-                    }
-                    Ok(_) => {}
-                    // One bad document must not hide the others.
-                    Err(error) => warn!(error = %format!("{error:#}"), "a VM's document"),
-                }
-            }
-            Ok((there, open))
-        })
-        .await?;
-        let open: BTreeMap<_, _> = open.into_iter().collect();
-        for address in before {
-            let gone = match self.tunnel(address) {
-                Some(_) => !there.contains(&address),
-                None => !open.contains_key(&address),
-            };
-            // One that was opened meanwhile was not there before, and is left alone.
-            if gone {
-                self.close(address);
-            }
+            before.extend(tunnels.keys());
         }
-        for (address, published) in open {
-            self.ways().open.insert(address, published);
-            self.announce(address);
+        let store = self.store.clone();
+        let found = on_disk(move || {
+            let read = |address| (address, store.read(address));
+            let addresses = store.addresses()?.into_iter();
+            Ok(addresses.map(read).collect::<Vec<_>>())
+        });
+        let mut found: Found = found.await?.into_iter().collect();
+        // One that was opened meanwhile was not there before, and is left alone.
+        for address in gone(before, &found) {
+            self.close(address);
+        }
+        found.retain(|_, document| !matches!(document, Ok(Some((document, _))) if document.ended));
+        for (address, document) in found {
+            match document {
+                Ok(Some((document, _))) => {
+                    self.ways().open.insert(address, document.published);
+                    self.announce(address);
+                }
+                Ok(None) => {}
+                // One bad document must not hide the others.
+                Err(error) => warn!(error = %format!("{error:#}"), "a VM's document"),
+            }
         }
         self.publish().await
     }
@@ -634,6 +615,39 @@ async fn send_to_host(
     }
 }
 
+/// Whether this proxy can publish `published`, before anything says that it does.
+fn servable(published: &[PortMapping], nat: bool) -> Result<(), String> {
+    for mapping in published {
+        let port = mapping.guest_port;
+        let address = mapping.host_ip.as_deref().unwrap_or("0.0.0.0");
+        let Ok(address) = address.parse::<Ipv4Addr>() else {
+            return Err(format!(
+                "--publish takes an IPv4 address, and not {address:?}"
+            ));
+        };
+        if !nat && (!address.is_unspecified() || mapping.host_port != port) {
+            return Err(format!(
+                "the VM's ports are on an address of its own here, so --publish takes {port}:{port} \
+                 and no address"
+            ));
+        }
+    }
+    Ok(())
+}
+
+type Found = BTreeMap<Ipv4Addr, Result<Option<(Document, super::document::Version)>>>;
+
+/// The VMs of `before` that have ended or are forgotten. Whether one has a tunnel does not count:
+/// its host may be connecting again just now.
+fn gone(before: Vec<Ipv4Addr>, found: &Found) -> Vec<Ipv4Addr> {
+    let is_gone = |address: &Ipv4Addr| match found.get(address) {
+        Some(Ok(Some((document, _)))) => document.ended,
+        Some(Ok(None)) | None => true,
+        Some(Err(_)) => false,
+    };
+    before.into_iter().filter(is_gone).collect()
+}
+
 /// The question of a host that speaks `version`.
 fn understood(version: u32, ask: serde_json::Result<Ask>) -> Result<Ask, No> {
     if version != wire::VERSION {
@@ -659,5 +673,47 @@ mod tests {
             understood(wire::VERSION, question()),
             Err(No::Refused(_))
         ));
+    }
+
+    /// One in a document would fail the rules of all VMs, at the next start too.
+    #[test]
+    fn a_port_that_the_rules_cannot_have_is_refused() {
+        let asked = |spec: &str, nat| servable(&[PortMapping::parse(spec).unwrap()], nat);
+        for spec in ["8080:80", "0.0.0.0:8080:80", "192.0.2.1:8080:80/udp"] {
+            asked(spec, true).unwrap();
+            asked(spec, false).unwrap_err();
+        }
+        asked("80:80", false).unwrap();
+        for spec in ["[::1]:80:80", "[::]:80:80"] {
+            asked(spec, true).unwrap_err();
+            asked(spec, false).unwrap_err();
+        }
+    }
+
+    /// The tunnel of a VM can end while its document is read, and come back a moment later.
+    #[test]
+    fn a_vm_is_gone_by_its_document_and_not_for_want_of_a_tunnel() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let address = |n| Ipv4Addr::new(100, 64, 0, n);
+        for (n, ended) in [(1, false), (2, true)] {
+            let document = Document {
+                id: n.to_string(),
+                epoch: Document::FIRST,
+                holder: "a".to_string(),
+                ended,
+                published: Vec::new(),
+            };
+            store.write(address(n), None, &document).unwrap();
+        }
+        std::fs::write(directory.path().join("100.64.0.3.json"), "{").unwrap();
+        let found: Found = store
+            .addresses()
+            .unwrap()
+            .into_iter()
+            .map(|address| (address, store.read(address)))
+            .collect();
+        let before = (1..=4).map(address).collect();
+        assert_eq!(gone(before, &found), [address(2), address(4)]);
     }
 }

@@ -2002,7 +2002,9 @@ async fn prepare_vm_for_lifecycle(
 
     let port_mappings = publish_mappings(&args)?;
     if !args.proxy.is_empty() {
-        crate::commands::proxy::require_publishable(&port_mappings)?;
+        crate::commands::proxy::require_publishable(&crate::network::GuestPort::of(
+            &port_mappings,
+        ))?;
     }
     resolve_image_archive(&mut args, &paths::image_cache_dir()).await?;
 

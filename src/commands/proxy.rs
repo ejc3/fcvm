@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::cli::{NetworkMode, ProxyArgs, ProxyCommands, RootlessStack, RunArgs, SnapshotRunArgs};
 use crate::firecracker::FcNetworkMode;
-use crate::network::PortMapping;
+use crate::network::GuestPort;
 use crate::proxy::client::Proxies;
 use crate::proxy::document::Store;
 use crate::storage::SnapshotMetadata;
@@ -61,11 +61,13 @@ pub async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
                 false => forget.addresses,
             };
             for address in addresses {
-                let Some((document, _)) = store.read(address)? else {
+                let Some((document, version)) = store.read(address)? else {
                     bail!("no VM has the address {address}");
                 };
                 if document.ended || forget.force {
-                    store.forget(address)?;
+                    if !store.forget(address, &version)? {
+                        bail!("the VM at {address} has changed meanwhile");
+                    }
                     println!("{address}");
                 } else if !forget.ended {
                     bail!(
@@ -135,8 +137,8 @@ pub fn require_movable(vm: &crate::state::VmConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn require_publishable(ports: &[PortMapping]) -> Result<()> {
-    if ports.iter().any(|mapping| mapping.loopback_client) {
+pub fn require_publishable(ports: &[GuestPort]) -> Result<()> {
+    if ports.iter().any(|port| port.loopback_client) {
         bail!("--publish .../loopback is not supported with --proxy");
     }
     Ok(())
@@ -163,6 +165,10 @@ pub fn apply_to_restore(args: &mut SnapshotRunArgs, meta: &mut SnapshotMetadata)
         bail!("--proxy needs a snapshot made with --network rootless");
     }
     for (given, option) in [
+        (
+            !meta.forward_localhost.is_empty(),
+            "the snapshot's --forward-localhost",
+        ),
         (args.host_loopback_ports.is_some(), "--host-loopback-ports"),
         (args.allow_host_metadata, "--allow-host-metadata"),
         (
@@ -174,6 +180,9 @@ pub fn apply_to_restore(args: &mut SnapshotRunArgs, meta: &mut SnapshotMetadata)
             bail!("{option} is about this host's network, and a VM with --proxy is not on it");
         }
     }
+    // The guest shows these ports' clients to its programs as local ones, whatever this restore
+    // publishes, and at the proxy the clients are anybody.
+    require_publishable(&meta.guest_ports())?;
     if moving && !args.publish.is_empty() {
         bail!("--publish: the proxy has this VM's ports open already, and keeps them");
     }

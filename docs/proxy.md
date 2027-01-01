@@ -227,7 +227,8 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
 - **IPv4 only.** The guest has IPv6 inside its host, and it goes nowhere else.
 - **Name lookups** go to `--resolver`. Without it they go to the first IPv4 name server of the
   proxy's machine that is not on loopback (`/run/systemd/resolve/resolv.conf`, then
-  `/etc/resolv.conf`). The guest knows it as 10.0.2.3.
+  `/etc/resolv.conf`). The guest knows it as 10.0.2.3, and only by that address: a guest that asks
+  the same server by its own address (`--dns`) gets answers that seem to come from 10.0.2.3.
 - **Packets longer than `--mtu`** (1500 by default) are refused the way a router refuses them, and
   the guest sends shorter ones.
 
@@ -243,7 +244,8 @@ and its `--move` snapshots cannot be restored.
 
 `--proxy` needs `--network rootless` and runs on `--rootless-stack tun`. Options about the VM
 host's own network (`--forward-localhost`, `--host-loopback-ports`, `--allow-host-metadata`,
-`--publish-limit-per-source`, `--publish` with `/loopback`) are refused with `--proxy`.
+`--publish-limit-per-source`, `--publish` with `/loopback`) are refused with `--proxy`, and so is a
+snapshot that was made with `--forward-localhost` or a `/loopback` port.
 
 ## Security
 

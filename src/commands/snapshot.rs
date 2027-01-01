@@ -4789,6 +4789,11 @@ async fn cmd_snapshot_run_inner(
         &args.publish,
         snapshot_config.kind == crate::storage::SnapshotKind::DiskOnly,
     )?;
+    if !args.proxy.is_empty() {
+        crate::commands::proxy::require_publishable(&crate::network::GuestPort::of(
+            &port_mappings,
+        ))?;
+    }
     crate::network::require_routed_for_address(
         snapshot_config.metadata.network_mode,
         args.ipv6_address,
@@ -11016,6 +11021,33 @@ mod tests {
     }
 
     /// A rootless snapshot that published `specs`.
+    /// The guest shows the clients of such a port to its programs as local ones.
+    #[test]
+    fn a_loopback_port_is_not_restored_to_a_proxy() {
+        let restore = |spec: &str, proxy: &[&str]| {
+            let mut args = snapshot_runtime_args_without_overrides();
+            args.proxy = proxy.iter().map(|proxy| proxy.to_string()).collect();
+            let mut meta = publishing(&[spec]);
+            meta.network_mode = FcNetworkMode::Rootless;
+            crate::commands::proxy::apply_to_restore(&mut args, &mut meta)
+        };
+        restore("8080:80", &["proxy:7443"]).unwrap();
+        restore("8080:80/loopback", &[]).unwrap();
+        let refused = restore("8080:80/loopback", &["proxy:7443"]).unwrap_err();
+        assert!(refused.to_string().contains("/loopback"), "{refused}");
+
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.proxy = vec!["proxy:7443".to_string()];
+        let mut meta = publishing(&[]);
+        meta.network_mode = FcNetworkMode::Rootless;
+        meta.forward_localhost = vec![9099];
+        let refused = crate::commands::proxy::apply_to_restore(&mut args, &mut meta).unwrap_err();
+        assert!(
+            refused.to_string().contains("--forward-localhost"),
+            "{refused}"
+        );
+    }
+
     fn publishing(specs: &[&str]) -> crate::storage::SnapshotMetadata {
         let mut meta = metadata_fixture();
         meta.port_mappings = published(specs);

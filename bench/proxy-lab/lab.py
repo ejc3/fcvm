@@ -146,7 +146,7 @@ def lines(s, k):
     threading.Thread(target=write, daemon=True).start()
     try:
         for l in s.makefile('rb'):
-            if int(l.split()[0]) != d['got'] or len(l) < 102:
+            if l != b'%d %s\n' % (d['got'], b'x' * 100):
                 d['bad'] += 1
             t = T(); d['gap'] = max(d['gap'], t - d['last']); d['last'] = t; d['got'] += 1
     except OSError as e:
@@ -278,7 +278,7 @@ def many(n):
     resource.setrlimit(resource.RLIMIT_NOFILE, (2 * n + 1000,) * 2)
     socks = on_client(lambda: [socket.create_connection((address, 8080), 10) for _ in range(n)])
     sent, back, broken = [0] * n, [0] * n, set()
-    last, silence, over = [T()] * n, [0.0] * n, threading.Event()
+    last, silence, quiet, over = [T()] * n, [0.0] * n, threading.Event(), threading.Event()
     selector = selectors.DefaultSelector()
     for i, s in enumerate(socks):
         s.setblocking(False)
@@ -302,7 +302,7 @@ def many(n):
                 last[i] = T()
 
     def write():
-        while not over.is_set():
+        while not quiet.is_set():
             for i, s in enumerate(socks):
                 try:
                     s.send(bytes([97 + sent[i] % 26]))
@@ -318,11 +318,11 @@ def many(n):
     event(f'a move with {n} connections', move)
     event(f'the proxy in use restarts with {n} connections', lambda: restart(using()))
     event(f'the proxy in use is killed with {n} connections', lambda: restart(using(), signal.SIGKILL, 1))
-    before = list(back)
-    until('every connection', lambda: broken or all(b > a for a, b in zip(before, back)))
+    quiet.set()
+    threads[1].join()
+    until('every byte of every connection', lambda: broken or back == sent)
     over.set()
-    for t in threads:
-        t.join()
+    threads[0].join()
     silence.sort()
     print(f'{n} connections: {len(broken)} broken, {sum(back)} bytes back in order; longest silence '
           f'of each: median {silence[n // 2]:.2f} s, 99 % {silence[n * 99 // 100]:.2f} s, '
@@ -404,9 +404,10 @@ def speed(MiB=1024):
     s.settimeout(60)
     data, started = os.urandom(1 << 20), T()
     threading.Thread(target=lambda: [s.sendall(data) for _ in range(MiB)], daemon=True).start()
-    left = MiB << 20
-    while left:
-        left -= len(s.recv(1 << 20))
+    answer = s.makefile('rb')
+    for _ in range(MiB):
+        back = answer.read(len(data))
+        assert back == data, f'{len(back)} bytes came back, or others'
     print(f'one connection: {(MiB << 23) / (T() - started) / 1e9:.1f} Gbit/s each way at once')
 
 
@@ -427,6 +428,7 @@ def done():
 
 
 ok = False
+signal.signal(signal.SIGTERM, lambda *_: sys.exit('stopped'))
 try:
     build(); proxy('p1'); proxy('p2'); boot()
     for s in sys.argv[1:]:

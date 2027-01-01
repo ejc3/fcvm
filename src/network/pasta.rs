@@ -962,6 +962,9 @@ struct Proxied {
     session: Option<crate::proxy::client::Session>,
     /// The guest's packets, until the proxies have agreed to carry them.
     tun: Option<std::os::fd::OwnedFd>,
+    /// Published UDP ports that an ordinary restore keeps closed until it is acknowledged. A VM
+    /// that goes on with its connections goes on with its datagrams too.
+    gated: Vec<u16>,
 }
 
 /// What a VM asks of its proxies.
@@ -1116,11 +1119,16 @@ impl PastaNetwork {
     ) -> Self {
         // They are on the VM's own address, and this host does not listen.
         let ports = std::mem::take(&mut self.port_mappings);
+        let gated = match place {
+            Some(_) => Vec::new(),
+            None => super::udp_gate::published_udp_guest_ports(&ports),
+        };
         self.proxy = Some(Proxied {
             proxies,
             wants: place.map_or(Wants::New(ports), |place| Wants::Moved(place.clone())),
             session: None,
             tun: None,
+            gated,
         });
         self.with_tun_stack()
     }
@@ -1392,12 +1400,16 @@ impl PastaNetwork {
         (!self.isolated).then_some(GUEST_MTU)
     }
 
-    /// The MTU the guest's eth0 boots with. What a guest with a proxy sends leaves the proxy's
-    /// machine as it is.
+    /// The MTU for the guest's eth0. What a guest with a proxy sends leaves the proxy's machine as
+    /// it is. One that goes on with its connections keeps the MTU it has: the proxies say theirs
+    /// only when it runs.
     fn guest_mtu(&self) -> Option<u32> {
-        let session = self.proxy.as_ref().and_then(|it| it.session.as_ref());
+        let Some(proxied) = &self.proxy else {
+            return self.links_mtu();
+        };
+        let session = proxied.session.as_ref();
         let terms = session.and_then(crate::proxy::client::Session::terms);
-        terms.map(|terms| terms.mtu).or_else(|| self.links_mtu())
+        terms.map(|terms| terms.mtu)
     }
 
     /// Set a unique loopback IP for port forwarding (127.x.y.z)
@@ -1501,7 +1513,10 @@ impl PastaNetwork {
         if !self.restore_mode {
             return Vec::new();
         }
-        super::udp_gate::published_udp_guest_ports(&self.port_mappings)
+        match &self.proxy {
+            Some(proxied) => proxied.gated.clone(),
+            None => super::udp_gate::published_udp_guest_ports(&self.port_mappings),
+        }
     }
 
     /// Build the nsenter prefix command for running processes in the namespace
@@ -3072,6 +3087,29 @@ mod tests {
         cmd.kill_on_drop(true);
         let mut pasta = cmd.spawn().expect("spawning the stand-in pasta");
         interrupt.assert_misses(&mut pasta, "pasta").await;
+    }
+
+    /// What a restore with `--proxy` tells the guest before the proxies have said their terms.
+    #[test]
+    fn a_proxied_restore_gates_udp_unless_the_vm_goes_on_and_keeps_its_mtu() {
+        let place = crate::proxy::Place {
+            address: std::net::Ipv4Addr::new(100, 64, 0, 9),
+            id: "vm".to_string(),
+            epoch: 1,
+        };
+        let restored = |place| {
+            let ports = vec![PortMapping::parse("5353:53/udp").unwrap()];
+            let proxies = crate::proxy::client::Proxies {
+                addresses: vec!["proxy:7443".to_string()],
+                tls: "tls".into(),
+            };
+            PastaNetwork::new("clone".into(), "tap-clone".into(), ports)
+                .with_restore_mode()
+                .with_proxies(proxies, place)
+        };
+        assert_eq!(restored(None).gated_udp_ports(), [53]);
+        assert_eq!(restored(Some(&place)).gated_udp_ports(), [0; 0]);
+        assert_eq!(restored(Some(&place)).guest_mtu(), None);
     }
 
     /// A rootless guest is given the host's HTTP and HTTPS proxies each for its own

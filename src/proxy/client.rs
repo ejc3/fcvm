@@ -231,27 +231,24 @@ impl Session {
             place: self.place.clone(),
             nonce: self.nonce.clone(),
         };
-        let telling = async {
-            loop {
-                for address in &self.proxies.addresses {
-                    let told = async {
-                        Link::open(address, &self.proxies.tls)
-                            .await?
-                            .ask(&ask)
-                            .await
-                    };
-                    match told.await {
-                        Ok(Answer::Ended) => return,
-                        Ok(Answer::Refused(why)) => {
-                            return warn!(why, "the proxy does not end this VM's session");
-                        }
-                        Ok(_) | Err(_) => {}
-                    }
+        let tell = async |address: &String| loop {
+            let told = async {
+                let mut link = Link::open(address, &self.proxies.tls).await?;
+                link.ask(&ask).await
+            };
+            match told.await {
+                Ok(Answer::Ended) => return,
+                Ok(Answer::Refused(why)) => {
+                    return warn!(why, "the proxy does not end this VM's session");
                 }
-                tokio::time::sleep(RETRY.0).await;
+                Ok(_) | Err(_) => tokio::time::sleep(RETRY.0).await,
             }
         };
-        if tokio::time::timeout(FAREWELL, telling).await.is_err() {
+        // All at once: one that does not answer must not use up the time of one that does.
+        let telling = self.proxies.addresses.iter();
+        let telling = telling.map(|address| Box::pin(tell(address)));
+        let told = futures_util::future::select_all(telling);
+        if tokio::time::timeout(FAREWELL, told).await.is_err() {
             warn!(
                 address = %self.place.address,
                 "no proxy could be told that this VM has ended; its address stays taken until \

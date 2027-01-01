@@ -30,7 +30,8 @@ const EPOCHS: u32 = 1 << 20;
 /// `verify/MoveVerify/Route.lean`, upside down.
 pub fn metric(tunnel: Option<(u64, u32)>) -> u32 {
     let offer = tunnel.map_or(0, |(epoch, turn)| {
-        let epoch = u32::try_from(epoch).unwrap_or(u32::MAX).min(EPOCHS - 1);
+        // The last one of all would be no better than the worst.
+        let epoch = u32::try_from(epoch).unwrap_or(u32::MAX).min(EPOCHS - 2);
         TURNS * epoch + turn.min(TURNS - 1)
     });
     WORST - 1 - offer
@@ -178,7 +179,14 @@ fn rules(config: &Config, vms: &[(Ipv4Addr, Vec<PortMapping>)]) -> String {
     if config.nat {
         // The VMs' addresses are this machine's business alone. What is for one that is away has
         // no other proxy to go to.
-        forward += &format!("iifname \"{device}\" ip daddr {network} drop\n");
+        // And what comes for one that is here has answers in it, or came to a published port: a
+        // neighbour that sends to the VM's address itself goes past where the port is published.
+        forward += &format!(
+            "iifname \"{device}\" ip daddr {network} drop\n\
+             oifname \"{device}\" ct direction reply accept\n\
+             oifname \"{device}\" ct status dnat accept\n\
+             oifname \"{device}\" drop\n"
+        );
         let mut published = String::new();
         for (address, mappings) in vms {
             for mapping in mappings {
@@ -236,6 +244,7 @@ mod tests {
     #[test]
     fn a_newer_epoch_is_better_than_any_turn_and_any_tunnel_than_none() {
         let better_first = [
+            Some((u64::MAX, u32::MAX)),
             Some((1 << 40, 0)),
             Some((3, u32::MAX)),
             Some((3, 1)),
@@ -246,7 +255,7 @@ mod tests {
         ];
         let metrics = better_first.map(metric);
         assert!(metrics.is_sorted_by(|a, b| a < b), "{metrics:?}");
-        assert!(metrics[6] < WORST);
+        assert!(metrics[7] < WORST);
     }
 
     #[test]

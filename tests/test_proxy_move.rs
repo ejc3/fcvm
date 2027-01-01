@@ -176,17 +176,28 @@ impl Drop for Machine {
 #[tokio::test]
 async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
     let (name, _, tag, _) = common::unique_names("proxy-move");
+    // The guest's own pull would go through the proxy, whose machine has no way out.
+    let image = format!("localhost/proxy-move-{}", std::process::id());
+    // The VMs are gone with the test's own processes when this has run.
+    let done = move_twice(&name, &tag, &image).await;
+    for hop in 1..=2 {
+        let snapshot = fcvm::paths::snapshot_dir().join(format!("{tag}-{hop}"));
+        let _ = tokio::fs::remove_dir_all(snapshot).await;
+    }
+    let _ = common::podman_remove(&["untag", &image]).await;
+    done
+}
+
+async fn move_twice(name: &str, tag: &str, image: &str) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     let path = |name: &str| directory.join(name).to_str().unwrap().to_string();
     let made = fcvm(&["proxy", "certs", &path("tls"), "--host", "one"]).await?;
     ensure!(made.status.success(), "proxy certs: {made:?}");
 
-    // The guest's own pull would go through the proxy, whose machine has no way out.
-    let image = format!("localhost/proxy-move-{}", std::process::id());
     for step in [
         vec!["pull", "--quiet", common::TEST_IMAGE],
-        vec!["tag", common::TEST_IMAGE, &image],
+        vec!["tag", common::TEST_IMAGE, image],
     ] {
         let mut podman = tokio::process::Command::new("podman");
         let done = podman.args(&step).output().await?;
@@ -207,10 +218,10 @@ async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
         silent.local_addr()?.port(),
         here = machine.here,
     );
-    let mut run = vec!["podman", "run", "--name", &name];
+    let mut run = vec!["podman", "run", "--name", name];
     run.extend(["--publish", "0.0.0.0:8080:80"]);
     run.extend(through);
-    run.extend([image.as_str(), "sh", "-c", &script]);
+    run.extend([image, "sh", "-c", &script]);
     let (mut first, mut pid) = common::spawn_fcvm(&run).await?;
 
     let (outgoing, mut silent) = tokio::select! {
@@ -228,6 +239,25 @@ async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
     let client = TcpStream::connect((machine.there.as_str(), 8080)).await?;
     let mut incoming = Echo::start(client);
     incoming.goes_on("the published port").await?;
+
+    // The port is published at the proxy's address. A neighbour of its machine must not reach the
+    // VM's own address by sending to that.
+    let vms = std::fs::read_dir(directory.join("store"))?;
+    let names = vms.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
+    let names: Vec<String> = names.collect::<Result<_>>()?;
+    let vm = names.iter().find_map(|name| name.strip_suffix(".json"));
+    let vm = vm.context("the VM has no document")?;
+    let Machine {
+        name: link, there, ..
+    } = &machine;
+    let to_vm = ["route", "add", vm, "via", there, "dev", link];
+    let routed = std::process::Command::new("ip").args(to_vm).status()?;
+    ensure!(routed.success(), "ip {to_vm:?}: {routed}");
+    let past = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((vm, 80))).await;
+    ensure!(
+        !matches!(past, Ok(Ok(_))),
+        "a neighbour reached the VM's own address"
+    );
 
     let mut moved = Vec::new();
     for hop in 1..=2 {
@@ -270,9 +300,14 @@ async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
     }
     proxy.kill().await?;
     let _proxy = machine.proxy(directory).await?;
-    outgoing
-        .goes_on("the guest's connection after the proxy was killed")
-        .await?;
+    for (connection, what) in [
+        (&mut outgoing, "the guest's connection"),
+        (&mut incoming, "the published port"),
+    ] {
+        connection
+            .goes_on(&format!("{what} after the proxy was killed"))
+            .await?;
+    }
     silent.write_all(b"still there?\n").await?;
     let mut answer = [0; 13];
     tokio::time::timeout(Duration::from_secs(120), silent.read_exact(&mut answer))
@@ -309,10 +344,5 @@ async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
         forgotten.status.success() && said.starts_with("100.64."),
         "the VM's end did not reach its document: {forgotten:?}"
     );
-    for hop in 1..=2 {
-        let snapshot = fcvm::paths::snapshot_dir().join(format!("{tag}-{hop}"));
-        let _ = tokio::fs::remove_dir_all(snapshot).await;
-    }
-    let _ = common::podman_remove(&["untag", &image]).await;
     Ok(())
 }
