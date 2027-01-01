@@ -85,7 +85,7 @@ pub type StoreTx = mpsc::UnboundedSender<StoreCmd>;
 /// after that write. A state whose write failed is kept and written again with the next
 /// command, unless a newer state replaces it.
 pub fn spawn_writer(path: PathBuf) -> StoreTx {
-    let (tx, _lost) = spawn_store(move |bytes| {
+    let (tx, _lost) = spawn_store(None, move |bytes| {
         let p = path.clone();
         async move {
             let shown = p.display().to_string();
@@ -100,8 +100,12 @@ pub fn spawn_writer(path: PathBuf) -> StoreTx {
 
 /// The writer task both stores share: `write` stores one state. A write that fails with
 /// [`LostWrite`] ends this writer's writes: every later command is answered "not stored"
-/// without writing, and the returned receiver turns true.
-fn spawn_store<F, Fut>(mut write: F) -> (StoreTx, watch::Receiver<bool>)
+/// without writing, and the returned receiver turns true. With `renew`, each renewal asked for
+/// writes the newest state again (at first the one given here), changed or not.
+fn spawn_store<F, Fut>(
+    renew: Option<(mpsc::Receiver<super::lease::Renewal>, Arc<Vec<u8>>)>,
+    mut write: F,
+) -> (StoreTx, watch::Receiver<bool>)
 where
     F: FnMut(Arc<Vec<u8>>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send,
@@ -112,7 +116,18 @@ where
         // The newest state not stored yet: a write that failed is kept for the next try.
         let mut unwritten: Option<Arc<Vec<u8>>> = None;
         let mut lost = false;
-        while let Some(first) = rx.recv().await {
+        let (mut renewals, mut newest) = renew.unzip();
+        loop {
+            let first = tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(c) => c,
+                    None => break,
+                },
+                Some(ack) = asked(&mut renewals) => StoreCmd {
+                    bytes: unwritten.clone().or_else(|| newest.clone()),
+                    ack,
+                },
+            };
             let mut acks: Vec<oneshot::Sender<bool>> = first.ack.into_iter().collect();
             if first.bytes.is_some() {
                 unwritten = first.bytes;
@@ -122,6 +137,9 @@ where
                     unwritten = more.bytes;
                 }
                 acks.extend(more.ack);
+            }
+            if newest.is_some() && unwritten.is_some() {
+                newest = unwritten.clone();
             }
             if lost {
                 for a in acks {
@@ -154,6 +172,16 @@ where
     (tx, lost_rx)
 }
 
+/// The next renewal asked for; pending for ever without a lease.
+async fn asked(
+    renewals: &mut Option<mpsc::Receiver<super::lease::Renewal>>,
+) -> Option<super::lease::Renewal> {
+    match renewals {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The state as one S3 object (the coordinator's task has no writable disk). One PUT
 /// replaces it whole, which S3 makes atomic; the bucket keeps versions.
 ///
@@ -173,6 +201,8 @@ pub struct S3Object {
     etag: std::sync::Mutex<Option<String>>,
     /// SHA-256 of each body sent since the last write S3 answered (see `put`).
     unanswered: std::sync::Mutex<Vec<[u8; 32]>>,
+    /// The lease in the object as `load` last read it.
+    lease: std::sync::Mutex<Option<super::lease::Lease>>,
 }
 
 /// Bodies remembered while writes go unanswered; the writer sends at most one a second.
@@ -205,12 +235,14 @@ impl S3Object {
             key: key.into(),
             region: region.into(),
             base: base.into(),
-            chain: super::aws::CredentialChain::new()?,
+            // The lease is held by writing this object and waited for by reading it.
+            chain: super::aws::CredentialChain::unfenced()?,
             http: crate::tls_provider::client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?,
             etag: std::sync::Mutex::new(None),
             unanswered: std::sync::Mutex::new(Vec::new()),
+            lease: std::sync::Mutex::new(None),
         })
     }
 
@@ -268,6 +300,49 @@ impl S3Object {
         Ok(Some(bytes))
     }
 
+    /// The ETag of the object as this coordinator last read or wrote it.
+    pub(super) fn etag(&self) -> Option<String> {
+        self.etag.lock().unwrap().clone()
+    }
+
+    /// Whether the object `load` last read is held under a lease that was not released.
+    pub(super) fn is_held(&self) -> bool {
+        self.lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| !l.released)
+    }
+
+    /// Read the object without making it the one the next write replaces. An object that is
+    /// `last`'s is not parsed again.
+    pub(super) async fn read(
+        &self,
+        last: Option<&super::lease::Read>,
+    ) -> Result<super::lease::Read> {
+        use super::lease::{Found, Read};
+        let (status, headers, bytes) = self.get(&self.path(), "").await?;
+        match status.as_u16() {
+            200 => {
+                let etag = etag_of(&headers);
+                if let Some(l) = last.filter(|l| etag.is_some() && l.etag == etag) {
+                    return Ok(l.clone());
+                }
+                Ok(Read {
+                    etag,
+                    found: Found::of(&bytes),
+                    state: serde_json::from_slice(&bytes).ok().map(Arc::new),
+                })
+            }
+            404 => Ok(Read {
+                etag: None,
+                found: Found::Nothing,
+                state: None,
+            }),
+            s => anyhow::bail!("reading {} answered {s}", self.shown()),
+        }
+    }
+
     /// The stored state, or `None` when there is none yet. S3 answers 404 for a missing key
     /// only to a caller that may list the bucket; a 403 is an error, never "no state".
     ///
@@ -294,6 +369,10 @@ impl S3Object {
         match status.as_u16() {
             200 => {
                 *self.etag.lock().unwrap() = etag_of(&headers);
+                *self.lease.lock().unwrap() = match super::lease::Found::of(&bytes) {
+                    super::lease::Found::Lease(l) => Some(l),
+                    _ => None,
+                };
                 match serde_json::from_slice::<State>(&bytes) {
                     Ok(s) => Ok(Some(Some(s))),
                     Err(e) => {
@@ -512,10 +591,32 @@ pub fn versions(xml: &str, key: &str) -> Vec<String> {
 /// writes nothing after that.
 pub fn spawn_s3_writer(obj: S3Object) -> (StoreTx, watch::Receiver<bool>) {
     let obj = Arc::new(obj);
-    spawn_store(move |bytes| {
+    spawn_store(None, move |bytes| {
         let obj = obj.clone();
         async move { obj.put(&bytes).await }
     })
+}
+
+/// [`spawn_s3_writer`] under the lease `keeper` holds: every write carries it, and `state` (the
+/// one it was taken with), or a newer one, is written again at least every
+/// [`super::lease::Timing::renew`]. The sender is for [`super::lease::Keeper::release`].
+pub fn spawn_leased_writer(
+    obj: S3Object,
+    keeper: Arc<super::lease::Keeper>,
+    state: Arc<Vec<u8>>,
+) -> (
+    StoreTx,
+    watch::Receiver<bool>,
+    mpsc::Sender<super::lease::Renewal>,
+) {
+    let obj = Arc::new(obj);
+    let (renew, renewals) = mpsc::channel(1);
+    tokio::spawn(keeper.clone().renew(renew.clone()));
+    let (tx, lost) = spawn_store(Some((renewals, state)), move |bytes| {
+        let (obj, keeper) = (obj.clone(), keeper.clone());
+        async move { keeper.write(&obj, &bytes).await }
+    });
+    (tx, lost, renew)
 }
 
 #[cfg(test)]

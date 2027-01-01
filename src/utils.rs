@@ -1065,6 +1065,41 @@ fn cpuinfo_is_a_virtual_machines(cpuinfo: &str) -> bool {
         .any(|(_, flags)| flags.split_whitespace().any(|flag| flag == "hypervisor"))
 }
 
+/// The AMD CPU that CPUID names: `vendor` is EBX, EDX and ECX of leaf 0, and `signature` is
+/// EAX of leaf 1. None for every other vendor.
+#[cfg(any(target_arch = "x86_64", test))]
+fn amd_cpu_from_cpuid(vendor: [u32; 3], signature: u32) -> Option<crate::storage::HostCpu> {
+    let name: Vec<u8> = vendor.iter().flat_map(|part| part.to_le_bytes()).collect();
+    if name != b"AuthenticAMD" {
+        return None;
+    }
+    let base = (signature >> 8) & 0xf;
+    let extended = if base == 0xf {
+        (signature >> 20) & 0xff
+    } else {
+        0
+    };
+    Some(crate::storage::HostCpu {
+        vendor: "AuthenticAMD".to_string(),
+        family: base + extended,
+    })
+}
+
+/// This host's CPU when it is an AMD one ([`crate::storage::HostCpu`]), from CPUID.
+pub fn amd_host_cpu() -> Option<crate::storage::HostCpu> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        // SAFETY: every x86_64 CPU has CPUID with leaves 0 and 1. The function is safe to
+        // call from Rust 1.94, so older compilers need the block.
+        #[allow(unused_unsafe)]
+        let (vendor, signature) = unsafe { (__cpuid(0), __cpuid(1).eax) };
+        amd_cpu_from_cpuid([vendor.ebx, vendor.edx, vendor.ecx], signature)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
 /// Whether a device tree root's `compatible` list is that of a virtual machine. arm64 has
 /// no CPU flag for it. Firecracker, Cloud Hypervisor and QEMU's virt machine all give
 /// their guests `linux,dummy-virt` there, and a bare-metal arm64 server boots from ACPI
@@ -2701,6 +2736,30 @@ mod tests {
     }
 
     use super::*;
+
+    /// The family is the base family, plus the extended one when the base is 0xf.
+    #[test]
+    fn cpuid_gives_an_amd_hosts_family() {
+        let registers = |text: &[u8; 12]| {
+            let register = |at: usize| u32::from_le_bytes(text[at..at + 4].try_into().unwrap());
+            [register(0), register(4), register(8)]
+        };
+        let amd = registers(b"AuthenticAMD");
+        for (signature, family) in [
+            (0x0083_0f10, 0x17),
+            (0x00a1_0f11, 0x19),
+            (0x00b0_0f21, 0x1a),
+            // A base family below 0xf does not add the extended one.
+            (0x00f0_0600, 6),
+        ] {
+            let cpu = amd_cpu_from_cpuid(amd, signature).expect("an AMD CPU");
+            assert_eq!((cpu.vendor.as_str(), cpu.family), ("AuthenticAMD", family));
+        }
+        assert_eq!(
+            amd_cpu_from_cpuid(registers(b"GenuineIntel"), 0x0005_0654),
+            None
+        );
+    }
 
     /// A guest is told apart from a bare-metal host by the x86 `hypervisor` flag or by
     /// the device tree `compatible` entry every VMM fcvm drives gives its arm64 guests.

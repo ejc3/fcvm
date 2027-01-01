@@ -454,6 +454,12 @@ pub async fn run(r: Renewal, secrets: Secrets, mut dns: Box<dyn Dns01>) {
         if due {
             tracing::info!(domains = ?r.domains, challenge = %r.challenge, "renewing the wildcard certificate");
             wait = r.retry_after;
+            // Checked, not held: an issuance takes minutes, longer than a handover waits. What
+            // it stores passes the gate on its own (`secrets.put`).
+            if let Err(e) = super::lease::pass().await {
+                tracing::info!(error = %e, "no renewal by this coordinator");
+                return;
+            }
             let issued = issue(&r, dns.as_mut()).await;
             // The token as stored now, not when the renewal began: issuance takes minutes.
             let fresh = match &issued {
