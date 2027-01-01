@@ -3971,6 +3971,270 @@ async fn an_ec2_tile_whose_instance_is_reclaimed_is_launched_again() {
     );
 }
 
+/// The first instance has a spot interruption notice in its `/health`; `reclaimed` then says
+/// that EC2 took it. The second is ready when `gate` opens.
+#[derive(Default)]
+struct InterruptedEc2 {
+    launches: std::sync::atomic::AtomicU64,
+    reclaimed: std::sync::atomic::AtomicBool,
+    replacing: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+    terminated: std::sync::Mutex<Vec<String>>,
+    /// The first instance is in the pool, stopped: the next resume starts it, without the notice.
+    pooled: std::sync::atomic::AtomicBool,
+    started_again: std::sync::atomic::AtomicBool,
+    /// The liveness checks of the first instance since then.
+    checks: std::sync::atomic::AtomicU64,
+    /// The instances given a scene.
+    scenes: std::sync::Mutex<Vec<String>>,
+    /// EC2 does not answer the termination of the first instance.
+    termination_hangs: std::sync::atomic::AtomicBool,
+    /// EC2 does not know the second instance yet when it is first asked to terminate it.
+    known: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ec2::Ec2Driver for InterruptedEc2 {
+    async fn launch(&self, _tile: &str) -> Result<ec2::Launched, ec2::LaunchError> {
+        let n = self
+            .launches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ec2::Launched {
+            instance: format!("i-test-{n}"),
+            frame_url: None,
+            ipv6: None,
+            ipv4: None,
+        })
+    }
+    async fn resume(&self, _tile: &str) -> Option<ec2::Launched> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.pooled.swap(false, SeqCst).then(|| {
+            self.started_again.store(true, SeqCst);
+            ec2::Launched {
+                instance: "i-test-0".into(),
+                frame_url: None,
+                ipv6: None,
+                ipv4: None,
+            }
+        })
+    }
+    async fn ready(&self, _tile: &str, l: &ec2::Launched) -> anyhow::Result<ec2::Launched> {
+        if l.instance != "i-test-0" {
+            self.replacing.notify_one();
+            self.gate.notified().await;
+        }
+        Ok(l.clone())
+    }
+    async fn terminate(&self, instance: &str) -> anyhow::Result<()> {
+        let known = &self.known;
+        if instance == "i-test-1" && !known.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("InvalidInstanceID.NotFound");
+        }
+        self.terminated.lock().unwrap().push(instance.to_string());
+        let hangs = &self.termination_hangs;
+        if instance == "i-test-0" && hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+    async fn post_scene(
+        &self,
+        _tile: &str,
+        l: &ec2::Launched,
+        _body: &fleet_core::protocol::RendererScene,
+    ) -> anyhow::Result<()> {
+        self.scenes.lock().unwrap().push(l.instance.clone());
+        Ok(())
+    }
+    async fn post_budget(
+        &self,
+        _tile: &str,
+        _l: &ec2::Launched,
+        _body: &fleet_core::protocol::BudgetBody,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn health(&self, _tile: &str, l: &ec2::Launched) -> anyhow::Result<serde_json::Value> {
+        let again = self.started_again.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(if l.instance == "i-test-0" && !again {
+            json!({"ready": true, "boot_id": "b-0", "spot_interruption": true})
+        } else {
+            json!({"ready": true, "boot_id": "b-1"})
+        })
+    }
+    async fn alive(&self, _tile: &str, l: &ec2::Launched) -> anyhow::Result<ec2::Liveness> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.started_again.load(SeqCst) && l.instance == "i-test-0" {
+            self.checks.fetch_add(1, SeqCst);
+        }
+        Ok(if self.reclaimed.load(SeqCst) && l.instance == "i-test-0" {
+            ec2::Liveness::Dead("instance i-test-0 is stopping".into())
+        } else {
+            ec2::Liveness::Alive
+        })
+    }
+    fn liveness_every(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    fn capacity_retry(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    fn handover(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+fn interrupted_slot() -> fleet_core::protocol::AssignSlot {
+    serde_json::from_value(json!({
+        "id": "ec2-1", "sbdf": "", "generation": 1,
+        "rect": {"x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0}
+    }))
+    .unwrap()
+}
+
+/// One tile on an [`InterruptedEc2`], once the replacement its notice asks for is launched.
+async fn interrupted_tile() -> (
+    Arc<InterruptedEc2>,
+    Arc<std::sync::Mutex<Vec<SlotReport>>>,
+    tokio::sync::watch::Sender<Vec<fleet_core::protocol::AssignSlot>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    // A log line first met on a thread without a subscriber can be switched off for the whole
+    // process, and `an_ec2_tile_whose_instance_is_reclaimed_is_launched_again` reads one of these.
+    let log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let driver = Arc::new(InterruptedEc2::default());
+    let (handle, reports) = recording_handle();
+    let scene =
+        fleet_core::protocol::SharedScene::new(&fleet_core::scene::Scene::new(1_000), 16.0 / 9.0);
+    let (assign, assign_rx) = tokio::sync::watch::channel(vec![interrupted_slot()]);
+    let (scene, scene_rx) = tokio::sync::watch::channel(Some(scene));
+    let (budget, budget_rx) = tokio::sync::watch::channel(None);
+    let d = driver.clone();
+    tokio::spawn(async move {
+        // The tiles' posters, which read `/health`, end with either sender.
+        let _open = (scene, budget);
+        ec2::run(d, assign_rx, scene_rx, budget_rx, handle).await;
+    });
+    tokio::time::timeout(Duration::from_secs(20), driver.replacing.notified())
+        .await
+        .expect("an instance with an interruption notice gets a replacement");
+    (driver, reports, assign, log)
+}
+
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("waited for {what}"));
+}
+
+/// The phases and instances of the reports from the first `running` one on.
+fn since_running(reports: &std::sync::Mutex<Vec<SlotReport>>) -> Vec<(String, String)> {
+    let reports = reports.lock().unwrap();
+    reports
+        .iter()
+        .skip_while(|r| r.phase != "running")
+        .map(|r| (r.phase.clone(), r.vm.clone().unwrap_or_default()))
+        .collect()
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter()
+        .map(|(p, i)| (p.to_string(), i.to_string()))
+        .collect()
+}
+
+/// #3189: a spot stop left a tile dark until the next 15 s check and a relaunch. With EC2's
+/// notice the tile runs on its old instance until its replacement does.
+#[tokio::test]
+async fn an_interrupted_ec2_tile_runs_until_its_replacement_does() {
+    let (driver, reports, _assign, _log) = interrupted_tile().await;
+    assert_eq!(since_running(&reports), pairs(&[("running", "i-test-0")]));
+    assert!(driver.terminated.lock().unwrap().is_empty());
+    driver.gate.notify_one();
+    let moved = pairs(&[("running", "i-test-0"), ("running", "i-test-1")]);
+    eventually("the tile on its replacement", || {
+        since_running(&reports) == moved
+    })
+    .await;
+    assert!(driver.scenes.lock().unwrap().contains(&"i-test-1".into()));
+    eventually("the old instance terminated", || {
+        *driver.terminated.lock().unwrap() == ["i-test-0"]
+    })
+    .await;
+}
+
+/// The instance can stop before its replacement serves: that replacement is waited for, no other
+/// is launched, and a termination that EC2 is slow to answer holds nothing up.
+#[tokio::test]
+async fn an_interrupted_ec2_tile_that_stops_early_takes_the_replacement_under_way() {
+    let (driver, reports, _assign, _log) = interrupted_tile().await;
+    driver
+        .termination_hangs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    driver
+        .reclaimed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    eventually("the old instance terminated", || {
+        *driver.terminated.lock().unwrap() == ["i-test-0"]
+    })
+    .await;
+    driver.gate.notify_one();
+    let moved = pairs(&[
+        ("running", "i-test-0"),
+        ("failed", "i-test-0"),
+        ("running", "i-test-1"),
+    ]);
+    eventually("the tile on its replacement", || {
+        since_running(&reports) == moved
+    })
+    .await;
+    assert_eq!(driver.launches.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A tile that leaves the wall (the fleet sleeps) while its replacement starts leaves neither
+/// instance running, and does not wait for the replacement to serve.
+#[tokio::test]
+async fn a_tile_that_leaves_while_it_is_replaced_leaves_no_instance() {
+    let (driver, reports, assign, _log) = interrupted_tile().await;
+    assign.send(Vec::new()).unwrap();
+    eventually("both instances terminated", || {
+        let mut gone = driver.terminated.lock().unwrap().clone();
+        gone.sort();
+        gone == ["i-test-0", "i-test-1"]
+    })
+    .await;
+    assert_eq!(since_running(&reports), pairs(&[("running", "i-test-0")]));
+}
+
+/// An instance interrupted once can be stopped, pooled and started again under its id: the
+/// notice of its earlier run launches nothing then.
+#[tokio::test]
+async fn a_pooled_ec2_tile_started_again_is_not_replaced_for_its_old_notice() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (driver, _reports, assign, _log) = interrupted_tile().await;
+    assign.send(Vec::new()).unwrap();
+    eventually("both instances given up", || {
+        driver.terminated.lock().unwrap().len() == 2
+    })
+    .await;
+    driver.pooled.store(true, SeqCst);
+    assign.send(vec![interrupted_slot()]).unwrap();
+    // A notice is acted on before the first check.
+    eventually("checks of the instance started again", || {
+        driver.checks.load(SeqCst) >= 3 || driver.launches.load(SeqCst) > 2
+    })
+    .await;
+    assert_eq!(driver.launches.load(SeqCst), 2);
+}
+
 /// A tile that leaves the assignment and comes back gets a new task while the old one can
 /// still be waiting for its instance to be ready. The old task must neither overwrite nor
 /// remove the new task's running instance: without that the new instance gets no scene,

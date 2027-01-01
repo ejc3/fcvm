@@ -147,6 +147,15 @@ pub struct OverlayOf {
     pub on_disks: bool,
 }
 
+/// An AMD host's CPU, as far as a snapshot depends on it. A guest's kernel chose its
+/// speculation mitigations for the CPU it booted on, and on AMD the choice follows the CPU
+/// family: a Zen 5 guest (family 0x1a) leaves Safe RET off, which Zen 4 (0x19) needs (#3263).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCpu {
+    pub vendor: String,
+    pub family: u32,
+}
+
 /// Snapshot configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotConfig {
@@ -397,6 +406,11 @@ pub struct SnapshotMetadata {
     /// restore under another release is refused ([`SnapshotMetadata::check_host_kernel`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_kernel: Option<String>,
+    /// The CPU of the AMD host the snapshot was taken on ([`HostCpu`]). A restore on an AMD
+    /// host of another family is refused ([`SnapshotMetadata::check_host_cpu`]). None, and
+    /// absent from the file, on every other host and in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu: Option<HostCpu>,
     /// Image delivery mode of the source ("overlay" | "btrfs" | "archive");
     /// None for registry-pulled images.
     #[serde(default)]
@@ -527,6 +541,27 @@ impl SnapshotMetadata {
                  {running}: its guest runs KVM, and the nested virtualization state in its vCPUs \
                  restores only under the host kernel that wrote it. Take the snapshot again on \
                  this host kernel, or boot {taken}"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse a restore on an AMD host of another CPU family than the snapshot's
+    /// (`host_cpu`), before anything starts. `running` is None on a host that is not AMD
+    /// ([`crate::utils::amd_host_cpu`]), which refuses nothing, as a snapshot that records
+    /// no CPU does.
+    pub fn check_host_cpu(&self, snapshot: &str, running: Option<&HostCpu>) -> anyhow::Result<()> {
+        match (&self.host_cpu, running) {
+            (Some(taken), Some(running)) if taken != running => anyhow::bail!(
+                "snapshot {snapshot} was taken on an {} CPU of family {:#x}, and this host's \
+                 is an {} CPU of family {:#x}: the snapshot's guest kernel chose its \
+                 speculation mitigations for the CPU it booted on. Take the snapshot again on \
+                 a host of family {:#x}",
+                taken.vendor,
+                taken.family,
+                running.vendor,
+                running.family,
+                running.family
             ),
             _ => Ok(()),
         }
@@ -1068,6 +1103,39 @@ mod tests {
             .contains("host_kernel"));
     }
 
+    /// A guest's kernel chose its mitigations for the AMD family it booted on, so a restore
+    /// on another family is refused and names both (#3263).
+    #[test]
+    fn an_amd_snapshot_refuses_another_cpu_family() {
+        let amd = |family| super::HostCpu {
+            vendor: "AuthenticAMD".to_string(),
+            family,
+        };
+        let json = r#"{"image":"i","vcpu":2,"memory_mib":1024,"network_config":{"tap_device":"t","guest_mac":"m"},"host_cpu":{"vendor":"AuthenticAMD","family":26}}"#;
+        let recorded: super::SnapshotMetadata = serde_json::from_str(json).unwrap();
+        let error = recorded
+            .check_host_cpu("warm", Some(&amd(0x19)))
+            .expect_err("a restore on another AMD family was accepted")
+            .to_string();
+        for part in ["warm", "0x1a", "0x19", "mitigations", "Take the snapshot"] {
+            assert!(error.contains(part), "{part} is not in: {error}");
+        }
+        recorded.check_host_cpu("warm", Some(&amd(0x1a))).unwrap();
+        // A host that is not AMD is left to what it did before.
+        recorded.check_host_cpu("warm", None).unwrap();
+        // Export and import rewrite the config from these types.
+        let written = serde_json::to_string(&recorded).unwrap();
+        let read: super::SnapshotMetadata = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.host_cpu, Some(amd(0x1a)));
+        // A snapshot from before the field, and every one of a host that is not AMD.
+        let mut unrecorded = recorded.clone();
+        unrecorded.host_cpu = None;
+        unrecorded.check_host_cpu("warm", Some(&amd(0x19))).unwrap();
+        assert!(!serde_json::to_string(&unrecorded)
+            .unwrap()
+            .contains("host_cpu"));
+    }
+
     /// A name that would be another snapshot's auxiliary file is refused; dotted names that are
     /// not are kept (#1810 review: `base.stage-lock` made every create from `base` fail).
     #[test]
@@ -1327,6 +1395,7 @@ mod tests {
                     guest_mac: "AA:BB:CC:DD:EE:FF".to_string(),
                     guest_ip: Some("172.30.0.2".to_string()),
                     host_ip: Some("172.30.0.1".to_string()),
+                    guest_gateway_ip: None,
                     host_veth: Some("veth0-abc123".to_string()),
                     loopback_ip: None,
                     dns_server: None,
@@ -1381,6 +1450,7 @@ mod tests {
                 health_port: None,
                 firmware: None,
                 host_kernel: None,
+                host_cpu: None,
             },
         };
 
@@ -1557,6 +1627,7 @@ mod tests {
                     guest_mac: "AA:BB:CC:DD:EE:FF".to_string(),
                     guest_ip: Some("172.30.0.2".to_string()),
                     host_ip: Some("172.30.0.1".to_string()),
+                    guest_gateway_ip: None,
                     host_veth: None,
                     loopback_ip: None,
                     dns_server: None,
@@ -1611,6 +1682,7 @@ mod tests {
                 health_port: None,
                 firmware: None,
                 host_kernel: None,
+                host_cpu: None,
             },
         };
 
@@ -1670,6 +1742,7 @@ mod tests {
                         guest_mac: "00:00:00:00:00:00".to_string(),
                         guest_ip: None,
                         host_ip: None,
+                        guest_gateway_ip: None,
                         host_veth: None,
                         loopback_ip: None,
                         dns_server: None,
@@ -1724,6 +1797,7 @@ mod tests {
                     health_port: None,
                     firmware: None,
                     host_kernel: None,
+                    host_cpu: None,
                 },
             };
             manager.save_snapshot(config).await.unwrap();
@@ -1770,6 +1844,7 @@ mod tests {
                     guest_mac: "00:00:00:00:00:00".to_string(),
                     guest_ip: None,
                     host_ip: None,
+                    guest_gateway_ip: None,
                     host_veth: None,
                     loopback_ip: None,
                     dns_server: None,
@@ -1824,6 +1899,7 @@ mod tests {
                 health_port: None,
                 firmware: None,
                 host_kernel: None,
+                host_cpu: None,
             },
         };
         manager.save_snapshot(config).await.unwrap();
@@ -1995,6 +2071,7 @@ mod tests {
                     guest_mac: "00:00:00:00:00:00".to_string(),
                     guest_ip: None,
                     host_ip: None,
+                    guest_gateway_ip: None,
                     host_veth: None,
                     loopback_ip: None,
                     dns_server: None,
@@ -2049,6 +2126,7 @@ mod tests {
                 health_port: None,
                 firmware: None,
                 host_kernel: None,
+                host_cpu: None,
             },
         };
 
@@ -2254,6 +2332,7 @@ mod tests {
             health_port: None,
             firmware: None,
             host_kernel: None,
+            host_cpu: None,
         };
 
         let json = serde_json::to_string(&metadata).unwrap();

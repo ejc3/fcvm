@@ -318,9 +318,8 @@ harness, against excerpts in `tests/fixtures/nv2-s2-tracking-<series>/`. CI
 runners get the patched host kernel only from a runner AMI built after the patch reaches main.
 
 **Debugging these**: guest `dd if=/dev/zero of=/dev/null` per-CPU (healthy ≈ 19 GB/s on
-Graviton3; storms read 0.07-0.3 GB/s), host `ftrace` on `kvm:kvm_timer_emulate`, per-thread
-CPU of the firecracker process (`/proc/<fc>/task/*/stat` field 14+15), and the fork's
-env-gated `FC_DEBUG_REG_DUMP` / `FC_DEBUG_REG_DIFF` register instrumentation.
+Graviton3; storms read 0.07-0.3 GB/s), host `ftrace` on `kvm:kvm_timer_emulate` and per-thread
+CPU of the firecracker process (`/proc/<fc>/task/*/stat` field 14+15).
 
 **Historical note — "L2 single vCPU requirement"**: multi-vCPU L2 VMs hitting NETDEV
 WATCHDOG (TX queue not serviced) was previously attributed to NV2 cross-vCPU interrupt

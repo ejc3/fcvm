@@ -1,0 +1,48 @@
+
+== sites (ms from start to a complete PNG)
+arm                              n  failed   median      p90   ready  pages median
+kitesurf                       140       0    439.2   3360.9     2.2         450.9
+blood-host                     140       0     62.3    760.5     0.0          62.7
+chromium-host                  140       0    205.4    920.7     0.0         209.1
+chromium-min-fcvm              140       0    174.8    697.5    29.8         178.4
+chromium-fcvm                  140       0    194.6    778.2    27.5         195.0
+blood-fcvm                     140       0     92.9    799.3    27.7          94.2
+
+per page: median ms, then agreement with host Chromium's picture (1 = same)
+example.com                                   kitesurf=161 blood-host=13 chromium-host=110 chromium-min-fcvm=82 chromium-fcvm=96 blood-fcvm=42
+        kitesurf=0.998 blood-host=1.000 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+news.ycombinator.com                          kitesurf=234 blood-host=25 chromium-host=176 chromium-min-fcvm=129 chromium-fcvm=159 blood-fcvm=55
+        kitesurf=0.896 blood-host=0.998 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+developers.cloudflare.com                     kitesurf=557 blood-host=107 chromium-host=268 chromium-min-fcvm=223 chromium-fcvm=348 blood-fcvm=137
+        kitesurf=0.979 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+blog.cloudflare.com                           kitesurf=642 blood-host=91 chromium-host=239 chromium-min-fcvm=203 chromium-fcvm=233 blood-fcvm=122
+        kitesurf=0.996 blood-host=1.000 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=1.000 blood-default-wait=1.000 reference again=1.000
+en.wikipedia.org                              kitesurf=798 blood-host=78 chromium-host=297 chromium-min-fcvm=240 chromium-fcvm=268 blood-fcvm=110
+        kitesurf=0.824 blood-host=0.997 chromium-host=0.996 chromium-min-fcvm=0.996 chromium-fcvm=0.996 blood-fcvm=0.997 blood-default-wait=0.993 reference again=0.996
+developer.mozilla.org/en-US                   kitesurf=567 blood-host=83 chromium-host=247 chromium-min-fcvm=209 chromium-fcvm=222 blood-fcvm=114
+        kitesurf=0.935 blood-host=0.870 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.870 blood-default-wait=0.987 reference again=1.000
+www.elmundo.es                                kitesurf=5905 blood-host=1017 chromium-host=1299 chromium-min-fcvm=1204 chromium-fcvm=1281 blood-fcvm=1115
+        kitesurf=0.821 blood-host=0.998 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=0.998 blood-fcvm=0.998 blood-default-wait=0.998 reference again=0.998
+www.rtp.pt/noticias                           kitesurf=3356 blood-host=760 chromium-host=920 chromium-min-fcvm=697 chromium-fcvm=778 blood-fcvm=796
+        kitesurf=0.909 blood-host=0.911 chromium-host=1.000 chromium-min-fcvm=0.925 chromium-fcvm=0.925 blood-fcvm=0.911 blood-default-wait=0.911 reference again=1.000
+www.theguardian.com/international             kitesurf=1485 blood-host=282 chromium-host=400 chromium-min-fcvm=332 chromium-fcvm=426 blood-fcvm=320
+        kitesurf=0.910 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/javascript-es6/dist      kitesurf=285 blood-host=27 chromium-host=155 chromium-min-fcvm=121 chromium-fcvm=148 blood-fcvm=57
+        kitesurf=0.966 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/react/dist/index.html    kitesurf=331 blood-host=35 chromium-host=165 chromium-min-fcvm=138 chromium-fcvm=152 blood-fcvm=66
+        kitesurf=0.958 blood-host=0.998 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.998 blood-default-wait=0.998 reference again=1.000
+todomvc.com/examples/vue/dist                 kitesurf=281 blood-host=30 chromium-host=159 chromium-min-fcvm=118 chromium-fcvm=133 blood-fcvm=61
+        kitesurf=0.976 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/angular/dist/browser     kitesurf=345 blood-host=47 chromium-host=180 chromium-min-fcvm=154 chromium-fcvm=168 blood-fcvm=78
+        kitesurf=0.964 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+todomvc.com/examples/preact/dist              kitesurf=279 blood-host=27 chromium-host=154 chromium-min-fcvm=119 chromium-fcvm=134 blood-fcvm=57
+        kitesurf=0.969 blood-host=0.999 chromium-host=1.000 chromium-min-fcvm=1.000 chromium-fcvm=1.000 blood-fcvm=0.999 blood-default-wait=0.999 reference again=1.000
+pictures at 0.99 or more: kitesurf              2 of 14
+pictures at 0.99 or more: blood-host            12 of 14
+pictures at 0.99 or more: chromium-host         14 of 14
+pictures at 0.99 or more: chromium-min-fcvm     13 of 14
+pictures at 0.99 or more: chromium-fcvm         13 of 14
+pictures at 0.99 or more: blood-fcvm            12 of 14
+pictures at 0.99 or more: blood-default-wait    12 of 14
+pictures at 0.99 or more: reference again       14 of 14
+blood-default-wait: median 70.3 ms over 14 pages, one pass

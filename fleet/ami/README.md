@@ -144,7 +144,9 @@ campaign's, which `test_pipeline.py` reads from `bench/chromium/results/renders-
 together with the pool, the most renders in flight, the instance type, the kernel version and every
 run's boot line), the engine bundle's sha256, the kernel release and the boot line. The image runs
 the reference's Kitesurf commit and its boot line ("The boot line", below);
-a change of either means measuring the reference again. It shares no renderer, slot, candidate or manifest field with the pair, so neither
+a change of either means measuring the reference again. The module's clones run `RENDERS_IMAGE`, which the build makes from
+`bench/chromium-min`'s Chromium: a release asset (`RENDERS_CHROMIUM_URL`) checked against `RENDERS_CHROMIUM_SHA256`, the
+archive the recorded campaign drew with. It shares no renderer, slot, candidate or manifest field with the pair, so neither
 track's failure publishes or holds the other, and a Kitesurf re-pin can publish a renders image
 without new GPU images. Its store goes to `factory/<input>/renders/store/`. It publishes to a
 release pointer of its own; the publisher, the pointer and the dispatcher's slots are

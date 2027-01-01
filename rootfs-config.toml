@@ -114,7 +114,7 @@ archives = [
 # own firecracker_repo.
 # Built from the fork's patch chain on upstream Firecracker's main branch
 # (9b58cc993, 2026-12-10, 1.19.0-dev). The branch is named for its upstream base
-# and only grows; a later base gets a new branch. What the chain adds to upstream:
+# and only grows; a later base, or a dropped patch, gets a new branch. What the chain adds to upstream:
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
 #   memory and share its clean pages (--uffd-mode minor);
@@ -133,10 +133,6 @@ archives = [
 #   set before the guest runs;
 # - host_dev_fd: a net device takes a TAP queue the process inherited, which is
 #   how a clone in a pooled namespace gets its TAP;
-# - drive backing files opened with POSIX_FADV_RANDOM, except a file on FUSE or
-#   NFS, which keeps the host's readahead: there every read asks a server, and
-#   a nested guest's drive is such a file (a three-level launch took 193.1 s
-#   with the advice on such files and 183.8 s without it);
 # - a drive on a plain file on FUSE or NFS offers no VIRTIO_BLK_F_TOPOLOGY, so
 #   a Linux guest reads ahead twice its largest request (8 MiB) on it. A drive
 #   on a local file is offered the default topology, as upstream offers every
@@ -154,8 +150,7 @@ archives = [
 #   thread, which also serves vsock and the network, and a guest's write-out
 #   holds both up: volume operations of up to 2.1 s (5.2 s under a 700 MiB
 #   write and fsync) against 0.15 s with the worker. The shipped seccomp
-#   filter's blk_worker category has the two calls the backing file's open
-#   makes;
+#   filter's blk_worker category has the call the backing file's open makes;
 # - a Diff snapshot of a VM that maps its memory file privately without dirty
 #   tracking (a File or UFFD minor restore) takes the pages the guest wrote from
 #   /proc/self/pagemap, where upstream takes every page of the file that is in
@@ -279,8 +274,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/os-random-free-memory-ff51fc62"
-commit = "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b"
+branch = "fcvm/retired-9b58cc99"
+commit = "f4e00ba7193b6238286927da73bb062aaf81435a"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
@@ -580,8 +575,8 @@ remove_dirs = [
 description = "Default fcvm guest kernel"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "492c8dd36dc8"
-kernel_artifact_sha256 = "df41edcc24f881c1762f646896136af5f43adb3b1be434cd49581c7404fed5b5"
+kernel_sha = "e441195f7340"
+kernel_artifact_sha256 = "bd916e3de64bd1062020dab4b0d3800023beb82a36f4f1ed2126dc16dd062867"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -602,8 +597,8 @@ firecracker_args = "--enable-pci"
 description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "38d4c185f907"
-kernel_artifact_sha256 = "e6360e20d609a996458ec0267bd4559c39cd79bae45732887f31e8457b00be79"
+kernel_sha = "1ae84b71c037"
+kernel_artifact_sha256 = "5538d2734363ce39daff3265a94c300058b278be9093e2c5e4d8445312d870ad"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
@@ -779,8 +774,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "8b041847490c"
-kernel_artifact_sha256 = "fb85370791079bd3e18bfcdc691da252fcd0d818b2790e87154867c899f4d247"
+kernel_sha = "5ef55feeceae"
+kernel_artifact_sha256 = "7590455e1112ab2dc0bac643f3abdd89443c077d46055125a4de0874e24723a6"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -851,8 +846,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "41b27bd16305"
-kernel_artifact_sha256 = "a02960d485fbd27efabc2fc1a010872605c0d6d1559afeee900f78eb3b2e4410"
+kernel_sha = "bafd35c5948b"
+kernel_artifact_sha256 = "826f171154f25ab8de8b9f32e3b75754ac05624fec2803b6fcd24b89941a3d3f"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
@@ -899,8 +894,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "82763444730c"
-kernel_artifact_sha256 = "91012d3709eb8514fc15ac1e07b2d6190dbac75fca99abc6799184dcd507009e"
+kernel_sha = "f7f99ec87021"
+kernel_artifact_sha256 = "2cac79842a58c420e3c03db71da288e94e970dbea5a7a56d2fb90db6f96e80b4"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -926,8 +921,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "e0ae0ea49109"
-kernel_artifact_sha256 = "0e428c28be756b75f5afd242dc5f173fd057b4efaba65830a57692d613b4e156"
+kernel_sha = "9371bfa562c8"
+kernel_artifact_sha256 = "6c25325538d4f6e031f83bbb110ff86dca12eabf678dac3b929069da3f4e9b2e"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -944,49 +939,3 @@ patches_dir = "kernel/patches-7.3"
 
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 firecracker_args = "--enable-pci"
-
-# --- mountinfo scaling experiment -------------------------------------------
-# Two identical 6.16.1 guest kernels that differ only by a patch to
-# caching get_dominating_id()'s ring scan per peer group, so the pair can be A/B'd for
-# the cost of generating /proc/self/mountinfo in a slave mount namespace. Both run KVM,
-# so both carry the patch that keeps a pending paravirtual kick across an async page-ready
-# completion (kernel/README.md, #2132).
-# 6.16.1 is chosen because that is where the behaviour was first measured.
-
-[kernel_profiles.mountinfo-base.amd64]
-description = "6.16.1 guest kernel, control for the mountinfo A/B"
-# The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
-guest_kvm = true
-kernel_version = "6.16.1"
-kernel_repo = "ejc3/fcvm"
-# No release is published; `fcvm setup --build-kernels` builds it.
-published = false
-build_inputs = [
-    "kernel/mountinfo.conf",
-    "kernel/patches-mountinfo-base/*.patch",
-]
-kernel_config = "kernel/mountinfo.conf"
-# Holds one patch, a link to the KVM patch the fix profile also applies. The repo's
-# default FUSE patches target a newer kernel and do not apply to 6.16.1, and this
-# comparison only times reads of /proc/self/mountinfo, so the pair carries none of them
-# and differs by exactly the patch under test.
-patches_dir = "kernel/patches-mountinfo-base"
-base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-
-[kernel_profiles.mountinfo-fix.amd64]
-description = "6.16.1 guest kernel caching the dominating-id ring scan per peer group"
-# The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
-guest_kvm = true
-kernel_version = "6.16.1"
-kernel_repo = "ejc3/fcvm"
-# No release is published; `fcvm setup --build-kernels` builds it.
-published = false
-build_inputs = [
-    "kernel/mountinfo.conf",
-    "kernel/patches-mountinfo/*.patch",
-]
-kernel_config = "kernel/mountinfo.conf"
-# Holds the patch under test and the KVM patch the control applies too, so the pair
-# differs by the patch under test alone.
-patches_dir = "kernel/patches-mountinfo"
-base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"

@@ -6,17 +6,35 @@
 //! container's resolv.conf and forwards what is sent there to the machine's first IPv4
 //! name server. On a machine with only IPv6 ones nothing answers: each lookup took 5.0 s
 //! in the container and in its guest, and a name that does not exist 25 s.
+//!
+//! # The memory
+//!
+//! A silent server makes a launch wait [`THE_OTHERS`] for it, so the servers found silent
+//! beside another's answer are written to [`MEMORY_FILE`] in the store's runtime
+//! directory: the `CLOCK_BOOTTIME` in nanoseconds on the first line, then one address a
+//! line. For [`REMEMBER`] after that stamp a launch still asks every server, but waits only
+//! for those not named, and leaves out a named one that has not answered by then. Trusting
+//! the file does not renew its stamp: the first launch after it waits for all again, so a
+//! server that comes back is used within a minute. A file that names every server asked
+//! about, that cannot be read or that does not parse is ignored. The file is written under
+//! a name of the writer's own and renamed into place, and root hands it to the runtime
+//! directory's owner.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How long the first answer may take. A launch waits this long when no server answers.
 const FIRST_ANSWER: Duration = Duration::from_millis(300);
-/// How long the others have after an answer. A launch waits this long when one is silent,
-/// and one round trip when all answer. A rootless restore asks beside its own work and
+/// How long the others have after an answer. A launch waits this long when one is silent
+/// and not remembered as that, and one round trip when all answer. A rootless restore asks beside its own work and
 /// waits for what is left of it.
 const THE_OTHERS: Duration = Duration::from_millis(100);
+/// How long a launch goes on not waiting for a server another launch found silent.
+const REMEMBER: Duration = Duration::from_secs(60);
+/// The file in the store's runtime directory that holds what was found silent.
+const MEMORY_FILE: &str = "silent-nameservers";
 pub const DNS_PORT: u16 = 53;
 
 /// Who serves the root zone: a question that names nothing of this host's.
@@ -233,9 +251,75 @@ pub fn lookup_everywhere(
 ///
 /// Empty when none answers: the guest then gets the whole list, because the host may
 /// answer over TCP alone or not yet. A single server is not asked, since leaving it out
-/// would leave none.
+/// would leave none. A server another launch found silent less than [`REMEMBER`] ago is
+/// asked but not waited for (the module documentation).
 pub fn silent_nameservers(servers: &[String]) -> Vec<String> {
-    silent_within(servers, DNS_PORT, FIRST_ANSWER, THE_OTHERS)
+    silent_within(
+        servers,
+        DNS_PORT,
+        FIRST_ANSWER,
+        THE_OTHERS,
+        memory_file,
+        crate::sweep::boottime_ns(),
+    )
+}
+
+/// Where the memory is kept: the runtime directory the store is bound to in this boot.
+/// `None` before the first command of a boot has bound it.
+fn memory_file() -> Option<PathBuf> {
+    let bound = crate::runtime_dir::bound_to(&crate::paths::data_dir());
+    Some(bound.ok().flatten()?.join(MEMORY_FILE))
+}
+
+/// The servers found silent, and when.
+#[derive(Default)]
+struct Memory {
+    stamp: u64,
+    silent: Vec<String>,
+}
+
+/// What `file` remembers that is still to be trusted at `now`.
+fn recall(file: &Path, now: u64) -> Option<Memory> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut lines = text.lines();
+    let stamp: u64 = lines.next()?.parse().ok()?;
+    let silent: Vec<String> = lines.map(str::to_string).collect();
+    let fresh = now.checked_sub(stamp)? < REMEMBER.as_nanos() as u64;
+    let whole = silent.iter().all(|server| server.parse::<IpAddr>().is_ok());
+    (fresh && whole).then_some(Memory { stamp, silent })
+}
+
+/// Make `file` say `memory`, unless it already names the same servers as of `now`. A
+/// memory that cannot be written costs the next launch the wait, and nothing else.
+fn remember(file: &Path, memory: &Memory, now: u64) {
+    let kept = recall(file, now).map(|kept| kept.silent);
+    let written = if memory.silent.is_empty() {
+        // Looked at first: removing what is not there takes the directory's lock too.
+        if std::fs::symlink_metadata(file).is_err() {
+            return;
+        }
+        std::fs::remove_file(file)
+    } else if kept.as_ref() == Some(&memory.silent) {
+        return;
+    } else {
+        let mut text = format!("{}\n", memory.stamp);
+        for server in &memory.silent {
+            text.push_str(server);
+            text.push('\n');
+        }
+        let temporary = file.with_extension(uuid::Uuid::new_v4().simple().to_string());
+        crate::storage::handover::write_private(&temporary, text.as_bytes())
+            .and_then(|_| std::fs::rename(&temporary, file))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temporary);
+            })
+    };
+    match written {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::debug!(%error, file = %file.display(), "cannot keep the silent name servers")
+        }
+        _ => {}
+    }
 }
 
 /// Whether one of `servers` answers. They are asked at the same time, and with none to ask
@@ -260,10 +344,24 @@ fn silent_within(
     port: u16,
     first_answer: Duration,
     the_others: Duration,
+    memory_file: impl Fn() -> Option<PathBuf>,
+    now: u64,
 ) -> Vec<String> {
     if servers.len() < 2 {
         return Vec::new();
     }
+    // A memory that names every server would leave nobody to wait for.
+    let memory = memory_file()
+        .and_then(|file| recall(&file, now))
+        .filter(|memory| !servers.iter().all(|server| memory.silent.contains(server)));
+    let waited_for: Vec<bool> = servers
+        .iter()
+        .map(|server| {
+            !memory
+                .as_ref()
+                .is_some_and(|memory| memory.silent.contains(server))
+        })
+        .collect();
     let (say, said) = mpsc::channel();
     for (index, server) in servers.iter().enumerate() {
         let Ok(address) = server.parse::<IpAddr>() else {
@@ -283,6 +381,18 @@ fn silent_within(
     while let Ok(index) = said.recv_timeout(end.saturating_duration_since(Instant::now())) {
         answered[index] = true;
         end = end.min(Instant::now() + the_others);
+        if memory.is_some()
+            && waited_for
+                .iter()
+                .zip(&answered)
+                .all(|(waited, answered)| *answered || !waited)
+        {
+            // Only remembered servers are left: take the answers that are already here.
+            for index in said.try_iter() {
+                answered[index] = true;
+            }
+            break;
+        }
     }
     if !answered.contains(&true) {
         tracing::warn!(
@@ -297,6 +407,24 @@ fn silent_within(
         .filter(|(_, answered)| !answered)
         .map(|(server, _)| server.clone())
         .collect();
+    if let Some(file) = memory_file() {
+        // What was remembered of servers this launch did not ask about stays, with the
+        // stamp of the memory that was trusted.
+        let mut kept = Memory {
+            stamp: now,
+            silent: silent.clone(),
+        };
+        if let Some(memory) = memory {
+            kept.stamp = memory.stamp;
+            kept.silent.extend(
+                memory
+                    .silent
+                    .into_iter()
+                    .filter(|server| !servers.contains(server)),
+            );
+        }
+        remember(&file, &kept, now);
+    }
     if !silent.is_empty() {
         tracing::warn!(
             ?silent,
@@ -337,7 +465,7 @@ mod tests {
         let list: Vec<String> = servers.iter().map(|(a, _)| a.to_string()).collect();
         // Longer than a launch waits, for a busy test machine.
         let (first_answer, the_others) = (Duration::from_secs(3), Duration::from_secs(1));
-        silent_within(&list, serve(servers), first_answer, the_others)
+        silent_within(&list, serve(servers), first_answer, the_others, || None, 0)
     }
 
     const REPLY: Option<u8> = Some(0x80);
@@ -364,5 +492,109 @@ mod tests {
         assert!(silent(&[("127.0.10.6", REPLY), ("127.0.10.7", REPLY)]).is_empty());
         assert!(silent(&[("127.0.10.8", None), ("127.0.10.9", None)]).is_empty());
         assert!(silent(&[("127.0.10.10", None)]).is_empty());
+    }
+
+    /// Longer than any test waits, so a launch that returns did not wait it out.
+    const NEVER: Duration = Duration::from_secs(3600);
+    const SECOND: u64 = 1_000_000_000;
+    const NOW: u64 = 1000 * SECOND;
+
+    /// Run one launch against `servers` on `port` with the memory in `file` at `now`,
+    /// waiting `wait` for answers. Fails, rather than hangs, when it does not return.
+    fn launch(servers: &[&str], port: u16, wait: Duration, file: &Path, now: u64) -> Vec<String> {
+        let list: Vec<String> = servers.iter().map(|a| a.to_string()).collect();
+        let file = file.to_path_buf();
+        let (say, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            let silent = silent_within(&list, port, wait, wait, || Some(file.clone()), now);
+            say.send(silent).unwrap();
+        });
+        said.recv_timeout(Duration::from_secs(120))
+            .expect("the launch waited for a server it should not wait for")
+    }
+
+    /// Long enough for a server that answers, on a busy test machine.
+    const WAIT: Duration = Duration::from_secs(3);
+
+    fn memory(file: &Path) -> Option<String> {
+        std::fs::read_to_string(file).ok()
+    }
+
+    #[test]
+    fn a_remembered_silent_server_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        let port = serve(&[("127.0.11.1", None), ("127.0.11.2", REPLY)]);
+        let servers = ["127.0.11.1", "127.0.11.2"];
+        assert_eq!(launch(&servers, port, WAIT, &file, NOW), ["127.0.11.1"]);
+        let recorded = format!("{NOW}\n127.0.11.1\n");
+        assert_eq!(memory(&file), Some(recorded.clone()));
+
+        let later = NOW + 59 * SECOND;
+        assert_eq!(launch(&servers, port, NEVER, &file, later), ["127.0.11.1"]);
+        // Trusting the memory does not renew it, or it would never expire.
+        assert_eq!(memory(&file), Some(recorded));
+    }
+
+    #[test]
+    fn an_expired_memory_is_measured_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        std::fs::write(&file, format!("{NOW}\n127.0.11.3\n")).unwrap();
+        let port = serve(&[("127.0.11.3", None), ("127.0.11.4", REPLY)]);
+        let later = NOW + 60 * SECOND;
+        assert_eq!(
+            launch(&["127.0.11.3", "127.0.11.4"], port, WAIT, &file, later),
+            ["127.0.11.3"]
+        );
+        assert_eq!(memory(&file), Some(format!("{later}\n127.0.11.3\n")));
+    }
+
+    #[test]
+    fn a_recovered_server_is_used_once_the_memory_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        std::fs::write(&file, format!("{NOW}\n127.0.11.5\n")).unwrap();
+        let port = serve(&[("127.0.11.5", REPLY), ("127.0.11.6", REPLY)]);
+        let later = NOW + 61 * SECOND;
+        assert!(launch(&["127.0.11.5", "127.0.11.6"], port, WAIT, &file, later).is_empty());
+        assert_eq!(memory(&file), None);
+    }
+
+    #[test]
+    fn a_garbled_memory_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        let port = serve(&[("127.0.11.7", None), ("127.0.11.8", REPLY)]);
+        let servers = ["127.0.11.7", "127.0.11.8"];
+        for garbled in ["", "soon\n127.0.11.8\n", "1\nnot an address\n"] {
+            std::fs::write(&file, garbled).unwrap();
+            assert_eq!(launch(&servers, port, WAIT, &file, NOW), ["127.0.11.7"]);
+            assert_eq!(memory(&file), Some(format!("{NOW}\n127.0.11.7\n")));
+        }
+    }
+
+    #[test]
+    fn a_memory_that_would_leave_no_server_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        std::fs::write(&file, format!("{NOW}\n127.0.11.9\n127.0.11.10\n")).unwrap();
+        let port = serve(&[("127.0.11.9", None), ("127.0.11.10", REPLY)]);
+        assert_eq!(
+            launch(&["127.0.11.9", "127.0.11.10"], port, WAIT, &file, NOW),
+            ["127.0.11.9"]
+        );
+        assert_eq!(memory(&file), Some(format!("{NOW}\n127.0.11.9\n")));
+    }
+
+    #[test]
+    fn silence_with_no_answer_beside_it_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEMORY_FILE);
+        let port = serve(&[("127.0.11.11", None), ("127.0.11.12", None)]);
+        let wait = Duration::from_millis(50);
+        assert!(launch(&["127.0.11.11", "127.0.11.12"], port, wait, &file, NOW).is_empty());
+        assert_eq!(memory(&file), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

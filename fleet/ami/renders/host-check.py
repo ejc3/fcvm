@@ -147,7 +147,7 @@ def agent_args(conf, record, urls):
         ("--out", conf["RENDERS_OUT"]), ("--run-dir", conf["RENDERS_RUN_DIR"]),
         ("--status-file", conf["RENDERS_OUT"] + ".status.json"),
         ("--bench", bench), ("--corpus", bench + "/corpus-live"), ("--urls", urls),
-        ("--snapshot-tag", conf["RENDERS_SNAPSHOT_TAG"]),
+        ("--snapshot-tag", conf["RENDERS_SNAPSHOT_TAG"]), ("--image", conf["RENDERS_IMAGE"]),
         ("--kitesurf", conf["RENDERS_KITESURF"]), ("--kitesurf-dist", conf["RENDERS_DIST"]),
         ("--cpus-fcvm", conf["RENDERS_CPUS_FCVM"]), ("--cpus-engines", conf["RENDERS_CPUS_ENGINES"]),
         ("--cpus-harness", conf["RENDERS_CPUS_HARNESS"]),

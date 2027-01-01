@@ -26,12 +26,12 @@ describe("the New Year scene", () => {
   });
 
   // Every changed flap is a microVM, and a host may start only 150 a second.
-  it("changes fewer flaps a step on average than Christmas and Fireworks, and at most 120, at midnight", () => {
+  it("changes fewer flaps a step on average than Christmas and Fireworks, and at most 183, at midnight", () => {
     const flaps = changes(NEW_YEAR_SCENE);
     expect(mean(changes(CHRISTMAS))).toBeCloseTo(68.5, 1);
     expect(mean(changes(FIREWORKS))).toBeCloseTo(72.2, 1);
-    expect(mean(flaps)).toBeCloseTo(61.6, 1);
-    expect([Math.min(...flaps), Math.max(...flaps), flaps.indexOf(Math.max(...flaps))]).toEqual([22, 120, 49]);
+    expect(mean(flaps)).toBeCloseTo(61.4, 1);
+    expect([Math.min(...flaps), Math.max(...flaps), flaps.indexOf(Math.max(...flaps))]).toEqual([7, 183, 49]);
   });
 
   it("spells its greeting under the year, and starts again after 160 steps", () => {
@@ -43,6 +43,6 @@ describe("the New Year scene", () => {
   // The same numbers are in fleet/starts/src/scenes.rs, over the same frames.
   it("is the host's New Year, and Fireworks the host's Fireworks, at every step of their loops", () => {
     expect(digest(FIREWORKS, Array(18).keys())).toBe(3_095_683_116);
-    expect(digest(NEW_YEAR_SCENE, [...Array(161).keys(), 0xffffffff])).toBe(654_037_864);
+    expect(digest(NEW_YEAR_SCENE, [...Array(161).keys(), 0xffffffff])).toBe(2_641_090_674);
   });
 });

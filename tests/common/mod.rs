@@ -6,6 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod podman_store;
+#[allow(unused_imports)]
+pub use podman_store::{
+    podman_build, podman_build_blocking, podman_remove, podman_remove_blocking,
+};
+
 /// Default test image - use AWS ECR to avoid Docker Hub rate limits
 // ecr-public.aws.com is dual-stack (has AAAA records), unlike public.ecr.aws (IPv4-only).
 // This enables routed mode VMs to pull images over native IPv6 without MASQUERADE.
@@ -2226,9 +2232,7 @@ pub async fn ensure_nested_container(image_name: &str, containerfile: &str) -> a
     // the corrupted intermediate layers stay cached and all retries reuse them.
     // Detect this and rebuild with --no-cache to recover.
     println!("Building {}...", image_name);
-    let output = tokio::process::Command::new("podman")
-        .args(["build", "-t", image_name, "-f", containerfile, "."])
-        .output()
+    let output = podman_build(&["-t", image_name, "-f", containerfile, "."])
         .await
         .context("running podman build")?;
 
@@ -2243,27 +2247,11 @@ pub async fn ensure_nested_container(image_name: &str, containerfile: &str) -> a
                 image_name
             );
             // Remove the partially-built image (may not exist)
-            let _ = tokio::process::Command::new("podman")
-                .args(["rmi", "-f", image_name])
-                .output()
-                .await;
+            let _ = podman_remove(&["rmi", "-f", image_name]).await;
             // Prune dangling build layers left by the failed build
-            let _ = tokio::process::Command::new("podman")
-                .args(["system", "prune", "-f"])
-                .output()
-                .await;
+            let _ = podman_remove(&["system", "prune", "-f"]).await;
 
-            let retry = tokio::process::Command::new("podman")
-                .args([
-                    "build",
-                    "--no-cache",
-                    "-t",
-                    image_name,
-                    "-f",
-                    containerfile,
-                    ".",
-                ])
-                .output()
+            let retry = podman_build(&["--no-cache", "-t", image_name, "-f", containerfile, "."])
                 .await
                 .context("running podman build (retry after overlay cleanup)")?;
 

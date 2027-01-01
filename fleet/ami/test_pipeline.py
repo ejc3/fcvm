@@ -2445,10 +2445,12 @@ else:
                 current.write_text(str(major))
                 for command in commands:
                     actual = command.replace('/dev/nvidia-uvm-tools', str(device)).replace(
-                        '/etc/cdi/nvidia.yaml', str(cdi)).replace('/etc/fcvm-fleet/scene', str(root / 'scene'))
+                        '/etc/cdi/nvidia.yaml', str(cdi)).replace('/etc/fcvm-fleet/scene', str(root / 'scene')).replace(
+                        '/run/fcvm-fleet-spot', str(root / 'spot'))
                     actual = actual.replace('/usr/bin/nvidia-ctk', str(vendor)).replace('/usr/bin/podman', str(vendor))
                     self.assertNotIn('/dev/nvidia', actual)
                     self.assertNotIn('/etc/', actual)
+                    self.assertNotIn('/run/fcvm-fleet', actual)
                     result = subprocess.run(shlex.split(actual), env={'PATH': '/usr/bin:/bin', 'FIXTURE_ROOT': str(root)},
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -3679,6 +3681,9 @@ class RendersRecipeTests(unittest.TestCase):
         summary = json.loads(summaries[0].read_text())
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
         self.assertEqual(conf["RENDERS_KITESURF_REV"], summary["kitesurf_commit"])
+        # The Chromium too: the archive the image fetches is the one the campaign's clones drew with.
+        sha, name = (summaries[0].parent / summary["campaign"] / "chromium-min.sha256").read_text().split()
+        self.assertEqual((conf["RENDERS_CHROMIUM_SHA256"], conf["RENDERS_CHROMIUM_URL"].rsplit("/", 1)[1]), (sha, name))
         held = next(r for r in summary["regimes"] if r["label"] == "held")
         fcvm, engines = held["sides"]["fcvm"]["setup"], held["sides"]["kitesurf"]["setup"]
         self.assertEqual(conf["RENDERS_MAX_FCVM"], fcvm["max_in_flight"])
@@ -3705,6 +3710,20 @@ class RendersRecipeTests(unittest.TestCase):
         host_kernel = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())[
             "kernel_profiles"]["nested"]["arm64"]["host_kernel"]
         self.assertEqual(summary["kernel"].split("-fcvm-")[0], host_kernel["kernel_version"])
+
+    def test_the_renders_image_is_the_pinned_chromium_release_verified_before_use(self):
+        conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
+        self.assertRegex(conf["RENDERS_CHROMIUM_URL"],
+                         r"^https://github\.com/ejc3/fcvm/releases/download/[^/]+/chromium-min-[0-9.]+-arm64\.tar\.zst$")
+        self.assertRegex(conf["RENDERS_CHROMIUM_SHA256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(conf["RENDERS_IMAGE"], "localhost/chromium-bench-min")
+        _, phases = renders_phases()
+        build = phases["build"]
+        order = [build.index(word) for word in ('make bench-chromium-request-build', '$RENDERS_CHROMIUM_URL',
+                 'sha256sum -c', 'tar --zstd -xf', 'bench/chromium-min/pages-image.sh $CHROMIUM $RENDERS_IMAGE')]
+        self.assertEqual(order, sorted(order))
+        check = next(line for line in phases["build"].splitlines() if "make test-fleet-renders-agent OUT=" in line)
+        self.assertIn("IMAGE=$RENDERS_IMAGE", check)
 
     def test_the_build_writes_the_agents_environment_and_runs_the_agent_check(self):
         _, phases = renders_phases()
@@ -4321,7 +4340,7 @@ class RendersHostCheckTests(unittest.TestCase):
             "--kitesurf": conf["RENDERS_KITESURF"], "--kitesurf-dist": conf["RENDERS_DIST"],
             "--bench": conf["RENDERS_SRC"] + "/bench/chromium", "--corpus": conf["RENDERS_SRC"] + "/bench/chromium/corpus-live",
             "--urls": urls, "--out": conf["RENDERS_OUT"], "--run-dir": conf["RENDERS_RUN_DIR"],
-            "--status-file": conf["RENDERS_OUT"] + ".status.json"}
+            "--status-file": conf["RENDERS_OUT"] + ".status.json", "--image": conf["RENDERS_IMAGE"]}
         given = dict(option.split("=", 1) for option in module if not option.startswith("--setup="))
         self.assertEqual(given, expected)
         self.assertEqual(sorted(option for option in module if option.startswith("--setup=")),

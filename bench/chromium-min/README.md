@@ -2,6 +2,15 @@
 
 Settings and small patches that lower the memory of `chrome-headless-shell`, on a host and in the fresh microVM fcvm restores for each page. Over 14 recorded pages our build draws in 5.0% less time on the host and 10.7% less in clones, and one browser's PSS falls by 32 to 50%. The one switch that needs no build costs 1.7% in time on the host. All 28 pictures compared matched stock's at 0.99 or better in the main campaign, 26 of 28 in a later one. Measured in December 2026 with Chromium 161.0.8219.4 for arm64 Linux, stock and built here, on a c8g.metal-24xl that ran nothing else.
 
+**What we changed**, with a link to each change. The first four are in the browser itself, the last two apply to VMs restored from a snapshot.
+
+- **Code laid out by what pages run most.** We recorded which functions 14 pages use, and the linker puts those next to each other, the ones most pages use first. Loading a page then touches fewer parts of the browser's file. [Build switch](patches/0003-Let-headless_shell-be-linked-with-a-symbol-ordering-.patch), [how the functions are recorded](functions.sh), [how they are ordered](build/order.py).
+- **Screenshots skip a copy.** When a page is composited in software, as it is here, the picture is read straight into shared memory. Before, it was read into a buffer and then copied there, 3.9 MiB each for a 1280x800 page. [Patch](patches/0002-Read-a-picture-of-a-software-composited-page-straigh.patch).
+- **A smaller relocation table.** It was 12.5 MB, and the loader reads the whole table in every process that is started with `exec`. It is now packed. [Patch](patches/0001-Pack-relative-relocations-as-RELR-on-Linux.patch).
+- **Relative vtables**, a build argument: the tables of C++ methods hold offsets, which each process does not have to rewrite. [Details](#the-steps).
+- **Code and fonts cached in the snapshot.** The guest reads the parts of these files that the recorded pages use before its snapshot is taken. Every clone finds them in memory and shares them. [Loader](chromium.sh), [how the list is recorded](touched.sh).
+- **VM settings.** 4 CPUs in place of 8, a balloon device that holds no memory, and free memory reported to the host in 4 KiB blocks.
+
 **Isolation.** On the host, Chromium's sandbox and site isolation flags are left alone. `min.sh isolation` lists each process's seccomp filters, no-new-privileges bit, capabilities, namespaces and `--no-sandbox` flag, on the first page selected only. In clones every Chromium here, stock included, runs with `--no-sandbox`, as fcvm's Chromium guests do. Nothing in the guest then separates a renderer that a page has taken over from the browser process, its other open pages and the VM's network. The VM is the only boundary, so each page gets a fresh clone. No clone configuration below is safe for logins, several sites or reuse: that needs Chromium's sandbox on, which was not measured.
 
 **Features.** The build gives stock's answers to the 25 probes in `features.mjs` (WebAssembly, compiled JavaScript, image and video formats, audio, fonts, workers, storage and others). WebGL gives no context in either browser with the flags measured here. With `--enable-unsafe-swiftshader` it works in both.
@@ -84,6 +93,9 @@ Not in the final build:
 - **Single process.** `--single-process --no-zygote --in-process-gpu --enable-features=NetworkServiceInProcess2 --disable-site-isolation-trials --disable-features=IsolateOrigins,site-per-process`, with the guest's `--no-sandbox`. The page, the network stack, cookies and DevTools share one process, and so do cross-site frames on the page. The flag exists, but Chromium's documentation calls the mode purely for test and debugging. In a soak of 560 renders an arm against the final build it had 0 failures, own memory at the picture -14.8%, CPU -12.7%, ms -1.8% and p90 +5.5%. 558 of 560 pictures matched, and 544 of 546 of the final build's own, whose other 14 are the reference. The two misses in each arm were an advert on MDN. Use it only in a VM that draws one page without a login and is then thrown away.
 - **Rejected:** no HTTP cache, no spare renderer, one zygote, small allocator thread caches, 2 CPUs, other raster tile sizes, 16 KiB free page reports, preloading whole files, an 8 MiB initial old space.
 - **Not settled:** `--js-flags=--optimize-for-size` in place of the semi-space switch. On the host it took www.elmundo.es from 192 to 178 MiB private dirty in one campaign and left the other pages, ms and CPU level. It was not measured in clones.
+
+`pages-image.sh SHELL_DIR` builds the image Pages mode's clones run (`fleet/ami/renders`) from a directory that holds the
+build's files, its licences and `touched.list`.
 
 ## Run it
 

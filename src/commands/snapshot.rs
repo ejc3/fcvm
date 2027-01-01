@@ -23,7 +23,7 @@ use crate::state::{
 use crate::storage::memory_runs::MemoryRuns;
 use crate::storage::overlay::{Overlay, MEMORY_NAME};
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
-use crate::uffd::failure::VmmExited;
+use crate::uffd::failure::{firecracker_signal, VmmExited};
 use crate::uffd::{
     record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
     UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
@@ -4700,6 +4700,9 @@ async fn cmd_snapshot_run_inner(
             &snapshot_name,
             &crate::setup::rootfs::host_kernel_release()?,
         )?;
+        snapshot_config
+            .metadata
+            .check_host_cpu(&snapshot_name, crate::utils::amd_host_cpu().as_ref())?;
     }
 
     // Which host directories this clone serves, settled before anything is allocated and
@@ -7748,7 +7751,7 @@ const VMM_EXIT_WAIT: Duration = Duration::from_millis(500);
 /// An exiting process closes its sockets before it can be reaped, so an `--exec` connection
 /// ends a moment before the exit shows. A VMM that is still running costs the failed command
 /// [`VMM_EXIT_WAIT`].
-async fn with_the_vmms_exit(
+pub(crate) async fn with_the_vmms_exit(
     error: anyhow::Error,
     exit: impl std::future::Future<Output = Result<std::process::ExitStatus>>,
 ) -> anyhow::Error {
@@ -7770,7 +7773,8 @@ async fn with_the_vmms_exit(
 /// It sees the same when the request ran into its timeout and when Firecracker died on its
 /// own during the load, so a restore from a `snapshot serve` that failed that way names the
 /// server's kill as a possibility and points at the server's log. A load that Firecracker
-/// answered with an error was not ended by a kill.
+/// answered with an error was not ended by a kill, and neither was a VMM that exited on a
+/// signal it caught: the server kills with SIGKILL.
 fn restore_failure_with_its_memory_server(
     error: anyhow::Error,
     recorded: Option<String>,
@@ -7788,7 +7792,10 @@ fn restore_failure_with_its_memory_server(
     let answered = error
         .chain()
         .any(|cause| cause.is::<crate::firecracker::api::ApiRefusal>());
-    if !during_the_load || answered {
+    let crashed = error
+        .downcast_ref::<VmmExited>()
+        .is_some_and(|VmmExited(status)| firecracker_signal(status).is_some());
+    if !during_the_load || answered || crashed {
         return error;
     }
     error.context(format!(
@@ -7823,11 +7830,15 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
         ));
     }
     if let Some(signal) = firecracker_signal(status) {
+        let cause = if signal == "SIGBUS" {
+            " On SIGBUS the host had no page for the guest's memory: its pool of 2 MiB pages \
+             can be used up, or a file the memory is mapped from was cut short."
+        } else {
+            ""
+        };
         return Some(format!(
-            "its VMM ended on {signal} ({status}). On SIGBUS the host had no page for the \
-             guest's memory: its pool of 2 MiB pages can be used up, or a file the memory is \
-             mapped from was cut short. A memory server's log says whether it could not serve \
-             this clone."
+            "its VMM ended on {signal} ({status}).{cause} A memory server's log says whether it \
+             could not serve this clone."
         ));
     }
     // NOT a failure classifier for any other exit CODE. Firecracker's exit status does not
@@ -7842,22 +7853,6 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
     // the memory server is detected directly by the pidfd watch in the supervise loop, not
     // inferred from a number.
     None
-}
-
-/// The signal Firecracker caught and ended on, from its exit status (`FcExitCode` in
-/// `src/vmm/src/lib.rs`): its handlers exit with a code of their own, so the status shows no
-/// signal. An orderly end is 0 or 1.
-fn firecracker_signal(status: &std::process::ExitStatus) -> Option<&'static str> {
-    Some(match status.code()? {
-        148 => "SIGSYS",
-        149 => "SIGBUS",
-        150 => "SIGSEGV",
-        151 => "SIGXFSZ",
-        154 => "SIGXCPU",
-        156 => "SIGHUP",
-        157 => "SIGILL",
-        _ => return None,
-    })
 }
 
 /// Build the up-front reboot plan for a restored clone: everything needed to
@@ -10618,6 +10613,16 @@ mod tests {
         assert!(check < body.find("SnapshotRestoreConfig {").unwrap());
         let builder = include_str!("common.rs");
         assert!(builder.contains("host_kernel: crate::setup::rootfs::guest_kvm_host_kernel("));
+        // The CPU of an AMD host is recorded, keyed and checked at the same places.
+        let cpu = body
+            .find(".check_host_cpu(&snapshot_name,")
+            .expect("no host CPU check");
+        assert!(body.find("load_snapshot_for_restore(").unwrap() < cpu);
+        assert!(cpu < body.find("clone_volumes(").unwrap());
+        assert!(builder.contains("host_cpu: crate::utils::amd_host_cpu(),"));
+        assert!(
+            include_str!("podman/snapshot.rs").contains("host_cpu: crate::utils::amd_host_cpu(),")
+        );
     }
 
     /// A snapshot's metadata, for the tests that read it back.
@@ -10667,6 +10672,7 @@ mod tests {
             health_port: None,
             firmware: None,
             host_kernel: None,
+            host_cpu: None,
         }
     }
 
@@ -13997,6 +14003,42 @@ mod watchdog_exit_classification_tests {
         }
         let reason = clone_failure_after_vmm_exit(&exited(149), false, false, None).unwrap();
         assert!(reason.contains("SIGBUS"), "{reason}");
+    }
+
+    /// The memory server ends a VMM with SIGKILL, so a load whose VMM exited on a signal it
+    /// caught does not suggest the server. An exit that does not say keeps the suggestion.
+    #[test]
+    fn a_load_a_crashed_vmm_never_answered_does_not_suggest_its_memory_server() {
+        let line = |status: ExitStatus| {
+            let error = anyhow::anyhow!("connection closed before message completed")
+                .context(super::super::common::LOADING_SNAPSHOT)
+                .context(super::VmmExited(status));
+            let error = super::restore_failure_with_its_memory_server(error, None, Some(4242));
+            format!("{error:#}")
+        };
+        for code in [148, 149, 150, 151, 154, 156, 157] {
+            let line = line(ExitStatus::from_raw(code << 8));
+            assert!(!line.contains("memory server"), "{line}");
+        }
+        for status in [ExitStatus::from_raw(9), ExitStatus::from_raw(1 << 8)] {
+            let line = line(status);
+            assert!(line.contains("If the memory server"), "{line}");
+        }
+    }
+
+    /// The explanation of SIGBUS is for a VMM that ended on SIGBUS: a SIGSEGV has no missing
+    /// page behind it.
+    #[test]
+    fn only_a_vmm_that_ended_on_sigbus_is_told_what_sigbus_means() {
+        let exited = |code: i32| Ok(ExitStatus::from_raw(code << 8));
+        let reason = |code| {
+            clone_failure_after_vmm_exit(&exited(code), false, false, None).expect("a failure")
+        };
+        assert!(reason(149).contains("On SIGBUS"), "{}", reason(149));
+        for code in [148, 150, 151, 154, 156, 157] {
+            assert!(!reason(code).contains("SIGBUS"), "{}", reason(code));
+        }
+        assert!(reason(150).contains("SIGSEGV"), "{}", reason(150));
     }
 
     /// The same signal with no watchdog behind it is still reported.

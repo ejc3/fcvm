@@ -8,7 +8,7 @@ Pinned versions, as of 2026-12-26: Linux 7.3.8, and Firecracker's main branch of
 - The kernel patches are files under [`kernel/`](kernel). [kernel/README.md](kernel/README.md) says
   which kernel applies which one, and how each is tested.
 - The Firecracker commits are on the branch
-  [`fcvm/os-random-free-memory-ff51fc62`](https://github.com/ejc3/firecracker/commits/fcvm/os-random-free-memory-ff51fc62)
+  [`fcvm/retired-9b58cc99`](https://github.com/ejc3/firecracker/commits/fcvm/retired-9b58cc99)
   of our fork. [rootfs-config.toml](rootfs-config.toml) pins the commit.
 
 ## Linux
@@ -94,18 +94,12 @@ Speed:
 - [Drop only the mappings that changed](kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch),
   where the host used to drop all of an inner VM's mappings. This is a port of a series by Wei-Lin
   Chang and Marc Zyngier that is in Linux 7.4-rc1.
-- [Switch debug registers only while a guest uses them](kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch).
+- [Give a guest hypervisor the debug registers only when it has debugging on, on CPUs without FEAT_FGT](kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch).
   Booting a VM four levels deep caused about 1.2 million register traps a second, 94% of all exits.
 - Do less work on each exit from a guest:
   [skip the interrupt controller when nothing is pending](kernel/patches-arm64-host/vgic-v3-keep-hcr-on-quiet-exits.patch),
   [skip register copies that change nothing](kernel/patches-arm64-host/nv-guest-hypervisor-exits-without-calls.patch),
   and [keep small functions inline](kernel/patches-arm64-host/world-switch-helpers-inline.patch).
-
-### Test kernel only
-
-One patch [caches a slow search](kernel/patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch)
-in `/proc/<pid>/mountinfo`. With 994 mounts, reading that file took 0.51 s in a service's mount
-namespace and 0.0016 s outside it.
 
 ## Firecracker
 
@@ -116,99 +110,101 @@ The first time a restored VM touches a page, it stops while the host finds that 
 - **Share memory between clones that use userfaultfd.** Firecracker already shares clean pages when
   each clone maps the snapshot file itself. With its userfaultfd backend, each clone gets a private
   copy of every page it touches. With our optional `UffdMinor` backend, the server holds one copy, every clone maps it (`UFFDIO_CONTINUE`), and only a write makes a private page
-  ([`ad0a8983c`](https://github.com/ejc3/firecracker/commit/ad0a8983c)).
+  ([`716291802`](https://github.com/ejc3/firecracker/commit/716291802)).
 - **Load what an earlier restore used.** fcvm can record the pages an earlier restore touched. Before the
   next VM runs, Firecracker copies the ones that were written
-  ([`f6a205cee`](https://github.com/ejc3/firecracker/commit/f6a205cee),
-  [`a1ac002a9`](https://github.com/ejc3/firecracker/commit/a1ac002a9)) and, on x86, can map all
-  of them ([`811bbd7a6`](https://github.com/ejc3/firecracker/commit/811bbd7a6)).
+  ([`28f0c87f2`](https://github.com/ejc3/firecracker/commit/28f0c87f2),
+  [`42b8a2aa4`](https://github.com/ejc3/firecracker/commit/42b8a2aa4)) and, on x86, can map all
+  of them ([`08c79cd41`](https://github.com/ejc3/firecracker/commit/08c79cd41)).
 - **Start before the disk has arrived.** A VM can run while its disk file is still arriving over the
   network. A request waits only for the piece it needs
-  ([`d8b3d61f8`](https://github.com/ejc3/firecracker/commit/d8b3d61f8)).
+  ([`feb832c50`](https://github.com/ejc3/firecracker/commit/feb832c50)).
 - **Leave a new VM's memory alone.** On a host with two NUMA nodes, NUMA balancing slowed each
   restore by unmapping and moving pages. It can now be held off for a set number of seconds
-  ([`004145a2f`](https://github.com/ejc3/firecracker/commit/004145a2f)).
+  ([`f1e4b8c26`](https://github.com/ejc3/firecracker/commit/f1e4b8c26)).
 
 ### Taking a snapshot
 
 - **Skip empty memory.** Runs of zeros of 64 KiB or more are left as holes in the file
-  ([`d681ab722`](https://github.com/ejc3/firecracker/commit/d681ab722),
-  [`9a32ca9f6`](https://github.com/ejc3/firecracker/commit/9a32ca9f6)).
+  ([`73737b210`](https://github.com/ejc3/firecracker/commit/73737b210),
+  [`ef968f006`](https://github.com/ejc3/firecracker/commit/ef968f006)).
 - **Read untouched pages from the old snapshot,** with up to 8 threads, instead of faulting each one
-  into the paused VM ([`68ca6aa15`](https://github.com/ejc3/firecracker/commit/68ca6aa15)).
+  into the paused VM ([`aba298cf8`](https://github.com/ejc3/firecracker/commit/aba298cf8)).
 - **Save only the pages written since the restore,** without tracking every write
-  ([`2f84f3075`](https://github.com/ejc3/firecracker/commit/2f84f3075)), or save just the CPU and
+  ([`d05a6bfa4`](https://github.com/ejc3/firecracker/commit/d05a6bfa4)), or save just the CPU and
   device state and let fcvm read the memory itself
-  ([`b79c86e5b`](https://github.com/ejc3/firecracker/commit/b79c86e5b)).
+  ([`d84e2001f`](https://github.com/ejc3/firecracker/commit/d84e2001f)).
 
 ### Coming back exactly as it was
 
 Each of these was a difference between the VM that was saved and the VM that came back.
 
 - **The clock stops while a VM is paused** (Arm). It used to run on, so every timer that came due
-  during the pause fired at once ([`353b91f9c`](https://github.com/ejc3/firecracker/commit/353b91f9c)).
+  during the pause fired at once ([`8f426e301`](https://github.com/ejc3/firecracker/commit/8f426e301)).
 - **A wakeup in flight is not lost** (x86). KVM does not say that one is pending, so every CPU that
   was not asleep gets a spare one after a restore. A snapshot taken at the wrong moment used to freeze a CPU in every
-  VM restored from it ([`ca60854dd`](https://github.com/ejc3/firecracker/commit/ca60854dd)).
+  VM restored from it ([`7dbd99d0b`](https://github.com/ejc3/firecracker/commit/7dbd99d0b)).
 - **Interrupts keep their state** (Arm). Disabled ones came back enabled
-  ([`e44284280`](https://github.com/ejc3/firecracker/commit/e44284280)), and one that a device had
-  raised could vanish ([`61b3175b8`](https://github.com/ejc3/firecracker/commit/61b3175b8)).
+  ([`4fbc6b230`](https://github.com/ejc3/firecracker/commit/4fbc6b230)), and one that a device had
+  raised could vanish ([`55f87f1b4`](https://github.com/ejc3/firecracker/commit/55f87f1b4)).
 - **Freed and swapped memory is saved correctly.** A snapshot of changes could keep the older
   snapshot's bytes for pages the guest had given back
-  ([`8513d6461`](https://github.com/ejc3/firecracker/commit/8513d6461)) or the host had swapped out
-  ([`1f7eb4be1`](https://github.com/ejc3/firecracker/commit/1f7eb4be1)).
+  ([`e4b58d379`](https://github.com/ejc3/firecracker/commit/e4b58d379)) or the host had swapped out
+  ([`d199127da`](https://github.com/ejc3/firecracker/commit/d199127da)).
 - **Snapshots move between more machines** (x86): from a newer kernel to an older one
-  ([`24858b19c`](https://github.com/ejc3/firecracker/commit/24858b19c)), and from AMD Zen 5 to Zen 4
-  ([`8811d4cc2`](https://github.com/ejc3/firecracker/commit/8811d4cc2)).
+  ([`78e314e0b`](https://github.com/ejc3/firecracker/commit/78e314e0b)), and from AMD Zen 5 to Zen 4
+  ([`48cc5076d`](https://github.com/ejc3/firecracker/commit/48cc5076d)).
 - **Memory can be written before the pause.** A snapshot paused the VM while its memory was written.
   Firecracker can now copy it while the VM runs, and write only what changed since in the pause
-  ([`ff51fc62e`](https://github.com/ejc3/firecracker/commit/ff51fc62e)).
+  ([`dbccde3b3`](https://github.com/ejc3/firecracker/commit/dbccde3b3)).
 - **A restored VM gets free memory in 2 MiB pages.** Its first write to each 4 KiB page of memory it
   never used read the snapshot's file and copied the page. Firecracker now maps those parts as fresh
-  memory ([`ba300c045`](https://github.com/ejc3/firecracker/commit/ba300c045)). The snapshot's
+  memory ([`4817a31cd`](https://github.com/ejc3/firecracker/commit/4817a31cd)). The snapshot's
   maker names them once, because a search by each of 100 restores at a time took 183 ms
-  ([`a796542a5`](https://github.com/ejc3/firecracker/commit/a796542a5)).
+  ([`bd54833e1`](https://github.com/ejc3/firecracker/commit/bd54833e1)).
 - **A snapshot in another build's format is refused** before any of it is read
-  ([`17c582658`](https://github.com/ejc3/firecracker/commit/17c582658)).
+  ([`f397fb301`](https://github.com/ejc3/firecracker/commit/f397fb301)).
 
 ### Many VMs at once
 
 - **A start asks the kernel for its random bytes.** Upstream takes them from aws-lc, which first
   collects entropy from the CPU's timing in every new process. That was 40 ms of CPU time and 38 of
   the 69 ms until a small restored VM answered
-  ([`d7aab0d80`](https://github.com/ejc3/firecracker/commit/d7aab0d80)).
+  ([`b1c806f11`](https://github.com/ejc3/firecracker/commit/b1c806f11)).
 - **Exited VMs avoid a single-worker queue.** Since Linux 6.16, a process with threads gets its own futex
   table. If Firecracker exits soon after that table was replaced, the kernel tears the VM down on one
   worker thread, one VM at a time. At 200 starts a second on 96 CPUs, 13,242 exited VMs had not been
   torn down after 150 seconds. One `prctl`
   call at startup keeps Firecracker on the shared table, which avoids that path
-  ([`12ae9a5c3`](https://github.com/ejc3/firecracker/commit/12ae9a5c3)).
+  ([`6dbf78a2e`](https://github.com/ejc3/firecracker/commit/6dbf78a2e)).
 - **Network devices are reused.** Attaching one takes a lock shared by the whole host. A VM can now
   be handed a device that is already attached
-  ([`ecbc64e59`](https://github.com/ejc3/firecracker/commit/ecbc64e59)).
+  ([`a5244c00c`](https://github.com/ejc3/firecracker/commit/a5244c00c)).
 - **One system call filter for each process,** where every thread used to compile its own under a
   host-wide lock. This applies to non-musl and debug builds, where every thread has the
   same policy
-  ([`ebcdf671b`](https://github.com/ejc3/firecracker/commit/ebcdf671b)).
+  ([`ea4745365`](https://github.com/ejc3/firecracker/commit/ea4745365)).
 - **16,384 vsock connections for each VM,** up from 1,023. fcvm carries a guest's outbound traffic
-  over them ([`4593522e5`](https://github.com/ejc3/firecracker/commit/4593522e5),
-  [`fda73720d`](https://github.com/ejc3/firecracker/commit/fda73720d)).
+  over them ([`8df8bdac9`](https://github.com/ejc3/firecracker/commit/8df8bdac9),
+  [`c6f8ea47c`](https://github.com/ejc3/firecracker/commit/c6f8ea47c)).
 
 ### Disks
 
 - **Larger requests.** A 128 KiB read into scattered memory was 32 requests and is now one
-  ([`2b269a2fd`](https://github.com/ejc3/firecracker/commit/2b269a2fd),
-  [`a0604f5d0`](https://github.com/ejc3/firecracker/commit/a0604f5d0)).
-- **Read ahead once.** The guest already reads ahead, so the host no longer does it again on a local
-  disk ([`647c80395`](https://github.com/ejc3/firecracker/commit/647c80395)). On FUSE and NFS it still does ([`a9db85bed`](https://github.com/ejc3/firecracker/commit/a9db85bed)).
+  ([`1fb5dbb12`](https://github.com/ejc3/firecracker/commit/1fb5dbb12),
+  [`38ffc45c8`](https://github.com/ejc3/firecracker/commit/38ffc45c8)).
+- **Host read-ahead is left on.** We used to turn it off for drives on a local disk, and dropped
+  that patch. With 20 clones per cell from four snapshots and a cold cache, on a 96-core arm64 host
+  with local NVMe btrfs, the medians with the patch / without it were 1033/1041 ms (Python imports),
+  5064/5052 ms (many small files) and 1128/1150 ms (one large file).
 
 ### VMs inside VMs
 
 - **Arm:** a guest can run VMs of its own
-  ([`97729c0fe`](https://github.com/ejc3/firecracker/commit/97729c0fe)), and a snapshot keeps the
-  inner VM's interrupts ([`29a60ab29`](https://github.com/ejc3/firecracker/commit/29a60ab29)).
+  ([`5b06d6642`](https://github.com/ejc3/firecracker/commit/5b06d6642)), and a snapshot keeps the
+  inner VM's interrupts ([`a671f93d4`](https://github.com/ejc3/firecracker/commit/a671f93d4)).
 - **x86:** a snapshot keeps the state of the inner VMs. Without it, a restored guest could not run
-  one ([`428172347`](https://github.com/ejc3/firecracker/commit/428172347)).
+  one ([`62de20a55`](https://github.com/ejc3/firecracker/commit/62de20a55)).
 
 ### GPUs
 
