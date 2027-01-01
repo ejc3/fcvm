@@ -213,8 +213,8 @@ The search bounds two more things (`Cfg.maxId`, an exclusive bound on cookies, s
 sockets ever in a run and 2 in the `all-` runs; `Cfg.maxGens`, one or two restores). The proofs
 do not.
 
-**Proved** (Lean's kernel, no `sorry`, axioms `propext`, `Quot.sound` and, for the two socket
-invariants, `Classical.choice`), for every value of `Cfg` and every state reachable from
+**Proved** (Lean's kernel, no `sorry`, axioms `propext`, `Quot.sound` and
+`Classical.choice`), for every value of `Cfg` and every state reachable from
 `init C` under `Design.rules`, by runs of any length:
 
 - `design_sourceUndisturbed` (P1), `design_fixedGeneration` and `design_retiresOnly` (P2),

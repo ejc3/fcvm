@@ -2070,7 +2070,7 @@ kernel-patch-validate:
 # ---- Formal models (verify/): the vCPU wake-up path, the snapshot network boundary, arm64 resume ----
 # Lean 4, toolchain pinned in verify/lean-toolchain (slean). elan installs lake under ~/.elan/bin;
 # verify/install-lean.sh installs the toolchain, holding slean to its checksum. To check with the
-# official Lean instead: rm -rf verify/.lake && ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 make verify
+# official Lean instead: rm -rf verify/.lake && ELAN_TOOLCHAIN=leanprover/lean4:v4.37.1 make verify
 # SLEAN_CDN=0: slean builds every proof here and takes none ready-built from its CDN.
 export SLEAN_CDN := 0
 VERIFY_LAKE ?= $(shell command -v lake 2>/dev/null || echo $(HOME)/.elan/bin/lake)
