@@ -6008,51 +6008,22 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
         "the drift check and the searches run the executables `lake build` makes: {script:?}"
     );
 
-    // The pin is slean, a Lean 4 written anew in Rust, so what lands on main has to pass the
-    // official Lean: the "Which Lean" step is run here for each event that starts the workflow.
+    // Every run checks with the pin, slean: nothing chooses another toolchain over it.
+    let text = std::fs::read_to_string(".github/workflows/verify.yml").unwrap();
+    assert!(
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .all(|line| !line.contains("ELAN_TOOLCHAIN") && !line.contains("leanprover/lean4")),
+        "the workflow uses another Lean than verify/lean-toolchain's"
+    );
     for name in ["lean", "search"] {
         let job = workflow_job(&wf, name);
         let steps = job
             .get("steps")
             .and_then(Value::as_sequence)
             .unwrap_or_else(|| panic!("the `{name}` job has no steps"));
-        let which = steps
-            .iter()
-            .find(|s| s.get("id").and_then(Value::as_str) == Some("lean"))
-            .unwrap_or_else(|| panic!("the `{name}` job has no step with id `lean`"));
-        assert_eq!(
-            which
-                .get("env")
-                .and_then(|e| e.get("EVENT"))
-                .and_then(Value::as_str),
-            Some("${{ github.event_name }}"),
-            "the `{name}` job must choose its Lean by the event"
-        );
-        let script = which.get("run").and_then(Value::as_str).unwrap();
-        let pin = read_verify_file("lean-toolchain");
-        for (event, lean, elan_toolchain) in [
-            ("pull_request", pin.trim(), None),
-            (
-                "push",
-                "leanprover/lean4:v4.35.0",
-                Some("leanprover/lean4:v4.35.0"),
-            ),
-            (
-                "workflow_dispatch",
-                "leanprover/lean4:v4.35.0",
-                Some("leanprover/lean4:v4.35.0"),
-            ),
-        ] {
-            let (chosen, env) = run_which_lean(script, event);
-            assert_eq!(chosen, format!("lean={lean}\n"), "`{name}` job, `{event}`");
-            assert_eq!(
-                env,
-                elan_toolchain.map_or(String::new(), |t| format!("ELAN_TOOLCHAIN={t}\n")),
-                "`{name}` job, `{event}`: elan runs ELAN_TOOLCHAIN over the pin"
-            );
-        }
 
-        // verify/install-lean.sh installs that choice, whether or not a cache was restored,
+        // verify/install-lean.sh installs the pin, whether or not a cache was restored,
         // and nothing else installs a toolchain: elan would fetch slean unchecked.
         let install = steps
             .iter()
@@ -6074,8 +6045,7 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
             "the `{name}` job installs a toolchain without verify/install-lean.sh"
         );
 
-        // Every cache is keyed on the chosen Lean, so the official Lean never restores what
-        // slean built.
+        // Every cache is keyed on the pin, so no toolchain restores what another built.
         for step in steps {
             let Some(with) = step.get("with") else {
                 continue;
@@ -6086,7 +6056,7 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
                 };
                 for key in keys.lines() {
                     assert!(
-                        key.contains("${{ steps.lean.outputs.lean }}")
+                        key.contains("hashFiles('verify/lean-toolchain'")
                             || key.contains("cache-primary-key"),
                         "`{name}` job: cache key not separated by toolchain: {key:?}"
                     );
@@ -6310,33 +6280,6 @@ fn read_verify_file(name: &str) -> String {
         .join("verify")
         .join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-}
-
-/// Runs the workflow's "Which Lean" script as GitHub would for `event`, and returns what it
-/// wrote to `GITHUB_OUTPUT` and to `GITHUB_ENV`.
-fn run_which_lean(script: &str, event: &str) -> (String, String) {
-    let dir = std::env::temp_dir().join(format!("fcvm-which-lean-{}-{event}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let (output, env) = (dir.join("output"), dir.join("env"));
-    std::fs::write(&output, "").unwrap();
-    std::fs::write(&env, "").unwrap();
-    let status = std::process::Command::new("bash")
-        .args(["-c", script])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("EVENT", event)
-        .env("GITHUB_OUTPUT", &output)
-        .env("GITHUB_ENV", &env)
-        .env_remove("ELAN_TOOLCHAIN")
-        .status()
-        .unwrap();
-    assert!(status.success(), "the `Which Lean` script fails on {event}");
-    let written = (
-        std::fs::read_to_string(&output).unwrap(),
-        std::fs::read_to_string(&env).unwrap(),
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-    written
 }
 
 /// The cargo tools the `cargo install` lines of `text` install, each with the versions it
