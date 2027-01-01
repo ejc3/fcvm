@@ -3789,14 +3789,15 @@ class StoreScriptTests(unittest.TestCase):
         rc, out = self.run_store()
         self.assertEqual(rc, 0, out)
         self.assertIn("s3.r.amazonaws.com does not resolve", out)
+        self.assertEqual(self.log("fetch"), ["fetch p/dirs.tar.zst"])  # tried all the same
         self.assertIn(" from ami ", out)
         self.assertTrue(self.whole())
 
     def test_the_store_starts_with_networkd_and_not_once_the_host_is_online(self):
         # wait-online also waits for the uplink's IPv6 duplicate address detection, 1 to 2 s that
         # the fetch over IPv4 does not need.
-        unit = (HERE / "host/fcvm-fleet-store.service").read_text()
-        after, wants = (re.search(rf"(?m)^{key}=(.*)$", unit)[1].split() for key in ("After", "Wants"))
+        unit = unit_settings(HERE / "host/fcvm-fleet-store.service")
+        after, wants = (" ".join(unit[key]).split() for key in ("After", "Wants"))
         self.assertIn("systemd-networkd.service", after)
         self.assertIn("systemd-networkd.service", wants)
         # the resolver, which s3_resolves asks, and the guard, before any traffic

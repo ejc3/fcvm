@@ -166,7 +166,7 @@ from_ami() { cat "$ARCHIVE/$1.tar.zst"; }
 # A query lost while the link comes up is asked again after 1 s, not the resolver's 5.
 s3_resolves() {
   local end=$((SECONDS + ${STORE_NETWORK_SECS:-120}))
-  until RES_OPTIONS="timeout:1 attempts:1" getent ahostsv4 "s3.$STORE_S3_REGION.amazonaws.com" > /dev/null; do
+  until RES_OPTIONS="timeout:1 attempts:1" timeout 5 getent ahostsv4 "s3.$STORE_S3_REGION.amazonaws.com" > /dev/null; do
     [ "$SECONDS" -lt "$end" ] || { echo "s3.$STORE_S3_REGION.amazonaws.com does not resolve"; return 0; }
     sleep 0.05
   done
