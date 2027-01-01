@@ -307,7 +307,9 @@ Built by `renders/build.sh` phases prep, build and bake. At boot:
   image's export, the module's snapshot (`renders-golden`, made at build by the module under the
   agent check) and Kitesurf (`/mnt/fcvm-btrfs/kitesurf`: its checkout at `RENDERS_KITESURF_REV`
   with its npm graph, the pinned node, and Bazel's output root, which holds the production
-  bundle that `dist-default` links to).
+  bundle that `dist-default` links to). Of the guest root disks and container image exports it
+  carries only this build's: the build phase empties `image-cache`, and bake removes the root
+  disks that this build's `make setup-default` did not name (`prune_root_disks`).
 - `fcvm-fleet-renders-address.service` writes the frame socket's addresses for the agent;
   `fcvm-fleet-renders-nic.service` puts the NIC's interrupts on the harness's CPUs, and a timer
   re-checks them once a minute (`fcvm-fleet-renders-nic-check.timer`).
