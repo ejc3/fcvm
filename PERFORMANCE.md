@@ -357,6 +357,101 @@ times above, and normally takes a subvolume snapshot of a larger one.
 
 ---
 
+## Many Working Clones on One Host
+
+For 60 to 100 clones of one snapshot that all do CPU work at once, put the data directory on a
+local disk. On the ARM host below, 80 clones took 121 s with 49 cores busy while the host wrote out
+data to a network disk, and 69.0 s with 85 cores busy when the same store lay on local NVMe. The
+network disk also gave 69.0 s when the host had finished writing before the batch started. The AMD
+host's 177.5 s at 80 also came straight after 40 uncached builds, but nothing read there shows the
+cause.
+
+These are the readings reported in [issue #3292](https://github.com/ejc3/fcvm/issues/3292), not
+part of the campaigns above. fcvm `6a0aff46f`, VMs of 2 vCPUs and 8 GiB, one Node build (about 1.2
+cores) started in every clone together, rootless networking on the TUN stack
+(`--rootless-stack tun --host-loopback-ports ''`), `snapshot run --snapshot`. Each clone started its
+build as soon as `fcvm exec` reached it. The issue does not say how the build times of a batch were
+combined.
+
+On a 96-core AMD bare-metal host with 192 GB, the store a btrfs file on a network disk:
+
+| Clones | Ready, median / slowest | Build | Memory per clone after it (PSS) |
+|--:|--:|--:|--:|
+| 1 | 38 to 52 ms | 31.6 s | 870 MB |
+| 10 | 68 / 183 ms | 31.8 s | 485 MB |
+| 20 | 108 / 221 ms | 33.4 s | 478 MB |
+| 40 | 226 / 314 ms | 39.7 s | 468 MB |
+| 80 | 307 / 437 ms | 177.5 s | 451 MB |
+
+The AMD host's kernel was not reported. PSS splits each shared page between the processes that map it.
+
+On a 96-core ARM host with 384 GB and the cloud image's stock kernel (`7.0.0-1018-aws`), the store a
+btrfs file on a loop device, first on a network disk that writes 125 MB/s and then the same file
+copied to local NVMe. To match the first host, `vm.dirty_bytes` was set to 38 GB and
+`vm.dirty_background_bytes` to 19 GB. That is a condition of the measurement, not a recommended
+setting. The times are the build's, and "cores busy" is of 96.
+
+| Clones | Build, store on the network disk | Build, store on local NVMe |
+|--:|--:|--:|
+| 1 | 44.5 s | 44.9 s |
+| 20 | 51.6 s | 51.5 s |
+| 40 | 54.9 s | 54.8 s |
+| 60, after 40 uncached builds | | 59.3 s |
+| 80, after a pause | 69.0 s, 85 cores busy | |
+| 80, after 40 uncached builds (NVMe: then the 60 above) | 121 s, 49 cores busy | 69.0 s, 85 cores busy |
+| 96 | | 79.2 s, 95 cores busy |
+
+The uncached builds left many GB of dirty pages, and the next 80 clones waited for the disk to take
+them: `iostat` showed the network disk at 125 MB/s and 100 % busy, with `btrfs-transaction`, the loop
+thread and the flush thread blocked. The same build in plain `podman` containers on that host, 2
+cores each and no VM, took 42.4 s alone, 49.6 s with 20, 56.1 s with 40 (32 % more than alone) and
+85.5 s with 80. The VMs went from 44.5 s to 54.9 s at 40 (23 %), so that slowdown also happens
+without virtualization. The containers were not run on the AMD host.
+
+### Set-up
+
+- **Store.** btrfs on local NVMe, mounted where `paths.data_dir` points. Each clone's disk is a
+  reflink or a subvolume snapshot ([btrfs CoW Disk Snapshots](#btrfs-cow-disk-snapshots)), so what
+  costs is the blocks the clones write afterwards. fcvm leaves Firecracker's drive cache at its
+  default (`Unsafe`): guest writes, flushes included, stay in the host's page cache until the host
+  writes them back, and a host crash loses them. If the store has to be on a network disk, let the
+  host finish writing before starting a batch. Local NVMe on a cloud host is often erased by a stop,
+  so keep another copy of a snapshot you cannot rebuild.
+- **Memory.** `fcvm snapshot run --snapshot TAG`, which maps the snapshot's memory file and shares
+  its clean pages ([Memory Shared Between Clones](#memory-shared-between-clones)). A snapshot made
+  under `--host-loopback-ports` also needs `--rootless-stack tun` here. A snapshot of a `--hugepages`
+  VM cannot be restored by mapping the file: it pages in through a memory server in each clone's
+  process, and each clone gets its own copy of the pages it touches. Huge pages were not measured for
+  this workload.
+- **Snapshot after one run of the job.** On the ARM host a snapshot taken after the build had run once
+  gave 407 MB per clone after the job in place of 502 MB, and clones ready in 173 ms in place of about
+  300 ms with 40. The build took the same time.
+- **Network.** These runs used the TUN stack. `fcvm netpool serve --slots 100 --rootless-stack tun`
+  builds namespaces ahead of time and cleans them after use
+  ([DESIGN.md](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). It was not run here.
+- **`--no-dirty-tracking`** on `snapshot run` took about 2 % off the ARM build times: 43.5 s alone,
+  53.8 s with 40 and 67.6 s with 80, against 44.5, 54.9 and 69.0 s. Such a clone can still be
+  snapshotted, but not with `snapshot create --copy-ahead`.
+
+### Finding the limit in one run
+
+The clones share the host's page cache, the store's filesystem and its block device. With the
+default restore there is no memory server, and podman and its store run inside each guest. While the
+batch runs, read:
+
+```bash
+grep -H '^' /proc/pressure/{cpu,io,memory}
+grep -E '^(Dirty|Writeback):' /proc/meminfo
+ps -eLo state,tid,comm | awk '$1 == "D"'  # threads blocked in the kernel
+iostat -x -m -y 3 3                       # %util and wMB/s of the store's disk (sysstat)
+```
+
+High `io` pressure with idle cores points at storage. The device figures and the blocked threads say
+which disk. On the ARM host the `io` `full avg60` line read 12.08 % on the network disk and 0.09 % on
+NVMe.
+
+---
+
 ## Configuration Reference
 
 | Variable | Default | Purpose |
@@ -437,6 +532,7 @@ grep "TRACE" trace.log
 | Debug latency | Enable FUSE tracing |
 | Many clones | File backend (`snapshot run --snapshot`) or `--uffd-mode minor` |
 | Fast disk copies | Keep the data directory on btrfs |
+| Many clones doing work at once | Keep the data directory on local NVMe ([numbers](#many-working-clones-on-one-host)) |
 
 ---
 
