@@ -425,6 +425,7 @@ pub const RTM_DELROUTE: u16 = 25;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
+const RTA_PRIORITY: u16 = 6;
 /// `rtm_type` of an ordinary route.
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
@@ -781,6 +782,51 @@ impl Rtnl {
         payload[0] = family;
         attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip route add|del DESTINATION/PREFIX dev INDEX metric METRIC table TABLE`, or without an
+    /// index a `blackhole` route, whose packets end without an error.
+    pub fn change_table_route(
+        &mut self,
+        add: bool,
+        (destination, prefix): (std::net::Ipv4Addr, u8),
+        index: Option<u32>,
+        metric: u32,
+        table: u8,
+    ) -> io::Result<()> {
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        const RT_SCOPE_LINK: u8 = 253;
+        const RTN_BLACKHOLE: u8 = 6;
+        let (scope, route) = match index {
+            Some(_) => (RT_SCOPE_LINK, RTN_UNICAST),
+            None => (RT_SCOPE_UNIVERSE, RTN_BLACKHOLE),
+        };
+        let mut payload = rtmsg(prefix, table, RTPROT_BOOT, scope, route, 0);
+        attr(&mut payload, RTA_DST, &destination.octets());
+        attr(&mut payload, RTA_PRIORITY, &metric.to_ne_bytes());
+        if let Some(index) = index {
+            attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        }
+        match add {
+            true => self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload),
+            false => self.change(RTM_DELROUTE, 0, &payload),
+        }
+    }
+
+    /// `ip rule add not iif NAME lookup TABLE priority PRIORITY`, IPv4: every packet but those
+    /// that come in on NAME is looked up in TABLE. NAME need not exist.
+    pub fn add_not_from_rule(&mut self, name: &str, table: u8, priority: u32) -> io::Result<()> {
+        const RTM_NEWRULE: u16 = 32;
+        const FRA_IIFNAME: u16 = 3;
+        const FRA_PRIORITY: u16 = 6;
+        const FR_ACT_TO_TBL: u8 = 1;
+        const FIB_RULE_INVERT: u32 = 2;
+        let mut payload = rtmsg(0, table, 0, 0, FR_ACT_TO_TBL, FIB_RULE_INVERT);
+        let name = std::ffi::CString::new(name)?;
+        attr(&mut payload, FRA_IIFNAME, name.as_bytes_with_nul());
+        attr(&mut payload, FRA_PRIORITY, &priority.to_ne_bytes());
+        self.change(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
     /// `ip -6 route replace ADDRESS/128 dev INDEX` in the main table.

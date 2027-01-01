@@ -951,6 +951,26 @@ pub struct PastaNetwork {
     udp_sockets: Vec<std::net::UdpSocket>,
     publish_relays: Vec<super::tcp_proxy::Relay>,
     publish_limit_per_source: Option<usize>,
+    // `--proxy`: the TUN's other end is a proxy on another host (`crate::proxy`).
+    proxy: Option<Proxied>,
+}
+
+/// A VM with an address of its own at its proxies.
+struct Proxied {
+    proxies: crate::proxy::client::Proxies,
+    wants: Wants,
+    session: Option<crate::proxy::client::Session>,
+    /// The guest's packets, until the proxies have agreed to carry them.
+    tun: Option<std::os::fd::OwnedFd>,
+}
+
+/// What a VM asks of its proxies.
+#[derive(Clone)]
+enum Wants {
+    /// An address, with its published ports.
+    New(Vec<PortMapping>),
+    /// To go on with the connections its snapshot was saved with (`snapshot create --move`).
+    Moved(crate::proxy::Place),
 }
 
 impl PastaNetwork {
@@ -1082,7 +1102,50 @@ impl PastaNetwork {
             udp_sockets: Vec::new(),
             publish_relays: Vec::new(),
             publish_limit_per_source: None,
+            proxy: None,
         }
+    }
+
+    /// Have `proxies` carry this VM's packets (`--proxy`). `place` is the snapshot's, when it was
+    /// made to go on with its connections (`snapshot create --move`): its published ports are
+    /// known to the proxies then. The VM runs on the TUN stack.
+    pub fn with_proxies(
+        mut self,
+        proxies: crate::proxy::client::Proxies,
+        place: Option<&crate::proxy::Place>,
+    ) -> Self {
+        // They are on the VM's own address, and this host does not listen.
+        let ports = std::mem::take(&mut self.port_mappings);
+        self.proxy = Some(Proxied {
+            proxies,
+            wants: place.map_or(Wants::New(ports), |place| Wants::Moved(place.clone())),
+            session: None,
+            tun: None,
+        });
+        self.with_tun_stack()
+    }
+
+    /// Have the proxies carry the guest's packets, once they have agreed to.
+    fn start_proxied(&mut self) -> Result<()> {
+        let proxied = self.proxy.as_mut().context("the VM has no proxy")?;
+        let session = proxied
+            .session
+            .as_mut()
+            .context("the network is not set up")?;
+        if session.terms().is_none() {
+            return Ok(());
+        }
+        let Some(tun) = proxied.tun.take() else {
+            return Ok(());
+        };
+        let io =
+            super::tun_forward::TunIo::new(tun).context("registering the TUN with the runtime")?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let address = session.place().address;
+        self.forwarder = Some(tokio::spawn(session.carry(io, cancel.clone())?));
+        self.forwarder_cancel = Some(cancel);
+        info!(vm_id = %self.vm_id, %address, "the VM's packets go through its proxies");
+        Ok(())
     }
 
     /// Run with no pasta (`--rootless-stack tun`). The namespace's way out is a TUN device
@@ -1301,7 +1364,7 @@ impl PastaNetwork {
                     .port_mappings
                     .iter()
                     .all(|mapping| mapping.proto == Protocol::Tcp));
-        self.pooling && self.restore_mode && !self.isolated && ports
+        self.pooling && self.restore_mode && !self.isolated && ports && self.proxy.is_none()
     }
 
     /// A namespace with no way out, for a raw VM (`fcvm vm run`): the holder's user and
@@ -1327,6 +1390,14 @@ impl PastaNetwork {
     /// for an isolated namespace all follow this one decision.
     fn links_mtu(&self) -> Option<u32> {
         (!self.isolated).then_some(GUEST_MTU)
+    }
+
+    /// The MTU the guest's eth0 boots with. What a guest with a proxy sends leaves the proxy's
+    /// machine as it is.
+    fn guest_mtu(&self) -> Option<u32> {
+        let session = self.proxy.as_ref().and_then(|it| it.session.as_ref());
+        let terms = session.and_then(crate::proxy::client::Session::terms);
+        terms.map(|terms| terms.mtu).or_else(|| self.links_mtu())
     }
 
     /// Set a unique loopback IP for port forwarding (127.x.y.z)
@@ -1399,6 +1470,7 @@ impl PastaNetwork {
                     .and_then(|address| address.parse().ok())
                     .expect("NAMESPACE_MAC has an EUI-64 link-local address"),
                 gateway_v6: GUEST_GATEWAY_V6,
+                tcp_as_packets: self.proxy.is_some(),
             }),
         }
     }
@@ -2216,6 +2288,14 @@ impl PastaNetwork {
             .transpose()
             .context("duplicating the lease's descriptor for the forwarder")?;
         let cancel = tokio_util::sync::CancellationToken::new();
+        if let Some(proxied) = &mut self.proxy {
+            // The guest's IPv6, if it is apart, goes nowhere.
+            proxied.tun = Some(tun);
+            // None of the guest's TCP is redirected: it is carried as packets.
+            self.tcp_direct
+                .store(true, std::sync::atomic::Ordering::Release);
+            return self.start_proxied();
+        }
         self.forwarder = Some(spawn_forwarder(
             tun,
             packet6,
@@ -2258,6 +2338,7 @@ impl PastaNetwork {
         let reach = super::HostReach {
             loopback_ports: self.host_loopback_ports.clone(),
             metadata: self.host_metadata,
+            ..Default::default()
         };
         self.tcp_relays = super::tcp_forward::start(listeners, reach, lease)?;
         Ok(())
@@ -2584,6 +2665,16 @@ impl NetworkManager for PastaNetwork {
 
         let guest_mac = generate_mac();
 
+        let mut place = None;
+        if let Some(proxied) = &mut self.proxy {
+            let session = match &proxied.wants {
+                Wants::New(ports) => proxied.proxies.open(ports.clone()).await?,
+                Wants::Moved(place) => proxied.proxies.reach(place).await?,
+            };
+            place = Some(session.place().clone());
+            proxied.session = Some(session);
+        }
+
         // The guest always gets IPv6 to its gateway, which pasta maps to the host's ::1.
         // Beyond the gateway only when the host itself gets there (`ipv6_reaches_out`);
         // the guest of a host that does not gets no default route.
@@ -2593,19 +2684,23 @@ impl NetworkManager for PastaNetwork {
         );
         let found = self.host_ipv6();
         // Off the runtime's thread: it can wait for a name server's answer.
-        let guest_ipv6_local_only = !tokio::task::spawn_blocking(move || {
-            let servers = super::host_name_servers();
-            Self::ipv6_reaches_out(found.as_deref(), &servers)
-        })
-        .await
-        .context("asking whether the host reaches IPv6 addresses")?;
+        let guest_ipv6_local_only = match place {
+            // Its own address is an IPv4 one.
+            Some(_) => true,
+            None => !tokio::task::spawn_blocking(move || {
+                let servers = super::host_name_servers();
+                Self::ipv6_reaches_out(found.as_deref(), &servers)
+            })
+            .await
+            .context("asking whether the host reaches IPv6 addresses")?,
+        };
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
-        let http_proxy =
-            Self::detect_http_proxy(["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]);
-        let https_proxy =
-            Self::detect_http_proxy(["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]);
+        // This host's proxies are for this host's network, which a proxied VM is not on.
+        let detect = |names| place.is_none().then(|| Self::detect_http_proxy(names))?;
+        let http_proxy = detect(["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]);
+        let https_proxy = detect(["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]);
         if let Some(ref proxy) = http_proxy {
             info!(proxy = %proxy, "detected HTTP proxy for IPv6-only network");
         }
@@ -2635,10 +2730,21 @@ impl NetworkManager for PastaNetwork {
             http_proxy,
             https_proxy,
             namespace_name: None,
-            guest_mtu: self.links_mtu(),
+            guest_mtu: self.guest_mtu(),
             gateway_through_egress_proxy: Some(self.tun),
             guest_tcp_direct: self.tcp_direct.clone(),
+            proxy: place,
         })
+    }
+
+    async fn before_resume(&mut self) -> Result<()> {
+        let Some(session) = self.proxy.as_mut().and_then(|it| it.session.as_mut()) else {
+            return Ok(());
+        };
+        if session.terms().is_none() {
+            session.claim().await?;
+        }
+        self.start_proxied()
     }
 
     async fn post_start(&mut self, holder_pid: u32) -> Result<()> {
@@ -2765,6 +2871,25 @@ impl NetworkManager for PastaNetwork {
             super::netns_agent::forget(lease.grant.holder_pid);
             info!(vm_id = %self.vm_id, slot = lease.grant.slot, "returned the pooled namespace");
             drop(lease);
+            return stopped;
+        }
+        if let Some(session) = self.proxy.take().and_then(|proxied| proxied.session) {
+            let stopped = self.stop_forwarder().await;
+            // Without terms the VM is not this host's, and stays where it is saved.
+            if session.terms().is_some() {
+                use crate::proxy::{last_word, word_file, Word};
+                match last_word(&word_file(&self.vm_id), Word::Over) {
+                    Ok(Word::Moves) => {}
+                    Ok(Word::Over) => session.end().await,
+                    // It has no directory yet, so no snapshot of it can be on its way.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        session.end().await
+                    }
+                    Err(error) => {
+                        warn!(vm_id = %self.vm_id, %error, "cannot say whether the VM moves");
+                    }
+                }
+            }
             return stopped;
         }
         if self.tun {
@@ -4940,6 +5065,7 @@ mod tests {
                 bridge_v6: "fd00::1".parse().unwrap(),
                 bridge_link_local: "fe80::fc:ff:fe00:201".parse().unwrap(),
                 gateway_v6: "fd00::2".parse().unwrap(),
+                tcp_as_packets: false,
             })
         );
     }

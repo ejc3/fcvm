@@ -6,6 +6,7 @@ pub mod gpu;
 pub mod ls;
 pub mod paths;
 pub mod podman;
+pub mod proxy;
 pub mod serve;
 pub mod setup;
 pub mod snapshot;
@@ -31,6 +32,7 @@ pub use podman::cmd_podman;
 pub use podman::{
     cleanup_vm_context, prepare_vm, run_vm_loop, start_vm, LogLine, VmContext, VmHandle,
 };
+pub use proxy::cmd_proxy;
 pub use serve::cmd_serve;
 pub use setup::cmd_setup;
 pub use snapshot::cmd_snapshot;

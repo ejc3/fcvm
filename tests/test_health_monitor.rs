@@ -145,6 +145,7 @@ async fn test_health_monitor_behaviors() {
             guest_mtu: None,
             gateway_through_egress_proxy: None,
             guest_tcp_direct: Default::default(),
+            proxy: None,
         },
         "http://localhost/health",
     );

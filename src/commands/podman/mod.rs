@@ -1303,6 +1303,8 @@ fn snapshot_restore_args(
         fetch_connections: 64,
         name: Some(args.name.clone()),
         rootless_stack: args.rootless_stack,
+        proxy: args.proxy.clone(),
+        proxy_tls: args.proxy_tls.clone(),
         // This run's own: the pre-start key does not hold it, so the snapshot's recorded
         // limit may be another run's.
         host_loopback_ports: args.host_loopback_ports.clone(),
@@ -1993,9 +1995,15 @@ async fn prepare_vm_for_lifecycle(
              (supported modes: rootless, routed)"
         );
     }
+    if !args.proxy.is_empty() {
+        crate::commands::proxy::apply_to_run(&mut args)?;
+    }
     validate_host_loopback_ports(&args)?;
 
     let port_mappings = publish_mappings(&args)?;
+    if !args.proxy.is_empty() {
+        crate::commands::proxy::require_publishable(&port_mappings)?;
+    }
     resolve_image_archive(&mut args, &paths::image_cache_dir()).await?;
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
@@ -2831,9 +2839,11 @@ async fn prepare_vm_for_lifecycle(
                         .with_publish_limit_per_source(
                             args.publish_limit_per_source.map(|n| n as usize),
                         );
-                Box::new(match args.rootless_stack {
-                    crate::cli::RootlessStack::Pasta => net,
-                    crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+                let proxies = crate::commands::proxy::proxies(&args.proxy, &args.proxy_tls)?;
+                Box::new(match (proxies, args.rootless_stack) {
+                    (Some(proxies), _) => net.with_proxies(proxies, None),
+                    (None, crate::cli::RootlessStack::Pasta) => net,
+                    (None, crate::cli::RootlessStack::Tun) => net.with_tun_stack(),
                 })
             }
         };
@@ -3112,6 +3122,7 @@ async fn prepare_vm_for_lifecycle(
         let reach = crate::network::HostReach {
             loopback_ports: args.host_loopback_ports.clone(),
             metadata: args.allow_host_metadata,
+            elsewhere: !args.proxy.is_empty(),
         };
         Some(crate::companion::spawn_task("egress proxy", async move {
             crate::network::egress_proxy::run_egress_proxy(&socket_path, reach).await
@@ -5351,6 +5362,8 @@ mod tests {
             drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            proxy: Vec::new(),
+            proxy_tls: None,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
             health_check: None,
             startup_snapshot: false,

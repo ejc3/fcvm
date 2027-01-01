@@ -244,6 +244,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
             }
             cli::NetpoolCommands::Stats => fcvm::netpool::client::print_stats().await,
         },
+        Commands::Proxy(args) => commands::cmd_proxy(args).await,
     };
 
     if let Some(scope) = scope {

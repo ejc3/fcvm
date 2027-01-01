@@ -5954,6 +5954,7 @@ pub async fn restore_from_snapshot(
             None
         };
 
+        network.before_resume().await?;
         // Timing instrumentation: measure VM resume operation
         let resume_start = std::time::Instant::now();
         client
@@ -6584,6 +6585,7 @@ pub async fn restore_from_snapshot_ch(
             vm_state.config.balloon_mib = Some(target_mib);
         }
 
+        network.before_resume().await?;
         backend
             .resume()
             .await
@@ -6979,9 +6981,12 @@ pub fn build_snapshot_config(
             // The proxies are not recorded: each restore gives the guest its own run's
             // (`RestoreIdentity::proxy`), and a snapshot is a cache entry other callers
             // restore, which must not hold one caller's proxy URL.
+            // Its place at a proxy is recorded by the one create that leaves it to a restore
+            // (`snapshot create --move`).
             network_config: crate::network::NetworkConfig {
                 http_proxy: None,
                 https_proxy: None,
+                proxy: None,
                 ..vm_state.config.network.clone()
             },
             volumes,
@@ -7995,6 +8000,9 @@ pub enum SourceGuest {
     /// The prepare also has udevd retire its idle workers, which udevd does itself 3 s
     /// after the last device event. Snapshotted before that, their exits run in every clone.
     JustStarted,
+    /// A VM that `snapshot create --move` stops: its connections stay in its memory for the
+    /// guest that is restored from it, and their other ends at its proxy.
+    Moving,
 }
 
 impl SourceGuest {
@@ -8003,6 +8011,7 @@ impl SourceGuest {
         match self {
             SourceGuest::InUse => &[],
             SourceGuest::JustStarted => &["--retire-udev-workers"],
+            SourceGuest::Moving => &["--keep-connections"],
         }
     }
 }
@@ -8548,6 +8557,11 @@ async fn run_snapshot_network_command(
             info!(vm_id, step = flag, "{line}");
         }
     }
+    // An fc-agent from before moves ignores the option and closes the connections.
+    anyhow::ensure!(
+        source != SourceGuest::Moving || output.stderr.contains("connections=kept"),
+        "the VM's fc-agent is too old to keep its connections; restart the VM to move it"
+    );
     Ok(())
 }
 
@@ -9852,6 +9866,7 @@ pub async fn create_snapshot_core(
     vm_lock: &std::fs::File,
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
     source: SourceGuest,
+    departure: Option<crate::proxy::Departure>,
 ) -> Result<Option<PublishedMemoryFile>> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -10853,6 +10868,12 @@ pub async fn create_snapshot_core(
     }
     let memory_ms = write_started.elapsed().as_secs_f64() * 1000.0;
     let publish_started = std::time::Instant::now();
+    if let Some(departure) = departure {
+        if let Err(error) = departure.leave().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     publish_snapshot_dir(
         &temp_snapshot_dir,
         snapshot_dir,

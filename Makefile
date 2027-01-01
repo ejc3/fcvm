@@ -327,7 +327,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
 	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu gpu-host setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
-	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench test-playwright \
+	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore proxy-lab test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench test-playwright \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
 	bench-chromium-request-build bench-webkit-request-build bench-webkit-request-golden bench-webkit-request-verify bench-webkit-request-run test-chromium bench-chromium-request-golden bench-chromium-request-verify \
@@ -419,6 +419,7 @@ help:
 	@echo "  bench-sni-front    GPU host IPv4 front: first-frame latency direct vs through it"
 	@echo "  bench-computesdk   ComputeSDK Burst TTI against fcvm serve (CONCURRENCY=, ITERATIONS=, BURSTS=)"
 	@echo "  bench-gpu-restore  Cache-hit GPU VM restore latency, N runs (needs vfio-pci bound GPUs)"
+	@echo "  proxy-lab          VMs moving between hosts through two proxies with BGP (needs bird2, sudo)"
 	@echo "  bench-chromium     Chromium shared-nothing clone bench (egress x memory matrix)"
 	@echo "  bench-chromium-request-build   Build the request-bench container image"
 	@echo "  bench-webkit-request-build     Build the WebKit request-bench container image"
@@ -1280,6 +1281,11 @@ test-serve-sdk: build
 # Knobs: CONCURRENCY, ITERATIONS, BURSTS, WORK, OUT (see bench/computesdk/run.sh).
 bench-computesdk: setup-default
 	@bash bench/computesdk/run.sh
+
+# Real VMs moving between two hosts through two proxies, with BGP, on one machine. Needs bird2.
+# Knobs: SCENARIOS (default all: moves proxies faults routing loss many speed), BIRD.
+proxy-lab: setup-default
+	@bash bench/proxy-lab/run.sh $(SCENARIOS)
 
 # Cache-hit GPU VM restore latency: N `fcvm podman run --gpu` runs, rotating over the host's
 # vfio-pci bound NVIDIA GPUs. Knobs: N (default 104), IMAGE, OUT.

@@ -38,6 +38,8 @@ fn test_run_args(name: &str) -> RunArgs {
         drive_queues: None,
         network: NetworkMode::Rootless,
         rootless_stack: fcvm::cli::RootlessStack::Pasta,
+        proxy: Vec::new(),
+        proxy_tls: None,
         hypervisor: fcvm::cli::args::Hypervisor::Firecracker,
         health_check: None,
         startup_snapshot: false,

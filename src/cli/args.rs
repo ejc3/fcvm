@@ -52,6 +52,104 @@ pub enum Commands {
     Vm(VmArgs),
     /// A pool of rootless network namespaces that restored clones run in, one after another
     Netpool(NetpoolArgs),
+    /// Hold VMs' connections while the VMs move between hosts
+    Proxy(ProxyArgs),
+}
+
+// ============================================================================
+// Proxy Command (connections that outlast a VM's host)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct ProxyArgs {
+    #[command(subcommand)]
+    pub cmd: ProxyCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProxyCommands {
+    /// Serve the hosts of VMs started with --proxy until SIGTERM or SIGINT. It can be stopped and
+    /// started again, or another version in its place: the VMs' connections wait. Needs
+    /// CAP_NET_ADMIN and net.ipv4.ip_forward=1.
+    Serve(ProxyServeArgs),
+    /// Make the certificates: an authority in DIR, and in DIR/proxy and DIR/HOST what the proxy
+    /// and each host need. Run again with the same DIR, it adds hosts.
+    Certs(ProxyCertsArgs),
+    /// Free the addresses of VMs that have ended, or that will not come back.
+    Forget(ProxyForgetArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ProxyServeArgs {
+    /// Where hosts connect
+    #[arg(long, value_name = "ADDRESS:PORT", default_value = "0.0.0.0:7443")]
+    pub listen: std::net::SocketAddr,
+
+    /// The directory with the proxy's certificate, its key and the authority whose hosts it
+    /// serves (cert.pem, key.pem, ca.pem), as `fcvm proxy certs` makes one.
+    #[arg(long, value_name = "DIR", env = "FCVM_PROXY_TLS")]
+    pub proxy_tls: std::path::PathBuf,
+
+    /// The directory of the VMs' documents, one file each, which say who may run a VM. All the
+    /// proxies of a VM share it.
+    #[arg(long, value_name = "DIR")]
+    pub store: std::path::PathBuf,
+
+    /// The addresses of the VMs. Route them to this machine, or use --nat.
+    #[arg(long, value_name = "ADDRESS/BITS", default_value = "100.64.0.0/16")]
+    pub network: crate::proxy::Network,
+
+    /// Have the VMs reach others from this machine's address, and their --publish ports be on
+    /// it: on 127.0.0.1, or on the address given with the port. For a proxy that is alone.
+    #[arg(long)]
+    pub nat: bool,
+
+    /// The longest packet that the VMs send and get: no longer than the network takes
+    #[arg(long, value_name = "BYTES", default_value_t = 1500, value_parser = clap::value_parser!(u32).range(1280..=65535))]
+    pub mtu: u32,
+
+    /// The name server for the VMs. Without it the first IPv4 one of /etc/resolv.conf that is not
+    /// on this machine's loopback.
+    #[arg(long, value_name = "ADDRESS")]
+    pub resolver: Option<std::net::Ipv4Addr>,
+
+    /// The TUN device to make, which also names the packet filter table
+    #[arg(long, value_name = "NAME", default_value = "fcvm-proxy")]
+    pub device: String,
+
+    /// The routing table for the VMs' addresses. A route's metric says how good this proxy's way
+    /// to the VM is, the lower the better.
+    #[arg(long, value_name = "NUMBER", default_value_t = 118, value_parser = clap::value_parser!(u8).range(1..=252))]
+    pub route_table: u8,
+}
+
+#[derive(Args, Debug)]
+pub struct ProxyForgetArgs {
+    /// The directory of the VMs' documents
+    #[arg(long, value_name = "DIR")]
+    pub store: std::path::PathBuf,
+
+    /// VMs to forget, by address. One that has not ended needs --force.
+    #[arg(value_name = "ADDRESS", required_unless_present = "ended")]
+    pub addresses: Vec<std::net::Ipv4Addr>,
+
+    /// Forget every VM that has ended
+    #[arg(long, conflicts_with_all = ["addresses", "force"])]
+    pub ended: bool,
+
+    /// Forget VMs that have not ended. One that still runs loses its network for good, and no
+    /// snapshot of it can go on with its connections.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ProxyCertsArgs {
+    pub dir: std::path::PathBuf,
+
+    /// A host to make a certificate for; repeat it for several
+    #[arg(long = "host", value_name = "NAME", default_value = "host")]
+    pub hosts: Vec<String>,
 }
 
 // ============================================================================
@@ -1970,6 +2068,24 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
 
+    /// Give this rootless VM an address of its own at the `fcvm proxy serve` at HOST:PORT, which
+    /// it keeps when it moves to another host, and its connections with it (`snapshot create
+    /// --move`). Repeat it for several proxies of the same VMs, any one of which is enough. All
+    /// of the guest's traffic goes through a proxy, and its --publish ports are there.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        env = "FCVM_PROXY",
+        value_delimiter = ',',
+        requires = "proxy_tls"
+    )]
+    pub proxy: Vec<String>,
+
+    /// The directory with this host's certificate for --proxy, its key and the authority
+    /// (cert.pem, key.pem, ca.pem), as `fcvm proxy certs` makes one.
+    #[arg(long, value_name = "DIR", env = "FCVM_PROXY_TLS")]
+    pub proxy_tls: Option<std::path::PathBuf>,
+
     /// VMM backend: firecracker (default) or cloud-hypervisor (#632).
     #[arg(long, value_enum, default_value_t = Hypervisor::Firecracker)]
     pub hypervisor: Hypervisor,
@@ -2621,6 +2737,14 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub stop: bool,
 
+    /// Stop the VM (`--stop`) and keep its connections for the host that restores the snapshot.
+    /// For a VM started with `--proxy`. `snapshot run --proxy` of this snapshot takes them over,
+    /// on any host the proxy serves, and it does so once: after the restored VM has sent
+    /// anything, the snapshot's connections are in the past. TCP connections carry on, and what
+    /// was lost on the way is sent again by the two ends.
+    #[arg(long = "move", conflicts_with_all = ["disk_only", "gpu_warm"])]
+    pub moves: bool,
+
     /// Give the memory file of the VM's parent snapshot back to the store while the new one is
     /// written, so that the store never holds both. For a store without room for two memory
     /// files of a large VM.
@@ -2837,6 +2961,24 @@ pub struct SnapshotRunArgs {
     /// under. Ignored for a snapshot that is not rootless.
     #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Give this rootless VM an address of its own at the `fcvm proxy serve` at HOST:PORT, which
+    /// it keeps when it moves to another host, and its connections with it (`snapshot create
+    /// --move`). Repeat it for several proxies of the same VMs, any one of which is enough. All
+    /// of the guest's traffic goes through a proxy, and its --publish ports are there.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        env = "FCVM_PROXY",
+        value_delimiter = ',',
+        requires = "proxy_tls"
+    )]
+    pub proxy: Vec<String>,
+
+    /// The directory with this host's certificate for --proxy, its key and the authority
+    /// (cert.pem, key.pem, ca.pem), as `fcvm proxy certs` makes one.
+    #[arg(long, value_name = "DIR", env = "FCVM_PROXY_TLS")]
+    pub proxy_tls: Option<std::path::PathBuf>,
 
     /// Limit the clone to these ports of the host's loopback, as `podman run
     /// --host-loopback-ports` does, in place of the limit the snapshot recorded: this list is

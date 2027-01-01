@@ -272,6 +272,10 @@ pub struct TunShape {
     /// sends no solicitation at all (`ndisc_send_ns`).
     pub bridge_link_local: std::net::Ipv6Addr,
     pub gateway_v6: std::net::Ipv6Addr,
+    /// The namespace leaves guest TCP to the TUN with the rest, for the VM's proxy
+    /// (`crate::proxy`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp_as_packets: bool,
 }
 
 /// What [`build`] made that the agent keeps open and hands out: the queue of an attached
@@ -305,10 +309,10 @@ pub fn build(shape: &Shape) -> Result<Built> {
     let mut rtnl = Rtnl::open().context("opening a netlink socket")?;
     let index = |name: &str| link_index(name).with_context(|| format!("finding {name}"));
     // Beside the links: loading the rules waits, and they name the bridge, not its index.
-    let rules = shape
-        .tun
-        .as_ref()
-        .map(|_| super::tcp_forward::start_loading(&shape.bridge));
+    let takes_tcp = shape.tun.as_ref().is_some_and(|tun| !tun.tcp_as_packets);
+    let rules = takes_tcp.then(|| super::tcp_forward::start_loading(&shape.bridge));
+    let quiet = (shape.tun.is_some() && !takes_tcp)
+        .then(|| super::tcp_forward::start_loading_no_configuration(&shape.bridge));
 
     let up = LinkChange {
         up: true,
@@ -387,6 +391,11 @@ pub fn build(shape: &Shape) -> Result<Built> {
         }
         None => (None, true),
     };
+    if let Some(loading) = quiet {
+        loading
+            .and_then(super::tcp_forward::Loading::finish)
+            .context("keeping the guest's router advertisements out of the namespace")?;
+    }
     // A namespace that cannot take guest TCP is built all the same: the guest's TCP then
     // goes through the egress proxy, and the owner is told why when it asks for a listener.
     let tcp_forward = rules.map(|loading| {

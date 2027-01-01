@@ -1,0 +1,4 @@
+# The lab's guest: busybox, and a server that echoes thousands of connections in one process.
+ARG BASE=ecr-public.aws.com/nginx/nginx:alpine
+FROM ${BASE}
+COPY echo /echo

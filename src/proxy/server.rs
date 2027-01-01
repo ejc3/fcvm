@@ -1,0 +1,663 @@
+//! The proxy: gives each VM's packets the VM's own address, and brings what comes back for that
+//! address to whichever host has the VM.
+//!
+//! What it knows of a VM it reads from the VM's document each time it is asked ([`Store`]), and
+//! learns of a tunnel from the tunnel. It keeps no connection and no port, so one that is
+//! restarted goes on as soon as the hosts are back, and peers notice a pause.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures_util::FutureExt as _;
+use sha2::Digest as _;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::document::{Document, Refusal, Store};
+use super::kernel::{self, Kernel};
+use super::packet::Packet;
+use super::wire::{self, Answer, Ask, Batch, Kind, Terms};
+use super::{listen_for_life, packet_was_refused, ALIVE_EVERY, GUEST, RESOLVER};
+use crate::network::tun_forward::{PacketIo, TunIo};
+use crate::network::PortMapping;
+
+/// Packets that wait for one tunnel, as many as wait for a network card. More are dropped.
+const QUEUE: usize = 1000;
+/// How long a host may take for its TLS handshake and its first frame. After that it may wait
+/// with its question for as long as its VM takes to load.
+const HELLO_LIMIT: Duration = Duration::from_secs(10);
+/// Connections that have not said who they are yet.
+const STRANGERS: usize = 256;
+/// How often the documents are looked through for VMs that are away, or are no more.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// Addresses tried for a new VM.
+const TRIES: u32 = 64;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The directory with the proxy's certificate ([`super::tls`]).
+    pub tls: PathBuf,
+    /// The directory of the documents. Proxies of the same VMs share it.
+    pub store: PathBuf,
+    pub kernel: kernel::Config,
+}
+
+/// A host's connection that carries a VM's packets.
+struct Tunnel {
+    address: Ipv4Addr,
+    epoch: u64,
+    /// The host's count of its turns when it last turned to this proxy.
+    turn: AtomicU32,
+    published: Vec<PortMapping>,
+    to_guest: mpsc::Sender<Vec<u8>>,
+    /// Ends the connection.
+    over: CancellationToken,
+}
+
+/// What the kernel was last told.
+struct Ways {
+    kernel: Kernel,
+    /// The VMs that have not ended, with their published ports.
+    open: BTreeMap<Ipv4Addr, Vec<PortMapping>>,
+    announced: HashMap<Ipv4Addr, u32>,
+}
+
+struct Proxy {
+    config: kernel::Config,
+    store: Store,
+    tun: TunIo,
+    tunnels: RwLock<HashMap<Ipv4Addr, Arc<Tunnel>>>,
+    ways: Mutex<Ways>,
+    /// One new VM at a time, where their ports could collide.
+    opening: tokio::sync::Mutex<()>,
+}
+
+/// Serve hosts until `cancel` fires. Afterwards the VMs' packets are dropped without a word, and
+/// another proxy, here or elsewhere, can go on.
+/// `ready` is called once hosts are served.
+pub async fn serve(
+    listener: TcpListener,
+    config: Config,
+    cancel: CancellationToken,
+    ready: impl FnOnce(),
+) -> Result<()> {
+    let acceptor = super::tls::server(&config.tls)?;
+    let store = Store::open(&config.store)?;
+    let settings = config.kernel.clone();
+    let (kernel, tun) = tokio::task::spawn_blocking(move || Kernel::take(settings)).await??;
+    let proxy = Arc::new(Proxy {
+        config: config.kernel,
+        store,
+        tun: TunIo::new(tun).context("registering the TUN with the runtime")?,
+        tunnels: Default::default(),
+        ways: Mutex::new(Ways {
+            kernel,
+            open: BTreeMap::new(),
+            announced: HashMap::new(),
+        }),
+        opening: Default::default(),
+    });
+    // VMs that are away answer nothing from the start, rather than being unreachable.
+    proxy.look().await.context("reading the VMs' documents")?;
+    let _stop_all = cancel.clone().drop_guard();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(proxy.clone().serve_network());
+    tasks.spawn(proxy.clone().keep_looking());
+    tasks.spawn(tell_systemd());
+    info!(network = %proxy.config.network, "the proxy serves");
+    ready();
+    let strangers = Arc::new(tokio::sync::Semaphore::new(STRANGERS));
+    loop {
+        let stranger = strangers.clone().acquire_owned().await;
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            ended = tasks.join_next() => {
+                let ended = ended.expect("these tasks run until they fail");
+                return ended.context("a task of the proxy")?.context("carrying packets");
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, from) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Out of descriptors, say, which a moment may cure.
+                warn!(%error, "could not accept a host");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (proxy, acceptor, cancel) = (proxy.clone(), acceptor.clone(), cancel.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                served = proxy.host(stream, acceptor, stranger) => if let Err(error) = served {
+                    warn!(%from, error = %format!("{error:#}"), "a host's connection ended");
+                }
+            }
+        });
+    }
+}
+
+/// Tell systemd that the proxy serves, and as often as it wants to hear it (`WatchdogSec=`) that
+/// it still does: one that hangs is then killed, and another VM's route is not left to it.
+async fn tell_systemd() -> Result<()> {
+    use std::os::linux::net::SocketAddrExt as _;
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return std::future::pending().await;
+    };
+    let name = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    let to = match name.strip_prefix(b"@") {
+        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
+        None => std::os::unix::net::SocketAddr::from_pathname(&path)?,
+    };
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    let tell = |what: &str| {
+        if let Err(error) = socket.send_to_addr(what.as_bytes(), &to) {
+            warn!(%error, "could not tell systemd {what}");
+        }
+    };
+    tell("READY=1");
+    let every = std::env::var("WATCHDOG_USEC").ok();
+    let Some(every) = every.and_then(|every| every.parse::<u64>().ok()) else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_micros(every / 3)).await;
+        tell("WATCHDOG=1");
+    }
+}
+
+/// Why a host gets no tunnel.
+enum No {
+    /// It never will.
+    Refused(String),
+    Unsure(anyhow::Error),
+}
+
+impl From<Refusal> for No {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal.to_string())
+    }
+}
+
+impl From<anyhow::Error> for No {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Unsure(error)
+    }
+}
+
+/// Run what waits for a disk.
+async fn on_disk<T: Send + 'static>(
+    what: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(what).await?
+}
+
+impl Proxy {
+    fn ways(&self) -> MutexGuard<'_, Ways> {
+        self.ways.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tunnel(&self, address: Ipv4Addr) -> Option<Arc<Tunnel>> {
+        let tunnels = self.tunnels.read().unwrap_or_else(PoisonError::into_inner);
+        tunnels.get(&address).cloned()
+    }
+
+    async fn host(
+        self: Arc<Self>,
+        stream: TcpStream,
+        acceptor: tokio_rustls::TlsAcceptor,
+        stranger: Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
+    ) -> Result<()> {
+        super::watch_tunnel(&stream).context("setting the tunnel's options")?;
+        let hello = async {
+            let mut stream = acceptor.accept(stream).await.context("the TLS handshake")?;
+            let version: u32 = wire::read_json(&mut stream, Kind::Hello).await?;
+            anyhow::Ok((stream, version))
+        };
+        let (stream, version) = tokio::time::timeout(HELLO_LIMIT, hello)
+            .await
+            .context("the host did not say who it is")??;
+        drop(stranger);
+        let (input, mut output) = tokio::io::split(stream);
+        let mut input = BufReader::with_capacity(1 << 17, input);
+        let mut body = Vec::new();
+        loop {
+            let ask = match wire::read(&mut input, &mut body).await? {
+                None => return Ok(()),
+                Some(Kind::Alive) => continue,
+                Some(Kind::Ask) => serde_json::from_slice::<Ask>(&body),
+                Some(kind) => anyhow::bail!("a {kind:?} frame before there is a tunnel"),
+            };
+            let answer = match understood(version, ask) {
+                Ok(ask) => self.decide(ask).await,
+                Err(no) => Err(no),
+            };
+            let answer = match answer {
+                Ok(Some((address, document))) => {
+                    return self.carry(address, document, input, output).await;
+                }
+                Ok(None) => Answer::Ended,
+                Err(No::Refused(why)) => Answer::Refused(why),
+                Err(No::Unsure(error)) => {
+                    warn!(error = %format!("{error:#}"), "could not answer a host");
+                    Answer::Unsure(format!("{error:#}"))
+                }
+            };
+            wire::write_json(&mut output, Kind::Answer, &answer).await?;
+        }
+    }
+
+    /// The VM whose packets the host may carry, or `None` when it has ended one.
+    async fn decide(&self, ask: Ask) -> Result<Option<(Ipv4Addr, Document)>, No> {
+        let store = self.store.clone();
+        let (place, document) = match ask {
+            Ask::Open {
+                id,
+                nonce,
+                published,
+            } => return self.open(id, nonce, published).await.map(Some),
+            Ask::Claim { place, nonce } => {
+                let asked = place.clone();
+                let claim =
+                    move |document: &Document| document.claim(&asked.id, asked.epoch, &nonce);
+                let document = on_disk(move || store.change(place.address, claim)).await??;
+                info!(address = %place.address, epoch = place.epoch, "the VM has a new host");
+                (place, document)
+            }
+            Ask::Carry { place, nonce } => {
+                let address = place.address;
+                let found = on_disk(move || store.read(address)).await?;
+                let (document, _) = found.ok_or(Refusal::Unknown)?;
+                // The one that has it is let alone to ask twice.
+                if document.claim(&place.id, place.epoch, &nonce)? != document {
+                    return Err(Refusal::Unknown.into());
+                }
+                (place, document)
+            }
+            Ask::End { place, nonce } => {
+                let asked = place.clone();
+                let finish =
+                    move |document: &Document| document.finish(&asked.id, asked.epoch, &nonce);
+                on_disk(move || store.change(place.address, finish)).await??;
+                info!(address = %place.address, "the VM has ended");
+                self.close(place.address);
+                self.publish().await?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((place.address, document)))
+    }
+
+    /// Give the new VM `id` an address, or the one it has: the host may ask again when it did not
+    /// hear the answer.
+    async fn open(
+        &self,
+        id: String,
+        nonce: String,
+        published: Vec<PortMapping>,
+    ) -> Result<(Ipv4Addr, Document), No> {
+        if let Some(mapping) = published.iter().find(|mapping| {
+            let elsewhere = !matches!(mapping.host_ip.as_deref(), None | Some("0.0.0.0"));
+            !self.config.nat && (elsewhere || mapping.host_port != mapping.guest_port)
+        }) {
+            return Err(No::Refused(format!(
+                "the VM's ports are on an address of its own here, so --publish takes {port}:{port} \
+                 and no address",
+                port = mapping.guest_port
+            )));
+        }
+        let _one = self.opening.lock().await;
+        let document = Document {
+            id,
+            epoch: Document::FIRST,
+            holder: nonce,
+            ended: false,
+            published,
+        };
+        for number in 0..TRIES {
+            let hash = sha2::Sha256::digest(format!("{}/{number}", document.id));
+            let number = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes"));
+            let address = self.config.network.pick(number);
+            let taken = {
+                let ways = self.ways();
+                let mut others = ways.open.iter().filter(|(other, _)| **other != address);
+                others.find_map(|(_, theirs)| both(&document.published, theirs))
+            };
+            if let Some(port) = taken.filter(|_| self.config.nat) {
+                return Err(No::Refused(format!(
+                    "another VM has port {port} of the proxy's"
+                )));
+            }
+            let (store, new) = (self.store.clone(), document.clone());
+            let made = on_disk(move || {
+                Ok(match store.read(address)? {
+                    None => store.write(address, None, &new)?,
+                    Some((found, _)) => found == new,
+                })
+            });
+            if made.await? {
+                info!(%address, "a new VM");
+                self.ways().open.insert(address, document.published.clone());
+                self.publish().await?;
+                return Ok((address, document));
+            }
+        }
+        Err(No::Refused(format!(
+            "no address is free in {} (see `fcvm proxy forget`)",
+            self.config.network
+        )))
+    }
+
+    /// Have the open VMs' published ports in the kernel's rules.
+    async fn publish(&self) -> Result<()> {
+        if !self.config.nat {
+            return Ok(());
+        }
+        // The rules are loaded by another program, for which this thread waits.
+        tokio::task::block_in_place(|| {
+            let mut ways = self.ways();
+            let vms: Vec<_> = ways.open.clone().into_iter().collect();
+            ways.kernel.publish(&vms)
+        })
+    }
+
+    /// Have the kernel know the way to a VM as it is now.
+    fn announce(&self, address: Ipv4Addr) {
+        let mut ways = self.ways();
+        let tunnel = self.tunnel(address);
+        let known = tunnel.is_some() || ways.open.contains_key(&address);
+        let tunnel = tunnel.map(|tunnel| (tunnel.epoch, tunnel.turn.load(Ordering::Relaxed)));
+        let now = known.then(|| kernel::metric(tunnel));
+        let was = ways.announced.get(&address).copied();
+        if let Err(error) = ways.kernel.announce(address, was, now) {
+            warn!(%address, %error, "could not change the route to the VM");
+            return;
+        }
+        match now {
+            Some(metric) => ways.announced.insert(address, metric),
+            None => ways.announced.remove(&address),
+        };
+    }
+
+    /// A VM has ended, or its session is forgotten.
+    fn close(&self, address: Ipv4Addr) {
+        self.ways().open.remove(&address);
+        let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
+        let tunnel = tunnels.remove(&address);
+        drop(tunnels);
+        if let Some(tunnel) = tunnel {
+            tunnel.over.cancel();
+        }
+        self.announce(address);
+    }
+
+    async fn keep_looking(self: Arc<Self>) -> Result<()> {
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            if let Err(error) = self.look().await {
+                warn!(error = %format!("{error:#}"), "could not read the VMs' documents");
+            }
+        }
+    }
+
+    /// Learn from the documents which VMs there are. One with a tunnel has a host that says so.
+    async fn look(&self) -> Result<()> {
+        let mut before: Vec<Ipv4Addr> = self.ways().open.keys().copied().collect();
+        let carried: Vec<Ipv4Addr> = {
+            let tunnels = self.tunnels.read().unwrap_or_else(PoisonError::into_inner);
+            tunnels.keys().copied().collect()
+        };
+        before.extend(&carried);
+        let store = self.store.clone();
+        let (there, open) = on_disk(move || {
+            let (there, mut open) = (store.addresses()?, Vec::new());
+            for address in &there {
+                if carried.contains(address) {
+                    continue;
+                }
+                match store.read(*address) {
+                    Ok(Some((document, _))) if !document.ended => {
+                        open.push((*address, document.published));
+                    }
+                    Ok(_) => {}
+                    // One bad document must not hide the others.
+                    Err(error) => warn!(error = %format!("{error:#}"), "a VM's document"),
+                }
+            }
+            Ok((there, open))
+        })
+        .await?;
+        let open: BTreeMap<_, _> = open.into_iter().collect();
+        for address in before {
+            let gone = match self.tunnel(address) {
+                Some(_) => !there.contains(&address),
+                None => !open.contains_key(&address),
+            };
+            // One that was opened meanwhile was not there before, and is left alone.
+            if gone {
+                self.close(address);
+            }
+        }
+        for (address, published) in open {
+            self.ways().open.insert(address, published);
+            self.announce(address);
+        }
+        self.publish().await
+    }
+
+    /// Bring what the network has for the VMs to their hosts.
+    async fn serve_network(self: Arc<Self>) -> Result<()> {
+        let mut buffer = vec![0; wire::MAX_BODY];
+        loop {
+            let length = self.tun.recv(&mut buffer).await?;
+            self.to_guest(&mut buffer[..length]);
+        }
+    }
+
+    /// Whether the packet was for a VM with a tunnel here.
+    fn to_guest(&self, bytes: &mut [u8]) -> bool {
+        let Some(mut packet) = Packet::parse(bytes) else {
+            return false;
+        };
+        let address = packet.destination();
+        let Some(tunnel) = self.tunnel(address) else {
+            return false;
+        };
+        if packet.may_enter(&tunnel.published) {
+            packet.enter(address, GUEST);
+            packet.answer(self.config.resolver, RESOLVER);
+            // A full queue drops it, as any router's does.
+            let _ = tunnel.to_guest.try_send(bytes.to_vec());
+        }
+        true
+    }
+
+    async fn carry(
+        self: Arc<Self>,
+        address: Ipv4Addr,
+        document: Document,
+        input: impl AsyncRead + Unpin,
+        mut output: impl AsyncWrite + Unpin,
+    ) -> Result<()> {
+        let (to_guest, packets) = mpsc::channel(QUEUE);
+        let tunnel = Arc::new(Tunnel {
+            address,
+            epoch: document.epoch,
+            turn: AtomicU32::new(0),
+            published: document.published.clone(),
+            to_guest,
+            over: CancellationToken::new(),
+        });
+        self.ways().open.insert(address, document.published);
+        {
+            let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
+            let old = tunnels.get(&address);
+            anyhow::ensure!(
+                old.is_none_or(|old| old.epoch <= tunnel.epoch),
+                "the VM has moved on to another host"
+            );
+            if let Some(old) = tunnels.insert(address, tunnel.clone()) {
+                old.over.cancel();
+            }
+        }
+        self.announce(address);
+        let terms = Terms {
+            address,
+            store: self.store.identity().to_string(),
+            mtu: self.config.mtu,
+        };
+        let heard = AtomicBool::new(true);
+        let carried = async {
+            wire::write_json(&mut output, Kind::Answer, &Answer::Carrying(terms)).await?;
+            info!(%address, epoch = tunnel.epoch, "carrying the VM's packets");
+            tokio::select! {
+                ended = self.take_from_guest(&tunnel, input, &heard) => ended,
+                ended = send_to_host(packets, output) => ended,
+                _ = tunnel.over.cancelled() => Ok(()),
+                _ = listen_for_life(&heard, &tunnel.over) => {
+                    Err(anyhow::anyhow!("the host is silent"))
+                }
+            }
+        }
+        .await;
+        {
+            let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
+            if tunnels
+                .get(&address)
+                .is_some_and(|now| Arc::ptr_eq(now, &tunnel))
+            {
+                tunnels.remove(&address);
+            }
+        }
+        self.announce(address);
+        carried.with_context(|| format!("carrying the packets of {address}"))
+    }
+
+    async fn take_from_guest(
+        &self,
+        tunnel: &Tunnel,
+        mut input: impl AsyncRead + Unpin,
+        heard: &AtomicBool,
+    ) -> Result<()> {
+        let mut body = Vec::with_capacity(wire::MAX_BODY);
+        loop {
+            let kind = wire::read(&mut input, &mut body).await?;
+            heard.store(true, Ordering::Relaxed);
+            match kind {
+                None => return Ok(()),
+                Some(Kind::Alive) => {}
+                Some(Kind::Turn) => {
+                    let turn = body
+                        .as_slice()
+                        .try_into()
+                        .context("a turn has four bytes")?;
+                    tunnel
+                        .turn
+                        .store(u32::from_be_bytes(turn), Ordering::Relaxed);
+                    self.announce(tunnel.address);
+                }
+                Some(Kind::Packet) => {
+                    let Some(mut packet) = Packet::parse(&mut body) else {
+                        continue;
+                    };
+                    if packet.source() != GUEST {
+                        continue;
+                    }
+                    packet.leave(GUEST, tunnel.address);
+                    packet.ask(RESOLVER, self.config.resolver);
+                    // Another VM's is as near as the network.
+                    if self.to_guest(&mut body) {
+                        continue;
+                    }
+                    match self.tun.send(&body).await {
+                        Err(error) if !packet_was_refused(&error) => {
+                            return Err(error).context("the TUN device");
+                        }
+                        _ => {}
+                    }
+                }
+                Some(kind) => anyhow::bail!("a {kind:?} frame in a tunnel"),
+            }
+        }
+    }
+}
+
+/// The first port that two VMs want of the same address.
+fn both(ours: &[PortMapping], theirs: &[PortMapping]) -> Option<u16> {
+    let on = |mapping: &PortMapping| {
+        let ip = mapping.host_ip.clone();
+        ip.unwrap_or_else(|| "127.0.0.1".to_string())
+    };
+    let any = |ip: &str| ip == "0.0.0.0";
+    ours.iter().find_map(|our| {
+        let collides = |their: &PortMapping| {
+            let (a, b) = (on(our), on(their));
+            our.proto == their.proto
+                && our.host_port == their.host_port
+                && (a == b || any(&a) || any(&b))
+        };
+        theirs.iter().any(collides).then_some(our.host_port)
+    })
+}
+
+async fn send_to_host(
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<()> {
+    let mut batch = Batch::new();
+    let mut alive = tokio::time::interval(ALIVE_EVERY);
+    alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            packet = packets.recv() => match packet {
+                Some(packet) => batch.push(Kind::Packet, &packet),
+                None => return Ok(()),
+            },
+            _ = alive.tick() => batch.push(Kind::Alive, &[]),
+        }
+        while !batch.is_full() {
+            match packets.recv().now_or_never().flatten() {
+                Some(packet) => batch.push(Kind::Packet, &packet),
+                None => break,
+            }
+        }
+        batch.send(&mut output).await?;
+    }
+}
+
+/// The question of a host that speaks `version`.
+fn understood(version: u32, ask: serde_json::Result<Ask>) -> Result<Ask, No> {
+    if version != wire::VERSION {
+        // Not for good: the next proxy here may be that version, and the host has to go on trying.
+        return Err(No::Unsure(anyhow::anyhow!(
+            "the host speaks version {version} and the proxy {}",
+            wire::VERSION
+        )));
+    }
+    ask.map_err(|error| No::Refused(format!("the host's question: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_of_another_version_is_not_refused_for_good() {
+        let question = || serde_json::from_str::<Ask>("{}");
+        let other = understood(wire::VERSION + 1, question());
+        assert!(matches!(other, Err(No::Unsure(_))));
+        assert!(matches!(
+            understood(wire::VERSION, question()),
+            Err(No::Refused(_))
+        ));
+    }
+}

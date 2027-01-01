@@ -82,6 +82,10 @@ pub struct NetworkConfig {
     /// configuration shares it. It is this run's alone, so it is not saved.
     #[serde(skip)]
     pub guest_tcp_direct: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The VM's place at the proxy that holds its connections (`--proxy`). In a snapshot it is
+    /// the source's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::proxy::Place>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

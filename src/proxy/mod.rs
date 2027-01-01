@@ -1,0 +1,307 @@
+//! `fcvm proxy`: a VM keeps its connections while it moves from host to host.
+//!
+//! A VM's half of every connection is in its memory, so a snapshot has it. What it needs besides
+//! is an address that does not change with its host. With `--proxy` the guest's packets go, in
+//! mutual TLS, to a proxy, which gives them the VM's own address in the place of the 10.0.2.100
+//! that every guest believes in ([`packet`]) and lets its machine's kernel route them
+//! ([`kernel`]). What comes back for that address goes to whichever host has the VM. To its peers
+//! the VM is a machine that does not answer for a moment, and TCP sends again what was lost.
+//!
+//! A proxy keeps nothing of a connection, and of a VM only the document that says which host may
+//! run it ([`document`]). It can be restarted at any time, and there can be several: the VM's
+//! host has a tunnel to each, and routers find one that reaches the VM.
+//!
+//! [`wire`] is what a host ([`client`]) and a proxy ([`server`]) say to each other, [`tls`] who may
+//! say it. `docs/proxy.md` is the operator's view, and `verify/MoveVerify` the proof.
+
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+pub mod client;
+pub mod document;
+pub mod kernel;
+pub mod packet;
+pub mod server;
+pub mod tls;
+pub mod wire;
+
+/// The address every guest believes it has.
+pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 100);
+
+/// The name server every guest with a proxy has. Its proxy knows a real one.
+pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+
+/// The place of a VM among its proxies, in the VM's state. Of the snapshots only one of
+/// `snapshot create --move` has it: its guest kept its connections, and a restore goes on with
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The VM's own address.
+    pub address: Ipv4Addr,
+    /// Tells its session from another that has or had the address.
+    pub id: String,
+    /// What the VM runs at, or the snapshot was made at ([`document::Document::epoch`]).
+    pub epoch: u64,
+}
+
+/// A prefix of IPv4 addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    base: Ipv4Addr,
+    bits: u8,
+}
+
+impl Network {
+    pub fn parts(self) -> (Ipv4Addr, u8) {
+        (self.base, self.bits)
+    }
+
+    /// One of its addresses, but the first and the last, for a number of any size.
+    pub fn pick(self, number: u64) -> Ipv4Addr {
+        let size = 1u64 << (32 - self.bits);
+        Ipv4Addr::from_bits(self.base.to_bits() + (1 + number % (size - 2)) as u32)
+    }
+}
+
+impl std::str::FromStr for Network {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let (base, bits) = text.split_once('/').context("expected ADDRESS/BITS")?;
+        let (base, bits): (Ipv4Addr, u8) = (base.parse()?, bits.parse()?);
+        anyhow::ensure!((8..=30).contains(&bits), "the prefix has 8 to 30 bits");
+        anyhow::ensure!(
+            base.to_bits().trailing_zeros() >= 32 - u32::from(bits),
+            "{base} is not the first address of a /{bits}"
+        );
+        Ok(Self { base, bits })
+    }
+}
+
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.base, self.bits)
+    }
+}
+
+/// What has become of a VM that has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Word {
+    /// It goes on elsewhere, from a snapshot.
+    Moves,
+    Over,
+}
+
+/// Settle what has become of a VM, unless it is settled: whoever is first has the last word, and
+/// the other is told. `snapshot create --move` and the VM's own fcvm may both come to it at any
+/// time, and either acts on the answer only, so that no session ends whose VM goes on.
+pub fn last_word(file: &Path, word: Word) -> std::io::Result<Word> {
+    // A symbolic link is made with what it says, in one step that fails if there is one.
+    let text = |word| match word {
+        Word::Moves => "moves",
+        Word::Over => "over",
+    };
+    match std::os::unix::fs::symlink(text(word), file) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        made => return made.map(|()| word),
+    }
+    let said = std::fs::read_link(file)?;
+    [Word::Moves, Word::Over]
+        .into_iter()
+        .find(|word| said == Path::new(text(*word)))
+        .ok_or_else(|| std::io::Error::other(format!("{} says {said:?}", file.display())))
+}
+
+/// The file with [`last_word`] on a VM.
+pub fn word_file(vm_id: &str) -> std::path::PathBuf {
+    crate::paths::vm_runtime_dir(vm_id).join("proxy-word")
+}
+
+/// A VM that is about to stop here and go on elsewhere (`snapshot create --move`).
+pub struct Departure {
+    word: std::path::PathBuf,
+    fcvm: crate::utils::ProcessWatch,
+    vmm: crate::utils::ProcessWatch,
+}
+
+impl Departure {
+    /// Before the VM is paused: its fcvm process, and its VMM.
+    pub fn prepare(vm_id: &str, fcvm: u32, vmm: u32) -> anyhow::Result<Self> {
+        let watch = |pid| {
+            crate::utils::ProcessWatch::open(pid)?
+                .with_context(|| format!("the VM's process {pid} has exited"))
+        };
+        Ok(Self {
+            word: word_file(vm_id),
+            fcvm: watch(fcvm)?,
+            vmm: watch(vmm)?,
+        })
+    }
+
+    /// Once the VM is saved, and before anybody can restore what was saved: have it never run
+    /// here again. An error before it is stopped leaves its snapshot worthless, for its session
+    /// ends.
+    pub async fn leave(mut self) -> anyhow::Result<()> {
+        let word = last_word(&self.word, Word::Moves)
+            .with_context(|| format!("marking in {} that the VM moves", self.word.display()))?;
+        anyhow::ensure!(
+            word == Word::Moves,
+            "the VM ended while it was being saved, and its connections with it"
+        );
+        // Its fcvm stops it, as it does on any SIGTERM.
+        let _ = self.fcvm.signal(libc::SIGTERM);
+        if tokio::time::timeout(LEAVES_WITHIN, self.vmm.exited())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the VM's fcvm did not stop it; killing it");
+            self.vmm
+                .signal(libc::SIGKILL)
+                .context("killing the VM, which may have run on")?;
+            self.vmm.exited().await;
+        }
+        Ok(())
+    }
+}
+
+/// How long the fcvm of a VM that moves has to stop it.
+const LEAVES_WITHIN: Duration = Duration::from_secs(5);
+
+/// How often each end of a tunnel says that it is there, if it says nothing else.
+const ALIVE_EVERY: Duration = Duration::from_millis(250);
+/// An end that has heard nothing in this many such times takes the tunnel for dead. To be wrong
+/// costs little: the host turns to another proxy, or connects again.
+const SILENT: u32 = 4;
+
+/// Fires `dead` when nothing sets `heard` any more. Returns when `dead` has fired.
+async fn listen_for_life(heard: &std::sync::atomic::AtomicBool, dead: &CancellationToken) {
+    let mut silent = 0;
+    while silent < SILENT {
+        tokio::select! {
+            _ = dead.cancelled() => return,
+            _ = tokio::time::sleep(ALIVE_EVERY) => {}
+        }
+        silent = match heard.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            true => 0,
+            false => silent + 1,
+        };
+    }
+    dead.cancel();
+}
+
+/// Have the kernel notice within seconds that the other end of a connection is gone.
+fn watch_tunnel(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    stream.set_nodelay(true)?;
+    setsockopt(stream, sockopt::KeepAlive, &true)?;
+    setsockopt(stream, sockopt::TcpKeepIdle, &3)?;
+    setsockopt(stream, sockopt::TcpKeepInterval, &3)?;
+    setsockopt(stream, sockopt::TcpKeepCount, &3)?;
+    setsockopt(stream, sockopt::TcpUserTimeout, &12_000)?;
+    Ok(())
+}
+
+/// Whether writing a packet to the TUN failed because of the packet, not the device.
+fn packet_was_refused(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_two_who_settle_what_became_of_a_vm_one_does_and_both_know() {
+        for _ in 0..200 {
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("word");
+            let (moves, over) = std::thread::scope(|scope| {
+                let moves = scope.spawn(|| last_word(&file, Word::Moves).unwrap());
+                let over = scope.spawn(|| last_word(&file, Word::Over).unwrap());
+                (moves.join().unwrap(), over.join().unwrap())
+            });
+            assert_eq!(moves, over);
+            assert_eq!(last_word(&file, Word::Moves).unwrap(), moves);
+        }
+    }
+
+    /// The function in `source` that begins with `start`, without its white space.
+    fn body(source: &str, start: &str) -> String {
+        let from = source
+            .find(start)
+            .unwrap_or_else(|| panic!("no {start} in the source"));
+        let body = &source[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        body.split_whitespace().collect()
+    }
+
+    /// Where `steps` are in `body`, each of them once, in this order.
+    fn in_order(body: &str, steps: &[&str]) {
+        let found = steps.iter().map(|step| {
+            assert_eq!(body.matches(step).count(), 1, "{step}");
+            body.find(step).unwrap()
+        });
+        assert!(found.is_sorted(), "not in this order: {steps:?}");
+    }
+
+    /// `killsFirst` and `claimsFirst` of `verify/MoveVerify`.
+    #[test]
+    fn a_vm_is_dead_before_its_snapshot_is_there_and_claimed_before_it_runs() {
+        let common = include_str!("../commands/common.rs");
+        let create = body(common, "pub async fn create_snapshot_core(");
+        in_order(
+            &create,
+            &["departure.leave().await{", "publish_snapshot_dir("],
+        );
+        let leave = body(include_str!("mod.rs"), "impl Departure {");
+        in_order(
+            &leave,
+            &[
+                "last_word(&self.word,Word::Moves)",
+                "self.fcvm.signal(libc::SIGTERM)",
+                "timeout(LEAVES_WITHIN,self.vmm.exited())",
+                "self.vmm.signal(libc::SIGKILL)",
+                "self.vmm.exited().await;",
+            ],
+        );
+        for (restore, resume) in [
+            ("pub async fn restore_from_snapshot(", "state:\"Resumed\""),
+            (
+                "pub async fn restore_from_snapshot_ch(",
+                "backend.resume().await",
+            ),
+        ] {
+            in_order(
+                &body(common, restore),
+                &["network.before_resume().await?;", resume],
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_gives_its_own_addresses_but_the_first_and_the_last() {
+        let network: Network = "10.118.0.0/30".parse().unwrap();
+        let picked = [0, 1, 2, u64::MAX].map(|number| network.pick(number).to_string());
+        assert_eq!(
+            picked,
+            ["10.118.0.1", "10.118.0.2", "10.118.0.1", "10.118.0.2"]
+        );
+        for bad in [
+            "10.118.0.0",
+            "10.118.0.1/24",
+            "10.0.0.0/31",
+            "0.0.0.0/0",
+            "::/16",
+        ] {
+            bad.parse::<Network>().expect_err(bad);
+        }
+    }
+}

@@ -43,6 +43,12 @@ const MOST_CONNECTIONS: usize = 32768;
 /// of [`super::splice_relay::PIPES`]), and 8192 for everything else.
 const OTHER_DESCRIPTORS: usize = 2 * RELAY_CONNECTION_LIMIT + 2 * super::splice_relay::PIPES + 8192;
 
+/// Start loading what a namespace whose owner takes guest TCP as packets needs: the rule that
+/// keeps the guest's configuration out of it.
+pub fn start_loading_no_configuration(bridge: &str) -> Result<Loading> {
+    start_loading_table(&table(&no_configuration(bridge)))
+}
+
 /// The rules for a namespace whose guest is on `bridge`.
 fn ruleset(bridge: &str) -> String {
     // `fib daddr type unicast` leaves out the namespace's own addresses, loopback,
@@ -98,7 +104,8 @@ pub fn load_without_tproxy(bridge: &str, error: anyhow::Error) -> anyhow::Error 
     }
 }
 
-fn start_loading_table(rules: &str) -> Result<Loading> {
+/// Load `rules`, a file of `nft`'s, into the calling process's network namespace.
+pub(crate) fn start_loading_table(rules: &str) -> Result<Loading> {
     let mut nft = crate::utils::helper_command_std("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
