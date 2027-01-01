@@ -4,6 +4,7 @@ import hashlib
 import concurrent.futures
 import contextlib
 import copy
+import errno
 import importlib.util
 import io
 import json
@@ -764,6 +765,67 @@ class PipelineTests(unittest.TestCase):
                            env={"PATH": os.environ["PATH"], "WIN_IMAGE": os.path.join(root, "windows", "image-bbb")},
                            stdout=subprocess.DEVNULL)
             self.assertEqual(sorted(os.listdir(os.path.join(root, "windows"))), ["image-bbb", "src"])
+
+    def test_the_build_exports_its_own_images_into_an_empty_cache(self):
+        # A build from a base image inherited every earlier build's container image exports: 80 of
+        # them, 19 GB, in the 2027-01-01 image, which every host restored at each boot (#2344).
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        clear = build.index("\n  rm -rf /mnt/fcvm-btrfs/image-cache/*\n")
+        self.assertLess(build.index("store_settled"), clear)
+        # Before anything that launches a VM, and so exports an image the host needs.
+        for launch in ("bg_start ", "warm.sh", "warm-root.sh", "warm-phone.sh"):
+            with self.subTest(launch=launch):
+                self.assertLess(clear, build.index(launch, build.index("make setup-btrfs")))
+                self.assertNotIn(launch, re.sub(r"(?m)^ *#.*", "", build[:clear]))
+        self.assertLess(build.index("rm -rf /mnt/fcvm-btrfs/snapshots/*"), build.index("bash $HERE/warm.sh"))
+
+    def test_the_bake_prunes_what_this_builds_setups_do_not_name(self):
+        source = (HERE / "host/build.sh").read_text()
+        phases = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))
+        for profile in ("gpu", "phone"):
+            self.assertIn(f'as_user "cd $SRC && make setup-{profile}" | tee "$S/setup-{profile}.txt"', phases["build"])
+        # tee must not hide a setup that failed
+        self.assertIn("\nset -euo pipefail\n", source)
+        prune = phases["bake"].index(
+            'bash "$HERE/store-prune.sh" /mnt/fcvm-btrfs "$S/setup-gpu.txt" "$S/setup-phone.txt"')
+        self.assertLess(prune, phases["bake"].index('python3 "$HERE/store-pack.py"'))
+        # the words it reads are the ones fcvm setup prints
+        setup = (HERE.parents[1] / "src/commands/setup.rs").read_text()
+        self.assertIn("NVIDIA driver image ready: {}", setup)
+        self.assertIn("Rootfs ready: {}", setup)
+
+    def test_store_prune_keeps_what_the_setups_name_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root) / "store"
+            names = ["rootfs/layer2-old.raw", "rootfs/layer2-now.raw", "nvidia/nvidia-1-gpu-old.ext4",
+                     "nvidia/nvidia-1-gpu-now.ext4", "nvidia/nvidia-1-phone-now.ext4", "kernels/vmlinux-old.bin"]
+            for name in names:
+                (store / name).parent.mkdir(parents=True, exist_ok=True)
+                (store / name).write_text(name)
+
+            def prune(*outputs):
+                files = []
+                for i, text in enumerate(outputs):
+                    files.append(Path(root) / f"setup-{i}.txt")
+                    files[-1].write_text(text)
+                done = subprocess.run(["bash", str(HERE / "host/store-prune.sh"), str(store), *map(str, files)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                return done.returncode, sorted(str(f.relative_to(store)) for f in store.rglob("*") if f.is_file())
+
+            def setup(profile, driver="now", rootfs="now"):
+                return (f"noise\n  ✓ NVIDIA driver image ready: {store}/nvidia/nvidia-1-{profile}-{driver}.ext4\n"
+                        f"  ✓ Rootfs ready: {store}/rootfs/layer2-{rootfs}.raw\nSetup complete\n")
+            # Nothing is removed unless every setup names two files that are there.
+            for case, outputs in {"no output": (), "an empty output": (setup("gpu"), ""),
+                                  "a driver image that is not there": (setup("gpu"), setup("phone", driver="gone")),
+                                  "a root disk that is not there": (setup("gpu", rootfs="gone"), setup("phone")),
+                                  "no root disk named": (setup("gpu").split("  ✓ Rootfs")[0], setup("phone"))}.items():
+                with self.subTest(case=case):
+                    self.assertEqual(prune(*outputs), (1, sorted(names)))
+            self.assertEqual(prune(setup("gpu"), setup("phone")),
+                             (0, sorted(name for name in names if name not in
+                                        ("rootfs/layer2-old.raw", "nvidia/nvidia-1-gpu-old.ext4"))))
 
     def test_the_store_is_the_users_before_the_first_cargo_build_of_each_phase(self):
         # store.sh mounts the store as root's. A make build with the store still root's puts its
@@ -3537,8 +3599,7 @@ class RendersBootStateTests(unittest.TestCase):
         self.assertIn("ExecStart=/usr/local/lib/fcvm-fleet/store.sh",
                       (HERE / "host/fcvm-fleet-store.service").read_text())
         # store.sh exits 0 on a store already mounted, which is why the reset checks for a new one
-        self.assertIn('if mountpoint -q "$M"; then echo "$M already mounted"; exit 0; fi',
-                      (HERE / "host/store.sh").read_text())
+        # (StoreScriptTests runs it).
 
     def test_the_builder_runs_the_actions(self):
         self.assertIn('"renders-boot-state": renders_boot_state', (HERE / "pipeline_guest.py").read_text())
@@ -3547,6 +3608,154 @@ class RendersBootStateTests(unittest.TestCase):
         self.assertIn('release=$(sed -n \'s/^GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux \\(.*\\)"$/\\1/p\' '
                       "/etc/default/grub)", (RENDERS / "build.sh").read_text())
         self.assertEqual(guest.GRUB_DEFAULT_FORM, "Advanced options for Ubuntu>Ubuntu, with Linux {R}")
+
+
+class StoreScriptTests(unittest.TestCase):
+    """host/store.sh whole, on a directory in place of the NVMe: only the commands that need a
+    device or root are fakes. `mounted` and the store's directory are the mount."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store, self.archive, self.fakes = (self.root / n for n in ("store", "archive", "bin"))
+        for d in (self.store, self.archive, self.fakes):
+            d.mkdir()
+        self.ready, self.partial = self.root / "ready", self.root / "run/store-partial"
+        mounted = self.root / "mounted"
+        for name, body in {
+            "mountpoint": f'[ -e "{mounted}" ]',
+            "mount": f'touch "{mounted}"',
+            "umount": f'echo umount >> "{self.root}/log"; [ ! -e "{self.root}/busy" ] || exit 32; '
+                      f'rm "{mounted}"; find "{self.store}" -mindepth 1 -delete',
+            "mkfs.btrfs": f'echo "mkfs $*" >> "{self.root}/log"',
+            "findmnt": "echo /dev/root1", "chown": ":",
+            "lsblk": 'case "$*" in *PKNAME*) echo root;; *) echo "nvme1n1 Amazon EC2 NVMe Instance Storage";; esac',
+            # the staging is on for a large /dev/shm; straight into the store here
+            "df": "echo 0",
+        }.items():
+            (self.fakes / name).write_text(f"#!/bin/bash\n{body}\n")
+            (self.fakes / name).chmod(0o755)
+        source = (HERE / "host/store.sh").read_text()
+        for old, new in {"\nM=/mnt/fcvm-btrfs\n": f"\nM={self.store}\n",
+                         "\nARCHIVE=/var/lib/fcvm-fleet/store\n": f"\nARCHIVE={self.archive}\n",
+                         "/etc/fcvm-fleet/store.env": str(self.root / "store.env")}.items():
+            self.assertIn(old, source)
+            source = source.replace(old, new)
+        self.script = self.root / "store.sh"
+        self.script.write_text(source)
+        content = self.root / "content"
+        for name in ("a", "b"):
+            (content / name).mkdir(parents=True)
+            (content / name / "file").write_text(name)
+        (self.archive / "parts").write_text("part-00\npart-01\n")
+        for part, args in {"dirs": ["--no-recursion", ".", "./a", "./b"], "part-00": ["./a/file"],
+                           "part-01": ["./b/file"]}.items():
+            subprocess.run(f"tar -c -C {shlex.quote(str(content))} {' '.join(args)} | zstd -q > "
+                           f"{shlex.quote(str(self.archive / part))}.tar.zst", shell=True, check=True)
+
+    def start(self):
+        p = subprocess.Popen(["bash", str(self.script)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env={"PATH": f"{self.fakes}:{os.environ['PATH']}", "STORE_READY_FILE": str(self.ready),
+                                  "STORE_PARTIAL_FILE": str(self.partial)})
+
+        def end():  # a test that failed leaves no run behind
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdout.close()
+        self.addCleanup(end)
+        return p
+
+    def run_store(self):
+        p = self.start()
+        out, _ = p.communicate(timeout=120)
+        return p.returncode, out
+
+    def log(self, word):
+        path = self.root / "log"
+        return [line for line in path.read_text().splitlines() if line.startswith(word)] if path.exists() else []
+
+    def whole(self):
+        return {str(f.relative_to(self.store)) for f in self.store.rglob("*") if f.is_file()} == {"a/file", "b/file"}
+
+    def test_a_whole_store_is_kept_by_the_next_run(self):
+        rc, out = self.run_store()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.whole() and self.ready.exists() and not self.partial.exists())
+        before = self.ready.read_bytes()
+        rc, out = self.run_store()
+        self.assertEqual((rc, len(self.log("mkfs")), self.ready.read_bytes()), (0, 1, before), out)
+        self.assertIn("already mounted", out)
+        # no discard of the devices before the format (2.9 s of a g4dn.metal's boot)
+        self.assertIn(" -K ", self.log("mkfs")[0])
+
+    def test_a_failed_restore_is_never_taken_for_a_store(self):
+        # Starting the agent starts the store unit again (Requires=). The second run found the
+        # first one's mount, exited 0, and the agent would have started on a partial store.
+        part = self.archive / "part-01.tar.zst"
+        good = part.read_bytes()
+        part.write_bytes(good[:len(good) // 2])
+        self.ready.write_text("an earlier boot's")
+        for run in ("first", "again"):
+            with self.subTest(run=run):
+                rc, out = self.run_store()
+                self.assertNotEqual(rc, 0, out)
+                self.assertFalse(self.ready.exists(), "a failed restore left a ready file")
+        # A mount that cannot be undone is refused, not used.
+        (self.root / "busy").touch()
+        self.assertNotEqual(self.run_store()[0], 0)
+        self.assertFalse(self.ready.exists())
+        (self.root / "busy").unlink()
+        # Once the parts can be read the next run restores the store whole.
+        part.write_bytes(good)
+        rc, out = self.run_store()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.whole() and self.ready.exists())
+
+    def test_a_run_during_a_restore_waits_for_it(self):
+        # The first restore holds at a part (a FIFO) until the test writes it.
+        part = self.archive / "part-01.tar.zst"
+        good = part.read_bytes()
+        part.unlink()
+        os.mkfifo(part)
+        first = self.start()
+        deadline = time.monotonic() + 120
+        while True:  # a writer's open is refused (ENXIO) until the restore reads the part
+            try:
+                fd = os.open(part, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                self.assertEqual(e.errno, errno.ENXIO)
+            self.assertIsNone(first.poll(), "the restore ended before it read the part")
+            self.assertLess(time.monotonic(), deadline, "the restore never read the part")
+            time.sleep(0.01)
+        os.set_blocking(fd, True)
+        with open(fd, "wb") as fifo:
+            second = self.start()
+            # The second run has opened the lock file and waits on it: the kernel lists the waiter.
+            lock = Path(f"{self.partial}.lock")
+
+            def waiting():
+                return lock.exists() and any("->" in line and f":{lock.stat().st_ino} " in line
+                                             for line in Path("/proc/locks").read_text().splitlines())
+            while not waiting():
+                self.assertIsNone(second.poll(), "the second run ended while the store was being restored")
+                self.assertLess(time.monotonic(), deadline, "the second run never waited on the lock")
+                time.sleep(0.01)
+            self.assertFalse(self.ready.exists())
+            fifo.write(good)
+        out = first.communicate(timeout=120)[0]
+        again = second.communicate(timeout=120)[0]
+        self.assertEqual((first.returncode, second.returncode), (0, 0), out + again)
+        self.assertIn("already mounted", again)
+        self.assertTrue(self.whole())
+        self.assertEqual(len(self.log("mkfs")), 1)
+
+    def test_the_agent_starts_only_after_the_store_unit_succeeded(self):
+        unit = (HERE / "host/fcvm-fleet-agent.service").read_text()
+        for key in ("Requires", "After"):
+            self.assertIn("fcvm-fleet-store.service", re.search(rf"(?m)^{key}=(.*)$", unit)[1].split())
 
 
 def host_record(path):
