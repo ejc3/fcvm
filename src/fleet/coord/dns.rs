@@ -247,6 +247,7 @@ impl Cloudflare {
         if let Some(b) = body {
             req = req.json(&b);
         }
+        let _permit = super::lease::pass().await?;
         let r = req
             .send()
             .await

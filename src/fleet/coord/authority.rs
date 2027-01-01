@@ -146,12 +146,15 @@ pub struct Zone {
     /// Owner name (lower case, no trailing dot) to addresses.
     pub a: BTreeMap<String, Vec<Ipv4Addr>>,
     pub aaaa: BTreeMap<String, Vec<Ipv6Addr>>,
+    /// A standby's copy of the holder's stored records: a name it lacks may exist at the
+    /// holder, so it is answered SERVFAIL (ask again), never NXDOMAIN.
+    pub partial: bool,
 }
 
 impl Zone {
     /// Same records, whatever the serial.
     pub fn same_records(&self, other: &Zone) -> bool {
-        self.a == other.a && self.aaaa == other.aaaa
+        self.a == other.a && self.aaaa == other.aaaa && self.partial == other.partial
     }
 }
 
@@ -234,6 +237,7 @@ const T_AXFR: u16 = 252;
 const T_ANY: u16 = 255;
 
 const FORMERR: u16 = 1;
+const SERVFAIL: u16 = 2;
 const NXDOMAIN: u16 = 3;
 const NOTIMP: u16 = 4;
 const REFUSED: u16 = 5;
@@ -529,6 +533,14 @@ fn lookup(cfg: &ZoneConfig, zone: &Zone, q: &Query) -> Reply {
         .any(|o| o.ends_with(&below))
     {
         return negative(0);
+    }
+    if zone.partial {
+        return Reply {
+            rcode: SERVFAIL,
+            aa: false,
+            answer: vec![],
+            authority: vec![],
+        };
     }
     negative(NXDOMAIN)
 }
@@ -1531,6 +1543,43 @@ mod tests {
         let r = read(&out);
         assert_eq!(r.answer, vec![(T_A, RECORD_TTL, vec![192, 0, 2, 1])]);
         assert!(r.aa);
+    }
+
+    /// A standby answers what the holder stored and denies nothing: a launch name or an ACME
+    /// challenge the holder has not stored yet exists there.
+    #[test]
+    fn a_standby_answers_its_copy_and_denies_no_name() {
+        let copy = Zone {
+            partial: true,
+            ..zone()
+        };
+        let ask = |cfg: &ZoneConfig, name: &str, t| {
+            read(&respond(cfg, &copy, &query(name, t, None), false).unwrap())
+        };
+        for name in copy.aaaa.keys() {
+            let r = ask(&cfg(), name, T_AAAA);
+            assert_eq!(
+                (r.rcode, r.aa, r.answer.len()),
+                (0, true, 1),
+                "{name}: {r:?}"
+            );
+        }
+        let missing = format!("slot-9-zzzzzzzz.{}", cfg().apex);
+        let r = ask(&cfg(), &missing, T_AAAA);
+        assert_eq!(
+            (r.rcode, r.aa, r.authority.len()),
+            (SERVFAIL, false, 0),
+            "{r:?}"
+        );
+        let txt = ZoneConfig {
+            acme: Acme::Txt(ChallengeTxt::new(&cfg().acme_name())),
+            ..cfg()
+        };
+        assert_eq!(ask(&txt, &txt.acme_name(), T_TXT).rcode, SERVFAIL);
+        assert!(
+            !copy.same_records(&zone()),
+            "the holder's zone replaces the copy"
+        );
     }
 
     #[test]
