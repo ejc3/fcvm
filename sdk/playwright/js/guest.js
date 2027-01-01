@@ -1,10 +1,12 @@
 // Runs in the VM: one browser behind Playwright's own server. The control port answers, and fcvm
 // takes the snapshot, when the browser has drawn a page. What to run comes in a file (vm.js). So a restored VM has a warm browser.
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const { once } = require('events');
+const { pipeline } = require('stream/promises');
 const PLAYWRIGHT = '/opt/fcvm/node_modules/playwright-core';
 const playwright = require(PLAYWRIGHT);
 const CONFIG = '/opt/fcvm/config';
@@ -43,12 +45,18 @@ async function ours({ version, url, sha256 }) {
   if (browsers.find(({ name }) => name === 'chromium-headless-shell')?.browserVersion !== version) return undefined;
   const answer = await fetch(url);
   if (!answer.ok) throw new Error(`${url} answered ${answer.status}`);
-  const archive = Buffer.from(await answer.arrayBuffer());
-  const got = crypto.createHash('sha256').update(archive).digest('hex');
-  if (got !== sha256) throw new Error(`${url} has the SHA-256 ${got}, not ${sha256}`);
   const dir = '/opt/fcvm/chromium';
   fs.mkdirSync(dir);
-  execFileSync('tar', ['--zstd', '-xf', '-', '-C', dir], { input: archive, stdio: ['pipe', 'inherit', 'inherit'] });
+  // Through a pipe: whatever this process holds or leaves unwritten when the snapshot is taken, every restored VM pays for.
+  const tar = spawn('tar', ['--zstd', '-xf', '-', '-C', dir], { stdio: ['pipe', 'inherit', 'inherit'] });
+  const unpacked = once(tar, 'close');
+  const hash = crypto.createHash('sha256');
+  await pipeline(answer.body, async function* (parts) { for await (const part of parts) { hash.update(part); yield part; } }, tar.stdin);
+  const [code] = await unpacked;
+  if (code !== 0) throw new Error(`tar ended with ${code}`);
+  const got = hash.digest('hex');
+  if (got !== sha256) throw new Error(`${url} has the SHA-256 ${got}, not ${sha256}`);
+  execFileSync('sync');
   return `${dir}/chrome-headless-shell`;
 }
 

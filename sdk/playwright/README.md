@@ -120,7 +120,8 @@ and the snapshot already made:
 
 The memory is the proportional set size of the processes behind the eight browsers, divided by eight. For a VM
 that is all of its memory in use, with its kernel. To repeat it, in `sdk/playwright/js`: `npm install`,
-`npx playwright install chromium`, `node test/bench.mjs`.
+`npx playwright install chromium`,
+`FCVM_PLAYWRIGHT_IMAGE=mcr.microsoft.com/playwright:v1.66.1-noble node test/bench.mjs`.
 
 ## Isolation
 

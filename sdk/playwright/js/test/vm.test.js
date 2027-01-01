@@ -47,6 +47,21 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
   });
 }
 
+// The MiB of their own that the VMs which this process started have written.
+function written(root) {
+  const processes = fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
+    try {
+      const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+      return [{ pid: Number(pid), name: /^Name:\s+(.*)/m.exec(status)[1], parent: Number(/^PPid:\s+(\d+)/m.exec(status)[1]) }];
+    } catch {
+      return [];
+    }
+  });
+  const under = (parent) => processes.filter((one) => one.parent === parent).flatMap((one) => [one, ...under(one.pid)]);
+  return under(root).filter(({ name }) => name.startsWith('firecracker'))
+    .reduce((sum, { pid }) => sum + Number(/^Private_Dirty:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8'))[1]), 0) / 1024;
+}
+
 describe('the Chromium in the VM', GUARD, () => {
   const program = async (options) => {
     const browser = await fcvm.chromium.launch(options);
@@ -60,6 +75,21 @@ describe('the Chromium in the VM', GUARD, () => {
 
   test("is fcvm's build on arm64, and Playwright's elsewhere", async () => {
     assert.match(await program(), process.arch === 'arm64' ? /^\/opt\/fcvm\/chromium\// : /^\/ms-playwright\//);
+  });
+
+  // What the VM writes is its own; the rest of its memory is one copy for all VMs of the snapshot. A file unpacked or a
+  // download held just before the snapshot was 300 MiB more of it in every VM.
+  test('leaves most of the memory shared with the snapshot', async () => {
+    const browser = await fcvm.chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await page.goto('data:text/html,<h1>ready</h1>');
+      await new Promise((resolve) => { setTimeout(resolve, 1500); });
+      const own = written(process.pid);
+      assert.ok(own > 1 && own < 150, `the VM wrote ${own} MiB`);
+    } finally {
+      await browser.close();
+    }
   });
 
   test('is that of an image that was named', async () => {
