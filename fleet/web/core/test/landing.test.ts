@@ -19,15 +19,15 @@ const PANELS: Record<LandingPage, string[]> = {
 describe("landing text", () => {
   for (const page of Object.keys(LINES) as LandingPage[]) {
     it(`${page}: the line and the panel are the agreed words`, () => {
-      const v = landingView(page);
+      const v = landingView(page, { comparison: true });
       expect(v.line).toBe(LINES[page]);
       expect(v.shared).toBe(SHARED_LINE);
       expect(landingPanelText(v)).toEqual([SHARED_LINE, LINES[page], ...PANELS[page]]);
     });
   }
   it("the Wall says EC2 only without Lambda", () => {
-    expect(landingPanelText(landingView("wall")).join(" ")).toContain("EC2");
-    const lambda = landingPanelText(landingView("wall", { lambda: true })).join(" ");
+    expect(landingPanelText(landingView("wall", { comparison: true })).join(" ")).toContain("EC2");
+    const lambda = landingPanelText(landingView("wall", { lambda: true, comparison: true })).join(" ");
     expect(lambda).not.toContain("EC2");
     expect(lambda).toContain("started on AWS the usual way");
   });

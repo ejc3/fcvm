@@ -383,9 +383,6 @@ fn kernel_versions(value: &toml::Value, path: &str, found: &mut Vec<(String, Str
 /// (5949004d7032 and two follow-ups), which replaced the patch fcvm carried for
 /// it, and 6.18.56 took the nested_mmus lifetime rework (e5843f4effaa), which
 /// `nv2-targeted-shadow-s2-unmap.patch` is ported onto.
-///
-/// The mountinfo A/B pair stays on 6.16.1 on purpose. It times reads of
-/// /proc/self/mountinfo, runs no container, and is not deployable.
 #[test]
 fn deployable_kernel_profiles_pin_a_supported_working_kernel() {
     let config = repo_file("rootfs-config.toml");

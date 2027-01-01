@@ -1,0 +1,19 @@
+{
+ "campaign": "blood-browser-20261231",
+ "fcvm_commit": null,
+ "files": [
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261231/sites/arms.json",
+   "sha256": "0f7bee0ac16909958c281e95bdf9f4170280e55109a0554f744e7d87435f290d",
+   "size": 2031
+  },
+  {
+   "path": "bench/blood-browser/results/blood-browser-20261231/sites/rows.jsonl",
+   "sha256": "49159b9a2ada8b70fb7cbff0ec6419d7268b629ac45d6785c83582a6befa010b",
+   "size": 104578
+  }
+ ],
+ "records_commit": "070c28300402040e30ae46388ce0aff2b3219ef0",
+ "repository": "ejc3/fcvm-bench-records",
+ "schema": 1
+}

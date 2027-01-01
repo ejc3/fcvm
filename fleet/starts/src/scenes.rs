@@ -326,24 +326,23 @@ const NEW_YEAR_BURSTS: [Burst; 7] = [
     burst(28.0, 3.0, 14, (64, 214, 152)),
 ];
 
-/// Mark `text` in digits of `scale` flaps a cell, centred, its top at `top`: a flap gets 1 plus
-/// its row of the digit. `shown` picks the cells by digit and row.
+/// Mark `text` in digits of `scale` flaps a cell, its top left at `left` and `top`: a flap gets 1
+/// plus its row of the digit. `shown` picks the digits.
 fn mark_digits(
     marks: &mut [u8],
     text: &str,
     scale: usize,
-    top: usize,
-    shown: impl Fn(u32, usize) -> bool,
+    (left, top): (usize, usize),
+    shown: impl Fn(u32) -> bool,
 ) {
     let cols = usize::from(BOARD_COLS);
     let pitch = 3 * scale + 2;
-    let left = (cols + 2 - text.len() * pitch) / 2;
     for (i, digit) in text.bytes().enumerate() {
         let rows = DIGITS[usize::from(digit - b'0')];
         for y in 0..5 * scale {
             let row = y / scale;
             for x in 0..3 * scale {
-                if shown(i as u32, row) && (rows[row] >> (2 - x / scale)) & 1 == 1 {
+                if shown(i as u32) && (rows[row] >> (2 - x / scale)) & 1 == 1 {
                     marks[(top + y) * cols + left + i * pitch + x] = row as u8 + 1;
                 }
             }
@@ -377,9 +376,12 @@ fn draw_marks(buf: &mut [u8], marks: &[u8]) {
     }
 }
 
-/// A countdown from 10 under falling glitter, then the year, its greeting and fireworks. A number
-/// replaces the last one from the top down over three steps, and the year and the greeting come
-/// and go a piece at a step, because every changed flap is a microVM.
+/// A countdown from 10 under falling glitter, then the year, its greeting and fireworks. Every
+/// changed flap is a microVM, and with music on those of a beat share the host's slots
+/// (`MAX_DEFAULT_SLOTS`, 128). A number replaces the last one in one step, so that it lands on one
+/// beat. The 1 of 10 comes a beat ahead, at the loop's end, and its 0 stands where the 9 will. The
+/// year comes in two halves. It goes a digit at a step, before that 1, and the greeting two
+/// letters at a step.
 fn render_new_year(buf: &mut [u8], step: u32) {
     let s = step % (MIDNIGHT + PARTY_STEPS);
     let (cols, rows) = (u32::from(BOARD_COLS), u32::from(BOARD_ROWS));
@@ -417,24 +419,22 @@ fn render_new_year(buf: &mut [u8], step: u32) {
             }
         }
     }
-    // The rows of the new number, two more at a step, and under them what is left of the last one.
     let mut marks = [0u8; BOARD_TILES];
-    let number = 10u32.saturating_sub(s / COUNT_STEPS);
-    let turned = |row: usize| row / 2 <= (s % COUNT_STEPS) as usize;
-    if number > 0 {
-        mark_digits(&mut marks, &number.to_string(), 3, 5, |_, row| turned(row));
-    }
-    if number < 10 && s < MIDNIGHT + COUNT_STEPS {
-        let last = (number + 1).to_string();
-        mark_digits(&mut marks, &last, 3, 5, |_, row| !turned(row));
-    }
     let NewYear { year, greeting } = NEW_YEAR;
     let party = s.checked_sub(MIDNIGHT);
     if let Some(party) = party {
-        let leave = PARTY_STEPS - year.len() as u32;
-        mark_digits(&mut marks, year, 2, 8, |digit, _| {
-            digit <= party && party < leave + digit
+        let leave = PARTY_STEPS - 2 - year.len() as u32;
+        mark_digits(&mut marks, year, 2, (5, 8), |digit| {
+            digit / 2 <= party && party < leave + digit
         });
+    }
+    let number = 10u32.saturating_sub(s / COUNT_STEPS);
+    if number == 10 || s >= NEW_YEAR_STEPS - 2 {
+        mark_digits(&mut marks, "10", 3, (4, 5), |digit| {
+            digit == 0 || number == 10
+        });
+    } else if number > 0 {
+        mark_digits(&mut marks, &number.to_string(), 3, (15, 5), |_| true);
     }
     draw_marks(buf, &marks);
     let Some(party) = party else {
@@ -789,7 +789,7 @@ mod tests {
     fn fireworks_and_new_year_are_the_pages() {
         assert_eq!(digest(3, 0..BURST_STEPS), 3_095_683_116);
         let steps = (0..=MIDNIGHT + PARTY_STEPS).chain([u32::MAX]);
-        assert_eq!(digest(NEW_YEAR_SCENE, steps), 654_037_864);
+        assert_eq!(digest(NEW_YEAR_SCENE, steps), 2_641_090_674);
     }
 
     const FULL_BOARD_DIGEST: u32 = 2_479_421_670;

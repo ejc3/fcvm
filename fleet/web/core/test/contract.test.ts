@@ -103,7 +103,7 @@ describe(`the coordinator's snapshot states (#1146 at ${fixture.source.commit})`
     expect(sb.races.map((r) => r.ec2?.time_ms ?? null)).toEqual(wire.map((r) => r.ec2?.time_ms ?? null));
     // With no scoreboard, the newest race the coordinator kept still gives the strip its line.
     const gen = parse(fixture.views["02_relaunch_generations"]!);
-    expect(lastRaceLine({ ...gen, scoreboard: { fcvm: null, ec2: null } })).toBe("Last race: fcvm back in 4.0 s");
+    expect(lastRaceLine({ ...gen, scoreboard: { fcvm: null, ec2: null } })).toBe("Last restart: fcvm back in 4.0 s");
     const power = parse(fixture.views["20_power"]!).fleet.power;
     expect(power.wakes).toEqual([{ started_at: 400_000, awake_at: 481_000, gpus: 4 }]);
     expect(wakeMedianMs(power)).toBe(81_000);

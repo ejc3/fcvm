@@ -32,6 +32,7 @@
 //
 // core/test/explainer.test.ts holds every card to its bounds and the cookie to its format.
 
+import { EC2_COMPARISON } from "./flags.ts";
 import { SHARED_LINE } from "./landing.ts";
 
 /** The seven views of the page, as `?mode=` names them; anything else is the wall. */
@@ -64,21 +65,26 @@ export const REOPEN = "About this demo";
 
 const TRY = "Try";
 
-export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
-  wall: {
+/** The wall's card, with or without the comparison with AWS's GPUs (core/flags.ts). */
+export function wallExplainer(comparison: boolean): Explainer {
+  return {
     title: "The wall",
     body: [
-      "This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. Left: each GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.",
-      "Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running.",
+      `This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. ${comparison ? "Left: each" : "Each"} GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.`,
+      ...(comparison ? ["Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running."] : []),
       "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them; a video plays meanwhile.",
     ],
     listTitle: TRY,
     list: [
-      "Press Restart all and compare how long each half takes to return.",
+      comparison ? "Press Restart all and compare how long each half takes to return." : "Press Restart all and see how long the GPUs take to return.",
       "On desktop, where offered, borrow a GPU with your own camera.",
       "Open Direct the scene to write a word into the picture.",
     ],
-  },
+  };
+}
+
+export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
+  wall: wallExplainer(EC2_COMPARISON),
   phones: {
     title: "Phones",
     body: [
@@ -131,7 +137,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     title: "One VM per page",
     body: [
       "This compares two ways to render the same web pages, on one host with no GPU.",
-      "Left: each render restores a new fcvm VM from a snapshot of running, unmodified Chromium, renders one page and discards the VM. Right: Cloudflare's Kitesurf engine, a release build on workerd (the open-source Workers runtime), kept warm.",
+      "Left: each render restores a new fcvm VM from a snapshot of our running Chromium build, renders one page and discards the VM. Right: Cloudflare's Kitesurf engine, a release build on workerd (the open-source Workers runtime), kept warm.",
       "Each side gets the same number of pinned CPUs and adds renders in flight until its CPUs are full or render time spikes. The pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from the host.",
     ],
     listTitle: TRY,

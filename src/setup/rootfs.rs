@@ -2960,10 +2960,16 @@ pub(crate) async fn run_streamed(
     })
 }
 
-/// Run `one` up to `attempts` times, until a run ends on its own (with any exit status) before
-/// its limit. A run that reached its limit is reported by name, with its last output, and run
-/// again; when every attempt reached it, the error says so. `limit` and `limit_var` (the
-/// variable that sets it) are only for the messages: `one` applies the limit.
+/// The exit status of a `podman run` that failed before its container ran: an image that could
+/// not be pulled, say.
+const PODMAN_NEVER_RAN: i32 = 125;
+
+/// Run `one`, a container, up to `attempts` times, until a run of the container ends on its own
+/// (with any exit status) before its limit. A run that reached its limit is reported by name,
+/// with its last output, and run again; when the last attempt reached it, the error says so. A
+/// container podman could not run is tried again after attempt*10 s, and the last attempt's
+/// status is returned. `limit` and `limit_var` (the variable that sets it) are only for the
+/// messages: `one` applies the limit.
 async fn run_attempts<T, F, Fut>(
     what: &str,
     attempts: u32,
@@ -2977,10 +2983,24 @@ where
 {
     for attempt in 1..=attempts {
         let (run, held) = one(attempt).await?;
-        if run.status.is_some() {
+        let never_ran = run.status.and_then(|s| s.code()) == Some(PODMAN_NEVER_RAN);
+        if run.status.is_some() && (!never_ran || attempt == attempts) {
             return Ok((attempt, run, held));
         }
         let last_lines = run.tail.join("\n");
+        if never_ran {
+            let wait = std::time::Duration::from_secs(u64::from(attempt) * 10);
+            warn!(
+                attempt,
+                attempts,
+                "{what} attempt {attempt}/{attempts} did not start its container; trying again in \
+                 {}s. Its output ended with:\n{last_lines}",
+                wait.as_secs()
+            );
+            drop(held);
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         let phases = run
             .phases
             .as_deref()
@@ -2988,8 +3008,8 @@ where
             .unwrap_or_default();
         if attempt == attempts {
             bail!(
-                "{what} ran past its {}s limit ({limit_var}) in all {attempts} attempts and was \
-                 stopped each time.{phases} The last attempt's output ended with:\n{last_lines}",
+                "{what} ran past its {}s limit ({limit_var}) in the last of its {attempts} attempts and \
+                 was stopped.{phases} That attempt's output ended with:\n{last_lines}",
                 limit.as_secs()
             );
         }
@@ -4114,10 +4134,43 @@ mod tests {
             "the step",
             "7s limit",
             "EXAMPLE_SECS",
-            "all 3 attempts",
+            "the last of its 3 attempts",
             "still stuck",
         ] {
             assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// Podman exits 125 when it never ran the container. A registry's 502 on the image's
+    /// manifest ended setup at the first of its three attempts this way. The step's own
+    /// failures are not tried again, and the last attempt's are returned.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_podman_never_started_is_tried_again() {
+        let limit = std::time::Duration::from_secs(7);
+        for (codes, used, waited) in [
+            (vec![125, 0], 2, 10),
+            (vec![125, 125, 125], 3, 30),
+            (vec![100], 1, 0),
+        ] {
+            let began = tokio::time::Instant::now();
+            let (attempt, run, ()) = run_attempts("the step", 3, limit, "EXAMPLE_SECS", |a| {
+                let code = codes[a as usize - 1];
+                async move {
+                    use std::os::unix::process::ExitStatusExt;
+                    let run = StreamedRun {
+                        status: Some(std::process::ExitStatus::from_raw(code << 8)),
+                        tail: vec!["502 Bad Gateway".to_string()],
+                        elapsed: std::time::Duration::ZERO,
+                        phases: None,
+                    };
+                    Ok((run, ()))
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempt, used, "{codes:?}");
+            assert_eq!(began.elapsed().as_secs(), waited, "{codes:?}");
+            assert_eq!(run.status.unwrap().code(), codes.last().copied());
         }
     }
 
@@ -4581,8 +4634,8 @@ branch = "agent/nv2"
     /// in a flag no ioctl reads, so a snapshot does not hold it, and a clone restored
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
-        // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b",
+        // [firecracker]: the default, btrfs and nested profiles.
+        "f4e00ba7193b6238286927da73bb062aaf81435a",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4594,9 +4647,9 @@ branch = "agent/nv2"
     /// disabled: all sixteen SGIs of each vCPU (#2172).
     const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
-        // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
+        // carries the fix as its own commit (4fbc6b230, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b",
+        "f4e00ba7193b6238286927da73bb062aaf81435a",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4607,7 +4660,7 @@ branch = "agent/nv2"
     /// asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
     const SAVES_SPI_LINES_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs and nested profiles.
-        "6fe66e5275ebc17ef96427d6ca5b39e2c138db2b",
+        "f4e00ba7193b6238286927da73bb062aaf81435a",
         // gpu.arm64: the same commit cherry-picked onto the gpu chain.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];

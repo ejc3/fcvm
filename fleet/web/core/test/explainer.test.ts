@@ -3,6 +3,7 @@ import {
   EXPLAINER_COOKIE_MAX_AGE_S,
   EXPLAINER_MODES,
   EXPLAINERS,
+  wallExplainer,
   explainedCookie,
   explainedFrom,
   explainedFromCookieHeader,
@@ -69,7 +70,7 @@ describe("the explainer cards", () => {
 
 describe("the wall's card", () => {
   it("names every kind of machine the wall's halves run on (core/view.ts KIND_NAME)", () => {
-    const text = EXPLAINERS.wall.body.join(" ");
+    const text = wallExplainer(true).body.join(" ");
     expect(text).toContain("fcvm VM");
     expect(text).toContain("EC2 machines");
     expect(text).toContain("Lambda environments");

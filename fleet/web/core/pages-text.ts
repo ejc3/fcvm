@@ -5,8 +5,8 @@
 // pins each one; `isPageText` is how the tests check that a string on the page is one of them.
 //
 // Source notes behind the Setup lists (the owner's ruling: notes, not page text). The campaign
-// is renders-20261226: one boot, kernel 7.3.8-fcvm-43c13c1cb444, summary in
-// bench/chromium/results/renders-20261226-summary.json. Kitesurf's bundle is
+// is renders-20261231: one boot, kernel 7.3.8-fcvm-bb92aa3e308c, summary in
+// bench/chromium/results/renders-20261231-summary.json. Kitesurf's bundle is
 // //packages/engine:dist in Bazel's default mode, which is what the repository's deploy builds;
 // against -c opt (regimes bundle-*) it measured the same at its limit and at one in flight.
 // The campaign's host records give the kernel command line as kvm-arm.mode=nested arm64.nv2.
@@ -23,7 +23,7 @@ export const LANDING_PHONE = "A new VM per render on the left; Cloudflare's Kite
 /** The halves' names, as TEXT.md's tables name them. */
 export const SIDE_NAMES = { fcvm: "fcvm", kitesurf: "Kitesurf" } as const;
 
-export const fcvmHeader = (vcpus: string) => `Unmodified Chromium in a new ${vcpus}-vCPU microVM per render.`;
+export const fcvmHeader = (vcpus: string) => `Our Chromium build in a new ${vcpus}-vCPU microVM per render.`;
 export const KITESURF_HEADER = "Release build on workerd, kept warm.";
 export const SETUP = "Setup";
 /** Kitesurf's header while a Chromium-only transform is set. */
@@ -127,11 +127,22 @@ export const setupRecycled = (n: string) => `engines recycled at ${n} GiB`;
 export const setupInFlight = (n: string) => `${n} renders in flight`;
 export const setupPinned = (k: string) => `${k} pinned CPUs a side`;
 
+/** What was done to make the fcvm side fast, under its Setup list. The gain is the recorded run's `alone-fcvm` against `alone-stock`. */
+export const FAST = "What makes it fast";
+export const FAST_ITEMS = [
+  "Chromium's code is laid out in the order a render uses it.",
+  "The parts of Chromium a render reads are loaded before the snapshot.",
+  "It writes the screenshot straight to shared memory.",
+  "VMs share the snapshot's memory until they write to it.",
+  "Each VM's network is ready before the VM starts.",
+] as const;
+export const FAST_GAIN: Linked = { before: "Running alone, 43.6 renders a second with ", link: "our Chromium build", after: ", 29.6 with the stock one (December 31, 2026)." };
+
 // ---- What is this? ---------------------------------------------------------------------------
 
 export const WHAT_IS = "What is this?";
 export const whatIs1 = (n: string) => `The ${n} pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.`;
-export const WHAT_IS_2 = "Left: each render restores a Firecracker microVM from a snapshot of running, unmodified Chromium. The restore is inside every time shown.";
+export const WHAT_IS_2 = "Left: each render restores a Firecracker microVM from a snapshot of our running Chromium build. The restore is inside every time shown.";
 export const WHAT_IS_3 = "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.";
 export const whatIs4 = (k: string, m: string) =>
   `Each side has the same ${k} pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for ${m} minutes, then tries one more.`;
@@ -152,6 +163,9 @@ export const TABLE_CAPTION = "This setup, on the replay";
 export const tableSub = (campaign: string, date: string, instance: string, kernel: string) => `${campaign}, ${date}, ${instance}, kernel ${kernel}; both sides running at their limit.`;
 export const NO_RECORDED_RUN = "No recorded run of this setup yet.";
 export const HOSTED_LINE: Linked = { before: "Cloudflare's hosted Browser Run on the live sites: see the ", link: "benchmark report", after: "." };
+/** Which Chromium the left side runs, with its patches and build scripts. */
+export const BUILD_URL = "https://github.com/ejc3/fcvm/tree/main/bench/chromium-min";
+export const BUILD_LINE: Linked = { before: "fcvm runs ", link: "our Chromium build", after: "." };
 export const linkedText = (l: Linked) => `${l.before}${l.link}${l.after}`;
 
 // ---- strings TEXT.md does not give ---------------------------------------------------------------
@@ -252,6 +266,9 @@ const LITERALS: string[] = [
   GROUP_CHROMIUM,
   ...Object.values(TRANSFORM_LABELS),
   SETUP_RELEASE,
+  FAST,
+  ...FAST_ITEMS,
+  linkedText(FAST_GAIN),
   WHAT_IS,
   WHAT_IS_2,
   WHAT_IS_3,
@@ -262,6 +279,8 @@ const LITERALS: string[] = [
   TABLE_CAPTION,
   NO_RECORDED_RUN,
   linkedText(HOSTED_LINE),
+  linkedText(BUILD_LINE),
+  BUILD_LINE.link,
   NOT_IN_TEXT.oneOfEachPage,
   NOT_IN_TEXT.failedRow,
   NOT_IN_TEXT.justNow,

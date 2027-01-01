@@ -1,0 +1,6 @@
+# The Chromium image with bench/chromium-min's build in place of Debian's, set and read ahead as pages mode's image is.
+FROM localhost/bb-chromium
+COPY shell/ /opt/shell/
+COPY chromium.sh /usr/local/bin/chromium
+ENV CM_PRELOAD=touched CHROMIUM_EXTRA_FLAGS="--force-color-profile=srgb --disable-lcd-text --font-render-hinting=slight --force-device-scale-factor=1 --lang=en-US --js-flags=--max-semi-space-size=1"
+RUN chmod 755 /usr/local/bin/chromium && /usr/local/bin/chromium --version

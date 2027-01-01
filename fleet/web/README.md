@@ -10,13 +10,17 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 
 | view | address | what it shows |
 |---|---|---|
-| Wall | `/` | one image tiled across every GPU, fcvm on the left and AWS (EC2, and Lambda tiles when the fleet has them) on the right, and the race when every GPU restarts |
+| Wall | `/` | one image tiled across every fcvm GPU, and how long they take when every GPU restarts; with the EC2 comparison on, AWS's GPUs (EC2, and Lambda) on the right and the race between the two |
 | Phones | `/?mode=phones` | Android phones in GPU VMs, as one picture or apart in bezels, one of them borrowable |
 | Starts | `/?mode=starts` (`&scene=new-year` opens it on that scene) | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
 | Potato | `/?mode=potato` | the hot potato game: a ring of CPU-only VMs that sleep and wake as the ball passes |
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |
 | Pages | `/?mode=pages` | "One VM per page": the same pages rendered by fcvm and by Kitesurf, side by side |
+
+The EC2 comparison is switched off. It takes both `EC2_COMPARISON` in `core/flags.ts` (the text
+written into the page, `/boot-race`, and the asleep view) and a coordinator with EC2 tiles
+(`--ec2-tiles`); awake, the page draws whichever halves the coordinator's state has.
 
 `/boot-race` is separate: a static page of one recorded campaign from `bench/boot-race`
 (`app/boot-race/summary.json`), checked when the page is built (`core/boot-race.ts`).
@@ -27,7 +31,7 @@ Locally every view runs against a mock fleet (`mock/`).
 
 | | |
 |---|---|
-| ![A race mid-way: fcvm back, EC2 waiting for spot capacity](docs/screenshots/race-mid.jpg) | ![After the race](docs/screenshots/race-after.jpg) |
+| ![A restart mid-way](docs/screenshots/race-mid.jpg) | ![After the restart](docs/screenshots/race-after.jpg) |
 | ![Hovering a tile](docs/screenshots/wall-hover.jpg) | ![The Play drawer](docs/screenshots/play-drawer.jpg) |
 | ![An opened VM](docs/screenshots/tile-opened.jpg) | ![A viewer's own GPU](docs/screenshots/own-gpu.jpg) |
 | ![The borrowed tile, as another viewer sees it](docs/screenshots/own-gpu-borrowed-tile.jpg) | ![A failed VM and a reclaimed host](docs/screenshots/failure-failed-and-reclaimed.jpg) |
@@ -97,6 +101,7 @@ pnpm lint && pnpm typecheck && pnpm test     # oxlint, tsc, vitest (core/test, m
 pnpm build && pnpm test:e2e      # every Playwright config, as the three CI shards run them
 pnpm build && pnpm exec playwright test -c playwright.<view>.config.ts   # one view's suite (the wall's: playwright.config.ts)
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
+FLEET_MOCK_EC2_GPUS=0 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm exec playwright test --project=screenshots --no-deps   # the wall's, as shipped (EC2 comparison off)
 pnpm cf:build && scripts/worker-smoke.sh <port>   # serve the built Worker (uses <port> to <port>+4)
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 ```
@@ -690,6 +695,6 @@ no vector ends with (a borrowed tile's `borrowed`, `gpu_stats`, the agent's `ack
 The mock encodes H.264 baseline with libx264 (`q` as constant quality 14, 18, 22 or 26) rather
 than High with NVENC, lays each side out in proportion to its GPUs (the fcvm side in one
 full-width band per host; `/mock/fault {fcvm_gpus, ec2_gpus}` re-tiles), runs one aggregator
-per fcvm host and one for the EC2 side, draws the UTC clock once in each half, renders a
+per fcvm host and one for the EC2 side, draws the UTC clock once in each half (once in all with no EC2 GPU), renders a
 viewer's own GPU as the whole image from its own camera, and shows `relaunching` for 150 ms
 before a tile's first reported phase.

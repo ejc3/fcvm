@@ -268,6 +268,41 @@ class CleanUp(unittest.TestCase):
         self.assertNotIn("started", r.stdout)
         self.assertIn(f"{shell}/unreadable: ", r.stderr)
 
+    def test_a_listed_file_the_image_does_not_have_is_passed_over_outside_the_browsers_directory(self):
+        # The list is recorded once and shipped with the browser; a later build of the base image may
+        # name its libraries and fonts otherwise.
+        shell = self.dir / "shell"
+        shell.mkdir()
+        (shell / "chrome-headless-shell").write_text('#!/bin/sh\necho started\n')
+        (shell / "chrome-headless-shell").chmod(0o755)
+        (shell / "present").write_bytes(b"x" * 8192)
+        gone = self.dir / "gone-library"
+        (shell / "touched.list").write_text(f"{gone}\t0\t1\n{gone}\t4\t1\n{shell}/present\t0\t2\n")
+        r = self.run_bash(str(MIN / "chromium.sh"), CM_PRELOAD="touched", CM_SHELL=str(shell))
+        self.assertEqual((r.returncode, r.stdout), (0, "started\n"), r.stderr)
+        self.assertEqual(r.stderr.count(f"not preloaded: {gone}"), 1, r.stderr)
+        # the browser's own files are the list's own: one missing is a broken image
+        (shell / "touched.list").write_text(f"{shell}/gone\t0\t1\n")
+        r = self.run_bash(str(MIN / "chromium.sh"), CM_PRELOAD="touched", CM_SHELL=str(shell))
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("started", r.stdout)
+
+    def test_the_pages_image_takes_the_whole_directory_and_refuses_one_without_its_list(self):
+        shell = self.dir / "shell"
+        shell.mkdir()
+        (shell / "chrome-headless-shell").write_text("browser")
+        (shell / "LICENSE").write_text("licence")
+        stubs(self.dir, podman='case "$1" in build) while [ $# -gt 1 ]; do shift; done; ( cd "$1" && find . -type f | sort ) > "$CALLS/context";; image) echo health_state.sh;; esac')
+        r = self.run_bash(str(MIN / "pages-image.sh"), str(shell))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("no touched.list", r.stderr)
+        self.assertFalse((self.dir / "context").exists())
+        (shell / "touched.list").write_text("")
+        r = self.run_bash(str(MIN / "pages-image.sh"), str(shell))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dir / "context").read_text().split(), ["./Containerfile.pages", "./chromium.sh",
+                         "./shell/LICENSE", "./shell/chrome-headless-shell", "./shell/touched.list"])
+
     def fetch(self, script, **commands):
         stubs(self.dir, sha256sum="cat > /dev/null", **commands)
         store = self.dir / "store"
@@ -320,6 +355,14 @@ class CleanUp(unittest.TestCase):
 
 class WarmUp(unittest.TestCase):
     """touched.sh and functions.sh draw only once the image's entry script says its warm-up ended."""
+
+    def test_the_copy_of_the_browser_out_of_the_image_is_not_logged(self):
+        # podman logs a container's stdout, so a tar stream put hundreds of MiB into journald, whose rate limit then
+        # dropped the entry script's CHROMIUM_BENCH_READY line.
+        source = (MIN / "touched.sh").read_text()
+        copies = [line for line in source.splitlines() if "--entrypoint tar" in line]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("--log-driver=none", copies[0])
 
     def run_script(self, script, logs, **env):
         with tempfile.TemporaryDirectory() as d:
