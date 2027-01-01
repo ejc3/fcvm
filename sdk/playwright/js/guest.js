@@ -4,6 +4,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const path = require('path');
 const PLAYWRIGHT = '/opt/fcvm/node_modules/playwright-core';
 const playwright = require(PLAYWRIGHT);
 const CONFIG = '/opt/fcvm/config';
@@ -79,6 +80,10 @@ http.createServer((request, answer) => {
   await page.fill('input', 'text');
   await page.screenshot();
   await client.close();
+  // What is not in memory now, each restored VM would read from its disk into memory of its own. A guest that was short of
+  // memory while it started has dropped parts of the browser.
+  execFileSync('find', [path.dirname(executablePath || playwright[browser].executablePath()), '-type', 'f', '-exec', 'cat', '{}', '+'],
+    { stdio: ['ignore', 'ignore', 'inherit'] });
   ready = true;
 })().catch((error) => {
   console.error(error);
