@@ -253,7 +253,14 @@ Built by `host/build.sh` phases prep, build and bake. At boot:
 - `fcvm-fleet-store.service` formats the instance-store NVMe as btrfs at `/mnt/fcvm-btrfs` and
   restores the store from the asset bucket (`/etc/fcvm-fleet/store.env`), falling back to the
   image's copy (`/var/lib/fcvm-fleet/store/`: the parts `host/store-pack.py` packs at bake,
-  extracted at once). It waits for the network only, not for cloud-init's network stage.
+  extracted at once). It starts with networkd and waits until S3's name resolves, not for
+  cloud-init's network stage nor for the uplink's IPv6 duplicate address detection.
+  A restore that fails fails the unit, and the agent, which requires it, does not start; a
+  later run restores the store again instead of using what the failed one left mounted.
+  What the store carries is this build's: the build phase empties `image-cache`, and bake
+  removes the guest root disks and NVIDIA driver images that this build's `make setup-gpu` and
+  `make setup-phone` did not name (`host/store-prune.sh`), so the store does not grow with every
+  image built from the one before.
 - `fcvm-fleet-agent.service` is enabled and runs, after the store, where the host's boot wrote
   `/etc/fcvm-fleet/agent.env` (ejc3/aws `fcvm_fleet_host_agent_args`). The agent dials the
   coordinator and serves every place's IPv4 path on 443 of the host (its IPv4 front, routed by
@@ -301,7 +308,9 @@ Built by `renders/build.sh` phases prep, build and bake. At boot:
   image's export, the module's snapshot (`renders-golden`, made at build by the module under the
   agent check) and Kitesurf (`/mnt/fcvm-btrfs/kitesurf`: its checkout at `RENDERS_KITESURF_REV`
   with its npm graph, the pinned node, and Bazel's output root, which holds the production
-  bundle that `dist-default` links to).
+  bundle that `dist-default` links to). Of the guest root disks and container image exports it
+  carries only this build's: the build phase empties `image-cache`, and bake removes the root
+  disks that this build's `make setup-default` did not name (`prune_root_disks`).
 - `fcvm-fleet-renders-address.service` writes the frame socket's addresses for the agent;
   `fcvm-fleet-renders-nic.service` puts the NIC's interrupts on the harness's CPUs, and a timer
   re-checks them once a minute (`fcvm-fleet-renders-nic-check.timer`).

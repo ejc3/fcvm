@@ -120,8 +120,11 @@ Linux. With the FUSE writeback cache, upstream keeps the kernel's own size and t
 regular file for the life of the inode, so a file the host changed under a read-write `--map`
 was read cut off at the old size (#1041). The patch keeps them only while the file is open for
 writing. A reply asked for before the last writer closed the file leaves the inode alone, and the
-`stat()` that asked gets the inode's size, not the reply's (#3262;
-`a_stat_that_overlaps_the_last_writers_close_returns_the_written_size`). The nested directories link it as a `.vm.patch`.
+`stat()` that asked gets the inode's size, not the reply's. A `chmod`, `chown` or `touch` takes the
+size in its reply under the same rule, and drops the cached pages when the host may have changed the
+file. The patch's first form took the new mtime without the size, so the next refresh saw nothing
+left to invalidate (#3262; `a_guest_takes_the_servers_attributes_unless_it_has_newer_ones`,
+`test_chmod_takes_what_the_host_changed`). The nested directories link it as a `.vm.patch`.
 
 ### NFS client identities after a restore
 

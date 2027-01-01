@@ -181,6 +181,9 @@ KERNEL=="userfaultfd", MODE="0666"
 SUBSYSTEM=="vfio", GROUP="kvm", MODE="0660"
 X
   printf '%s soft memlock unlimited\n%s hard memlock unlimited\n' "$U" "$U" > /etc/security/limits.d/90-vfio-memlock.conf
+  # cloud-init asks for an address with dhcpcd before networkd starts, and dhcpcd waits a random
+  # time of up to 2 s before its first request, which spreads clients that power up together.
+  grep -qx nodelay /etc/dhcpcd.conf || echo nodelay >> /etc/dhcpcd.conf
   # GPUs: the Intel IOMMU on (iommu=pt keeps the host's own devices untranslated), nouveau
   # never loaded, vfio-pci loaded early; fcvm-fleet-vfio.service binds every NVIDIA function.
   echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT intel_iommu=on iommu=pt"' > /etc/default/grub.d/90-fcvm-fleet-iommu.cfg
@@ -313,6 +316,11 @@ build)
       rm -rf "$d"
     fi
   done
+  # The exports of earlier builds' container images, which nothing in this build or on a host
+  # opens: each launch below exports its own image, and the snapshots that name the old ones are
+  # removed before the first warm start. 80 of them had gathered by the 2027-01-01 image (19 GB),
+  # and every host restored them at each boot. Before the jobs below, which launch VMs.
+  rm -rf /mnt/fcvm-btrfs/image-cache/*
   # store.sh mounted the store as root's, and make build's target lives on it: with the store
   # still root's, the first build fell back to a target beside the checkout and setup-gpu's
   # build compiled fcvm and fc-agent again on the store (6 min 1 s and 1 min 0 s on 2026-11-07,
@@ -341,7 +349,7 @@ build)
   carry restore
   as_user "cd $SRC && make build"
   step setup-gpu
-  as_user "cd $SRC && make setup-gpu"
+  as_user "cd $SRC && make setup-gpu" | tee "$S/setup-gpu.txt"
   step renderer-image
   as_user "cd $SRC && make -C fleet/renderer image TAG=fleet"
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
@@ -416,7 +424,7 @@ build)
   step phone-profile
   # Phones (docs/fleet/ARCHITECTURE.md, "Phones mode"): the phone profile, the emulator and the
   # system image built from source, and Robot Park, built with the AOSP build's tools.
-  as_user "cd $SRC && make setup-phone"
+  as_user "cd $SRC && make setup-phone" | tee "$S/setup-phone.txt"
   step phone-emulator
   as_user "cd $SRC && make phone-emulator"
   step phone-system
@@ -499,6 +507,7 @@ bake)
   if [ -n "${STORE_S3_PREFIX:-}" ]; then
     printf 'STORE_S3_REGION=%s\nSTORE_S3_BUCKET=%s\nSTORE_S3_PREFIX=%s\n' "$STORE_S3_REGION" "$STORE_S3_BUCKET" "$STORE_S3_PREFIX" > /etc/fcvm-fleet/store.env
   fi
+  bash "$HERE/store-prune.sh" /mnt/fcvm-btrfs "$S/setup-gpu.txt" "$S/setup-phone.txt"
   # What a host needs to run GPU VMs without building: everything in the store except
   # per-VM and per-run state, build caches and downloads that only setup reads.
   cd /mnt/fcvm-btrfs

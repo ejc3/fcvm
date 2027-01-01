@@ -90,6 +90,20 @@ root_has_room() {
   df -h /
   return 1
 }
+# prune_root_disks STORE SETUP_OUTPUT: remove the guest root disks (rootfs/layer2-*.raw) of earlier
+# builds. A build from a base image starts on that image's store, and setup adds a disk under a new
+# content key whenever an input changes and leaves the old one. What stays is the disk this build's
+# `make setup-default` said it made or found, never the newest file: a reverted input reuses an old
+# one. An output that names no disk that is there fails, with nothing removed.
+prune_root_disks() {
+  local store=$1 keep f
+  keep=$(sed -n 's/^.*Rootfs ready: //p' "$2" | tail -n 1) || return 1
+  [[ "$keep" == "$store"/rootfs/layer2-*.raw ]] && [ -s "$keep" ] ||
+    { echo "$2 names no root disk of the store: '$keep'"; return 1; }
+  for f in "$store"/rootfs/layer2-*.raw; do
+    [ "$f" = "$keep" ] || { echo "removing $f, which this build does not use"; rm -f "$f" || return 1; }
+  done
+}
 # Rootless podman needs the user's systemd instance and runtime directory (lingering, set in prep).
 as_user() {
   local uid; uid=$(id -u "$U")
@@ -239,6 +253,9 @@ build)
   # Snapshots restored from a base image's store were made by its fcvm: start the cache empty, so
   # the agent check below makes the module's snapshot with this build's.
   rm -rf /mnt/fcvm-btrfs/snapshots/*
+  # And the exports of earlier builds' container images, which only those snapshots named: the
+  # agent check's launch exports this build's. Nothing has launched a VM yet.
+  rm -rf /mnt/fcvm-btrfs/image-cache/*
   # Kitesurf (kitesurf_build.sh at RENDERS_KITESURF_REV, then the production bundle) depends on
   # nothing else this phase builds: it runs beside fcvm's build, as the build user, on the store.
   install -d -o "$U" -g "$U" /mnt/fcvm-btrfs/kitesurf
@@ -250,7 +267,7 @@ build)
   carry restore
   as_user "cd $SRC && make build"
   step setup-default
-  as_user "cd $SRC && make setup-default"
+  as_user "cd $SRC && make setup-default" | tee "$S/setup-default.txt"
   step bench-image
   # The module's snapshot is made from RENDERS_IMAGE: bench/chromium's request image with bench/chromium-min's Chromium,
   # the pinned release, in place of Debian's.
@@ -307,6 +324,7 @@ bake)
   if [ -n "${STORE_S3_PREFIX:-}" ]; then
     printf 'STORE_S3_REGION=%s\nSTORE_S3_BUCKET=%s\nSTORE_S3_PREFIX=%s\n' "$STORE_S3_REGION" "$STORE_S3_BUCKET" "$STORE_S3_PREFIX" > /etc/fcvm-fleet/store.env
   fi
+  prune_root_disks /mnt/fcvm-btrfs "$S/setup-default.txt"
   # The build's agent check records go; the module's snapshot stays.
   rm -rf /mnt/fcvm-btrfs/renders
   cd /mnt/fcvm-btrfs

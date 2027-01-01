@@ -2522,5 +2522,25 @@ run_case "the walkthrough whose Merge Risk badge is not Minimal is claimable" \
   "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(arch_edit 'sub("Minimal merge risk · Level 1 of 5"; "High merge risk · Level 4 of 5")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition"
 
 echo
+echo "== finding 55: CodeRabbit's notices without a blockquote (#3306) =="
+# From 2027-01-01 CodeRabbit posts its notices outside the blockquote, under a first line
+# "<!-- coderabbit-ai-generated:v1 -->". The three seen that day on #3300, #3304 and #3301,
+# read from tests/fixtures/review-gate with their ids replaced.
+for NOTICE in cr-review-skipped-notice-unquoted cr-draft-notice cr-review-limit-notice-unquoted; do
+  CR_PLAIN=$(jq -Rs . < "$FIXDIR/$NOTICE.md")
+  plain_edit() { jq -c "$1" <<<"$CR_PLAIN"; }
+  run_case "$NOTICE needs no disposition" \
+    "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_PLAIN" 2026-01-02T01:00:00Z)")" 0 "CLEAR"
+  run_case "$NOTICE covers no head" \
+    "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_PLAIN" 2026-01-02T01:00:00Z)]")" 1 "UNREVIEWED HEAD" "" "carry no disposition"
+  run_case "$NOTICE with a finding under its heading is claimable" \
+    "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(plain_edit 'sub("(?<h>\n##+ [^\n]*\n)"; .h + "\nP1: this drops the last row\n")')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+  run_case "$NOTICE with a finding appended is claimable" \
+    "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(plain_edit '. + "\nP1: this drops the last row\n"')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+  run_case "$NOTICE from another account is claimable" \
+    "$(wrap9 "$(cmt someone User 2026-01-01T00:00:00Z "$CR_PLAIN" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+done
+
+echo
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

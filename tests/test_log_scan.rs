@@ -3228,6 +3228,61 @@ fn review_gate_reads_a_coderabbit_review_skipped_notice_with_a_plain_trigger_box
     );
 }
 
+/// CodeRabbit's notices as posted on 2027-01-01, outside the blockquote: "Review skipped",
+/// "Draft PR not reviewed" and "Review limit reached" (#3306). Each says no review ran: it
+/// needs no disposition and covers no head. With a finding appended, or from another account,
+/// it is a claim.
+///
+/// The gate listed only the blockquoted shape, so it counted each as an unanswered finding.
+#[test]
+fn review_gate_reads_coderabbit_notices_without_a_blockquote() {
+    require_jq();
+    for (id, fixture) in [
+        ("plain-skipped", "cr-review-skipped-notice-unquoted.md"),
+        ("plain-draft", "cr-draft-notice.md"),
+        ("plain-limit", "cr-review-limit-notice-unquoted.md"),
+    ] {
+        let (code, out) = run_gate_on_comment(
+            id,
+            "coderabbitai",
+            "Bot",
+            &review_gate_fixture(fixture),
+            "deadbeef",
+        );
+        assert!(
+            !out.contains("carry no disposition") && !out.contains("UNANSWERED"),
+            "{fixture}: a notice saying no review ran is not a finding.\n{out}"
+        );
+        assert_eq!(code, Some(1), "{fixture}\n{out}");
+        assert!(
+            out.contains("UNREVIEWED HEAD") && !out.contains("HEAD COVERED"),
+            "{fixture}: a notice saying no review ran covers no head.\n{out}"
+        );
+
+        let text =
+            std::fs::read_to_string(repo_root().join("tests/fixtures/review-gate").join(fixture))
+                .unwrap();
+        let appended = format!("{text}\nP1: this drops the last row\n");
+        for (account, kind, body) in [
+            ("coderabbitai", "Bot", &appended),
+            ("someone", "User", &text),
+        ] {
+            let (code, out) = run_gate_on_comment(
+                &format!("{id}-claim-{account}"),
+                account,
+                kind,
+                &serde_json::to_string(body).unwrap(),
+                "deadbeef",
+            );
+            assert_eq!(code, Some(1), "{fixture} {account}\n{out}");
+            assert!(
+                out.contains("carry no disposition"),
+                "{fixture} from {account} is a claim.\n{out}"
+            );
+        }
+    }
+}
+
 /// The usage-limit notice Codex posted on #1740 (2026-11-08): its second line links
 /// chatgpt.com/settings/code-review. It says no review ran: it needs no disposition and
 /// covers no head. With a finding appended, it is a claim.
