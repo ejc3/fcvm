@@ -254,6 +254,12 @@ Built by `host/build.sh` phases prep, build and bake. At boot:
   restores the store from the asset bucket (`/etc/fcvm-fleet/store.env`), falling back to the
   image's copy (`/var/lib/fcvm-fleet/store/`: the parts `host/store-pack.py` packs at bake,
   extracted at once). It waits for the network only, not for cloud-init's network stage.
+  A restore that fails fails the unit, and the agent, which requires it, does not start; a
+  later run restores the store again instead of using what the failed one left mounted.
+  What the store carries is this build's: the build phase empties `image-cache`, and bake
+  removes the guest root disks and NVIDIA driver images that this build's `make setup-gpu` and
+  `make setup-phone` did not name (`host/store-prune.sh`), so the store does not grow with every
+  image built from the one before.
 - `fcvm-fleet-agent.service` is enabled and runs, after the store, where the host's boot wrote
   `/etc/fcvm-fleet/agent.env` (ejc3/aws `fcvm_fleet_host_agent_args`). The agent dials the
   coordinator and serves every place's IPv4 path on 443 of the host (its IPv4 front, routed by

@@ -313,6 +313,19 @@ fn calculate_dir_size(
     })
 }
 
+/// The answer to a `[y/N]` prompt. End of input is no answer: a script without a terminal
+/// must not read "nothing was deleted" as success.
+fn answered_yes(input: &mut impl io::BufRead) -> Result<bool> {
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        println!();
+        anyhow::bail!(
+            "nothing was deleted: no answer on stdin. Pass --force to delete without asking"
+        );
+    }
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
 /// Delete a specific snapshot
 async fn cmd_snapshots_delete(args: SnapshotsDeleteArgs) -> Result<()> {
     info!("Deleting snapshot: {}", args.name);
@@ -333,10 +346,7 @@ async fn cmd_snapshots_delete(args: SnapshotsDeleteArgs) -> Result<()> {
         );
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        if !input.trim().eq_ignore_ascii_case("y") {
+        if !answered_yes(&mut io::stdin().lock())? {
             println!("Cancelled.");
             return Ok(());
         }
@@ -507,10 +517,7 @@ async fn cmd_snapshots_prune(args: SnapshotsPruneArgs) -> Result<()> {
         print!("\nDelete all? [y/N] ");
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        if !input.trim().eq_ignore_ascii_case("y") {
+        if !answered_yes(&mut io::stdin().lock())? {
             println!("Cancelled.");
             return Ok(());
         }
@@ -546,6 +553,19 @@ async fn cmd_snapshots_prune(args: SnapshotsPruneArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_with_no_answer_on_stdin_is_an_error_and_a_no_is_not() {
+        for (input, yes) in [("y\n", true), ("Y", true), ("n\n", false), ("\n", false)] {
+            assert_eq!(
+                answered_yes(&mut input.as_bytes()).unwrap(),
+                yes,
+                "{input:?}"
+            );
+        }
+        let error = answered_yes(&mut "".as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("--force"), "{error}");
+    }
 
     fn config(snapshot_type: SnapshotType, image: &str) -> SnapshotConfig {
         let mut vm_state =
