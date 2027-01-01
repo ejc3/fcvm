@@ -155,13 +155,32 @@ pub(crate) async fn reason_after_exit(
     }
 }
 
+/// The signal Firecracker caught and ended on, from its exit status (`FcExitCode` in
+/// `src/vmm/src/lib.rs`): its handlers exit with a code of their own, so the status shows no
+/// signal. An orderly end is 0 or 1.
+pub(crate) fn firecracker_signal(status: &std::process::ExitStatus) -> Option<&'static str> {
+    Some(match status.code()? {
+        148 => "SIGSYS",
+        149 => "SIGBUS",
+        150 => "SIGSEGV",
+        151 => "SIGXFSZ",
+        154 => "SIGXCPU",
+        156 => "SIGHUP",
+        157 => "SIGILL",
+        _ => return None,
+    })
+}
+
 /// In the chain of an error that the VMM's exit caused: how it exited.
 #[derive(Debug)]
 pub(crate) struct VmmExited(pub(crate) std::process::ExitStatus);
 
 impl std::fmt::Display for VmmExited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the VMM exited ({})", self.0)
+        match firecracker_signal(&self.0) {
+            Some(signal) => write!(f, "the VMM exited on {signal} ({})", self.0),
+            None => write!(f, "the VMM exited ({})", self.0),
+        }
     }
 }
 

@@ -216,6 +216,87 @@ Secrets Manager with its instance role). Spot hosts in any region reach it outbo
 agent listens on a port. The messages are the same newline-delimited JSON as the local
 stdio and ssh transports, so the three transports share one protocol and one test suite.
 
+#### Two coordinators and the lease
+
+A service with one task at most stops the old coordinator before it starts the new one, so a
+release leaves about a minute with no coordinator: the broadcast's push ends, viewers reconnect to
+nothing and nothing launches (#3170). With `--lease` two coordinators can run at once and one of
+them acts. Off by default; without the flag nothing below happens, except as said in the table.
+
+**Who may act.** The lease is one more field of the state object:
+`"lease": {holder, term, beat, released, address}`. `holder` is a random id each process makes,
+`term` grows by one each time another coordinator takes the lease, and `beat` grows at every write,
+so a write that changes nothing else still gives the object a new ETag. Every state write carries
+the lease, and the holder writes at least every 5 s. All writes are conditional on the object the
+writer last read or wrote (`If-Match`), so taking the lease makes every later write of the
+coordinator it was taken from fail.
+
+**Invariants.**
+
+1. At most one coordinator can have a request to AWS or Cloudflare running.
+2. A coordinator without the lease has built no driver, launcher, meter, certificate renewal or
+   push, and writes nothing but the one write that takes the lease.
+3. The holder starts from the state in the object it took the lease on, so a change that was
+   acknowledged before the handover is in it.
+4. The lease is released only after everything the holder started has ended.
+
+**Time.** The object holds no time. Each side measures durations on its own `CLOCK_BOOTTIME`:
+
+| since the holder's last stored write was sent | |
+|---|---|
+| 5 s | the holder writes again, changed or not |
+| 10 s | the holder begins no request (`lease::Fence`); requests wait until a write is stored |
+| 30 s | the longest a request may last, so one begun before 10 s is over by 40 s |
+| 40 s | a thread of its own ends the holder's process, and its children die with it |
+| 45 s | a standby that has seen one ETag for this long takes the lease |
+
+The standby's 45 s start when it reads the write, which is after the write was sent. The 5 s from
+40 to 45 are the margin for clocks that run at different rates and for a thread that wakes late.
+
+**The gate.** `aws::signed_with_headers` and `dns::api` make every AWS and Cloudflare request, and
+both take a permit from the fence first. The state object's own requests and the credentials do
+not pass it, since the lease is held by them. The certificate renewal also takes a permit before it
+begins an ACME order.
+
+**The sequence.**
+
+1. *Stand by.* Read the object. With `--lease standby`, end with an error if it has no lease, before
+   anything listens, so that a load balancer never finds the task healthy and the old task is not
+   stopped. Then listen: connections to `--listen` are passed to the holder's `address` byte for byte
+   (503 while there is none), and `--dns-listen` answers from the stored state. That copy can be a
+   second old, so a name that is not in it is answered SERVFAIL, not NXDOMAIN.
+2. *Take.* Read once a second. Take a released lease at once and an unchanged object after 45 s, by
+   a write conditional on the object read. A write that is refused goes back to reading.
+3. *Hold.* Load that object's state and start as a coordinator without a lease does, on the sockets
+   already open.
+4. *Hand over (SIGTERM).* Begin no new request, store the last state, wait for running requests
+   (5 s), sweep the tiles (12 s), wait for the push and the aggregators to end (3 s), write
+   `released`, exit.
+5. *Lose it.* A write refused by another coordinator's object closes the gate at once and ends the
+   process, with no sweep and no further write.
+
+**When something fails.**
+
+| | |
+|---|---|
+| the holder is killed | a standby takes the lease 45 s after it read the last write |
+| a sweep or a request outlives the handover, or the last state is not stored | the lease is not released; the next coordinator waits the 45 s |
+| S3 stores nothing for 10 s | the holder's requests wait; the broadcast and the page go on |
+| S3 stores nothing for 40 s | the holder logs `FLEET_LEASE_LAPSED` and ends |
+| the write that takes the lease has no answer | the next read shows who wrote: its own id takes it again |
+| the object does not parse | the standby waits 45 s, then recovers an earlier version as any start does |
+| a coordinator without `--lease` starts on an unreleased lease | it waits for the release or the 45 s, then runs and writes no lease |
+| a release from before the lease is given `--lease` | it refuses to start (unknown argument), which is why the flag has no environment variable |
+| a release from before the lease is started without the flag beside a holder | not fenced: it writes at once, the holder's next write is refused and the holder ends; until then both act |
+
+The last row is why a rollback to such a release needs the service back at one task first.
+
+`--lease hold` differs from `--lease standby` only on an object with no lease: it takes it. It is for
+the first start with a lease, while the service still runs one task at most.
+
+Not covered: a process that is suspended between the gate and the socket and resumes after 45 s
+sends that request late.
+
 ### Hosts and capacity
 
 The GPU hosts are spot instances the coordinator launches itself with EC2 Fleet

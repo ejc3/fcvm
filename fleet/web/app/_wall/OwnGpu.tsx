@@ -67,7 +67,7 @@ export function OwnGpu({ own, client, shotRef, onClose }: { own: OwnView; client
         </span>
       </nav>
       <div
-        className={`shot${live ? " live" : ""}`}
+        className={`shot${live ? " grab" : ""}`}
         ref={shotRef}
         data-testid="own-shot"
         onPointerDown={(e) => {
