@@ -2481,3 +2481,39 @@ test("a tap on a tile with the About panel open only closes the panel", async ({
   await expect(page.getByTestId("focus"), "the tile under the tap did not open").toHaveCount(0);
 });
 
+
+test("on a phone a relit tile's time is one line, in the middle of its tile", async ({ browser }) => {
+  const context = await browser.newContext({ ...devices["iPhone 13"], deviceScaleFactor: 1, viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  await openWall(page, 15);
+  await raceOver();
+  await page.getByTestId("restart-all").click();
+  // Read in the page, in one step: a chip is big for 3 s and then moves to its tile's corner.
+  const read = await page.waitForFunction(() => {
+    const chips = [...document.querySelectorAll<HTMLElement>(".relit.fresh .chip")];
+    return chips.length === 0
+      ? null
+      : chips.map((chip) => {
+          const text = document.createRange();
+          text.selectNodeContents(chip);
+          const c = chip.getBoundingClientRect();
+          const t = chip.parentElement!.getBoundingClientRect();
+          return { lines: text.getClientRects().length, dx: c.x + c.width / 2 - (t.x + t.width / 2), dy: c.y + c.height / 2 - (t.y + t.height / 2) };
+        });
+  });
+  for (const chip of (await read.jsonValue())!) {
+    expect(chip.lines).toBe(1);
+    expect(Math.abs(chip.dx)).toBeLessThan(2);
+    expect(Math.abs(chip.dy)).toBeLessThan(2);
+  }
+  await raceOver();
+  await context.close();
+});
+
+test("your own GPU's picture carries no live badge dot", async ({ page }) => {
+  await openWall(page, 15);
+  await page.getByTestId("own-gpu").click();
+  await expect(page.getByTestId("own-status")).toHaveText("Your GPU is streaming", { timeout: 10_000 });
+  expect(await page.getByTestId("own-shot").evaluate((el) => getComputedStyle(el, "::before").content)).toBe("none");
+  await page.getByTestId("own-back").click();
+});

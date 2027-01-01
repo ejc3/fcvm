@@ -685,21 +685,32 @@ fn a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end() {
 const FUSE_ATTRIBUTES_PATCH: &str =
     "kernel/patches-default/0002-fuse-trust-server-attributes-without-writers.patch";
 
-/// Run the pinned guest kernels' `fuse_change_attributes()` and `fuse_prepare_release()`, with
-/// `FUSE_ATTRIBUTES_PATCH` applied to the excerpts in `tests/fixtures/fuse-attributes-7.3`, in a
-/// C harness that orders a write, a close and the reply to a `stat()`.
+/// Run the pinned guest kernels' `fuse_change_attributes()`, `fuse_prepare_release()` and
+/// `fuse_do_setattr()`, with `FUSE_ATTRIBUTES_PATCH` applied to the excerpts in
+/// `tests/fixtures/fuse-attributes-7.3`, in a C harness that orders a write, a close and the
+/// reply to a `stat()` or a `chmod()`.
 ///
 /// `stat()` returns what is left in the reply. The patch once left the server's old size there
 /// when the last writer had closed the file after the `stat()` asked, so it returned a size older
 /// than a finished `write()` (#3262: 31 of 1.3 million in a guest). A reply that is newer than the
 /// inode, as after an invalidation, still reaches `stat()`. Without the patch the harness fails on
 /// the rows of a file the host has changed (#1041).
+///
+/// A `chmod()`'s reply refreshes the attributes as well. The patch once left out its size and the
+/// pages it makes stale, so a file the host had changed kept its old size for one more timeout and,
+/// for a descriptor held open, its old bytes for good (#3262);
+/// `test_chmod_takes_what_the_host_changed` is the same in a VM.
 #[test]
-fn a_stat_that_overlaps_the_last_writers_close_returns_the_written_size() {
+fn a_guest_takes_the_servers_attributes_unless_it_has_newer_ones() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let patch = fs::canonicalize(root.join(FUSE_ATTRIBUTES_PATCH)).expect("resolve the patch");
     let fixture = root.join("tests/fixtures/fuse-attributes-7.3");
-    let files = ["fs/fuse/inode.c", "fs/fuse/file.c", "fs/fuse/fuse_i.h"];
+    let files = [
+        "fs/fuse/inode.c",
+        "fs/fuse/file.c",
+        "fs/fuse/dir.c",
+        "fs/fuse/fuse_i.h",
+    ];
     for (table, release, dir) in seqpacket_eof_tables() {
         // The build applies *.patch and nothing else in the directory.
         let applied = fs::read_dir(root.join(&dir))
