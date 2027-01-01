@@ -12766,7 +12766,7 @@ mod tests {
         ensure_raw_restore_supported(&snapshot_runtime_args_without_overrides(), &meta)
             .expect("a plain raw restore");
         type Refusal = (&'static str, fn(&mut SnapshotRunArgs));
-        let refusals: [Refusal; 6] = [
+        let refusals: [Refusal; 7] = [
             ("--pid", |a| a.pid = Some(1)),
             ("--exec", |a| a.exec = Some("true".to_string())),
             ("--map", |a| a.map = vec!["/a:/b".to_string()]),
