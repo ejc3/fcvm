@@ -11,7 +11,7 @@ readings are in
 The nested network table and the clone memory section come from a second session: the same
 instance type and host kernel, one boot, fcvm `6f36db822` plus the commit that adds
 `FCVM_NET_BENCH_SECS`, which sets the iperf3 transfer length. Their [readings and driver scripts](https://github.com/ejc3/fcvm-bench-records/tree/3b1e512378408d00a1fd5ba37e3013de8a6e0645/bench/performance/results/performance-20261226-memory-network) are in the same repository. The clock
-offset section names its own host.
+offset and many-working-clones sections name their own hosts.
 
 | Component | Specification |
 |-----------|--------------|
@@ -402,20 +402,22 @@ setting. The times are the build's, and "cores busy" is of 96.
 | 96 | | 79.2 s, 95 cores busy |
 
 The uncached builds left many GB of dirty pages, and the next 80 clones waited for the disk to take
-them: `iostat` showed the network disk at 125 MB/s and 100 % busy, with `btrfs-transaction`, the loop
+them: `iostat` showed the network disk at 125 MB/s and 100% busy, with `btrfs-transaction`, the loop
 thread and the flush thread blocked. The same build in plain `podman` containers on that host, 2
-cores each and no VM, took 42.4 s alone, 49.6 s with 20, 56.1 s with 40 (32 % more than alone) and
-85.5 s with 80. The VMs went from 44.5 s to 54.9 s at 40 (23 %), so that slowdown also happens
+cores each and no VM, took 42.4 s alone, 49.6 s with 20, 56.1 s with 40 (32% more than alone) and
+85.5 s with 80. The VMs went from 44.5 s to 54.9 s at 40 (23%), so that slowdown also happens
 without virtualization. The containers were not run on the AMD host.
 
 ### Set-up
 
-- **Store.** btrfs on local NVMe, mounted where `paths.data_dir` points. Each clone's disk is a
+- **Store.** btrfs on local NVMe, mounted where `paths.data_dir` points (`/mnt/fcvm-btrfs` by
+  default). Each clone's disk is a
   reflink or a subvolume snapshot ([btrfs CoW Disk Snapshots](#btrfs-cow-disk-snapshots)), so what
   costs is the blocks the clones write afterwards. fcvm leaves Firecracker's drive cache at its
   default (`Unsafe`): guest writes, flushes included, stay in the host's page cache until the host
   writes them back, and a host crash loses them. If the store has to be on a network disk, let the
-  host finish writing before starting a batch. Local NVMe on a cloud host is often erased by a stop,
+  host finish writing before starting a batch, which helps only while the batch's own writes fit
+  under the dirty limits. Local NVMe on a cloud host is often erased by a stop,
   so keep another copy of a snapshot you cannot rebuild.
 - **Memory.** `fcvm snapshot run --snapshot TAG`, which maps the snapshot's memory file and shares
   its clean pages ([Memory Shared Between Clones](#memory-shared-between-clones)). A snapshot made
@@ -429,7 +431,7 @@ without virtualization. The containers were not run on the AMD host.
 - **Network.** These runs used the TUN stack. `fcvm netpool serve --slots 100 --rootless-stack tun`
   builds namespaces ahead of time and cleans them after use
   ([DESIGN.md](DESIGN.md#recycled-namespaces-fcvm-netpool-serve)). It was not run here.
-- **`--no-dirty-tracking`** on `snapshot run` took about 2 % off the ARM build times: 43.5 s alone,
+- **`--no-dirty-tracking`** on `snapshot run` took about 2% off the ARM build times: 43.5 s alone,
   53.8 s with 40 and 67.6 s with 80, against 44.5, 54.9 and 69.0 s. Such a clone can still be
   snapshotted, but not with `snapshot create --copy-ahead`.
 
@@ -447,7 +449,7 @@ iostat -x -m -y 3 3                       # %util and wMB/s of the store's disk 
 ```
 
 High `io` pressure with idle cores points at storage. The device figures and the blocked threads say
-which disk. On the ARM host the `io` `full avg60` line read 12.08 % on the network disk and 0.09 % on
+which disk. On the ARM host the `io` `full avg60` line read 12.08% on the network disk and 0.09% on
 NVMe.
 
 ---
