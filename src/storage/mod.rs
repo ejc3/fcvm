@@ -31,7 +31,7 @@ pub mod write_set;
 
 pub use disk::{DiskConfig, DiskManager};
 pub use snapshot::{
-    validate_new_snapshot_name, validate_snapshot_name, SnapshotConfig, SnapshotExtraDisk,
+    validate_new_snapshot_name, validate_snapshot_name, HostCpu, SnapshotConfig, SnapshotExtraDisk,
     SnapshotGeneration, SnapshotKind, SnapshotManager, SnapshotMetadata, SnapshotType,
     SnapshotVolumeConfig,
 };

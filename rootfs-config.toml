@@ -575,8 +575,8 @@ remove_dirs = [
 description = "Default fcvm guest kernel"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "e441195f7340"
-kernel_artifact_sha256 = "bd916e3de64bd1062020dab4b0d3800023beb82a36f4f1ed2126dc16dd062867"
+kernel_sha = "5f5f314432b3"
+kernel_artifact_sha256 = "9b71cbb55bd9e3003501d07ce11d93d863885a9b40bb2a87702934efaddc4e35"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -597,8 +597,8 @@ firecracker_args = "--enable-pci"
 description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "1ae84b71c037"
-kernel_artifact_sha256 = "5538d2734363ce39daff3265a94c300058b278be9093e2c5e4d8445312d870ad"
+kernel_sha = "90c235c114aa"
+kernel_artifact_sha256 = "a79600eb86dd477ac5bacb76aa64aae1733d68cf54b5be4c6687b7d3e87dba11"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
@@ -774,8 +774,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "5ef55feeceae"
-kernel_artifact_sha256 = "7590455e1112ab2dc0bac643f3abdd89443c077d46055125a4de0874e24723a6"
+kernel_sha = "802c63ab4f5b"
+kernel_artifact_sha256 = "ea582e29786c3cca29470000e44d3652a8eaf48eca0b599d36142782fd66b0d4"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -846,8 +846,8 @@ guest_kvm = true
 default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "bafd35c5948b"
-kernel_artifact_sha256 = "826f171154f25ab8de8b9f32e3b75754ac05624fec2803b6fcd24b89941a3d3f"
+kernel_sha = "4d65c9f76a45"
+kernel_artifact_sha256 = "0c3769c6b0c43745f9907f04f5da92aa104169f426ef86cc7360349b947f98d6"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
@@ -894,8 +894,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "f7f99ec87021"
-kernel_artifact_sha256 = "2cac79842a58c420e3c03db71da288e94e970dbea5a7a56d2fb90db6f96e80b4"
+kernel_sha = "c070fd013d50"
+kernel_artifact_sha256 = "c46f4840d1a1c3345b96e0120e09cfc4798d73650763d9ab89ff122d4ddfaeb5"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -921,8 +921,8 @@ rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "9371bfa562c8"
-kernel_artifact_sha256 = "6c25325538d4f6e031f83bbb110ff86dca12eabf678dac3b929069da3f4e9b2e"
+kernel_sha = "83e4ea13de0b"
+kernel_artifact_sha256 = "97136338b4b1483fe6b0f6c2d06635ff8e871aeb3676449e392b9ca139a2b51c"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
