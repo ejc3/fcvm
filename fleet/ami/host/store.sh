@@ -13,12 +13,29 @@ M=/mnt/fcvm-btrfs
 ARCHIVE=/var/lib/fcvm-fleet/store
 READY=${STORE_READY_FILE:-/var/lib/fcvm-fleet/store-ready}
 t0=$(date +%s%N)
-if mountpoint -q "$M"; then echo "$M already mounted"; exit 0; fi
+# PARTIAL is there from before the mount until the whole store is restored. A restore that failed
+# or was killed leaves the store mounted with only some of its files, and starting the agent
+# starts this unit again (Requires=): a mount that still has PARTIAL is restored again from
+# nothing, never taken for a store. /run, like the NVMe, starts empty at each boot. The lock makes
+# a second caller wait for a restore in progress instead of finding its mount.
+PARTIAL=${STORE_PARTIAL_FILE:-/run/fcvm-fleet/store-partial}
+mkdir -p "$(dirname "$PARTIAL")"
+exec 9> "$PARTIAL.lock"
+flock 9
+if mountpoint -q "$M"; then
+  if [ ! -e "$PARTIAL" ]; then echo "$M already mounted"; exit 0; fi
+  echo "$M holds a restore that did not finish; restoring it again"
+  umount "$M"
+fi
+: > "$PARTIAL"
+rm -f "$READY"
 root_disk=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
 mapfile -t devs < <(lsblk -dno NAME,MODEL | awk '/Instance Storage/ {print "/dev/"$1}')
 [ "${#devs[@]}" -gt 0 ] || { echo "no instance-store NVMe on this instance"; exit 1; }
 for d in "${devs[@]}"; do [ "$d" != "/dev/$root_disk" ] || { echo "REFUSING: $d backs /"; exit 1; }; done
-if [ "${#devs[@]}" -gt 1 ]; then mkfs.btrfs -q -f -d raid0 -m raid0 "${devs[@]}"; else mkfs.btrfs -q -f "${devs[0]}"; fi
+# -K: no discard of the whole devices first. A g4dn.metal's two 900 GB disks took 2.9 to 3.0 s with
+# it and 0.05 to 0.09 s without (2027-01-01, three runs each), and the mount discards what is freed.
+if [ "${#devs[@]}" -gt 1 ]; then mkfs.btrfs -q -K -f -d raid0 -m raid0 "${devs[@]}"; else mkfs.btrfs -q -K -f "${devs[0]}"; fi
 mkdir -p "$M"
 mount -o noatime "${devs[0]}" "$M"
 t1=$(date +%s%N)
@@ -162,6 +179,7 @@ if [ -n "$stage" ]; then rm -rf "$stage"; src="$src via tmpfs"; fi
 chown ubuntu:ubuntu "$M"
 t2=$(date +%s%N)
 echo "fcvm-fleet-store: mkfs+mount $(( (t1 - t0) / 1000000 )) ms, restore of ${#parts[@]} parts from $src $(( (t2 - t1) / 1000000 )) ms, $(du -sh --apparent-size "$M" | cut -f1) apparent"
+rm -f "$PARTIAL"
 mkdir -p "$(dirname "$READY")"
 printf '{"store_started_at": %d, "store_mounted_at": %d, "store_source": "%s"}\n' \
   $((t0 / 1000000)) $((t1 / 1000000)) "$src" > "$READY.tmp"

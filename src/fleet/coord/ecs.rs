@@ -62,8 +62,8 @@ pub fn parse_public_ip(xml: &str) -> Option<String> {
     xml_tag(xml, "publicIp").filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
 }
 
-/// Read both, with the task role's credentials, in `region` (the task's own).
-pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
+/// The task's interface, from the metadata endpoint.
+async fn interface() -> Result<Interface> {
     let uri = std::env::var("ECS_CONTAINER_METADATA_URI_V4")
         .context("ECS_CONTAINER_METADATA_URI_V4 is not set: not an ECS task")?;
     let http = crate::tls_provider::client_builder()
@@ -78,7 +78,21 @@ pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
         .error_for_status()?
         .text()
         .await?;
-    let iface = parse_metadata(&body)?;
+    parse_metadata(&body)
+}
+
+/// The task's private IPv4 address, where another task of the service reaches it; `None` off
+/// ECS.
+pub async fn private_address() -> Result<Option<std::net::Ipv4Addr>> {
+    if std::env::var_os("ECS_CONTAINER_METADATA_URI_V4").is_none() {
+        return Ok(None);
+    }
+    Ok(interface().await?.private_ipv4.and_then(|a| a.parse().ok()))
+}
+
+/// Read both, with the task role's credentials, in `region` (the task's own).
+pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
+    let iface = interface().await?;
     // The MAC address names one interface in the region; a private address can repeat
     // across VPCs.
     let filter = match (&iface.mac, &iface.private_ipv4) {
@@ -89,7 +103,7 @@ pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
     let ipv6 = iface.ipv6;
     let ipv4 = match filter {
         Some((name, value)) => {
-            let chain = CredentialChain::new()?;
+            let chain = CredentialChain::unfenced()?;
             let ec2 = crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?;

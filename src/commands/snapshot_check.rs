@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::cli::SnapshotCheckArgs;
 use crate::hypervisor::Backend;
 use crate::storage::snapshot::parse_snapshot_config;
-use crate::storage::{SnapshotConfig, SnapshotKind};
+use crate::storage::{HostCpu, SnapshotConfig, SnapshotKind};
 
 pub(crate) fn cmd_snapshot_check(args: SnapshotCheckArgs) -> Result<()> {
     let mut json = Vec::new();
@@ -24,6 +24,7 @@ pub(crate) fn cmd_snapshot_check(args: SnapshotCheckArgs) -> Result<()> {
         &json,
         &args.require_vmm_feature,
         &crate::setup::rootfs::host_kernel_release()?,
+        crate::utils::amd_host_cpu().as_ref(),
         |recorded| crate::commands::common::cloud_hypervisor_for_snapshot(recorded).map(drop),
     )?;
     println!("this fcvm can restore snapshot '{}'", config.name);
@@ -37,6 +38,7 @@ fn check_config(
     json: &[u8],
     features: &[String],
     host_kernel: &str,
+    host_cpu: Option<&HostCpu>,
     cloud_hypervisor: impl FnOnce(Option<&str>) -> Result<()>,
 ) -> Result<SnapshotConfig> {
     let name = serde_json::from_slice::<serde_json::Value>(json)
@@ -49,6 +51,7 @@ fn check_config(
     crate::guest_protocols::check(&name, &config)?;
     if config.kind == SnapshotKind::Full {
         config.metadata.check_host_kernel(&name, host_kernel)?;
+        config.metadata.check_host_cpu(&name, host_cpu)?;
         if config.metadata.hypervisor == Backend::CloudHypervisor {
             cloud_hypervisor(config.metadata.cloud_hypervisor_version.as_deref())
                 .with_context(|| format!("snapshot '{name}'"))?;
@@ -81,12 +84,19 @@ mod tests {
         .unwrap();
         config.metadata.firecracker_version =
             Some("Firecracker v1.19.0-dev+fcvm.disk-arrival".to_string());
+        let amd = |family| HostCpu {
+            vendor: "AuthenticAMD".to_string(),
+            family,
+        };
+        // The config of this host's own `build_snapshot_config` names this host's CPU.
+        config.metadata.host_cpu = None;
         let check = |config: &SnapshotConfig, features: &[&str]| {
             let features: Vec<String> = features.iter().map(|name| name.to_string()).collect();
             check_config(
                 &serde_json::to_vec(config).unwrap(),
                 &features,
                 "example-kernel-b",
+                Some(&amd(0x19)),
                 |recorded| {
                     crate::commands::common::ensure_ch_snapshot_written_by(
                         recorded,
@@ -106,6 +116,10 @@ mod tests {
         other.metadata.host_kernel = Some("example-kernel-a".to_string());
         assert!(check(&other, &[]).unwrap_err().contains("example-kernel-a"));
 
+        let mut other = config.clone();
+        other.metadata.host_cpu = Some(amd(0x1a));
+        assert!(check(&other, &[]).unwrap_err().contains("0x1a"));
+
         let mut ch = config.clone();
         ch.metadata.hypervisor = Backend::CloudHypervisor;
         let refused = check(&ch, &[]).unwrap_err();
@@ -122,6 +136,6 @@ mod tests {
         config.guest_protocols.as_mut().unwrap().remove("exec");
         let refused = check(&config, &[]).unwrap_err();
         assert!(refused.contains("exec (snapshot no version"), "{refused}");
-        assert!(check_config(b"{}", &[], "k", |_| Ok(())).is_err());
+        assert!(check_config(b"{}", &[], "k", None, |_| Ok(())).is_err());
     }
 }
