@@ -810,6 +810,7 @@ def cr_tips_res:
   , "^- \\[(X|Mastodon|Reddit|LinkedIn)\\]\\(https://[^)]*\\)$"
   , "^Thanks for using \\[CodeRabbit\\]\\(https://coderabbit\\.ai\\?utm_source=oss&utm_medium=github&utm_campaign=[^)]+\\)! It.s free for OSS, and your support helps us grow\\. If you like it, consider giving us a shout-out\\.$"
   , "^<sub>Comment `@coderabbitai help` to get the list of available commands\\.</sub>$"
+  , "^<sub>\\[CodeRabbit\\]\\(https://coderabbit\\.ai\\?utm_source=oss&utm_medium=github&utm_campaign=[^)]+\\) reviews open-source projects for free\\.</sub>$"
   ];
 def codex_about_res:
   [ "^<br/>$"
@@ -1112,6 +1113,10 @@ def is_cr_reply_notice:
     or (($l | length) == 2 and $l[0] == "### Rate Limit Exceeded" and ($l[1] | test(cr_chat_limit_re)));
 def cr_notice_start_re: "^<!-- This is an auto-generated comment: (?<k>rate limited|skip review|review paused) by coderabbit\\.ai -->$";
 def cr_notice_heading_re: "^## (Review limit reached|Review skipped|Reviews paused)$";
+# From 2027-01-01 the notice is also posted outside the blockquote, with no alert line
+# (#3306): these three headings were seen that way on ejc3/fcvm, and the lines under them
+# answer to the same list as the quoted ones.
+def cr_plain_heading_re: "^(## (Review skipped|Draft PR not reviewed)|### Review limit reached)$";
 # The notice payload, one accepted shape per line, with the parts that vary between
 # postings generalized: counts, durations, shas, run and org ids, backticked names, and the
 # handle the rate-limit line addresses. An apostrophe is written "." so this list can live
@@ -1141,7 +1146,7 @@ def cr_notice_payload_res:
   , cr_icon_summary_re("file-plus-corner"; "Files selected for processing: [0-9]+")
   , cr_icon_summary_re("file-minus-corner"; "Files ignored due to path filters: [0-9]+")
   , "^\\* `[^`]+`( is excluded by `[^`]+`)?$"
-  , "^- \\[ \\] <!-- \\{\"checkboxId\": ?\"[0-9a-f-]+\"\\} --> (🔍 )?Trigger review$"
+  , "^- \\[ \\] <!-- \\{\"checkboxId\": ?\"[0-9a-f-]+\"\\} --> ((🔍 )?Trigger review|Trigger a manual review)$"
   , "^\\*\\*(Configuration used|Review profile|Plan)\\*\\*: [A-Za-z0-9 +]+$"
   , "^\\*\\*Run ID\\*\\*: `[0-9a-f-]+`$"
   , "^- \\*\\*(Source mode\\*\\*: Auto|(Repository|Branch|Commit)\\*\\*: Unavailable|File\\*\\*: No configuration file from this repository applied|(Layers|Configuration used)\\*\\*: defaults|Review profile\\*\\*: CHILL|Plan\\*\\*: (Advanced|Pro Plus|Team))$"
@@ -1152,7 +1157,7 @@ def cr_notice_payload_res:
   , "^\\*\\*Limit details:\\*\\* You.ve used (all [0-9]+ included review|the included review) currently available( under your plan)?\\.$"
   , "^Reviewing files that changed from the base of the PR and between [0-9a-f]{40} and [0-9a-f]{40}\\.$"
   , "^You can disable this status message by setting the `reviews\\.review_status` to `false` in the CodeRabbit configuration file\\.$"
-  , "^Please check the settings in the CodeRabbit UI or the `\\.coderabbit\\.yaml` file in this repository\\. To trigger a single review, invoke the `@coderabbitai review` command\\.$"
+  , "^Please check the settings in the CodeRabbit UI or the `\\.coderabbit\\.yaml` file in this repository\\.( To trigger a single review, invoke the `@coderabbitai review` command\\.)?$"
   , "^Use the checkbox below for a quick retry:$"
   , "^`@[A-Za-z0-9-]+`, you.ve reached your PR review limit, so we couldn.t start this review\\.$"
   , "^After more reviews become available, a review can be triggered using the `@coderabbitai review` command as a PR comment\\. Alternatively, push new commits to this PR\\.$"
@@ -1166,6 +1171,10 @@ def cr_notice_payload_res:
   , "^Enable \\*\\*\\[usage-based reviews\\]\\(https://app\\.coderabbit\\.ai/settings/billing\\?tab=usage&orgId=[0-9a-f-]+\\)\\*\\* in Billing to review now\\. Otherwise, wait until the next included review is available\\.$"
   , "^You.re only billed for reviews past your plan.s rate limits \\(\\$[0-9]+\\.[0-9]+/file\\)\\.$"
   , "^\\[Learn how review limits work\\]\\(https://docs\\.coderabbit\\.ai/management/(plans#rate-limits|rate-limits)\\)\\.$"
+  , "^Draft PRs are not automatically reviewed by default\\.$"
+  , "^To automatically review draft PRs, update your CodeRabbit configuration:$"
+  , "^(```yaml|reviews:|auto_review:|drafts: true|```)$"
+  , "^<sub>\\[Rate limits\\]\\(https://docs\\.coderabbit\\.ai/management/rate-limits#how-the-allowance-refills\\)</sub>$"
   , "^Too many files!$"
   , "^This PR contains [0-9]+ files, which is [0-9]+ over the limit of [0-9]+\\.$"
   , "^To get a review, reduce the PR to [0-9]+ files or fewer by splitting it into smaller PRs or changing its base branch\\.$"
@@ -1183,6 +1192,10 @@ def cr_notice_payload_ok:
          | ($t[0] | test("^\\[!(WARNING|IMPORTANT|NOTE)\\]$"))
            and ($t[1] | test(cr_notice_heading_re))
            and all($t[2:][]; . as $line | any(cr_notice_payload_res[]; . as $re | $line | test($re))));
+def cr_plain_payload_ok:
+  . as $t
+  | ($t | length) >= 1 and ($t[0] | test(cr_plain_heading_re))
+    and all($t[1:][]; . as $line | any(cr_notice_payload_res[]; . as $re | $line | test($re)));
 def is_cr_summary_notice:
   (. // "") as $b
   | [$b | scan(cr_marker_re)] as $m
@@ -1193,7 +1206,7 @@ def is_cr_summary_notice:
            and (($p[1] | split("<!-- end of auto-generated comment: \($m[1] | capture(cr_notice_start_re).k) by coderabbit.ai -->")) as $q
                 | ($q | length) == 2
                   and (($q[0] | split("\n") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0)))
-                       | cr_notice_payload_ok)
+                       | cr_notice_payload_ok or cr_plain_payload_ok)
                   and ((($p[0] + $q[1]) | strip_accounted(["cr_tips", "cr_autopilot", "cr_verify", "html_comment"])) as $rest
                        | $rest != null and ($rest | test("[^[:space:]]") | not))));
 def is_cr_notice: is_cr_reply_notice or is_cr_summary_notice;
