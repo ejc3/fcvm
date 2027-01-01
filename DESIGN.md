@@ -2582,11 +2582,12 @@ memory whatever the list says. The listed pages that the held memory does not ha
 fcvm at the same time.
 
 - *When to record.* Once, when a VM of the snapshot has done what the next VMs do first. The VM may run
-  meanwhile, and must not have rebooted. It has to run on held memory, and be a VM of the snapshot
-  itself, not of an overlay on it. A second recording replaces the first. A VM that was started with a
-  list has the written pages of that list too, so they are in its own list. The others are in it if this
-  VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
-  the VM starts.
+  meanwhile, and must not have rebooted. It has to run on held memory. The list of a VM of an overlay
+  goes to the overlay's base. It has the overlay's pages too, because they are the VM's own from the
+  start, and a VM that does not bring them gets copies of the base's. A second recording replaces the
+  first. A VM that was started with a list has the written pages of that list too, so they are in its own
+  list. The others are in it if this VM read them as well, or ran with `--prefault-map`. To begin anew,
+  delete `memory.bin.prefault` before the VM starts.
 - *Without a recording.* `snapshot hold` gives a snapshot that has no list one of the pages in its write
   set (`src/storage/write_set.rs`), if an earlier VM left one, and logs a warning if none did. A list made of
   a set that no VM of this snapshot recorded (the provisional one of a create, or the one that came in a
@@ -2686,6 +2687,23 @@ only the pages whose blocks differ, and leaves out those that hold the same byte
 compressed extent btrfs tells where the whole starts and not which part a file has, so do not run a
 block deduplicator on the store: fcvm reads the pages where one has left its usual trace, two touching
 parts of one extent, and could miss others.
+
+A VM of an overlay can be saved with `--overlay` too, and its list of pages recorded. fcvm makes both on
+the overlay's base, which the VM's state names (`overlay_base`), and not on the overlay: that one is not
+needed any more, and no snapshot is an overlay on an overlay. What the new one has to hold is the VM's
+whole difference from the base, and it is found as for a VM of the base:
+
+- *Memory.* The VM maps the base's held memory privately. fcvm put each page of the overlay into the VM
+  as one of its own before it ran, the zeros too, so they are among the pages that the save compares
+  with the base's memory file. A page that the VM does not have is the base's.
+- *Disks.* The VM's disks are copies of the base's that share its blocks, and the overlay was written
+  into them before Firecracker opened them. The save compares the VM's disks with the base's, block for
+  block, wherever the two no longer share them.
+
+The create refuses, before it pauses the VM, when the base was deleted or made again, when the base has
+no disks any more (after an import with `--throwaway`), and when the VM's Firecracker is not the one
+that was given the held memory. Without `--overlay` a VM of an overlay is not saved: the overlay has no
+memory file that a diff could be written over.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
