@@ -56,7 +56,6 @@ const LEVEL: i32 = 3;
 const PIECE: u64 = 1 << 20;
 /// How many runs one thread compares at a time.
 const RUNS_AT_ONCE: usize = 256;
-const THREADS: usize = 32;
 /// How much of a file one thread digests at a time.
 const DIGESTED: usize = 4 << 20;
 
@@ -235,7 +234,7 @@ pub fn digest_of(path: &Path) -> Result<String> {
 
 fn threads_for(jobs: usize) -> usize {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    processors.min(THREADS).min(jobs)
+    processors.min(jobs)
 }
 
 fn zstd_error(code: zstd_safe::ErrorCode) -> anyhow::Error {
@@ -782,6 +781,17 @@ mod tests {
             shared: true,
             encoded,
         }
+    }
+
+    /// Every processor packs, however many there are, and no thread is without a job.
+    ///
+    /// RED BEFORE THE FIX on a machine of more than 32 processors, which was the limit.
+    #[test]
+    fn there_is_a_thread_for_each_processor_or_job() {
+        let processors = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(threads_for(usize::MAX), processors);
+        assert_eq!(threads_for(1), 1);
+        assert_eq!(threads_for(0), 0);
     }
 
     #[test]
