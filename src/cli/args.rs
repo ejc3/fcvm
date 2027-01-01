@@ -3081,6 +3081,17 @@ pub struct SnapshotRunArgs {
     #[arg(long)]
     pub on_restore: Option<String>,
 
+    /// Keep the guest's wall clock at the time of its snapshot instead of setting it to the
+    /// host's. It runs on from there, and no chronyd corrects it: it stays behind by the time
+    /// the VM was stopped, also while snapshots of the clone are made, until the guest
+    /// reboots or a snapshot of it is restored without this option. For programs that would
+    /// take a step of the clock for elapsed time. TLS and everything else that compares the
+    /// clock with real time see the old time: certificates and tokens newer than the snapshot
+    /// are not valid yet, expired ones still are, and files that the host shares have times in
+    /// the future. Needs a snapshot with memory, made with an fcvm that has this option.
+    #[arg(long)]
+    pub hold_wall_clock: bool,
+
     /// What a missing `--on-restore` means. On the command line, the snapshot's recorded
     /// hook. For `podman run` restoring its startup snapshot, none: the hook is not in the
     /// snapshot cache key, so the snapshot may have been made by a run that gave a hook

@@ -203,6 +203,10 @@ pub struct LatestMetadata {
     /// false.
     #[serde(rename = "guest-tcp-direct", default)]
     pub guest_tcp_direct: bool,
+    /// Keep the wall clock as the snapshot has it (`snapshot run --hold-wall-clock`): the
+    /// restore does not step it, and no chronyd runs afterwards. Absent is false.
+    #[serde(rename = "hold-wall-clock", default)]
+    pub hold_wall_clock: bool,
     /// The restoring fcvm takes fc-agent's own lines on the output connection (the `agent`
     /// stream) and logs them. Absent, as from an fcvm older than the stream, means the
     /// host would print them as the container's stderr, so this restore's lines all go
@@ -291,6 +295,7 @@ mod tests {
         assert_eq!(read.restore_hook.as_deref(), Some("true"));
         assert_eq!(read.gpus, ["0000:01:00.0"]);
         assert!(read.gpus_host_scrubbed && read.gpus_reset_confirmed && read.agent_log);
+        assert!(read.hold_wall_clock);
         let identity = read.identity;
         assert_eq!(identity.host_ipv6.as_deref(), Some("2001:db8:b::1"));
         let dns = identity.dns.unwrap();
