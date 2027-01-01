@@ -586,6 +586,14 @@ describe("Setup and the recorded table", () => {
     expect(v.halves[1]!.setup.map((x) => x.text)).toEqual(["commit f00dfeed0011", "release build", "38 engines", "engines recycled at 4 GiB", "38 renders in flight", "40 pinned CPUs a side", "example-instance"]);
     expect(v.halves[0]!.header).toBe("Our Chromium build in a new 4-vCPU microVM per render.");
     expect(v.halves[1]!.header).toBe("Release build on workerd, kept warm.");
+    expect(v.halves[0]!.fast!.items).toHaveLength(5);
+    expect(v.halves[1]!.fast).toBeNull();
+  });
+
+  it("the gain under What makes it fast is the recorded run's", () => {
+    const summary = JSON.parse(readFileSync(new URL("../../../../bench/chromium/results/renders-20261231-summary.json", import.meta.url), "utf8")) as { regimes: { label: string; sides: { fcvm: { renders_per_s: number } } }[] };
+    const rate = (label: string) => summary.regimes.find((x) => x.label === label)!.sides.fcvm.renders_per_s.toFixed(1);
+    expect(T.linkedText(T.FAST_GAIN)).toBe(`Running alone, ${rate("alone-fcvm")} renders a second with our Chromium build, ${rate("alone-stock")} with the stock one (December 31, 2026).`);
   });
 
   it("the one table is RENDERS_REFERENCE's held regime, read from the object", () => {

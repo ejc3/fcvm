@@ -127,6 +127,17 @@ export const setupRecycled = (n: string) => `engines recycled at ${n} GiB`;
 export const setupInFlight = (n: string) => `${n} renders in flight`;
 export const setupPinned = (k: string) => `${k} pinned CPUs a side`;
 
+/** What was done to make the fcvm side fast, under its Setup list. The gain is the recorded run's `alone-fcvm` against `alone-stock`. */
+export const FAST = "What makes it fast";
+export const FAST_ITEMS = [
+  "Chromium's code is laid out in the order a render uses it.",
+  "The parts of Chromium a render reads are loaded before the snapshot.",
+  "It writes the screenshot straight to shared memory.",
+  "VMs share the snapshot's memory until they write to it.",
+  "Each VM's network is ready before the VM starts.",
+] as const;
+export const FAST_GAIN: Linked = { before: "Running alone, 43.6 renders a second with ", link: "our Chromium build", after: ", 29.6 with the stock one (December 31, 2026)." };
+
 // ---- What is this? ---------------------------------------------------------------------------
 
 export const WHAT_IS = "What is this?";
@@ -255,6 +266,9 @@ const LITERALS: string[] = [
   GROUP_CHROMIUM,
   ...Object.values(TRANSFORM_LABELS),
   SETUP_RELEASE,
+  FAST,
+  ...FAST_ITEMS,
+  linkedText(FAST_GAIN),
   WHAT_IS,
   WHAT_IS_2,
   WHAT_IS_3,

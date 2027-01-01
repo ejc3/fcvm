@@ -328,32 +328,33 @@ test("the recorded table: RENDERS_REFERENCE's held regime, and the one line unde
   await expect(ref.locator(".pg-build a")).toHaveAttribute("href", "https://github.com/ejc3/fcvm/tree/main/bench/chromium-min");
 });
 
-test("every word on the page is one of the mode's", async ({ page }) => {
-  await openPages(page);
-  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
-  await page.getByTestId("pg-setup-fcvm").click();
-  await page.getByTestId("pg-setup-kitesurf").click();
-  await expect(page.getByTestId("pg-setup-list-kitesurf")).toBeVisible();
-  await page.getByTestId("pg-what").click();
-  await expect(page.getByTestId("pg-what-is")).toBeVisible();
-  const found = await page.evaluate(() => {
-    const root = document.querySelector('[data-testid="pages"]')!;
-    const pt = [...root.querySelectorAll("[data-pt]")].map((e) => (e.textContent ?? "").trim());
-    // text that sits in no marked element: there must be none
-    const stray: string[] = [];
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      const t = (n.textContent ?? "").trim();
-      if (t === "") continue;
-      if (!n.parentElement!.closest("[data-pt], [data-data], [data-shared]")) stray.push(t);
-    }
-    const attrs = [...root.querySelectorAll("[aria-label], [placeholder]")].filter((e) => !e.closest("[data-shared]")).flatMap((e) => [e.getAttribute("aria-label"), e.getAttribute("placeholder")]).filter((x): x is string => x !== null);
-    return { pt, stray, attrs };
+for (const side of ["fcvm", "kitesurf"] as const)
+  test(`every word on the page is one of the mode's, ${side}'s Setup open`, async ({ page }) => {
+    await openPages(page);
+    await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+    await page.getByTestId(`pg-setup-${side}`).click();
+    await expect(page.getByTestId(`pg-setup-list-${side}`)).toBeVisible();
+    await expect(page.getByTestId("pg-fast")).toHaveCount(side === "fcvm" ? 1 : 0);
+    await page.getByTestId("pg-what").click();
+    await expect(page.getByTestId("pg-what-is")).toBeVisible();
+    const found = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="pages"]')!;
+      const pt = [...root.querySelectorAll("[data-pt]")].map((e) => (e.textContent ?? "").trim());
+      // text that sits in no marked element: there must be none
+      const stray: string[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const t = (n.textContent ?? "").trim();
+        if (t === "") continue;
+        if (!n.parentElement!.closest("[data-pt], [data-data], [data-shared]")) stray.push(t);
+      }
+      const attrs = [...root.querySelectorAll("[aria-label], [placeholder]")].filter((e) => !e.closest("[data-shared]")).flatMap((e) => [e.getAttribute("aria-label"), e.getAttribute("placeholder")]).filter((x): x is string => x !== null);
+      return { pt, stray, attrs };
+    });
+    expect(found.pt.length).toBeGreaterThan(50);
+    expect(found.stray).toEqual([]);
+    expect([...found.pt, ...found.attrs].filter((s) => !isPageText(s))).toEqual([]);
   });
-  expect(found.pt.length).toBeGreaterThan(50);
-  expect(found.stray).toEqual([]);
-  expect([...found.pt, ...found.attrs].filter((s) => !isPageText(s))).toEqual([]);
-});
 
 test("a phone asks the host for less", async ({ page }, info) => {
   await openPages(page);
