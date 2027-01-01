@@ -277,6 +277,11 @@ pub struct FirecrackerConfig {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_kernel: Option<String>,
+    /// The CPU of an AMD host ([`crate::storage::HostCpu`]). The guest's kernel chose its
+    /// mitigations for that family, so a host of another one misses the cache and boots
+    /// cold. None, every other host, is skip-serialized so existing keys are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu: Option<crate::storage::HostCpu>,
 }
 
 impl Default for FirecrackerConfig {
@@ -329,6 +334,7 @@ impl Default for FirecrackerConfig {
             hypervisor: crate::hypervisor::Backend::Firecracker,
             cloud_hypervisor_bin: None,
             host_kernel: None,
+            host_cpu: None,
         }
     }
 }
@@ -865,6 +871,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// An AMD host of another family misses the snapshot cache; other hosts' keys are
+    /// unchanged (#3263).
+    #[test]
+    fn the_snapshot_key_carries_an_amd_hosts_cpu_family() {
+        let plain = FirecrackerConfig::default();
+        let of = |family| {
+            let mut config = plain.clone();
+            config.host_cpu = Some(crate::storage::HostCpu {
+                vendor: "AuthenticAMD".to_string(),
+                family,
+            });
+            config
+        };
+        assert_ne!(plain.snapshot_key(), of(0x19).snapshot_key());
+        assert_ne!(of(0x19).snapshot_key(), of(0x1a).snapshot_key());
+        assert_ne!(
+            of(0x19).startup_snapshot_base_key(),
+            of(0x1a).startup_snapshot_base_key()
+        );
+        assert!(!serde_json::to_string(&plain).unwrap().contains("host_cpu"));
+    }
 
     /// A guest booted with the PCI transport on must not get `pci=off`: on x86 it stops
     /// the kernel probing the bus, so a passed-through GPU is never enumerated. Without

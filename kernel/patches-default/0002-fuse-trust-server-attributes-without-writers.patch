@@ -1,6 +1,6 @@
-From 326e917276fb820a5e24e93ef29b46c33ab4ea06 Mon Sep 17 00:00:00 2001
+From a849ca5b6920053e9aab21e75e582e629eb1ed1d Mon Sep 17 00:00:00 2001
 From: ejc3 <ejc3@users.noreply.github.com>
-Date: Thu, 31 Dec 2026 13:11:54 +0000
+Date: Fri, 1 Jan 2027 11:53:59 +0000
 Subject: [PATCH] fuse: trust the server's size and times when no file is open
  for writing
 
@@ -31,12 +31,108 @@ truncating it: a writer that opens once fi->lock is dropped can dirty
 pages beyond the new size before the truncate would run, and
 invalidate_inode_pages2() writes those back where truncate_pagecache()
 would drop them.
+
+The reply to a SETATTR carries the file's attributes too. With no writer,
+take its size, and invalidate the page cache on a change of size or mtime
+as fuse_change_attributes() does. Taking the mtime alone, as the mask
+without a writer does, would leave stat() the old size for one more
+timeout after a chmod, and a file another client had rewritten at its
+size its old pages for good, because no later reply would show a change
+of mtime. A request that sets the mtime itself hides such a change the
+same way, and always invalidates. A reply older than the inode, other
+than to a truncate, leaves the size and the server's times to the refresh
+that its zero timeout makes the next stat() ask for.
 ---
+ fs/fuse/dir.c    | 40 ++++++++++++++++++++++++++++++++++++----
  fs/fuse/file.c   | 16 +++++++++++++++-
  fs/fuse/fuse_i.h |  6 ++++++
  fs/fuse/inode.c  | 38 ++++++++++++++++++++++++++++++++++++--
- 3 files changed, 57 insertions(+), 3 deletions(-)
+ 4 files changed, 93 insertions(+), 7 deletions(-)
 
+diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
+index 8cb09aa..2cbf3af 100644
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -2163,6 +2163,9 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	int err;
+ 	bool trust_local_cmtime = is_wb;
+ 	bool fault_blocked = false;
++	bool no_writer, stale, inval = false;
++	struct timespec64 old_mtime, new_mtime;
++	u32 cache_mask;
+ 	u64 attr_version;
+ 
+ 	if (!fc->default_permissions)
+@@ -2264,6 +2267,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	}
+ 
+ 	spin_lock(&fi->lock);
++	old_mtime = inode_get_mtime(inode);
+ 	/* the kernel maintains i_mtime locally */
+ 	if (trust_local_cmtime) {
+ 		if (attr->ia_valid & ATTR_MTIME)
+@@ -2273,22 +2277,48 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		/* FIXME: clear I_DIRTY_SYNC? */
+ 	}
+ 
+-	if (fi->attr_version > attr_version) {
++	cache_mask = fuse_get_cache_mask(inode);
++	/* DAX pages are left alone: dropping them needs the layouts broken first */
++	no_writer = is_wb && !cache_mask && !FUSE_IS_DAX(inode);
++	stale = fi->attr_version > attr_version;
++	if (stale) {
+ 		/*
+ 		 * Apply attributes, for example for fsnotify_change(), but set
+ 		 * attribute timeout to zero.
+ 		 */
+ 		outarg.attr_valid = outarg.attr_valid_nsec = 0;
++		/*
++		 * The server's size and times can be older than the inode's.
++		 * Leave them to the next refresh, which compares them with the
++		 * inode's.
++		 */
++		if (is_wb)
++			cache_mask = STATX_MTIME | STATX_CTIME | STATX_SIZE;
+ 	}
+ 
+ 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
+-				      ATTR_TIMEOUT(&outarg),
+-				      fuse_get_cache_mask(inode), 0);
++				      ATTR_TIMEOUT(&outarg), cache_mask, 0);
+ 	oldsize = inode->i_size;
+ 	/* see the comment in fuse_change_attributes() */
+-	if (!is_wb || is_truncate)
++	if (!is_wb || is_truncate || (no_writer && !stale))
+ 		i_size_write(inode, outarg.attr.size);
+ 
++	/*
++	 * With no writer the size and times are the server's, and another
++	 * client may have changed the file since the last refresh.  This reply
++	 * is a refresh, so drop the pages on the same changes as
++	 * fuse_change_attributes() does.  If this request set the mtime, even to
++	 * the one the inode has, nothing later shows such a change, so drop them
++	 * then as well.
++	 */
++	if (no_writer) {
++		new_mtime = inode_get_mtime(inode);
++		inval = oldsize != i_size_read(inode) ||
++			(fc->auto_inval_data &&
++			 ((attr->ia_valid & ATTR_MTIME) ||
++			  !timespec64_equal(&old_mtime, &new_mtime)));
++	}
++
+ 	if (is_truncate) {
+ 		/* NOTE: this may release/reacquire fi->lock */
+ 		__fuse_release_nowrite(inode);
+@@ -2306,6 +2336,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 						 outarg.attr.size - 1);
+ 		truncate_pagecache(inode, outarg.attr.size);
+ 		invalidate_inode_pages2(mapping);
++	} else if (inval) {
++		invalidate_inode_pages2(mapping);
+ 	}
+ 
+ 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
 diff --git a/fs/fuse/file.c b/fs/fuse/file.c
 index 3073a6a..5704cd6 100644
 --- a/fs/fuse/file.c

@@ -713,6 +713,7 @@ pub(super) fn build_firecracker_config(
         host_kernel: crate::setup::rootfs::guest_kvm_host_kernel(args.kernel_profile.as_deref())
             .ok()
             .flatten(),
+        host_cpu: crate::utils::amd_host_cpu(),
     }
 }
 

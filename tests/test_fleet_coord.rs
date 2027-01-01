@@ -8941,6 +8941,214 @@ async fn a_coordinator_process_stops_its_agent_commands_on_sigterm() {
     assert!(dir.path().join("cleaned").exists(), "the agent was killed");
 }
 
+/// `fcvm fleet coord --lease` on the fake S3's `fleet-state/state.json`, with its stderr.
+struct LeasedProcess {
+    child: tokio::process::Child,
+    stderr: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+const LEASED_STATE: &str = "/fleet-state/state.json";
+
+impl LeasedProcess {
+    fn start(s3: &str, extra: &[&str]) -> LeasedProcess {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+        cmd.env_clear();
+        arm_test_pdeathsig(&mut cmd);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.args([
+            "fleet",
+            "coord",
+            "--listen",
+            "127.0.0.1:0",
+            "--max-tiles",
+            "1",
+        ])
+        .args(["--state-bucket", "fleet-state", "--state-key", "state.json"])
+        .args([
+            "--state-region",
+            "us-east-2",
+            "--trust-cf-connecting-ip",
+            "--state-endpoint",
+            s3,
+        ])
+        .args(extra)
+        .env("AWS_ACCESS_KEY_ID", "AKIDFORTESTS")
+        .env("AWS_SECRET_ACCESS_KEY", "secret-for-tests")
+        .env("RUST_LOG", "fcvm=info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let (tx, stderr) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(l)) = lines.next_line().await {
+                eprintln!("coord: {l}");
+                let _ = tx.send(l);
+            }
+        });
+        LeasedProcess { child, stderr }
+    }
+
+    /// The rest of the first line that holds `wanted`.
+    async fn after(&mut self, wanted: &str) -> String {
+        let read = async {
+            while let Some(l) = self.stderr.recv().await {
+                if let Some((_, rest)) = l.split_once(wanted) {
+                    return rest.trim().to_string();
+                }
+            }
+            panic!("the coordinator's stderr closed with no {wanted:?}");
+        };
+        tokio::time::timeout(Duration::from_secs(120), read)
+            .await
+            .unwrap_or_else(|_| panic!("no {wanted:?} in 120 s"))
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        let pid = nix::unistd::Pid::from_raw(self.child.id().unwrap() as i32);
+        nix::sys::signal::kill(pid, signal).unwrap();
+    }
+
+    async fn exit(&mut self) -> std::process::ExitStatus {
+        tokio::time::timeout(Duration::from_secs(120), self.child.wait())
+            .await
+            .expect("the coordinator exits")
+            .unwrap()
+    }
+}
+
+fn stored_lease(body: &[u8]) -> Value {
+    serde_json::from_slice::<Value>(body).unwrap()["lease"].clone()
+}
+
+/// A second coordinator beside the first writes nothing and passes a viewer on to it. When the
+/// first ends by `signal`, the second takes the lease on the object the first left and serves
+/// what the first acknowledged, on the address it stood by on. Returns the lease the first left
+/// and how long the second waited for it.
+async fn a_standby_takes_over(signal: nix::sys::signal::Signal) -> (Value, Duration) {
+    let s3 = FakeS3::default();
+    let base = fake_s3(s3.clone()).await;
+    let mut first = LeasedProcess::start(&base, &["--lease", "standby"]);
+    first.after("fleet coordinator listening on ").await;
+    let holder = stored_lease(&s3.latest(LEASED_STATE).unwrap())["holder"].clone();
+
+    let mut second = LeasedProcess::start(&base, &["--lease", "standby"]);
+    let addr = second.after("fleet coordinator standing by on ").await;
+    second.after("the state object's holder").await;
+    // Through the standby: only the first coordinator can answer this.
+    let url = format!("ws://{addr}/live");
+    let mut v = Viewer::connect(&url).await;
+    v.until(|s| !s["scene"].is_null()).await;
+    v.intent("l-0", "light", light(3.0)).await;
+    let r = v.receipt("l-0").await;
+    assert_eq!(r["outcome"], "committed", "{r}");
+
+    let ended = std::time::Instant::now();
+    first.signal(signal);
+    let status = first.exit().await;
+    if signal == nix::sys::signal::Signal::SIGTERM {
+        assert!(status.success(), "{status}");
+    }
+    second.after("fleet coordinator listening on ").await;
+    let waited = ended.elapsed();
+
+    // Every write but the second's own is the first's, and none of the first's is after it.
+    let writers: Vec<Value> = s3.objects.lock().unwrap()[LEASED_STATE]
+        .iter()
+        .map(|(_, b)| stored_lease(b))
+        .collect();
+    let taken = writers.iter().position(|l| l["holder"] != holder).unwrap();
+    assert!(writers[taken..].iter().all(|l| l["holder"] != holder));
+    assert_eq!(writers[taken]["term"], 2);
+
+    let mut w = Viewer::connect(&url).await;
+    let s = w.until(|s| !s["scene"].is_null()).await;
+    let lights = s["scene"]["lights"].as_array().unwrap();
+    assert_eq!(lights.len(), 1, "the light: {lights:?}");
+    w.intent("l-0", "light", light(3.0)).await;
+    let again = w.receipt("l-0").await;
+    assert_eq!(again["version"], r["version"], "the first receipt");
+    second.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(second.exit().await.success());
+    (writers[taken - 1].clone(), waited)
+}
+
+#[tokio::test]
+async fn a_standby_takes_the_lease_a_stopped_coordinator_released() {
+    let (left, waited) = a_standby_takes_over(nix::sys::signal::Signal::SIGTERM).await;
+    assert_eq!(left["released"], true, "{left}");
+    // The product's own bound, not the host's speed: below it the lease had not lapsed.
+    assert!(waited < Duration::from_secs(45), "{waited:?}");
+}
+
+#[tokio::test]
+async fn a_standby_takes_the_lease_of_a_killed_coordinator_only_once_it_lapsed() {
+    let (left, waited) = a_standby_takes_over(nix::sys::signal::Signal::SIGKILL).await;
+    assert_eq!(left["released"], false, "{left}");
+    // The holder's last write was at most 5 s before, and the standby read it after that.
+    assert!(waited > Duration::from_secs(38), "{waited:?}");
+}
+
+/// A coordinator that has another's lease taken from it stops, and does not write again.
+#[tokio::test]
+async fn a_coordinator_whose_lease_is_taken_ends_without_writing() {
+    let s3 = FakeS3::default();
+    let base = fake_s3(s3.clone()).await;
+    let mut first = LeasedProcess::start(&base, &["--lease", "standby"]);
+    first.after("fleet coordinator listening on ").await;
+    let mut taken: Value = serde_json::from_slice(&s3.latest(LEASED_STATE).unwrap()).unwrap();
+    taken["lease"]["holder"] = "another".into();
+    taken["lease"]["term"] = 2.into();
+    let taken = serde_json::to_vec(&taken).unwrap();
+    s3.put_version(LEASED_STATE, taken.clone());
+    first.after("FLEET_STATE_WRITE_LOST").await;
+    assert!(!first.exit().await.success());
+    assert_eq!(s3.latest(LEASED_STATE).unwrap(), taken);
+}
+
+/// An object with no lease may still have its writer: a standby ends with an error before it
+/// listens, and changes nothing. `--lease hold` takes it. Without `--lease` none is written.
+#[tokio::test]
+async fn only_hold_takes_an_object_without_a_lease() {
+    let s3 = FakeS3::default();
+    let base = fake_s3(s3.clone()).await;
+    let mut plain = LeasedProcess::start(&base, &[]);
+    plain.after("fleet coordinator listening on ").await;
+    plain.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(plain.exit().await.success());
+    let before = s3.latest(LEASED_STATE).unwrap();
+    assert_eq!(stored_lease(&before), Value::Null);
+
+    let mut standby = LeasedProcess::start(&base, &["--lease", "standby"]);
+    standby.after("the state object has no lease").await;
+    assert!(!standby.exit().await.success());
+    while let Some(l) = standby.stderr.recv().await {
+        assert!(!l.contains("standing by on"), "{l}");
+    }
+    assert_eq!(s3.latest(LEASED_STATE).unwrap(), before);
+
+    let mut hold = LeasedProcess::start(&base, &["--lease", "hold"]);
+    hold.after("fleet coordinator listening on ").await;
+    assert_eq!(stored_lease(&s3.latest(LEASED_STATE).unwrap())["term"], 1);
+
+    // A coordinator without the flag waits for the holder, and starts once it released.
+    let mut plain = LeasedProcess::start(&base, &[]);
+    plain
+        .after("waiting for it to be released or to lapse")
+        .await;
+    hold.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(hold.exit().await.success());
+    plain.after("fleet coordinator listening on ").await;
+    plain.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(plain.exit().await.success());
+    assert_eq!(stored_lease(&s3.latest(LEASED_STATE).unwrap()), Value::Null);
+}
+
 /// An agent on the coordinator's `/agent` socket with two GPUs: with one tile on the wall, the
 /// second is the standby GPU a claim takes.
 async fn dial_agent(live: &str) -> Ws {

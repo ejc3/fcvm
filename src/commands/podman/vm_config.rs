@@ -1916,6 +1916,7 @@ pub(crate) fn build_launch_config(
         // A launch config without a snapshot key; the key's builder names the binary.
         cloud_hypervisor_bin: None,
         host_kernel: None,
+        host_cpu: None,
     }
 }
 
