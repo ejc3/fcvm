@@ -233,6 +233,26 @@
         "--host-ipv6", "{HOST_IPV6}",
         "--on-restore", "{HOOK}"
       ]
+    },
+    "prefault_list": {
+      "args": ["snapshot", "prefault-list", "{NAME}"]
+    },
+    "prefault_list_by_pid": {
+      "test": "test_memory_from",
+      "args": ["snapshot", "prefault-list", "--pid", "{PID}"]
+    },
+    "restore_with_the_list": {
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--no-dirty-tracking",
+        "--memory-base", "{MEMORY}",
+        "--prefault-map",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
     }
   }
 }

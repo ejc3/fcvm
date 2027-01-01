@@ -107,6 +107,7 @@ impl Host {
             pid: child.id().context("the VM has ended")?,
             child,
             address: String::new(),
+            log: log_path.to_path_buf(),
         };
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
@@ -187,6 +188,7 @@ struct Vm {
     pid: u32,
     /// Where its published ports listen.
     address: String,
+    log: PathBuf,
 }
 
 impl Vm {
@@ -712,11 +714,39 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
         ("HOST_IPV6", "2001:db8::6"),
         ("MEMORY", &*memory),
     ];
-    let vm = host.start("restore_on_held_memory", &again).await?;
+    let mut vm = host.start("restore_on_held_memory", &again).await?;
     assert_eq!(vm.get("10080", "hook")?, "2001:db8::6");
     let read = host.in_container("over", "sha256sum /tmp/www/own").await?;
     assert_eq!(read, written);
-    vm.stop().await;
+
+    // That VM is saved as an overlay on `last` too. The list of the pages that it used is for every VM
+    // on the held memory, and is beside that memory's snapshot.
+    let written = host.in_container("over", more).await?;
+    let listed = host.run("prefault_list", &[("NAME", "over")]).await?;
+    let listed: serde_json::Value = serde_json::from_str(&listed)?;
+    assert_eq!(listed["snapshot"], "last", "{listed}");
+    let pid = vm.pid.to_string();
+    host.run("save_overlay", &[("PID", &pid), ("TAG", "both")])
+        .await?;
+    let ended = tokio::time::timeout(Duration::from_secs(60), vm.child.wait()).await;
+    ended.context("--stop left the VM running")??;
+    for (tag, address) in [("both", "2001:db8::7"), ("last", "2001:db8::8")] {
+        let words = [
+            ("TAG", tag),
+            ("NAME", tag),
+            ("HOST_IPV6", address),
+            ("MEMORY", &*memory),
+        ];
+        let vm = host.start("restore_with_the_list", &words).await?;
+        assert_eq!(vm.get("10080", "hook")?, address);
+        if tag == "both" {
+            let read = host.in_container(tag, "sha256sum /tmp/www/own").await?;
+            assert_eq!(read, written);
+        }
+        let log = std::fs::read_to_string(&vm.log)?;
+        assert!(log.contains("prefault list: copied"), "{tag} has no list");
+        vm.stop().await;
+    }
     common::kill_process(holder.id().context("the memory is held no longer")?).await;
     holder.wait().await?;
 

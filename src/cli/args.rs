@@ -2254,7 +2254,8 @@ pub enum SnapshotCommands {
     /// pages that this one wrote before it runs, and gets the listed pages of zeros while it starts,
     /// which costs it their size in memory of its own.
     /// The VM runs with `snapshot run --memory-base`. Record it once, when it has done what the next
-    /// ones do first. Prints one line of JSON.
+    /// ones do first. Of a VM that was made from an overlay, the list goes to the snapshot that the
+    /// overlay is on, and has the overlay's pages too. Prints one line of JSON that names the snapshot.
     PrefaultList(SnapshotPrefaultListArgs),
     /// List running snapshot servers
     Ls,
@@ -2585,9 +2586,14 @@ pub struct SnapshotCreateArgs {
     /// The VM is paused until the pages that it has in memory are compared with that snapshot's
     /// memory file, and those that differ are packed. The new snapshot's directory has all that
     /// another host needs which has that snapshot (`snapshot import --overlay`). It is started on
-    /// that snapshot's held memory only (`snapshot run --memory-base`), and nothing can be made
-    /// from it. A VM with a balloon or on huge pages is refused, and so is one whose Firecracker
-    /// does not say `mem-map` in its version. Firecracker VMs only.
+    /// that snapshot's held memory only (`snapshot run --memory-base`), and no other can be an
+    /// overlay on it. An overlay of a VM that was made from an overlay is on the same snapshot as
+    /// that one, and has all that the two VMs changed. It does not need the first overlay, which may
+    /// be deleted by then. Such a VM is saved with this option only.
+    ///
+    /// A VM with a balloon or on huge pages is refused, and so are one whose Firecracker does not
+    /// say `mem-map` in its version, and one whose snapshot was deleted or made again, or has no
+    /// disks any more (`snapshot import --throwaway`). Firecracker VMs only.
     #[arg(long, conflicts_with_all = ["disk_only", "full", "gpu_warm", "inherit_working_set", "memory_dir", "consume_parent"])]
     pub overlay: bool,
 

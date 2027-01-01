@@ -253,6 +253,9 @@ pub struct VmConfig {
     /// (`commands::common::parent_generation_matches`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_generation: Option<uuid::Uuid>,
+    /// For a VM that was restored from an overlay: the snapshot that the overlay is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_base: Option<OverlayBase>,
     /// Process type: vm (podman run), serve (snapshot serve), clone (snapshot run)
     pub process_type: Option<ProcessType>,
     /// For clones: which serve process PID spawned this clone
@@ -465,7 +468,39 @@ impl Guest {
     }
 }
 
+/// The snapshot `name` of this `generation`, which the snapshot of the generation `of_overlay` is an
+/// overlay on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayBase {
+    pub of_overlay: uuid::Uuid,
+    pub name: String,
+    pub generation: uuid::Uuid,
+}
+
 impl VmConfig {
+    /// The snapshot that a new overlay of this VM is on, and that gets the list of the pages that the
+    /// VM used, with its generation: the one that the VM was restored from or last saved to, or the one
+    /// which that is an overlay on.
+    ///
+    /// A VM of an overlay runs on the memory and on copies of the disks of the overlay's base, and has
+    /// all that the overlay changed as its own. So its difference from that base is the overlay and what
+    /// the VM changed since, and the overlay itself is not needed for it.
+    pub fn whole_snapshot(&self) -> Option<(&str, Option<uuid::Uuid>)> {
+        let name = self.snapshot_name.as_deref()?;
+        Some(match self.base_of_its_overlay() {
+            Some(base) => (&base.name, Some(base.generation)),
+            None => (name, self.snapshot_generation),
+        })
+    }
+
+    /// The base of the overlay that the VM was restored from, until the VM reboots. It has other memory
+    /// then, and can be saved as a whole snapshot, which is of another generation.
+    pub fn base_of_its_overlay(&self) -> Option<&OverlayBase> {
+        self.snapshot_name.as_ref()?;
+        let base = self.overlay_base.as_ref();
+        base.filter(|base| Some(base.of_overlay) == self.snapshot_generation)
+    }
+
     /// Set the VM's `--host-loopback-ports`. A limited VM's state has no
     /// `container_start_version`, so an fcvm from before the option, which drops the limit
     /// when it rewrites the file, refuses to snapshot the VM; and a state with neither,
@@ -571,6 +606,7 @@ impl VmState {
                 dns_override: None,
                 snapshot_name: None,
                 snapshot_generation: None,
+                overlay_base: None,
                 process_type: Some(ProcessType::Vm),
                 serve_pid: None,
                 uffd_mode: None,
@@ -618,6 +654,31 @@ impl VmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A VM of an overlay is a VM of the overlay's base until it reboots, which only takes the
+    /// snapshot's name away. The next create records only the new snapshot's name and generation.
+    #[test]
+    fn the_whole_snapshot_of_a_vm_of_an_overlay_is_the_overlays_base() {
+        let [overlay, base, saved] = [1, 2, 3].map(uuid::Uuid::from_u128);
+        let mut config = VmState::new("vm".into(), "alpine".into(), 1, 512).config;
+        assert_eq!(config.whole_snapshot(), None);
+        config.snapshot_name = Some("overlay".into());
+        config.snapshot_generation = Some(overlay);
+        assert_eq!(config.whole_snapshot(), Some(("overlay", Some(overlay))));
+        config.overlay_base = Some(OverlayBase {
+            of_overlay: overlay,
+            name: "base".into(),
+            generation: base,
+        });
+        assert_eq!(config.whole_snapshot(), Some(("base", Some(base))));
+        config.snapshot_name = None;
+        assert_eq!(config.whole_snapshot(), None);
+        assert_eq!(config.base_of_its_overlay(), None);
+        config.snapshot_name = Some("saved".into());
+        config.snapshot_generation = Some(saved);
+        assert_eq!(config.whole_snapshot(), Some(("saved", Some(saved))));
+        assert_eq!(config.base_of_its_overlay(), None);
+    }
 
     /// Every start records its VM's runtime directory and disk directory before it writes
     /// the VM's first state (`claim_name`): a reader of a running VM's directory (exec,
