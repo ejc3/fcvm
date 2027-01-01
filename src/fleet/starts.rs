@@ -3645,6 +3645,37 @@ async fn record_base_write_set(
     }
 }
 
+/// The tag the board restores. With `--image` each store gets a base made from it; without, the
+/// stores already hold `--snapshot`.
+async fn prepare_base_snapshot<'a>(
+    fcvm_bin: &Path,
+    snapshot: Option<String>,
+    image: Option<&str>,
+    stores: impl Iterator<Item = &'a Path>,
+    run_id: &str,
+) -> Result<Option<String>> {
+    let mut seen = HashSet::new();
+    let stores: Vec<&Path> = stores.filter(|dir| seen.insert(*dir)).collect();
+    let tag = match (image, snapshot) {
+        (Some(image), snapshot) => {
+            let tag = snapshot.unwrap_or_else(|| "starts-base".to_string());
+            for store_dir in &stores {
+                let key = &DEFAULT_GUEST_KEY;
+                ensure_base_snapshot(fcvm_bin, store_dir, image, &tag, run_id, key).await?;
+            }
+            tag
+        }
+        (None, Some(tag)) => tag,
+        (None, None) => return Ok(None),
+    };
+    // Before any start: a start that holds a generation's recording runs without a set.
+    futures_util::future::join_all(stores.iter().map(|store_dir| {
+        record_base_write_set(fcvm_bin, store_dir, &tag, run_id, &DEFAULT_GUEST_KEY)
+    }))
+    .await;
+    Ok(Some(tag))
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
         bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
@@ -3713,41 +3744,19 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 
     let snapshot = if args.sim_unix_sock.is_some() {
         args.snapshot
-    } else if let Some(image) = &args.image {
-        let tag = args.snapshot.unwrap_or_else(|| "starts-base".to_string());
-        let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if seen.insert(store_dir.clone()) {
-                ensure_base_snapshot(
-                    &fcvm_bin,
-                    store_dir,
-                    image,
-                    &tag,
-                    &run_id,
-                    &DEFAULT_GUEST_KEY,
-                )
-                .await?;
-            }
-        }
-        if seen.insert(remember_store.clone()) {
-            ensure_base_snapshot(
-                &fcvm_bin,
-                &remember_store,
-                image,
-                &tag,
-                &run_id,
-                &DEFAULT_GUEST_KEY,
-            )
-            .await?;
-        }
-        // Before any start: a start that holds a generation's recording runs without a set.
-        futures_util::future::join_all(seen.iter().map(|store_dir| {
-            record_base_write_set(&fcvm_bin, store_dir, &tag, &run_id, &DEFAULT_GUEST_KEY)
-        }))
-        .await;
-        Some(tag)
     } else {
-        args.snapshot
+        let dirs = stores
+            .iter()
+            .map(|(dir, _)| dir.as_path())
+            .chain([remember_store.as_path()]);
+        prepare_base_snapshot(
+            &fcvm_bin,
+            args.snapshot,
+            args.image.as_deref(),
+            dirs,
+            &run_id,
+        )
+        .await?
     };
 
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
@@ -6194,12 +6203,73 @@ exec sleep 30
         assert_eq!(runs.lines().count(), 1, "recorded once: {runs}");
         assert!(runs.starts_with(&format!("{} snapshot run", store.display())));
         assert!(runs.contains("--record-write-set") && runs.contains("--publish none"));
-        // Every store's, before the board takes a start.
+        // Before the board takes a start.
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         assert!(
-            body.find("record_base_write_set(").unwrap() < body.find("start_store_pools(").unwrap()
+            body.find("prepare_base_snapshot(").unwrap() < body.find("start_store_pools(").unwrap()
         );
+    }
+
+    /// `--snapshot` without `--image` names a snapshot the stores already hold. Its write set is
+    /// the probe's until a clone records one, so every store's is recorded too.
+    #[tokio::test]
+    async fn the_write_set_of_a_given_snapshot_is_recorded_in_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [dir.path().join("a"), dir.path().join("b")];
+        for store in &stores {
+            let base = store.join("snapshots/given");
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("memory.bin"), "m").unwrap();
+            let config = serde_json::json!({
+                "name": "given",
+                "generation_id": uuid::Uuid::new_v4(),
+                "network_boundary_version":
+                    crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version":
+                    crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "vm_id": "vm-1",
+                "memory_path": base.join("memory.bin"),
+                "vmstate_path": "/v",
+                "disk_path": "/d",
+                "created_at": "2024-01-15T10:30:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "localhost/fcvm-starts:test",
+                    "vcpu": 1,
+                    "memory_mib": BASE_MEMORY_MIB,
+                    "network_mode": "rootless",
+                    "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                }
+            });
+            std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+        }
+        let runs = dir.path().join("runs");
+        let fake = fake_fcvm(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$FCVM_DATA_DIR $*\" >> '{}'\n",
+                runs.display()
+            ),
+        );
+        // The remember store is one of the stores: once is enough.
+        let dirs = stores.iter().chain([&stores[1]]).map(PathBuf::as_path);
+        let prepared = prepare_base_snapshot(&fake, Some("given".into()), None, dirs, "run1");
+        let tag = tokio::time::timeout(HANG_GUARD, prepared)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tag.as_deref(), Some("given"));
+        let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+        let mut lines: Vec<&str> = runs.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines.len(), 2, "one recording restore a store: {runs}");
+        for (line, store) in lines.iter().zip(&stores) {
+            assert!(line.starts_with(&format!("{} snapshot run", store.display())));
+            assert!(line.contains("--snapshot given") && line.contains("--record-write-set"));
+        }
     }
 
     #[tokio::test]
