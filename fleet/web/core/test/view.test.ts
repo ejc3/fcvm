@@ -797,6 +797,17 @@ describe("Turnstile", () => {
     expect(v.plan.posterFull).toBe(false);
   });
 
+  it("says the picture waits for the coordinator when it reconnects under a broadcast viewer", () => {
+    const broadcast = { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 };
+    const late = msg(stateWith(fleet(2, 2)), { ...unverified, reason: "All 500 places for live video are taken.", broadcast, verify: false });
+    const chosen = reduce(msg(stateWith(fleet(2, 2)), { ...seated, broadcast }), { type: "ui", patch: { mode: "broadcast" } });
+    for (const s of [late, chosen]) {
+      const off = view(reduce(s, { type: "socket", status: "closed", at: EPOCH }), EPOCH + 1000);
+      // The broadcast is pushed by the coordinator, so nothing reaches this viewer while it is away.
+      expect(off.banners.map((b) => b.text)).toEqual(["Reconnecting to the coordinator. The broadcast comes through it, so the picture and the controls come back when it does."]);
+    }
+  });
+
   it("asleep, the check comes before the fleet wakes", () => {
     const st = fleetSplit(0, 0, 1);
     st.fleet.power = { state: "asleep", asleep_since: EPOCH - 5000, woke_at: null, last_arrival_at: null, sleep_without_arrival_at: null, hosts: [], last_wake: null, wakes: [] };

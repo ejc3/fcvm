@@ -1767,7 +1767,11 @@ export function wallView(input: WallInput): WallView {
   if (!st) {
     banners.push({ kind: "connecting", text: s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet." });
   } else if (!online) {
-    banners.push({ kind: "offline", text: "Reconnecting to the coordinator. The picture still streams straight from the VMs; the controls are paused until it is back." });
+    // The broadcast is the coordinator's own push, so its viewers see nothing until it is back.
+    const meanwhile = watchesBroadcast(s)
+      ? "The broadcast comes through it, so the picture and the controls come back when it does."
+      : "The picture still streams straight from the VMs; the controls are paused until it is back.";
+    banners.push({ kind: "offline", text: `Reconnecting to the coordinator. ${meanwhile}` });
   }
   if (st) {
     // A reclaimed host's tiles leave the tiling at once; `failures` keeps it for a minute.
