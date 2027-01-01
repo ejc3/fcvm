@@ -70,6 +70,22 @@ Blood Browser's 40 benchmark pages:
 With its default wait, in place of the load event, the `blood-browser` command on the host agrees on 39 of those 40 at a median of
 13.3 ms, and on 12 of the 14 sites at a median of 104.9 ms (one pass each).
 
+The 14 recorded sites again on 2026-12-31, with [bench/chromium-min](../chromium-min)'s build of `chrome-headless-shell` as a
+further arm (`chromium-min-fcvm`, `MIN_SHELL=DIR`, its preload list recorded by `bench/chromium-min/touched.sh`) and Kitesurf at
+`e743efc4c`. One boot of an m8gd.metal-24xl, fcvm's host kernel (7.3.8), 10 passes, no failed screenshot, clone settings as above:
+
+| arm | ms | VM ready | pictures that agree |
+|---|---|---|---|
+| `blood-host` | 62.3 (761) | | 12 |
+| `blood-fcvm` | 92.9 (799) | 27.7 | 12 |
+| `chromium-min-fcvm` | 174.8 (698) | 29.8 | 13 |
+| `chromium-fcvm` | 194.6 (778) | 27.5 | 13 |
+| `chromium-host` | 205.4 (921) | | 14 |
+| `kitesurf`, 2026-12-30 (`e743efc4c`) | 439.2 (3361) | | 2 |
+
+`chromium-min-fcvm` has a lower median than `chromium-fcvm` on each of the 14 sites. The rows are in fcvm-bench-records, listed in
+`results/records-blood-browser-20261231.json`; `results/blood-browser-20261231/` here holds `box.txt` and `report.txt`.
+
 Memory each added clone takes from the host, from 1 to 16 clones holding en.wikipedia.org:
 
 | clone | settings timed above | 4 KiB pages, memory shared with the snapshot |

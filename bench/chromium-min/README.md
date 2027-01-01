@@ -85,6 +85,9 @@ Not in the final build:
 - **Rejected:** no HTTP cache, no spare renderer, one zygote, small allocator thread caches, 2 CPUs, other raster tile sizes, 16 KiB free page reports, preloading whole files, an 8 MiB initial old space.
 - **Not settled:** `--js-flags=--optimize-for-size` in place of the semi-space switch. On the host it took www.elmundo.es from 192 to 178 MiB private dirty in one campaign and left the other pages, ms and CPU level. It was not measured in clones.
 
+`pages-image.sh SHELL_DIR` builds the image Pages mode's clones run (`fleet/ami/renders`) from a directory that holds the
+build's files, its licences and `touched.list`.
+
 ## Run it
 
 Use a machine that does nothing else: an arm64 host with KVM, cgroup v2, podman, gcc, sudo without a password, and what [Blood Browser's benchmark](../blood-browser/README.md) needs except its 2 MiB page pool. Run `make build setup-default` first. These scripts change the host:

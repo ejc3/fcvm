@@ -1,0 +1,7 @@
+kernel: 7.3.8-fcvm-bb92aa3e308c
+cmdline: kvm-arm.mode=nested arm64.nv2
+source: 9d0ce590b44d1b971d6c8f86721f4656b2d30069
+kitesurf: e743efc4c66237ec2305ad79e7314aa598a68e89
+host: m8gd.metal-24xl  boot: 998533afa09126ca
+arguments: TAG=renders-stock MAX_FCVM=40 MAX_ENGINES=0 SECONDS_RUN=900
+ended: 2027-01-01T00:44:04Z

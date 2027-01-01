@@ -1,0 +1,3 @@
+7.3.8-fcvm-bb92aa3e308c
+m8gd.metal-24xl
+96
