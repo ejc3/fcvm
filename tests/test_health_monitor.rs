@@ -61,6 +61,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             health_check_url: Some(health_check_url.to_string()),
             snapshot_name: None,
             snapshot_generation: None,
+            overlay_base: None,
             process_type: Some(ProcessType::Vm),
             serve_pid: None,
             uffd_mode: None,
