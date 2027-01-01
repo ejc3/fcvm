@@ -24,8 +24,8 @@ The async API is in `fcvm_playwright.async_api`. With Playwright Test:
 ends the VM. The VM also ends when your process does, even if it is killed. Chromium, Firefox and WebKit work.
 They are the builds in Playwright's own container image, except Chromium on arm64. There, when your Playwright is
 for Chromium 161.0.8219.4 (1.66.1 is), the VM runs [fcvm's build](../../bench/chromium-min) of the same version. It starts a
-page sooner and takes less memory in a VM. With Playwright Test, each worker has one browser, in
-one VM.
+page sooner and takes less memory in a VM. The first launch downloads it from this repository's GitHub releases.
+With Playwright Test, each worker has one browser, in one VM.
 
 ## Set up
 

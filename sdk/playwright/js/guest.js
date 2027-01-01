@@ -1,6 +1,6 @@
 // Runs in the VM: one browser behind Playwright's own server. The control port answers, and fcvm
 // takes the snapshot, when the browser has drawn a page. What to run comes in a file (vm.js). So a restored VM has a warm browser.
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -44,9 +44,11 @@ function ours({ version, url, sha256 }) {
   const dir = '/opt/fcvm/chromium';
   // In processes of their own, and synced: what this process holds or leaves unwritten when the snapshot is taken, every
   // restored VM pays for.
-  execFileSync('bash', ['-euc', `mkdir "$1"; curl -fsSL --retry 3 -o "$1.tar.zst" "$2"
+  const { status } = spawnSync('bash', ['-euc', `mkdir "$1"; curl -fsSL --retry 3 -o "$1.tar.zst" "$2" || {
+      echo "fcvm-playwright: could not download fcvm's Chromium from $2. FCVM_PLAYWRIGHT_IMAGE can name an image with Playwright's." >&2; exit 1; }
     echo "$3  $1.tar.zst" | sha256sum -c --quiet; tar --zstd -xf "$1.tar.zst" -C "$1"; rm "$1.tar.zst"; sync`, 'bash', dir, url, sha256],
   { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (status !== 0) process.exit(1);
   return `${dir}/chrome-headless-shell`;
 }
 
