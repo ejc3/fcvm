@@ -3,6 +3,8 @@
 //! Verifies that read-only FUSE volume mounts work correctly:
 //! 1. Baseline VM: host writes file, container reads it
 //! 2. Clone VM: after snapshot/restore, host writes file, clone reads it
+//!
+//! and that a guest's own `chmod` of a file in a writable volume does not hide a host's change.
 
 #![cfg(feature = "integration-slow")]
 
@@ -281,4 +283,73 @@ async fn test_clone_serves_inodes_held_in_a_plain_map() -> Result<()> {
     common::delete_snapshot(&snapshot_name).await.ok();
     let _ = tokio::fs::remove_dir_all(&host_dir).await;
     result
+}
+
+/// A `chmod` or `touch` in the guest of a file the host has just changed (#3262).
+///
+/// The reply carries the file's new size and mtime. The guest kernel took the mtime and left its
+/// own size and pages: `stat()` returned the old size for another attribute timeout, and after a
+/// rewrite at the same size no later refresh saw a change of mtime, so a descriptor held open read
+/// the old bytes for good.
+///
+/// The directory is mapped twice. What the guest writes under `/mnt/host` reaches the file through
+/// another volume server, as a host's change does, with no wait between it and the `chmod`: a path
+/// looked up after the attribute timeout (1 s) refreshes the attributes by itself, so on a guest
+/// that slow this passes without the fix. The C harness in `test_kernel_patch_invariants` has the
+/// same cases with no clock, and the `chmod` after a rewrite at the same size, which busybox's
+/// `chmod` hides: it calls `stat()` first, and a read before it has made that a GETATTR.
+#[tokio::test]
+async fn test_chmod_takes_what_the_host_changed() -> Result<()> {
+    const SCRIPT: &str = "set -e
+cd /mnt/vol
+for f in resized touched; do head -c 4096 /dev/zero | tr '\\0' A > /mnt/host/$f; done
+echo before=$(stat -c %s resized)
+truncate -s 100 /mnt/host/resized
+chmod 600 resized
+echo after=$(stat -c %s resized)
+# Two descriptors at offset 0: the first fills the page cache, the second reads after the change.
+# Opening the file again would drop the pages.
+exec 3<touched 4<touched
+cat <&3 >/dev/null
+head -c 4096 /dev/zero | tr '\\0' B | dd of=/mnt/host/touched bs=4096 conv=notrunc 2>/dev/null
+touch -d '2001-02-03 04:05:06' touched
+# Past the attribute timeout a read refreshes, and drops the pages if it still sees a change.
+sleep 2
+echo touched=$(head -c 1 <&4)";
+
+    let id = std::process::id();
+    let vm_name = format!("vol-chmod-{id}");
+    let host_dir = tempfile::tempdir().context("creating the host directory")?;
+    let maps = ["vol", "host"].map(|m| format!("{}:/mnt/{m}", host_dir.path().display()));
+    let (_child, pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--network",
+            "rootless",
+            "--map",
+            &maps[0],
+            "--map",
+            &maps[1],
+            common::TEST_IMAGE,
+        ],
+        &vm_name,
+    )
+    .await
+    .context("spawning the VM")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180).await?;
+        common::exec_in_container(pid, &[SCRIPT]).await
+    }
+    .await;
+    common::kill_process(pid).await;
+
+    assert_eq!(
+        result?.trim(),
+        "before=4096\nafter=100\ntouched=B",
+        "a chmod or touch hid what the host had changed"
+    );
+    Ok(())
 }
