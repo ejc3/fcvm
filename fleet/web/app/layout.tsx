@@ -8,10 +8,11 @@ import "@fontsource/ibm-plex-mono/500.css";
 import "@fontsource/ibm-plex-mono/600.css";
 import "@fontsource/ibm-plex-mono/700.css";
 import "./wall.css";
+import { EC2_COMPARISON } from "../core/flags.ts";
 
 export const metadata: Metadata = {
   title: "Every GPU, live",
-  description: "One image rendered by many GPU VMs: fcvm sandboxes on the left, EC2 instances on the right.",
+  description: EC2_COMPARISON ? "One image rendered by many GPU VMs: fcvm sandboxes on the left, EC2 instances on the right." : "One image rendered by many GPU VMs, each an fcvm sandbox.",
 };
 
 export const viewport: Viewport = {

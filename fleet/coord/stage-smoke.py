@@ -420,6 +420,16 @@ def ready(state, half, *, slot=None, after=None):
     return None
 
 
+def relaunch_halves(state):
+    """The wall halves a smoke relaunches a tile in, from the coordinator's own state: fcvm's,
+    and the AWS half whenever the state gives it anything (a rectangle, a tile, or EC2 or Lambda
+    places), running or not. None of those is a fleet started with `--ec2-tiles 0`."""
+    fleet = state.get("fleet") or {}
+    aws = bool((state.get("layout") or {}).get("ec2") or fleet.get("ec2_n") or fleet.get("lambda_n")
+               or any(t.get("half") in ("ec2", "lambda") for t in state.get("tiles") or []))
+    return ("fcvm", "ec2") if aws else ("fcvm",)
+
+
 def fresh(old, new):
     if new.get("generation", 0) <= old.get("generation", 0):
         raise AssertionError("relaunch did not advance the generation")
@@ -3022,6 +3032,10 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             prove_broadcast(url, family)
             print(json.dumps({"broadcast": True, "family": family}), flush=True)
         for half in ("fcvm", "ec2") if relaunch else ():
+            # Asked after fcvm's relaunch, of the state that wait left: before the first wait
+            # there may be no state at all, which would read as a fleet without the half.
+            if half not in relaunch_halves(state):
+                break
             step(f"/live: wait for an {half} tile to run")
             until(lambda s: ready(s, half))
             old = dict(ready(state, half))

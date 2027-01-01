@@ -16,7 +16,9 @@ Conventions:
   width, `y` and `h` of its height, origin top left. The fcvm side is on the left and the
   EC2 side on the right, each as wide as its share of the configured tiles (`layout`).
   `image_aspect` is the whole image's width / height (default 16/9, the renderer's; with
-  as many tiles configured on each side, each side is 8:9).
+  as many tiles configured on each side, each side is 8:9). With `--ec2-tiles 0` there is no
+  EC2 side: `layout.ec2` is null, no tile is `ec2` or `lambda`, and the page draws the fcvm
+  side alone, at the full width, with nothing of the comparison.
 - Camera `pos` is the camera position and `look` the world point it looks at, as
   `[x, altitude, z]` in kilometres (the renderer's world units); `fov_deg` is the vertical
   field of view. `time_of_day` is a fraction of the day in [0, 1) (0.25 sunrise, 0.5 noon,

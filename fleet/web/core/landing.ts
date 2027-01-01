@@ -2,6 +2,8 @@
 // the five pages (wall, phones, potato, windows, minecraft); the views carry the result and
 // one component draws it.
 
+import { EC2_COMPARISON } from "./flags.ts";
+
 export type LandingPage = "wall" | "phones" | "potato" | "windows" | "minecraft";
 
 export const SHARED_LINE = "fcvm starts virtual machines from saved snapshots instead of booting them.";
@@ -19,12 +21,15 @@ const LINES: Record<LandingPage, string> = {
   minecraft: "Each tile is a Minecraft server in its own virtual machine, restored from one snapshot with its world loaded.",
 };
 
+/** The Wall's sentence in the same place while it compares the two halves. */
+const COMPARE = "Press Restart all and compare how long each side takes to come back.";
+
 /** What the Minecraft page draws from the servers' data, and what it fills in. */
 export const MC_DRAWN_NOTE = "The 3D view is drawn from the blocks each server sends, down to a little below the ground; where a server sends only the top one of each column, the rest is filled in.";
 
 /** The panel's sentences after the shared line. Only what the line and the labelled controls on the page do not say. */
 const ADDED: Record<LandingPage, string[]> = {
-  wall: ["Press Restart all and compare how long each side takes to come back."],
+  wall: ["Press Restart all to see how long the GPUs take to come back."],
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
@@ -70,13 +75,14 @@ export interface LandingView {
   legend: { title: string; strip: readonly LegendEntry[]; catchNote: string } | null;
 }
 
-export function landingView(page: LandingPage, opts: { lambda?: boolean } = {}): LandingView {
+export function landingView(page: LandingPage, opts: { lambda?: boolean; comparison?: boolean } = {}): LandingView {
+  const comparison = opts.comparison ?? EC2_COMPARISON;
   return {
     page,
     line: LINES[page],
     button: "What is this?",
     shared: SHARED_LINE,
-    added: page === "wall" ? [opts.lambda === true ? HALVES_LAMBDA : HALVES, ...ADDED.wall] : ADDED[page],
+    added: page === "wall" && comparison ? [opts.lambda === true ? HALVES_LAMBDA : HALVES, COMPARE] : ADDED[page],
     legend: page === "potato" ? { title: POTATO_LEGEND_TITLE, strip: POTATO_STRIP, catchNote: POTATO_CATCH_NOTE } : null,
   };
 }

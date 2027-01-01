@@ -28,7 +28,7 @@ end of `vcpu_block`, `__kvm_emulate_halt`) are in the model and need no change. 
 verify-harness` runs the patched function itself and it agrees with the model on every input.
 
 **Where it is now.** #2146 carries the same change in the x86 guest kernels that run KVM
-themselves (nested, phone, the mountinfo pair), so a VM restored inside such a guest keeps its
+themselves (nested, phone, and the mountinfo pair, removed since), so a VM restored inside such a guest keeps its
 kick too. `kernel/README.md` says that the restore kick needs this patch. The harness here runs
 the patched function for v7.3.3 only; the guest kernels' copies are covered by
 `a_page_ready_completion_keeps_a_pending_pv_kick` (`tests/test_kernel_patch_invariants.rs`), not
