@@ -253,7 +253,8 @@ Built by `host/build.sh` phases prep, build and bake. At boot:
 - `fcvm-fleet-store.service` formats the instance-store NVMe as btrfs at `/mnt/fcvm-btrfs` and
   restores the store from the asset bucket (`/etc/fcvm-fleet/store.env`), falling back to the
   image's copy (`/var/lib/fcvm-fleet/store/`: the parts `host/store-pack.py` packs at bake,
-  extracted at once). It waits for the network only, not for cloud-init's network stage.
+  extracted at once). It starts with networkd and waits until S3's name resolves, not for
+  cloud-init's network stage nor for the uplink's IPv6 duplicate address detection.
   A restore that fails fails the unit, and the agent, which requires it, does not start; a
   later run restores the store again instead of using what the failed one left mounted.
   What the store carries is this build's: the build phase empties `image-cache`, and bake

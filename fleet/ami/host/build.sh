@@ -181,6 +181,9 @@ KERNEL=="userfaultfd", MODE="0666"
 SUBSYSTEM=="vfio", GROUP="kvm", MODE="0660"
 X
   printf '%s soft memlock unlimited\n%s hard memlock unlimited\n' "$U" "$U" > /etc/security/limits.d/90-vfio-memlock.conf
+  # cloud-init asks for an address with dhcpcd before networkd starts, and dhcpcd waits a random
+  # time of up to 2 s before its first request, which spreads clients that power up together.
+  grep -qx nodelay /etc/dhcpcd.conf || echo nodelay >> /etc/dhcpcd.conf
   # GPUs: the Intel IOMMU on (iommu=pt keeps the host's own devices untranslated), nouveau
   # never loaded, vfio-pci loaded early; fcvm-fleet-vfio.service binds every NVIDIA function.
   echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT intel_iommu=on iommu=pt"' > /etc/default/grub.d/90-fcvm-fleet-iommu.cfg

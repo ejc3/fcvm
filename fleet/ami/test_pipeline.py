@@ -3752,6 +3752,69 @@ class StoreScriptTests(unittest.TestCase):
         self.assertTrue(self.whole())
         self.assertEqual(len(self.log("mkfs")), 1)
 
+    def s3(self, resolves_at):
+        """store.env names S3, whose name resolves at the RESOLVES_AT-th question."""
+        (self.root / "store.env").write_text("STORE_S3_REGION=r\nSTORE_S3_BUCKET=b\nSTORE_S3_PREFIX=p/\n")
+        for name, body in {
+            "getent": f'echo "getent $*" >> "{self.root}/log"; '
+                      f'[ "$(grep -c ^getent "{self.root}/log")" -ge {resolves_at} ]',
+            "s3-cat": f'echo "fetch $3" >> "{self.root}/log"; '
+                      f'[ "$(grep -c ^getent "{self.root}/log")" -ge {resolves_at} ] || exit 1; '
+                      f'cat "{self.archive}/${{3#p/}}"',
+        }.items():
+            (self.fakes / name).write_text(f"#!/bin/bash\n{body}\n")
+            (self.fakes / name).chmod(0o755)
+        source = self.script.read_text()
+        self.assertIn("/usr/local/lib/fcvm-fleet/s3-cat.py", source)
+        self.script.write_text(source.replace("/usr/local/lib/fcvm-fleet/s3-cat.py", str(self.fakes / "s3-cat")))
+
+    def test_the_restore_waits_until_s3_resolves(self):
+        # The unit starts with networkd, before the uplink has its address: a fetch tried then
+        # fails, and the fallback reads the image's copy from the cold root volume (#2344).
+        self.s3(resolves_at=3)
+        rc, out = self.run_store()
+        self.assertEqual(rc, 0, out)
+        log = (self.root / "log").read_text().splitlines()
+        self.assertEqual([line for line in log if line.startswith("getent")],
+                         ["getent ahostsv4 s3.r.amazonaws.com"] * 3)
+        self.assertLess(log.index("mkfs " + self.log("mkfs")[0][5:]), log.index("fetch p/dirs.tar.zst"))
+        self.assertLess(max(i for i, line in enumerate(log) if line.startswith("getent")),
+                        log.index("fetch p/dirs.tar.zst"))
+        self.assertIn(" from s3 ", out)
+        self.assertTrue(self.whole())
+
+    def test_a_network_that_never_comes_falls_back_to_the_images_copy(self):
+        self.s3(resolves_at=10 ** 6)
+        self.script.write_text(self.script.read_text().replace("${STORE_NETWORK_SECS:-120}", "0"))
+        rc, out = self.run_store()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("s3.r.amazonaws.com does not resolve", out)
+        self.assertIn(" from ami ", out)
+        self.assertTrue(self.whole())
+
+    def test_the_store_starts_with_networkd_and_not_once_the_host_is_online(self):
+        # wait-online also waits for the uplink's IPv6 duplicate address detection, 1 to 2 s that
+        # the fetch over IPv4 does not need.
+        unit = (HERE / "host/fcvm-fleet-store.service").read_text()
+        after, wants = (re.search(rf"(?m)^{key}=(.*)$", unit)[1].split() for key in ("After", "Wants"))
+        self.assertIn("systemd-networkd.service", after)
+        self.assertIn("systemd-networkd.service", wants)
+        # the resolver, which s3_resolves asks, and the guard, before any traffic
+        self.assertIn("nss-lookup.target", after)
+        self.assertIn("cve-2026-98432-mitigation.service", after)
+        for late in ("systemd-networkd-wait-online.service", "network-online.target"):
+            self.assertNotIn(late, after + wants)
+
+    def test_the_hosts_dhcp_client_asks_without_a_random_delay(self):
+        prep = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", (HERE / "host/build.sh").read_text(), re.S))["prep"]
+        line = re.search(r"(?m)^  (grep -qx nodelay /etc/dhcpcd\.conf .*)$", prep)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp, "dhcpcd.conf")
+            conf.write_text("duid\n")
+            for _ in range(2):  # a builder from a base image has the line already
+                subprocess.run(["bash", "-euc", line.replace("/etc/dhcpcd.conf", shlex.quote(str(conf)))], check=True)
+            self.assertEqual(conf.read_text(), "duid\nnodelay\n")
+
     def test_the_agent_starts_only_after_the_store_unit_succeeded(self):
         unit = (HERE / "host/fcvm-fleet-agent.service").read_text()
         for key in ("Requires", "After"):

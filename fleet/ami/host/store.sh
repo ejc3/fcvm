@@ -158,12 +158,26 @@ empty() {
 # --- end of restore functions ---
 from_s3() { /usr/local/lib/fcvm-fleet/s3-cat.py "$STORE_S3_REGION" "$STORE_S3_BUCKET" "$STORE_S3_PREFIX$1.tar.zst"; }
 from_ami() { cat "$ARCHIVE/$1.tar.zst"; }
+# The unit starts once networkd has, not once the host is online: networkd calls the uplink
+# configured only when its IPv6 link-local address has passed duplicate address detection, 1 to 2 s
+# after the IPv4 lease that the fetch needs. s3_resolves waits for what it does need: an answer for
+# the endpoint's name, which takes the address, the route and the resolver. After 120 s (the bound
+# of systemd-networkd-wait-online) the fetch is tried anyway, and the AMI's copy is its fallback.
+# A query lost while the link comes up is asked again after 1 s, not the resolver's 5.
+s3_resolves() {
+  local end=$((SECONDS + ${STORE_NETWORK_SECS:-120}))
+  until RES_OPTIONS="timeout:1 attempts:1" getent ahostsv4 "s3.$STORE_S3_REGION.amazonaws.com" > /dev/null; do
+    [ "$SECONDS" -lt "$end" ] || { echo "s3.$STORE_S3_REGION.amazonaws.com does not resolve"; return 0; }
+    sleep 0.05
+  done
+}
 # No parts (the AMI build's first boot, before bake): the store is mounted empty.
 parts=()
 if [ -s "$ARCHIVE/parts" ]; then mapfile -t parts < "$ARCHIVE/parts"; fi
 src=none
 if [ "${#parts[@]}" -gt 0 ] && [ -r /etc/fcvm-fleet/store.env ]; then
   . /etc/fcvm-fleet/store.env
+  s3_resolves
   if restore from_s3 "${parts[@]}"; then
     src=s3
   else
