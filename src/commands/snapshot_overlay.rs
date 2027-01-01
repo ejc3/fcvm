@@ -8,6 +8,11 @@
 //! its disks as a VM of the base does, and then the overlay is written on them. So it runs only
 //! while the base is there, and only on the base's held memory
 //! (`snapshot run --memory-base`).
+//!
+//! An overlay of a VM that was itself made from an overlay is on the same base, and has what both
+//! changed. The VM has the first one's pages as its own, and its disks are copies of the base's with
+//! the first one written into them, so the VM's whole difference from the base is found as for any
+//! other VM (`VmConfig::whole_snapshot`).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -17,7 +22,8 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use tracing::info;
 
-use super::common;
+use super::{common, snapshot_prefault};
+use crate::state::{OverlayBase, VmState};
 use crate::storage::guest_memory::{GuestMemory, VmmMemory};
 use crate::storage::overlay::{self, BaseId, Overlay};
 use crate::storage::snapshot::{
@@ -96,6 +102,20 @@ pub(crate) fn snapshot_of(disk: &Path) -> Result<&Path> {
     disk.parent()
         .and_then(Path::parent)
         .context("a snapshot's disk has a directory")
+}
+
+/// What the state of a VM of the snapshot with this `config` says of the one that it is an overlay on.
+pub(crate) fn base_of(config: &SnapshotConfig) -> Result<Option<OverlayBase>> {
+    let Some(of) = &config.overlay_of else {
+        return Ok(None);
+    };
+    let dir = snapshot_of(&config.disk_path)?;
+    let name = dir.file_name().and_then(|name| name.to_str());
+    Ok(Some(OverlayBase {
+        of_overlay: config.generation_id,
+        name: name.context("a snapshot's directory has a name")?.into(),
+        generation: of.generation,
+    }))
 }
 
 /// The directory of the snapshot that the one in `dir` is an overlay on, if it is one.
@@ -187,26 +207,34 @@ fn take_disks(base: &SnapshotConfig, staging: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The directory of the snapshot that a VM on `hypervisor` was made from, `parent`, if an overlay
-/// can be saved over it as the snapshot in `dir`.
-pub(crate) fn ensure_parent(
-    hypervisor: crate::hypervisor::Backend,
-    parent: Option<&Path>,
-    dir: &Path,
-) -> Result<()> {
+/// Refuse to save an overlay of `vm` as the snapshot in `dir` unless it can be one on the snapshot in
+/// `parent`, which is the VM's `VmConfig::whole_snapshot` where that still is the same one.
+pub(crate) async fn ensure_parent(vm: &VmState, parent: Option<&Path>, dir: &Path) -> Result<()> {
     ensure!(
-        hypervisor == crate::hypervisor::Backend::Firecracker,
+        vm.config.hypervisor == crate::hypervisor::Backend::Firecracker,
         "--overlay needs a Firecracker VM"
     );
-    let parent = parent.context(
-        "--overlay: the snapshot that the VM was made from is not on this host any more, or it was \
-         made from none",
-    )?;
+    let (name, _) = vm
+        .config
+        .whole_snapshot()
+        .context("--overlay: the VM was made from no snapshot")?;
+    let parent = parent.with_context(|| {
+        format!(
+            "--overlay: the snapshot {name}, which it would be on, was deleted or made again since \
+             the VM was made from it"
+        )
+    })?;
     ensure!(
         parent != dir,
-        "--overlay: {} is the snapshot that the VM was made from, and the overlay would replace it",
+        "--overlay: {} is the snapshot that the overlay would be on, and it would replace it",
         dir.display()
     );
+    if vm.config.base_of_its_overlay().is_some() {
+        // Elsewhere a page that the VM does not have is not the base's.
+        snapshot_prefault::held_memory(vm)
+            .await
+            .context("--overlay")?;
+    }
     Ok(())
 }
 
@@ -260,6 +288,17 @@ impl OverlaySave {
                 .map(|(name, _)| name)
                 .collect())
         };
+        for (name, disk) in disks_of(&base)? {
+            // One that lacks pieces is there, and can be whole when it is compared.
+            std::fs::metadata(&disk).with_context(|| {
+                format!(
+                    "--overlay: the snapshot {} does not have its disk {name} any more, so nobody \
+                     can say what the VM changed on it ({})",
+                    base.name,
+                    disk.display()
+                )
+            })?;
+        }
         let (had, has) = (names(&base)?, names(config)?);
         ensure!(
             had == has,

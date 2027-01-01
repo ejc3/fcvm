@@ -140,7 +140,12 @@ fn send(socket: &Path, image: &Path, runs: &[(u64, u64)], end: End) -> Result<us
 /// The command `step` of the list that the sender's service keeps to.
 fn listed(step: &str, words: &[(&str, &str)]) -> Result<Vec<String>> {
     let list = common::image_bake::List::read()?;
-    let own = ["import_before_memory", "restore_before_memory"].map(String::from);
+    let own = [
+        "import_before_memory",
+        "restore_before_memory",
+        "prefault_list_by_pid",
+    ]
+    .map(String::from);
     assert_eq!(list.run_by(Some("test_memory_from")), own.into());
     let args = list.command(step)?.args.iter();
     args.map(|arg| common::image_bake::fill(arg, words.iter().copied()))
@@ -827,6 +832,152 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
     nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGTERM)?;
     hold.wait().await?;
     assert_eq!(ready()?, None, "the hold left its copy");
+    Ok(())
+}
+
+/// A VM of an overlay is saved as an overlay on the same base, without that first overlay, and its list
+/// of pages is the base's. The new one has what the first one changed and what the VM changed since, in
+/// memory and on the root disk. A snapshot has no other disk that a VM can write, and the one here that
+/// a VM can read stays as it is.
+#[tokio::test]
+async fn test_an_overlay_of_a_vm_of_an_overlay_is_on_the_same_base() -> Result<()> {
+    let (baseline, clone, base, first) = common::unique_names("overlay-twice");
+    let [second, thrown, late] = ["second", "thrown", "late"].map(|end| format!("{first}-{end}"));
+    let _delete = Delete([&base, &first, &second, &thrown, &late]);
+    let work = tempfile::Builder::new()
+        .prefix("overlay-twice-test-")
+        .tempdir_in(fcvm::paths::data_dir())?;
+    let (files, brought) = (work.path().join("files"), work.path().join("brought"));
+    std::fs::create_dir(&files)?;
+    std::fs::write(files.join("note"), "on the extra disk")?;
+    let start = async |args: &[&str], name: &str| -> Result<(tokio::process::Child, u32)> {
+        let started = common::spawn_fcvm_with_logs(args, name).await?;
+        common::poll_health_by_pid(started.1, 180).await?;
+        Ok(started)
+    };
+    // The same in the guest's memory and on its root disk, and then what the extra disk has.
+    let everywhere = async |pid: u32, script: &str| -> Result<String> {
+        let mut said = String::new();
+        for dir in ["/dev/shm", "/root"] {
+            said += &common::exec_in_vm(pid, &[&format!("cd {dir} && {script}")]).await?;
+        }
+        let note = common::exec_in_container(pid, &["cat /data/note"]).await?;
+        assert!(note.contains("on the extra disk"), "{note}");
+        Ok(said)
+    };
+    let random = "dd if=/dev/urandom of=big conv=notrunc bs=1M 2> /dev/null";
+
+    let disk = format!("{}:/data:ro", files.display());
+    let run = ["podman", "run", "--name", &baseline, "--no-snapshot"];
+    let run = [&run[..], &["--disk-dir", &disk, common::TEST_IMAGE]].concat();
+    let (_child, pid) = start(&run, &baseline).await?;
+    let fill = "head -c 20000000 /dev/urandom > big && cp big was && sync";
+    everywhere(pid, fill).await?;
+    common::create_snapshot_by_pid(pid, &base).await?;
+    common::kill_process(pid).await;
+
+    let run = ["snapshot", "run", "--snapshot", &base, "--name", &clone];
+    let (_source, pid) = start(&run, &clone).await?;
+    let change = format!(
+        "{random} count=4 && dd if=/dev/zero of=big conv=notrunc bs=1M seek=6 count=2 2> /dev/null \
+         && head -c 3000000 /dev/urandom > first && sync && sha256sum big first"
+    );
+    let of_first = everywhere(pid, &change).await?;
+    let save = async |pid: u32, tag: &str, more: &[&str]| {
+        let pid = pid.to_string();
+        let save = [
+            "snapshot",
+            "create",
+            "--pid",
+            &pid,
+            "--tag",
+            tag,
+            "--overlay",
+        ];
+        fcvm(&[&save[..], more].concat()).await
+    };
+    save(pid, &first, &["--stop"]).await?;
+
+    let (mut hold, held) = hold_image(&base).await?;
+    let on_base = async |tag: &str| {
+        let name = format!("{tag}-vm");
+        let run = ["snapshot", "run", "--snapshot", tag, "--name", &name];
+        let on = ["--memory-base", &held, "--prefault-map"];
+        start(&[&run[..], &on].concat(), &name).await
+    };
+    let (_first, pid) = on_base(&first).await?;
+    let drop_caches = "sync; echo 3 > /proc/sys/vm/drop_caches";
+    common::exec_in_vm(pid, &[drop_caches]).await?;
+    assert_eq!(everywhere(pid, "sha256sum big first").await?, of_first);
+    // Some of it goes over what the first overlay changed, and some is as it was in the base again.
+    let change = format!(
+        "{random} seek=3 count=4 && dd if=was of=big conv=notrunc bs=1M count=1 2> /dev/null \
+         && head -c 3000000 /dev/urandom > second && sync && sha256sum big first second"
+    );
+    let of_second = everywhere(pid, &change).await?;
+    save(pid, &second, &[]).await?;
+    // Nothing that is made of the VM needs the first overlay.
+    fcvm(&["snapshots", "delete", &first, "--force"]).await?;
+    let record = listed("prefault_list_by_pid", &[("PID", &pid.to_string())])?;
+    let record: Vec<&str> = record.iter().map(String::as_str).collect();
+    let said = fcvm(&record).await?;
+    let said: serde_json::Value = serde_json::from_slice(&said.stdout)?;
+    assert_eq!(said["snapshot"], *base, "{said}");
+    let list = fcvm::storage::prefault_list::FILE;
+    assert!(fcvm::paths::snapshot_dir().join(&base).join(list).exists());
+    save(pid, &late, &["--stop"]).await?;
+    fcvm(&["snapshots", "delete", &late, "--force"]).await?;
+
+    let (_second, pid) = on_base(&second).await?;
+    common::exec_in_vm(pid, &[drop_caches]).await?;
+    let sums = "sha256sum big first second";
+    assert_eq!(everywhere(pid, sums).await?, of_second);
+
+    // What cannot be saved is refused before the VM is touched, so --stop leaves it running.
+    let refused = async |says: &str| -> Result<()> {
+        let refused = format!("{:#}", save(pid, &late, &["--stop"]).await.unwrap_err());
+        assert!(refused.contains(says), "{says}: {refused}");
+        assert_eq!(everywhere(pid, sums).await?, of_second);
+        Ok(())
+    };
+    let no_list = async |says: &str| {
+        let list = fcvm(&["snapshot", "prefault-list", "--pid", &pid.to_string()]).await;
+        let refused = format!("{:#}", list.unwrap_err());
+        assert!(refused.contains(says), "{says}: {refused}");
+    };
+    // The base's disks are another overlay's now.
+    std::fs::create_dir(&brought)?;
+    for file in std::fs::read_dir(fcvm::paths::snapshot_dir().join(&second))? {
+        let file = file?;
+        std::fs::copy(file.path(), brought.join(file.file_name()))?;
+    }
+    let from = brought.to_str().context("a path in UTF-8")?;
+    let import = ["snapshot", "import", "--throwaway", "--overlay", from];
+    fcvm(&[&import[..], &["--on", &base, "--tag", &thrown]].concat()).await?;
+    refused("does not have its disk disk any more").await?;
+    // Another process than the one that was given the held memory, as after a reboot.
+    let states = fcvm::state::StateManager::new(fcvm::paths::state_dir());
+    let runtime = states.load_state_by_pid(pid).await?.vm_runtime_dir();
+    let map = runtime.join(fcvm::storage::prefault_list::map_file(vmm_of(pid)?));
+    let aside = map.with_extension("aside");
+    std::fs::rename(&map, &aside)?;
+    refused("does not run on held memory").await?;
+    no_list("does not run on held memory").await;
+    std::fs::rename(&aside, &map)?;
+    // The base as another import of it leaves it, and then none.
+    let config = fcvm::paths::snapshot_dir().join(&base).join("config.json");
+    let mut again: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    again["generation_id"] = uuid::Uuid::new_v4().to_string().into();
+    std::fs::write(&config, serde_json::to_vec(&again)?)?;
+    refused("was deleted or made again").await?;
+    no_list("was deleted or made again").await;
+    fcvm(&["snapshots", "delete", &base, "--force"]).await?;
+    refused("was deleted or made again").await?;
+    no_list("was deleted or made again").await;
+
+    common::kill_process(pid).await;
+    common::kill_process(hold.id().context("the holder")?).await;
+    hold.wait().await?;
     Ok(())
 }
 
