@@ -1,12 +1,9 @@
 // Runs in the VM: one browser behind Playwright's own server. The control port answers, and fcvm
 // takes the snapshot, when the browser has drawn a page. What to run comes in a file (vm.js). So a restored VM has a warm browser.
-const { execFileSync, spawn } = require('child_process');
-const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
-const { once } = require('events');
-const { pipeline } = require('stream/promises');
 const PLAYWRIGHT = '/opt/fcvm/node_modules/playwright-core';
 const playwright = require(PLAYWRIGHT);
 const CONFIG = '/opt/fcvm/config';
@@ -40,23 +37,15 @@ function forward(port) {
 }
 
 // Where the Chromium of fcvm is, or undefined when this Playwright is for another version.
-async function ours({ version, url, sha256 }) {
+function ours({ version, url, sha256 }) {
   const { browsers } = JSON.parse(fs.readFileSync(`${PLAYWRIGHT}/browsers.json`, 'utf8'));
   if (browsers.find(({ name }) => name === 'chromium-headless-shell')?.browserVersion !== version) return undefined;
-  const answer = await fetch(url);
-  if (!answer.ok) throw new Error(`${url} answered ${answer.status}`);
   const dir = '/opt/fcvm/chromium';
-  fs.mkdirSync(dir);
-  // Through a pipe: whatever this process holds or leaves unwritten when the snapshot is taken, every restored VM pays for.
-  const tar = spawn('tar', ['--zstd', '-xf', '-', '-C', dir], { stdio: ['pipe', 'inherit', 'inherit'] });
-  const unpacked = once(tar, 'close');
-  const hash = crypto.createHash('sha256');
-  await pipeline(answer.body, async function* (parts) { for await (const part of parts) { hash.update(part); yield part; } }, tar.stdin);
-  const [code] = await unpacked;
-  if (code !== 0) throw new Error(`tar ended with ${code}`);
-  const got = hash.digest('hex');
-  if (got !== sha256) throw new Error(`${url} has the SHA-256 ${got}, not ${sha256}`);
-  execFileSync('sync');
+  // In processes of their own, and synced: what this process holds or leaves unwritten when the snapshot is taken, every
+  // restored VM pays for.
+  execFileSync('bash', ['-euc', `mkdir "$1"; curl -fsSL --retry 3 -o "$1.tar.zst" "$2"
+    echo "$3  $1.tar.zst" | sha256sum -c --quiet; tar --zstd -xf "$1.tar.zst" -C "$1"; rm "$1.tar.zst"; sync`, 'bash', dir, url, sha256],
+  { stdio: ['ignore', 'inherit', 'inherit'] });
   return `${dir}/chrome-headless-shell`;
 }
 
@@ -78,7 +67,7 @@ http.createServer((request, answer) => {
   const given = await config();
   ({ token, host } = given);
   const { browser, options, chromium, ports } = given;
-  const executablePath = chromium && await ours(chromium);
+  const executablePath = chromium && ours(chromium);
   const server = await playwright[browser].launchServer({
     ...options, executablePath, host: '0.0.0.0', port: ports.browser, wsPath: `/${token}`,
   });
