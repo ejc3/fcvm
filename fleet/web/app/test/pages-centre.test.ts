@@ -14,8 +14,8 @@ function minimalView(overrides: Partial<PagesView["centre"]>): PagesView {
     empty: null,
     noVideo: null,
     halves: [
-      { side: "fcvm", name: "fcvm", header: null, notApplied: null, setupLabel: "Setup", setup: [], key: "", tiles: [] },
-      { side: "kitesurf", name: "Kitesurf", header: null, notApplied: null, setupLabel: "Setup", setup: [], key: "", tiles: [] },
+      { side: "fcvm", name: "fcvm", header: null, notApplied: null, setupLabel: "Setup", setup: [], fast: null, key: "", tiles: [] },
+      { side: "kitesurf", name: "Kitesurf", header: null, notApplied: null, setupLabel: "Setup", setup: [], fast: null, key: "", tiles: [] },
     ],
     centre: {
       live: "Live. 40 CPUs each.",

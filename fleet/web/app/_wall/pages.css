@@ -56,7 +56,10 @@
 .pg-half-line { font-size: 15px; color: var(--text); }
 .pg-not-applied { font-size: 14px; color: var(--muted); margin-top: 2px; }
 .pg-setup-link { margin-top: 2px; min-height: 32px; padding: 0; border: 0; background: none; color: var(--text); font-size: 15px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-.pg-setup { margin: 6px 0 0; padding: 8px 12px 8px 26px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 14px; display: flex; flex-direction: column; gap: 2px; }
+.pg-setup { margin: 6px 0 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 14px; }
+.pg-setup ul { margin: 0; padding: 0 0 0 14px; display: flex; flex-direction: column; gap: 2px; }
+.pg-setup h3 { margin: 10px 0 4px; font-size: 14px; font-weight: 600; }
+.pg-setup p { margin: 6px 0 0; }
 .pg-setup li { overflow-wrap: anywhere; }
 
 .pg-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px 10px; }

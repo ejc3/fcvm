@@ -125,6 +125,8 @@ export interface HalfView {
   notApplied: string | null;
   setupLabel: string;
   setup: SetupItem[];
+  /** What was done to make this side fast, under its Setup list; the fcvm side only. */
+  fast: { label: string; items: readonly string[]; gain: T.Linked; url: string } | null;
   key: string;
   tiles: PageTileView[];
 }
@@ -599,6 +601,7 @@ export function pagesView(inp: PagesInput): PagesView {
           notApplied: side === "kitesurf" && chromiumOnly ? T.notApplied(T.TRANSFORM_LABELS[overlay!.transform!] ?? overlay!.transform!) : null,
           setupLabel: T.SETUP,
           setup: setupOf(side, r, sd),
+          fast: side === "fcvm" ? { label: T.FAST, items: T.FAST_ITEMS, gain: T.FAST_GAIN, url: T.BUILD_URL } : null,
           key: side === "fcvm" ? T.KEY_FCVM : T.KEY_KITESURF,
           tiles: r.pages.map((p) => tileOf(side, p)),
         };
