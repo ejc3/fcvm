@@ -3,6 +3,7 @@
 // what a screen reader hears when a side comes back. Every figure is the coordinator's
 // measurement; the page only formats it and draws it to scale.
 
+import { hasAwsHalf } from "./aws.ts";
 import * as fmt from "./format.ts";
 import type { Backing, FleetState, HalfScore, IntentMsg, RelaunchAll, Tile } from "./protocol.ts";
 
@@ -82,7 +83,8 @@ export interface ScoreView {
   racing: boolean;
   title: string;
   fcvm: BarView;
-  ec2: BarView;
+  /** Null without an AWS half. */
+  ec2: BarView | null;
   /** The Lambda tiles' own bar, when the AWS half has Lambda tiles or a race timed them. */
   lambda: BarView | null;
   countdown: CountdownView;
@@ -222,7 +224,7 @@ export function raceAnnouncement(st: FleetState): string {
     const { gpus } = raceCounts(st, ra, "fcvm");
     parts.push(`fcvm: ${backLine(gpus, gpus, true)} ${fmt.seconds(halfTimeMs(st, ra, "fcvm")!)} after the restart.`);
   }
-  for (const h of ["ec2", "lambda"] as const) {
+  for (const h of hasAwsHalf(st) ? (["ec2", "lambda"] as const) : []) {
     const doneAt = doneAtOf(ra, h);
     if (doneAt === null || (h === "lambda" && !hasLambda(ra))) continue;
     const { gpus } = raceCounts(st, ra, h);
@@ -278,20 +280,21 @@ export function scoreView(i: ScoreInput): ScoreView {
   const ra = runningRace(st);
   const sb = st.scoreboard;
   let fcvm: BarView;
-  let ec2: BarView;
+  let ec2: BarView | null = null;
   let lambda: BarView | null = null;
+  const aws = hasAwsHalf(st);
   // A Lambda bar once the AWS half has Lambda tiles, or a race has timed some.
-  const lambdaShown = sb.lambda != null || st.tiles.some((t) => t.half === "lambda") || (ra !== null && hasLambda(ra));
+  const lambdaShown = aws && (sb.lambda != null || st.tiles.some((t) => t.half === "lambda") || (ra !== null && hasLambda(ra)));
   let countdown: CountdownView;
   if (ra) {
     // The AWS bars grow across the panel; the axis is what the slower of them usually
     // takes, or longer once this race passes it.
     const usual = (s: HalfScore | null) => (s ? s.median_ms + s.last_capacity_wait_ms : FIRST_RACE_AXIS_MS);
-    const expected = Math.max(usual(sb.ec2), lambdaShown && hasLambda(ra) ? usual(sb.lambda ?? null) : 0);
+    const expected = Math.max(aws ? usual(sb.ec2) : usual(sb.fcvm), lambdaShown && hasLambda(ra) ? usual(sb.lambda ?? null) : 0);
     const ran = (h: Backing) => (doneAtOf(ra, h) ?? now) - ra.started_at;
-    const axis = Math.max(expected, ran("ec2"), ran("fcvm"), hasLambda(ra) ? ran("lambda") : 0, 1000);
+    const axis = Math.max(expected, aws ? ran("ec2") : 0, ran("fcvm"), hasLambda(ra) ? ran("lambda") : 0, 1000);
     fcvm = raceBar(st, ra, "fcvm", now, axis);
-    ec2 = raceBar(st, ra, "ec2", now, axis);
+    if (aws) ec2 = raceBar(st, ra, "ec2", now, axis);
     if (lambdaShown) lambda = hasLambda(ra) ? raceBar(st, ra, "lambda", now, axis) : restBar("lambda", sb.lambda ?? null, axis);
     countdown = {
       label: ra.by === "schedule" ? "Scheduled restart, running" : "Restart running",
@@ -305,20 +308,20 @@ export function scoreView(i: ScoreInput): ScoreView {
       1000,
       sb.fcvm?.median_ms ?? 0,
       sb.fcvm?.last_ms ?? 0,
-      (sb.ec2?.median_ms ?? 0) + (sb.ec2?.last_capacity_wait_ms ?? 0),
-      sb.ec2?.last_ms ?? 0,
+      aws ? (sb.ec2?.median_ms ?? 0) + (sb.ec2?.last_capacity_wait_ms ?? 0) : 0,
+      aws ? sb.ec2?.last_ms ?? 0 : 0,
       lambdaShown ? (sb.lambda?.median_ms ?? 0) + (sb.lambda?.last_capacity_wait_ms ?? 0) : 0,
       lambdaShown ? sb.lambda?.last_ms ?? 0 : 0,
     );
     fcvm = restBar("fcvm", sb.fcvm, axis);
-    ec2 = restBar("ec2", sb.ec2, axis);
+    if (aws) ec2 = restBar("ec2", sb.ec2, axis);
     if (lambdaShown) lambda = restBar("lambda", sb.lambda ?? null, axis);
     countdown =
       st.fleet.power.state !== "awake"
         ? { label: "Restarts resume once the GPUs are awake", value: "", note: "", racing: false, show: false }
         : st.next_race_at === null
         ? { label: "", value: "", note: "none scheduled", racing: false, show: false }
-        : { label: "auto in", value: fmt.countdown(st.next_race_at - now), note: "every GPU, both sides at once", racing: false, show: true };
+        : { label: "auto in", value: fmt.countdown(st.next_race_at - now), note: aws ? "every GPU, both sides at once" : "every GPU at once", racing: false, show: true };
   }
   // Asleep or waking, the bars are the last measured ones: say when.
   const last = st.relaunch_all?.started_at ?? null;
@@ -454,16 +457,21 @@ function apart(clocks: HalfClock[], image: { x: number; y: number; w: number; h:
   const e = clocks.find((c) => c.half === "ec2");
   const l = clocks.find((c) => c.half === "lambda");
   if (!e || !l || !cardsMeet(e, l)) return clocks;
-  const lane = image.h / 2;
+  const half = image.h / 2;
   const cx = image.x + image.w * (split + (1 - split) / 2);
   const laneW = image.w * (1 - split) - 2 * CARD_INSET;
-  const place = (c: HalfClock, top: number): HalfClock => {
+  const place = (c: HalfClock, top: number, lane: number): HalfClock => {
     const ht = hatchFit(c.hatch, laneW);
     const size = Math.max(CLOCK_MIN_PX, Math.min(c.size, (laneW - CLOCK_PAD) / CLOCK_EM, lane - 2 * CARD_INSET - cardHeight(0, ht.lines, false)));
     const width = Math.min(laneW, Math.max(size * CLOCK_EM + CLOCK_PAD, ht.w > 0 ? ht.w + CLOCK_PAD : 0));
-    return { ...c, size, steps: [], bounded: true, height: cardHeight(size, ht.lines, false), width, x: cx, y: top + lane / 2 };
+    const height = cardHeight(size, ht.lines, false);
+    return { ...c, size, steps: [], bounded: true, height, width, x: cx, y: Math.min(top + lane / 2, image.y + image.h - height / 2) };
   };
-  return clocks.map((c) => (c === e ? place(c, image.y) : c === l ? place(c, image.y + lane) : c));
+  // Lambda's first: one taller than its half moves up from the image's bottom, and EC2's has
+  // what is left above it.
+  const low = place(l, image.y + half, half);
+  const high = place(e, image.y, Math.min(half, low.y - low.height / 2 - image.y));
+  return clocks.map((c) => (c === e ? high : c === l ? low : c));
 }
 
 /** How many times faster fcvm came back than EC2: "14×", "2.5×". */
@@ -476,7 +484,8 @@ export function ratioText(fcvmMs: number, ec2Ms: number): string {
 export function raceResult(st: FleetState, ra: RelaunchAll): string | null {
   if (!raceOver(ra)) return null;
   const time = (h: Backing) => (raceCounts(st, ra, h).gpus > 0 ? halfTimeMs(st, ra, h) : null);
-  return resultLine(time("fcvm"), time("ec2"), hasLambda(ra) ? time("lambda") : null);
+  const aws = hasAwsHalf(st);
+  return resultLine(time("fcvm"), aws ? time("ec2") : null, aws && hasLambda(ra) ? time("lambda") : null);
 }
 
 /**
@@ -495,9 +504,10 @@ export function resultLine(f: number | null, e: number | null, l: number | null)
 
 /**
  * The race drawn on the image: a big clock per half while it runs, then the result for
- * END_CARD_MS. Null between races. `image` and `split` place the clocks in their halves.
+ * END_CARD_MS. Null between races. `image` and `split` place the clocks in their halves;
+ * no card starts above `top`, where the side tags end.
  */
-export function raceOnImage(st: FleetState, now: number, image: { x: number; y: number; w: number; h: number } | null, split: number): RaceOnImage | null {
+export function raceOnImage(st: FleetState, now: number, image: { x: number; y: number; w: number; h: number } | null, split: number, top = 0): RaceOnImage | null {
   const ra = st.relaunch_all;
   if (ra === null) return null;
   const label = ra.by === "schedule" ? "Scheduled restart, running" : "Restart running";
@@ -506,8 +516,12 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     return { label: "", clocks: [], end: raceResult(st, ra) };
   }
   const clocks: HalfClock[] = [];
+  // The part of the image the cards are placed in.
+  const under = Math.max(top, image?.y ?? 0);
+  const room = image ? { ...image, y: under, h: image.y + image.h - under } : null;
   const fcvmMs = halfTimeMs(st, ra, "fcvm");
-  const backings: Backing[] = hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
+  const aws = hasAwsHalf(st);
+  const backings: Backing[] = !aws ? ["fcvm"] : hasLambda(ra) ? ["fcvm", "ec2", "lambda"] : ["fcvm", "ec2"];
   for (const h of backings) {
     const { gpus, back } = raceCounts(st, ra, h);
     if (gpus === 0 || !image) continue;
@@ -524,8 +538,8 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     const own = h === "fcvm" || !hasLambda(ra) ? null : boundsOf(halfTiles(st, h));
     const x0 = own ? image.x + image.w * own.x : h === "fcvm" ? image.x : image.x + image.w * split;
     const w = own ? image.w * own.w : h === "fcvm" ? image.w * split : image.w * (1 - split);
-    const y0 = own ? image.y + image.h * own.y : image.y;
-    const boxH = own ? image.h * own.h : image.h;
+    const y0 = own ? Math.max(under, image.y + image.h * own.y) : under;
+    const boxH = own ? image.y + image.h * (own.y + own.h) - y0 : image.y + image.h - under;
     let sub = done ? (gpus === 1 ? "its GPU is back" : `all ${gpus} GPUs back`) : `${back} of ${fmt.count(gpus, "GPU", "GPUs")} back`;
     // Once fcvm is back and an AWS side's counted time has passed it: how far behind it is.
     if (h !== "fcvm" && !done && fcvmMs !== null && counted >= fcvmMs + 1000) sub = `+${Math.floor((counted - fcvmMs) / 1000)} s and counting`;
@@ -550,9 +564,13 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
     const width = Math.min(maxW, Math.max(size * CLOCK_EM + CLOCK_PAD, steps.length > 0 ? STEPS_W : 0, own && ht.w > 0 ? ht.w + CLOCK_PAD : 0));
     // A half narrower than the card: the card moves in from the image's edge rather than off it.
     const x = Math.min(Math.max(x0 + w / 2, image.x + width / 2), image.x + image.w - width / 2);
-    // Low in the half, or in the middle of its own tiles, and on the image.
-    const yc = own ? y0 + boxH / 2 : image.y + image.h * 0.62;
-    const y = Math.min(Math.max(yc, image.y + height / 2), image.y + image.h - height / 2);
+    // Low in the half, or in the middle of its own tiles, and on the image. With one side only the
+    // card spans the middle tiles, so it sits between two rows, clear of each tile's own clock.
+    const low = 0.62;
+    const rows = aws ? [] : halfTiles(st, h).map((t) => t.rect.y).filter((y) => y > 0);
+    const at = rows.length > 0 ? rows.reduce((a, b) => (Math.abs(b - low) < Math.abs(a - low) ? b : a)) : low;
+    const yc = own ? y0 + boxH / 2 : image.y + image.h * at;
+    const y = Math.min(Math.max(yc, under + height / 2), image.y + image.h - height / 2);
     clocks.push({
       half: h,
       x,
@@ -568,5 +586,5 @@ export function raceOnImage(st: FleetState, now: number, image: { x: number; y: 
       steps,
     });
   }
-  return { label, clocks: image ? apart(clocks, image, split) : clocks, end: null };
+  return { label, clocks: room ? apart(clocks, room, split) : clocks, end: null };
 }

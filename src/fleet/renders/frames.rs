@@ -65,8 +65,8 @@ pub const MAX_PER_TILE_MS: u64 = 3_600_000;
 /// A message to a viewer that is not sent within this ends the connection.
 pub const SEND_DEADLINE: Duration = Duration::from_secs(20);
 /// A viewer is told a tile is rendering once the tile's oldest render still out has been out this
-/// long. In the held runs of campaign renders-20261226, the median render time was above 2000 ms for
-/// 1 of fcvm's 14 pages and 2 of Kitesurf's 14, so most renders cost no message.
+/// long. In the held runs of campaign renders-20261231, the median render time was above 2000 ms for
+/// none of fcvm's 14 pages and 2 of Kitesurf's 14, so most renders cost no message.
 pub const RENDERING_TOLD_MS: u64 = 2000;
 /// The largest message, and frame, a viewer may send (`want` is a few dozen bytes). A frame
 /// whose header declares more is refused before its payload is read.

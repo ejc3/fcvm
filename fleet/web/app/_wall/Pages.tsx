@@ -216,13 +216,34 @@ function Half({ h, col, rows, open, onSetup, onZoom }: { h: HalfView; col: numbe
           {h.setupLabel}
         </button>
         {open ? (
-          <ul className="pg-setup" id={id} data-testid={`pg-setup-list-${h.side}`}>
-            {h.setup.map((x) => (
-              <li key={x.text} {...(x.data ? { "data-data": "" } : { "data-pt": "" })}>
-                {x.text}
-              </li>
-            ))}
-          </ul>
+          <div className="pg-setup" id={id} data-testid={`pg-setup-list-${h.side}`}>
+            <ul>
+              {h.setup.map((x) => (
+                <li key={x.text} {...(x.data ? { "data-data": "" } : { "data-pt": "" })}>
+                  {x.text}
+                </li>
+              ))}
+            </ul>
+            {h.fast ? (
+              <div data-testid="pg-fast">
+                <h3 data-pt="">{h.fast.label}</h3>
+                <ul>
+                  {h.fast.items.map((x) => (
+                    <li key={x} data-pt="">
+                      {x}
+                    </li>
+                  ))}
+                </ul>
+                <p data-pt="">
+                  {h.fast.gain.before}
+                  <a href={h.fast.url} target="_blank" rel="noopener noreferrer">
+                    {h.fast.gain.link}
+                  </a>
+                  {h.fast.gain.after}
+                </p>
+              </div>
+            ) : null}
+          </div>
         ) : null}
       </header>
       <div className="pg-tiles">
@@ -494,6 +515,13 @@ function Reference({ v }: { v: PagesView }) {
         </tbody>
       </table>
       )}
+      <p className="pg-build" data-pt="">
+        {r.build.before}
+        <a href={r.buildHref} target="_blank" rel="noopener noreferrer">
+          {r.build.link}
+        </a>
+        {r.build.after}
+      </p>
       <p className="pg-hosted" data-pt="">
         {r.line.before}
         <a href={r.href} target="_blank" rel="noopener noreferrer">

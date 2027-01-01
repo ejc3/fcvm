@@ -13,7 +13,7 @@ describe("Pages mode's words are TEXT.md's", () => {
   });
 
   it("the half headers", () => {
-    expect(T.fcvmHeader("4")).toBe("Unmodified Chromium in a new 4-vCPU microVM per render.");
+    expect(T.fcvmHeader("4")).toBe("Our Chromium build in a new 4-vCPU microVM per render.");
     expect(T.KITESURF_HEADER).toBe("Release build on workerd, kept warm.");
     expect(T.SETUP).toBe("Setup");
     expect(T.notApplied("Invert")).toBe("Invert: not applied here.");
@@ -112,6 +112,10 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect(T.tableSub("c", "2026-11-25", "i", "k")).toBe("c, 2026-11-25, i, kernel k; both sides running at their limit.");
     expect(T.linkedText(T.HOSTED_LINE)).toBe("Cloudflare's hosted Browser Run on the live sites: see the benchmark report.");
     expect(T.HOSTED_LINE.link).toBe("benchmark report");
+    expect(T.linkedText(T.BUILD_LINE)).toBe("fcvm runs our Chromium build.");
+    expect(T.BUILD_LINE.link).toBe("our Chromium build");
+    expect(T.BUILD_URL).toBe("https://github.com/ejc3/fcvm/tree/main/bench/chromium-min");
+    for (const s of [T.linkedText(T.BUILD_LINE), T.BUILD_LINE.link]) expect(T.isPageText(s), s).toBe(true);
   });
 
   it("lists the few strings TEXT.md does not give, and no more", () => {

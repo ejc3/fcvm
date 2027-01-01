@@ -188,12 +188,12 @@ async fn test_ficlone_cp_reflink_in_vm() {
 /// Test libfuse remap_file_range via container.
 ///
 /// Runs the localhost/libfuse-remap-test container which:
-/// 1. Creates a btrfs loopback filesystem
+/// 1. Creates an xfs loopback filesystem (the nested kernel has no btrfs)
 /// 2. Runs passthrough_ll (patched libfuse) on top of it
-/// 3. Tests FICLONE through FUSE -> btrfs
+/// 3. Tests FICLONE through FUSE -> xfs
 ///
-/// Build container first:
-///   podman build -t localhost/libfuse-remap-test -f Containerfile.libfuse-remap .
+/// Build container first, in root's storage, since the test runs as root:
+///   sudo podman build -t localhost/libfuse-remap-test -f Containerfile.libfuse-remap .
 ///
 /// Gated by libfuse-test feature since it requires the container to be pre-built.
 /// Uses nested kernel profile which has the FUSE remap patch.

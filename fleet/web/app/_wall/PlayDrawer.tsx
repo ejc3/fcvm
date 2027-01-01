@@ -10,6 +10,7 @@
 
 import { useEffect, useRef } from "react";
 import { wordArgs, type WallView } from "../../core/index.ts";
+import { EC2_COMPARISON } from "../../core/flags.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ExplainerButton } from "./ExplainerButton.tsx";
 import type { WallClient } from "./wall-client.ts";
@@ -206,9 +207,11 @@ function AboutSection({ view }: { view: WallView }) {
       <p>
         <ExplainerButton as="text" />
       </p>
-      <p>
-        <a href="/boot-race" data-testid="boot-race-link">Boot race: recorded results</a> of fcvm restores against EC2, ECS and Lambda.
-      </p>
+      {EC2_COMPARISON ? (
+        <p>
+          <a href="/boot-race" data-testid="boot-race-link">Boot race: recorded results</a> of fcvm restores against EC2, ECS and Lambda.
+        </p>
+      ) : null}
         {view.counter ? (
           <p className="counter" data-testid="counter">
             {view.counter.label}:{" "}

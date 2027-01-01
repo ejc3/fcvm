@@ -579,18 +579,17 @@ const NEW_YEAR_BURSTS: readonly Burst[] = [
 ];
 
 /**
- * Mark `text` in digits of `scale` flaps a cell, centred, its top at `top`: a flap gets
- * 1 plus its row of the digit. `shown` picks the cells.
+ * Mark `text` in digits of `scale` flaps a cell, its top left at `left` and `top`: a flap gets
+ * 1 plus its row of the digit. `shown` picks the digits.
  */
-function markDigits(marks: Uint8Array, text: string, scale: number, top: number, shown: (digit: number, row: number) => boolean): void {
+function markDigits(marks: Uint8Array, text: string, scale: number, left: number, top: number, shown: (digit: number) => boolean): void {
   const pitch = 3 * scale + 2;
-  const left = (BOARD_COLS + 2 - text.length * pitch) >> 1;
   for (let i = 0; i < text.length; i++) {
     const rows = DIGITS[text.charCodeAt(i) - 48]!;
     for (let y = 0; y < 5 * scale; y++) {
       const row = Math.floor(y / scale);
       for (let x = 0; x < 3 * scale; x++) {
-        if (shown(i, row) && ((rows[row]! >> (2 - Math.floor(x / scale))) & 1) === 1) {
+        if (shown(i) && ((rows[row]! >> (2 - Math.floor(x / scale))) & 1) === 1) {
           marks[(top + y) * BOARD_COLS + left + i * pitch + x] = row + 1;
         }
       }
@@ -614,9 +613,11 @@ function drawMarks(buf: Uint8Array, marks: Uint8Array): void {
 }
 
 /**
- * A countdown from 10 under falling glitter, then the year, its greeting and fireworks. A number
- * replaces the last one from the top down over three steps, and the year and the greeting come
- * and go a piece at a step, because every changed flap is a microVM.
+ * A countdown from 10 under falling glitter, then the year, its greeting and fireworks. Every
+ * changed flap is a microVM, and with music on those of a beat share the host's 128 slots. A
+ * number replaces the last one in one step, so that it lands on one beat. The 1 of 10 comes a
+ * beat ahead, at the loop's end, and its 0 stands where the 9 will. The year comes in two halves.
+ * It goes a digit at a step, before that 1, and the greeting two letters at a step.
  */
 function renderNewYear(buf: Uint8Array, step: number): void {
   const s = (step >>> 0) % (MIDNIGHT + PARTY_STEPS);
@@ -642,14 +643,12 @@ function renderNewYear(buf: Uint8Array, step: number): void {
     // One that would still be burning when the countdown starts again is not fired.
     if (since >= 0 && fired - age + 15 <= PARTY_STEPS + 4) drawBurst(buf, b, age);
   }
-  // The rows of the new number, two more at a step, and under them what is left of the last one.
   const marks = new Uint8Array(BOARD_TILES);
-  const number = 10 - Math.floor(s / COUNT_STEPS);
-  const turned = (row: number) => row >> 1 <= s % COUNT_STEPS;
-  if (number > 0) markDigits(marks, String(number), 3, 5, (_, row) => turned(row));
-  if (number < 10 && party < COUNT_STEPS) markDigits(marks, String(number + 1), 3, 5, (_, row) => !turned(row));
   const { year, greeting } = NEW_YEAR;
-  markDigits(marks, year, 2, 8, (digit) => digit <= party && party < PARTY_STEPS - year.length + digit);
+  markDigits(marks, year, 2, 5, 8, (digit) => digit >> 1 <= party && party < PARTY_STEPS - 2 - year.length + digit);
+  const number = 10 - Math.floor(s / COUNT_STEPS);
+  if (number === 10 || party >= PARTY_STEPS - 2) markDigits(marks, "10", 3, 4, 5, (digit) => digit === 0 || number === 10);
+  else if (number > 0) markDigits(marks, String(number), 3, 15, 5, () => true);
   drawMarks(buf, marks);
   const from = (BOARD_COLS - greeting.length) >> 1;
   for (let i = 0; i < greeting.length; i++) {

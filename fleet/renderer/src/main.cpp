@@ -37,7 +37,8 @@ static void usage() {
           "env: PORT, FPS (30), BUDGET pixel-samples per frame (250000), ADAPT (1), MARGIN (16), ACCUMULATE (1),\n"
           "     FIT_SCALE (1.0), ENC_BPP bits per pixel of a std stream (0.8),\n"
           "     TLS_CERT_FILE (JSON {cert, key}; enables HTTPS/WSS), TLS_PORT (443),\n"
-          "     SCENE_TOKEN_FILE (the scene token; with it or TLS_CERT_FILE set, fleet mode)\n");
+          "     SCENE_TOKEN_FILE (the scene token; with it or TLS_CERT_FILE set, fleet mode),\n"
+          "     SPOT_NOTICE_FILE (/health says spot_interruption while it exists)\n");
 }
 
 static double envd(const char* k, double d) {
@@ -392,6 +393,7 @@ int main(int argc, char** argv) {
     s.set_scene_token(&scene_token);
     fprintf(stderr, "fleet-renderer: fleet mode, scene token %s\n", scene_token.current().empty() ? "not loaded yet" : "loaded");
   }
+  if (const char* notice = getenv("SPOT_NOTICE_FILE")) s.set_spot_notice(notice);
   std::string err;
   if (!s.listen(o.port, &err)) {
     fprintf(stderr, "fleet-renderer: %s\n", err.c_str());

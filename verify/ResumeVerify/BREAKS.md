@@ -172,8 +172,8 @@ Unreachable under fcvm:
 
 **Closed in fcvm's pins** (#2173), for a device that would hold a level line: both VMMs read the
 group for every SPI after the redistributors and write it last on the restore (`REPAIRS.md`, 4),
-the rule `levelInfo` of `forkChain_repaired`. Firecracker: ejc3/firecracker 61b3175b8 (branch
-`fcvm/base-9b58cc99-level-info`, in the `[firecracker]` pin) and 2a793a34d (the same commit on the
+the rule `levelInfo` of `forkChain_repaired`. Firecracker: ejc3/firecracker 55f87f1b4 (branch
+`fcvm/retired-9b58cc99`, in the `[firecracker]` pin) and 2a793a34d (the same commit on the
 gpu and phone chain), `GicState::spi_line_levels`. Cloud Hypervisor: ejc3/cloud-hypervisor
 acca62afd (branch `fcvm-vgic-level-info`), `Gicv3ItsState::spi_line_levels`. In each fork
 `test_a_level_interrupt_asserted_at_the_save_is_asserted_after_the_restore` asserts a

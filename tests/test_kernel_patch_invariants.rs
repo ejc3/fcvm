@@ -568,8 +568,7 @@ fn guest_kernel_tables() -> Vec<(String, String, String)> {
     tables
 }
 
-/// The guest tables on the series the patch is cut from. The mountinfo pair pins
-/// 6.16.1 to measure one mountinfo patch and is not on it.
+/// The guest tables on the series the patch is cut from.
 fn seqpacket_eof_tables() -> Vec<(String, String, String)> {
     let tables: Vec<_> = guest_kernel_tables()
         .into_iter()
@@ -681,6 +680,80 @@ fn a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The patch that takes the server's size and times of a file no guest process has open for
+/// writing, in the directory it lives in; every other guest patch set links to it.
+const FUSE_ATTRIBUTES_PATCH: &str =
+    "kernel/patches-default/0002-fuse-trust-server-attributes-without-writers.patch";
+
+/// Run the pinned guest kernels' `fuse_change_attributes()` and `fuse_prepare_release()`, with
+/// `FUSE_ATTRIBUTES_PATCH` applied to the excerpts in `tests/fixtures/fuse-attributes-7.3`, in a
+/// C harness that orders a write, a close and the reply to a `stat()`.
+///
+/// `stat()` returns what is left in the reply. The patch once left the server's old size there
+/// when the last writer had closed the file after the `stat()` asked, so it returned a size older
+/// than a finished `write()` (#3262: 31 of 1.3 million in a guest). A reply that is newer than the
+/// inode, as after an invalidation, still reaches `stat()`. Without the patch the harness fails on
+/// the rows of a file the host has changed (#1041).
+#[test]
+fn a_stat_that_overlaps_the_last_writers_close_returns_the_written_size() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let patch = fs::canonicalize(root.join(FUSE_ATTRIBUTES_PATCH)).expect("resolve the patch");
+    let fixture = root.join("tests/fixtures/fuse-attributes-7.3");
+    let files = ["fs/fuse/inode.c", "fs/fuse/file.c", "fs/fuse/fuse_i.h"];
+    for (table, release, dir) in seqpacket_eof_tables() {
+        // The build applies *.patch and nothing else in the directory.
+        let applied = fs::read_dir(root.join(&dir))
+            .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "patch"))
+            .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&patch));
+        assert!(
+            applied,
+            "[{table}] applies {dir}, which has no link to {FUSE_ATTRIBUTES_PATCH}"
+        );
+        for file in files {
+            let text = fs::read_to_string(fixture.join(file)).expect("read the excerpt");
+            assert!(
+                text.contains(&format!("Linux v{release} {file}")),
+                "{}/{file} is not cut from Linux {release}, which [{table}] pins. Cut the same \
+                 functions again from that release and record its SHA-256 in the header.",
+                fixture.display()
+            );
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("create the FUSE fixture directory");
+    for file in files.iter().chain(&["harness.c"]) {
+        let dest = temp.path().join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(file), &dest)
+            .unwrap_or_else(|e| panic!("copy the {file} excerpt: {e}"));
+    }
+    let applied = Command::new("patch")
+        .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+        .arg(&patch)
+        .current_dir(temp.path())
+        .output()
+        .expect("run patch");
+    assert!(
+        applied.status.success(),
+        "{FUSE_ATTRIBUTES_PATCH} does not apply to the excerpts:\n{}{}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-Werror=incompatible-pointer-types"],
+        "the FUSE attributes harness",
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.patch";
 
 /// Run the nested arm64 guest kernel's `kvm_vcpu_load_debug()` and
@@ -689,17 +762,21 @@ const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.p
 /// `tests/fixtures/nv-debug-ownership-<series>`, in a C harness that loads a vCPU and
 /// then takes one trapped debug register access per row.
 ///
-/// Without the patch a trapped access makes the debug registers guest-owned even with
-/// MDSCR_EL1.KDE and MDE clear. A VHE guest hypervisor reads and writes MDSCR_EL1 on
-/// every world switch, and on a host without FEAT_FGT each access traps, so every level
-/// above it switched all its debug registers on each entry and exit. On a Graviton4 host
-/// L4 did not come up within 54 minutes of L3 starting it; with the patch
-/// `test_nested_l4` passed in 1227 and 1424 s. The harness fails on two rows without the
-/// patch; the others pin the load-time rule, the hand-over when the trapped write itself
-/// enables debug, and host ownership, which it leaves as they were. Only the guest kernel
-/// carries the patch: the host's patch set does not.
+/// For an ordinary guest the hand-over ends the traps: a guest kernel that single-steps a
+/// program sets MDSCR_EL1.SS and neither KDE nor MDE, and accesses MDSCR_EL1 four times a step.
+/// The exception is a guest hypervisor at virtual EL2 on a CPU without FEAT_FGT. KVM traps its
+/// accesses whoever owns the registers, and a VHE one reads and writes MDSCR_EL1 on every world
+/// switch, so every level above it switched all its debug registers on each entry and exit. On
+/// a Graviton4 host L4 did not come up within 54 minutes of L3 starting it; with the patch
+/// `test_nested_l4` passed in 1227 and 1424 s. There the registers go to the guest only while
+/// it has KDE or MDE set.
+///
+/// The patch first withheld them from every guest without KDE or MDE, so that each access of a
+/// single-stepping guest trapped (#3250);
+/// `test_a_guest_that_single_steps_does_not_exit_for_every_access` counts the exits. Only the
+/// guest kernel carries the patch: the host's patch set does not.
 #[test]
-fn a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled() {
+fn a_trapped_debug_access_hands_the_registers_over_unless_it_traps_anyway() {
     let port = nested_arm64_ports(DEBUG_OWNERSHIP_PATCH, "nv-debug-ownership")
         .into_iter()
         .find(|p| p.table == "kernel_profiles.nested.arm64")
@@ -1279,6 +1356,45 @@ fn kernel_patch_edit_finds_a_patch_by_its_name_or_a_unique_prefix() {
         "edit with a prefix two patches share must refuse, not pick one:\n{}",
         output_text(&out)
     );
+}
+
+/// `edit` and `finish` of a patch that applies at an offset and is a link to a shared file. patch
+/// leaves a.c.orig beside a file it changed at an offset, and that went into the finished patch.
+/// `finish` also put a copy in the link's place, so the other profiles kept the old patch.
+#[test]
+fn kernel_patch_finish_leaves_backups_out_and_writes_through_a_link() {
+    let fixture = KernelPatchFixture::new();
+    let tree = fixture.work.path().join("linux-9.9.9/a.c");
+    fs::write(&tree, format!("l0\n{}", fixture.source())).unwrap();
+    let link = fixture
+        .root
+        .path()
+        .join("kernel/patches-arm64-host/0002-second.patch");
+    let shared = fixture.root.path().join("kernel/second.patch");
+    fs::rename(&link, &shared).unwrap();
+    std::os::unix::fs::symlink("../second.patch", &link).unwrap();
+
+    let out = fixture.run(&["edit", "nested.host_kernel", "0002"], "");
+    assert!(out.status.success(), "{}", output_text(&out));
+    fs::write(&tree, fixture.source().replace("\nl13\n", "\nthirteen-e\n")).unwrap();
+    let work = fixture.work.path().to_str().unwrap();
+    let out = fixture.run(
+        &["finish", "nested.host_kernel", "0002-second.patch", work],
+        "subject\nbody\n",
+    );
+    assert!(out.status.success(), "{}", output_text(&out));
+
+    let patch = fixture.patch("0002-second.patch");
+    let files: Vec<&str> = patch
+        .lines()
+        .filter(|line| line.starts_with("diff --git"))
+        .collect();
+    let linked = fs::symlink_metadata(&link).unwrap().is_symlink();
+    assert!(
+        files == ["diff --git a/a.c b/a.c"] && linked,
+        "the finished patch changes {files:?}, and is still a link: {linked}"
+    );
+    assert!(fs::read_to_string(&shared).unwrap().contains("+thirteen-e"));
 }
 
 /// `finish` after `edit` writes the whole patch: what it held before the edit and the

@@ -15,6 +15,12 @@ const HOST = '10.0.2.2';
 // Gives the VM what guest.js waits for.
 const CONFIGURE = 'umask 077; cd /opt/fcvm && printf %s "$FCVM_PLAYWRIGHT" > config.new && mv config.new config';
 const PREPARE_MS = 10 * 60 * 1000;
+// The Chromium that replaces the image's when both are of this version: bench/chromium-min's build, for arm64 alone.
+const CHROMIUM = {
+  version: '161.0.8219.4',
+  url: 'https://github.com/ejc3/fcvm/releases/download/chromium-min-161.0.8219.4/chromium-min-161.0.8219.4-arm64.tar.zst',
+  sha256: '67dc8540bf3d5587f18c862d5580856ca8f9f29e4ce772df1fb056189e889410',
+};
 
 const fcvm = () => process.env.FCVM_BIN || 'fcvm';
 const cache = () => {
@@ -146,8 +152,11 @@ const publish = ([browser, control]) =>
   `127.0.0.1:${browser}:${PORTS.browser},127.0.0.1:${control}:${PORTS.control}`;
 
 function describe({ version, browser, options, cpu = 4, memory = 2048 }) {
-  const image = process.env.FCVM_PLAYWRIGHT_IMAGE || `mcr.microsoft.com/playwright:v${version}-noble`;
-  const what = { version, browser, options, cpu, memory, image, guest: GUEST };
+  const named = process.env.FCVM_PLAYWRIGHT_IMAGE;
+  const image = named || `mcr.microsoft.com/playwright:v${version}-noble`;
+  // An image that was named keeps its browsers. A channel is another program than the headless shell that we build.
+  const ours = process.arch === 'arm64' && browser === 'chromium' && !named && !options.channel;
+  const what = { version, browser, options, cpu, memory, image, guest: GUEST, chromium: ours ? CHROMIUM : undefined };
   const key = crypto.createHash('sha256').update(JSON.stringify(what)).digest('hex').slice(0, 16);
   const tag = `playwright-${browser}-${version.replaceAll('.', '-')}-${key}`;
   return { ...what, tag, file: path.join(cache(), `${tag}.json`) };
@@ -165,7 +174,7 @@ const read = (file) => {
 async function prepare(wanted) {
   const token = crypto.randomBytes(16).toString('hex');
   const ports = await freePorts(2);
-  const config = { browser: wanted.browser, options: wanted.options, ports: PORTS, host: HOST, token };
+  const config = { browser: wanted.browser, options: wanted.options, chromium: wanted.chromium, ports: PORTS, host: HOST, token };
   const name = `${wanted.tag}-prepare-${process.pid}`;
   const install = `npm install --silent --no-save --prefix /opt/fcvm playwright-core@${wanted.version}`;
   const vm = start(['podman', 'run', '--name', name, '--rootless-stack', 'tun', '--no-snapshot',

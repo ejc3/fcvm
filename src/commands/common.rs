@@ -5974,6 +5974,8 @@ pub async fn restore_from_snapshot(
         // snapshot-old MMDS value until this acknowledgement arrives. MUST be
         // after VM resume — Firecracker accepts PUT /mmds while paused but the
         // guest-visible MMDS data isn't updated until after resume.
+        // A harness ends the VMM here, before the MMDS request.
+        failpoint::hit_async("restore.post_resume_pre_mmds").await;
         // First, so that the clock below is the one of the put.
         let late_dns = match late_dns {
             Some(late) => late.await,
@@ -6093,6 +6095,9 @@ pub async fn restore_from_snapshot(
     }
     .await;
     if let Err(e) = post_start {
+        // Before the kill: a VMM that is ending answers no request, and its own exit status
+        // says whether its memory server's reason is still on the way (#3243).
+        let e = with_a_failed_restores_vmm_exit(e, vm_manager.wait()).await;
         warn!(error = %format!("{e:#}"), "restore failed after Firecracker start; killing the process");
         if let Err(kill_err) = vm_manager.kill().await {
             warn!(error = %kill_err, "failed to kill Firecracker after restore failure");
@@ -6109,6 +6114,22 @@ pub async fn restore_from_snapshot(
         FirecrackerBackend::from_vm_manager(vm_manager),
         holder_child,
     ))
+}
+
+/// `error` of a restore whose VMM had started, holding the VMM's exit when the VMM has ended
+/// ([`crate::commands::snapshot::with_the_vmms_exit`]). A request the VMM answered with a
+/// refusal came from a VMM that runs, so it is not waited for.
+async fn with_a_failed_restores_vmm_exit(
+    error: anyhow::Error,
+    exit: impl std::future::Future<Output = Result<std::process::ExitStatus>>,
+) -> anyhow::Error {
+    let answered = error
+        .chain()
+        .any(|cause| cause.is::<crate::firecracker::api::ApiRefusal>());
+    if answered {
+        return error;
+    }
+    crate::commands::snapshot::with_the_vmms_exit(error, exit).await
 }
 
 /// Cloud Hypervisor's memory file in its snapshot directory (`memory-ranges`).
@@ -14710,9 +14731,70 @@ mod tests {
         );
     }
 
+    /// A VMM that ends on a signal it catches exits with a code of its own, so a restore whose
+    /// request it never answered names the signal beside the status.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_request_a_crashed_vmm_never_answered_names_its_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigsegv = std::process::ExitStatus::from_raw(150 << 8);
+        let unanswered =
+            anyhow::anyhow!("connection closed before message completed").context(LOADING_SNAPSHOT);
+        let error = with_a_failed_restores_vmm_exit(unanswered, async { Ok(sigsegv) }).await;
+        let line = format!("{error:#}");
+        assert!(line.contains("SIGSEGV (exit status: 150)"), "{line}");
+    }
+
     /// A failed PATCH of the balloon target always says what was being done. It
     /// explains what Firecracker refuses, and names --no-snapshot, only when
     /// Firecracker answered 400: a timeout or another status has other causes.
+    /// #3243: a resume or MMDS request that a dying VMM never answered keeps the VMM's exit,
+    /// so the clone waits for the reason its memory server records after it. A request the
+    /// VMM answered with a refusal waits for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_request_a_dying_vmm_left_unanswered_waits_for_the_servers_reason() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigbus = std::process::ExitStatus::from_raw(149 << 8);
+        let dir = tempfile::tempdir().unwrap();
+        let unanswered = anyhow::anyhow!("connection closed before message completed")
+            .context("updating MMDS with restore-epoch");
+        let error = with_a_failed_restores_vmm_exit(unanswered, async { Ok(sigbus) }).await;
+        let (reason, ()) = tokio::join!(
+            crate::uffd::failure::reason_for_error(dir.path(), &error, true),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::uffd::failure::write_failure(dir.path(), "the pool is used up").unwrap();
+            }
+        );
+        assert_eq!(reason.as_deref(), Some("the pool is used up"));
+
+        let started = tokio::time::Instant::now();
+        let refused = anyhow::Error::new(crate::firecracker::api::ApiRefusal {
+            status: hyper::StatusCode::BAD_REQUEST,
+            reply: "no".into(),
+        });
+        let error = with_a_failed_restores_vmm_exit(refused, std::future::pending()).await;
+        assert!(error
+            .downcast_ref::<crate::uffd::failure::VmmExited>()
+            .is_none());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let source = include_str!("common.rs");
+        let body = &source[source
+            .find("pub async fn restore_from_snapshot(")
+            .expect("no Firecracker restore")..];
+        let failed = &body[body
+            .find("if let Err(e) = post_start {")
+            .expect("no error path")..];
+        // The restore's own code, not this test's text.
+        let failed = &failed[..failed
+            .find("FirecrackerBackend::from_vm_manager")
+            .expect("no end of the restore")];
+        let taken = failed
+            .find("with_a_failed_restores_vmm_exit(e, vm_manager.wait()).await")
+            .expect("the error path does not take the VMM's exit");
+        assert!(taken < failed.find("vm_manager.kill()").expect("no kill"));
+    }
+
     #[test]
     fn a_failed_balloon_target_explains_a_refusal_and_nothing_else() {
         use crate::firecracker::api::ApiRefusal;

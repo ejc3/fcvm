@@ -267,7 +267,8 @@ async fn make_store(work: &Path, store: &Path) -> Result<()> {
     let name = format!("localhost/image-bake-{}", std::process::id());
     let context = context.to_str().context("a path in UTF-8")?;
     let building = common::podman_build_lock()?;
-    checked("podman", &["build", "-q", "-t", &name, context]).await?;
+    let built = common::podman_build(&["-q", "-t", &name, context]).await?;
+    anyhow::ensure!(built.status.success(), "podman build: {built:?}");
     drop(building);
     let id = checked(
         "podman",
@@ -277,7 +278,8 @@ async fn make_store(work: &Path, store: &Path) -> Result<()> {
     let archive = work.join("image.tar");
     fcvm::commands::podman::export_image_archive(&id, &name, &archive, None).await?;
     fcvm::commands::podman::build_storage_image(&archive, store).await?;
-    checked("podman", &["rmi", &name]).await?;
+    let removed = common::podman_remove(&["rmi", &name]).await?;
+    anyhow::ensure!(removed.status.success(), "podman rmi: {removed:?}");
     Ok(())
 }
 

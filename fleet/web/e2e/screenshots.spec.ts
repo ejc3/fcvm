@@ -14,12 +14,15 @@ async function shot(page: Page, name: string): Promise<void> {
   await page.screenshot({ path: `${dir}/${name}.jpg`, type: "jpeg", quality: 86 });
 }
 
+/** 0 takes the pictures of the site with the EC2 comparison off (playwright.config.ts). */
+const EC2 = process.env.FLEET_MOCK_EC2_GPUS !== "0";
+
 const tileBox = (page: Page, id: string) => page.evaluate((n) => window.__fleet!.view().tiles.find((t) => t.id === n)!.box!, id);
 
 test("screenshots", async ({ page, browser }) => {
   test.setTimeout(240_000);
   await raceOver();
-  await openWall(page, 3, "aggregated");
+  await openWall(page, EC2 ? 3 : 2, "aggregated");
   const away = { x: page.viewportSize()!.width - 5, y: page.viewportSize()!.height - 5 };
 
   // Give the scene some viewers: words, lights, an evening sun.
@@ -43,7 +46,8 @@ test("screenshots", async ({ page, browser }) => {
   // A race with a wait for spot capacity, mid-way: fcvm back, EC2 waiting and hatched.
   await admin("/mock/schedule", { capacity_wait_ms: 5000, clear_cooldown: true, cooldown_s: 45 });
   await page.getByTestId("restart-all").click();
-  await expect(page.getByTestId("race-clock-fcvm")).toHaveAttribute("data-state", "done", { timeout: 10_000 });
+  // With no EC2 half, mid-way is while fcvm's GPUs are still restoring.
+  await expect(page.getByTestId("race-clock-fcvm")).toHaveAttribute("data-state", EC2 ? "done" : "counting", { timeout: 10_000 });
   await page.mouse.move(away.x, away.y);
   await page.waitForTimeout(400);
   await shot(page, "race-mid");
@@ -59,7 +63,7 @@ test("screenshots", async ({ page, browser }) => {
   await shot(page, "about");
   await page.getByRole("button", { name: "Close" }).click();
 
-  const b = await tileBox(page, "ec2:3");
+  const b = await tileBox(page, EC2 ? "ec2:3" : "fcvm:3");
   await page.mouse.move(b.x + b.w / 2, b.y + b.h / 2);
   await page.waitForTimeout(400);
   await shot(page, "wall-hover");
@@ -74,7 +78,7 @@ test("screenshots", async ({ page, browser }) => {
 
   // A viewer's own GPU, and the wall tile it borrowed as another viewer sees it.
   const watcher = await (await browser.newContext()).newPage();
-  await openWall(watcher, 3, "aggregated");
+  await openWall(watcher, EC2 ? 3 : 2, "aggregated");
   await page.getByTestId("own-gpu").click();
   await expect(page.getByTestId("own-status")).toHaveText("Your GPU is streaming", { timeout: 10_000 });
   await page.waitForTimeout(1500);
@@ -115,7 +119,7 @@ test("screenshots", async ({ page, browser }) => {
 
   const ctx = await browser.newContext({ ...devices["iPhone 13"], deviceScaleFactor: 1 });
   const phone = await ctx.newPage();
-  await openWall(phone, 3, "aggregated");
+  await openWall(phone, EC2 ? 3 : 2, "aggregated");
   await phone.waitForTimeout(800);
   await shot(phone, "phone");
   // An opened VM on a phone: full width at the top, the tiles around it dimmed, its details below; then folded.

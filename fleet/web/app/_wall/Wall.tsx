@@ -276,21 +276,6 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
       setHint("unseen");
     }
   }, []);
-  const overImage = state.ui.pointerOverImage;
-  useEffect(() => {
-    if (hint !== "unseen" || !overImage) return;
-    setHint("showing");
-    try {
-      window.localStorage.setItem(HINT_KEY, "1");
-    } catch {
-      // Not remembered: it shows once more on the next visit.
-    }
-  }, [hint, overImage]);
-  useEffect(() => {
-    if (hint !== "showing") return;
-    const id = setTimeout(() => setHint("seen"), HINT_MS);
-    return () => clearTimeout(id);
-  }, [hint]);
 
   // Clock, capability, connection.
   useEffect(() => {
@@ -520,6 +505,24 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
     client.resize(viewport.w, viewport.h, dpr);
   }, [client, viewport.w, viewport.h, dpr]);
   const covered = view.focus !== null || view.own !== null || view.zoom !== null;
+
+  // It counts as said only once it can be drawn: a restart's clock has the middle of the page.
+  const overImage = state.ui.pointerOverImage;
+  const hintHidden = covered || phone || Boolean(view.race?.clocks.length);
+  useEffect(() => {
+    if (hint !== "unseen" || !overImage || hintHidden) return;
+    setHint("showing");
+    try {
+      window.localStorage.setItem(HINT_KEY, "1");
+    } catch {
+      // Not remembered: it shows once more on the next visit.
+    }
+  }, [hint, overImage, hintHidden]);
+  useEffect(() => {
+    if (hint !== "showing") return;
+    const id = setTimeout(() => setHint("seen"), HINT_MS);
+    return () => clearTimeout(id);
+  }, [hint]);
   const ownShown = view.own !== null;
   useEffect(() => {
     const settings: DrawSettings = { background: ownShown ? "#0B0D10" : "#000000", dimAlpha: 0.5, fadeInMs: 280 };
@@ -1049,7 +1052,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           {view.toast.text}
         </div>
       ) : null}
-      {hint === "showing" && !covered && !phone ? (
+      {hint === "showing" && !hintHidden ? (
         <div className="hint" data-testid="hint">
           {view.hint}
         </div>

@@ -1,0 +1,17 @@
+[Unit]
+Description=fcvm fleet tile: wait for EC2's spot interruption notice and pass it to the renderer
+# After the first frame, so that it takes nothing from the boot a viewer waits for: until then the
+# tile does not run, and has nothing to hand over.
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service fcvm-fleet-first-frame.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+ExecStartPre=/usr/bin/install -d -m 0700 /run/fcvm-fleet-spot
+ExecStart=/usr/local/lib/fcvm-fleet/spot-notice.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

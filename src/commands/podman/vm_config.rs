@@ -231,7 +231,8 @@ pub(crate) fn build_runtime_boot_args(
     // Format: ip=<client-ip>:<server-ip>:<gw-ip>:<netmask>:<hostname>:<device>:<autoconf>:<dns0>
     if let (Some(guest_ip), Some(host_ip)) = (&network_config.guest_ip, &network_config.host_ip) {
         let guest_ip_clean = guest_ip.split('/').next().unwrap_or(guest_ip);
-        let host_ip_clean = host_ip.split('/').next().unwrap_or(host_ip);
+        let gateway = network_config.guest_gateway_ip.as_ref().unwrap_or(host_ip);
+        let gateway_clean = gateway.split('/').next().unwrap_or(gateway);
         // Only append DNS to ip= when it's IPv4. IPv6 addresses contain ':'
         // which conflicts with the ip= field delimiter, corrupting the address.
         // IPv6 DNS is passed separately via fcvm_dns= (uses '|' delimiter).
@@ -244,7 +245,7 @@ pub(crate) fn build_runtime_boot_args(
         // Use /24 netmask for rootless pasta (10.0.2.0/24) or bridged (172.30.x.0/24)
         boot_args.push_str(&format!(
             "ip={}::{}:255.255.255.0::eth0:off{}",
-            guest_ip_clean, host_ip_clean, dns_suffix
+            guest_ip_clean, gateway_clean, dns_suffix
         ));
     }
 
@@ -2892,6 +2893,29 @@ mod tests {
             !boot_args.contains("192.0.2.1"),
             "host fallback must not be emitted when the mode provides DNS: {boot_args:?}"
         );
+    }
+
+    /// A bridged clone that reboots boots with the gateway of the address it kept from its
+    /// snapshot. Its own veth address is outside the guest's subnet, and the kernel
+    /// installs no default route through it (#3269).
+    #[test]
+    fn a_bridged_clones_boot_args_name_the_gateway_in_its_guests_subnet() {
+        let config = crate::firecracker::FirecrackerConfig::default();
+        let mut network_config = crate::network::NetworkConfig {
+            guest_ip: Some("172.30.4.6".to_string()),
+            host_ip: Some("10.1.2.9".to_string()),
+            guest_gateway_ip: Some("172.30.4.5".to_string()),
+            ..Default::default()
+        };
+        let clone = build_runtime_boot_args(&network_config, &config);
+        assert!(
+            clone.contains("ip=172.30.4.6::172.30.4.5:255.255.255.0::eth0:off"),
+            "boot args: {clone:?}"
+        );
+
+        network_config.host_ip = Some("172.30.4.5".to_string());
+        network_config.guest_gateway_ip = None;
+        assert_eq!(build_runtime_boot_args(&network_config, &config), clone);
     }
 
     #[tokio::test]

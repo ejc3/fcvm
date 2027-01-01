@@ -17,7 +17,6 @@ profile's content-addressed release; `--build-kernels` builds the selected profi
 | `btrfs` | arm64, amd64 | 7.3.8 | `btrfs.conf`, `btrfs-x86.conf` | `patches-7.3` | yes |
 | `gpu` | arm64, amd64 | 7.3.8 | `gpu.conf`, `gpu-x86.conf` | `patches-gpu-7.3` | no: `make setup-gpu` |
 | `phone` (gpu plus KVM) | amd64 | 7.3.8 | `phone-x86.conf` | `patches-phone-7.3` | no: `make setup-phone` |
-| `mountinfo-base`, `mountinfo-fix` (an A/B pair) | amd64 | 6.16.1 | `mountinfo.conf` | `patches-mountinfo-base`, `patches-mountinfo` | no: `./target/release/fcvm setup --kernel-profile mountinfo-base --build-kernels` (and the same with `mountinfo-fix`) |
 | `nested.<arch>.host_kernel` (the host) | arm64, amd64 | 7.3.8 | `host-arm64.conf`, `host-x86.conf` | `patches-arm64-host`, `patches-x86-host` | no: `make install-host-kernel` |
 
 ## What every guest config must enable
@@ -93,11 +92,11 @@ applies.
 |---|---|---|
 | `patches-arm64/0001-fuse-add-remap_file_range-support.patch` | FICLONE (reflink) through FUSE, which fuse-pipe volumes use. Its opcode is 0xfc54, in the fuser fork too: Linux 7.5 took 54, the number it had, for `FUSE_OPEN_ATOMIC` (#3246) | nested, btrfs, both hosts |
 | `patches/0002-fuse-fix-utimensat-with-default-permissions.patch` | with the writeback cache, `utimensat(UTIME_NOW)` sends "set mtime to now", so a non-owner with write permission can touch a file | nested, btrfs, both hosts |
-| `patches-default/0002-fuse-trust-server-attributes-without-writers.patch` | below | every guest profile but mountinfo |
+| `patches-default/0002-fuse-trust-server-attributes-without-writers.patch` | below | every guest profile |
 | `patches-arm64/0006-nfs-give-restored-clients-identities-of-their-own.vm.patch` | below | nested |
 | `patches-default-7.3/0002-af_unix-read-a-seqpacket-message-queued-before-the-peer-closed.patch` | a SEQPACKET receive that finds the queue empty and the socket shut down reads a message the peer queued after the look and before closing, where it returned the end of the stream with the message still queued; podman exec lost a command's output that way (#2447; `a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end`) | every 7.3 guest profile (`.vm.patch` in the nested sets) |
 | `patches-arm64/mmfr4-override.vm.patch` | the `arm64.nv2` boot parameter sets `ID_AA64MMFR4_EL1.NV_frac` to 1 (NV2_ONLY), so L1's KVM sees the NV2 support its host emulates and can run L2 (`the_nv2_boot_parameter_claims_nv2_only`) | nested arm64 |
-| `patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` | a trapped debug-register access hands the debug registers to the guest only while it has debug enabled, so a nested stack without FEAT_FGT does not save and restore them on every world switch (`a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled`) | nested arm64 |
+| `patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` | on a CPU without FEAT_FGT, a guest hypervisor's trapped debug-register access hands it the debug registers only while it has debug enabled: its accesses trap whoever owns them, and the hand-over made every level above save and restore them on each world switch. Any other guest gets them at its first access, as upstream (#3250; `a_trapped_debug_access_hands_the_registers_over_unless_it_traps_anyway`) | nested arm64 |
 | `patches-arm64/nv-treat-s1ptw-permission-faults-specially.patch` | port of a patch posted to kvmarm: a stage-1 walk permission fault goes to the guest hypervisor when its stage-2 forbids the walk, where L2 used to refault without end (#2476; `an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbids_the_walk`) | nested arm64, arm64 host |
 | `patches-arm64/nv2-targeted-shadow-s2-unmap.patch` | port of the v7.4-rc1 series that unmaps only the shadow stage-2 ranges an invalidation covers, instead of every shadow stage-2 of the VM (#1264, #1274; `nv2_invalidation_unmaps_only_the_shadow_mappings_of_the_invalidated_range`) | nested arm64, arm64 host |
 | `patches-arm64-host/vgic-v3-keep-hcr-on-quiet-exits.patch` | below | arm64 host |
@@ -105,10 +104,8 @@ applies.
 | `patches-arm64-host/world-switch-helpers-inline.patch` | `__always_inline` on the VHE world switch helpers that GCC stopped inlining on 7.3 (#659; `the_world_switch_inlines_the_helpers_it_runs_on_every_exit`) | arm64 host |
 | `patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch` | below | arm64 host |
 | `patches-arm64-host/mm-shard-lruvec-lock-and-lists.patch` | below | both hosts |
-| `patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch` | below | x86 host, nested amd64, phone; mountinfo carries its own 6.16.1 port |
+| `patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch` | below | x86 host, nested amd64, phone |
 | `patches-gpu-7.3/0002-mm-let-MMU_NOTIFIER-be-enabled-without-an-in-tree-user.patch` | below | gpu, phone |
-| `patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch` | caches the peer-group scan of `/proc/<pid>/mountinfo` per group; the patch under test in the mountinfo A/B | mountinfo-fix |
-| `patches-mountinfo/0004-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch` | the 6.16.1 port of the x86 host's PV kick patch ("The PV kick across a page-ready completion (x86)") | mountinfo-base, mountinfo-fix |
 
 `kernel/patches-default` is also where an upstream fix the pinned release lacks goes. It holds
 no backport today: the 6.18 guests carried Linux commit 0d0eff39ceb3 from it, without which
@@ -122,15 +119,16 @@ NMI until upstream took it as 81d99abe2bd8 (6.18.59 and later).
 Linux. With the FUSE writeback cache, upstream keeps the kernel's own size and times of a cached
 regular file for the life of the inode, so a file the host changed under a read-write `--map`
 was read cut off at the old size (#1041). The patch keeps them only while the file is open for
-writing. The nested directories link it as a `.vm.patch`.
+writing. A reply asked for before the last writer closed the file leaves the inode alone, and the
+`stat()` that asked gets the inode's size, not the reply's (#3262;
+`a_stat_that_overlaps_the_last_writers_close_returns_the_written_size`). The nested directories link it as a `.vm.patch`.
 
 ### NFS client identities after a restore
 
 The nested profiles apply
 `kernel/patches-arm64/0006-nfs-give-restored-clients-identities-of-their-own.vm.patch`
-(linked from `kernel/patches-x86`). They are the shipped profiles with an NFS client; the
-mountinfo pair also builds one and carries no FUSE or NFS patch. Two clones restored from one
-snapshot hold the snapshot's NFSv4 clients, identity and server state included, and the server
+(linked from `kernel/patches-x86`). They are the profiles with an NFS client. Two clones
+restored from one snapshot hold the snapshot's NFSv4 clients, identity and server state included, and the server
 keeps one copy of that state: when one clone closed a file it held across the snapshot, the
 other's next write to it failed with EIO (#1737). Writing a salt in hex to
 `/sys/fs/nfs/net/nfs_client/renew_identities` gives each NFSv4.0 client the salt (the next
@@ -165,9 +163,7 @@ vCPUs a PV Kick") needs this patch as well: a restored vCPU's first `KVM_RUN` co
 page-ready wake-up that restoring `MSR_KVM_ASYNC_PF_EN` queued, through the same function,
 before the guest runs an instruction (#2132). The guest kernels that run KVM themselves carry
 the change too, for the VMs that run and are restored inside them: nested amd64 and phone link
-the host's patch, and the mountinfo pair applies its own port
-(`kernel/patches-mountinfo/0004-...`, linked from `kernel/patches-mountinfo-base`). The
-function is the same in 6.16.1 and 7.3.8 but for one `WRITE_ONCE`.
+the host's patch.
 
 `every_x86_kernel_that_builds_kvm_carries_the_pv_kick_patch` takes the kernels from
 `rootfs-config.toml` (every x86_64 host kernel, and every x86_64 guest kernel whose config sets

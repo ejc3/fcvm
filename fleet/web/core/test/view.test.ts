@@ -4,6 +4,7 @@ import * as fmt from "../format.ts";
 import { initialState, makeIntent, reduce, type ClientState, type FrameStats } from "../store.ts";
 import { parseServerMsg } from "../protocol.ts";
 import {
+  SIDE_TAG_H,
   BORROW_FADE_MS,
   TEXT_STYLES,
   wordArgs,
@@ -113,13 +114,13 @@ describe("the scoreboard at rest", () => {
     expect(sc.racing).toBe(false);
     // Axis: EC2's median plus the wait drawn after it, 71 s.
     expect(sc.fcvm.solid).toBeCloseTo(3000 / 71_000, 6);
-    expect(sc.ec2.solid).toBeCloseTo(50_000 / 71_000, 6);
-    expect(sc.ec2.hatch).toBeCloseTo(21_000 / 71_000, 6);
-    expect(sc.ec2.hatchFirst).toBe(false);
+    expect(sc.ec2!.solid).toBeCloseTo(50_000 / 71_000, 6);
+    expect(sc.ec2!.hatch).toBeCloseTo(21_000 / 71_000, 6);
+    expect(sc.ec2!.hatchFirst).toBe(false);
     expect(sc.fcvm.hatch).toBe(0);
     expect(sc.fcvm.lastMark).toBeCloseTo(2900 / 71_000, 6);
     expect(sc.fcvm).toMatchObject({ value: "3.0 s", valueLabel: "median of 12 restarts", line: "last restart 2.9 s", measured: "measured on 4 GPUs" });
-    expect(sc.ec2).toMatchObject({ value: "50 s", hatchLabel: "last restart: AWS had no spot GPU for 21 s, not counted" });
+    expect(sc.ec2!).toMatchObject({ value: "50 s", hatchLabel: "last restart: AWS had no spot GPU for 21 s, not counted" });
     expect(sc.countdown).toMatchObject({ label: "auto in", value: "0:41", racing: false, show: true });
   });
 
@@ -238,6 +239,9 @@ describe("Lambda tiles on the AWS half", () => {
         const y1 = img.y + img.h * Math.max(...own.map((t) => t.rect.y + t.rect.h));
         expect(c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1, `${c.half} clock at (${c.x}, ${c.y}) on ${area.w}x${area.h}: its tiles span x ${x0}..${x1}, y ${y0}..${y1}`).toBe(true);
       }
+      // Every card starts under the side tags (#3265).
+      const tagsBottom = Math.max(...v.labels.sides.map((l) => l.y)) + SIDE_TAG_H;
+      for (const c of clocks) expect(c.y - c.height / 2, `${c.half} card under the side tags on ${area.w}x${area.h}`).toBeGreaterThanOrEqual(tagsBottom);
       // No two cards overlap, nor leave the image.
       const box = (c: (typeof clocks)[number]) => ({ l: c.x - c.width / 2, r: c.x + c.width / 2, t: c.y - c.height / 2, b: c.y + c.height / 2 });
       for (const c of clocks) {
@@ -342,7 +346,7 @@ describe("the race", () => {
     expect(a.fcvm).toMatchObject({ value: "2.9 s", done: true, line: "all 4 GPUs streaming again" });
     // fcvm's bar stays 2.9 s long (its share shrinks only because the axis grows past EC2's median).
     expect(a.fcvm.solid * 50_000 * 1.0).toBeCloseTo(2900 * (50_000 / Math.max(71_000, 20_000)), 0);
-    expect(b.ec2.solid).toBeGreaterThan(a.ec2.solid);
+    expect(b.ec2!.solid).toBeGreaterThan(a.ec2!.solid);
     expect(b.fcvm.solid).toBeCloseTo(a.fcvm.solid, 9);
     expect(a.announce).toBe("fcvm: all 4 GPUs streaming again 2.9 s after the restart.");
 
@@ -359,7 +363,7 @@ describe("the race", () => {
     const st = fleet(2, 2, { relaunch_all: race(start, { ec2_waiting_since: start + 500 }) });
     for (const t of st.tiles.filter((x) => x.half === "ec2")) t.phase = "waiting_capacity";
     const v = view(stateWith(st), start + 20_500);
-    const e = v.score!.ec2;
+    const e = v.score!.ec2!;
     expect(e.hatchFirst).toBe(true);
     expect(e.value).toBe("0:00.5");
     expect(e.hatch / e.solid).toBeCloseTo(20_000 / 500, 6);
@@ -1700,7 +1704,9 @@ describe("re-tiling: each side as wide as the GPUs it has", () => {
 
   it("gives one side the full width when the other has no GPUs, and says that side is empty", () => {
     for (const [nf, ne, empty] of [[6, 0, "ec2"], [0, 6, "fcvm"]] as const) {
-      const v = view(stateWith(fleetSplit(nf, ne, 1)), EPOCH);
+      const st = fleetSplit(nf, ne, 1);
+      st.layout.ec2 = { x: 0.5, y: 0, w: 0.5, h: 1 };
+      const v = view(stateWith(st), EPOCH);
       expect(v.layout!.halfLineX).toBeNull();
       expect(v.layout!.split).toBe(nf === 0 ? 0 : 1);
       const xs = v.tiles.map((t) => t.box!);
@@ -1713,11 +1719,11 @@ describe("re-tiling: each side as wide as the GPUs it has", () => {
     const waking = fleetSplit(0, 6, 1);
     waking.fleet.power = { state: "waking", asleep_since: null, woke_at: EPOCH - 5000, last_arrival_at: null, sleep_without_arrival_at: null, hosts: [{ host: "h1", phases: [{ phase: "instance_pending", at: EPOCH - 5000 }] }], last_wake: null, wakes: [] };
     expect(view(stateWith(waking), EPOCH).labels.empty).toBeNull();
-    // And with nothing placed (asleep), the halves stay even.
+    // With nothing placed (asleep) and the EC2 comparison off, the picture is one side.
     const asleep = fleetSplit(0, 0, 1);
     asleep.fleet.power = { state: "asleep", asleep_since: EPOCH - 5000, woke_at: null, last_arrival_at: null, sleep_without_arrival_at: null, hosts: [], last_wake: null, wakes: [] };
     const av = view(stateWith(asleep), EPOCH);
-    expect(av.layout!.split).toBe(0.5);
+    expect(av.layout!.split).toBe(1);
     expect(av.labels.empty).toBeNull();
     const both = view(stateWith(fleetSplit(10, 2, 1)), EPOCH);
     expect(both.labels.empty).toBeNull();

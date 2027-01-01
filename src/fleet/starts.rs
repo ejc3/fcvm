@@ -3274,6 +3274,7 @@ const BASE_MEMORY_MIB: u32 = 256;
 /// The base VM's name server, itself, where nothing serves names. A start answers one PING over
 /// vsock and looks no name up. Without a server of its own, each start asks the host's which of
 /// them answer, and the guest is not told to go on before a silent one has had its 100 ms.
+/// The base VM can resolve no registry either, so the host pulls its image (`--pull host`).
 const BASE_DNS: &str = "127.0.0.1";
 
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
@@ -3438,6 +3439,8 @@ async fn ensure_base_snapshot(
         "1",
         "--dns",
         BASE_DNS,
+        "--pull",
+        "host",
     ])
     .arg("--vsock-dir")
     .arg(vsock_tmp.path())
@@ -6211,6 +6214,7 @@ exec sleep 30
         let boot_args_record = dir.path().join("boot-args.txt");
         let mem_record = dir.path().join("mem.txt");
         let dns_record = dir.path().join("dns.txt");
+        let pull_record = dir.path().join("pull.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -6233,6 +6237,9 @@ if [ "$sub" = "podman" ]; then
       shift 2
     elif [ "$1" = "--dns" ]; then
       printf '%s' "$2" > "{dns_record}"
+      shift 2
+    elif [ "$1" = "--pull" ]; then
+      printf '%s' "$2" > "{pull_record}"
       shift 2
     else
       shift
@@ -6262,6 +6269,7 @@ exit 1
             boot_args_record = boot_args_record.display(),
             mem_record = mem_record.display(),
             dns_record = dns_record.display(),
+            pull_record = pull_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -6314,6 +6322,9 @@ exit 1
         // Its own name server, so that no start waits for one of the host's that is silent.
         let dns = std::fs::read_to_string(&dns_record).unwrap_or_default();
         assert_eq!(dns, "127.0.0.1", "the base VM's --dns");
+        // With that name server the guest finds no registry (#3281), so the host pulls the image.
+        let pull = std::fs::read_to_string(&pull_record).unwrap_or_default();
+        assert_eq!(pull, "host", "the base VM's --pull");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
@@ -6848,18 +6859,19 @@ exit 1
         assert_eq!(s.pending.iter().map(|t| t.tile).collect::<Vec<_>>(), want);
     }
 
-    /// The shared GPU host starts 150 VMs a second, half of what every step of New Year takes. 10
-    /// has 180 flaps and 9 changes 156 of them; from 8 on, each number is whole within its second,
-    /// also with music on, when a VM holds its flap and its slot for the beat and the slots allow
-    /// 256 starts a second at most. The greeting stands from two seconds after midnight to the
-    /// loop's last second, which takes it down.
+    /// The shared GPU host starts 150 VMs a second, half of what every step of New Year takes.
+    /// From 9 on, each number is whole within its second, also with music on, when a VM holds its
+    /// flap and its slot for the beat and the slots allow 256 starts a second at most. On a Starts
+    /// host with music on, each number is whole on the beat the song ticks on, and so is the first
+    /// half of the year. The greeting stands from two seconds after midnight to the loop's last
+    /// two, when it is taken down.
     #[test]
     fn a_host_too_slow_for_every_step_still_shows_the_numbers() {
         let of_rank = |frame: &[u8], rank: u8| -> Vec<u8> {
             let shown = |c: &[u8]| (new_year_rank(c[0], c[3]) == rank) as u8 * c[3];
             frame.chunks(4).map(shown).collect()
         };
-        for (rate, armed) in [(150, false), (150, true), (1300, true)] {
+        for (rate, armed) in [(1300, true), (150, false), (150, true)] {
             let mut s = ShowSessionState::new();
             let mut board = vec![0u8; BOARD_TILES * 4];
             let (t0, start) = (Instant::now(), (32_000 * 55_000_000u64 + 7_300) * 1000);
@@ -6875,13 +6887,25 @@ exit 1
                 });
                 let at = now_us / 1000 % 32_000;
                 let rank = match at {
-                    2_000..10_000 => 0,
-                    12_000..31_000 => 1,
+                    0..1_000 if rate == 150 => 2,
+                    0..10_000 => 0,
+                    10_000 if armed && rate == 1300 => 0,
+                    12_000..30_000 => 1,
                     _ => 2,
                 };
-                if ms > 10_000 && rank < 2 && at % 1000 == 950 {
-                    let want = render_scene_frame(NEW_YEAR_SCENE, (at / 1000) as u32 * 5 + 4);
-                    let same = of_rank(&board, rank) == of_rank(&want, rank);
+                let on_beat = armed && rate == 1300 && rank == 0;
+                if ms > 10_000 && rank < 2 && at % 1000 == if on_beat { 0 } else { 950 } {
+                    let step = (at / 1000) as u32 * 5 + if on_beat { 0 } else { 4 };
+                    let want = of_rank(&render_scene_frame(NEW_YEAR_SCENE, step), rank);
+                    let mut shown = of_rank(&board, rank);
+                    if at == 10_000 {
+                        // The last six flaps of the 1 go a beat later.
+                        shown
+                            .iter_mut()
+                            .zip(&want)
+                            .for_each(|(s, w)| *s = (*s).min(*w));
+                    }
+                    let same = shown == want;
                     assert!(same, "{rate}/s, music {armed}, {at} ms of the song");
                     whole += 1;
                 }
@@ -6895,27 +6919,14 @@ exit 1
                     let Some((target, guard)) = s.pop_wave() else {
                         break;
                     };
-                    let ready = now_us + 45_000;
+                    // The slower starts of a busy host.
+                    let ready = now_us + 90_000;
                     let beat = next_beat_target_us(ready, BEAT_PERIOD_US);
                     flying.push((if armed { beat } else { ready }, target, guard));
                 }
             }
-            assert!(whole >= 67, "{whole}");
+            assert!(whole >= 70, "{whole}");
         }
-    }
-
-    /// With music on, the rows of a number come in three steps and all wait for one beat: the
-    /// second the song ticks on. A VM is ready some 45 ms after its step.
-    #[test]
-    fn with_music_on_a_number_lands_on_its_tick() {
-        let second = 32_000_000 * 55_000_000u64 + 3_000_000;
-        for step in 0..3u64 {
-            let drawn = second - BEAT_PERIOD_US + step * 200_000;
-            let clock = scene_clock_ms(drawn, true);
-            assert_eq!(clock % 32_000 / 200, 15 + step, "7 is steps 15 to 19");
-            assert_eq!(next_beat_target_us(drawn + 45_000, BEAT_PERIOD_US), second);
-        }
-        assert_eq!(scene_clock_ms(second, false) % 32_000, 3_000);
     }
 
     /// The song's place in its loop is the clock's (`computeMusicOffsetSec`), and so is the

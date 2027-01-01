@@ -99,6 +99,8 @@ export interface FrameCtx {
 }
 
 export const WORD_HEIGHT = 0.07; // world units
+/** The mock is started with no EC2 GPU. */
+const ONE_SIDE = process.env["FLEET_MOCK_EC2_GPUS"] === "0";
 export const CLOCK_HEIGHT = 0.07; // fraction of the image height: 12 glyphs fit inside half the width
 export const CLOCK_V = 0.83;
 
@@ -301,12 +303,12 @@ export function shade(
     }
   }
 
-  // The UTC time, rendered from t, centred in each half of the image, so each
-  // half shows it whole and it runs across that half's tile seams.
+  // The UTC time, rendered from t, centred in each half of the image, so each half shows it whole
+  // and it runs across that half's tile seams; once, in the middle, on a wall with no EC2 half.
   {
     const cell = CLOCK_HEIGHT / 7;
     const width = f.clock.length * 6 - 1;
-    const centre = u < 0.5 ? 0.25 : 0.75;
+    const centre = ONE_SIDE ? 0.5 : u < 0.5 ? 0.25 : 0.75;
     const tx = ((u - centre) * f.aspect) / cell + width / 2;
     const ty = (v - CLOCK_V) / cell + 3.5;
     const c = textCoverage(f.clock, tx, ty);

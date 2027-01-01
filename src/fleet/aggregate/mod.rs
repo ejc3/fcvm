@@ -141,6 +141,36 @@ impl Options {
         ((self.late.as_secs_f64() * self.fps as f64) as i64 + 2).max(2 * self.hold_slots)
     }
 
+    /// The slot to draw after `k`. `newest` is the newest slot any tile has a frame of, and every
+    /// tile has frames for `ready` slots past `k`. More than [`Self::skip_ahead`] behind, it is
+    /// one of the newest. A picture takes the encoder longer than a slot while other work has
+    /// the CPU: from half of that on, single slots are left out, more of them the further
+    /// behind, so that it does not come to dropping 15 at once. A slot that waits for a late
+    /// tile is not behind, for that tile has no frame past it. Nor is one while the encoder has
+    /// room: the slots that waited for a tile are drawn at once.
+    ///
+    /// The last slot before a re-tile's frame, `re_tile`, is always drawn: its picture is what
+    /// the old composite keeps while its tiles leave.
+    fn next_slot(
+        &self,
+        k: i64,
+        newest: Option<i64>,
+        ready: i64,
+        encoder_full: bool,
+        re_tile: Option<i64>,
+    ) -> i64 {
+        let from = self.skip_ahead() / 2 + 1;
+        let to = match newest {
+            Some(m) if m - (k + 1) > self.skip_ahead() => m - self.hold_slots,
+            _ if encoder_full && ready >= from => k + 2 + (ready - from) / self.hold_slots.max(1),
+            _ => k + 1,
+        };
+        match re_tile {
+            Some(r) if k < r - 1 => to.min(r - 1),
+            _ => to,
+        }
+    }
+
     /// Slots of frames each tile of a warming pipeline keeps until it is ready: half a second,
     /// and at least the slots a tile may be late. A tile that skips slots keeps fewer frames,
     /// not older ones. The new composite starts at the first frame every tile still holds, so
@@ -607,6 +637,8 @@ struct Live {
     until: watch::Sender<i64>,
     /// It goes on past a new generation's frame, until [`take_over`] sets `until`.
     outlive: watch::Sender<Option<Outlive>>,
+    /// The first slot a newer layout has: from there on, what it composes is not for a poster.
+    newer_from: Arc<AtomicI64>,
     /// The slot after the last one it has begun. It changes only while `until` is borrowed, so
     /// whoever sets `until` knows which slots are still to come.
     reached: Arc<AtomicI64>,
@@ -648,6 +680,13 @@ impl Live {
     /// `next` is to take over at its generation's frame: compose up to there, or with
     /// `until_ready` on until it is ready. Says whether `next` is to wait for its first slot.
     fn give_way(&self, next: &Layout, until_ready: bool) -> bool {
+        // Before `until`, which lets the compositor go on. The slots of another epoch are not
+        // this one's, so then every slot from here on is the newer layout's.
+        let newer_from = match next.epoch_unix_ms == self.layout.epoch_unix_ms {
+            true => next.from_frame,
+            false => i64::MIN,
+        };
+        self.newer_from.fetch_min(newer_from, SeqCst);
         // The slots of another epoch are not this one's.
         if !until_ready || next.epoch_unix_ms != self.layout.epoch_unix_ms {
             self.outlive.send_replace(None);
@@ -691,11 +730,13 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
     let (start_tx, start_rx) = watch::channel(Some(OWN_FIRST));
     let reached = Arc::new(AtomicI64::new(i64::MIN));
     let first = Arc::new(AtomicI64::new(i64::MIN));
+    let newer_from = Arc::new(AtomicI64::new(i64::MAX));
     let (ready_tx, ready_rx) = oneshot::channel();
     let gate = Gate {
         publish: publish_rx,
         until: until_rx,
         outlive: outlive_rx,
+        newer_from: newer_from.clone(),
         reached: reached.clone(),
         first: first.clone(),
         start: start_rx,
@@ -710,6 +751,7 @@ fn controls(layout: Layout, turn: u64) -> (Live, Gate, oneshot::Receiver<()>, on
         publish: publish_tx,
         until: until_tx,
         outlive: outlive_tx,
+        newer_from,
         reached,
         first,
         start: start_tx,
@@ -968,6 +1010,7 @@ struct Gate {
     publish: watch::Receiver<u64>,
     until: watch::Receiver<i64>,
     outlive: watch::Receiver<Option<Outlive>>,
+    newer_from: Arc<AtomicI64>,
     reached: Arc<AtomicI64>,
     first: Arc<AtomicI64>,
     start: watch::Receiver<Option<i64>>,
@@ -1377,7 +1420,7 @@ async fn composite(
             let mut canvas = kept.unwrap_or_else(|| Picture::filled(g.width, g.height, BLACK));
             let (mut exact, mut held, mut black) = (0, 0, 0);
             // An old composite that goes on keeps rectangles and pictures of its own layout.
-            let mut stale = outlive.is_some_and(|o| k >= o.from);
+            let mut stale = k >= gate.newer_from.load(SeqCst);
             let mut first: Option<Instant> = None;
             let mut last: Option<Instant> = None;
             let mut last_decoded: Option<Instant> = None;
@@ -1464,6 +1507,7 @@ async fn composite(
             // the compositor can still draw: past `skip_ahead` it skips to those, once it has
             // drawn the slots of the catch-up, which are kept too.
             let asked = Instant::now();
+            let encoder_full = enc_tx.capacity() == 0;
             let room = loop {
                 tokio::select! {
                     room = enc_tx.reserve() => break room,
@@ -1503,12 +1547,24 @@ async fn composite(
                 .iter()
                 .filter_map(|f| f.keys().next_back().copied())
                 .max();
-            next = Some(match newest {
-                Some(m) if m - (k + 1) > opts.skip_ahead() && k >= catch_up_until => {
-                    m - opts.hold_slots
-                }
-                _ => k + 1,
-            });
+            // The slots that wait for this compositor alone: every tile has their frames.
+            let ready = (0..n)
+                .filter(|&i| tiles.live[i] && (tiles.came[i] || !told))
+                .map(|i| tiles.frames[i].keys().next_back().map_or(0, |m| m - k))
+                .min()
+                .unwrap_or(0);
+            let to = match k >= catch_up_until {
+                true => opts.next_slot(k, newest, ready, encoder_full, outlive.map(|o| o.from)),
+                false => k + 1,
+            };
+            if to - (k + 1) > opts.skip_ahead() - opts.hold_slots {
+                tracing::warn!(
+                    slot = k,
+                    slots = to - k - 1,
+                    "the composite fell too far behind its tiles: dropped slots"
+                );
+            }
+            next = Some(to);
         }
         let done = next.is_none_or(|k| k >= *gate.until.borrow());
         if finish && done && out.pending.is_empty() {
@@ -2306,6 +2362,114 @@ mod tests {
         }
     }
 
+    /// An encoder slower than the frame rate for 3 s, as when other work takes the CPU: the
+    /// broadcast gives up single slots to keep up. It does not run on until it is `skip_ahead`
+    /// behind and then drop 15 slots at once, which a viewer sees as a stop of 533 ms.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_encoder_costs_the_broadcast_single_slots_not_half_a_second() {
+        const SLOW: std::ops::Range<i64> = 60..150;
+        for opts in broadcast_options() {
+            for encode_ms in [40, 50, 66, 100] {
+                let now = paused_clock();
+                let (events, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+                let shared = Shared::new();
+                let mut out = shared.out.subscribe();
+                let enc = encoder(4, move |k| {
+                    Duration::from_millis(if SLOW.contains(&k) { encode_ms } else { 5 })
+                });
+                let layout = halves(1, 0, [true; 2]);
+                let (live, _ready) =
+                    compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+                let (mut last, mut longest) = (SLOW.start / 2, 0);
+                while last < 199 {
+                    let m = next_out(&mut out).await;
+                    let Out::Frame { bytes, .. } = &*m else {
+                        continue;
+                    };
+                    let (k, at) = drawn(bytes);
+                    if k <= SLOW.start / 2 {
+                        continue;
+                    }
+                    assert_eq!(at, [Some(k); 2], "slot {k}, {encode_ms} ms a picture");
+                    longest = longest.max(k - last);
+                    last = k;
+                }
+                assert!(
+                    longest <= 4,
+                    "{longest} slots between two frames, {encode_ms} ms a picture"
+                );
+                live.token.cancel();
+                live.exited.await.unwrap();
+            }
+        }
+    }
+
+    /// Whatever a composite leaves out, it draws the last slot before a re-tile's frame, and with
+    /// room in the encoder it leaves out none until it is `skip_ahead` behind.
+    #[test]
+    fn no_slot_is_left_out_before_a_re_tile_or_while_the_encoder_has_room() {
+        for opts in [Options::default(), broadcast_options()[1].clone()] {
+            for behind in 0..40 {
+                let next =
+                    |full, re_tile| opts.next_slot(100, Some(100 + behind), behind, full, re_tile);
+                if behind <= opts.skip_ahead() + 1 {
+                    assert_eq!(next(false, None), 101, "{behind} slots behind");
+                }
+                for re_tile in 102..140 {
+                    for full in [false, true] {
+                        let to = next(full, Some(re_tile));
+                        assert!(to < re_tile, "{behind} slots behind: {to}, past {re_tile}");
+                    }
+                }
+                // Past the re-tile's frame it holds nothing back.
+                assert_eq!(next(true, Some(101)), next(true, None));
+            }
+        }
+    }
+
+    /// A tile that stops delivering holds the others' slots up; once it disconnects they are all
+    /// drawn, for the encoder has room. In a band's composite and in the broadcast's.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_tile_that_disconnects_costs_no_slot() {
+        const SILENT_FROM: i64 = 60;
+        for opts in [parsed(&[]), broadcast_options()[1].clone()] {
+            let now = paused_clock();
+            let shared = Shared::new();
+            let mut out = shared.out.subscribe();
+            let tiles = [Some((40.0, i64::MAX)), Some((40.0, SILENT_FROM))];
+            let (mut all, _) = tile_events(now, tiles);
+            let (tx, events) = mpsc::channel(256);
+            let down = tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = all.recv().await {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            // As long after as the composite has waited for it, a slot short.
+            let ms = opts.late.as_secs_f64() * 1000.0 - 20.0;
+            tokio::spawn(async move {
+                until_slot(now, SILENT_FROM, ms).await;
+                let _ = down.send(TileEvent::Down { tile: 1 }).await;
+            });
+            let enc = encoder(8, |_| Duration::ZERO);
+            let layout = halves(1, 0, [true; 2]);
+            let (live, _ready) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+            let mut last = None;
+            while last < Some(SILENT_FROM + 60) {
+                let m = next_out(&mut out).await;
+                let Out::Frame { bytes, .. } = &*m else {
+                    continue;
+                };
+                let (k, _) = drawn(bytes);
+                assert!(last.is_none_or(|l| k == l + 1), "slot {k} after {last:?}");
+                last = Some(k);
+            }
+            live.token.cancel();
+        }
+    }
+
     /// An encoder that stops while a composite that took over draws the slots kept from its
     /// warming, which are not skipped: the pictures kept meanwhile stay bounded, those slots are
     /// all drawn, and then the composite skips once, to the newest frames.
@@ -2801,6 +2965,42 @@ mod tests {
             let (k, at) = drawn(bytes);
             assert_eq!(at, [Some(k), Some(k.min(LEFT - 1))], "slot {k}");
             // From the new generation's frame it is another layout's composite: no poster.
+            assert_eq!(bytes[5] & frame::FLAG_HOLED != 0, k >= FROM, "slot {k}");
+            last = k;
+        }
+        old.token.cancel();
+    }
+
+    /// A region's old composite stops at a newer layout's frame, and goes on past it only when
+    /// that layout's pipeline has stopped. The page has moved to the newer layout there, so
+    /// what the old composite sends from that frame on is not for a poster.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_re_tile_marks_a_regions_old_composite_for_the_poster() {
+        const FROM: i64 = 105;
+        let opts = Options {
+            old_until_ready: false,
+            ..broadcast_options()[1].clone()
+        };
+        let now = paused_clock();
+        let shared = Shared::new();
+        let mut out = shared.out.subscribe();
+        let (events, _) = tile_events(now, [Some((40.0, i64::MAX)); 2]);
+        let enc = encoder(4, |_| Duration::ZERO);
+        let layout = halves(1, 0, [true; 2]);
+        let (old, _) = compose(&shared, &opts, layout, shared.turn(), enc, events, now);
+        assert!(!old.give_way(&halves(2, FROM, [true; 2]), false));
+        // The newer layout's pipeline has stopped.
+        old.go_on();
+        let mut last = 0;
+        while last < FROM + 30 {
+            let m = next_out(&mut out).await;
+            let Out::Frame { bytes, .. } = &*m else {
+                continue;
+            };
+            let (k, at) = drawn(bytes);
+            if at.contains(&None) {
+                continue;
+            }
             assert_eq!(bytes[5] & frame::FLAG_HOLED != 0, k >= FROM, "slot {k}");
             last = k;
         }
@@ -3700,6 +3900,7 @@ mod tests {
             publish,
             until,
             outlive: watch::channel(None).1,
+            newer_from: Arc::new(AtomicI64::new(i64::MAX)),
             reached: Arc::default(),
             first: Arc::default(),
             start: watch::channel(Some(OWN_FIRST)).1,
@@ -3887,6 +4088,7 @@ mod tests {
             publish,
             until,
             outlive: watch::channel(None).1,
+            newer_from: Arc::new(AtomicI64::new(i64::MAX)),
             reached: Arc::default(),
             first: Arc::default(),
             start: watch::channel(Some(OWN_FIRST)).1,

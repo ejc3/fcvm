@@ -416,6 +416,8 @@ export interface Aggregate {
 export interface Layout {
   generation: number;
   from_frame: number;
+  /** The AWS half's rectangle; absent when the coordinator gives that half none. */
+  ec2?: Rect;
 }
 
 /** Renderer frames per second: frame k is drawn at t = k / FRAME_RATE. */
@@ -1920,7 +1922,8 @@ type StateParts = { [K in keyof FleetState]-?: (o: Obj) => NonNullable<FleetStat
 const STATE_PARTS: StateParts = {
   layout: (o) => {
     const lay = isObj(o["layout"]) ? o["layout"] : null;
-    return lay ? { generation: num(lay, "generation", "layout"), from_frame: num(lay, "from_frame", "layout") } : { generation: 0, from_frame: 0 };
+    if (!lay) return { generation: 0, from_frame: 0 };
+    return { generation: num(lay, "generation", "layout"), from_frame: num(lay, "from_frame", "layout"), ...(isObj(lay["ec2"]) ? { ec2: parseRect(obj(lay, "ec2", "layout"), "layout.ec2") } : {}) };
   },
   tiles: (o) => {
     const tiles = arr(o, "tiles", "state").map(parseTile);

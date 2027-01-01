@@ -171,6 +171,19 @@ class ProbeTests(unittest.TestCase):
                      and isinstance(n.exc.args[0], ast.JoinedStr) and "refused the relaunch" in ast.unparse(n.exc.args[0])]
         self.assertEqual(templates, ["f'staging refused the relaunch: {why}'"])
 
+    def test_a_fleet_with_no_ec2_places_relaunches_only_an_fcvm_tile(self):
+        fcvm = {**self.tile(), "half": "fcvm"}
+        none = {"layout": {"ec2": None}, "fleet": {"ec2_n": 0, "lambda_n": 0}, "tiles": [fcvm]}
+        self.assertEqual(smoke.relaunch_halves(none), ("fcvm",))
+        # Any sign of an AWS half keeps its relaunch, so places that are not running still fail.
+        dark = {"id": "ec2:1", "half": "ec2", "phase": "launching"}
+        for listed in ({**none, "tiles": [fcvm, dark]},
+                       {**none, "layout": {"ec2": {"x": 0.5, "y": 0, "w": 0.5, "h": 1}}},
+                       {**none, "fleet": {"ec2_n": 7, "lambda_n": 0}}):
+            with self.subTest(listed=listed):
+                self.assertEqual(smoke.relaunch_halves(listed), ("fcvm", "ec2"))
+                self.assertIsNone(smoke.ready(listed, "ec2"))
+
     def test_waits_for_the_same_slot_at_a_later_generation(self):
         old = self.tile()
         other = {**old, "slot": "slot-2", "generation": 2}

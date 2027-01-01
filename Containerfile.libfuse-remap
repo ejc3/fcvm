@@ -5,8 +5,7 @@
 #
 # Run with patched kernel:
 #   sudo fcvm podman run --name libfuse-test --network bridged --privileged \
-#     --kernel /mnt/fcvm-btrfs/kernels/vmlinux-6.12.10-*.bin \
-#     --map /mnt/fcvm-btrfs/test-libfuse:/data \
+#     --kernel-profile nested \
 #     localhost/libfuse-remap-test
 
 FROM alpine:latest AS builder
@@ -17,6 +16,12 @@ WORKDIR /build
 RUN git clone --depth 1 -b remap-file-range https://github.com/ejc3/libfuse.git
 
 WORKDIR /build/libfuse
+
+# The opcode the nested kernel sends (kernel/patches), and an operation table long enough for it
+RUN sed -i 's/FUSE_REMAP_FILE_RANGE\t= 54,/FUSE_REMAP_FILE_RANGE\t= 0xfc54,/' include/fuse_kernel.h && \
+    sed -i 's/define FUSE_MAXOP (CUSE_INIT + 1)/define FUSE_MAXOP (FUSE_REMAP_FILE_RANGE + 1)/' lib/fuse_lowlevel.c && \
+    grep -q 'FUSE_REMAP_FILE_RANGE.= 0xfc54,' include/fuse_kernel.h && \
+    grep -q 'FUSE_MAXOP (FUSE_REMAP_FILE_RANGE + 1)' lib/fuse_lowlevel.c
 
 # Build libfuse static library
 RUN meson setup build --default-library=static -Dexamples=false -Dtests=false -Duseroot=false && \
@@ -33,29 +38,29 @@ RUN gcc -static -O2 -o /build/ficlone_test /build/ficlone_test.c
 
 # Final image
 FROM alpine:latest
-RUN apk add --no-cache fuse3 btrfs-progs e2fsprogs-extra
+RUN apk add --no-cache fuse3 xfsprogs e2fsprogs-extra
 
 COPY --from=builder /build/passthrough_ll /usr/local/bin/
 COPY --from=builder /build/ficlone_test /usr/local/bin/
 
-# Create test script - tests both FICLONE and FICLONERANGE
+# Create test script - tests both FICLONE and FICLONERANGE, on xfs: the nested kernel has no btrfs
 RUN printf '#!/bin/sh\n\
 set -e\n\
 echo "=== libfuse remap_file_range test ==="\n\
 echo ""\n\
-echo "Creating btrfs loopback filesystem..."\n\
-dd if=/dev/zero of=/tmp/btrfs.img bs=1M count=150 2>/dev/null\n\
-mkfs.btrfs -q /tmp/btrfs.img\n\
-mkdir -p /btrfs /fuse-mnt\n\
-mount -o loop /tmp/btrfs.img /btrfs\n\
-echo "Created btrfs filesystem"\n\
+echo "Creating xfs loopback filesystem..."\n\
+truncate -s 400M /tmp/xfs.img\n\
+mkfs.xfs -q -m reflink=1 /tmp/xfs.img\n\
+mkdir -p /xfs /fuse-mnt\n\
+mount -t xfs -o loop /tmp/xfs.img /xfs\n\
+echo "Created xfs filesystem"\n\
 \n\
 # Create test file (must be block-aligned for FICLONERANGE)\n\
-dd if=/dev/urandom of=/btrfs/source.bin bs=4096 count=256 2>/dev/null\n\
-echo "Created 1MB test file on btrfs (256 x 4KB blocks)"\n\
+dd if=/dev/urandom of=/xfs/source.bin bs=4096 count=256 2>/dev/null\n\
+echo "Created 1MB test file on xfs (256 x 4KB blocks)"\n\
 \n\
-echo "Starting passthrough_ll on btrfs..."\n\
-/usr/local/bin/passthrough_ll -d -o source=/btrfs /fuse-mnt 2>&1 &\n\
+echo "Starting passthrough_ll on xfs..."\n\
+/usr/local/bin/passthrough_ll -d -o source=/xfs /fuse-mnt 2>&1 &\n\
 FUSE_PID=$!\n\
 sleep 2\n\
 if ! mountpoint -q /fuse-mnt; then echo "ERROR: FUSE mount failed"; kill $FUSE_PID 2>/dev/null; exit 1; fi\n\
@@ -80,15 +85,15 @@ wait $FUSE_PID 2>/dev/null || true\n\
 \n\
 echo ""\n\
 echo "=== Results ==="\n\
-ls -la /btrfs/\n\
+ls -la /xfs/\n\
 echo ""\n\
 echo "Verifying shared extents with filefrag:"\n\
 for f in source.bin dest1.bin dest2.bin dest3.bin; do\n\
   echo "--- $f ---"\n\
-  filefrag -v /btrfs/$f 2>/dev/null | grep -E "^\\s+[0-9]+:|flags:" || true\n\
+  filefrag -v /xfs/$f 2>/dev/null | grep -E "^\\s+[0-9]+:|flags:" || true\n\
 done\n\
 \n\
-umount /btrfs\n\
+umount /xfs\n\
 \n\
 # All tests must pass\n\
 if [ $RESULT1 -ne 0 ] || [ $RESULT2 -ne 0 ] || [ $RESULT3 -ne 0 ]; then\n\

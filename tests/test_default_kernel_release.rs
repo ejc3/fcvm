@@ -747,7 +747,7 @@ jobs:
 /// job had the same gap: `kernel_profiles.nested.amd64` names a repo and no
 /// x86_64 nested kernel was ever published.
 ///
-/// A profile no job builds (the mountinfo experiment) is a local build. Nothing
+/// A profile no job builds is a local build. Nothing
 /// publishes it for any architecture, so it needs no leg and no exemption here.
 #[test]
 fn every_published_kernel_profile_is_built_for_each_architecture_it_names() {
@@ -2620,7 +2620,7 @@ fn every_x86_guest_kernel_pins_a_release_with_the_async_pf_nmi_fix() {
     let mut wrong = Vec::new();
     let mut checked = 0;
     for (profile_name, arch, profile) in source_built_tables(&config) {
-        if arch != "amd64" || profile_name.starts_with("mountinfo-") {
+        if arch != "amd64" {
             continue;
         }
         checked += 1;

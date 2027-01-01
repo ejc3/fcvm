@@ -16,7 +16,9 @@ Conventions:
   width, `y` and `h` of its height, origin top left. The fcvm side is on the left and the
   EC2 side on the right, each as wide as its share of the configured tiles (`layout`).
   `image_aspect` is the whole image's width / height (default 16/9, the renderer's; with
-  as many tiles configured on each side, each side is 8:9).
+  as many tiles configured on each side, each side is 8:9). With `--ec2-tiles 0` there is no
+  EC2 side: `layout.ec2` is null, no tile is `ec2` or `lambda`, and the page draws the fcvm
+  side alone, at the full width, with nothing of the comparison.
 - Camera `pos` is the camera position and `look` the world point it looks at, as
   `[x, altitude, z]` in kilometres (the renderer's world units); `fov_deg` is the vertical
   field of view. `time_of_day` is a fraction of the day in [0, 1) (0.25 sunrise, 0.5 noon,
@@ -1041,7 +1043,14 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   wait, to 600 s at most, until one serves or the tile leaves the assignment. So does a
   running tile whose instance is found shutting down, stopped or terminated (a spot
   reclaim), whose renderer's `/health` carries an `error`, or whose renderer leaves
-  `/health` unanswered three checks in a row (checked every 15 s). A renderer that
+  `/health` unanswered three checks in a row (checked every 15 s). A running tile whose
+  `/health` carries `"spot_interruption": true` (EC2's interruption notice, normally two minutes
+  ahead, which `fcvm-fleet-spot-notice.service` reads on the instance) gets its replacement
+  first: the tile stays `running` on its instance until the new one serves and has its scene,
+  is then reported `running` on that one at the same generation, and the old instance is
+  terminated 15 s later. While EC2 has no capacity the replacement is asked for again every
+  10 s; an instance that stops first is reported failed, and a replacement already launched is
+  the one waited for. A renderer that
   restarts on its instance (`fcvm-fleet-renderer.service` restarts it) answers with a new
   `boot_id`: the coordinator reads each tile's `/health` once a second (and once before the
   first scene post on an instance) and posts the scene and the budget again when the
@@ -4768,7 +4777,7 @@ it is sent in, and at once to a new stream.
 | `explorer` | Win+E |
 | `task_manager` | Ctrl+Shift+Esc |
 | `about` | Win+R, the same wait, `winver`, Enter |
-| `terminal` | Win+R, the same wait, `powershell -noe gin osname,osv*,cspro*,csto*`, Enter (`Get-ComputerInfo` for OsName, OsVersion, CsProcessors and CsTotalPhysicalMemory) |
+| `terminal` | Win+R, the same wait, `powershell -noe gin osname,osv*,cspro*,csto*\|fl`, Enter (`Get-ComputerInfo` for OsName, OsVersion, CsProcessors and CsTotalPhysicalMemory, as a list; `*` is the number pad's, which needs no Shift) |
 | `close_all` | rounds of Esc, Alt+Space, C, N and Alt+Tab (40, 150, 300, 250 and 200 ms apart), looking for the desktop reference (or the settled desktop) before every key and stopping there, at most 12 rounds; on Windows' sign-out screen a round is Esc alone, which cancels it; never Alt+F4, which signs the user out when the focus is on the desktop; the reply carries `presses` |
 
 Text is typed as US-layout scancodes. Every key pressed is released within its step. An action
