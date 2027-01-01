@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { after, before, describe, test } = require('node:test');
+const { version } = require('playwright/package.json');
 const fcvm = require('../index');
 
 const GUARD = { timeout: 180000 };
@@ -45,6 +46,31 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     });
   });
 }
+
+describe('the Chromium in the VM', GUARD, () => {
+  const program = async (options) => {
+    const browser = await fcvm.chromium.launch(options);
+    try {
+      const cdp = await browser.newBrowserCDPSession();
+      return (await cdp.send('SystemInfo.getInfo')).commandLine.split(' ')[0];
+    } finally {
+      await browser.close();
+    }
+  };
+
+  test("is fcvm's build on arm64, and Playwright's elsewhere", async () => {
+    assert.match(await program(), process.arch === 'arm64' ? /^\/opt\/fcvm\/chromium\// : /^\/ms-playwright\//);
+  });
+
+  test('is that of an image that was named', async () => {
+    process.env.FCVM_PLAYWRIGHT_IMAGE = `mcr.microsoft.com/playwright:v${version}-noble`;
+    try {
+      assert.match(await program(), /^\/ms-playwright\//);
+    } finally {
+      delete process.env.FCVM_PLAYWRIGHT_IMAGE;
+    }
+  });
+});
 
 describe('isolation', GUARD, () => {
   test('a port of this host that was not named is refused', async () => {

@@ -22,7 +22,9 @@ The async API is in `fcvm_playwright.async_api`. With Playwright Test:
 
 `launch()` restores a snapshot of a VM in which the browser already runs and has drawn a page. `close()`
 ends the VM. The VM also ends when your process does, even if it is killed. Chromium, Firefox and WebKit work.
-They are the builds in Playwright's own container image. With Playwright Test, each worker has one browser, in
+They are the builds in Playwright's own container image, except Chromium on arm64. There, when your Playwright is
+for Chromium 161.0.8219.4 (1.66.1 is), the VM runs [fcvm's build](../../bench/chromium-min) of the same version. It starts a
+page sooner and takes less memory in a VM. With Playwright Test, each worker has one browser, in
 one VM.
 
 ## Set up
@@ -78,7 +80,8 @@ neither is a cloud host's credentials service (169.254.169.254).
 | `memory` | Memory of the VM in MiB | 2048 |
 
 `FCVM_PLAYWRIGHT_IMAGE` names another container image. It needs Node with npm, and the browsers of your
-version of Playwright.
+version of Playwright. The VM then runs that image's Chromium. To keep Playwright's own on arm64, name Playwright's image:
+`mcr.microsoft.com/playwright:v1.66.1-noble`.
 
 ## With pytest-playwright
 
@@ -105,8 +108,8 @@ def playwright(playwright):
 ## What it costs
 
 The same script with `playwright` and with `fcvm-playwright`, alternating, on an otherwise idle 96-core
-Graviton4 machine. Medians of 20 rounds with headless Chromium, a page from a server on the machine, and the
-snapshot already made:
+Graviton4 machine. Medians of 20 rounds with Playwright's own headless Chromium on both sides, a page from a server on the machine,
+and the snapshot already made:
 
 | | On the host | In a VM |
 |---|---|---|
