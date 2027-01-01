@@ -30,7 +30,7 @@ describe("the New Year scene", () => {
     const flaps = changes(NEW_YEAR_SCENE);
     expect(mean(changes(CHRISTMAS))).toBeCloseTo(68.5, 1);
     expect(mean(changes(FIREWORKS))).toBeCloseTo(72.2, 1);
-    expect(mean(flaps)).toBeCloseTo(61.4, 1);
+    expect(mean(flaps)).toBeCloseTo(61.8, 1);
     expect([Math.min(...flaps), Math.max(...flaps), flaps.indexOf(Math.max(...flaps))]).toEqual([7, 183, 49]);
   });
 
@@ -43,6 +43,6 @@ describe("the New Year scene", () => {
   // The same numbers are in fleet/starts/src/scenes.rs, over the same frames.
   it("is the host's New Year, and Fireworks the host's Fireworks, at every step of their loops", () => {
     expect(digest(FIREWORKS, Array(18).keys())).toBe(3_095_683_116);
-    expect(digest(NEW_YEAR_SCENE, [...Array(161).keys(), 0xffffffff])).toBe(2_641_090_674);
+    expect(digest(NEW_YEAR_SCENE, [...Array(161).keys(), 0xffffffff])).toBe(1_532_218_037);
   });
 });

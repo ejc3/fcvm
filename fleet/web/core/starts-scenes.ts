@@ -617,7 +617,8 @@ function drawMarks(buf: Uint8Array, marks: Uint8Array): void {
  * changed flap is a microVM, and with music on those of a beat share the host's 128 slots. A
  * number replaces the last one in one step, so that it lands on one beat. The 1 of 10 comes a
  * beat ahead, at the loop's end, and its 0 stands where the 9 will. The year comes in two halves.
- * It goes a digit at a step, before that 1, and the greeting two letters at a step.
+ * It goes a digit at a step, before that 1, and the greeting two letters at a step. The year leaves
+ * early enough that a host whose starts take 200 ms still has the 10 whole.
  */
 function renderNewYear(buf: Uint8Array, step: number): void {
   const s = (step >>> 0) % (MIDNIGHT + PARTY_STEPS);
@@ -645,7 +646,7 @@ function renderNewYear(buf: Uint8Array, step: number): void {
   }
   const marks = new Uint8Array(BOARD_TILES);
   const { year, greeting } = NEW_YEAR;
-  markDigits(marks, year, 2, 5, 8, (digit) => digit >> 1 <= party && party < PARTY_STEPS - 2 - year.length + digit);
+  markDigits(marks, year, 2, 5, 8, (digit) => digit >> 1 <= party && party < PARTY_STEPS - 5 - year.length + digit);
   const number = 10 - Math.floor(s / COUNT_STEPS);
   if (number === 10 || party >= PARTY_STEPS - 2) markDigits(marks, "10", 3, 4, 5, (digit) => digit === 0 || number === 10);
   else if (number > 0) markDigits(marks, String(number), 3, 15, 5, () => true);

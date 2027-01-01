@@ -6962,12 +6962,16 @@ exit 1
             frame.chunks(4).map(shown).collect()
         };
         // The host's ticks are not on the beat: they run any time after it.
-        for (rate, armed, late) in [
-            (1300, true, 0),
-            (1300, true, 30),
-            (150, false, 0),
-            (150, true, 0),
+        // A start is ready `took` µs after its tick.
+        for (rate, armed, late, took) in [
+            (1300, true, 0, 90_000),
+            (1300, true, 30, 90_000),
+            (1300, true, 0, 200_000),
+            (150, false, 0, 90_000),
+            (150, true, 0, 90_000),
         ] {
+            // With starts that slow only the loop's 10 is looked at.
+            let slow = took == 200_000;
             let mut s = ShowSessionState::new();
             let mut board = vec![0u8; BOARD_TILES * 4];
             let start = (32_000 * 55_000_000u64 + 7_300 + late) * 1000;
@@ -6990,7 +6994,11 @@ exit 1
                     _ => 2,
                 };
                 let on_beat = armed && rate == 1300 && rank == 0;
-                if ms > 10_000 && rank < 2 && at % 1000 == if on_beat { 0 } else { 950 } {
+                if ms > 10_000
+                    && rank < 2
+                    && (!slow || at == 0)
+                    && at % 1000 == if on_beat { 0 } else { 950 }
+                {
                     let step = (at / 1000) as u32 * 5 + if on_beat { 0 } else { 4 };
                     let want = of_rank(&render_scene_frame(NEW_YEAR_SCENE, step), rank);
                     let mut shown = of_rank(&board, rank);
@@ -7004,7 +7012,7 @@ exit 1
                     let same = shown == want;
                     assert!(
                         same,
-                        "{rate}/s, music {armed}, {late} ms, {at} ms of the song"
+                        "{rate}/s, music {armed}, {late} ms, {took} µs, {at} ms of the song"
                     );
                     whole += 1;
                 }
@@ -7022,12 +7030,12 @@ exit 1
                     let sent = [target.r, target.g, target.b, target.glyph];
                     assert_ne!(board[o..o + 4], sent, "no start for what a flap shows");
                     // The slower starts of a busy host.
-                    let ready = now_us + 90_000;
+                    let ready = now_us + took;
                     let beat = next_beat_target_us(ready, BEAT_PERIOD_US);
                     flying.push((if armed { beat } else { ready }, target, guard));
                 }
             }
-            assert!(whole >= 70, "{whole}");
+            assert!(whole >= if slow { 2 } else { 70 }, "{whole}");
         }
     }
 

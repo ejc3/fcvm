@@ -381,7 +381,8 @@ fn draw_marks(buf: &mut [u8], marks: &[u8]) {
 /// (`MAX_DEFAULT_SLOTS`, 128). A number replaces the last one in one step, so that it lands on one
 /// beat. The 1 of 10 comes a beat ahead, at the loop's end, and its 0 stands where the 9 will. The
 /// year comes in two halves. It goes a digit at a step, before that 1, and the greeting two
-/// letters at a step.
+/// letters at a step. The year leaves early enough that a host whose starts take 200 ms still has
+/// the 10 whole.
 fn render_new_year(buf: &mut [u8], step: u32) {
     let s = step % (MIDNIGHT + PARTY_STEPS);
     let (cols, rows) = (u32::from(BOARD_COLS), u32::from(BOARD_ROWS));
@@ -423,7 +424,7 @@ fn render_new_year(buf: &mut [u8], step: u32) {
     let NewYear { year, greeting } = NEW_YEAR;
     let party = s.checked_sub(MIDNIGHT);
     if let Some(party) = party {
-        let leave = PARTY_STEPS - 2 - year.len() as u32;
+        let leave = PARTY_STEPS - 5 - year.len() as u32;
         mark_digits(&mut marks, year, 2, (5, 8), |digit| {
             digit / 2 <= party && party < leave + digit
         });
@@ -789,7 +790,7 @@ mod tests {
     fn fireworks_and_new_year_are_the_pages() {
         assert_eq!(digest(3, 0..BURST_STEPS), 3_095_683_116);
         let steps = (0..=MIDNIGHT + PARTY_STEPS).chain([u32::MAX]);
-        assert_eq!(digest(NEW_YEAR_SCENE, steps), 2_641_090_674);
+        assert_eq!(digest(NEW_YEAR_SCENE, steps), 1_532_218_037);
     }
 
     const FULL_BOARD_DIGEST: u32 = 2_479_421_670;
