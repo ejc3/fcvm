@@ -252,8 +252,11 @@ build)
   step setup-default
   as_user "cd $SRC && make setup-default"
   step bench-image
-  # The module's snapshot is made from this image (`fcvm podman prepare` of localhost/chromium-bench-req).
+  # The module's snapshot is made from RENDERS_IMAGE: bench/chromium's request image with bench/chromium-min's Chromium,
+  # the pinned release, in place of Debian's.
   as_user "cd $SRC && make bench-chromium-request-build"
+  CHROMIUM=/mnt/fcvm-btrfs/renders/chromium-min
+  as_user "mkdir -p $CHROMIUM && curl -fsSL --retry 3 -o $CHROMIUM.tar.zst $RENDERS_CHROMIUM_URL && echo '$RENDERS_CHROMIUM_SHA256  $CHROMIUM.tar.zst' | sha256sum -c - && tar --zstd -xf $CHROMIUM.tar.zst -C $CHROMIUM && cd $SRC && bash bench/chromium-min/pages-image.sh $CHROMIUM $RENDERS_IMAGE"
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
   # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
   bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
@@ -279,7 +282,7 @@ build)
   # default) and a stop with nothing left. Its module makes the
   # snapshot the image carries, as a host's first module would. The validation runs every case.
   install -d -o "$U" -g "$U" /mnt/fcvm-btrfs/renders
-  as_user "cd $SRC && make test-fleet-renders-agent OUT=/mnt/fcvm-btrfs/renders/build-check CASES=running FCVM=/usr/local/bin/fcvm TAG=$RENDERS_SNAPSHOT_TAG KITESURF=$RENDERS_KITESURF DIST=$RENDERS_DIST MAX_FCVM=$RENDERS_CHECK_MAX_FCVM MAX_ENGINES=$RENDERS_CHECK_MAX_ENGINES"
+  as_user "cd $SRC && make test-fleet-renders-agent OUT=/mnt/fcvm-btrfs/renders/build-check CASES=running FCVM=/usr/local/bin/fcvm TAG=$RENDERS_SNAPSHOT_TAG IMAGE=$RENDERS_IMAGE KITESURF=$RENDERS_KITESURF DIST=$RENDERS_DIST MAX_FCVM=$RENDERS_CHECK_MAX_FCVM MAX_ENGINES=$RENDERS_CHECK_MAX_ENGINES"
   jq -e '[.rows[].case] == ["hello","renders","overlay","frames","frames-serving","stop"] and .failed == []' /mnt/fcvm-btrfs/renders/build-check.agent-check.json
   python3 "$HERE/host-check.py" host
   ;;

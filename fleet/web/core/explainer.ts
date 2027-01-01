@@ -137,7 +137,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     title: "One VM per page",
     body: [
       "This compares two ways to render the same web pages, on one host with no GPU.",
-      "Left: each render restores a new fcvm VM from a snapshot of running, unmodified Chromium, renders one page and discards the VM. Right: Cloudflare's Kitesurf engine, a release build on workerd (the open-source Workers runtime), kept warm.",
+      "Left: each render restores a new fcvm VM from a snapshot of our running Chromium build, renders one page and discards the VM. Right: Cloudflare's Kitesurf engine, a release build on workerd (the open-source Workers runtime), kept warm.",
       "Each side gets the same number of pinned CPUs and adds renders in flight until its CPUs are full or render time spikes. The pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from the host.",
     ],
     listTitle: TRY,

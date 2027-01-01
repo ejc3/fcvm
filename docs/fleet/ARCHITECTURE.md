@@ -2679,7 +2679,7 @@ Measured above, and each a later PR of this stack, to be measured on the ring:
 ## Pages mode
 
 "One VM per page" (`?mode=pages`): a renders host renders a fixed set of replayed web pages on
-two sides at once, a new microVM running unmodified Chromium for every render and Kitesurf
+two sides at once, a new microVM running [our Chromium build](../../bench/chromium-min) for every render and Kitesurf
 engines on workerd, each side on its own equal set of pinned CPUs. The protocol, the
 coordinator's state and the `/live` view are in `fleet/PROTOCOL.md`, "Pages mode". The
 coordinator launches and terminates the host as a host group of its own ("Hosts and
@@ -2947,8 +2947,8 @@ marker in the campaign's directory, or in the directory of a run the summary cit
 file: the generator and its check stop there, holding the directories' shared locks as
 `campaign_summary.py` does. The page reads it for its one recorded table ("The page" below).
 
-The campaign in the tree, `renders-20261226`, ran Kitesurf's commit of 2026-12-18 (`8ff319c88`) and fcvm's
-clones on the TUN stack in pooled namespaces. It has these regimes:
+The campaign in the tree, `renders-20261231`, ran Kitesurf's commit of 2026-12-30 (`e743efc4c`) and fcvm's
+clones, running `bench/chromium-min`'s Chromium build, on the TUN stack in pooled namespaces. It has these regimes:
 
 | label | what ran |
 |---|---|
@@ -2956,13 +2956,13 @@ clones on the TUN stack in pooled namespaces. It has these regimes:
 | `held`, `held-2` | both sides held at the limits the first search ended on, five scored minutes, taken after the first search and again after the last regime that runs both sides |
 | `alone-fcvm`, `alone-kitesurf` | one side at its limit while the other half is idle |
 | `one-fcvm`, `one-kitesurf` | one render at a time |
+| `alone-stock`, `one-stock`, `search-alone-fcvm`, `search-alone-stock` | the fcvm side with the bench image's Debian Chromium in place of our build, alone at its limit and one at a time, and the search that found each build's limit alone |
 | `bundle-default-*`, `bundle-opt-*` | Kitesurf alone on its production bundle built in Bazel's default mode and with `-c opt`, at one render in flight and at its limit, each twice |
 
 Beside them: `teardown-check.json` (the stage kills, taken in the same session; the file names
 no kernel or commit), `transforms.json` (the mean
 pixel difference of Kitesurf's screenshots with each transform against its plain ones: which
-transforms it draws at that commit; taken on 2026-12-27 on a machine of its own, since it times
-nothing and reads nothing of fcvm or the host kernel),
+transforms it draws at that commit; taken on the campaign's machine after its last regime),
 `kitesurf-bundles.txt` (the two bundles' digests) and `quiet-before.txt` (for each regime, the
 host's idle share over the 60 s before it started, with the load average, the leftover
 processes and the free huge pages: a regime started only after a minute that was 99% idle or

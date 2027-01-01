@@ -584,7 +584,7 @@ describe("Setup and the recorded table", () => {
     const v = pagesView(input({ state: stateWith(fleetWith(r)), frames: framesInit(), link: linkInit() }));
     expect(v.halves[0]!.setup.map((x) => x.text)).toEqual(["4 vCPU", "2 MiB pages", `one snapshot for all ${PAGES.length} pages`, "kernel example-kernel", "fcvm abc123", "16 renders in flight", "40 pinned CPUs a side", "example-instance"]);
     expect(v.halves[1]!.setup.map((x) => x.text)).toEqual(["commit f00dfeed0011", "release build", "38 engines", "engines recycled at 4 GiB", "38 renders in flight", "40 pinned CPUs a side", "example-instance"]);
-    expect(v.halves[0]!.header).toBe("Unmodified Chromium in a new 4-vCPU microVM per render.");
+    expect(v.halves[0]!.header).toBe("Our Chromium build in a new 4-vCPU microVM per render.");
     expect(v.halves[1]!.header).toBe("Release build on workerd, kept warm.");
   });
 
@@ -626,7 +626,7 @@ describe("every string the view holds is one of the mode's", () => {
    * Data shown as it came (ids, addresses, transform names), and the fleet's shared cards (the
    * sleep card and the Turnstile check, every mode's, with words of their own in core/view.ts).
    */
-  const DATA_KEYS = new Set(["key", "side", "page", "url", "img", "href", "kind", "name", "sleep", "verify"]);
+  const DATA_KEYS = new Set(["key", "side", "page", "url", "img", "href", "buildHref", "kind", "name", "sleep", "verify"]);
   function strings(v: unknown, key: string, out: string[]): void {
     if (DATA_KEYS.has(key)) return;
     if (typeof v === "string") out.push(v);
@@ -718,7 +718,7 @@ describe("review fixes: the view", () => {
     expect(w.label).toBe("What is this?");
     expect(w.lines).toEqual([
       `The ${PAGES.length} pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.`,
-      "Left: each render restores a Firecracker microVM from a snapshot of running, unmodified Chromium. The restore is inside every time shown.",
+      "Left: each render restores a Firecracker microVM from a snapshot of our running Chromium build. The restore is inside every time shown.",
       "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.",
       "Each side has the same 40 pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for 5 minutes, then tries one more.",
       "Text or a transform you add is put into the pages before they are rendered. Tilt is applied on the left only: Kitesurf doesn't render it.",

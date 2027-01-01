@@ -106,3 +106,5 @@ results/corpusextra-*/corpus-dns.log
 !results/renders-*/kitesurf-bundles.txt
 # The host's idle share over the minute before each regime of the campaign.
 !results/renders-*/quiet-before.txt
+# The archive of the Chromium build the campaign's clones ran (fleet/ami/renders/renders.conf pins it).
+!results/renders-*/chromium-min.sha256

@@ -324,6 +324,8 @@ test("the recorded table: RENDERS_REFERENCE's held regime, and the one line unde
   expect(rows).toEqual(referenceRows()!.map((r) => [r.label, ...r.values]));
   await expect(ref.locator(".pg-hosted")).toHaveText("Cloudflare's hosted Browser Run on the live sites: see the benchmark report.");
   await expect(ref.locator(".pg-hosted a")).toHaveText("benchmark report");
+  await expect(ref.locator(".pg-build")).toHaveText("fcvm runs our Chromium build.");
+  await expect(ref.locator(".pg-build a")).toHaveAttribute("href", "https://github.com/ejc3/fcvm/tree/main/bench/chromium-min");
 });
 
 test("every word on the page is one of the mode's", async ({ page }) => {
