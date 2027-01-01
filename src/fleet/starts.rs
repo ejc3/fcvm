@@ -3655,7 +3655,10 @@ async fn prepare_base_snapshot<'a>(
     run_id: &str,
 ) -> Result<Option<String>> {
     let mut seen = HashSet::new();
-    let stores: Vec<&Path> = stores.filter(|dir| seen.insert(*dir)).collect();
+    // By the directory, not its name, as `start_store_pools` does.
+    let stores: Vec<&Path> = stores
+        .filter(|dir| seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
+        .collect();
     let tag = match (image, snapshot) {
         (Some(image), snapshot) => {
             let tag = snapshot.unwrap_or_else(|| "starts-base".to_string());
@@ -6254,8 +6257,11 @@ exec sleep 30
                 runs.display()
             ),
         );
-        // The remember store is one of the stores: once is enough.
-        let dirs = stores.iter().chain([&stores[1]]).map(PathBuf::as_path);
+        // The remember store is one of the stores, named another way: once is enough. It is
+        // absolute where the same one in `--stores` can be relative.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&stores[1], &alias).unwrap();
+        let dirs = stores.iter().chain([&alias]).map(PathBuf::as_path);
         let prepared = prepare_base_snapshot(&fake, Some("given".into()), None, dirs, "run1");
         let tag = tokio::time::timeout(HANG_GUARD, prepared)
             .await
