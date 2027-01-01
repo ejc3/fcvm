@@ -6941,11 +6941,17 @@ exit 1
             let shown = |c: &[u8]| (new_year_rank(c[0], c[3]) == rank) as u8 * c[3];
             frame.chunks(4).map(shown).collect()
         };
-        for (rate, armed) in [(1300, true), (150, false), (150, true)] {
+        // The host's ticks are not on the beat: they run any time after it.
+        for (rate, armed, late) in [
+            (1300, true, 0),
+            (1300, true, 30),
+            (150, false, 0),
+            (150, true, 0),
+        ] {
             let mut s = ShowSessionState::new();
             let mut board = vec![0u8; BOARD_TILES * 4];
-            let (t0, start) = (Instant::now(), (32_000 * 55_000_000u64 + 7_300) * 1000);
-            let (mut accum, mut flying, mut whole) = (0, Vec::new(), 0);
+            let start = (32_000 * 55_000_000u64 + 7_300 + late) * 1000;
+            let (t0, mut accum, mut flying, mut whole) = (Instant::now(), 0, Vec::new(), 0);
             for ms in (0..100_000u64).step_by(50) {
                 let now_us = start + ms * 1000;
                 flying.retain(|(lands, t, _): &(u64, TileTarget, InFlight)| {
@@ -6955,7 +6961,7 @@ exit 1
                     }
                     *lands > now_us
                 });
-                let at = now_us / 1000 % 32_000;
+                let at = (now_us / 1000 - late) % 32_000;
                 let rank = match at {
                     0..1_000 if rate == 150 => 2,
                     0..10_000 => 0,
@@ -6964,7 +6970,10 @@ exit 1
                     _ => 2,
                 };
                 let on_beat = armed && rate == 1300 && rank == 0;
-                if ms > 10_000 && rank < 2 && at % 1000 == if on_beat { 0 } else { 950 } {
+                // Off the beat only the countdown is looked at.
+                let checked = late == 0 || at < 10_000;
+                if ms > 10_000 && rank < 2 && checked && at % 1000 == if on_beat { 0 } else { 950 }
+                {
                     let step = (at / 1000) as u32 * 5 + if on_beat { 0 } else { 4 };
                     let want = of_rank(&render_scene_frame(NEW_YEAR_SCENE, step), rank);
                     let mut shown = of_rank(&board, rank);
@@ -6976,7 +6985,10 @@ exit 1
                             .for_each(|(s, w)| *s = (*s).min(*w));
                     }
                     let same = shown == want;
-                    assert!(same, "{rate}/s, music {armed}, {at} ms of the song");
+                    assert!(
+                        same,
+                        "{rate}/s, music {armed}, {late} ms, {at} ms of the song"
+                    );
                     whole += 1;
                 }
                 let count = tick_dispatch_count(rate, &mut accum) as usize;
@@ -6995,7 +7007,7 @@ exit 1
                     flying.push((if armed { beat } else { ready }, target, guard));
                 }
             }
-            assert!(whole >= 70, "{whole}");
+            assert!(whole >= if late == 0 { 70 } else { 25 }, "{whole}");
         }
     }
 
