@@ -4,6 +4,7 @@ import hashlib
 import concurrent.futures
 import contextlib
 import copy
+import errno
 import importlib.util
 import io
 import json
@@ -3654,9 +3655,17 @@ class StoreScriptTests(unittest.TestCase):
                            f"{shlex.quote(str(self.archive / part))}.tar.zst", shell=True, check=True)
 
     def start(self):
-        return subprocess.Popen(["bash", str(self.script)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env={"PATH": f"{self.fakes}:{os.environ['PATH']}", "STORE_READY_FILE": str(self.ready),
-                                     "STORE_PARTIAL_FILE": str(self.partial)})
+        p = subprocess.Popen(["bash", str(self.script)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env={"PATH": f"{self.fakes}:{os.environ['PATH']}", "STORE_READY_FILE": str(self.ready),
+                                  "STORE_PARTIAL_FILE": str(self.partial)})
+
+        def end():  # a test that failed leaves no run behind
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdout.close()
+        self.addCleanup(end)
+        return p
 
     def run_store(self):
         p = self.start()
@@ -3711,10 +3720,21 @@ class StoreScriptTests(unittest.TestCase):
         part.unlink()
         os.mkfifo(part)
         first = self.start()
-        with open(part, "wb") as fifo:  # opens once the restore reads the part
+        deadline = time.monotonic() + 120
+        while True:  # a writer's open is refused (ENXIO) until the restore reads the part
+            try:
+                fd = os.open(part, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                self.assertEqual(e.errno, errno.ENXIO)
+            self.assertIsNone(first.poll(), "the restore ended before it read the part")
+            self.assertLess(time.monotonic(), deadline, "the restore never read the part")
+            time.sleep(0.01)
+        os.set_blocking(fd, True)
+        with open(fd, "wb") as fifo:
             second = self.start()
             # The second run has opened the lock file and waits on it: the kernel lists the waiter.
-            lock, deadline = Path(f"{self.partial}.lock"), time.monotonic() + 120
+            lock = Path(f"{self.partial}.lock")
 
             def waiting():
                 return lock.exists() and any("->" in line and f":{lock.stat().st_ino} " in line
