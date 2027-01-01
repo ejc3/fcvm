@@ -1627,6 +1627,8 @@ struct ShowSessionState {
     paint_in_flight: HashSet<u16>,
     /// Full board: the flaps in flight.
     flying: Arc<Vec<AtomicBool>>,
+    /// What each flap was last sent to show.
+    sent: Vec<[u8; 4]>,
 }
 
 impl ShowSessionState {
@@ -1642,6 +1644,7 @@ impl ShowSessionState {
             paint_desired: HashMap::new(),
             paint_in_flight: HashSet::new(),
             flying: Arc::new((0..BOARD_TILES).map(|_| AtomicBool::new(false)).collect()),
+            sent: vec![[0; 4]; BOARD_TILES],
         }
     }
 
@@ -1747,6 +1750,7 @@ impl ShowSessionState {
             _ => return None,
         };
         let tile = usize::from(target.tile);
+        self.sent[tile] = [target.r, target.g, target.b, target.glyph];
         self.flying[tile].store(true, Ordering::Relaxed);
         Some((target, InFlight(Arc::clone(&self.flying), tile)))
     }
@@ -1861,15 +1865,25 @@ impl ShowSessionState {
                 // What a slow host still had to flip is in this too. The number goes first, then
                 // the greeting; the sparkles start lower at each step, so that none of the board
                 // goes without. A flap in flight, up to a beat with music on, waits for a step
-                // after it has landed.
+                // after it has landed. A number's does not: a count lands whole on its beat, and
+                // it is queued up to half a tick before the beat that lands the flaps before it,
+                // so such a flap stays queued and goes as soon as it has landed.
                 self.pending.clear();
-                changed.retain(|d| !self.is_flying(d.tile));
+                let rank = |d: &fleet_starts::scenes::TileDelta| {
+                    let tile = usize::from(d.tile);
+                    new_year_rank(d.r, d.glyph)
+                        .min(new_year_rank(cur_board[tile * 4], cur_board[tile * 4 + 3]))
+                };
+                changed.retain(|d| {
+                    let sent = || self.sent[usize::from(d.tile)] == [d.r, d.g, d.b, d.glyph];
+                    !self.is_flying(d.tile) || rank(d) == 0 && !sent()
+                });
                 let first = self.show_step as usize * 280 % BOARD_TILES;
                 changed.sort_by_key(|d| {
-                    let tile = usize::from(d.tile);
-                    let rank = new_year_rank(d.r, d.glyph)
-                        .min(new_year_rank(cur_board[tile * 4], cur_board[tile * 4 + 3]));
-                    (rank, (tile + BOARD_TILES - first) % BOARD_TILES)
+                    (
+                        rank(d),
+                        (usize::from(d.tile) + BOARD_TILES - first) % BOARD_TILES,
+                    )
                 });
             }
             for d in changed {
@@ -6948,12 +6962,16 @@ exit 1
             frame.chunks(4).map(shown).collect()
         };
         // The host's ticks are not on the beat: they run any time after it.
-        for (rate, armed, late) in [
-            (1300, true, 0),
-            (1300, true, 30),
-            (150, false, 0),
-            (150, true, 0),
+        // A start is ready `took` µs after its tick.
+        for (rate, armed, late, took) in [
+            (1300, true, 0, 90_000),
+            (1300, true, 30, 90_000),
+            (1300, true, 0, 200_000),
+            (150, false, 0, 90_000),
+            (150, true, 0, 90_000),
         ] {
+            // With starts that slow only the loop's 10 is looked at.
+            let slow = took == 200_000;
             let mut s = ShowSessionState::new();
             let mut board = vec![0u8; BOARD_TILES * 4];
             let start = (32_000 * 55_000_000u64 + 7_300 + late) * 1000;
@@ -6976,9 +6994,10 @@ exit 1
                     _ => 2,
                 };
                 let on_beat = armed && rate == 1300 && rank == 0;
-                // Off the beat only the countdown is looked at.
-                let checked = late == 0 || at < 10_000;
-                if ms > 10_000 && rank < 2 && checked && at % 1000 == if on_beat { 0 } else { 950 }
+                if ms > 10_000
+                    && rank < 2
+                    && (!slow || at == 0)
+                    && at % 1000 == if on_beat { 0 } else { 950 }
                 {
                     let step = (at / 1000) as u32 * 5 + if on_beat { 0 } else { 4 };
                     let want = of_rank(&render_scene_frame(NEW_YEAR_SCENE, step), rank);
@@ -6993,7 +7012,7 @@ exit 1
                     let same = shown == want;
                     assert!(
                         same,
-                        "{rate}/s, music {armed}, {late} ms, {at} ms of the song"
+                        "{rate}/s, music {armed}, {late} ms, {took} µs, {at} ms of the song"
                     );
                     whole += 1;
                 }
@@ -7007,13 +7026,16 @@ exit 1
                     let Some((target, guard)) = s.pop_wave() else {
                         break;
                     };
+                    let o = usize::from(target.tile) * 4;
+                    let sent = [target.r, target.g, target.b, target.glyph];
+                    assert_ne!(board[o..o + 4], sent, "no start for what a flap shows");
                     // The slower starts of a busy host.
-                    let ready = now_us + 90_000;
+                    let ready = now_us + took;
                     let beat = next_beat_target_us(ready, BEAT_PERIOD_US);
                     flying.push((if armed { beat } else { ready }, target, guard));
                 }
             }
-            assert!(whole >= if late == 0 { 70 } else { 25 }, "{whole}");
+            assert!(whole >= if slow { 2 } else { 70 }, "{whole}");
         }
     }
 

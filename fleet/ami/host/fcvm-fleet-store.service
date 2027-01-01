@@ -1,5 +1,7 @@
 # The store needs the instance-store NVMe, the network (the parts come from S3 with the
-# instance role) and name resolution, and nothing else of the boot. Without default
+# instance role) and name resolution, and nothing else of the boot. It starts with networkd and
+# waits for S3's name itself (store.sh, s3_resolves): systemd-networkd-wait-online also waits for
+# the uplink's IPv6 duplicate address detection, which the fetch does not use. Without default
 # dependencies it is not ordered after sysinit.target and basic.target, which wait for
 # cloud-init's network stage (2.1 s of a cold g4dn.metal boot, 2026-10-25), and
 # multi-user.target does not wait for it, so cloud-final and the units after it run while
@@ -8,8 +10,8 @@
 Description=fcvm fleet: fcvm store on the local NVMe, restored from S3 or the AMI's copy
 DefaultDependencies=no
 Requires=cve-2026-98432-mitigation.service
-Wants=systemd-networkd-wait-online.service
-After=cve-2026-98432-mitigation.service local-fs.target systemd-networkd-wait-online.service nss-lookup.target
+Wants=systemd-networkd.service
+After=cve-2026-98432-mitigation.service local-fs.target systemd-networkd.service nss-lookup.target
 Before=shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/var/lib/fcvm-fleet/store/parts

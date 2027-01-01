@@ -531,8 +531,6 @@ const NEW_YEAR = { year: "2027", greeting: "HAPPY NEW YEAR" } as const;
 const COUNT_STEPS = 5;
 /** The step at which the countdown is over. */
 const MIDNIGHT = 10 * COUNT_STEPS;
-/** The steps at the loop's end in which the flaps of the 10 stay sky. */
-const TEN_WAITS = 5;
 /** The steps of the year and its fireworks after midnight. */
 const PARTY_STEPS = 110;
 
@@ -619,10 +617,8 @@ function drawMarks(buf: Uint8Array, marks: Uint8Array): void {
  * changed flap is a microVM, and with music on those of a beat share the host's 128 slots. A
  * number replaces the last one in one step, so that it lands on one beat. The 1 of 10 comes a
  * beat ahead, at the loop's end, and its 0 stands where the 9 will. The year comes in two halves.
- * It goes a digit at a step, before that 1, and the greeting two letters at a step.
- * No star twinkles where the 10 will stand in the last second: such a flap would still be in the
- * air, waiting for its beat, when the number needs it. The year has left by then for the same
- * reason.
+ * It goes a digit at a step, before that 1, and the greeting two letters at a step. The year leaves
+ * early enough that a host whose starts take 200 ms still has the 10 whole.
  */
 function renderNewYear(buf: Uint8Array, step: number): void {
   const s = (step >>> 0) % (MIDNIGHT + PARTY_STEPS);
@@ -647,13 +643,6 @@ function renderNewYear(buf: Uint8Array, step: number): void {
     const age = since % BURST_STEPS;
     // One that would still be burning when the countdown starts again is not fired.
     if (since >= 0 && fired - age + 15 <= PARTY_STEPS + 4) drawBurst(buf, b, age);
-  }
-  if (s >= MIDNIGHT + PARTY_STEPS - TEN_WAITS) {
-    const ten = new Uint8Array(BOARD_TILES);
-    markDigits(ten, "10", 3, 4, 5, () => true);
-    ten.forEach((mark, tile) => {
-      if (mark > 0) setCell(buf, tile % BOARD_COLS, Math.floor(tile / BOARD_COLS), ...NIGHT, 32);
-    });
   }
   const marks = new Uint8Array(BOARD_TILES);
   const { year, greeting } = NEW_YEAR;
