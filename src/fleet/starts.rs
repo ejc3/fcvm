@@ -3645,6 +3645,40 @@ async fn record_base_write_set(
     }
 }
 
+/// The tag the board restores. With `--image` each store gets a base made from it; without, the
+/// stores already hold `--snapshot`.
+async fn prepare_base_snapshot<'a>(
+    fcvm_bin: &Path,
+    snapshot: Option<String>,
+    image: Option<&str>,
+    stores: impl Iterator<Item = &'a Path>,
+    run_id: &str,
+) -> Result<Option<String>> {
+    let mut seen = HashSet::new();
+    // By the directory, not its name, as `start_store_pools` does.
+    let stores: Vec<&Path> = stores
+        .filter(|dir| seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
+        .collect();
+    let tag = match (image, snapshot) {
+        (Some(image), snapshot) => {
+            let tag = snapshot.unwrap_or_else(|| "starts-base".to_string());
+            for store_dir in &stores {
+                let key = &DEFAULT_GUEST_KEY;
+                ensure_base_snapshot(fcvm_bin, store_dir, image, &tag, run_id, key).await?;
+            }
+            tag
+        }
+        (None, Some(tag)) => tag,
+        (None, None) => return Ok(None),
+    };
+    // Before any start: a start that holds a generation's recording runs without a set.
+    futures_util::future::join_all(stores.iter().map(|store_dir| {
+        record_base_write_set(fcvm_bin, store_dir, &tag, run_id, &DEFAULT_GUEST_KEY)
+    }))
+    .await;
+    Ok(Some(tag))
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
         bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
@@ -3713,41 +3747,19 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 
     let snapshot = if args.sim_unix_sock.is_some() {
         args.snapshot
-    } else if let Some(image) = &args.image {
-        let tag = args.snapshot.unwrap_or_else(|| "starts-base".to_string());
-        let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if seen.insert(store_dir.clone()) {
-                ensure_base_snapshot(
-                    &fcvm_bin,
-                    store_dir,
-                    image,
-                    &tag,
-                    &run_id,
-                    &DEFAULT_GUEST_KEY,
-                )
-                .await?;
-            }
-        }
-        if seen.insert(remember_store.clone()) {
-            ensure_base_snapshot(
-                &fcvm_bin,
-                &remember_store,
-                image,
-                &tag,
-                &run_id,
-                &DEFAULT_GUEST_KEY,
-            )
-            .await?;
-        }
-        // Before any start: a start that holds a generation's recording runs without a set.
-        futures_util::future::join_all(seen.iter().map(|store_dir| {
-            record_base_write_set(&fcvm_bin, store_dir, &tag, &run_id, &DEFAULT_GUEST_KEY)
-        }))
-        .await;
-        Some(tag)
     } else {
-        args.snapshot
+        let dirs = stores
+            .iter()
+            .map(|(dir, _)| dir.as_path())
+            .chain([remember_store.as_path()]);
+        prepare_base_snapshot(
+            &fcvm_bin,
+            args.snapshot,
+            args.image.as_deref(),
+            dirs,
+            &run_id,
+        )
+        .await?
     };
 
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
@@ -6194,12 +6206,76 @@ exec sleep 30
         assert_eq!(runs.lines().count(), 1, "recorded once: {runs}");
         assert!(runs.starts_with(&format!("{} snapshot run", store.display())));
         assert!(runs.contains("--record-write-set") && runs.contains("--publish none"));
-        // Every store's, before the board takes a start.
+        // Before the board takes a start.
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         assert!(
-            body.find("record_base_write_set(").unwrap() < body.find("start_store_pools(").unwrap()
+            body.find("prepare_base_snapshot(").unwrap() < body.find("start_store_pools(").unwrap()
         );
+    }
+
+    /// `--snapshot` without `--image` names a snapshot the stores already hold. Its write set is
+    /// the probe's until a clone records one, so every store's is recorded too.
+    #[tokio::test]
+    async fn the_write_set_of_a_given_snapshot_is_recorded_in_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [dir.path().join("a"), dir.path().join("b")];
+        for store in &stores {
+            let base = store.join("snapshots/given");
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("memory.bin"), "m").unwrap();
+            let config = serde_json::json!({
+                "name": "given",
+                "generation_id": uuid::Uuid::new_v4(),
+                "network_boundary_version":
+                    crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version":
+                    crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "vm_id": "vm-1",
+                "memory_path": base.join("memory.bin"),
+                "vmstate_path": "/v",
+                "disk_path": "/d",
+                "created_at": "2024-01-15T10:30:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "localhost/fcvm-starts:test",
+                    "vcpu": 1,
+                    "memory_mib": BASE_MEMORY_MIB,
+                    "network_mode": "rootless",
+                    "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                }
+            });
+            std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+        }
+        let runs = dir.path().join("runs");
+        let fake = fake_fcvm(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$FCVM_DATA_DIR $*\" >> '{}'\n",
+                runs.display()
+            ),
+        );
+        // The remember store is one of the stores, named another way: once is enough. It is
+        // absolute where the same one in `--stores` can be relative.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&stores[1], &alias).unwrap();
+        let dirs = stores.iter().chain([&alias]).map(PathBuf::as_path);
+        let prepared = prepare_base_snapshot(&fake, Some("given".into()), None, dirs, "run1");
+        let tag = tokio::time::timeout(HANG_GUARD, prepared)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tag.as_deref(), Some("given"));
+        let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+        let mut lines: Vec<&str> = runs.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines.len(), 2, "one recording restore a store: {runs}");
+        for (line, store) in lines.iter().zip(&stores) {
+            assert!(line.starts_with(&format!("{} snapshot run", store.display())));
+            assert!(line.contains("--snapshot given") && line.contains("--record-write-set"));
+        }
     }
 
     #[tokio::test]
@@ -6871,11 +6947,17 @@ exit 1
             let shown = |c: &[u8]| (new_year_rank(c[0], c[3]) == rank) as u8 * c[3];
             frame.chunks(4).map(shown).collect()
         };
-        for (rate, armed) in [(1300, true), (150, false), (150, true)] {
+        // The host's ticks are not on the beat: they run any time after it.
+        for (rate, armed, late) in [
+            (1300, true, 0),
+            (1300, true, 30),
+            (150, false, 0),
+            (150, true, 0),
+        ] {
             let mut s = ShowSessionState::new();
             let mut board = vec![0u8; BOARD_TILES * 4];
-            let (t0, start) = (Instant::now(), (32_000 * 55_000_000u64 + 7_300) * 1000);
-            let (mut accum, mut flying, mut whole) = (0, Vec::new(), 0);
+            let start = (32_000 * 55_000_000u64 + 7_300 + late) * 1000;
+            let (t0, mut accum, mut flying, mut whole) = (Instant::now(), 0, Vec::new(), 0);
             for ms in (0..100_000u64).step_by(50) {
                 let now_us = start + ms * 1000;
                 flying.retain(|(lands, t, _): &(u64, TileTarget, InFlight)| {
@@ -6885,7 +6967,7 @@ exit 1
                     }
                     *lands > now_us
                 });
-                let at = now_us / 1000 % 32_000;
+                let at = (now_us / 1000 - late) % 32_000;
                 let rank = match at {
                     0..1_000 if rate == 150 => 2,
                     0..10_000 => 0,
@@ -6894,7 +6976,10 @@ exit 1
                     _ => 2,
                 };
                 let on_beat = armed && rate == 1300 && rank == 0;
-                if ms > 10_000 && rank < 2 && at % 1000 == if on_beat { 0 } else { 950 } {
+                // Off the beat only the countdown is looked at.
+                let checked = late == 0 || at < 10_000;
+                if ms > 10_000 && rank < 2 && checked && at % 1000 == if on_beat { 0 } else { 950 }
+                {
                     let step = (at / 1000) as u32 * 5 + if on_beat { 0 } else { 4 };
                     let want = of_rank(&render_scene_frame(NEW_YEAR_SCENE, step), rank);
                     let mut shown = of_rank(&board, rank);
@@ -6906,7 +6991,10 @@ exit 1
                             .for_each(|(s, w)| *s = (*s).min(*w));
                     }
                     let same = shown == want;
-                    assert!(same, "{rate}/s, music {armed}, {at} ms of the song");
+                    assert!(
+                        same,
+                        "{rate}/s, music {armed}, {late} ms, {at} ms of the song"
+                    );
                     whole += 1;
                 }
                 let count = tick_dispatch_count(rate, &mut accum) as usize;
@@ -6925,7 +7013,7 @@ exit 1
                     flying.push((if armed { beat } else { ready }, target, guard));
                 }
             }
-            assert!(whole >= 70, "{whole}");
+            assert!(whole >= if late == 0 { 70 } else { 25 }, "{whole}");
         }
     }
 

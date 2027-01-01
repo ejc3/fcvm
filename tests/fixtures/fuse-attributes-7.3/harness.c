@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Runs what the 7.3 FUSE client does with the attributes in a reply,
- * fuse_change_attributes() (fs/fuse/inode.c), and with the last close of a
- * writer, fuse_prepare_release() (fs/fuse/file.c), each the release's own text,
- * with or without
+ * fuse_change_attributes() (fs/fuse/inode.c), with the last close of a writer,
+ * fuse_prepare_release() (fs/fuse/file.c), and with a chmod, utimes or truncate,
+ * fuse_do_setattr() (fs/fuse/dir.c), each the release's own text, with or without
  * kernel/patches-default/0002-fuse-trust-server-attributes-without-writers.patch
  * applied. The excerpts are included below, after stubs for what they need and
  * do not define.
@@ -13,7 +13,10 @@
  * fs/fuse/dir.c). So each row checks two sizes: the inode's, and the one that
  * is left in the reply, which the caller of stat() gets.
  *
- *   matrix   every row; exits 1 naming each row with a wrong size.
+ * A chmod's reply carries the file's attributes too, so the setattr rows check what
+ * the inode takes from it and whether the cached pages are dropped.
+ *
+ *   matrix   every row; exits 1 naming each row with a wrong result.
  */
 #include <errno.h>
 #include <stdbool.h>
@@ -67,11 +70,12 @@ struct fuse_conn {
 	u64 attr_version;
 	int polled_files;
 	bool writeback_cache, explicit_inval_data, auto_inval_data;
+	bool default_permissions, atomic_o_trunc, handle_killpriv_v2;
 };
 struct fuse_inode {
 	struct inode inode;
 	spinlock_t lock;
-	u64 attr_version;
+	u64 attr_version, attr_timeout;
 	unsigned long state;
 	struct list_head write_files;
 	u64 writers_gone_version;
@@ -130,7 +134,8 @@ static void fuse_change_attributes_common(struct inode *inode, struct fuse_attr 
 					  struct fuse_statx *sx, u64 attr_valid,
 					  u32 cache_mask, u64 evict_ctr)
 {
-	(void)sx; (void)attr_valid; (void)evict_ctr;
+	(void)sx; (void)evict_ctr;
+	get_fuse_inode(inode)->attr_timeout = attr_valid;
 	get_fuse_inode(inode)->attr_version = atomic64_inc_return(&conn.attr_version);
 	if (!(cache_mask & STATX_MTIME))
 		inode->i_mtime = (struct timespec){ attr->mtime, attr->mtimensec };
@@ -138,11 +143,77 @@ static void fuse_change_attributes_common(struct inode *inode, struct fuse_attr 
 		inode->i_ctime = (struct timespec){ attr->ctime, attr->ctimensec };
 }
 
+/* What fuse_do_setattr() needs beyond that. No row is an open with O_TRUNC. */
+#define ATTR_MODE 0x1
+#define ATTR_UID 0x2
+#define ATTR_GID 0x4
+#define ATTR_SIZE 0x8
+#define ATTR_MTIME 0x20
+#define ATTR_CTIME 0x40
+#define ATTR_MTIME_SET 0x100
+#define ATTR_FORCE 0x200
+#define ATTR_OPEN 0x8000
+#define ATTR_TIMES_SET 0x10000
+#define FATTR_FH 0x40
+#define FATTR_LOCKOWNER 0x200
+#define FATTR_KILL_SUIDGID 0x800
+struct mnt_idmap;
+struct dentry { struct inode *inode; };
+struct file { struct fuse_file *private_data; };
+struct iattr { unsigned int ia_valid; loff_t ia_size; struct timespec ia_mtime, ia_ctime; };
+struct fuse_args { int unused; };
+struct fuse_setattr_in { u64 fh, lock_owner; u32 valid; };
+struct fuse_attr_out { u64 attr_valid; u32 attr_valid_nsec; struct fuse_attr attr; };
+
+static struct fuse_mount mount = { .fc = &conn };
+static struct fuse_inode *setattr_inode;
+/* The server's answer to the next SETATTR, and whether something newer reaches the inode first. */
+static struct fuse_attr_out setattr_reply, *setattr_out;
+static bool overtaken;
+static bool dax;
+
+static int fuse_simple_request(struct fuse_mount *fm, struct fuse_args *fuse_args)
+{
+	(void)fm; (void)fuse_args;
+	*setattr_out = setattr_reply;
+	if (overtaken)
+		setattr_inode->attr_version = ++conn.attr_version;
+	return 0;
+}
+#define get_fuse_mount(inode) ((void)(inode), &mount)
+#define FUSE_ARGS(args) struct fuse_args args = { 0 }
+#define fuse_setattr_fill(fc, args, inode, in, out) ((void)(in), setattr_out = (out))
+#define iattr_to_fattr(idmap, fc, attr, in, trust) ((void)(in))
+#define ATTR_TIMEOUT(o) ((o)->attr_valid)
+#define d_inode(d) ((d)->inode)
+#define WARN_ON(x) ({ bool warn = (x); warn; })
+#define setattr_prepare(idmap, dentry, attr) ((void)(idmap), 0)
+#define FUSE_IS_DAX(inode) ((void)(inode), dax)
+#define filemap_invalidate_lock(m) ((void)(m))
+#define filemap_invalidate_unlock(m) ((void)(m))
+#define fuse_dax_break_layouts(inode, start, end) 0
+#define write_inode_now(inode, sync) 0
+#define fuse_set_nowrite(inode) ((void)(inode))
+#define fuse_release_nowrite(inode) ((void)(inode))
+#define __fuse_release_nowrite(inode) ((void)(inode))
+#define set_bit(bit, word) (*(word) |= 1UL << (bit))
+#define clear_bit(bit, word) (*(word) &= ~(1UL << (bit)))
+#define fuse_lock_owner_id(fc, files) 0
+#define capable(cap) true
+#define fuse_get_attr_version(fc) ((fc)->attr_version)
+#define fuse_invalidate_attr(inode) ((void)(inode))
+#define fuse_invalid_attr(attr) false
+#define inode_wrong_type(inode, mode) false
+#define fuse_make_bad(inode) ((void)(inode))
+#define inode_set_mtime_to_ts(inode, ts) ((inode)->i_mtime = (ts))
+#define inode_set_ctime_to_ts(inode, ts) ((inode)->i_ctime = (ts))
+#define truncate_pagecache_range(inode, start, end) ((inode)->i_mapping->truncated++)
+
 #include "fs/fuse/inode.c"
 #include "fs/fuse/file.c"
+#include "fs/fuse/dir.c"
 
 static struct fuse_inode fi;
-static struct fuse_mount mount = { .fc = &conn };
 static union fuse_file_args args;
 static struct fuse_file writer = { .fm = &mount, .args = &args };
 static int failures;
@@ -188,6 +259,35 @@ static void reply(const char *row, u64 asked_at, u64 size, u64 mtime, ll inode_s
 	}
 }
 
+/*
+ * A request that changes @valid, answered with the server's @size and @mtime. The inode must end
+ * with @inode_size and @inode_mtime, its pages dropped or kept, and its attributes due a refresh at
+ * the next stat() or not.
+ */
+static void setattr(const char *row, unsigned int valid, u64 size, u64 mtime, ll inode_size,
+		    ll inode_mtime, bool dropped, bool refresh)
+{
+	struct dentry dentry = { &fi.inode };
+	struct iattr attr = { .ia_valid = valid, .ia_size = size, .ia_mtime = { mtime, 0 },
+			      .ia_ctime = { mtime, 0 } };
+	int pages = fi.inode.i_data.invalidated;
+
+	setattr_inode = &fi;
+	setattr_reply = (struct fuse_attr_out){ .attr_valid = 1, .attr = { .size = size,
+						.mtime = mtime, .ctime = mtime } };
+	fuse_do_setattr(NULL, &dentry, &attr, NULL);
+	if (fi.inode.i_size != inode_size || fi.inode.i_mtime.tv_sec != inode_mtime ||
+	    (fi.inode.i_data.invalidated > pages) != dropped || !fi.attr_timeout != refresh ||
+	    fi.lock.held || fi.state) {
+		fprintf(stderr, "%s: inode size %lld (want %lld), mtime %lld (want %lld), pages %s "
+			"(want %s), timeout %lld, lock %d, state %lu\n", row,
+			(ll)fi.inode.i_size, inode_size, (ll)fi.inode.i_mtime.tv_sec, inode_mtime,
+			fi.inode.i_data.invalidated > pages ? "dropped" : "kept",
+			dropped ? "dropped" : "kept", (ll)fi.attr_timeout, fi.lock.held, fi.state);
+		failures++;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	u64 asked;
@@ -227,6 +327,47 @@ int main(int argc, char **argv)
 	asked = conn.attr_version;
 	fi.attr_version = ++conn.attr_version;
 	reply("an old reply without the writeback cache", asked, 70, 300, 10, 70, 300);
+
+	start(true, 10);
+	setattr("a chmod of a file the host has resized", ATTR_MODE, 70, 300, 70, 300, true, false);
+
+	start(true, 10);
+	setattr("a chmod of a file the host has rewritten at its size", ATTR_MODE, 10, 300, 10, 300,
+		true, false);
+
+	/* the host's own mtime is gone: nothing later shows that the file had changed */
+	start(true, 10);
+	setattr("a utimes of a file, which the host may have rewritten", ATTR_MTIME | ATTR_MTIME_SET,
+		10, 300, 10, 300, true, false);
+
+	/* as cp -p does: the mtime that is set is the one the inode has */
+	start(true, 10);
+	setattr("a utimes back to the cached mtime of a file the host has rewritten",
+		ATTR_MTIME | ATTR_MTIME_SET, 10, 100, 10, 100, true, false);
+
+	start(true, 10);
+	setattr("a truncate to its size of a file the host has rewritten", ATTR_SIZE, 10, 300, 10, 300,
+		true, false);
+
+	start(true, 10);
+	setattr("a chmod of a file nobody has changed", ATTR_MODE, 10, 100, 10, 100, false, false);
+
+	start(true, 10);
+	open_and_write(50);
+	setattr("a chmod while a writer has the file open", ATTR_MODE, 10, 100, 50, 200, false, false);
+
+	/* the next stat() must still see the change of size and mtime */
+	start(true, 10);
+	overtaken = true;
+	setattr("a chmod whose reply is older than the inode", ATTR_MODE, 70, 300, 10, 100, false,
+		true);
+	overtaken = false;
+
+	/* invalidate_inode_pages2() on a DAX file needs its layouts broken first */
+	start(true, 10);
+	dax = true;
+	setattr("a utimes of a DAX file", ATTR_MTIME | ATTR_MTIME_SET, 10, 300, 10, 300, false, false);
+	dax = false;
 
 	return failures ? 1 : 0;
 }

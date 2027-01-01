@@ -3974,6 +3974,47 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertLess(bake.index('python3 "$HERE/host-check.py" host'), bake.index("\n  root_has_room"))
         self.assertIn('STORE_S3_PREFIX=%s', bake)
 
+    def test_the_build_exports_its_own_images_into_an_empty_cache(self):
+        # A build from a base image starts on that image's store, and nothing removed the exports
+        # of earlier builds' container images, which every host restored at each boot (#2344).
+        _, phases = renders_phases()
+        build = phases["build"]
+        clear = build.index("\n  rm -rf /mnt/fcvm-btrfs/image-cache/*\n")
+        self.assertLess(build.index("store_settled"), clear)
+        for later in ("bg_start ", "make setup-default", "make bench-chromium-request-build", "make test-fleet-renders-agent"):
+            with self.subTest(later=later):
+                self.assertLess(clear, build.index(later))
+
+    def test_the_bake_keeps_only_the_root_disk_this_builds_setup_names(self):
+        source, phases = renders_phases()
+        # tee must not hide a setup that failed
+        self.assertIn("\nset -euo pipefail\n", source)
+        self.assertIn('as_user "cd $SRC && make setup-default" | tee "$S/setup-default.txt"', phases["build"])
+        prune = phases["bake"].index('\n  prune_root_disks /mnt/fcvm-btrfs "$S/setup-default.txt"\n')
+        self.assertLess(prune, phases["bake"].index('python3 "$HERE/../host/store-pack.py"'))
+        # the words it reads are the ones fcvm setup prints
+        self.assertIn("Rootfs ready: {}", (HERE.parents[1] / "src/commands/setup.rs").read_text())
+        fn = re.search(r"^prune_root_disks\(\) \{\n.*?^\}\n", source, re.S | re.M)[0]
+        with tempfile.TemporaryDirectory() as root:
+            store, out = Path(root, "store"), Path(root, "setup.txt")
+            names = ["kernels/vmlinux-old.bin", "rootfs/layer2-new.raw", "rootfs/layer2-now.raw", "rootfs/layer2-old.raw"]
+            for name in names:
+                (store / name).parent.mkdir(parents=True, exist_ok=True)
+                (store / name).write_text(name)
+
+            def prune(text):
+                out.write_text(text)
+                done = subprocess.run(["bash", "-c", "set -euo pipefail\n" + fn + 'prune_root_disks "$@"', "-",
+                                       str(store), str(out)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                return done.returncode, sorted(str(f.relative_to(store)) for f in store.rglob("*") if f.is_file())
+            for case, text in {"an empty output": "", "a setup that stopped before it": "  ✓ Kernel ready: /k\n",
+                               "a disk that is not there": f"  ✓ Rootfs ready: {store}/rootfs/layer2-gone.raw\n",
+                               "a disk of another store": "  ✓ Rootfs ready: /other/rootfs/layer2-now.raw\n"}.items():
+                with self.subTest(case=case):
+                    self.assertEqual(prune(text), (1, names))
+            self.assertEqual(prune(f"noise\n  ✓ Rootfs ready: {store}/rootfs/layer2-now.raw\n  ✓ Initrd ready: /i\n"),
+                             (0, ["kernels/vmlinux-old.bin", "rootfs/layer2-now.raw"]))
+
     def test_the_packed_store_holds_every_file_of_kitesurfs_sealed_tree(self):
         # The validator checks the restored tree against the seal the build wrote. An exclude's "*"
         # crosses "/", so "./*.lock" dropped Kitesurf's five tracked lock files and every renders
