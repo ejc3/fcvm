@@ -82,7 +82,7 @@ http.createServer((request, answer) => {
   await client.close();
   // What is not in memory now, each restored VM would read from its disk into memory of its own. A guest that was short of
   // memory while it started has dropped parts of the browser.
-  execFileSync('find', [path.dirname(executablePath || playwright[browser].executablePath()), '-type', 'f', '-exec', 'cat', '{}', '+'],
+  execFileSync('find', [path.dirname(server.process().spawnfile), '-type', 'f', '-exec', 'cat', '{}', '+'],
     { stdio: ['ignore', 'ignore', 'inherit'] });
   ready = true;
 })().catch((error) => {
