@@ -25,10 +25,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::sync_channel;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use nix::errno::Errno;
 use sha2::{Digest, Sha256};
+use tracing::info;
 use zstd_safe::{CCtx, CParameter, DCtx, DParameter, ResetDirective};
 
 use super::arrival::{ensure_whole, Pieces};
@@ -498,7 +500,12 @@ pub fn write_memory(base: &File, memory: &GuestMemory, id: &BaseId, dir: &Path) 
         "the VM has {} bytes of memory and the snapshot it was made from {base_len}",
         memory.len()
     );
+    let started = Instant::now();
     let present = memory.present()?;
+    info!(
+        scan_ms = started.elapsed().as_millis() as u64,
+        "found the VM's pages"
+    );
     write(base, memory, base_len, &present, id, dir, MEMORY_NAME)
 }
 
@@ -513,7 +520,9 @@ pub(crate) fn write(
     dir: &Path,
     name: &str,
 ) -> Result<Changed> {
+    let started = Instant::now();
     let (runs, zeros) = differences(base, changed, ranges)?;
+    let compared = started.elapsed();
     let new = |of: &str| {
         let path = part(dir, name, of);
         File::create_new(&path).with_context(|| format!("making {}", path.display()))
@@ -525,6 +534,14 @@ pub(crate) fn write(
     }
     write_pack(new("pack")?, base, changed, &Places::new(&runs), len, id)
         .with_context(|| format!("writing the overlay's {name}.pack"))?;
+    info!(
+        name,
+        ranges = ranges.len(),
+        runs = runs.len(),
+        compare_ms = compared.as_millis() as u64,
+        pack_ms = (started.elapsed() - compared).as_millis() as u64,
+        "compared and packed what changed"
+    );
     let bytes = |list: &[(u64, u64)]| list.iter().map(|(_, len)| len).sum();
     Ok(Changed {
         data: bytes(&runs),
@@ -534,8 +551,8 @@ pub(crate) fn write(
 
 type Runs = Vec<(u64, u64)>;
 
-/// `ranges` in parts for the threads to compare. A long range is in several, or a VM that has
-/// written its memory in few long runs is compared by one thread while it is paused.
+/// `ranges` in parts for the threads to compare. A long range is in several: in one, the
+/// other threads would be done long before it, and the VM is paused for that time.
 fn compare_jobs(ranges: &[(u64, u64)]) -> Vec<Runs> {
     let pieces = ranges.iter().flat_map(|(start, len)| {
         let end = start + len;
