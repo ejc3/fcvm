@@ -21,6 +21,7 @@ pub mod ecs;
 pub mod hosts;
 pub mod lambda;
 pub mod lambda_front;
+pub mod lease;
 pub mod live;
 pub mod machines;
 pub mod metrics;
@@ -38,7 +39,9 @@ pub mod text_check;
 pub mod turnstile;
 pub mod wake_log;
 
-use crate::cli::{FleetAggregateCodec, FleetCoordArgs, FleetEc2, FleetLambda, FleetTextCheck};
+use crate::cli::{
+    FleetAggregateCodec, FleetCoordArgs, FleetEc2, FleetLambda, FleetLease, FleetTextCheck,
+};
 use crate::fleet::aggregate::codec::{Codec, Ffmpeg, Raw};
 use crate::fleet::aggregate::{Layout, TileSpec};
 use crate::fleet::now_ms;
@@ -1608,6 +1611,210 @@ fn owns_the_state(stored: bool, lost: &Option<watch::Receiver<bool>>) -> bool {
     stored && !store_lost(lost)
 }
 
+/// What a coordinator with `--lease` keeps from its wait for the lease: the sockets it stood by
+/// on, its signal streams (a signal that came between is still in them), and what the handover
+/// needs.
+struct Leased {
+    handover: Handover,
+    listener: tokio::net::TcpListener,
+    names: Option<Names>,
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+
+/// The holder's way out.
+struct Handover {
+    keeper: Arc<lease::Keeper>,
+    renewals: mpsc::Sender<lease::Renewal>,
+    /// Keeps the writer until the lease is released: the actor's sender goes with the actor.
+    store: store::StoreTx,
+}
+
+/// How long a handover waits for the requests that were running, for each backing's sweep, and
+/// for the aggregators to end. With the last writes they fit the 30 s ECS gives a stopping task.
+const HANDOVER_DRAIN: Duration = Duration::from_secs(5);
+const HANDOVER_SWEEP: Duration = Duration::from_secs(12);
+const HANDOVER_CHILDREN: Duration = Duration::from_secs(3);
+
+/// Stand by on the state object until this coordinator holds its lease; the state it resumes
+/// from (`None`: there was no object). `None` when it was told to stop first.
+async fn take_the_lease(
+    args: &FleetCoordArgs,
+    adopt: bool,
+    obj: store::S3Object,
+    fresh: &State,
+    tls: &cert::TlsPlan,
+) -> Result<Option<(Option<State>, watch::Receiver<bool>, Leased)>> {
+    // Before anything listens: a load balancer that finds this task healthy has the old one
+    // stopped, so an object that is refused or cannot be read must end this one first.
+    let first = obj.read(None).await?;
+    anyhow::ensure!(
+        adopt || first.found != lease::Found::NoLease,
+        "the state object has no lease, so its writer may still run and this coordinator could not tell: run one coordinator with --lease hold first, with no other task beside it"
+    );
+    let listener = tokio::net::TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("listening on {}", args.listen))?;
+    let bound = listener.local_addr()?;
+    let address = match bound.ip().is_unspecified() {
+        false => Some(bound),
+        true => ecs::private_address()
+            .await?
+            .map(|ip| SocketAddr::new(ip.into(), bound.port())),
+    };
+    let fence = lease::Fence::new(lease::boot_clock(), lease::TIMING);
+    // From here a request made by mistake waits for the lease instead of acting without it.
+    lease::install(&fence)?;
+    let keeper = lease::Keeper::new(fence.clone(), address);
+    let names = serve_names(args, tls).await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (holder_tx, holder_rx) = watch::channel(None);
+    let mut told = None;
+    let mut on_read = |r: &lease::Read| {
+        let holder = match &r.found {
+            lease::Found::Lease(l) if !l.released => Some(l),
+            _ => None,
+        };
+        let id = holder.map(|l| (l.holder.clone(), l.term));
+        if told.as_ref() != Some(&id) {
+            tracing::info!(term = ?holder.map(|l| l.term), address = ?holder.and_then(|l| l.address), "standing by: the state object's holder");
+            told = Some(id);
+        }
+        // Never to itself: an ended holder's address can be this task's now.
+        holder_tx.send_if_modified(|cur| {
+            let to = holder
+                .and_then(|l| l.address)
+                .filter(|a| Some(*a) != address);
+            std::mem::replace(cur, to) != to
+        });
+        if let (Some(n), Some(s)) = (&names, &r.state) {
+            let z = authority::Zone {
+                partial: true,
+                ..authority::zone_of(s, &n.cfg.apex)
+            };
+            n.zone.send_if_modified(|cur| {
+                let new = !cur.same_records(&z);
+                if new {
+                    *cur = Arc::new(z);
+                }
+                new
+            });
+        }
+    };
+    eprintln!("fleet coordinator standing by on {bound}");
+    let (state, bytes) = tokio::select! {
+        r = lease::acquire(&obj, &keeper, adopt, first, fresh, &mut on_read) => r?,
+        never = lease::forward(&listener, holder_rx) => match never {},
+        _ = term.recv() => return Ok(None),
+        _ = int.recv() => return Ok(None),
+    };
+    lease::exit_when_lapsed(fence);
+    tracing::info!(
+        term = keeper.lease().term,
+        "this coordinator holds the state object"
+    );
+    let (store, lost, renewals) = store::spawn_leased_writer(obj, keeper.clone(), bytes);
+    Ok(Some((
+        state,
+        lost,
+        Leased {
+            handover: Handover {
+                keeper,
+                renewals,
+                store,
+            },
+            listener,
+            names,
+            term,
+            int,
+        },
+    )))
+}
+
+impl Handover {
+    /// End everything this coordinator started, then release the lease. A sweep or a request
+    /// that has not ended keeps it unreleased, since it could still take effect beside the next
+    /// coordinator: that one then waits for the lease to lapse.
+    async fn hand_over(
+        self,
+        sweeps: Vec<(&str, Arc<dyn ec2::Ec2Driver>)>,
+        aggregators: Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let fence = &self.keeper.fence;
+        let ended = async {
+            tokio::time::timeout(HANDOVER_DRAIN, fence.drained())
+                .await
+                .context("requests did not end")?;
+            let sweeps = sweeps.into_iter().map(|(backing, d)| async move {
+                let r = fence.handing_over(d.sweep_at_shutdown());
+                match tokio::time::timeout(HANDOVER_SWEEP, r).await {
+                    Ok(Ok(n)) => tracing::info!(backing, tiles = n, "tiles removed"),
+                    // The next coordinator sweeps at its start.
+                    Ok(Err(e)) => {
+                        tracing::warn!(backing, error = %format!("{e:#}"), "tiles not removed")
+                    }
+                    Err(_) => bail!("the {backing} sweep did not end"),
+                }
+                Ok(())
+            });
+            futures_util::future::try_join_all(sweeps).await?;
+            // The actor is gone, so each supervisor kills its aggregator and ends.
+            tokio::time::timeout(
+                HANDOVER_CHILDREN,
+                futures_util::future::join_all(aggregators),
+            )
+            .await
+            .context("the aggregators did not end")?;
+            anyhow::Ok(())
+        };
+        if let Err(e) = ended.await {
+            tracing::warn!(error = %format!("{e:#}"), "the lease is not released: the next coordinator waits for it to lapse");
+        } else if self.keeper.release(&self.renewals).await {
+            tracing::info!("the lease is released");
+        } else {
+            tracing::warn!(
+                "the lease's release was not stored: the next coordinator waits for it to lapse"
+            );
+        }
+    }
+}
+
+/// With --dns-subzone: serve it on --dns-listen, from an empty zone until one is sent.
+async fn serve_names(args: &FleetCoordArgs, tls: &cert::TlsPlan) -> Result<Option<Names>> {
+    let Some(sub) = &args.dns_subzone else {
+        return Ok(None);
+    };
+    let parent = args.dns_zone.trim_end_matches('.').to_ascii_lowercase();
+    if !sub
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{parent}"))
+    {
+        bail!("--dns-subzone {sub} is not below --dns-zone {parent}");
+    }
+    let cfg = Arc::new(authority::ZoneConfig::new(
+        sub,
+        &args.dns_subzone_ns,
+        tls.acme.clone(),
+    )?);
+    let (tx, rx) = watch::channel(Arc::new(authority::Zone {
+        partial: args.lease.is_some(),
+        ..authority::Zone::default()
+    }));
+    let listen = args
+        .dns_listen
+        .context("--dns-subzone needs --dns-listen")?;
+    let bound = authority::Authority {
+        cfg: cfg.clone(),
+        zone: rx,
+    }
+    .serve(listen, args.dns_rate_limit)
+    .await?;
+    tracing::info!(zone = %cfg.apex, listen = %bound, "serving the launch names' subzone");
+    Ok(Some(Names { cfg, zone: tx }))
+}
+
 /// Resolves once `lost` turns true (pending forever without one, or once its writer is gone).
 async fn lost_the_store(lost: &mut Option<watch::Receiver<bool>>) {
     let Some(rx) = lost else {
@@ -1939,9 +2146,11 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         FleetTextCheck::Bedrock => {
             let model = args
                 .text_check_model
+                .clone()
                 .context("--text-check bedrock needs --text-check-model")?;
             let region = args
                 .text_check_region
+                .clone()
                 .context("--text-check bedrock needs --text-check-region")?;
             Arc::new(text_check::Guarded::new(Arc::new(
                 text_check::Bedrock::new(region, model)?,
@@ -1951,6 +2160,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     // Turns true once another coordinator wrote the state object (`store::LostWrite`).
     let mut lost: Option<watch::Receiver<bool>> = None;
     let mut budget_drill = None;
+    let mut leased: Option<Leased> = None;
     let (state, store_tx) = match &args.state_file {
         Some(path) => {
             let state = match store::load(path)? {
@@ -1969,19 +2179,45 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                     .clone()
                     .or_else(|| std::env::var("AWS_REGION").ok())
                     .context("--state-bucket needs --state-region or AWS_REGION")?;
+                let object = |key: &str| match &args.state_endpoint {
+                    Some(base) => store::S3Object::with_endpoint(bucket, key, &region, base),
+                    None => store::S3Object::new(bucket, key, &region),
+                };
                 if meter.is_some() && args.fleet_name == "prod" {
-                    budget_drill =
-                        Some(store::S3Object::new(bucket, spend::DRILL_DAY_KEY, &region)?);
+                    budget_drill = Some(object(spend::DRILL_DAY_KEY)?);
                 }
-                let obj = store::S3Object::new(bucket, &args.state_key, &region)?;
-                let state = match obj.load().await? {
+                let obj = object(&args.state_key)?;
+                let (loaded, writer) = match args.lease {
+                    None => {
+                        let mut loaded = obj.load().await?;
+                        if obj.is_held() {
+                            tracing::warn!("another coordinator holds the state object under a lease; waiting for it to be released or to lapse");
+                            loaded = lease::wait_out(&obj).await?;
+                        }
+                        (loaded, store::spawn_s3_writer(obj))
+                    }
+                    Some(how) => {
+                        let fresh = State::new(config.clone(), now_ms());
+                        let adopt = how == FleetLease::Hold;
+                        let Some((loaded, lost, l)) =
+                            take_the_lease(&args, adopt, obj, &fresh, &tls).await?
+                        else {
+                            tracing::info!("stopped while standing by");
+                            return Ok(());
+                        };
+                        let store = l.handover.store.clone();
+                        leased = Some(l);
+                        (loaded, (store, lost))
+                    }
+                };
+                let state = match loaded {
                     Some(s) => {
                         tracing::info!(bucket = %bucket, key = %args.state_key, version = s.version, "resuming from the state object");
                         s.resumed(config, now_ms())
                     }
                     None => State::new(config, now_ms()),
                 };
-                let (tx, lost_rx) = store::spawn_s3_writer(obj);
+                let (tx, lost_rx) = writer;
                 lost = Some(lost_rx);
                 (state, Some(tx))
             }
@@ -2142,35 +2378,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             args.dns_zone_id.clone(),
         )
     };
-    let names = match &args.dns_subzone {
-        Some(sub) => {
-            let parent = args.dns_zone.trim_end_matches('.').to_ascii_lowercase();
-            if !sub
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-                .ends_with(&format!(".{parent}"))
-            {
-                bail!("--dns-subzone {sub} is not below --dns-zone {parent}");
-            }
-            let cfg = Arc::new(authority::ZoneConfig::new(
-                sub,
-                &args.dns_subzone_ns,
-                tls.acme.clone(),
-            )?);
-            let (tx, rx) = watch::channel(Arc::new(authority::Zone::default()));
-            let listen = args
-                .dns_listen
-                .context("--dns-subzone needs --dns-listen")?;
-            let bound = authority::Authority {
-                cfg: cfg.clone(),
-                zone: rx,
-            }
-            .serve(listen, args.dns_rate_limit)
-            .await?;
-            tracing::info!(zone = %cfg.apex, listen = %bound, "serving the launch names' subzone");
-            Some(Names { cfg, zone: tx })
-        }
-        None => None,
+    let names = match &mut leased {
+        // Served since before the lease was taken.
+        Some(l) => l.names.take(),
+        None => serve_names(&args, &tls).await?,
     };
     if let Some(mut renewal) = tls.renewal {
         // A subzone certificate's records are answered by the subzone's server; a zone
@@ -2213,6 +2424,8 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     if let Some(m) = meter {
         tokio::spawn(spend::run(m, handle.clone()));
     }
+    // The aggregators' supervisors, which a handover waits for.
+    let mut aggregators = Vec::new();
     if let Some(listen) = &args.ec2_aggregate_listen {
         let mut argv = vec![
             std::env::current_exe()
@@ -2277,12 +2490,12 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                 }
             }
         }
-        tokio::spawn(crate::fleet::aggregate::child::supervise(
+        aggregators.push(tokio::spawn(crate::fleet::aggregate::child::supervise(
             argv,
             listen.clone(),
             handle.ec2_layout.clone(),
             || {},
-        ));
+        )));
     }
     let mut broadcast_probe: Option<Arc<dyn metrics::BroadcastSource>> = None;
     // The broadcast's own stream, when its image is as tall as the poster.
@@ -2326,15 +2539,17 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             broadcast_frames = Some(format!("ws://{listen}/frames"));
         }
         argv.extend(["--push-url-env".into(), broadcast::PUSH_URL_ENV.into()]);
-        tokio::spawn(crate::fleet::aggregate::child::supervise_with(
-            argv,
-            listen.clone(),
-            handle.broadcast_layout.clone(),
-            || {},
-            crate::fleet::aggregate::child::Supervision {
-                env: vec![(broadcast::PUSH_URL_ENV.into(), b.ingest_url)],
-                only_with_layout: true,
-            },
+        aggregators.push(tokio::spawn(
+            crate::fleet::aggregate::child::supervise_with(
+                argv,
+                listen.clone(),
+                handle.broadcast_layout.clone(),
+                || {},
+                crate::fleet::aggregate::child::Supervision {
+                    env: vec![(broadcast::PUSH_URL_ENV.into(), b.ingest_url)],
+                    only_with_layout: true,
+                },
+            ),
         ));
     }
     let cert_probe: Option<Arc<dyn metrics::CertSource>> = match &args.tls_secret {
@@ -2363,13 +2578,24 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         }
         agent_commands.start(argv, handle.clone());
     }
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("listening on {}", args.listen))?;
+    let (listener, signals, leased) = match leased {
+        Some(l) => (l.listener, Some((l.term, l.int)), Some(l.handover)),
+        None => {
+            let l = tokio::net::TcpListener::bind(&args.listen)
+                .await
+                .with_context(|| format!("listening on {}", args.listen))?;
+            (l, None, None)
+        }
+    };
     tracing::info!(listen = %args.listen, "coordinator serving /live");
     eprintln!("fleet coordinator listening on {}", listener.local_addr()?);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (mut term, mut int) = match signals {
+        Some(s) => s,
+        None => (
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+        ),
+    };
     if let Some(addrs) = &admin_addrs {
         // The checked addresses, not the name again: a second lookup could answer otherwise.
         let admin = tokio::net::TcpListener::bind(&addrs[..])
@@ -2451,6 +2677,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             bail!("another coordinator writes the state object ({})", store::LOST_WRITE_MARKER);
         }
     }
+    // Nothing begins from here but the handover's own sweeps.
+    if let Some(l) = &leased {
+        l.keeper.fence.hand_over();
+    }
     // The state file holds the last state before the process exits.
     let stored = handle.shutdown().await;
     if stored {
@@ -2479,7 +2709,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             "the last state was not stored, so this coordinator may not own the state object; the tile sweep is left to the next coordinator's start"
         );
     }
-    let sweeps = if owns { sweeps } else { Vec::new() };
+    let mut sweeps = if owns { sweeps } else { Vec::new() };
+    if let Some(l) = leased.filter(|_| owns) {
+        l.hand_over(std::mem::take(&mut sweeps), aggregators).await;
+    }
     // Waited for before the process exits: a function or an instance left behind is billed
     // and nothing manages it until another coordinator starts. A Lambda sweep also refuses
     // every launch a tile task might still make.

@@ -7010,6 +7010,7 @@ pub fn build_snapshot_config(
             host_kernel: crate::setup::rootfs::guest_kvm_host_kernel(
                 vm_state.config.kernel_profile.as_deref(),
             )?,
+            host_cpu: crate::utils::amd_host_cpu(),
             image_mode: vm_state.config.image_mode.clone(),
             image_disk_path: vm_state.config.image_disk_path.clone(),
             image_disk_identity: vm_state.config.image_disk_identity.clone(),
@@ -14728,6 +14729,19 @@ mod tests {
             offsets.windows(2).all(|pair| pair[0] < pair[1]),
             "the Firecracker restore does not run {steps:?} in that order: offsets {offsets:?}"
         );
+    }
+
+    /// A VMM that ends on a signal it catches exits with a code of its own, so a restore whose
+    /// request it never answered names the signal beside the status.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_request_a_crashed_vmm_never_answered_names_its_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let sigsegv = std::process::ExitStatus::from_raw(150 << 8);
+        let unanswered =
+            anyhow::anyhow!("connection closed before message completed").context(LOADING_SNAPSHOT);
+        let error = with_a_failed_restores_vmm_exit(unanswered, async { Ok(sigsegv) }).await;
+        let line = format!("{error:#}");
+        assert!(line.contains("SIGSEGV (exit status: 150)"), "{line}");
     }
 
     /// A failed PATCH of the balloon target always says what was being done. It

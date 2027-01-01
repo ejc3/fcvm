@@ -31,7 +31,9 @@ impl Cached {
 
 pub struct CredentialChain {
     http: reqwest::Client,
-    cache: Mutex<Option<Cached>>,
+    cache: Mutex<Option<Box<Cached>>>,
+    /// Whether requests signed with it pass the lease's gate ([`super::lease::pass`]).
+    fenced: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -65,6 +67,16 @@ impl CredentialChain {
                 .timeout(Duration::from_secs(3))
                 .build()?,
             cache: Mutex::new(None),
+            fenced: true,
+        })
+    }
+
+    /// Credentials for what a coordinator does without the lease: the state object's reads and
+    /// conditional writes, and reading its own address.
+    pub fn unfenced() -> Result<Self> {
+        Ok(CredentialChain {
+            fenced: false,
+            ..CredentialChain::new()?
         })
     }
 
@@ -92,7 +104,7 @@ impl CredentialChain {
             self.instance().await?
         };
         let creds = fetched.creds();
-        *cache = Some(fetched);
+        *cache = Some(Box::new(fetched));
         Ok(creds)
     }
 
@@ -232,6 +244,11 @@ pub async fn signed_with_headers(
             req = req.header(k, v);
         }
     }
+    // Held until the answer is read: a handover waits for it.
+    let _permit = match chain.fenced {
+        true => Some(super::lease::pass().await?),
+        false => None,
+    };
     let r = req
         .body(body)
         .send()
