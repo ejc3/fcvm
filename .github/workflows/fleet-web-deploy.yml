@@ -71,19 +71,23 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           FLEET_ACCESS_CLIENT_ID: ${{ secrets.FLEET_ACCESS_CLIENT_ID }}
           FLEET_ACCESS_CLIENT_SECRET: ${{ secrets.FLEET_ACCESS_CLIENT_SECRET }}
+          # The address that starts the moves demo's machines (ejc3/aws fcvm-moves.tf).
+          MOVES_WAKE_URL: ${{ vars.MOVES_WAKE_URL }}
         run: |
           set -euo pipefail
+          wake=()
+          [ -z "$MOVES_WAKE_URL" ] || wake=(--var "FLEET_MOVES_WAKE_URL:$MOVES_WAKE_URL")
           if [ -n "$FLEET_ACCESS_CLIENT_ID" ] && [ -n "$FLEET_ACCESS_CLIENT_SECRET" ]; then
             secrets="$RUNNER_TEMP/fleet-worker-secrets.json"
             trap 'rm -f "$secrets"' EXIT
             (umask 077; jq -n '{FLEET_ACCESS_CLIENT_ID: env.FLEET_ACCESS_CLIENT_ID, FLEET_ACCESS_CLIENT_SECRET: env.FLEET_ACCESS_CLIENT_SECRET}' > "$secrets")
-            pnpm exec wrangler deploy --secrets-file "$secrets"
+            pnpm exec wrangler deploy "${wake[@]}" --secrets-file "$secrets"
           elif [ -n "$FLEET_ACCESS_CLIENT_ID$FLEET_ACCESS_CLIENT_SECRET" ]; then
             echo "::error::only one of FLEET_ACCESS_CLIENT_ID and FLEET_ACCESS_CLIENT_SECRET is set"
             exit 1
           else
             echo "no coordinator service token in this environment: deploying without one"
-            pnpm exec wrangler deploy
+            pnpm exec wrangler deploy "${wake[@]}"
           fi
       # Staging must answer an unauthenticated request with Access's login redirect. Before
       # the custom domain exists the host does not resolve, which is also closed.
@@ -141,3 +145,39 @@ jobs:
     # The smoke's jobs read the Access token from the fleet-stage-deploy environment; a called
     # workflow sees secrets only when its caller passes them.
     secrets: inherit
+
+  # The moves demo has machines of its own, which a visitor keeps running for two days
+  # (docs/fleet/moves.md). So this is not part of the daily smoke, which would never let them stop:
+  # it runs when the demo's own files changed, and by hand.
+  moves:
+    name: The moves demo as a visitor gets it
+    needs: deploy
+    if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
+    # It has IPv4 only, as the demo has.
+    runs-on: ubuntu-24.04
+    environment: fleet-stage-deploy
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: A connection stays open through a move and an upgrade
+        env:
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # By hand there is no commit before, and after a force push it may not be here.
+          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+            git diff --quiet "$BEFORE" HEAD -- 'fleet/web/**moves*' fleet/web/app/page.tsx fleet/web/wrangler.jsonc .github/workflows/fleet-web-deploy.yml; then
+            echo "nothing of the moves demo changed"
+            exit 0
+          fi
+          [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ] || { echo "::error::the Access service token is not set: cannot check staging"; exit 1; }
+          node fleet/web/scripts/moves-smoke.ts "${STAGING_ORIGIN:-https://stage.fcvm.dev}"
