@@ -34,6 +34,18 @@ struct StoreTests {
     reader.release()
   }
 
+  @Test func aReleasedLockIsFreeWhileAProgramBeingStartedHasACopy() throws {
+    let lock = try #require(try store.lock(tag: "copied")), path = store.locks.appending(path: "tag-copied").path
+    let held = try #require((0..<getdtablesize()).first { fd in
+      var name = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+      return fcntl(fd, F_GETPATH, &name) == 0 && String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self).hasSuffix(path)
+    })
+    let copy = dup(held)
+    defer { close(copy) }
+    lock.release()
+    #expect(try store.lock(tag: "copied") != nil)
+  }
+
   @Test func onlyVMsWhoseProcessIsThereAreRunning() throws {
     let a = try vm(1, name: "a"), b = try vm(2, name: "b")
     #expect(try store.running().map(\.name) == ["a", "b"])
@@ -66,6 +78,37 @@ struct StoreTests {
     live.lock.release()
   }
 
+  @Test func theNextVMInASlotRemovesTheSocketOfAKilledOne() async throws {
+    let dead = try vm(1, name: "dead-\(UUID().uuidString.prefix(8))"), path = try Control.path(dead.dir.lastPathComponent)
+    try Data().write(to: URL(filePath: path))
+    defer { unlink(path) }
+    dead.lock.release()
+    #expect(try await store.slot(1) != nil)
+    #expect(!FileManager.default.fileExists(atPath: path))
+  }
+
+  @Test func removingASnapshotAgainFinishesARemoveThatWasCutShort() throws {
+    let half = store.snapshots.appending(path: ".rm-t")
+    try FileManager.default.createDirectory(at: half, withIntermediateDirectories: false)
+    try store.remove(tag: "t")
+    #expect(!exists(half))
+    #expect(throws: Failure.self) { try store.remove(tag: "t") }
+    for dir in [half, store.snapshot("t")] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
+    try store.remove(tag: "t")
+    #expect(!exists(half) && !exists(store.snapshot("t")))
+  }
+
+  @Test(arguments: [["ls", "extra"], ["snapshots", "ls", "extra"]])
+  func aListTakesNoWords(_ words: [String]) async { await #expect(throws: Failure.self) { try await run(words) } }
+
+  @Test func aStopBeforeThereIsSomethingToStopIsNotLost() async throws {
+    let stop = Stop()
+    stop.now()
+    let sleeping = try Child(["/bin/sleep", "100"], quiet: true)
+    stop.then { sleeping.terminate() }
+    #expect(await sleeping.wait() == 128 + SIGTERM)
+  }
+
   @Test func aSlotWaitsForTheProcessThatStillHasTheDiskOpen() async throws {
     let dead = try vm(1, name: "dead")
     dead.lock.release()
@@ -90,6 +133,95 @@ struct StoreTests {
     dead.lock.release()
     #expect(try await store.slot(1) != nil)
     #expect(exists(dead.dir.appending(path: "disk.img")) && exists(store.staging(dead.dir)))
+  }
+
+  @Test(arguments: ["", "not a path", "/somewhere/else"])
+  func aSlotWhoseRecordNamesNoVMIsNotGivenOut(_ record: String) async throws {
+    try Data(record.utf8).write(to: store.slots.appending(path: "1.vm"))
+    await #expect(throws: Failure.self) { try await store.slot(1) }
+  }
+
+  @Test func aSlotIsNotGivenOutWhileWhatWasLeftCannotBeRemoved() async throws {
+    let dead = try vm(1, name: "dead")
+    dead.lock.release()
+    chmod(store.vms.path, 0o500)
+    await #expect(throws: (any Error).self) { try await store.slot(1) }
+    chmod(store.vms.path, 0o700)
+    #expect(try await store.slot(1) != nil)
+    #expect(!exists(dead.dir))
+  }
+
+  /// A VM that ends or runs on as the test says, and looks at its files when it is ended.
+  @MainActor final class Fake: Saveable {
+    var isRunning = true
+    var saves = true, resumes = true, ends = true
+    var atEnd: () -> Void = {}
+    func save(_ memory: URL) async throws {
+      try Data("memory".utf8).write(to: memory)
+      isRunning = false
+      guard saves else {
+        isRunning = resumes
+        throw Failure("no room")
+      }
+    }
+    func end() async throws {
+      atEnd()
+      guard ends else { throw Failure("the helper stays") }
+    }
+  }
+
+  @MainActor func save(_ fake: Fake, _ name: String = "base") async throws -> (outcome: Save.Outcome, dir: URL) {
+    let made = try vm(1, name: name)
+    for file in ["nvram.bin", "known_hosts"] { try Data(file.utf8).write(to: made.dir.appending(path: file)) }
+    // A kill or a failure from here on must find the mark, and the helper still writes to the disk.
+    fake.atEnd = { [store] in #expect((try? store.isKept(made.dir)) == true && FileManager.default.fileExists(atPath: made.dir.appending(path: "disk.img").path)) }
+    let spec = Spec(ecid: "e", hardwareModel: "h", cpus: 2, memoryMiB: 4096, sshUser: "u", sshKey: "k")
+    let outcome = await Save(store: store, dir: made.dir, final: store.snapshot("t")).run(fake, spec) {}
+    made.lock.release()
+    return (outcome, made.dir)
+  }
+
+  @Test @MainActor func aSaveMakesAWholeSnapshot() async throws {
+    let (outcome, dir) = try await save(Fake())
+    guard case .made = outcome else { Issue.record("\(outcome)"); return }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: store.snapshot("t").path).sorted() == ["config.json", "disk.img", "known_hosts", "memory", "nvram.bin"])
+    #expect(try !store.isKept(dir))
+  }
+
+  @Test @MainActor func aVMThatRunsOnAfterAFailedSaveIsAsBefore() async throws {
+    let fake = Fake()
+    fake.saves = false
+    let (outcome, dir) = try await save(fake)
+    guard case .runsOn = outcome else { Issue.record("\(outcome)"); return }
+    #expect(try !store.isKept(dir) && !exists(store.staging(dir)) && exists(dir.appending(path: "disk.img")))
+  }
+
+  @Test(arguments: [true, false]) @MainActor func whatIsLeftOfAVMThatEndedWithoutASnapshotIsKept(_ saves: Bool) async throws {
+    let fake = Fake()
+    (fake.saves, fake.resumes, fake.ends) = (saves, false, false)
+    let (outcome, dir) = try await save(fake)
+    guard case .ended(let why) = outcome else { Issue.record("\(outcome)"); return }
+    #expect(why.contains(dir.path))
+    #expect(try await store.slot(1) != nil)
+    #expect(exists(dir.appending(path: "disk.img")))
+    #expect(exists(store.staging(dir).appending(path: "memory")) == saves)
+  }
+
+  @Test func aCopyTakesTheOtherSlotWhenOneCannotBeGivenOut() async throws {
+    try Data("unreadable".utf8).write(to: store.slots.appending(path: "1.vm"))
+    let taken = try await store.slots(both: false)
+    #expect(taken?.1 == 2)
+    await #expect(throws: Failure.self) { try await store.slots(both: false) }
+    _ = taken
+  }
+
+  @Test func aMarkLeftAfterASnapshotWasPublishedKeepsNothing() async throws {
+    let dead = try vm(1, name: "dead")
+    try store.keep(dead.dir)
+    try FileManager.default.removeItem(at: dead.dir.appending(path: "disk.img"))
+    dead.lock.release()
+    #expect(try await store.slot(1) != nil)
+    #expect(!exists(dead.dir))
   }
 
   @Test func ofTwoVMsThatNeedBothSlotsOneStarts() async throws {

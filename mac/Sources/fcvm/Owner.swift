@@ -169,35 +169,24 @@ import Foundation
     let leases = (try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)) ?? ""
     for card in Spec.cards where leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
     state.status = .saving
-    let staging = store.staging(dir)
-    do {
+    let why: String
+    switch await Save(store: store, dir: dir, final: final).run(machine!, spec, sync: { [self] in
       guard let ssh = find(), try await ssh.run(["sync"], quiet: true, limit: 60) == 0 else { throw Failure("the guest does not answer ssh") }
-      try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      try writeJSON(spec, staging.appending(path: "config.json"))
-      // From here these files may be all there is of the VM. Written first, because a full disk may take no more later.
-      try store.keep(dir)
-      try await machine!.save(staging.appending(path: "memory"))
-    } catch {
-      try? FileManager.default.removeItem(at: staging)
-      store.release(dir)
+    }) {
+    case .made:
+      slots.forEach { $0.release() }
+      return
+    case .runsOn(let error):
       state.status = .ready
-      end.yield(machine!.isRunning ? .notSaved : .failed("the VM did not run on after a save that failed: \(error)"))
-      throw Failure("saving: \(error)")
+      end.yield(.notSaved)
+      why = error
+    case .ended(let error):
+      // Not ready: another save would take the files that this one left.
+      state.status = .ended
+      end.yield(.failed(error))
+      why = error
     }
-    do {
-      try await machine!.end()
-      for file in ["disk.img", "nvram.bin", "known_hosts"] {
-        try FileManager.default.moveItem(at: dir.appending(path: file), to: staging.appending(path: file))
-      }
-      guard rename(staging.path, final.path) == 0 else { throw Failure("publishing \(tag): \(errnoText())") }
-    } catch {
-      let why = "the VM ended and its snapshot was not made: \(error). Its files are in \(dir.path) and \(staging.path)"
-      state.status = .ready
-      end.yield(.failed(why))
-      throw Failure(why)
-    }
-    store.release(dir)
-    slots.forEach { $0.release() }
+    throw Failure(why)
   }
 
   /// Ends the VM and removes its files, unless a save failed that needs them. A helper that will not end keeps them, for the slot's next VM to wait on.
@@ -205,6 +194,6 @@ import Foundation
     if let path = try? Control.path(state.id) { unlink(path) }
     try await machine?.end()
     machine = nil
-    if !store.isKept(dir) { try? FileManager.default.removeItem(at: dir) }
+    if try !store.isKept(dir) { try? FileManager.default.removeItem(at: dir) }
   }
 }

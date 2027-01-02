@@ -66,3 +66,18 @@ func onSignals(_ body: @escaping @Sendable (Int32) -> Void) -> [DispatchSourceSi
     return source
   }
 }
+
+/// Something that can be asked to stop before it is known how.
+final class Stop: @unchecked Sendable {
+  private let lock = NSLock()
+  private var asked = false
+  private var how: (@Sendable () -> Void)?
+
+  func now() {
+    lock.withLock { asked = true; return how }?()
+  }
+
+  func then(_ body: @escaping @Sendable () -> Void) {
+    if lock.withLock({ how = body; return asked }) { body() }
+  }
+}

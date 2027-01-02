@@ -59,19 +59,20 @@ none of which macOS has. The two share the names of the main commands, and no co
    user's private temporary directory. A save goes on when the client that asked for it goes away.
 2. **Two VMs.** macOS allows two macOS VMs at a time. fcvm takes slot 1 or 2 with `flock`, whatever the data directory.
    VMs of other programs count against Apple's limit and hold no slot, so the framework's own error is reported then.
-3. **One network card per slot.** Every VM has two cards with fixed MAC addresses, and macOS gives each an IP address. A
-   VM made from a bundle has both plugged in, takes both slots for it, and can be saved once both have an address. A
+3. **One network card per slot.** Every VM has two cards with fixed MAC addresses, and macOS gives each an IP address.
+   A VM made from a bundle has both plugged in, takes both slots for it, and can be saved once both have an address. A
    copy has only its slot's card plugged in. Two copies of a save therefore never share an address, and nothing in the
-   guest changes. What does not work: another MAC address in the configuration (the restore fails), and changing it in
-   the guest (macOS ignores it).
+   guest changes. The two cards are the account's: do not run copies from two accounts of one Mac at once. What does
+   not work: another MAC address in the configuration (the restore fails), and changing it in the guest (macOS ignores
+   it).
 4. **The framework's helper process outlives its VM's owner for a moment.** It still counts against the limit and still
    writes to the disk, so an owner waits until nobody has the disk open. A slot records its VM's directory. After an
    owner is killed, the next VM in the slot waits for the helper too, and then removes that directory and any snapshot
    it had begun, whichever data directory they are in. Nothing searches for VMs.
 5. **A snapshot is the memory, the disk, the firmware's storage and the configuration, taken together.** The disk is
    complete only after the helper has ended, so saving ends the VM: `--stop` is required. The files are gathered in a
-   directory named after the VM and published with one rename. An existing tag is refused. If the last steps fail, the
-   VM's files are kept and the error says where.
+   directory named after the VM and published with one rename. An existing tag is refused. If the VM ends and
+   there is no snapshot, what is left of it is kept and the error says where.
 6. **A save needs the same macOS build and Mac model.** fcvm records both and refuses a restore when either differs,
    before it takes a slot. So a macOS update means making every snapshot again. Apple may also refuse a save on another
    Mac of the same model.
