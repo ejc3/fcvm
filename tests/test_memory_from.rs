@@ -33,7 +33,8 @@ enum End {
 /// Run fcvm to its end.
 async fn fcvm(args: &[&str]) -> Result<std::process::Output> {
     let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
-    command.args(args);
+    // Some tests read what a command says it does, whatever the caller's RUST_LOG.
+    command.args(args).env("RUST_LOG", "fcvm=info");
     common::set_test_pdeathsig(&mut command);
     let out = command.output().await?;
     ensure!(
