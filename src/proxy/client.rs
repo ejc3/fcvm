@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::document::Document;
-use super::packet::too_long;
+use super::packet::{too_long, Questions};
 use super::wire::{self, Answer, Ask, Batch, Kind, Terms};
 use super::{listen_for_life, packet_was_refused, Place, ALIVE_EVERY};
 use crate::network::tun_forward::PacketIo;
@@ -57,6 +57,8 @@ impl std::error::Error for Refused {}
 struct Link {
     input: BufReader<ReadHalf<TlsStream<TcpStream>>>,
     output: WriteHalf<TlsStream<TcpStream>>,
+    /// The name server of a proxy that has agreed to carry.
+    resolver: Option<std::net::Ipv4Addr>,
 }
 
 impl Link {
@@ -74,6 +76,7 @@ impl Link {
             anyhow::Ok(Self {
                 input: BufReader::with_capacity(1 << 17, input),
                 output,
+                resolver: None,
             })
         };
         tokio::time::timeout(ATTEMPT, opening)
@@ -89,7 +92,11 @@ impl Link {
             wire::read_json(&mut self.input, Kind::Answer).await
         };
         let answer = tokio::time::timeout(ATTEMPT, asking).await;
-        Ok(answer.map_err(|_| anyhow::anyhow!("no answer within {ATTEMPT:?}"))??)
+        let answer = answer.map_err(|_| anyhow::anyhow!("no answer within {ATTEMPT:?}"))??;
+        if let Answer::Carrying(terms) = &answer {
+            self.resolver = terms.resolver;
+        }
+        Ok(answer)
     }
 }
 
@@ -287,6 +294,7 @@ impl Session {
             proxies: self.proxies.clone(),
             live: Mutex::default(),
             changed: tokio::sync::Notify::new(),
+            questions: Questions::default(),
         });
         let links = std::mem::take(&mut self.links);
         Ok(async move {
@@ -333,6 +341,7 @@ struct Host<I> {
     proxies: Proxies,
     live: Mutex<Vec<Arc<Live>>>,
     changed: tokio::sync::Notify,
+    questions: Questions,
 }
 
 impl<I: PacketIo + 'static> Host<I> {
@@ -389,7 +398,11 @@ impl<I: PacketIo + 'static> Host<I> {
 
     /// Use a tunnel until it is lost, and say how that was.
     async fn live(&self, index: usize, link: Link) -> Result<std::io::Error> {
-        let Link { input, output } = link;
+        let Link {
+            input,
+            output,
+            resolver,
+        } = link;
         let live = Arc::new(Live {
             index,
             output: tokio::sync::Mutex::new(output),
@@ -400,7 +413,7 @@ impl<I: PacketIo + 'static> Host<I> {
         self.changed.notify_one();
         let heard = AtomicBool::new(true);
         let lost = tokio::select! {
-            lost = self.to_guest(input, &heard) => lost,
+            lost = self.to_guest(input, resolver, &heard) => lost,
             error = say_alive(&live) => Ok(error),
             _ = listen_for_life(&heard, &live.dead) => Ok(std::io::ErrorKind::TimedOut.into()),
         };
@@ -412,17 +425,23 @@ impl<I: PacketIo + 'static> Host<I> {
     async fn to_guest(
         &self,
         mut input: BufReader<ReadHalf<TlsStream<TcpStream>>>,
+        resolver: Option<std::net::Ipv4Addr>,
         heard: &AtomicBool,
     ) -> Result<std::io::Error> {
         let mut body = Vec::with_capacity(wire::MAX_BODY);
         loop {
             match wire::read(&mut input, &mut body).await {
-                Ok(Some(Kind::Packet)) => match self.io.send(&body).await {
-                    Err(error) if !packet_was_refused(&error) => {
-                        return Err(error).context("the namespace's TUN failed");
+                Ok(Some(Kind::Packet)) => {
+                    if let Some(resolver) = resolver {
+                        self.questions.received(&mut body, resolver);
                     }
-                    _ => {}
-                },
+                    match self.io.send(&body).await {
+                        Err(error) if !packet_was_refused(&error) => {
+                            return Err(error).context("the namespace's TUN failed");
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(Some(Kind::Alive)) => {}
                 Ok(Some(kind)) => {
                     return Ok(std::io::Error::other(format!("a {kind:?} frame")));
@@ -473,6 +492,7 @@ impl<I: PacketIo + 'static> Host<I> {
     async fn take(&self, read: std::io::Result<usize>, batch: &mut Batch) -> Result<()> {
         let length = read.context("the namespace's TUN failed")?;
         if length <= self.terms.mtu as usize {
+            self.questions.sent(&mut batch.room()[..length]);
             batch.keep(Kind::Packet, length);
         } else if let Some(error) = too_long(&batch.room()[..length], self.terms.mtu) {
             let _ = self.io.send(&error).await;
@@ -593,5 +613,117 @@ mod tests {
         let mut refused = session(directory.path(), vec![address]);
         refused.claim().await.unwrap_err();
         assert!(!refused.may_be_ours());
+    }
+
+    /// The namespace's TUN: what the guest sends, and what it is given.
+    struct Guest {
+        sends: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        given: tokio::sync::mpsc::Sender<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PacketIo for Guest {
+        async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.sends.lock().await.recv().await {
+                Some(packet) => {
+                    buf[..packet.len()].copy_from_slice(&packet);
+                    Ok(packet.len())
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+            let _ = self.given.send(packet.to_vec()).await;
+            Ok(())
+        }
+    }
+
+    /// A datagram of four bytes, without a UDP checksum.
+    fn datagram(from: ([u8; 4], u16), to: ([u8; 4], u16)) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 32, 0, 0, 0, 0, 64, 17, 0, 0];
+        packet.extend(from.0);
+        packet.extend(to.0);
+        for word in [from.1, to.1, 12, 0, 0, 0] {
+            packet.extend(word.to_be_bytes());
+        }
+        packet
+    }
+
+    /// The proxy has every answer of its name server come from 10.0.2.3, also one to a guest that
+    /// asked the server by its own address.
+    #[tokio::test]
+    async fn an_answer_comes_from_the_address_the_guest_asked() {
+        const GUEST: [u8; 4] = [10, 0, 2, 100];
+        const KNOWN: [u8; 4] = [10, 0, 2, 3];
+        const SERVER: [u8; 4] = [192, 0, 2, 53];
+        let directory = tempfile::tempdir().unwrap();
+        super::super::tls::make(directory.path(), &["a".to_string()]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let acceptor = super::super::tls::server(&directory.path().join("proxy")).unwrap();
+        // Answers each question from 10.0.2.3, as a proxy does with those of its name server.
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let (mut input, mut output) = tokio::io::split(stream);
+            let _: u32 = wire::read_json(&mut input, Kind::Hello).await.unwrap();
+            let _: Ask = wire::read_json(&mut input, Kind::Ask).await.unwrap();
+            let terms = serde_json::json!({"carrying": {
+                "address": "100.64.0.9", "store": "one", "mtu": 1500, "resolver": "192.0.2.53",
+            }});
+            wire::write_json(&mut output, Kind::Answer, &terms)
+                .await
+                .unwrap();
+            let (questions, mut asked) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let mut body = Vec::new();
+                while let Ok(Some(kind)) = wire::read(&mut input, &mut body).await {
+                    if kind == Kind::Packet {
+                        let port = u16::from_be_bytes([body[20], body[21]]);
+                        let _ = questions.send(port).await;
+                    }
+                }
+            });
+            let mut alive = tokio::time::interval(ALIVE_EVERY);
+            loop {
+                let (kind, body) = tokio::select! {
+                    port = asked.recv() => match port {
+                        Some(port) => (Kind::Packet, datagram((KNOWN, 53), (GUEST, port))),
+                        None => return,
+                    },
+                    _ = alive.tick() => (Kind::Alive, Vec::new()),
+                };
+                wire::write(&mut output, kind, &body).await.unwrap();
+                output.flush().await.unwrap();
+            }
+        });
+        let tls = directory.path().join("a");
+        let proxies = Proxies {
+            addresses: vec![address],
+            tls,
+        };
+        let mut session = proxies.open(Vec::new()).await.unwrap();
+        let (sends, outgoing) = tokio::sync::mpsc::channel(8);
+        let (given, mut answers) = tokio::sync::mpsc::channel(8);
+        let guest = Guest {
+            sends: tokio::sync::Mutex::new(outgoing),
+            given,
+        };
+        let cancel = CancellationToken::new();
+        let carried = tokio::spawn(session.carry(guest, cancel.clone()).unwrap());
+        for (port, asked) in [(40000, SERVER), (40001, KNOWN), (40000, KNOWN)] {
+            sends
+                .send(datagram((GUEST, port), (asked, 53)))
+                .await
+                .unwrap();
+            let answer = tokio::time::timeout(Duration::from_secs(120), answers.recv())
+                .await
+                .expect("an answer for the guest")
+                .unwrap();
+            assert_eq!(answer[12..16], asked, "the answer for port {port}");
+        }
+        cancel.cancel();
+        carried.await.unwrap().unwrap();
     }
 }

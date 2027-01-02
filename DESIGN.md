@@ -2244,7 +2244,10 @@ carries it. The guest's resolv.conf is rewritten with the resolvers and search d
 boot on the restoring host would give it, unless the snapshot was made with `--dns`; a
 restore that cannot write it fails. A running container that has the guest's list gets the
 new one too. A container with a resolv.conf of its own, or with other name servers in it,
-keeps what it has.
+keeps what it has. So the pre-start snapshot key does not hold the host's resolvers, and
+hosts in two regions share one. It does hold them on a host for which a restore chooses
+none: a routed one with no IPv6 name server and no AWS VPC search domain, where a boot
+probes the AWS resolver and a restore does not. The startup snapshot's name holds them always.
 
 #### A server's write sets (`fcvm serve`)
 
