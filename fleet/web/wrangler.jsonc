@@ -44,6 +44,8 @@
       "observability": { "logs": { "enabled": false }, "traces": { "enabled": false } }, // forwards nothing, so it has none of those to keep
       "vars": {
         "FLEET_COORD_URL": "wss://fleet-api.fcvm.dev/live",
+        "FLEET_MOVES_URL": "wss://moves.fcvm.dev/events",
+        "FLEET_MOVES_VM_URL": "wss://vm.moves.fcvm.dev/",
         "FLEET_TILES_SUBZONE": "tiles.fcvm.dev",
         "FLEET_TURNSTILE_SITE_KEY": "PLACEHOLDER-set-by-ejc3-aws-A2"
       }

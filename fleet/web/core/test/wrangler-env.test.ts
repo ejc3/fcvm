@@ -40,9 +40,11 @@ describe("the production Worker", () => {
     expect(prod["preview_urls"]).toBe(false);
   });
 
-  it("names the prod coordinator, the prod tiles' subzone, and a placeholder Turnstile site key", () => {
+  it("names the prod coordinator, the moves demo's prod machines, the prod tiles' subzone, and a placeholder Turnstile site key", () => {
     expect(vars).toEqual({
       FLEET_COORD_URL: "wss://fleet-api.fcvm.dev/live",
+      FLEET_MOVES_URL: "wss://moves.fcvm.dev/events",
+      FLEET_MOVES_VM_URL: "wss://vm.moves.fcvm.dev/",
       FLEET_TILES_SUBZONE: "tiles.fcvm.dev",
       FLEET_TURNSTILE_SITE_KEY: "PLACEHOLDER-set-by-ejc3-aws-A2",
     });

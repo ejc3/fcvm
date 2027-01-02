@@ -146,8 +146,9 @@ a, button { touch-action: manipulation; }
   .phone > .views { margin: -8px 6px -6px; }
 }
 @media (max-width: 460px) {
-  /* A deployment with every view has more links than a narrow phone's line: the last wraps. */
+  /* A deployment with every view has more links than a narrow phone's line: two rows of four. */
   .mode-switch { flex-wrap: wrap; }
+  .views[data-moves] .mode-switch { display: grid; grid-template-columns: repeat(4, 1fr); }
   .mode-link { padding: 0 3px; font-size: 14px; letter-spacing: -0.025em; }
   .mode-link[aria-current="page"]::after { left: 3px; right: 3px; }
 }
