@@ -12,11 +12,11 @@ struct StoreTests {
   }
 
   /// A VM in slot `n`, with files as `Owner` leaves them while it runs. Its process ends when the lock is released.
-  func vm(_ n: Int, name: String, in other: Store? = nil, of tag: String? = nil) throws -> (dir: URL, lock: Lock) {
+  func vm(_ n: Int, name: String, in other: Store? = nil, with key: String = "k") throws -> (dir: URL, lock: Lock) {
     let dir = (other ?? store).vms.appending(path: name)
     try store.use(n, for: dir)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-    try writeJSON(State(id: name, name: name, pid: getpid(), snapshot: tag, slot: n), dir.appending(path: "state.json"))
+    try writeJSON(State(id: name, name: name, pid: getpid(), snapshot: nil, key: key, slot: n), dir.appending(path: "state.json"))
     try Data("disk".utf8).write(to: dir.appending(path: "disk.img"))
     return (dir, try #require(try Lock(dir.appending(path: "lock"))))
   }
@@ -222,13 +222,13 @@ struct StoreTests {
     var lines: [String] = []
     for s in State.Status.allCases { for e in Event.allCases { lines.append("\(s), \(e): \(s.after(e).map { "\($0)" } ?? "refused")") } }
     for h in all { for m in all { for f in all { lines.append("left: \(yes("helper", h)), \(yes("mark", m)), \(yes("files", f)): \(Left(helper: h, mark: m, files: f))") } } }
-    for s in all { for a in all { for h in all { lines.append("other: \(yes("same snapshot", s)), \(yes("alive", a)), \(yes("helper", h)): \(Turn(sameSnapshot: s, alive: a, helper: h))") } } }
+    for s in all { for a in all { for h in all { lines.append("other: \(yes("same key", s)), \(yes("alive", a)), \(yes("helper", h)): \(Turn(sameKey: s, alive: a, helper: h))") } } }
     let table = URL(filePath: #filePath).appending(path: "../../../../verify/SlotVerify/table.txt").standardizedFileURL
     #expect(try String(contentsOf: table, encoding: .utf8) == lines.map { $0 + "\n" }.joined())
   }
 
-  @Test func oneCopyOfASnapshotRunsAtATime() async throws {
-    let copy = try vm(1, name: "copy", of: "t")
+  @Test func oneVMWithAKeyRunsAtATime() async throws {
+    let copy = try vm(1, name: "copy", with: "t")
     await #expect(throws: Failure.self) { try await store.alone("t") }
     try await store.alone("other")
     copy.lock.release()
@@ -242,6 +242,32 @@ struct StoreTests {
     await #expect(throws: Failure.self) { try await store.alone("t", patience: .milliseconds(50)) }
     helper.terminate()
     try await store.alone("t")
+  }
+
+  @Test func aCopyWaitsForOneThatIsEnding() async throws {
+    let copy = try vm(1, name: "copy", with: "t")
+    var state = try readJSON(State.self, copy.dir.appending(path: "state.json"))
+    state.status = .ended
+    try writeJSON(state, copy.dir.appending(path: "state.json"))
+    try await store.alone("t")
+  }
+
+  @Test func lookingForRunningVMsPutsNothingInADirectoryThatIsBeingRemoved() throws {
+    let leaving = try vm(1, name: "leaving")
+    leaving.lock.release()
+    try FileManager.default.removeItem(at: leaving.dir.appending(path: "lock"))
+    #expect(try store.running().isEmpty)
+    #expect(!exists(leaving.dir.appending(path: "lock")))
+  }
+
+  /// As when a VM's process is killed while its ssh runs: nothing unlocks, and the file is closed.
+  @Test func aProgramThatIsRunningDoesNotHaveItsParentsLocks() throws {
+    let path = store.root.appending(path: "held"), fd = open(path.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    let child = try Child(["/bin/sleep", "60"], quiet: true)
+    defer { child.terminate() }
+    close(fd)
+    #expect(try Lock(path) != nil)
   }
 
   @Test func aMarkLeftAfterASnapshotWasPublishedKeepsNothing() async throws {

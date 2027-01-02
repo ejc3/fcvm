@@ -46,11 +46,11 @@ import Foundation
       throw Failure(tag == nil ? "a VM to be saved needs both slots, and another VM is running" : "two VMs are running, and macOS allows no more")
     }
 
-    let id = UUID().uuidString.prefix(8).lowercased()
-    let dir = store.vms.appending(path: id), state = State(id: id, name: name, pid: getpid(), snapshot: tag, slot: slot)
+    let id = UUID().uuidString.replacing("-", with: "").prefix(16).lowercased()
+    let dir = store.vms.appending(path: id), state = State(id: id, name: name, pid: getpid(), snapshot: tag, key: spec.key, slot: slot)
     let naming = try store.names()
     guard try !store.running().contains(where: { $0.name == name }) else { throw Failure("a VM named \(name) is running") }
-    if let tag { try await store.alone(tag) }
+    if tag != nil { try await store.alone(spec.key) }
     for n in slot.map({ [$0] }) ?? [1, 2] { try store.use(n, for: dir) }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     let mine = try Lock(dir.appending(path: "lock"), wait: true)!
@@ -193,6 +193,9 @@ import Foundation
   /// Ends the VM and removes its files, unless a save failed that needs them. A helper that will not end keeps them, for the slot's next VM to wait on.
   private func finish() async throws {
     if let path = try? Control.path(state.id) { unlink(path) }
+    // A copy that wants to start waits for this one from here on, and is not refused.
+    state.status = .ended
+    try? writeJSON(state, dir.appending(path: "state.json"))
     try await machine?.end()
     machine = nil
     if try !store.isKept(dir) { try? FileManager.default.removeItem(at: dir) }

@@ -26,11 +26,11 @@ left: helper, no mark, no files: wait
 left: helper, no mark, files: wait
 left: helper, mark, no files: wait
 left: helper, mark, files: wait
-other: no same snapshot, no alive, no helper: go
-other: no same snapshot, no alive, helper: go
-other: no same snapshot, alive, no helper: go
-other: no same snapshot, alive, helper: go
-other: same snapshot, no alive, no helper: go
-other: same snapshot, no alive, helper: wait
-other: same snapshot, alive, no helper: refuse
-other: same snapshot, alive, helper: refuse
+other: no same key, no alive, no helper: go
+other: no same key, no alive, helper: go
+other: no same key, alive, no helper: go
+other: no same key, alive, helper: go
+other: same key, no alive, no helper: go
+other: same key, no alive, helper: wait
+other: same key, alive, no helper: refuse
+other: same key, alive, helper: refuse

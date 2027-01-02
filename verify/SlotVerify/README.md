@@ -9,7 +9,8 @@ call to the system can fail.
 `Proofs.lean` proves, for any number of VMs and any order of starts, saves, stops, failures, kills and helpers that end late
 (`Slot.good`):
 
-- No network card is plugged into two VMs, and no two VMs use one snapshot's key.
+- No network card is plugged into two VMs, and no two VMs use one key. macOS makes the key when a VM is started from an
+  image, and the VM's snapshots and the snapshots of their copies all have it.
 - Nobody moves or removes a disk that a helper has open.
 - A VM that ended while it was saved is a snapshot, or its files are still there.
 - The files of a VM whose process is gone were kept on purpose, or a slot's record leads to them.
@@ -25,7 +26,7 @@ From every such state in which the earlier processes and helpers are gone, a new
 | `waits`: the next VM waits until nobody has the last one's disk open | two VMs have one card |
 | `cleans`: it removes what that VM left before it writes its own record | a disk nothing leads to |
 | `insists`: it does not go on when that fails | the same |
-| `oneCopy`: one copy of a snapshot runs at a time | two VMs use one key, and macOS refuses the second |
+| `oneCopy`: one VM with a key runs at a time | two VMs use one key, and macOS refuses the second |
 | `recordsFirst`: a VM writes its record before it makes its directory | a disk nothing leads to |
 | `ends`: a process waits for its own VM's helper before it touches the disk | the disk is removed under it |
 | `marksFirst`: a save marks the directory before it ends the VM | a kill, and the next VM removes the only copy |
@@ -46,13 +47,14 @@ with a fake VM cover it for a save (the mark before the end, the files after it)
 
 | Assumption | Checked |
 |---|---|
-| The system gives a lock back when its process is gone, and `LOCK_UN` frees it although a program being started has a copy | `aReleasedLockIsFreeWhileAProgramBeingStartedHasACopy`, `theNextVMInASlotRemovesWhatAKilledOneLeftInAnyDataDirectory` |
+| The system gives a lock back when its process is gone, although a program it started still runs, and `LOCK_UN` frees it although one being started has a copy | `aProgramThatIsRunningDoesNotHaveItsParentsLocks`, `aReleasedLockIsFreeWhileAProgramBeingStartedHasACopy`, `theNextVMInASlotRemovesWhatAKilledOneLeftInAnyDataDirectory` |
 | When nobody has the disk open, the helper is gone and its card is free | measured: a copy started in the place of one that was killed |
-| Two copies of one snapshot cannot run together, and two snapshots of two VMs can | measured on macOS 27: the second restore fails, 3 of 3; two snapshots ran 16 tests |
+| Two VMs with one key cannot run together, and two with a key each can, also from one image | measured on macOS 27: the second restore of one snapshot fails, 3 of 3; snapshots of two VMs started from one image ran 16 tests side by side |
 | A rename happens whole or not at all | the file system's promise. A power cut is not modelled |
 
 Left out: VMs of other programs, which count against Apple's limit and hold no slot; a second account on the Mac, which has
-slots of its own and the same two cards; a snapshot being read, made or removed by two commands (the tag's lock); and two VMs
+slots of its own and the same two cards; the small directory, without a disk, that is left when a process is killed just
+after it published a snapshot; a snapshot being read, made or removed by two commands (the tag's lock); and two VMs
 of one name.
 
 What is kept stays until somebody removes it: the next VM in the slot says where it is and writes over the record.

@@ -99,7 +99,7 @@ theorem breaks_ends : Broken { ends := false } :=
 
 /-- A save's process is killed when its VM has ended, and the next VM removes the only copy. -/
 theorem breaks_marksFirst : Broken { marksFirst := false } :=
-  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .kill 0, .take 2, .clean 2]) (bad := lost) (by decide) lost.bad
+  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .endsForSave 0, .kill 0, .take 2, .clean 2]) (bad := lost) (by decide) lost.bad
 
 /-- The disk is full: the memory is not written, the VM does not run on, and its process removes its files. -/
 theorem breaks_asksFirst : Broken { asksFirst := false } :=
@@ -107,16 +107,16 @@ theorem breaks_asksFirst : Broken { asksFirst := false } :=
 
 /-- A save fails after its VM has ended, and one that was waiting for it removes what is left. -/
 theorem breaks_once : Broken { once := false } :=
-  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .move 0, .fail 0, .saveAgain 0, .leave 0])
+  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .endsForSave 0, .move 0, .fail 0, .saveAgain 0, .leave 0])
     (bad := lost) (by decide) lost.bad
 
 /-- The disk fills up while the snapshot is put in place, and the process removes the VM's files as it goes. -/
 theorem breaks_heeds : Broken { heeds := false } :=
-  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .fail 0, .leave 0]) (bad := lost) (by decide) lost.bad
+  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .endsForSave 0, .fail 0, .leave 0]) (bad := lost) (by decide) lost.bad
 
 /-- The mark goes before the snapshot is there, and the process is killed in between. -/
 theorem breaks_unmarksLast : Broken { unmarksLast := false } :=
-  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .unmarkEarly 0, .move 0, .kill 0, .take 2, .clean 2])
+  After.broken (ls := up 0 ++ [.save 0, .helperEnds 0, .endForSave 0, .endsForSave 0, .unmarkEarly 0, .move 0, .kill 0, .take 2, .clean 2])
     (bad := lost) (by decide) lost.bad
 
 /-- A VM that has left still has its slot. -/

@@ -29,10 +29,9 @@ enum Left {
   init(helper: Bool, mark: Bool, files: Bool) { self = helper ? .wait : mark && files ? .keep : .remove }
 }
 
-/// Whether a copy of a snapshot may start, by another VM. A snapshot has its VM's identity key, and macOS lets one VM at a
-/// time use it: the restore of a second copy fails.
+/// Whether a copy may start, by another VM. See `Spec.key`.
 enum Turn {
   case go, wait, refuse
 
-  init(sameSnapshot: Bool, alive: Bool, helper: Bool) { self = !sameSnapshot ? .go : alive ? .refuse : helper ? .wait : .go }
+  init(sameKey: Bool, alive: Bool, helper: Bool) { self = !sameKey ? .go : alive ? .refuse : helper ? .wait : .go }
 }

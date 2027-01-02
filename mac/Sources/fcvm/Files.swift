@@ -12,9 +12,9 @@ func errnoText() -> String { String(cString: strerror(errno)) }
 final class Lock {
   private var fd: Int32
 
-  /// nil when somebody else holds it in a way that excludes this one.
-  init?(_ path: URL, shared: Bool = false, wait: Bool = false) throws {
-    fd = open(path.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+  /// nil when somebody else holds it in a way that excludes this one. Without `create` the file has to be there.
+  init?(_ path: URL, shared: Bool = false, wait: Bool = false, create: Bool = true) throws {
+    fd = open(path.path, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0o600)
     guard fd >= 0 else { throw Failure("opening \(path.path): \(errnoText())") }
     while flock(fd, (shared ? LOCK_SH : LOCK_EX) | (wait ? 0 : LOCK_NB)) != 0 {
       if errno == EINTR { continue }
@@ -202,23 +202,24 @@ struct Store {
       // The directory can go at any moment, and then the VM has ended.
       guard let state = try? readJSON(State.self, dir.appending(path: "state.json")), !found.contains(where: { $0.id == state.id }) else { continue }
       do {
-        if try Lock(dir.appending(path: "lock"), shared: true) == nil { found.append(state) }
-      } catch where !FileManager.default.fileExists(atPath: dir.path) { continue }
+        // Made here, the file would be in the way of whoever is removing the directory.
+        if try Lock(dir.appending(path: "lock"), shared: true, create: false) == nil { found.append(state) }
+      } catch where !FileManager.default.fileExists(atPath: dir.appending(path: "lock").path) { continue }
     }
     return found
   }
 
-  /// Returns when a copy of `tag` may start, or throws when another one runs. A copy whose process was killed has a slot's
-  /// record until the next VM there, and its helper may still use the snapshot's key. The caller holds `names`.
-  func alone(_ tag: String, patience: Duration = .seconds(30)) async throws {
+  /// Returns when a copy with `key` may start, or throws when another VM with it runs. One that is ending, or whose process
+  /// was killed, has a slot's record, and its helper may still use the key. The caller holds `names`.
+  func alone(_ key: String, patience: Duration = .seconds(30)) async throws {
     for dir in try (1...2).compactMap(last) {
       guard let state = try? readJSON(State.self, dir.appending(path: "state.json")) else { continue }
-      let disk = dir.appending(path: "disk.img"), alive = try running().contains { $0.id == state.id }
-      switch Turn(sameSnapshot: state.snapshot == tag, alive: alive, helper: try !users(of: disk).isEmpty) {
+      let disk = dir.appending(path: "disk.img"), alive = try state.status != .ended && running().contains { $0.id == state.id }
+      switch Turn(sameKey: state.key == key, alive: alive, helper: try !users(of: disk).isEmpty) {
       case .go: continue
       case .wait: try await closed(disk, patience: patience)
       case .refuse:
-        throw Failure("a copy of \(tag) is running (\(state.name)), and macOS runs one copy of a snapshot at a time: for two VMs at once, make two snapshots")
+        throw Failure("\(state.name) runs from the same `fcvm vm run`, and macOS runs one of its copies at a time: for two VMs at once, make a snapshot from each of two `fcvm vm run`s")
       }
     }
   }

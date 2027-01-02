@@ -25,7 +25,7 @@ structure Rules where
   cleans : Bool := true
   /-- It does not go on in a slot when that fails. -/
   insists : Bool := true
-  /-- A copy starts only when no other copy of its snapshot runs, or has left a helper. -/
+  /-- A copy starts only when no other copy with its key runs, or has left a helper. -/
   oneCopy : Bool := true
   /-- A VM writes its record before it makes its directory. -/
   recordsFirst : Bool := true
@@ -66,7 +66,9 @@ inductive At
   | runs
   /-- A save has begun. -/
   | saving
-  /-- The memory is written and the VM has ended, for good. -/
+  /-- The memory is written and the VM has ended, for good. Its helper may still be there. -/
+  | ending
+  /-- The helper is gone too. -/
   | ended
   /-- The disk is with the snapshot being made. -/
   | moved
@@ -128,8 +130,8 @@ inductive Turn | go | wait | refuse
   deriving DecidableEq, Repr
 
 /-- Whether a copy may start, by another VM that a record names. -/
-def mayStart (r : Rules) (sameSnapshot runs helper : Bool) : Turn :=
-  if !(r.oneCopy && sameSnapshot) then .go else if runs then .refuse else if helper then .wait else .go
+def mayStart (r : Rules) (sameKey runs helper : Bool) : Turn :=
+  if !(r.oneCopy && sameKey) then .go else if runs then .refuse else if helper then .wait else .go
 
 /-- What a VM's process says of it. -/
 inductive Status | starting | ready | saving | ended
@@ -152,7 +154,7 @@ def Status.after : Status → Event → Option Status
 
 def At.status : At → Status
   | .runs => .ready
-  | .saving | .ended | .moved | .published => .saving
+  | .saving | .ending | .ended | .moved | .published => .saving
   | .stopping | .gone => .ended
   | _ => .starting
 
@@ -160,7 +162,7 @@ def At.status : At → Status
 
 /-- From its record until it stops. -/
 def At.owns : At → Bool
-  | .recorded | .made | .runs | .saving | .ended | .moved | .published => true
+  | .recorded | .made | .runs | .saving | .ending | .ended | .moved | .published => true
   | _ => false
 
 def VM.files (vm : VM) : Bool := vm.disk = .dir || vm.disk = .staging
@@ -170,7 +172,7 @@ def VM.removed (r : Rules) (vm : VM) : VM :=
   if dealWith r false vm.mark vm.files = .keep then vm
   else { vm with disk := if vm.disk = .snapshot then .snapshot else .none, mark := false }
 
-/-- It uses its snapshot's key, or is about to. -/
+/-- It uses its key, or is about to. -/
 def VM.active (vm : VM) : Bool := vm.here.owns || vm.helper
 
 /-- Every record lets the copy `v` start. -/
@@ -182,7 +184,7 @@ def State.lets (s : State) (r : Rules) (of : Nat → Option Nat) (v : Nat) : Boo
 inductive Label
   | take (v : Nat) | busy (v : Nat) | clean (v : Nat) | cleanFails (v : Nat) | tired (v : Nat) | short (v : Nat)
   | record (v : Nat) | make (v : Nat) | start (v : Nat)
-  | save (v : Nat) | resume (v : Nat) | saveFails (v : Nat) | endForSave (v : Nat) | unmarkEarly (v : Nat) | move (v : Nat)
+  | save (v : Nat) | resume (v : Nat) | saveFails (v : Nat) | endForSave (v : Nat) | endsForSave (v : Nat) | unmarkEarly (v : Nat) | move (v : Nat)
   | publish (v : Nat) | unmark (v : Nat) | fail (v : Nat) | saveAgain (v : Nat)
   | stop (v : Nat) | leave (v : Nat) | kill (v : Nat) | helperEnds (v : Nat)
   deriving DecidableEq, Repr
@@ -194,7 +196,7 @@ def both (of : Nat → Option Nat) (v : Nat) : Bool := (of v).isNone
 def onward (of : Nat → Option Nat) (s : State) (v : Nat) (slot : Slot) : At :=
   if both of v then (if slot = false then .second else if s.lock false = some v then .ready else .short) else .ready
 
-/-- One step. `of v`: the snapshot that `v` is a copy of. -/
+/-- One step. `of v`: the VM made from an image whose key `v` has, for a copy. A snapshot of a copy passes that key on. -/
 def next (r : Rules) (of : Nat → Option Nat) (s : State) : Label → Option State
   /- The slot it tries is free. -/
   | .take v =>
@@ -248,7 +250,7 @@ def next (r : Rules) (of : Nat → Option Nat) (s : State) : Label → Option St
       some (if r.recordsFirst then t else t.record v)
     else none
   | .save v =>
-    if (s.vms v).here = .runs ∧ both of v then
+    if (s.vms v).here = .runs then
       some (s.set v { s.vms v with here := .saving, mark := r.marksFirst })
     else none
   /- The memory was not written, and the VM runs on. -/
@@ -260,8 +262,10 @@ def next (r : Rules) (of : Nat → Option Nat) (s : State) : Label → Option St
       some (s.set v { s.vms v with here := .stopping, owed := true, mark := (s.vms v).mark && r.asksFirst })
     else none
   | .endForSave v =>
-    if (s.vms v).here = .saving ∧ (r.ends → (s.vms v).helper = false) then
-      some (s.set v { s.vms v with here := .ended, owed := true })
+    if (s.vms v).here = .saving then some (s.set v { s.vms v with here := .ending, owed := true }) else none
+  | .endsForSave v =>
+    if (s.vms v).here = .ending ∧ (r.ends → (s.vms v).helper = false) then
+      some (s.set v { s.vms v with here := .ended })
     else none
   | .unmarkEarly v =>
     if (s.vms v).here = .ended ∧ r.unmarksLast = false then some (s.set v { s.vms v with mark := false }) else none
@@ -274,9 +278,9 @@ def next (r : Rules) (of : Nat → Option Nat) (s : State) : Label → Option St
     if (s.vms v).here = .published then
       some ((s.set v { s.vms v with here := .stopping, mark := false }).give r v)
     else none
-  /- The save failed after the VM had ended. -/
+  /- The save failed after the VM had ended, or its helper did not end in time. -/
   | .fail v =>
-    if (s.vms v).here = .ended ∨ (s.vms v).here = .moved then
+    if (s.vms v).here = .ending ∨ (s.vms v).here = .ended ∨ (s.vms v).here = .moved then
       some (s.set v { s.vms v with here := .stopping })
     else none
   /- Another save of a VM that has ended fails, and removes what it takes for its own. -/
@@ -308,7 +312,7 @@ def Reachable (r : Rules) (of : Nat → Option Nat) (s : State) : Prop := ∃ ls
 def OneEach (s : State) : Prop :=
   ∀ u v x, (s.vms u).helper → (s.vms v).helper → (s.vms u).cards x → (s.vms v).cards x → u = v
 
-/-- No two VMs use one snapshot's key. -/
+/-- No two VMs use one key. -/
 def OneKey (of : Nat → Option Nat) (s : State) : Prop :=
   ∀ u v, (s.vms u).helper → (s.vms v).helper → (of u).isSome → of u = of v → u = v
 

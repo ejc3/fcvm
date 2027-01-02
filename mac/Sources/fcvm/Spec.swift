@@ -15,6 +15,9 @@ struct Spec: Codable, Equatable {
   var cpus: Int
   var memoryMiB: UInt64
   var sshUser, sshKey: String
+  /// Names the identity that macOS gives a VM when it is started from an image. Every snapshot of that VM has it, and so has
+  /// every snapshot of a copy. macOS lets one VM at a time use it: the restore of a second one fails.
+  var key = UUID().uuidString
   /// The macOS build and Mac model that made the save. Apple restores a save only where it was made.
   var hostBuild = Spec.sysctl("kern.osversion"), hostModel = Spec.sysctl("hw.model")
 
@@ -44,6 +47,7 @@ struct State: Codable {
   let id, name: String
   let pid: pid_t
   let snapshot: String?
+  let key: String
   /// 1 or 2 for a copy; nil for a VM being prepared, which has both cards.
   let slot: Int?
   var status: Status = .starting

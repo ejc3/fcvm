@@ -23,7 +23,7 @@ def lines : List String :=
   ++ (bits.flatMap fun h => bits.flatMap fun m => bits.map fun f =>
     s!"left: {yes "helper" h}, {yes "mark" m}, {yes "files" f}: {word (dealWith asDesigned h m f)}\n")
   ++ (bits.flatMap fun s => bits.flatMap fun a => bits.map fun h =>
-    s!"other: {yes "same snapshot" s}, {yes "alive" a}, {yes "helper" h}: {word (mayStart asDesigned s a h)}\n")
+    s!"other: {yes "same key" s}, {yes "alive" a}, {yes "helper" h}: {word (mayStart asDesigned s a h)}\n")
 
 def text : String := String.join lines
 

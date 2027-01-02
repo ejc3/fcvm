@@ -19,6 +19,7 @@ def VM.fits (vm : VM) : Bool :=
     | .made => !vm.helper && vm.disk == .dir && !vm.owed
     | .runs => vm.disk == .dir && !vm.owed
     | .saving => vm.disk == .dir && vm.mark && !vm.owed
+    | .ending => vm.disk == .dir && vm.mark
     | .ended => !vm.helper && vm.disk == .dir && vm.mark
     | .moved => !vm.helper && vm.disk == .staging && vm.mark
     | .published => !vm.helper && vm.disk == .snapshot
@@ -288,6 +289,7 @@ theorem good {of s} (r : Reachable asDesigned of s) : Good of s := (inv r).good
 
 /-- What a step says of its VM, if it is something that the process decides by. -/
 def Label.event : Label → Option (Nat × Event)
+  | .start v => some (v, .answers)
   | .save v => some (v, .save)
   | .resume v => some (v, .runsOn)
   | .saveFails v | .fail v => some (v, .lost)
@@ -305,7 +307,7 @@ theorem follows {of s t l v e} (st : next asDesigned of s l = some t) (is : l.ev
   all_goals subst st
   all_goals rename_i h
   all_goals simp_all [At.status, Status.after, State.set, State.free]
-  all_goals rcases h with h | h <;> simp [h]
+  all_goals rcases h with h | h | h <;> simp [h]
 
 /-! ## And a VM can start again -/
 
