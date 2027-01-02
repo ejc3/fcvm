@@ -4383,7 +4383,8 @@ fn routed_network_for_restore(
 /// host chooses them (`podman run`'s network setup and `build_runtime_boot_args`).
 struct RestoreResolvers {
     /// The network mode's resolver: the source's --dns, else bridged mode's first
-    /// host resolver or routed mode's first IPv6 one; rootless makes no choice.
+    /// host resolver, or routed mode's first IPv6 one or the AWS VPC resolver; rootless
+    /// makes no choice.
     mode_server: Option<String>,
     /// This host's resolv.conf, narrowed for the mode (`GuestBootInputs::for_launch`).
     inputs: super::podman::GuestBootInputs,
@@ -4398,7 +4399,12 @@ fn restore_resolvers(
 ) -> RestoreResolvers {
     let chosen = match mode {
         FcNetworkMode::Bridged => inputs.host_dns().into_iter().next(),
-        FcNetworkMode::Routed => crate::network::first_ipv6_nameserver(&inputs.dns),
+        // A host that names no IPv6 server and is in a VPC (`for_launch` left its one VPC
+        // zone) has the resolver a boot's probe finds there, given without the probe.
+        FcNetworkMode::Routed => crate::network::first_ipv6_nameserver(&inputs.dns).or_else(|| {
+            (!inputs.dns_search().is_empty())
+                .then(|| crate::network::AWS_VPC_IPV6_RESOLVER.to_string())
+        }),
         FcNetworkMode::Rootless => None,
     };
     RestoreResolvers {
@@ -4412,6 +4418,8 @@ impl RestoreResolvers {
     /// resolv.conf as it is. None when a bridged or routed host has no resolver
     /// for the mode: a bridged boot would refuse to start, and a routed boot
     /// would probe the AWS VPC resolver, a 2 s timeout a restore does not pay.
+    /// The pre-start key keeps such a host's resolvers
+    /// (`FirecrackerConfig::restore_sets_resolvers`).
     fn guest_dns(&self, mode: FcNetworkMode) -> Option<super::podman::GuestDns> {
         if !matches!(mode, FcNetworkMode::Rootless) && self.mode_server.is_none() {
             return None;
@@ -12698,6 +12706,22 @@ mod tests {
         let routed = restore_resolvers(FcNetworkMode::Routed, None, v4_only);
         assert_eq!(routed.mode_server, None);
         assert_eq!(routed.guest_dns(FcNetworkMode::Routed), None);
+    }
+
+    /// A routed host in a VPC whose resolv.conf names only an IPv4 server gives the guest
+    /// the VPC's IPv6 resolver and its own region's zone, not the zone of the region the
+    /// snapshot was made in.
+    #[test]
+    fn a_routed_restore_in_a_vpc_gives_the_guest_this_regions_zone() {
+        let inputs = host_inputs(&[(&["10.9.0.2"], &["ec2.internal", "corp.example"])])
+            .for_launch(FcNetworkMode::Routed, &[]);
+        assert_eq!(
+            restore_resolvers(FcNetworkMode::Routed, None, inputs).guest_dns(FcNetworkMode::Routed),
+            Some(dns(
+                &[crate::network::AWS_VPC_IPV6_RESOLVER],
+                &["ec2.internal"]
+            ))
+        );
     }
 
     /// A snapshot made before `dns_override` was recorded names its resolver only in

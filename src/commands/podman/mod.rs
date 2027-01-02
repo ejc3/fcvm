@@ -7003,6 +7003,20 @@ mod tests {
     /// Before FirecrackerConfig carried these fields the keys came out equal
     /// and a cache hit silently served a guest built with the other value.
     fn key_for(args: &RunArgs, inputs: GuestBootInputs) -> String {
+        keyed_config(args, inputs).snapshot_key()
+    }
+
+    /// The startup snapshot's base key, which holds the resolvers the guest boots with.
+    /// The pre-start key leaves them to the restore
+    /// (`two_hosts_resolvers_share_the_pre_start_snapshot_and_not_the_startup_one`).
+    fn startup_key_for(args: &RunArgs, inputs: GuestBootInputs) -> String {
+        keyed_config(args, inputs).startup_snapshot_base_key()
+    }
+
+    fn keyed_config(
+        args: &RunArgs,
+        inputs: GuestBootInputs,
+    ) -> crate::firecracker::FirecrackerConfig {
         use std::path::Path;
         let volume_mappings = parsed_maps(args);
         build_firecracker_config(
@@ -7020,7 +7034,6 @@ mod tests {
             inputs,
             &volume_mappings,
         )
-        .snapshot_key()
     }
 
     /// The `--map` arguments of `args`, parsed. Their host paths have to exist.
@@ -7078,7 +7091,10 @@ mod tests {
             withheld_dns: vec!["169.254.1.1".to_string()],
             ..all()
         };
-        assert_eq!(boot_inputs_key(all()), boot_inputs_key(one_silent()));
+        assert_eq!(
+            startup_key_for(&test_args(), all()),
+            startup_key_for(&test_args(), one_silent())
+        );
         let given = "fcvm_dns=2001:db8::a|2001:db8::b fcvm_dns_search=a.example";
         let boot_args = boot_args_for(&test_args(), one_silent());
         assert!(boot_args.contains(given), "{boot_args}");
@@ -7090,7 +7106,10 @@ mod tests {
                 network,
                 ..test_args()
             };
-            assert_eq!(key_for(&args, all()), key_for(&args, one_silent()));
+            assert_eq!(
+                startup_key_for(&args, all()),
+                startup_key_for(&args, one_silent())
+            );
             assert_eq!(
                 one_silent()
                     .answering()
@@ -7139,7 +7158,7 @@ mod tests {
         let bridged = |servers: &[&str]| {
             let mut args = test_args();
             args.network = NetworkMode::Bridged;
-            key_for(&args, dns(servers))
+            startup_key_for(&args, dns(servers))
         };
         assert_eq!(
             bridged(&["1.1.1.1", "8.8.8.8"]),
@@ -7152,8 +7171,8 @@ mod tests {
             "the first resolver IS emitted to a bridged guest and must change the key"
         );
         assert_ne!(
-            boot_inputs_key(dns(&["1.1.1.1", "8.8.8.8"])),
-            boot_inputs_key(dns(&["1.1.1.1", "9.9.9.9"])),
+            startup_key_for(&test_args(), dns(&["1.1.1.1", "8.8.8.8"])),
+            startup_key_for(&test_args(), dns(&["1.1.1.1", "9.9.9.9"])),
             "rootless mode emits the whole list, so a secondary change must still key"
         );
     }
@@ -7172,7 +7191,7 @@ mod tests {
         let routed = |groups: Vec<crate::network::ResolverGroup>| {
             let mut args = test_args();
             args.network = NetworkMode::Routed;
-            key_for(
+            startup_key_for(
                 &args,
                 GuestBootInputs {
                     dns: groups,
@@ -7238,28 +7257,75 @@ mod tests {
         args
     }
 
+    /// A restore gives the guest the resolvers of the host it runs on, so hosts that differ
+    /// only in those find one pre-start snapshot: an image warmed in one region hits in
+    /// another. A startup snapshot's container already ran with its host's, and a host for
+    /// which a restore chooses no resolver shares neither.
     #[test]
-    fn host_dns_fallback_changes_snapshot_key() {
+    fn two_hosts_resolvers_share_the_pre_start_snapshot_and_not_the_startup_one() {
+        let west = || resolvers(&["10.1.0.2"], &["us-west-2.compute.internal"]);
+        let east = || resolvers(&["10.2.0.2"], &["ec2.internal"]);
+        for network in [
+            NetworkMode::Routed,
+            NetworkMode::Bridged,
+            NetworkMode::Rootless,
+        ] {
+            let args = RunArgs {
+                network,
+                ..test_args()
+            };
+            assert_eq!(
+                key_for(&args, west()),
+                key_for(&args, east()),
+                "{network:?}"
+            );
+            assert_ne!(
+                startup_key_for(&args, west()),
+                startup_key_for(&args, east()),
+                "{network:?}"
+            );
+            assert_ne!(
+                key_for(&args, west()),
+                key_for(&args, GuestBootInputs::default()),
+                "{network:?}: a host with no resolver has none to give a restored guest"
+            );
+        }
+        let routed = RunArgs {
+            network: NetworkMode::Routed,
+            ..test_args()
+        };
+        let named = resolvers(&["2001:db8::53"], &["lab.example"]);
+        assert_eq!(key_for(&routed, west()), key_for(&routed, named));
+        assert_ne!(
+            key_for(&routed, west()),
+            key_for(&routed, resolvers(&["10.1.0.2"], &["corp.example"])),
+            "a restore leaves the guest's resolvers alone on a routed host with no IPv6 \
+             server and no VPC zone"
+        );
+    }
+
+    #[test]
+    fn host_dns_fallback_changes_the_startup_key() {
         let dns = |servers: &[&str]| resolvers(servers, &[]);
         assert_ne!(
-            boot_inputs_key(GuestBootInputs::default()),
-            boot_inputs_key(dns(&["1.1.1.1"])),
+            startup_key_for(&test_args(), GuestBootInputs::default()),
+            startup_key_for(&test_args(), dns(&["1.1.1.1"])),
             "host DNS fallback must change the key"
         );
         assert_ne!(
-            boot_inputs_key(dns(&["1.1.1.1"])),
-            boot_inputs_key(dns(&["8.8.8.8"])),
+            startup_key_for(&test_args(), dns(&["1.1.1.1"])),
+            startup_key_for(&test_args(), dns(&["8.8.8.8"])),
             "hosts with different resolv.conf servers must not share a snapshot"
         );
     }
 
     #[test]
-    fn dns_search_changes_snapshot_key() {
+    fn dns_search_changes_the_startup_key() {
         // Same resolver on both sides, so only the search domains vary and the
         // assertion cannot pass on a difference in the server list.
         assert_ne!(
-            boot_inputs_key(resolvers(&["1.1.1.1"], &[])),
-            boot_inputs_key(resolvers(&["1.1.1.1"], &["corp.example"])),
+            startup_key_for(&test_args(), resolvers(&["1.1.1.1"], &[])),
+            startup_key_for(&test_args(), resolvers(&["1.1.1.1"], &["corp.example"])),
             "DNS search domains must change the key"
         );
     }
