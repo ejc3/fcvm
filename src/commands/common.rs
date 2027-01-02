@@ -6806,9 +6806,10 @@ async fn reflink_disks_to_snapshot(
     Ok(())
 }
 
-/// Atomically replace `final_dir` with `temp_dir`: move any existing dir aside, rename the
-/// temp dir into place, then remove the old. Shared by the snapshot-create paths so a
-/// finalized snapshot directory always appears atomically.
+/// Give `temp_dir` the name `final_dir` in one step. A directory that had the name is at
+/// `temp_dir` then, under the staging record of the create, and is removed from there. Killed
+/// anywhere, a create leaves `final_dir` the generation before or the one after, whole, and
+/// at most a staging directory that the next sweep removes.
 pub(crate) async fn atomic_replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
     failpoint::hit_async("snapshot.install.pre_rename").await;
     let result = replace_dir(temp_dir, final_dir).await;
@@ -6830,15 +6831,11 @@ async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
         .context("the snapshot hand-over task panicked")??;
     }
     if final_dir.exists() {
-        let old = snapshot_sibling(final_dir, "old");
-        let _ = crate::storage::disk::remove_snapshot_dir(&old).await;
-        tokio::fs::rename(final_dir, &old)
-            .await
-            .context("moving old snapshot out of the way")?;
-        tokio::fs::rename(temp_dir, final_dir)
-            .await
-            .context("renaming temp snapshot to final location")?;
-        let _ = crate::storage::disk::remove_snapshot_dir(&old).await;
+        crate::utils::rename_exchange(temp_dir, final_dir)
+            .context("putting the snapshot in the place of the one before it")?;
+        if let Err(error) = crate::storage::disk::remove_snapshot_dir(temp_dir).await {
+            warn!(path = %temp_dir.display(), %error, "the replaced snapshot was not removed; the next launch removes it");
+        }
     } else {
         tokio::fs::rename(temp_dir, final_dir)
             .await
@@ -7966,31 +7963,36 @@ async fn stage_snapshot_files(
 
 /// Make the staged snapshot in `temp_snapshot_dir` ([`stage_snapshot_files`]) the one in
 /// `snapshot_dir`. `memory_file` is the memory file in --memory-dir and its reclaim record.
-/// A failure before the renames removes the staging directory.
+/// `departure` ends the VM of a create that moves it: the staged snapshot is all there is of the
+/// VM then, so whatever can fail but the rename itself comes before. A failure until then removes
+/// the staging directory. `verify/TagVerify` has these steps.
 async fn publish_snapshot_dir(
     temp_snapshot_dir: &Path,
     snapshot_dir: &Path,
     memory_file: Option<(&crate::reclaim::Owner, &Path)>,
+    departure: Option<crate::proxy::Departure>,
 ) -> Result<()> {
-    // A memory file in --memory-dir changes its reclaim record as the last step before the
-    // rename (`hand_memory_file_to_publication`), which keeps the window in which a killed
-    // create leaves an older build's reclaim a record it cannot read as short as it can be.
-    // A `<tag>.old` an earlier crash left, which the rename would remove first, goes before
-    // the handover, so nothing slow remains between the two.
-    if memory_file.is_some() {
-        let _ =
-            crate::storage::disk::remove_snapshot_dir(&snapshot_sibling(snapshot_dir, "old")).await;
-    }
-    let handed = match memory_file {
-        Some((owner, target)) => {
+    let ready = async {
+        // A create killed between this and the rename leaves an older build's reclaim a record
+        // that it cannot read, and it then leaves the memory file alone.
+        if let Some((owner, target)) = memory_file {
             hand_memory_file_to_publication(owner, target, &snapshot_dir.join("memory.bin"))
-                .context("recording the memory file for publication")
+                .context("recording the memory file for publication")?;
         }
-        None => Ok(()),
+        if let Some(departure) = departure {
+            let (staged, dir) = (temp_snapshot_dir.to_path_buf(), snapshot_dir.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                crate::storage::handover::hand_staged_dir(&staged, &dir)
+            })
+            .await
+            .context("the snapshot hand-over task panicked")??;
+            departure.leave().await?;
+        }
+        anyhow::Ok(())
     };
-    if let Err(e) = handed {
+    if let Err(error) = ready.await {
         let _ = crate::storage::disk::remove_snapshot_dir(temp_snapshot_dir).await;
-        return Err(e);
+        return Err(error);
     }
     atomic_replace_dir(temp_snapshot_dir, snapshot_dir).await
 }
@@ -10903,18 +10905,13 @@ pub async fn create_snapshot_core(
     }
     let memory_ms = write_started.elapsed().as_secs_f64() * 1000.0;
     let publish_started = std::time::Instant::now();
-    if let Some(departure) = departure {
-        if let Err(error) = departure.leave().await {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            return Err(error);
-        }
-    }
     publish_snapshot_dir(
         &temp_snapshot_dir,
         snapshot_dir,
         memory_file_owner
             .as_ref()
             .map(|(owner, target)| (owner, target.as_path())),
+        departure,
     )
     .await?;
     let publish_ms = config_ms + publish_started.elapsed().as_secs_f64() * 1000.0;
@@ -11378,7 +11375,7 @@ pub async fn create_snapshot_ch(
         false,
     )
     .await?;
-    publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None).await?;
+    publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None, None).await?;
 
     info!(
         snapshot = %snapshot_config.name,
@@ -13219,6 +13216,32 @@ mod tests {
 
     /// `with_extension` would map "app.v1" onto "app.creating", colliding with an
     /// unrelated tag's files — snapshot_sibling must APPEND instead.
+    /// A tag always names a whole snapshot while its next generation is put in place, and one
+    /// that cannot be put in place leaves the tag as it was.
+    #[tokio::test]
+    async fn replacing_a_snapshot_never_leaves_its_tag_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (tag, staging) = (root.path().join("tag"), root.path().join("tag.creating"));
+        let make = |dir: &Path, generation: &str| {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("config.json"), generation).unwrap();
+        };
+        let named = || std::fs::read_to_string(tag.join("config.json")).ok();
+        let entries = || std::fs::read_dir(root.path()).unwrap().count();
+        make(&staging, "first");
+        super::replace_dir(&staging, &tag).await.unwrap();
+        assert_eq!(named().as_deref(), Some("first"));
+
+        // The next generation is not there: its rename fails.
+        super::replace_dir(&staging, &tag).await.unwrap_err();
+        assert_eq!(named().as_deref(), Some("first"));
+
+        make(&staging, "second");
+        super::replace_dir(&staging, &tag).await.unwrap();
+        assert_eq!(named().as_deref(), Some("second"));
+        assert_eq!(entries(), 1, "the first generation is gone");
+    }
+
     #[test]
     fn snapshot_sibling_appends_suffix_even_with_dotted_tags() {
         assert_eq!(

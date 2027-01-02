@@ -9999,10 +9999,8 @@ mod tests {
             let parent = read_parent_write_set(&tag, "potato-0");
             let creating = crate::commands::common::snapshot_sibling(&tag, "creating");
             write_set_generation(&creating, "potato-0", 2);
-            let old = crate::commands::common::snapshot_sibling(&tag, "old");
-            std::fs::rename(&tag, &old).unwrap();
-            std::fs::rename(&creating, &tag).unwrap();
-            std::fs::remove_dir_all(&old).unwrap();
+            crate::utils::rename_exchange(&creating, &tag).unwrap();
+            std::fs::remove_dir_all(&creating).unwrap();
             let inherited =
                 give_parent_write_set(parent.as_ref(), &tag, &tag.join("memory.bin"), "potato-0");
 

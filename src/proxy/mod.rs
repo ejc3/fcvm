@@ -307,9 +307,17 @@ mod tests {
     fn a_vm_is_dead_before_its_snapshot_is_there_and_claimed_before_it_runs() {
         let common = include_str!("../commands/common.rs");
         let create = body(common, "pub async fn create_snapshot_core(");
+        in_order(&create, &["publish_snapshot_dir(", "departure,)"]);
+        // The staged snapshot is all there is of the VM once it has ended, so nothing that can
+        // fail comes between that and the rename (`verify/TagVerify`).
         in_order(
-            &create,
-            &["departure.leave().await{", "publish_snapshot_dir("],
+            &body(common, "async fn publish_snapshot_dir("),
+            &[
+                "hand_memory_file_to_publication(",
+                "hand_staged_dir(",
+                "departure.leave().await?",
+                "atomic_replace_dir(",
+            ],
         );
         let leave = body(include_str!("mod.rs"), "impl Departure {");
         in_order(

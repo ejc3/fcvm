@@ -743,7 +743,7 @@ mod tests {
             .find("hand_staged_dir(")
             .expect("replace_dir hands its staging");
         let renamed = replace
-            .find("tokio::fs::rename(")
+            .find("rename_exchange(")
             .expect("replace_dir renames");
         assert!(
             handed < renamed,
