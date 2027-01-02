@@ -1143,21 +1143,27 @@ async fn a_stalled_copy_is_stopped_at_its_deadline() {
 /// source, it would leave that server paused for good. It runs to its end.
 #[tokio::test]
 async fn a_slow_fork_snapshot_is_never_killed() {
-    let mut f = fake_with(&[], |c| c.snapshot_deadline = Duration::from_millis(500)).await;
+    // The gold snapshot is there already: it has the same deadline, which no create can meet here.
+    let gold = |snaps: &Path| {
+        let tag = mc_cfg(snaps).gold_tag();
+        std::fs::create_dir_all(snaps.join(&tag)).unwrap();
+        std::fs::write(snaps.join(&tag).join("config.json"), "{}").unwrap();
+        std::fs::write(snaps.join(&tag).join("sessions"), "1").unwrap();
+        std::fs::write(
+            snaps.join(format!("{tag}.minecraft.json")),
+            r#"{"sessions": 1, "server": null, "rootless": true, "tls_dir": null, "publish_tls": false}"#,
+        )
+        .unwrap();
+    };
+    let slow = [("FAKE_SNAPSHOT_SECS", "2")];
+    let deadline = |c: &mut MinecraftCfg| c.snapshot_deadline = Duration::from_millis(500);
+    let mut f = fake_from(&slow, deadline, gold).await;
     f.mc.assign(&[
         assign("mc-1", 0, 1, None, None),
         assign("mc-2", 1, 1, None, None),
     ]);
     f.report("mc-1", "running", 1).await;
     f.report("mc-2", "running", 1).await;
-    // Only now: the gold flow's own snapshot runs at full speed.
-    std::fs::write(
-        f.path.join("fcvm"),
-        std::fs::read_to_string(f.path.join("fcvm"))
-            .unwrap()
-            .replace("exec '", "export FAKE_SNAPSHOT_SECS=2\nexec '"),
-    )
-    .unwrap();
     f.mc.assign(&[
         assign("mc-1", 0, 1, None, None),
         assign("mc-2", 1, 2, Some(("mc-1", 0)), None),

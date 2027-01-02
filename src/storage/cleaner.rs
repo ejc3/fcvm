@@ -4,7 +4,7 @@
 //! `btrfs subvolume delete` only detaches a subvolume. Its tree and every extent reference
 //! it holds are dropped later by the filesystem's cleaner thread, and the cleaner runs when
 //! the transaction kthread wakes it: once a commit interval, 30 s by default. A snapshot
-//! create deletes the generation it replaces (`<tag>.old` and its `disk/`), so on a host
+//! create deletes the generation it replaces (a subvolume, and its `disk/`), so on a host
 //! that sleeps VMs all the time the cleaner finds every generation deleted in the last 30 s
 //! at once. Each generation's subvolume holds a reference on every extent of its memory
 //! file, because the diff written into the next generation copied every leaf of the file's

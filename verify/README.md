@@ -27,6 +27,8 @@ sweep looks at everything the modules it imports declare.
 | The bookkeeping of the `fcvm netpool serve` pool (which namespace is free, lent or being reset) | `PoolVerify`, `Pool` | none: proofs, and a comparison with the Rust `Table` | [`PoolVerify/README.md`](PoolVerify/README.md) |
 | A VM that moves between hosts with its connections (`fcvm proxy`) | `MoveVerify`, `Move` | none: proofs, a broken run for each rule, and a comparison with the Rust `Document` | [`MoveVerify/README.md`](MoveVerify/README.md) |
 | The director of the moves demo (`fleet/moves`) | `DirectorVerify`, `Director` | none: proofs, a broken run for each rule, and a comparison with the Rust `decide` | [`DirectorVerify/README.md`](DirectorVerify/README.md) |
+| The two VM slots of fcvm for macOS (`mac/`) | `SlotVerify`, `Slot` | none: proofs, a broken run for each rule, and `table.txt` for the Swift | [`SlotVerify/README.md`](SlotVerify/README.md) |
+| What a snapshot's tag names while snapshots are made under it | `TagVerify`, `Tag` | none: proofs, and a broken run for each rule | [`TagVerify/README.md`](TagVerify/README.md) |
 
 The rest of this file is about the first.
 

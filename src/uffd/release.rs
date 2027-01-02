@@ -41,8 +41,9 @@
 //! ([`release_unless_in_use`]): dropped at once unless a server or a VM holds the mark, not
 //! left for the next server that starts.
 //!
-//! A snapshot create works in two directories beside the snapshot it writes: `<tag>.creating`
-//! holds the next generation and `<tag>.old` the one it replaces. Its creator holds the tag's
+//! A snapshot create works beside the snapshot it writes: `<tag>.creating` holds the next
+//! generation, and the one it replaces after the two are exchanged. An earlier fcvm moved that
+//! one to `<tag>.old`. Its creator holds the tag's
 //! lock (`<tag>.lock`) exclusively, not a lock on their memory files, and a drop there would
 //! make the create read its own output back from disk. A tag can also end in `.creating` or
 //! `.old` and be a complete snapshot of its own, so the name does not tell them apart and the
