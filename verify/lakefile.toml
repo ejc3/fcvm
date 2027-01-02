@@ -1,5 +1,5 @@
 name = "WakeVerify"
-defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks", "PoolVerify", "MoveVerify", "DirectorVerify", "SlotVerify", "TagVerify"]
+defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks", "PoolVerify", "MoveVerify", "DirectorVerify", "SlotVerify", "TagVerify", "ExecVerify"]
 
 # A warning fails the build: `sorry` is a warning, and so is a `#guard_msgs` that Lean could
 # only partly check.
@@ -73,3 +73,8 @@ globs = ["SlotVerify.*"]
 [[lean_lib]]
 name = "TagVerify"
 globs = ["TagVerify.*"]
+
+# `fcvm exec`'s handshake across snapshots and lost connections (namespace `Exec`).
+[[lean_lib]]
+name = "ExecVerify"
+globs = ["ExecVerify.*"]

@@ -2495,6 +2495,45 @@ pub fn snapshot_exists(snapshot_key: &str) -> bool {
     snapshot_path.join("config.json").exists()
 }
 
+/// A snapshot's `parent_snapshot`, from its config.json: the one its memory was saved as a
+/// difference over. `None` for a snapshot with no parent, and for a name that is no snapshot.
+///
+/// A startup snapshot's parent is the run's pre-start snapshot. Their names do not say so:
+/// the startup one's holds what the pre-start key leaves to the restore.
+pub fn snapshot_parent(name: &str) -> anyhow::Result<Option<String>> {
+    use anyhow::Context;
+    let path = fcvm::paths::snapshot_dir().join(name).join("config.json");
+    let config = match std::fs::read(&path) {
+        Ok(config) => config,
+        // Not a snapshot, or one that another test deleted.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let config: serde_json::Value =
+        serde_json::from_slice(&config).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(config["parent_snapshot"].as_str().map(str::to_string))
+}
+
+/// Every snapshot in the store whose parent is `parent`.
+pub fn snapshots_over(parent: &str) -> anyhow::Result<Vec<String>> {
+    let mut over = Vec::new();
+    for entry in std::fs::read_dir(fcvm::paths::snapshot_dir())? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // A create's own directory is no snapshot, though it can hold a whole one: the one that
+        // it has just replaced. A lock file beside the snapshots is not a directory.
+        if !name.ends_with(".creating")
+            && entry.path().is_dir()
+            && snapshot_parent(&name)?.as_deref() == Some(parent)
+        {
+            over.push(name);
+        }
+    }
+    Ok(over)
+}
+
 /// Delete a snapshot by key (for test cleanup)
 ///
 /// Uses the production generation lock so cleanup cannot race a creator or

@@ -2347,8 +2347,9 @@ fn refuse_a_whole_file_over_the_parents(args: &SnapshotCreateArgs) -> Result<()>
 }
 
 /// `snapshot create --stop`: the snapshot with the source left paused, then the source's
-/// fcvm stopped, also when the snapshot failed. The fcvm process is pinned with a pidfd
-/// before the snapshot, so the signals reach that process and never one that reused its PID.
+/// fcvm stopped, also when the snapshot failed, unless a signal interrupted it in time
+/// (`super::interrupt`). The fcvm process is pinned with a pidfd before the snapshot, so the
+/// signals reach that process and never one that reused its PID.
 async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()> {
     args.stop = true;
     refuse_a_whole_file_over_the_parents(&args)?;
@@ -2406,13 +2407,15 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         ensure_sole_reader(pid, &dir).await?;
         consumed_parent = Some((parent.to_string(), dir));
     }
-    // From here the VM may be paused, so it is stopped on every way out, a panic included
+    // From here the VM may be paused, so it is stopped on every way out but an interrupt that
+    // gave it back (`super::interrupt`), a panic included
     // (a print to a closed stdout panics while the source is still paused).
     let guard = StopOnDrop {
         watch: &watch,
         armed: true,
     };
     args.expect_vm_id = Some(vm_state.vm_id.clone());
+    let moves = args.moves;
     let created = cmd_snapshot_create(args).await;
     let created = match &consumed_parent {
         Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
@@ -2425,10 +2428,23 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         }
         _ => created,
     };
+    let unmoved = moves && crate::proxy::is_unsettled(&vm_state.vm_id);
+    if runs_on(&created, unmoved, consumed_parent.is_some()) {
+        match let_it_run_on(&state_manager, &vm_state).await {
+            Ok(()) => {
+                let mut guard = guard;
+                guard.armed = false;
+                return created.context("the VM did not move, and runs on here");
+            }
+            Err(error) => warn!(pid, error = %format!("{error:#}"), "the VM cannot run on"),
+        }
+    }
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
-    if matches!(&created, Err(error) if error.is::<super::snapshot_overlay::Untouched>()) {
+    if matches!(&created, Err(error) if error.is::<super::snapshot_overlay::Untouched>()
+        || error.is::<super::interrupt::StillRuns>())
+    {
         return created;
     }
     let started = std::time::Instant::now();
@@ -2460,6 +2476,35 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         println!("VM stopped in {stop_ms:.0} ms (fcvm process {pid} exited).");
     }
     created
+}
+
+/// Whether a VM of `--stop` runs on after `created`: when its `--move` failed and nothing has
+/// moved. Not with `--consume-parent`, whose save gives the memory file back that the VM maps. Its
+/// parent's directory cannot say afterwards how far that got, because the parent's lock is free by
+/// then and another command may have removed or replaced it.
+fn runs_on(created: &Result<()>, unmoved: bool, consumes_parent: bool) -> bool {
+    let gave_up = matches!(created, Err(error) if !error.is::<super::interrupt::StillRuns>());
+    gave_up && unmoved && !consumes_parent
+}
+
+/// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
+/// network again. Its connections are as they were, and their other ends have only waited.
+async fn let_it_run_on(state_manager: &StateManager, vm_state: &VmState) -> Result<()> {
+    let _vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
+        &vm_state.vm_runtime_dir(),
+        state_manager,
+        &vm_state.vm_id,
+        super::common::RESTORE_PUBLICATION_LIMIT,
+    )
+    .await?;
+    let vsock_socket_path = super::common::recorded_vsock_socket_path(vm_state)?;
+    crate::firecracker::FirecrackerClient::new(vm_state.vm_runtime_dir().join("firecracker.sock"))?
+        .patch_vm_state(crate::firecracker::api::VmState {
+            state: "Resumed".to_string(),
+        })
+        .await
+        .context("resuming the VM")?;
+    super::common::resume_paused_source(vsock_socket_path, &vm_state.vm_id).await
 }
 
 /// Create snapshot from running VM
@@ -2870,6 +2915,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         {
             warn!(vm_id = %vm_state.vm_id, "VM state file no longer exists; diff parent not cleared");
         }
+        let interrupt = args.stop.then(super::interrupt::Interrupt::default);
         // Memory snapshot: drive the VM's actual control plane. Both backends listen on
         // the same `firecracker.sock` path; the client type + snapshot mechanism differ.
         match vm_state.config.hypervisor {
@@ -2913,6 +2959,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             false => super::common::SourceGuest::InUse,
                         },
                         departure,
+                        interrupt.as_ref(),
                     )
                 };
                 if args.gpu_warm {
@@ -3009,17 +3056,36 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                                 "could not cancel the copy of the VM's memory; the next create does");
                         }
                     }
-                    created?
+                    match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
+                        Some(signal) if created.is_err() => {
+                            return Err(super::common::run_on_after_interrupt(
+                                signal,
+                                &vm_state.vm_id,
+                                client.socket_path(),
+                                client.patch_vm_state(crate::firecracker::api::VmState {
+                                    state: "Resumed".to_string(),
+                                }),
+                                super::common::ChSnapshotGuest::FcAgent {
+                                    vsock_socket_path,
+                                    source: super::common::SourceGuest::InUse,
+                                },
+                            )
+                            .await)
+                        }
+                        _ => created?,
+                    }
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
                 let client =
                     crate::hypervisor::cloud_hypervisor::api::ChClient::new(socket_path.clone());
-                super::common::create_snapshot_ch(
+                let guest =
+                    super::common::ChSnapshotGuest::of(&vm_state, vsock_socket_path.as_deref())?;
+                let created = super::common::create_snapshot_ch(
                     &client,
                     snapshot_config.clone(),
                     &vm_disk_path,
-                    super::common::ChSnapshotGuest::of(&vm_state, vsock_socket_path.as_deref())?,
+                    guest,
                     inode_tables,
                     if args.stop {
                         super::common::SnapshotSourceDisposition::LeavePaused
@@ -3027,8 +3093,22 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         super::common::SnapshotSourceDisposition::Resume
                     },
                     &_vm_lock,
+                    interrupt.as_ref(),
                 )
-                .await?;
+                .await;
+                match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
+                    Some(signal) if created.is_err() => {
+                        return Err(super::common::run_on_after_interrupt(
+                            signal,
+                            &vm_state.vm_id,
+                            client.socket_path(),
+                            client.resume_vm(),
+                            guest,
+                        )
+                        .await)
+                    }
+                    _ => created?,
+                }
                 None
             }
         }
@@ -4382,7 +4462,8 @@ fn routed_network_for_restore(
 /// host chooses them (`podman run`'s network setup and `build_runtime_boot_args`).
 struct RestoreResolvers {
     /// The network mode's resolver: the source's --dns, else bridged mode's first
-    /// host resolver or routed mode's first IPv6 one; rootless makes no choice.
+    /// host resolver, or routed mode's first IPv6 one or the AWS VPC resolver; rootless
+    /// makes no choice.
     mode_server: Option<String>,
     /// This host's resolv.conf, narrowed for the mode (`GuestBootInputs::for_launch`).
     inputs: super::podman::GuestBootInputs,
@@ -4397,7 +4478,12 @@ fn restore_resolvers(
 ) -> RestoreResolvers {
     let chosen = match mode {
         FcNetworkMode::Bridged => inputs.host_dns().into_iter().next(),
-        FcNetworkMode::Routed => crate::network::first_ipv6_nameserver(&inputs.dns),
+        // A host that names no IPv6 server and is in a VPC (`for_launch` left its one VPC
+        // zone) has the resolver a boot's probe finds there, given without the probe.
+        FcNetworkMode::Routed => crate::network::first_ipv6_nameserver(&inputs.dns).or_else(|| {
+            (!inputs.dns_search().is_empty())
+                .then(|| crate::network::AWS_VPC_IPV6_RESOLVER.to_string())
+        }),
         FcNetworkMode::Rootless => None,
     };
     RestoreResolvers {
@@ -4411,6 +4497,8 @@ impl RestoreResolvers {
     /// resolv.conf as it is. None when a bridged or routed host has no resolver
     /// for the mode: a bridged boot would refuse to start, and a routed boot
     /// would probe the AWS VPC resolver, a 2 s timeout a restore does not pay.
+    /// The pre-start key keeps such a host's resolvers
+    /// (`FirecrackerConfig::restore_sets_resolvers`).
     fn guest_dns(&self, mode: FcNetworkMode) -> Option<super::podman::GuestDns> {
         if !matches!(mode, FcNetworkMode::Rootless) && self.mode_server.is_none() {
             return None;
@@ -8946,6 +9034,28 @@ fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// RED BEFORE THE FIX: a VM whose create had used up its parent's memory ran on when the
+    /// parent's directory was gone by the time it was looked at.
+    #[test]
+    fn a_vm_runs_on_only_after_a_move_that_left_everything_as_it_was() {
+        let failed = || Err(anyhow::anyhow!("no space"));
+        assert!(runs_on(&failed(), true, false));
+        assert!(!runs_on(&failed(), true, true), "--consume-parent");
+        assert!(
+            !runs_on(&failed(), false, false),
+            "--stop, or the VM has moved"
+        );
+        assert!(!runs_on(&Ok(()), true, false));
+        let given_back = crate::commands::interrupt::StillRuns {
+            signal: "SIGINT",
+            vm_id: "vm-a".into(),
+        };
+        assert!(
+            !runs_on(&Err(given_back.into()), true, false),
+            "it runs already"
+        );
+    }
+
     #[test]
     fn a_serve_socket_the_server_already_removed_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -12695,6 +12805,22 @@ mod tests {
         let routed = restore_resolvers(FcNetworkMode::Routed, None, v4_only);
         assert_eq!(routed.mode_server, None);
         assert_eq!(routed.guest_dns(FcNetworkMode::Routed), None);
+    }
+
+    /// A routed host in a VPC whose resolv.conf names only an IPv4 server gives the guest
+    /// the VPC's IPv6 resolver and its own region's zone, not the zone of the region the
+    /// snapshot was made in.
+    #[test]
+    fn a_routed_restore_in_a_vpc_gives_the_guest_this_regions_zone() {
+        let inputs = host_inputs(&[(&["10.9.0.2"], &["ec2.internal", "corp.example"])])
+            .for_launch(FcNetworkMode::Routed, &[]);
+        assert_eq!(
+            restore_resolvers(FcNetworkMode::Routed, None, inputs).guest_dns(FcNetworkMode::Routed),
+            Some(dns(
+                &[crate::network::AWS_VPC_IPV6_RESOLVER],
+                &["ec2.internal"]
+            ))
+        );
     }
 
     /// A snapshot made before `dns_override` was recorded names its resolver only in
