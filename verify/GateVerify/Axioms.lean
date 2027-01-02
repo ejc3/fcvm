@@ -78,7 +78,7 @@ elab "#check_gate_axioms" : command => do
 
 open Gate
 
-/-- info: 'Gate.design_sourceUndisturbed' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_sourceUndisturbed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_sourceUndisturbed
 /-- info: 'Gate.design_fixedGeneration' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_fixedGeneration
@@ -86,61 +86,61 @@ open Gate
 #guard_msgs in #print axioms design_retiresOnly
 /-- info: 'Gate.design_noStaleAtPublication' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_noStaleAtPublication
-/-- info: 'Gate.design_noSmuggledLate' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_noSmuggledLate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_noSmuggledLate
-/-- info: 'Gate.design_egressBeforeRetirement' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_egressBeforeRetirement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_egressBeforeRetirement
-/-- info: 'Gate.design_hookPlaced' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_hookPlaced' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_hookPlaced
-/-- info: 'Gate.design_workloadEgress' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_workloadEgress' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_workloadEgress
-/-- info: 'Gate.design_noLastingChange' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_noLastingChange' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_noLastingChange
-/-- info: 'Gate.design_noCapturedChange' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_noCapturedChange' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_noCapturedChange
-/-- info: 'Gate.design_neverStuck' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_neverStuck' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_neverStuck
-/-- info: 'Gate.own_decreases' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.own_decreases' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms own_decreases
-/-- info: 'Gate.design_bounded' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_bounded
-/-- info: 'Gate.design_ends' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_ends' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_ends
-/-- info: 'Gate.design_restore_ends' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_restore_ends' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_restore_ends
-/-- info: 'Gate.design_settles' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_settles' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_settles
-/-- info: 'Gate.clone_never_restarts' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.clone_never_restarts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms clone_never_restarts
-/-- info: 'Gate.kill_restart_repeats' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.kill_restart_repeats' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms kill_restart_repeats
-/-- info: 'Gate.design_udpRuleHolds' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.design_udpRuleHolds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms design_udpRuleHolds
-/-- info: 'Gate.reachable_scal' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.reachable_scal' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms reachable_scal
-/-- info: 'Gate.reachable_flags' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Gate.reachable_flags' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms reachable_flags
 /-- info: 'Gate.reachable_sk' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms reachable_sk
 /-- info: 'Gate.reachable_gn' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms reachable_gn
-/-- info: 'Gate.breaks_staleTuple' depends on axioms: [propext] -/
+/-- info: 'Gate.breaks_staleTuple' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms breaks_staleTuple
-/-- info: 'Gate.breaks_cookieAck' depends on axioms: [propext] -/
+/-- info: 'Gate.breaks_cookieAck' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms breaks_cookieAck
-/-- info: 'Gate.breaks_earlySnapshot' depends on axioms: [propext] -/
+/-- info: 'Gate.breaks_earlySnapshot' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms breaks_earlySnapshot
-/-- info: 'Gate.breaks_agentDies' depends on axioms: [propext] -/
+/-- info: 'Gate.breaks_agentDies' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms breaks_agentDies
-/-- info: 'Gate.breaks_reusedTuple' depends on axioms: [propext] -/
+/-- info: 'Gate.breaks_reusedTuple' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms breaks_reusedTuple
-/-- info: 'Gate.failedCloneSnapshotEnds' depends on axioms: [propext] -/
+/-- info: 'Gate.failedCloneSnapshotEnds' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms failedCloneSnapshotEnds
-/-- info: 'Gate.loneEndRetired' depends on axioms: [propext] -/
+/-- info: 'Gate.loneEndRetired' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms loneEndRetired
-/-- info: 'Gate.mixedPairGoes' depends on axioms: [propext] -/
+/-- info: 'Gate.mixedPairGoes' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms mixedPairGoes
-/-- info: 'Gate.manifestOneLook' depends on axioms: [propext] -/
+/-- info: 'Gate.manifestOneLook' depends on axioms: [propext, Classical.choice] -/
 #guard_msgs in #print axioms manifestOneLook
 
 -- The sweep, last: everything above is looked at. Nothing goes below this line.

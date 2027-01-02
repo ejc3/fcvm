@@ -337,14 +337,4 @@ and judged each by reading. They are transitions of the model, and the search de
 `propext`, `Quot.sound` and `Classical.choice`. `lake build` elaborates that file only when
 something it imports changed; `check-sweep.sh` elaborates it on every run of `make verify` and of
 the CI job, and `check-imports.sh` fails when a file of the library is not among its imports. It
-also prints, and pins, the axioms of the theorems about the design:
-
-```
-design_noLostKick, design_noHang, design_hasWaker, design_noMutualSleep, design_noStuckCall,
-design_mutualExclusion, design_noOrphanHalt, design_noLostTimer, design_noStrandedNode,
-reachable_inv:                                                    [propext, Quot.sound]
-design_sound, v614Kick_sound, v614_sound_without_snapshots,
-v733Patched_sound_without_snapshots, v733_not_keepsKick, hlt_rechecks, unlock_slow_kicks,
-restore_queues_completion, v733_entry_clears_kick, v733Patched_entry_keeps_kick,
-allLabels_complete, replay_reachable, design_survives, breaks_*:  [propext]
-```
+also pins the axioms of each theorem about the design, in its `#guard_msgs` lines.

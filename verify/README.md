@@ -95,16 +95,16 @@ make verify-harness   # the model's kernel rules against the kernel's own functi
 The four `resume-breaks` steps have no cost recorded: they were not measured.
 
 The toolchain is pinned in `lean-toolchain`: [slean](https://github.com/vjeux/slean)
-(`vjeux/slean:v4.35.0-slean.1.23.0`), a Lean 4 toolchain written in Rust. Install
+(`vjeux/slean:v4.37.1-slean.1.30.0`), a Lean 4 toolchain written in Rust. Install
 [elan](https://github.com/leanprover/elan), then run `verify/install-lean.sh` (every `make verify`
 target runs it): it downloads the release, holds it to the SHA-256 in `slean.sha256sums` and unpacks
 it under `~/.elan`. Run it before any `lake` command here, because elan would otherwise fetch slean
-itself and check nothing. slean's kernel is a new one, so what lands on main is checked by the
-official Lean (under "CI"). To do the same by hand:
+itself and check nothing. Every CI run uses slean. Its kernel is a new one; to check the proofs with
+the official Lean too, by hand:
 
 ```bash
 rm -rf verify/.lake   # the official Lean must not reuse what slean built
-ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 make verify
+ELAN_TOOLCHAIN=leanprover/lean4:v4.37.1 make verify
 ```
 
 Lean's core only: no Mathlib, no other package. On a shared arm64 dev box, a cold `lake build` of
@@ -153,7 +153,8 @@ predate the resume model. All of
 
 ### Proved
 
-By Lean's kernel, with no `sorry`, on the axioms `propext` and `Quot.sound` only.
+By Lean's kernel, with no `sorry`, on Lean's own axioms (`propext`, `Quot.sound`,
+`Classical.choice`) only.
 
 **What the theorems say.** Each `design_*` theorem has the form: for every configuration `C` with
 `C.userSetMp = false` and every state `s` with `Reachable Design.rules C s`, the state `s` does
@@ -471,12 +472,10 @@ request that changes `verify/**`, the kernel patch the harness applies, or
 fc-agent/src/snapshot_network.rs, whose pinned order the boundary model's drift check reads (no
 base-branch filter, so stacked pull requests are checked) and on every push to main. It runs
 the twelve steps of `make verify` (the table under "Build"), capped at 15 minutes. elan comes from a checksum-pinned release
-file. A pull request's run uses the toolchain `lean-toolchain` names (slean); a push to main and
-a dispatch set `ELAN_TOOLCHAIN` to the official Lean of the same version, so nothing on main rests
-on slean's kernel alone. The toolchain and the build directory are cached, under keys that name
-the toolchain, so neither Lean restores what the other built. It is a workflow of its own and is not part of `Summary`.
+file, and every run uses the toolchain `lean-toolchain` names (slean). The toolchain and the build
+directory are cached, under keys that hold the pin. It is a workflow of its own and is not part of `Summary`.
 `tests/test_ci_workflow_coverage.rs` (`the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main`)
-pins its triggers, each of the twelve lines of its build step, the toolchain each event gets and
+pins its triggers, each of the twelve lines of its build step, the toolchain it installs and
 the checksum lines of the slean pin.
 
 A second job, `search`, runs all 76 searches against `search.expected` when the workflow is

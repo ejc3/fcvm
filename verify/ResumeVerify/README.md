@@ -96,7 +96,7 @@ guest-step lemmas (`Guest0.lean`, `Guest1.lean`) are most of the library's build
 | `Guest0.lean`, `Guest1.lean` | Every guest step keeps the invariant, per vCPU |
 | `Lemmas.lean` | The timer, the wake-up, the device, what a VMM writes to a source, and `roundTrip` |
 | `Proofs.lean` | `step_inv`, `reachable_inv`, `sound_*`, `design_*`, which field of `Sound` each of today's rule books fails, `not_sound_of_run`, R5's witnesses, upstream's clock modes |
-| `Axioms.lean` | Fails the build on any axiom beyond `propext` and `Quot.sound`, by module |
+| `Axioms.lean` | Fails the build on any axiom beyond Lean's own three, by module |
 | `search.expected`, `mutants.expected` | The search's two summaries; CI compares both |
 | `../ResumeSearch.lean` | `lake exe resume-breaks` |
 | `../probe/` | `counter-replay.c`: a measurement of the host kernel's counter writes, with its expected output |
@@ -198,7 +198,7 @@ interrupt state:
 
 ## What is proved, searched, read, observed and assumed
 
-**Proved** (Lean's kernel, no `sorry`, axioms `propext` and `Quot.sound`; the sweep allows no
+**Proved** (Lean's kernel, no `sorry`, Lean's own axioms; the sweep allows no
 other):
 
 - `design_cloudHypervisor`, `design_firecracker`: for every `Cfg` and every state reachable
