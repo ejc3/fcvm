@@ -137,6 +137,28 @@ describe("the count", () => {
     expect(m.view(800)).toMatchObject({ outCount: "7", outNote: expect.stringContaining("A new connection was opened") });
   });
 
+  it("takes a new VM that has no connection out yet, and names none as opened again until there is one", () => {
+    const m = flowing(5);
+    m.vmText(status("c1", "", 0).replace('"up":true', '"up":false'), 500);
+    m.vmText(status("c1", "o1"), 550);
+    expect(m.view(550).outNote).not.toContain("new connection");
+    m.vmText(status("c1", "", 0).replace('"up":true', '"up":false'), 600);
+    expect(m.view(600)).toMatchObject({ outCount: "0", outWaiting: true, outNote: expect.stringContaining("is down") });
+    expect(m.view(600).outNote).not.toContain("new connection");
+    m.vmText(status("c1", "o2", 7), 700);
+    expect(m.view(700)).toMatchObject({ outCount: "7", outNote: expect.stringContaining("A new connection was opened") });
+  });
+
+  it("still says that the count started again after attempts that the VM turned away", () => {
+    const m = flowing(5);
+    m.vmClosed(1006);
+    for (const at of [600, 700, 800]) {
+      m.vmOpened(at);
+      if (at < 800) m.vmClosed(1013);
+    }
+    expect(m.view(800).inNote).toContain("the count started again");
+  });
+
   it("says a full VM", () => {
     const m = new MovesModel();
     m.vmClosed(1013);
@@ -195,10 +217,23 @@ describe("silences", () => {
     m.directorText(director({ next: null, last: { ...step, ok: true, took_ms: 300 } }), 1300);
     for (let at = 1000; at <= 2000; at += 100) send(m, at);
     // The held lines arrive after the director said the move was done.
-    m.tick(2100);
+    for (let at = 2100; at < 2900; at += 100) m.tick(at);
     expect(m.bars()).toEqual([]);
     m.vmText("21", 2900);
     expect(m.bars()).toEqual([{ kind: "move", ms: 895 }]);
+  });
+
+  it("counts no silence while the page itself stood still, whichever event it handles first", () => {
+    const m = flowing(10);
+    const step = { kind: "move", from: "a", to: "b" };
+    m.directorText(director({ step: { ...step, since: 1_798_856_798_123 }, next: null }), 1000);
+    m.tick(1000);
+    m.vmText("10", 5000);
+    m.tick(5001);
+    m.vmText("11", 5010);
+    m.directorText(director({ next: null, last: { ...step, ok: true, took_ms: 300 } }), 5020);
+    for (let at = 5101; at <= 5101 + STEP_SLACK_MS + 200; at += 100) send(m, at);
+    expect(Math.max(...m.bars().map((bar) => bar.ms))).toBeLessThan(200);
   });
 
   it("draws no bar for a silence with no step, or for a step the page did not see whole", () => {

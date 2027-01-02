@@ -1293,13 +1293,14 @@ test-serve-sdk: build
 bench-computesdk: setup-default
 	@bash bench/computesdk/run.sh
 
-# Real VMs moving between two hosts through two proxies, with BGP, on one machine. Needs bird2.
-# Knobs: SCENARIOS (default all: moves proxies faults routing loss many speed), BIRD.
+# The moves demo (docs/fleet/moves.md) on one machine. Needs bird2. Knobs: SECONDS, IDLE, BIRD.
 moves-lab: private SHELL := $(TARGET_LEASE_SHELL)
 moves-lab: setup-default moves-image
 	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves
-	sudo env PATH="$$PATH" BIRD="$(or $(BIRD),bird)" IDLE="$(or $(IDLE),0)" python3 fleet/moves/lab.py $(or $(SECONDS),60)
+	sudo env PATH="$$PATH" BIRD="$(or $(BIRD),bird)" IDLE="$(or $(IDLE),0)" IMAGE="$(MOVES_IMAGE)" python3 fleet/moves/lab.py $(or $(SECONDS),60)
 
+# Real VMs moving between two hosts through two proxies, with BGP, on one machine. Needs bird2.
+# Knobs: SCENARIOS (default all: moves proxies faults routing loss many speed), BIRD.
 proxy-lab: setup-default
 	@bash bench/proxy-lab/run.sh $(SCENARIOS)
 

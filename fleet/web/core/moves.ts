@@ -157,7 +157,8 @@ export function parseVm(raw: string): VmMsg | null {
   const out = obj(m?.["out"]);
   if (m === null || out === null) return null;
   const conn = text(m["conn"], 64);
-  const outConn = text(out["conn"], 64);
+  // Empty until the VM's first connection out is open.
+  const outConn = out["conn"] === "" ? "" : text(out["conn"], 64);
   const up = bool(out["up"]);
   const lines = count(out["lines"]);
   const lost = count(out["lost"]);
@@ -240,6 +241,8 @@ export class MovesModel {
   /** A connection to the VM was opened again, or the VM opened its own again, and its count began again. */
   private reopenedIn = false;
   private reopenedOut = false;
+  /** The last connection out that the VM named. */
+  private outConn: string | null = null;
   private vmLost = false;
   private refusal: string | null = null;
   private carrier = 0;
@@ -254,7 +257,8 @@ export class MovesModel {
   private stalledAt = -Infinity;
 
   vmOpened(at: number): void {
-    this.reopenedIn = this.line !== null && this.line.back > 0;
+    // An attempt that the VM turned away had no lines, and does not take the notice back.
+    this.reopenedIn ||= this.line !== null && this.line.back > 0;
     this.vm = "open";
     this.vmCode = null;
     this.line = { openedAt: at, sent: 0, next: 0, back: 0, lost: 0, firstBackAt: null, lastBackAt: null, status: null };
@@ -286,7 +290,9 @@ export class MovesModel {
       l.lost += m.n - l.next;
       l.next = m.n + 1;
       l.back++;
-      if (l.lastBackAt !== null && this.stalledAt <= l.lastBackAt) this.gap({ from: l.lastBackAt, to: at });
+      // The page's late tick may come after this line.
+      const late = this.tickAt !== null && at - this.tickAt > SILENCE_MS;
+      if (l.lastBackAt !== null && !late && this.stalledAt <= l.lastBackAt) this.gap({ from: l.lastBackAt, to: at });
       l.firstBackAt ??= at;
       l.lastBackAt = at;
       for (const w of this.windows) if (w.to !== null && at > w.to + STEP_SLACK_MS) w.settled = true;
@@ -300,7 +306,10 @@ export class MovesModel {
     } else {
       l.status = s;
     }
-    if (this.out !== null && this.out.conn !== s.out.conn) this.reopenedOut = true;
+    if (s.out.conn !== "") {
+      if (this.outConn !== null && this.outConn !== s.out.conn) this.reopenedOut = true;
+      this.outConn = s.out.conn;
+    }
     this.out = s.out;
     return true;
   }

@@ -154,7 +154,8 @@ function Named({ box, title, lines, kind }: { box: Box; title: string; lines: re
 const proxyKind = (p: ProxyView) => `proxy${p.off ? " off" : p.on ? " on" : ""}`;
 
 function Stage({ view }: { view: MovesView }) {
-  const wide = useMedia("(min-width: 760px)");
+  // Its text has the size that moves.css gives it only at its full width.
+  const wide = useMedia("(min-width: 1180px)");
   const s = wide ? WIDE : NARROW;
   const through = s.proxy[view.carrier]!;
   const hostIndex = view.vmAt === "b" ? 1 : 0;
@@ -168,7 +169,7 @@ function Stage({ view }: { view: MovesView }) {
   ];
   const known = view.vmAt !== null;
   return (
-    <svg className="moves-stage" viewBox={`0 0 ${s.w} ${s.h}`} role="img" aria-label={view.aria} data-testid="moves-stage">
+    <svg className={`moves-stage${wide ? "" : " narrow"}`} viewBox={`0 0 ${s.w} ${s.h}`} role="img" aria-label={view.aria} data-testid="moves-stage">
       {wires.map((d) => (
         <path key={d} className="wire" d={d} />
       ))}

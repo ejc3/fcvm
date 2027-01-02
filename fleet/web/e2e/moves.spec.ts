@@ -180,6 +180,27 @@ test("on a narrow phone nothing overflows, the buttons are 44 px and texts chang
   expect((await measure()).tops).toEqual(before.tops);
 });
 
+test("the drawing's text is 14 px or more and inside its box at every width", async ({ page }) => {
+  await open(page);
+  await moves({ gone: 2 });
+  await expect(page.getByTestId("moves-stage")).toContainText("gone");
+  for (const width of [360, 760, 1100, 1179, 1180, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    const bad = () =>
+      page.getByTestId("moves-stage").evaluate((svg: SVGSVGElement) => {
+        const scale = svg.getScreenCTM()!.a;
+        return [...svg.querySelectorAll("text")].flatMap((text) => {
+          const px = parseFloat(getComputedStyle(text).fontSize) * scale;
+          const box = text.parentElement!.querySelector("rect")?.getBoundingClientRect();
+          const own = text.getBoundingClientRect();
+          const out = box !== undefined && (own.left < box.left || own.right > box.right);
+          return px < 13.99 || out ? [`${text.textContent}: ${px.toFixed(1)} px${out ? ", outside" : ""}`] : [];
+        });
+      });
+    await expect.poll(bad, `at ${width}`).toEqual([]);
+  }
+});
+
 test("reduced motion stops the flow and the VM's slide", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await open(page);

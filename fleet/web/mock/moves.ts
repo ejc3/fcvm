@@ -82,7 +82,7 @@ export class MockMoves {
         return;
       }
       if (what !== "move" && what !== "upgrade" && what !== "kill") return;
-      const no = this.refused[what] ?? (this.step || Date.now() - this.endedAt < QUIET_MS ? "Something else is running" : null);
+      const no = this.no(what) ?? (this.step || Date.now() - this.endedAt < QUIET_MS ? "Something else is running" : null);
       if (no !== null) ws.send(JSON.stringify({ v: 1, no }));
       else this.run(what, "visitor");
     });
@@ -118,8 +118,16 @@ export class MockMoves {
       step: this.step,
       next: this.next,
       last: this.last,
-      refused: this.refused,
+      refused: Object.fromEntries(("move upgrade kill".split(" ") as StepKind[]).map((k) => [k, this.step === null ? this.no(k) : this.refused[k]])),
     });
+  }
+
+  /** Why this cannot be done now, as the director says it. */
+  private no(kind: StepKind): string | undefined {
+    if (this.refused[kind] !== undefined || kind === "move") return this.refused[kind];
+    const i = this.proxies.findIndex((p) => p.state === "carries");
+    if (i < 0) return "No proxy has the way to the VM";
+    return this.proxies[1 - i]!.state === "gone" ? `Proxy ${2 - i} is not ready` : undefined;
   }
 
   private tell(): void {
@@ -141,7 +149,7 @@ export class MockMoves {
     this.autoTimer = null;
     this.next = null;
     if (this.autoMs > 0 && this.directors.size > 0 && this.step === null) {
-      const kind: StepKind = this.turns % 4 === 3 ? "upgrade" : "move";
+      const kind: StepKind = this.turns % 4 === 3 && this.no("upgrade") === undefined ? "upgrade" : "move";
       this.next = { kind, at: Date.now() + this.autoMs };
       this.autoTimer = setTimeout(() => {
         this.turns++;
@@ -162,14 +170,14 @@ export class MockMoves {
   }
 
   private run(kind: StepKind, by: string | null): void {
-    if (this.step !== null) return;
+    if (this.step !== null || this.no(kind) !== undefined) return;
     if (this.autoTimer) clearTimeout(this.autoTimer);
     this.autoTimer = null;
     this.next = null;
     const since = Date.now();
-    const finish = (done: Omit<NonNullable<DirectorState["last"]>, "ok" | "took_ms">, tookMs: number) => {
+    const finish = (done: Omit<NonNullable<DirectorState["last"]>, "ok" | "took_ms">) => {
       this.step = null;
-      this.last = { ...done, ok: true, took_ms: tookMs, ...(by === null ? {} : { by }) };
+      this.last = { ...done, ok: true, took_ms: Date.now() - since, ...(by === null ? {} : { by }) };
       this.endedAt = Date.now();
       this.schedule();
     };
@@ -183,7 +191,7 @@ export class MockMoves {
       this.tell();
       this.later(this.moveMs, () => {
         this.vm = { ...this.vm, state: "running" };
-        finish(done, this.moveMs);
+        finish(done);
       });
       return;
     }
@@ -199,12 +207,13 @@ export class MockMoves {
     this.tell();
     this.later(this.proxyMs + 1200, () => {
       this.proxies[i] = { state: "ready", build: to };
-      finish(done, this.proxyMs);
+      finish(done);
     });
   }
 
   admin(b: Record<string, unknown>): void {
     if (b["reset"]) {
+      for (const c of this.vms) for (const line of c.held.splice(0)) c.ws.send(line);
       for (const t of this.timers) clearTimeout(t);
       this.timers.clear();
       this.full = this.directorDown = false;

@@ -8,7 +8,7 @@ with nsenter, and a loop starts a proxy again.
 
 The visitor holds a WebSocket into the VM and one to the director, and asks for what the page lets
 it ask for. At the end neither of the VM's connections may have broken or lost a line."""
-import base64, json, os, pwd, re, signal, socket, struct, subprocess, sys, threading, time, uuid
+import base64, contextlib, json, os, pwd, re, signal, socket, struct, subprocess, sys, threading, time, uuid
 
 BIN = os.path.abspath('target/release')
 BIRD = os.environ.get('BIRD', 'bird')
@@ -317,7 +317,8 @@ def main(seconds):
     visitor.steps(seconds, ['move', 'upgrade', 'kill', 'move'])
     finish(visitor)
     if page:
-        return procs['page'].wait(60)
+        assert procs['page'].wait(60) == 0, 'the page failed'
+        return
     faults(told)
 
 
@@ -403,7 +404,8 @@ def done():
         r = subprocess.run(fcvm(host, 'ls', '--json'), capture_output=True, text=True)
         for vm in json.loads(r.stdout or '[]') if r.returncode == 0 else []:
             if vm['name'] == 'moves' and vm['status'] != 'stopped':
-                os.kill(vm['pid'], signal.SIGTERM)
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(vm['pid'], signal.SIGTERM)
     for name, p in reversed(list(procs.items())):
         if p.poll() is None:
             p.terminate()
