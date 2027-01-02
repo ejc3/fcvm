@@ -19,6 +19,9 @@ export async function vmAddress(urls: MovesUrls, resolve: (name: string) => Prom
   const kept = known.get(name);
   if (kept && now < kept.until) return kept.address ?? name;
   const keep = (found: string | undefined): string => {
+    const newest = known.get(name);
+    // Somebody else asked later and has an answer.
+    if (found === undefined && newest !== kept && newest?.address) return newest.address;
     const address = found ?? kept?.address ?? null;
     known.set(name, { address, until: now + (found === undefined ? RETRY_MS : KEEP_MS) });
     return address ?? name;

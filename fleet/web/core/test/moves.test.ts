@@ -484,6 +484,19 @@ describe("how long a migration took", () => {
   });
 });
 
+describe("the drawing", () => {
+  it("begins again with a migration that began while the page was not connected", () => {
+    const moving = (to: string, since: number) =>
+      director({ now: since + 10, vm: { at: to, state: "moving", since: 5 }, step: { kind: "move", proxy: null, from: to === "b" ? "a" : "b", to, since } });
+    const m = new MovesModel();
+    m.directorOpened?.();
+    m.directorText(moving("b", 100_000), 1000);
+    m.directorClosed();
+    m.directorText(moving("a", 119_000), 20_000);
+    expect(m.view(20_010).play).toMatchObject({ step: 1, to: "a" });
+  });
+});
+
 describe("the VM's public address", () => {
   const urls = (name: string) => ({ director: "wss://d.example.test/events", vm: `wss://${name}/` });
   const nobody = () => Promise.reject(new Error("asked"));
@@ -513,6 +526,16 @@ describe("the VM's public address", () => {
     say(["203.0.113.9"]);
     await slow;
     expect(await vmAddress(of, nobody, 330_001)).toBe("203.0.113.9");
+  });
+
+  it("keeps an address that came while an earlier question failed", async () => {
+    const of = urls("vm4.example.test");
+    let fail: () => void = () => undefined;
+    const first = vmAddress(of, () => new Promise((_, no) => (fail = () => no(new Error("late")))), 0);
+    expect(await vmAddress(of, () => Promise.resolve(["203.0.113.9"]), 1)).toBe("203.0.113.9");
+    fail();
+    expect(await first).toBe("203.0.113.9");
+    expect(await vmAddress(of, nobody, 299_999)).toBe("203.0.113.9");
   });
 
   it("asks nobody about an address", async () => {

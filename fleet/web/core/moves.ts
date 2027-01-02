@@ -398,7 +398,9 @@ export class MovesModel {
     }
     // A director that started again knows a VM only from when it found it.
     if (followed && before.vm.since !== 0 && before.vm.since !== s.vm.since) this.vmLost = true;
-    if (s.vm.state === "moving" && before?.vm.state !== "moving") this.stoppedAt = before === null && s.step !== null ? at - Math.max(0, s.now - s.step.since) : at;
+    // Also when the last message before a gap was of another migration.
+    if (s.vm.state === "moving" && (before?.vm.state !== "moving" || before.step?.since !== s.step?.since))
+      this.stoppedAt = !followed && s.step !== null ? at - Math.max(0, s.now - s.step.since) : at;
     this.state = s;
     this.stale = false;
     this.stateAt = at;

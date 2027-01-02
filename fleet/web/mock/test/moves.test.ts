@@ -69,7 +69,10 @@ describe("the mock moves demo", () => {
     const visitor = new Peer();
     mock.connectVm(visitor as unknown as WebSocket);
     mock.admin({ do: "move" });
+    // The VM runs on until the director has looked at both hosts.
+    vi.advanceTimersByTime(80);
     visitor.say("0");
+    expect(visitor.got).not.toContain("0");
     mock.admin({ reset: true });
     visitor.say("1");
     expect(visitor.got.filter((text) => /^\d+$/.test(text))).toEqual(["0", "1"]);
@@ -90,7 +93,10 @@ describe("the mock moves demo", () => {
     const visitor = new Peer();
     mock.connectVm(visitor as unknown as WebSocket);
     mock.admin({ do: "move" });
+    // The VM runs on until the director has looked at both hosts.
+    vi.advanceTimersByTime(80);
     visitor.say("0");
+    expect(visitor.got).not.toContain("0");
     // The silence is over, and what was held is not out yet.
     vi.setSystemTime(Date.now() + 1500);
     visitor.say("1");
