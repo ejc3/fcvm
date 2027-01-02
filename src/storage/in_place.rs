@@ -137,6 +137,7 @@ impl InPlace {
         next: &Path,
         link: &Path,
         record: impl FnOnce() -> Result<T>,
+        _vm: crate::commands::interrupt::Ended,
     ) -> Result<(Written, T)> {
         let started = Instant::now();
         let memory = GuestMemory::open(self.vmm, map)?;
@@ -330,6 +331,7 @@ pub fn is_lost_at_a_reboot(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::interrupt::Ended;
     use crate::storage::consume::ensure_not_consumed;
     use memmap2::{MmapMut, MmapOptions, UncheckedAdvice};
 
@@ -400,7 +402,9 @@ mod tests {
             let map = self.staging.join("memory.map");
             let next = self.memory_dir.join("fcvm-memory-new.bin");
             let link = self.staging.join("memory.bin");
-            let written = prepared.write(&map, &next, &link, || Ok(()))?.0;
+            let written = prepared
+                .write(&map, &next, &link, || Ok(()), Ended::of_no_vm())?
+                .0;
             Ok(written)
         }
     }
@@ -560,7 +564,7 @@ mod tests {
         let next = vm.memory_dir.join("fcvm-memory-new.bin");
         let no_record = || -> Result<()> { anyhow::bail!("no space for the record") };
         let save = vm.prepare().unwrap();
-        let error = save.write(&map(&vm), &next, &link(&vm), no_record);
+        let error = save.write(&map(&vm), &next, &link(&vm), no_record, Ended::of_no_vm());
         assert!(format!("{:#}", error.unwrap_err()).contains("no space"));
         whole(&vm);
 
@@ -569,7 +573,7 @@ mod tests {
         let next = vm.memory_dir.join("fcvm-memory-new.bin");
         std::fs::create_dir(&next).unwrap();
         let save = vm.prepare().unwrap();
-        let error = save.write(&map(&vm), &next, &link(&vm), || Ok(()));
+        let error = save.write(&map(&vm), &next, &link(&vm), || Ok(()), Ended::of_no_vm());
         assert!(format!("{:#}", error.unwrap_err()).contains("renaming"));
         whole(&vm);
     }

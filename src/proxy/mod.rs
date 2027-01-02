@@ -129,20 +129,27 @@ pub fn word_file(vm_id: &str) -> std::path::PathBuf {
 }
 
 /// A VM that is about to stop here and go on elsewhere (`snapshot create --move`).
-pub struct Departure {
+pub struct Departure<'a> {
+    vm: &'a crate::commands::interrupt::Interrupt,
     word: std::path::PathBuf,
     fcvm: crate::utils::ProcessWatch,
     vmm: crate::utils::ProcessWatch,
 }
 
-impl Departure {
+impl<'a> Departure<'a> {
     /// Before the VM is paused: its fcvm process, and its VMM.
-    pub fn prepare(vm_id: &str, fcvm: u32, vmm: u32) -> anyhow::Result<Self> {
+    pub fn prepare(
+        vm: &'a crate::commands::interrupt::Interrupt,
+        vm_id: &str,
+        fcvm: u32,
+        vmm: u32,
+    ) -> anyhow::Result<Self> {
         let watch = |pid| {
             crate::utils::ProcessWatch::open(pid)?
                 .with_context(|| format!("the VM's process {pid} has exited"))
         };
         Ok(Self {
+            vm,
             word: word_file(vm_id),
             fcvm: watch(fcvm)?,
             vmm: watch(vmm)?,
@@ -162,6 +169,7 @@ impl Departure {
             word == Word::Moves,
             "the VM ended while it was being saved, and its connections with it"
         );
+        let _ended = self.vm.end();
         // Its fcvm stops it, as it does on any SIGTERM.
         let _ = self.fcvm.signal(libc::SIGTERM);
         if tokio::time::timeout(LEAVES_WITHIN, self.vmm.exited())
@@ -324,12 +332,13 @@ mod tests {
                 "atomic_replace_dir(",
             ],
         );
-        let leave = body(include_str!("mod.rs"), "impl Departure {");
+        let leave = body(include_str!("mod.rs"), "impl<'a> Departure<'a> {");
         in_order(
             &leave,
             &[
                 "keep_going()",
                 "last_word(&self.word,Word::Moves)",
+                "self.vm.end()",
                 "self.fcvm.signal(libc::SIGTERM)",
                 "timeout(LEAVES_WITHIN,self.vmm.exited())",
                 "kill(&self.vmm)",

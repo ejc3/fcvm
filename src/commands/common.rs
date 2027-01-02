@@ -7977,7 +7977,7 @@ async fn publish_snapshot_dir(
     temp_snapshot_dir: &Path,
     snapshot_dir: &Path,
     memory_file: Option<(&crate::reclaim::Owner, &Path)>,
-    departure: Option<crate::proxy::Departure>,
+    departure: Option<crate::proxy::Departure<'_>>,
 ) -> Result<()> {
     let ready = async {
         // A create killed between this and the rename leaves an older build's reclaim a record
@@ -8725,6 +8725,7 @@ pub(crate) async fn resume_paused_source(vsock_socket: &Path, vm_id: &str) -> Re
 /// ended.
 pub(crate) async fn run_on_after_interrupt(
     signal: &'static str,
+    _whole: super::interrupt::Whole,
     vm_id: &str,
     api_socket: &Path,
     resume: impl std::future::Future<Output = Result<()>>,
@@ -9776,6 +9777,10 @@ async fn parents_file_to_take_over(
     }
 }
 
+/// Why a create that leaves its VM running takes nothing from it.
+const ONLY_WITH_STOP: &str =
+    "the memory file under a VM is used up only by a create that stops the VM";
+
 /// Write the VM's own pages over the parent's memory file, which becomes the file behind `link`, the
 /// new snapshot's `memory.bin`. Returns the file's reclaim record and its path.
 async fn write_in_place(
@@ -9784,10 +9789,11 @@ async fn write_in_place(
     memory_dir: &Path,
     link: PathBuf,
     snapshot: &str,
+    vm: super::interrupt::Ended,
 ) -> Result<(crate::reclaim::Owner, PathBuf)> {
     let next = crate::storage::disk::linked_memory_target(memory_dir);
     let (written, owner, next) = tokio::task::spawn_blocking(move || {
-        save.write(&map, &next, &link, || begin_memory_file_owner(&next))
+        save.write(&map, &next, &link, || begin_memory_file_owner(&next), vm)
             .map(|(written, owner)| (written, owner, next))
     })
     .await
@@ -9923,7 +9929,7 @@ pub async fn create_snapshot_core(
     vm_lock: &std::fs::File,
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
     source: SourceGuest,
-    departure: Option<crate::proxy::Departure>,
+    departure: Option<crate::proxy::Departure<'_>>,
     interrupt: Option<&super::interrupt::Interrupt>,
 ) -> Result<Option<PublishedMemoryFile>> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
@@ -10476,9 +10482,12 @@ pub async fn create_snapshot_core(
                 })
             };
             let consume = match &whole_file_base {
-                Some(base) if consumes_parent => Some(
-                    crate::storage::consume::ConsumeParent::start(base.clone(), &temp_memory_path),
-                ),
+                Some(base) if consumes_parent => {
+                    Some(interrupt.context(ONLY_WITH_STOP).and_then(|vm| {
+                        let fresh = &temp_memory_path;
+                        crate::storage::consume::ConsumeParent::start(base.clone(), fresh, vm.end())
+                    }))
+                }
                 _ => None,
             };
             let saved = match consume.transpose() {
@@ -10951,7 +10960,11 @@ pub async fn create_snapshot_core(
     let write_started = std::time::Instant::now();
     if let (Some(save), Some(dir)) = (in_place.take(), memory_dir) {
         let link = temp_memory_path.clone();
-        let written = write_in_place(save, memory_map_path, dir, link, &snapshot_config.name);
+        let name = &snapshot_config.name;
+        let written = async {
+            let vm = interrupt.context(ONLY_WITH_STOP)?.end();
+            write_in_place(save, memory_map_path, dir, link, name, vm).await
+        };
         match written.await {
             Ok(owned) => memory_file_owner = Some(owned),
             Err(error) => {
