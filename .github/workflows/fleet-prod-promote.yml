@@ -281,18 +281,22 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PRIOR: ${{ needs.candidate.outputs.prior }}
           COMMIT: ${{ fromJSON(needs.candidate.outputs.target).web_commit }}
+          # The address that starts the moves demo's machines (ejc3/aws fcvm-moves.tf).
+          MOVES_WAKE_URL: ${{ vars.MOVES_WAKE_URL }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/wrangler.jsonl"
+          wake=()
+          [ -z "$MOVES_WAKE_URL" ] || wake=(--var "FLEET_MOVES_WAKE_URL:$MOVES_WAKE_URL")
           export WRANGLER_SEND_METRICS=false WRANGLER_OUTPUT_FILE_PATH="$out"
           if [ -z "$(jq -r '.worker_version // empty' <<<"$PRIOR")" ]; then
             # The first prod Worker: nothing to upload a version beside.
             # Every --message is one word: wrangler hands an OpenNext project's arguments to
             # opennextjs-cloudflare, which splits them on whitespace.
-            pnpm exec wrangler deploy --env production --message "fcvm:$COMMIT"
+            pnpm exec wrangler deploy --env production "${wake[@]}" --message "fcvm:$COMMIT"
             version=$(jq -r 'select(.type == "deploy") | .version_id' "$out" | tail -1)
           else
-            pnpm exec wrangler versions upload --env production --message "fcvm:$COMMIT"
+            pnpm exec wrangler versions upload --env production "${wake[@]}" --message "fcvm:$COMMIT"
             version=$(jq -r 'select(.type == "version-upload") | .version_id' "$out" | tail -1)
             [[ "$version" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
             pnpm exec wrangler versions deploy "$version@100%" --env production --yes --message "fcvm:$COMMIT"
@@ -311,6 +315,38 @@ jobs:
       unproven: ${{ needs.candidate.outputs.unproven }}
     # The smoke's jobs read fleet-prod-deploy's Access token; a called workflow sees secrets only when passed.
     secrets: inherit
+
+  # As on staging (fleet-web-deploy.yml): only when the demo's own files changed, because a check keeps its machines
+  # running for two days. It rolls nothing back: the demo's machines are not part of a release.
+  moves:
+    name: The moves demo as a visitor gets it
+    needs: [candidate, release]
+    if: needs.release.result == 'success' && needs.release.outputs.held != 'true' && needs.candidate.outputs.web == 'true'
+    runs-on: ubuntu-24.04
+    environment: fleet-prod-deploy
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: A connection stays open through a move and an upgrade
+        env:
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          BEFORE: ${{ fromJSON(needs.candidate.outputs.prior).web_commit }}
+          COMMIT: ${{ fromJSON(needs.candidate.outputs.target).web_commit }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BEFORE" ] && git diff --quiet "$BEFORE" "$COMMIT" -- 'fleet/web/**moves*' fleet/web/app/page.tsx fleet/web/wrangler.jsonc; then
+            echo "nothing of the moves demo changed"
+            exit 0
+          fi
+          node fleet/web/scripts/moves-smoke.ts "$PROD_ORIGIN"
 
   record:
     name: Record the release
