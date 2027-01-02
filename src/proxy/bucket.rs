@@ -165,6 +165,15 @@ impl Bucket {
                 return Err(failed("listing", &self.prefix, status, &body));
             }
             let body = String::from_utf8(body).context("S3's list")?;
+            // S3 says 200 before it has the list, which can then end anywhere.
+            let truncated = aws::xml_tag(&body, "IsTruncated");
+            let whole = body.trim_end().ends_with("</ListBucketResult>")
+                && body.matches("<Contents>").count() == body.matches("</Contents>").count();
+            let more_follow = match truncated.as_deref() {
+                Some("true") if whole => true,
+                Some("false") if whole => false,
+                _ => anyhow::bail!("S3's list of {:?} is not whole", self.prefix),
+            };
             for object in body.split("<Contents>").skip(1) {
                 let key = aws::xml_tag(object, "Key").context("an object without a key")?;
                 let etag = aws::xml_tag(object, "ETag").context("an object without an ETag")?;
@@ -172,7 +181,7 @@ impl Bucket {
                     found.push((name.to_string(), etag.replace("&quot;", "\"")));
                 }
             }
-            if aws::xml_tag(&body, "IsTruncated").as_deref() != Some("true") {
+            if !more_follow {
                 return Ok(found);
             }
             let token = aws::xml_tag(&body, "NextContinuationToken");
@@ -213,6 +222,8 @@ pub(super) mod tests {
     struct Objects {
         /// By key, with the number of the write that made them.
         all: BTreeMap<String, (Vec<u8>, u64)>,
+        /// What a list says, and what it says instead.
+        garble: Option<(&'static str, &'static str)>,
         writes: u64,
         reads: usize,
         ignore_conditions: bool,
@@ -260,7 +271,10 @@ pub(super) mod tests {
             let after = after.unwrap_or_default();
             let all = self.all.iter().filter(|(key, _)| key.starts_with(&prefix));
             let rest: Vec<_> = all.filter(|(key, _)| **key > after).collect();
-            let mut xml = format!("<IsTruncated>{}</IsTruncated>", rest.len() > 10);
+            let mut xml = format!(
+                "<ListBucketResult><IsTruncated>{}</IsTruncated>",
+                rest.len() > 10
+            );
             for (key, (_, write)) in rest.iter().take(10) {
                 xml += &format!(
                     "<Contents><Key>{key}</Key><ETag>&quot;{write}&quot;</ETag></Contents>"
@@ -268,6 +282,10 @@ pub(super) mod tests {
             }
             if let Some((last, _)) = rest.get(9) {
                 xml += &format!("<NextContinuationToken>{last}</NextContinuationToken>");
+            }
+            xml += "</ListBucketResult>";
+            if let Some((found, instead)) = &self.garble {
+                xml = xml.replace(found, instead);
             }
             xml.into_response()
         }
@@ -337,6 +355,27 @@ pub(super) mod tests {
         pub fn reads(&self) -> usize {
             self.state.lock().unwrap().reads
         }
+    }
+
+    /// The proxy takes the VMs that a list leaves out for gone, and S3 can answer 200 with a list
+    /// that is not whole.
+    #[test]
+    fn a_list_that_is_not_whole_is_an_error() {
+        let s3 = FakeS3::start();
+        let _runtime = s3.runtime.enter();
+        let bucket = s3.bucket();
+        assert!(bucket.write("one", None, b"1").unwrap());
+        for garble in [
+            ("</ListBucketResult>", ""),
+            ("<IsTruncated>false</IsTruncated>", ""),
+            ("<IsTruncated>false", "<IsTruncated>"),
+            ("</Contents>", ""),
+        ] {
+            s3.state.lock().unwrap().garble = Some(garble);
+            assert!(bucket.list().is_err(), "{garble:?}");
+        }
+        s3.state.lock().unwrap().garble = None;
+        assert_eq!(bucket.list().unwrap().len(), 1);
     }
 
     /// A document that is not there means that no host has the VM. A bucket that is not there, or
