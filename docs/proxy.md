@@ -230,8 +230,8 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
   tell then whether the guest ran.
 - **A `--move` that fails or is interrupted leaves the VM running** where it is, with its connections.
   The VM is stopped only when the snapshot is complete, and Ctrl-C is ignored from then on. If it
-  cannot be resumed it is stopped, as with `--stop`, and so it is when `--consume-parent` has used up
-  its parent's memory file.
+  cannot be resumed it is stopped, as with `--stop`. With `--consume-parent` a move that fails always
+  stops the VM, because its memory file may be used up.
 - **A `--move` snapshot needs the proxy.** Restoring it without `--proxy` is refused. `--move` works
   with Firecracker, not with Cloud Hypervisor.
 - **The published ports stay** those the VM was started with. `--publish` is refused when you
