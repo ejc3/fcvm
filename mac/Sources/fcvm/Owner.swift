@@ -75,14 +75,12 @@ import Foundation
     try clone(source.appending(path: "disk.img"), dir.appending(path: "disk.img"))
     try clone(source.appending(path: "nvram.bin"), dir.appending(path: "nvram.bin"))
     if state.snapshot != nil { try clone(source.appending(path: "known_hosts"), dir.appending(path: "known_hosts")) }
-    let extra = dir.appending(path: "attached.img")
-    if let attach { try clone(attach, extra) }
+    if let attach { try clone(attach, attached) }
     let machine = try Machine(spec, dir: dir, slot: state.slot)
     self.machine = machine
     machine.ended = { [end] why in end.yield(why.map { .failed("the VM failed: \($0)") } ?? .shutDown) }
     if state.snapshot != nil { try await machine.restore(source.appending(path: "memory")) } else { try await machine.start() }
     reading?.release()
-    if attach != nil { try await machine.attach(extra) }
 
     try Control.serve(Control.path(state.id)) { [weak self] request in
       await self?.answer(request) ?? Reply(error: "the VM has ended")
@@ -90,7 +88,7 @@ import Foundation
       // The process goes only after the client has its answer.
       if request.what == .save, reply.error == nil { end.yield(.saved) }
     }
-    let work = Task { await self.work(command, patience) }
+    let work = Task { await self.work(command, attach != nil, patience) }
     defer { work.cancel() }
     var held: Ending?
     for await ending in finished {
@@ -120,7 +118,7 @@ import Foundation
   }
 
   /// Waits for the guest to take a command, says so, and runs the one given.
-  private func work(_ command: [String], _ patience: Duration) async {
+  private func work(_ command: [String], _ attaches: Bool, _ patience: Duration) async {
     let began = ContinuousClock.now
     do {
       var ssh: SSH?
@@ -129,6 +127,7 @@ import Foundation
         guard ContinuousClock.now - began < patience else { throw Failure("the guest did not answer ssh within \(patience)") }
         if let candidate = find(), try await candidate.run(["true"], quiet: true, limit: 10) == 0 { ssh = candidate } else { try await Task.sleep(for: .milliseconds(20)) }
       }
+      if attaches { try await attach(ssh!) }
       guard let ready = state.status.after(.answers) else { return }
       state.status = ready
       state.address = ssh!.address
@@ -137,6 +136,18 @@ import Foundation
       guard !command.isEmpty else { return }
       end.yield(.command(try await ssh!.run(command)))
     } catch { end.yield(.failed("\(error)")) }
+  }
+
+  /// The VM's own copy of the image of --attach.
+  private var attached: URL { dir.appending(path: "attached.img") }
+
+  /// Plugs the disk in, and waits until the guest has a new volume: it mounts one by itself, a moment later.
+  private func attach(_ ssh: SSH) async throws {
+    let volumes = "mount | grep ' on /Volumes/'", before = "/tmp/fcvm-volumes"
+    _ = try await ssh.run(["sh", "-c", "\(volumes) > \(before)"], quiet: true, limit: 10)
+    try await machine!.attach(attached)
+    let wait = "for i in $(seq 600); do \(volumes) | cmp -s - \(before) || exit 0; sleep 0.05; done; exit 1"
+    guard try await ssh.run(["sh", "-c", wait], quiet: true, limit: 60) == 0 else { throw Failure("the guest mounted no volume of the image of --attach") }
   }
 
   /// How to reach the guest, once macOS has given one of its cards an address.
@@ -165,7 +176,7 @@ import Foundation
   /// Makes snapshot `tag` of this VM and ends the VM. This process does all of it, so a client that goes away changes
   /// nothing. The snapshot appears with one rename. Until the VM is paused and written, a failure leaves it running.
   private func save(_ tag: String) async throws {
-    guard !FileManager.default.fileExists(atPath: dir.appending(path: "attached.img").path) else {
+    guard !FileManager.default.fileExists(atPath: attached.path) else {
       throw Failure("a VM with a disk from --attach cannot be saved: copy what it needs from there to its own disk in a VM without one")
     }
     guard let saving = state.status.after(.save) else { throw Failure("\(state.name) is \(state.status.rawValue)") }

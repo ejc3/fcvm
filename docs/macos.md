@@ -48,9 +48,9 @@ only way to keep a VM's disk, so copy results out before a `snapshot run` comman
 - A copy can be saved too, with `snapshot run --snapshot TAG --name NAME` and then `snapshot create`. So the next snapshot
   starts from the last one: install the new build of an app in a copy and save that, and nothing is booted again.
 - `snapshot run --attach IMAGE` plugs in a disk image as a USB disk. The VM gets its own copy-on-write copy, and the image
-  is never written. An image with a volume `work` is at `/Volumes/work` when the VM is ready. Make one with
-  `hdiutil create -size 20g -fs APFS -volname work work.dmg`. Each copy of a snapshot can have another image, such as
-  the app that it is to test.
+  is never written. An image with a volume `work` is at `/Volumes/work` when the VM is ready, and a command can use it at
+  once. Make one with `hdiutil create -size 20g -fs APFS -volname work work.dmg`. Each copy of a snapshot can have another
+  image, such as the app that it is to test.
 - Each word of COMMAND reaches the guest as one argument. For a pipe, use `sh -c '...'`. Input, output and the exit
   status are the command's. ssh's own failure is 255.
 - `ls` prints the running VMs as JSON. `snapshots ls` and `snapshots delete TAG` list and remove snapshots.
