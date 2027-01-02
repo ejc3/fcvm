@@ -37,9 +37,10 @@ fcvm proxy serve --nat --proxy-tls tls/proxy --store /var/lib/fcvm-proxy
 ```
 
 With `--nat` the VMs go out from the proxy machine's own address, and their published ports are on
-that machine. It needs root (or `CAP_NET_ADMIN`), `/dev/net/tun` and `nft`, and no KVM. `--store` is
+that machine. A proxy needs root (or `CAP_NET_ADMIN`), `/dev/net/tun` and `nft`, and no KVM. `--store` is
 the directory with one small file per VM, which says which host may run it. Put it on a disk that
-survives a reboot, where only the proxy can read it.
+survives a reboot, where only the proxy can read it. ([Two proxies](#two-proxies) can keep these
+files in S3.)
 
 The proxy takes an IPv4 prefix for the VMs (`--network`, 100.64.0.0/16 unless you say otherwise),
 routing table 118 (`--route-table`), an IP rule of priority 5400 and an nftables table with the name
@@ -99,9 +100,10 @@ fcvm snapshot hold web-1        # {"memory_base":"/proc/.../fd/..."}
 
 Each host has a path of its own, which is `<PATH>` below.
 
-Start the VM on it on host B, in place of the restore above. Save it there with `--overlay`, and copy
-the new snapshot's directory to host A (`snapshots/web-2` in fcvm's data directory, which is
-`/mnt/fcvm-btrfs` unless you changed it):
+Start the VM on it on host B, in place of the restore above. Save it from another terminal with
+`--overlay`. The new snapshot is the directory `snapshots/web-2` in fcvm's data directory, which is
+`/mnt/fcvm-btrfs` unless you changed it. Copy it to a place of its own on host A, which is `<DIR>`
+below:
 
 ```bash
 fcvm snapshot run --snapshot web-1 --memory-base <PATH> --name web \
@@ -141,18 +143,34 @@ WatchdogSec=3
 
 Two proxies on two machines let a VM's connections survive the loss of one. `--nat` is for a proxy
 that is alone. Without it, each VM has an address from `--network` (100.64.0.0/16 by default) that
-is routed on your network:
+is routed on your network. Prepare both machines as above and run the same command on each:
 
 ```bash
-fcvm proxy serve --proxy-tls tls/proxy --store /shared/fcvm-proxy --network 100.64.0.0/16
+fcvm proxy serve --proxy-tls tls/proxy --store s3://BUCKET/fcvm-proxy --network 100.64.0.0/16
 ```
 
-- **Give both proxies the same `--store`**, on a file system that both machines mount and that
-  supports file locks between them, such as NFSv4 without `nolock` or `local_lock`. Never give one
-  of them a copy, and never put an old copy back: two hosts could then run the same VM. A host
-  refuses a proxy whose store is another one, but it cannot tell a copy. While a proxy cannot reach
-  the store, the tunnels it has go on, but no host can connect to it again and no VM can move
-  through it.
+- **Give both proxies the same `--store`.** An S3 bucket is the simplest: `--store
+  s3://BUCKET/PREFIX`.
+  - `AWS_REGION` is the bucket's region. On EC2 you can leave it out if the bucket is in the
+    machine's own region.
+  - Credentials are those of the machine's or container's role, or `AWS_ACCESS_KEY_ID`,
+    `AWS_SECRET_ACCESS_KEY` and, for temporary ones, `AWS_SESSION_TOKEN`. Files in `~/.aws` are not
+    read. They must allow `s3:ListBucket` on the bucket, and `s3:GetObject` and `s3:PutObject` under
+    the prefix. `fcvm proxy forget` needs `s3:DeleteObject` too.
+  - No lifecycle rule may expire what is under the prefix.
+  - Another service that speaks S3 can be named in `AWS_ENDPOINT_URL_S3` (`https://host:port`, with
+    the bucket in the path). It must honour `If-Match` and `If-None-Match` on writes, and `If-Match`
+    on deletes. The proxy tries the writes, and does not start if the service ignores the
+    conditions.
+
+  A directory works too, on a file system that both machines mount and that supports file locks
+  between them, such as NFSv4 without `nolock` or `local_lock`.
+- **Never give one proxy a copy of the store, and never put an old copy back**: two hosts could then
+  run the same VM. A replica of a bucket is a copy, and so is an older version of an object. A host
+  refuses a proxy whose store is another one, but it cannot tell a copy.
+  While a proxy cannot reach the store, the tunnels it has go on, but no host can connect to it
+  again and no VM can move through it. Do not restart or upgrade a proxy then: it does not start
+  without the store.
 - **Give every VM both proxies**: `--proxy one.example:7443 --proxy two.example:7443`. Its host
   keeps a tunnel to each, and turns to the other when one has been silent for about a second.
 - **Announce the VMs' addresses to your routers.** Each proxy keeps a route for every VM in routing
@@ -238,8 +256,9 @@ A VM that ends gives up its address, but the address stays taken until you say s
 fcvm proxy forget --store /var/lib/fcvm-proxy --ended
 ```
 
-For a VM that was lost with its host, give its address and `--force`. The files in the store have the
-addresses as their names. Be sure that it is lost: a VM that still runs loses its network for good,
+With the store in S3, give `--store s3://BUCKET/PREFIX` and the same environment as the proxy's. For
+a VM that was lost with its host, give its address and `--force`. A VM's file in the store is its
+address with `.json`. The command prints each address it frees, and nothing if there is none. Be sure that it is lost: a VM that still runs loses its network for good,
 and its `--move` snapshots cannot be restored.
 
 `--proxy` needs `--network rootless` and runs on `--rootless-stack tun`. Options about the VM

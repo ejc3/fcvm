@@ -80,6 +80,21 @@ impl CredentialChain {
         })
     }
 
+    /// Credentials that no service knows, and that are never asked for anywhere.
+    #[cfg(test)]
+    pub fn of_test() -> Result<Self> {
+        let credentials = Cached {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+            expires: None,
+        };
+        Ok(CredentialChain {
+            cache: Mutex::new(Some(Box::new(credentials))),
+            ..CredentialChain::unfenced()?
+        })
+    }
+
     pub async fn get(&self) -> Result<Credentials> {
         if let (Ok(id), Ok(secret)) = (
             std::env::var("AWS_ACCESS_KEY_ID"),

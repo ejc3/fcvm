@@ -8337,6 +8337,7 @@ fn ensure_raw_restore_supported(
          and Remote Desktop is reached through the clone's rdp.sock"
     );
     for (given, flag) in [
+        (!args.proxy.is_empty(), "--proxy"),
         (args.pid.is_some(), "--pid (a memory server)"),
         (args.exec.is_some(), "--exec"),
         (!args.map.is_empty(), "--map"),
@@ -12837,7 +12838,8 @@ mod tests {
         ensure_raw_restore_supported(&snapshot_runtime_args_without_overrides(), &meta)
             .expect("a plain raw restore");
         type Refusal = (&'static str, fn(&mut SnapshotRunArgs));
-        let refusals: [Refusal; 7] = [
+        let refusals: [Refusal; 8] = [
+            ("--proxy", |a| a.proxy = vec!["proxy:7443".to_string()]),
             ("--pid", |a| a.pid = Some(1)),
             ("--exec", |a| a.exec = Some("true".to_string())),
             ("--map", |a| a.map = vec!["/a:/b".to_string()]),

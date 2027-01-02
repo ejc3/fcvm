@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::FutureExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::io::{AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -104,6 +104,8 @@ pub struct Session {
     links: Vec<Option<Link>>,
     /// What the proxies agreed to. From then on this host has the VM.
     terms: Option<Terms>,
+    /// A claim was made that no proxy has refused.
+    unanswered: bool,
 }
 
 impl Proxies {
@@ -164,6 +166,7 @@ impl Proxies {
             nonce: uuid::Uuid::new_v4().to_string(),
             links: self.addresses.iter().map(|_| None).collect(),
             terms: None,
+            unanswered: false,
         }
     }
 }
@@ -177,6 +180,12 @@ impl Session {
         self.terms.as_ref()
     }
 
+    /// Whether the proxies may have this host down as the VM's. They may have agreed to a claim whose
+    /// answer was lost.
+    pub fn may_be_ours(&self) -> bool {
+        self.terms.is_some() || self.unanswered
+    }
+
     /// Become the one host that may run the VM. What follows is the guest's first instruction:
     /// if the host dies after this, no other can have the VM.
     pub async fn claim(&mut self) -> Result<()> {
@@ -184,10 +193,12 @@ impl Session {
             place: self.place.clone(),
             nonce: self.nonce.clone(),
         };
-        self.obtain(&ask)
-            .await
-            .map(drop)
-            .context("taking the VM's connections over")
+        self.unanswered = true;
+        let claimed = self.obtain(&ask).await.map(drop);
+        if matches!(&claimed, Err(error) if error.is::<Refused>()) {
+            self.unanswered = false;
+        }
+        claimed.context("taking the VM's connections over")
     }
 
     /// Ask one proxy after the other until one agrees. Each may be asked again: a question says
@@ -237,17 +248,19 @@ impl Session {
                 link.ask(&ask).await
             };
             match told.await {
-                Ok(Answer::Ended) => return,
+                Ok(Answer::Ended) => return true,
                 Ok(Answer::Refused(why)) => {
-                    return warn!(why, "the proxy does not end this VM's session");
+                    warn!(why, address, "the proxy does not end this VM's session");
+                    return false;
                 }
                 Ok(_) | Err(_) => tokio::time::sleep(RETRY.0).await,
             }
         };
-        // All at once: one that does not answer must not use up the time of one that does.
-        let telling = self.proxies.addresses.iter();
-        let telling = telling.map(|address| Box::pin(tell(address)));
-        let told = futures_util::future::select_all(telling);
+        // All at once: one that does not answer must not use up the time of one that does, and one
+        // that refuses may be of another store.
+        let telling = self.proxies.addresses.iter().map(tell);
+        let mut telling: futures_util::stream::FuturesUnordered<_> = telling.collect();
+        let told = async { while telling.next().await == Some(false) {} };
         if tokio::time::timeout(FAREWELL, told).await.is_err() {
             warn!(
                 address = %self.place.address,
@@ -500,37 +513,85 @@ async fn say_alive(live: &Live) -> std::io::Error {
 mod tests {
     use super::*;
 
+    /// A proxy that gives its answers in turn, and then hangs up.
+    async fn proxy(
+        directory: &std::path::Path,
+        answers: Vec<Option<Answer>>,
+    ) -> (String, tokio::task::JoinHandle<Vec<Ask>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let acceptor = super::super::tls::server(&directory.join("proxy")).unwrap();
+        let heard = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            for answer in answers {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let _: u32 = wire::read_json(&mut stream, Kind::Hello).await.unwrap();
+                heard.push(wire::read_json(&mut stream, Kind::Ask).await.unwrap());
+                if let Some(answer) = answer {
+                    wire::write_json(&mut stream, Kind::Answer, &answer)
+                        .await
+                        .unwrap();
+                }
+            }
+            heard
+        });
+        (address, heard)
+    }
+
+    fn session(directory: &std::path::Path, addresses: Vec<String>) -> Session {
+        let tls = directory.join("a");
+        Proxies { addresses, tls }.session(Place {
+            address: std::net::Ipv4Addr::new(100, 64, 0, 9),
+            id: "vm".to_string(),
+            epoch: 1,
+        })
+    }
+
     /// One that takes connections and says nothing, as a hung proxy does, is asked first.
     #[tokio::test]
     async fn a_silent_proxy_does_not_keep_the_others_from_hearing_of_a_vms_end() {
         let directory = tempfile::tempdir().unwrap();
         super::super::tls::make(directory.path(), &["a".to_string()]).unwrap();
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxies = Proxies {
-            addresses: [&silent, &other]
-                .map(|it| it.local_addr().unwrap().to_string())
-                .to_vec(),
-            tls: directory.path().join("a"),
-        };
-        let acceptor = super::super::tls::server(&directory.path().join("proxy")).unwrap();
-        let hears = tokio::spawn(async move {
-            let (stream, _) = other.accept().await.unwrap();
-            let mut stream = acceptor.accept(stream).await.unwrap();
-            let _: u32 = wire::read_json(&mut stream, Kind::Hello).await.unwrap();
-            let ask: Ask = wire::read_json(&mut stream, Kind::Ask).await.unwrap();
-            wire::write_json(&mut stream, Kind::Answer, &Answer::Ended)
-                .await
-                .unwrap();
-            matches!(ask, Ask::End { .. })
-        });
-        let session = proxies.session(Place {
-            address: std::net::Ipv4Addr::new(100, 64, 0, 9),
-            id: "vm".to_string(),
-            epoch: 1,
-        });
-        session.end().await;
+        let (other, hears) = proxy(directory.path(), vec![Some(Answer::Ended)]).await;
+        let silent = silent.local_addr().unwrap().to_string();
+        session(directory.path(), vec![silent, other]).end().await;
         assert!(hears.is_finished(), "the second proxy was not told");
-        assert!(hears.await.unwrap());
+        assert!(matches!(hears.await.unwrap()[..], [Ask::End { .. }]));
+    }
+
+    /// The one that refuses is of another store, say, and the right one is not up yet.
+    #[tokio::test]
+    async fn a_proxy_that_refuses_does_not_keep_the_others_from_hearing_of_a_vms_end() {
+        let directory = tempfile::tempdir().unwrap();
+        super::super::tls::make(directory.path(), &["a".to_string()]).unwrap();
+        let no = Answer::Refused("no such session".to_string());
+        let (refuses, refused) = proxy(directory.path(), vec![Some(no)]).await;
+        let (other, hears) = proxy(directory.path(), vec![None, Some(Answer::Ended)]).await;
+        session(directory.path(), vec![refuses, other]).end().await;
+        assert!(refused.is_finished());
+        assert!(hears.is_finished(), "the second proxy was not told");
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_answer_is_lost_may_have_been_granted() {
+        let directory = tempfile::tempdir().unwrap();
+        super::super::tls::make(directory.path(), &["a".to_string()]).unwrap();
+        let (address, hears) = proxy(directory.path(), vec![None]).await;
+        let mut claims = session(directory.path(), vec![address]);
+        assert!(!claims.may_be_ours());
+        // The host gives up before anybody answers.
+        tokio::select! {
+            heard = hears => assert!(matches!(heard.unwrap()[..], [Ask::Claim { .. }])),
+            claimed = claims.claim() => panic!("{claimed:?}"),
+        }
+        assert!(claims.may_be_ours());
+
+        let no = Answer::Refused("taken".to_string());
+        let (address, _hears) = proxy(directory.path(), vec![Some(no)]).await;
+        let mut refused = session(directory.path(), vec![address]);
+        refused.claim().await.unwrap_err();
+        assert!(!refused.may_be_ours());
     }
 }

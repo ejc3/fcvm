@@ -90,9 +90,9 @@ pub struct ProxyServeArgs {
     #[arg(long, value_name = "DIR", env = "FCVM_PROXY_TLS")]
     pub proxy_tls: std::path::PathBuf,
 
-    /// The directory of the VMs' documents, one file each, which say who may run a VM. All the
-    /// proxies of a VM share it.
-    #[arg(long, value_name = "DIR")]
+    /// Where the VMs' documents are, one small file each, which say who may run a VM: a directory
+    /// or s3://BUCKET/PREFIX. All the proxies of a VM share it.
+    #[arg(long, value_name = "DIR|s3://...")]
     pub store: std::path::PathBuf,
 
     /// The addresses of the VMs. Route them to this machine, or use --nat.
@@ -125,8 +125,8 @@ pub struct ProxyServeArgs {
 
 #[derive(Args, Debug)]
 pub struct ProxyForgetArgs {
-    /// The directory of the VMs' documents
-    #[arg(long, value_name = "DIR")]
+    /// Where the VMs' documents are, as the proxies have it
+    #[arg(long, value_name = "DIR|s3://...")]
     pub store: std::path::PathBuf,
 
     /// VMs to forget, by address. One that has not ended needs --force.

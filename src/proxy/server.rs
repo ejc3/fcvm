@@ -53,6 +53,8 @@ pub struct Config {
 /// A host's connection that carries a VM's packets.
 struct Tunnel {
     address: Ipv4Addr,
+    /// The `id` of its document: an epoch is one of this session.
+    session: String,
     epoch: u64,
     /// The host's count of its turns when it last turned to this proxy.
     turn: AtomicU32,
@@ -90,7 +92,8 @@ pub async fn serve(
     ready: impl FnOnce(),
 ) -> Result<()> {
     let acceptor = super::tls::server(&config.tls)?;
-    let store = Store::open(&config.store)?;
+    let place = config.store.clone();
+    let store = on_disk(move || Store::open(&place)).await?;
     let settings = config.kernel.clone();
     let (kernel, tun) = tokio::task::spawn_blocking(move || Kernel::take(settings)).await??;
     let proxy = Arc::new(Proxy {
@@ -289,7 +292,7 @@ impl Proxy {
                     move |document: &Document| document.finish(&asked.id, asked.epoch, &nonce);
                 on_disk(move || store.change(place.address, finish)).await??;
                 info!(address = %place.address, "the VM has ended");
-                self.close(place.address);
+                self.close(place.address, Some(&place.id));
                 self.publish().await?;
                 return Ok(None);
             }
@@ -382,11 +385,16 @@ impl Proxy {
     }
 
     /// A VM has ended, or its session is forgotten.
-    fn close(&self, address: Ipv4Addr) {
-        self.ways().open.remove(&address);
+    /// The tunnel of another session, which has the address now, stays.
+    fn close(&self, address: Ipv4Addr, session: Option<&str>) {
         let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
+        let other = |tunnel: &Arc<Tunnel>| session.is_some_and(|session| session != tunnel.session);
+        if tunnels.get(&address).is_some_and(other) {
+            return;
+        }
         let tunnel = tunnels.remove(&address);
         drop(tunnels);
+        self.ways().open.remove(&address);
         if let Some(tunnel) = tunnel {
             tunnel.over.cancel();
         }
@@ -404,30 +412,29 @@ impl Proxy {
 
     /// Learn from the documents which VMs there are.
     async fn look(&self) -> Result<()> {
-        let mut before: Vec<Ipv4Addr> = self.ways().open.keys().copied().collect();
+        let open: Vec<_> = self.ways().open.keys().map(|at| (*at, None)).collect();
+        let mut before = Before::from_iter(open);
         {
             let tunnels = self.tunnels.read().unwrap_or_else(PoisonError::into_inner);
-            before.extend(tunnels.keys());
+            before.extend(
+                tunnels
+                    .iter()
+                    .map(|(at, tunnel)| (*at, Some(tunnel.session.clone()))),
+            );
         }
         let store = self.store.clone();
-        let found = on_disk(move || {
-            let read = |address| (address, store.read(address));
-            let addresses = store.addresses()?.into_iter();
-            Ok(addresses.map(read).collect::<Vec<_>>())
-        });
-        let mut found: Found = found.await?.into_iter().collect();
+        let mut found = on_disk(move || store.survey()).await?;
         // One that was opened meanwhile was not there before, and is left alone.
-        for address in gone(before, &found) {
-            self.close(address);
+        for (address, session) in gone(before, &found) {
+            self.close(address, session.as_deref());
         }
-        found.retain(|_, document| !matches!(document, Ok(Some((document, _))) if document.ended));
+        found.retain(|_, document| !matches!(document, Ok(document) if document.ended));
         for (address, document) in found {
             match document {
-                Ok(Some((document, _))) => {
+                Ok(document) => {
                     self.ways().open.insert(address, document.published);
                     self.announce(address);
                 }
-                Ok(None) => {}
                 // One bad document must not hide the others.
                 Err(error) => warn!(error = %format!("{error:#}"), "a VM's document"),
             }
@@ -472,6 +479,7 @@ impl Proxy {
         let (to_guest, packets) = mpsc::channel(QUEUE);
         let tunnel = Arc::new(Tunnel {
             address,
+            session: document.id,
             epoch: document.epoch,
             turn: AtomicU32::new(0),
             published: document.published.clone(),
@@ -483,7 +491,10 @@ impl Proxy {
             let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
             let old = tunnels.get(&address);
             anyhow::ensure!(
-                old.is_none_or(|old| old.epoch <= tunnel.epoch),
+                old.is_none_or(|old| replaces(
+                    (&old.session, old.epoch),
+                    (&tunnel.session, tunnel.epoch)
+                )),
                 "the VM has moved on to another host"
             );
             if let Some(old) = tunnels.insert(address, tunnel.clone()) {
@@ -635,14 +646,29 @@ fn servable(published: &[PortMapping], nat: bool) -> Result<(), String> {
     Ok(())
 }
 
-type Found = BTreeMap<Ipv4Addr, Result<Option<(Document, super::document::Version)>>>;
+/// Whether a tunnel takes the place of one that is there, each given by its session and epoch. The
+/// epochs of two sessions say nothing about each other.
+fn replaces(old: (&str, u64), new: (&str, u64)) -> bool {
+    old.0 != new.0 || old.1 <= new.1
+}
 
-/// The VMs of `before` that have ended or are forgotten. Whether one has a tunnel does not count:
-/// its host may be connecting again just now.
-fn gone(before: Vec<Ipv4Addr>, found: &Found) -> Vec<Ipv4Addr> {
-    let is_gone = |address: &Ipv4Addr| match found.get(address) {
-        Some(Ok(Some((document, _)))) => document.ended,
-        Some(Ok(None)) | None => true,
+/// The VMs that a proxy knew of before it read the documents, with the session of a tunnel.
+type Before = BTreeMap<Ipv4Addr, Option<String>>;
+
+/// The VMs of `before` that have ended or are forgotten, or whose address is another's. Whether one
+/// has a tunnel does not count: its host may be connecting again just now.
+fn gone(
+    before: Before,
+    found: &BTreeMap<Ipv4Addr, Result<Document>>,
+) -> Vec<(Ipv4Addr, Option<String>)> {
+    let is_gone = |(address, session): &(Ipv4Addr, Option<String>)| match found.get(address) {
+        Some(Ok(document)) => {
+            document.ended
+                || session
+                    .as_ref()
+                    .is_some_and(|session| *session != document.id)
+        }
+        None => true,
         Some(Err(_)) => false,
     };
     before.into_iter().filter(is_gone).collect()
@@ -707,13 +733,23 @@ mod tests {
             store.write(address(n), None, &document).unwrap();
         }
         std::fs::write(directory.path().join("100.64.0.3.json"), "{").unwrap();
-        let found: Found = store
-            .addresses()
-            .unwrap()
-            .into_iter()
-            .map(|address| (address, store.read(address)))
-            .collect();
-        let before = (1..=4).map(address).collect();
-        assert_eq!(gone(before, &found), [address(2), address(4)]);
+        let found = store.survey().unwrap();
+        let before: Before = (1..=4).map(|n| (address(n), None)).collect();
+        let gone_of = |before| gone(before, &found).into_iter().map(|(at, _)| at);
+        assert!(gone_of(before).eq([address(2), address(4)]));
+        // The address of the first has gone to another VM.
+        let id = found[&address(1)].as_ref().unwrap().id.clone();
+        for (session, is_gone) in [(id, false), ("another".to_string(), true)] {
+            let before = Before::from([(address(1), Some(session))]);
+            assert_eq!(gone_of(before).count(), usize::from(is_gone));
+        }
+    }
+
+    #[test]
+    fn a_new_session_replaces_an_old_one_whatever_their_epochs() {
+        assert!(replaces(("old", 7), ("new", 1)));
+        assert!(replaces(("one", 1), ("one", 2)));
+        assert!(replaces(("one", 2), ("one", 2)));
+        assert!(!replaces(("one", 2), ("one", 1)));
     }
 }

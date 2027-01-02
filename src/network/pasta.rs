@@ -2890,8 +2890,8 @@ impl NetworkManager for PastaNetwork {
         }
         if let Some(session) = self.proxy.take().and_then(|proxied| proxied.session) {
             let stopped = self.stop_forwarder().await;
-            // Without terms the VM is not this host's, and stays where it is saved.
-            if session.terms().is_some() {
+            // One that is not this host's stays where it is saved.
+            if session.may_be_ours() {
                 use crate::proxy::{last_word, word_file, Word};
                 match last_word(&word_file(&self.vm_id), Word::Over) {
                     Ok(Word::Moves) => {}
