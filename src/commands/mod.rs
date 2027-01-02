@@ -3,6 +3,7 @@ pub mod common;
 pub mod completions;
 pub mod exec;
 pub mod gpu;
+pub mod interrupt;
 pub mod ls;
 pub mod paths;
 pub mod podman;
