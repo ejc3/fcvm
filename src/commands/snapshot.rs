@@ -3335,7 +3335,10 @@ fn parent_memory<'a>(
 ) -> super::common::ParentMemory<'a> {
     use super::common::ParentMemory;
     match parent {
-        Some(parent) if args.overlay => ParentMemory::Overlay(parent),
+        Some(base) if args.overlay => ParentMemory::Overlay {
+            base,
+            sync: !args.no_sync,
+        },
         Some(parent) if args.consume_parent && args.memory_dir.is_some() => match sole_reader {
             true => ParentMemory::TakenOver(parent),
             false => ParentMemory::Unused,
@@ -12953,6 +12956,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             overlay: false,
+            no_sync: false,
             copy_ahead: false,
             inherit_working_set: false,
             no_probe: false,

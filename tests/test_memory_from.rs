@@ -896,7 +896,14 @@ async fn test_an_overlay_of_a_vm_of_an_overlay_is_on_the_same_base() -> Result<(
         ];
         fcvm(&[&save[..], more].concat()).await
     };
-    save(pid, &first, &["--stop"]).await?;
+    // A VM that runs on changes its disks during the save, and one that is stopped does not: the
+    // save reads them where they are. What it leaves unflushed is whole all the same, as the sums
+    // of the VM of `first` say below.
+    let copies = |saved: std::process::Output| {
+        String::from_utf8_lossy(&saved.stderr).contains("copying disk (VM paused)")
+    };
+    let saved = save(pid, &first, &["--stop", "--no-sync"]).await?;
+    assert!(!copies(saved), "a copy of disks that nobody writes to");
 
     let (mut hold, held) = hold_image(&base).await?;
     let on_base = async |tag: &str| {
@@ -915,7 +922,7 @@ async fn test_an_overlay_of_a_vm_of_an_overlay_is_on_the_same_base() -> Result<(
          && head -c 3000000 /dev/urandom > second && sync && sha256sum big first second"
     );
     let of_second = everywhere(pid, &change).await?;
-    save(pid, &second, &[]).await?;
+    assert!(copies(save(pid, &second, &[]).await?));
     // Nothing that is made of the VM needs the first overlay.
     fcvm(&["snapshots", "delete", &first, "--force"]).await?;
     let record = listed("prefault_list_by_pid", &[("PID", &pid.to_string())])?;

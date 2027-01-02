@@ -9482,8 +9482,9 @@ pub enum ParentMemory<'a> {
     TakenOver(&'a Path),
     /// Write no memory file, only what the VM changed in it (`--overlay`,
     /// `super::snapshot_overlay`). The save leaves the VM's record of what it changed since its
-    /// last snapshot as it is, so its diff parent stays the same.
-    Overlay(&'a Path),
+    /// last snapshot as it is, so its diff parent stays the same. Without `sync` nothing of it is
+    /// flushed to the disk (`--no-sync`).
+    Overlay { base: &'a Path, sync: bool },
 }
 
 /// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
@@ -9521,7 +9522,7 @@ async fn whole_file_from_parent(
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
 ) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused | ParentMemory::TakenOver(_) | ParentMemory::Overlay(_) => {
+        ParentMemory::Unused | ParentMemory::TakenOver(_) | ParentMemory::Overlay { .. } => {
             return Err(None)
         }
         ParentMemory::DiffBase(dir) => (dir, false),
@@ -10062,7 +10063,7 @@ pub async fn create_snapshot_core(
             // An overlay is no longer than a diff.
             _ => snapshot_space_required(
                 snapshot_config.metadata.memory_mib,
-                has_base || matches!(parent_memory, ParentMemory::Overlay(_)),
+                has_base || matches!(parent_memory, ParentMemory::Overlay { .. }),
             ),
         };
         if let Some(available_bytes) = snapshot_space_available(space_dir, required_bytes).await {
@@ -10184,7 +10185,7 @@ pub async fn create_snapshot_core(
     // The reclaim record of a memory file in --memory-dir, discarded just before publication.
     let mut memory_file_owner: Option<(crate::reclaim::Owner, PathBuf)> = None;
     let mut overlay_save = match parent_memory {
-        ParentMemory::Overlay(base) => {
+        ParentMemory::Overlay { base, .. } => {
             let prepared = super::snapshot_overlay::OverlaySave::prepare(
                 client,
                 base,
@@ -10201,12 +10202,17 @@ pub async fn create_snapshot_core(
         }
         _ => None,
     };
-    let mut overlay_disks = None;
+    let mut overlay_written = None;
+    let flushes = !matches!(parent_memory, ParentMemory::Overlay { sync: false, .. });
+    // A VM that stays paused writes nothing to its disks any more, so an overlay reads them where
+    // they are, and no copy of them is made.
+    let reads_own_disks =
+        overlay_save.is_some() && source_disposition == SnapshotSourceDisposition::LeavePaused;
     // Where Firecracker says where the VM's memory is, for a save over the parent's file.
     let memory_map_path = temp_snapshot_dir.join("memory.map");
     // The state of a snapshot whose memory is gone after a reboot needs no flush.
     // Memory copied ahead is flushed with the state after the resume.
-    let sync_snapshot_files = if copy_ahead {
+    let sync_snapshot_files = if copy_ahead || !flushes {
         Some(false)
     } else {
         in_place
@@ -10458,10 +10464,19 @@ pub async fn create_snapshot_core(
 
     if let (true, Some(save)) = (snapshot_result.is_ok(), overlay_save.take()) {
         // Now, because the memory is read from the paused VM.
-        snapshot_result = save
-            .memory(&temp_snapshot_dir)
-            .await
-            .map(|disks| overlay_disks = Some(disks));
+        let own = reads_own_disks.then(|| {
+            let runtime = runtime_disks_of(disk_path, &snapshot_config.vm_id);
+            let extra = snapshot_config.metadata.extra_disks.iter();
+            overlay_disks(
+                disk_path.to_path_buf(),
+                extra.map(|disk| runtime.join(&disk.filename)),
+            )
+        });
+        snapshot_result = match own.transpose() {
+            Ok(own) => save.memory(&temp_snapshot_dir, own).await,
+            Err(error) => Err(error),
+        }
+        .map(|written| overlay_written = Some(written));
     }
     // Validate diff snapshot: detect KVM dirty page tracking failure.
     //
@@ -10563,7 +10578,7 @@ pub async fn create_snapshot_core(
     // memory state, corrupting the filesystem on restore. Reflink is O(1), so pause time is
     // unaffected.
     boundary.save_ms = boundary.lap(boundary_started);
-    let disk_copy_result = if snapshot_result.is_ok() {
+    let disk_copy_result = if snapshot_result.is_ok() && !reads_own_disks {
         info!(snapshot = %snapshot_config.name, "copying disk (VM paused)");
         reflink_disks_to_snapshot(
             disk_path,
@@ -10574,7 +10589,7 @@ pub async fn create_snapshot_core(
         .await
         .context("copying disk during snapshot")
     } else {
-        Ok(()) // Skip disk copy if snapshot failed
+        Ok(()) // The snapshot failed, or has what it needs of the disks
     };
     // The volumes' inode tables describe the inodes the saved guest holds only while it stays
     // paused: once resumed it closes and forgets files (#1684).
@@ -10842,9 +10857,14 @@ pub async fn create_snapshot_core(
     // Full snapshots: parent = None (self-contained).
     // Diff snapshots: parent = name of snapshot whose memory.bin the diff was written over.
     snapshot_config.parent_snapshot = if use_diff { diff_parent_name } else { None };
-    let is_overlay = overlay_disks.is_some();
-    if let Some(disks) = overlay_disks {
-        let finished = disks.finish(&temp_snapshot_dir, &mut snapshot_config, &extra_files);
+    let is_overlay = overlay_written.is_some();
+    if let Some(written) = overlay_written {
+        let finished = written.finish(
+            &temp_snapshot_dir,
+            &mut snapshot_config,
+            &extra_files,
+            flushes,
+        );
         if let Err(error) = finished.await {
             let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
             return Err(error);
