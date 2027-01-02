@@ -9483,8 +9483,13 @@ pub enum ParentMemory<'a> {
     /// Write no memory file, only what the VM changed in it (`--overlay`,
     /// `super::snapshot_overlay`). The save leaves the VM's record of what it changed since its
     /// last snapshot as it is, so its diff parent stays the same. Without `sync` nothing of it is
-    /// flushed to the disk (`--no-sync`).
-    Overlay { base: &'a Path, sync: bool },
+    /// flushed to the disk (`--no-sync`). `ahead` is the directory of a first part that was written
+    /// while the VM ran (`--ahead`).
+    Overlay {
+        base: &'a Path,
+        ahead: Option<&'a Path>,
+        sync: bool,
+    },
 }
 
 /// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
@@ -10112,7 +10117,9 @@ pub async fn create_snapshot_core(
     // its directory later, so an ordinary directory serves: a subvolume would only add the
     // transaction commit a file fsynced in a new subvolume forces.
     if !staged {
-        if memory_dir.is_some() {
+        // And no link leads into a subvolume, so the files of --ahead would be copied.
+        let links = matches!(parent_memory, ParentMemory::Overlay { ahead: Some(_), .. });
+        if memory_dir.is_some() || links {
             crate::paths::ensure_dir_async(&temp_snapshot_dir)
                 .await
                 .context("creating temp snapshot directory")?;
@@ -10185,10 +10192,11 @@ pub async fn create_snapshot_core(
     // The reclaim record of a memory file in --memory-dir, discarded just before publication.
     let mut memory_file_owner: Option<(crate::reclaim::Owner, PathBuf)> = None;
     let mut overlay_save = match parent_memory {
-        ParentMemory::Overlay { base, .. } => {
+        ParentMemory::Overlay { base, ahead, .. } => {
             let prepared = super::snapshot_overlay::OverlaySave::prepare(
                 client,
                 base,
+                ahead,
                 &snapshot_config,
                 &temp_snapshot_dir,
             );

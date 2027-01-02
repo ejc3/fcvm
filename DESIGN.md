@@ -2665,6 +2665,24 @@ from the VM's own files, beside its memory. Without it the VM goes on, and the c
 reflink copy of the disks that it made during the pause. The create flushes the overlay before it
 is published. `--no-sync` leaves that out, for an overlay that nobody needs after a loss of power.
 
+The VM stands still while its memory is compared and packed, and then while the files travel. Most of
+that can be done before. `fcvm snapshot overlay-ahead NAME --dir DIR` writes what the VM has changed by
+then in its memory, and the VM runs on. `snapshot create --overlay --ahead DIR` then packs only the pages
+that are not as those files say. The overlay's memory is in two parts then: `memory-ahead` is what DIR
+has, and `memory-since` has each page that is different now, also one that is the base's again. Each
+has the three files above, and no `memory` is there, so an fcvm that does not know of the two refuses
+the overlay. Where both have a page, `memory-since` has it as it was last. The import needs both, in one
+directory. The mover sends `memory-ahead` while the VM runs and the rest after the create.
+
+Before the create pauses the VM it unpacks the first part, which checks it, and keeps the SHA-256 of each
+page. A first part that is damaged or on another snapshot is refused there, and the VM runs on, with
+`--stop` too. During the pause the create compares those digests with what the VM has. So nothing depends
+on how the first part was made: it may have a page that is half of one moment and half of the next, be
+old, or be of another VM of the same base, and costs only packing. It has no disks, which the create
+reads beside the memory with `--stop`. `overlay-ahead` finds the memory of a running VM where
+`snapshot hold` gave it out or where Firecracker mapped the base's memory file. A VM whose memory comes
+from a memory server (`snapshot run --pid`) has neither and is refused.
+
 The import copies the files and syncs them, so an installed overlay is whole after a loss of power.
 With `--link` it links the files and syncs nothing. That is for a machine that nobody starts again,
 such as a container: on btrfs a copy and a sync both wait until the disk has written what it was

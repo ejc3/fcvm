@@ -21,7 +21,7 @@ use crate::state::{
     generate_vm_id, truncate_id, validate_vm_name, StateManager, VmState, VmStatus,
 };
 use crate::storage::memory_runs::MemoryRuns;
-use crate::storage::overlay::{Overlay, MEMORY_NAME};
+use crate::storage::overlay::MemoryOverlay;
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
 use crate::uffd::failure::{firecracker_signal, VmmExited};
 use crate::uffd::{
@@ -307,6 +307,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
         SnapshotCommands::Pack(args) => super::snapshot_remote::cmd_pack(args).await,
         SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
+        SnapshotCommands::OverlayAhead(args) => super::snapshot_overlay::ahead(args).await,
         SnapshotCommands::Ls => cmd_snapshot_ls().await,
         SnapshotCommands::Export(export_args) => {
             super::snapshot_export::cmd_snapshot_export(export_args).await
@@ -3330,13 +3331,14 @@ async fn ensure_sole_reader(pid: u32, parent: &Path) -> Result<()> {
 /// `sole_reader`: the create holds the proof that only the VM reads it.
 fn parent_memory<'a>(
     parent: Option<&'a Path>,
-    args: &SnapshotCreateArgs,
+    args: &'a SnapshotCreateArgs,
     sole_reader: bool,
 ) -> super::common::ParentMemory<'a> {
     use super::common::ParentMemory;
     match parent {
         Some(base) if args.overlay => ParentMemory::Overlay {
             base,
+            ahead: args.ahead.as_deref(),
             sync: !args.no_sync,
         },
         Some(parent) if args.consume_parent && args.memory_dir.is_some() => match sole_reader {
@@ -5801,7 +5803,7 @@ async fn cmd_snapshot_run_inner(
         let overlay = setup_try!(snapshot_config
             .overlay_of
             .as_ref()
-            .map(|_| Overlay::open(&paths::snapshot_dir().join(&snapshot_name), MEMORY_NAME))
+            .map(|_| MemoryOverlay::open(&paths::snapshot_dir().join(&snapshot_name)))
             .transpose());
         let list = super::snapshot_prefault::list_for(&snapshot_config, args.prefault_map);
         let mut server = setup_try!(crate::uffd::MemoryBase::bind(
@@ -12895,8 +12897,9 @@ mod tests {
             let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
                 panic!("not a create");
             };
-            assert_eq!(parent_memory(None, &args, true), ParentMemory::Unused);
-            [true, false].map(|sole| parent_memory(Some(parent), &args, sole))
+            let args = &*Box::leak(Box::new(args));
+            assert_eq!(parent_memory(None, args, true), ParentMemory::Unused);
+            [true, false].map(|sole| parent_memory(Some(parent), args, sole))
         };
         let full = [ParentMemory::Source(parent); 2];
         assert_eq!(base(&[]), [ParentMemory::DiffBase(parent); 2]);
@@ -12956,6 +12959,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             overlay: false,
+            ahead: None,
             no_sync: false,
             copy_ahead: false,
             inherit_working_set: false,

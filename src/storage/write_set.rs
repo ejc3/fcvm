@@ -528,6 +528,16 @@ pub(crate) fn private_mappings(maps: &str, path: &Path, inode: u64) -> Vec<Mappi
         .collect()
 }
 
+/// The private mappings in `maps` that can be read and written, of files and of none, from where to
+/// where and in order.
+pub(crate) fn private_memory(maps: &str) -> Vec<(u64, u64)> {
+    maps.lines()
+        .filter_map(maps_line)
+        .filter(|(_, _, perms, ..)| perms.starts_with("rw") && perms.ends_with('p'))
+        .map(|(start, end, ..)| (start, end))
+        .collect()
+}
+
 /// The runs, in byte offsets of the file `path` (inode `inode`), of the pages that `maps` maps
 /// privately from it and that `pagemap` reports present and no longer file pages: the pages
 /// the process wrote. None when no mapping of that file is in `maps`.

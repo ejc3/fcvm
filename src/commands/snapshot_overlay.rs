@@ -13,9 +13,15 @@
 //! changed. The VM has the first one's pages as its own, and its disks are copies of the base's with
 //! the first one written into them, so the VM's whole difference from the base is found as for any
 //! other VM (`VmConfig::whole_snapshot`).
+//!
+//! The VM stands still while its memory is packed. `snapshot overlay-ahead` packs it while the VM runs,
+//! and `snapshot create --overlay --ahead` then only what is different by then: the overlay's memory
+//! is in two parts, `memory-ahead` and `memory-since` (`crate::storage::overlay`), and both are files of
+//! the snapshot like the others.
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,7 +31,7 @@ use tracing::info;
 use super::{common, snapshot_prefault};
 use crate::state::{OverlayBase, VmState};
 use crate::storage::guest_memory::{GuestMemory, VmmMemory};
-use crate::storage::overlay::{self, BaseId, Overlay};
+use crate::storage::overlay::{self, Ahead, BaseId, Overlay};
 use crate::storage::snapshot::{
     parse_snapshot_config, snapshot_disk_dir, validate_new_snapshot_name, OverlayOf,
     SnapshotConfig, SnapshotKind, SnapshotManager, SNAPSHOT_MEMORY_FILE, SNAPSHOT_VMSTATE_FILE,
@@ -87,6 +93,29 @@ fn files_of(names: impl IntoIterator<Item = String>) -> Vec<String> {
     std::iter::once(SNAPSHOT_VMSTATE_FILE.to_string())
         .chain(parts)
         .collect()
+}
+
+/// The names that the memory has in an overlay with these `files`.
+fn memory_names(files: &BTreeMap<String, String>) -> Vec<String> {
+    let in_two = files.contains_key(&format!("{}.runs", overlay::AHEAD_NAME));
+    let names: &[&str] = match in_two {
+        true => &[overlay::AHEAD_NAME, overlay::SINCE_NAME],
+        false => &[overlay::MEMORY_NAME],
+    };
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+/// Make `new` a link to the overlay's `file` at `is`, or a copy where no link leads.
+fn link_or_copy(file: &str, is: &Path, new: &Path) -> Result<()> {
+    match std::fs::hard_link(is, new) {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            info!(file, from = %is.display(), "copying a file of the overlay: it is on another \
+                filesystem or btrfs subvolume, and no link leads there");
+            std::fs::copy(is, new).with_context(|| format!("copying the overlay's {file}"))?;
+        }
+        linked => linked.with_context(|| format!("linking the overlay's {file}"))?,
+    }
+    Ok(())
 }
 
 fn digests(dir: &Path, files: Vec<String>) -> Result<BTreeMap<String, String>> {
@@ -245,6 +274,8 @@ pub(crate) struct OverlaySave {
     id: BaseId,
     memory: File,
     vmm: VmmMemory,
+    /// The part that was written while the VM ran, and its files.
+    ahead: Option<(Ahead, AheadFiles)>,
     /// Where Firecracker says where the VM's memory is.
     map: PathBuf,
 }
@@ -255,6 +286,7 @@ impl OverlaySave {
     pub async fn prepare(
         client: &crate::firecracker::FirecrackerClient,
         base: &Path,
+        ahead: Option<&Path>,
         config: &SnapshotConfig,
         staging: &Path,
     ) -> Result<Self> {
@@ -265,23 +297,8 @@ impl OverlaySave {
             "--overlay: the VM's Firecracker ({version}) cannot say where the VM's memory is. It \
              is the one that its first snapshot was made on"
         );
-        ensure!(
-            !client.memory_facts().await?.balloon,
-            "--overlay: the VM has a balloon, and a page that it gave back would become the old one"
-        );
-        ensure!(
-            !config.metadata.hugepages,
-            "--overlay does not save a VM on huge pages"
-        );
-        let bytes = u64::from(config.metadata.memory_mib) << 20;
-        let memory = File::open(&base.memory_path)
-            .with_context(|| format!("opening {}", base.memory_path.display()))?;
-        let has = memory.metadata()?.len();
-        ensure!(
-            has == bytes,
-            "the snapshot {} has {has} bytes of memory and the VM {bytes}",
-            base.name
-        );
+        let (mib, hugepages) = (config.metadata.memory_mib, config.metadata.hugepages);
+        let memory = bases_memory(client, &base, mib, hugepages).await?;
         let names = |config| -> Result<Vec<String>> {
             Ok(disks_of(config)?
                 .into_iter()
@@ -310,11 +327,23 @@ impl OverlaySave {
             .await
             .context("finding the VM's Firecracker")?;
         let vmm = VmmMemory::open(pid).context("--overlay reads the VM's memory")?;
+        let ahead = match ahead {
+            None => None,
+            Some(ahead) => {
+                let (from, staging) = (ahead.to_owned(), staging.to_owned());
+                let was = memory.try_clone().context("the base's memory")?;
+                let taken =
+                    tokio::task::spawn_blocking(move || take_ahead(&from, &staging, &was, &id));
+                let taken = taken.await.context("the thread that reads --ahead ended")?;
+                Some(taken.with_context(|| format!("--ahead {}", ahead.display()))?)
+            }
+        };
         Ok(Self {
             base,
             id,
             memory,
             vmm,
+            ahead,
             map: staging.join("memory.map"),
         })
     }
@@ -341,8 +370,10 @@ impl OverlaySave {
                 id,
                 memory: was,
                 vmm,
+                ahead,
                 map,
             } = self;
+            let (ahead, files) = ahead.unzip();
             std::thread::scope(|scope| {
                 let disks = own.map(|own| {
                     let (base, staging) = (&base, &staging);
@@ -351,7 +382,12 @@ impl OverlaySave {
                 let started = Instant::now();
                 let memory = GuestMemory::open(vmm, &map)?;
                 std::fs::remove_file(&map).context("removing the map of the VM's memory")?;
-                let changed = overlay::write_memory(&was, &memory, &id, &staging)
+                let name = match ahead {
+                    Some(_) => overlay::SINCE_NAME,
+                    None => overlay::MEMORY_NAME,
+                };
+                let ahead = ahead.as_ref();
+                let changed = overlay::write_memory(&was, &memory, &id, &staging, name, ahead)
                     .context("writing what changed in the VM's memory")?;
                 info!(
                     base = %base.name,
@@ -367,11 +403,166 @@ impl OverlaySave {
                 }
                 anyhow::Ok(written)
             })
-            .map(|written| OverlayDisks { base, id, written })
+            .map(|written| OverlayDisks {
+                base,
+                id,
+                ahead: files,
+                written,
+            })
         })
         .await
         .context("the thread that saves the VM's memory ended")?
     }
+}
+
+/// The memory file of `base`, for a VM with `memory_mib` of memory whose Firecracker answers `client`. An
+/// error where an overlay of that VM cannot be one on `base`.
+async fn bases_memory(
+    client: &crate::firecracker::FirecrackerClient,
+    base: &SnapshotConfig,
+    memory_mib: u32,
+    hugepages: bool,
+) -> Result<File> {
+    ensure!(
+        !client.memory_facts().await?.balloon,
+        "--overlay: the VM has a balloon, and a page that it gave back would become the old one"
+    );
+    ensure!(!hugepages, "--overlay does not save a VM on huge pages");
+    let bytes = u64::from(memory_mib) << 20;
+    let memory = File::open(&base.memory_path)
+        .with_context(|| format!("opening {}", base.memory_path.display()))?;
+    let has = memory.metadata()?.len();
+    ensure!(
+        has == bytes,
+        "the snapshot {} has {has} bytes of memory and the VM {bytes}",
+        base.name
+    );
+    Ok(memory)
+}
+
+/// The files that `snapshot overlay-ahead` writes.
+fn ahead_files() -> [String; 3] {
+    overlay::PARTS.map(|part| format!("{}.{part}", overlay::AHEAD_NAME))
+}
+
+/// The files that `snapshot overlay-ahead` wrote, as [`take_ahead`] read them.
+#[derive(Debug)]
+struct AheadFiles {
+    /// Where they are, and which files they are there. None when the staging directory has them already.
+    from: Option<(PathBuf, [u64; 3])>,
+    digests: BTreeMap<String, String>,
+}
+
+impl AheadFiles {
+    /// Give `staging` the files, if it does not have them, and say their digests.
+    fn put(self, staging: &Path) -> Result<BTreeMap<String, String>> {
+        if let Some((from, inodes)) = self.from {
+            for (file, inode) in ahead_files().iter().zip(inodes) {
+                let new = staging.join(file);
+                link_or_copy(file, &from.join(file), &new)?;
+                ensure!(
+                    std::fs::metadata(&new)?.ino() == inode,
+                    "{} is another file than the one that was read",
+                    from.join(file).display()
+                );
+            }
+        }
+        Ok(self.digests)
+    }
+}
+
+/// Read the files of `snapshot overlay-ahead` in `from`, for an overlay in `staging`. They are copied
+/// there now if they are on another filesystem. A link comes later ([`AheadFiles::put`]): on btrfs a
+/// flush of any file in a directory with a new link waits until the linked file is on the disk, and
+/// Firecracker flushes the VM's state there while the VM is paused.
+fn take_ahead(
+    from: &Path,
+    staging: &Path,
+    base: &File,
+    id: &BaseId,
+) -> Result<(Ahead, AheadFiles)> {
+    let started = Instant::now();
+    let here = from.metadata()?.dev() == staging.metadata()?.dev();
+    let read = if here { from } else { staging };
+    let mut inodes = [0; 3];
+    for (file, inode) in ahead_files().iter().zip(&mut inodes) {
+        if !here {
+            link_or_copy(file, &from.join(file), &staging.join(file))?;
+        }
+        let path = read.join(file);
+        let found = path
+            .metadata()
+            .with_context(|| format!("finding {}", path.display()))?;
+        *inode = found.ino();
+    }
+    let digests = digests(read, ahead_files().into())?;
+    let ahead = Ahead::open(read, base, id)?;
+    info!(
+        changed = ?ahead.changed(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "read what was written of the VM's memory while it ran"
+    );
+    let from = here.then(|| (from.to_owned(), inodes));
+    Ok((ahead, AheadFiles { from, digests }))
+}
+
+/// Write to a directory what a VM has changed by now in its base's memory, while it runs
+/// (`snapshot overlay-ahead`).
+pub(crate) async fn ahead(args: crate::cli::SnapshotOverlayAheadArgs) -> Result<()> {
+    let states = crate::state::StateManager::new(crate::paths::state_dir());
+    let vm = match (&args.name, args.pid) {
+        (Some(name), _) => states.load_state_by_name(name).await?,
+        (None, Some(pid)) => states.load_state_by_pid(pid).await?,
+        (None, None) => bail!("either a name or --pid is needed"),
+    };
+    let (name, generation) = vm
+        .config
+        .whole_snapshot()
+        .context("the VM was made from no snapshot, so there is none that it changed")?;
+    validate_snapshot_name(name)?;
+    let parent = crate::paths::snapshot_dir().join(name);
+    let _lock = shared(&parent).await?;
+    let same = common::parent_generation_matches(&parent, generation);
+    ensure_parent(&vm, same.then_some(&*parent), &args.dir).await?;
+    let base = load_base(&parent).await?;
+    let client =
+        crate::firecracker::FirecrackerClient::new(vm.vm_runtime_dir().join("firecracker.sock"))?;
+    let (mib, hugepages) = (vm.config.memory_mib, vm.config.hugepages);
+    let was = bases_memory(&client, &base, mib, hugepages).await?;
+    let pid = common::api_socket_peer_pid(client.socket_path())
+        .await
+        .context("finding the VM's Firecracker")?;
+    let vmm = VmmMemory::open(pid).context("reading the VM's memory")?;
+    let held = snapshot_prefault::held_memory(&vm).await.ok();
+    let id = overlay::base_id(&base.vmstate_path)?;
+    let dir = args.dir;
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let memory = match held {
+            Some((_, map)) => GuestMemory::open(vmm, &map),
+            None => GuestMemory::of_file(vmm, pid, &base.memory_path, was.metadata()?.len()),
+        }
+        .context("finding the VM's memory, which is neither held memory nor its snapshot's file")?;
+        crate::paths::ensure_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
+        for file in ahead_files() {
+            ensure!(!dir.join(&file).exists(), "{} has a {file}", dir.display());
+        }
+        let changed = overlay::write_memory(&was, &memory, &id, &dir, overlay::AHEAD_NAME, None);
+        let changed = changed.inspect_err(|_| {
+            for file in ahead_files() {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+        })?;
+        info!(
+            base = %base.name,
+            ?changed,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "wrote what the VM has changed by now in its memory"
+        );
+        Ok(())
+    })
+    .await
+    .context("the thread that reads the VM's memory ended")?
 }
 
 /// Write to `staging` what changed on each of the disks `now`, which are those of `base`.
@@ -397,6 +588,8 @@ fn write_disks(
 pub(crate) struct OverlayDisks {
     base: SnapshotConfig,
     id: BaseId,
+    /// The memory's files that were written while the VM ran.
+    ahead: Option<AheadFiles>,
     /// Whether the disks' part is written. It is when they were read where the VM has them.
     written: bool,
 }
@@ -413,7 +606,12 @@ impl OverlayDisks {
         sync: bool,
     ) -> Result<()> {
         let of_vm = snapshot_disk_dir(staging);
-        let Self { base, id, written } = self;
+        let Self {
+            base,
+            id,
+            ahead,
+            written,
+        } = self;
         let (dir, copies) = (staging.to_path_buf(), of_vm.clone());
         let (base, mut files) = tokio::task::spawn_blocking(move || {
             let disks = disks_of(&base)?;
@@ -425,13 +623,19 @@ impl OverlayDisks {
                 write_disks(&base, &copies.collect::<Result<Vec<_>>>()?, &id, &dir)?;
             }
             let started = Instant::now();
+            let ahead = ahead.map(|files| files.put(&dir)).transpose()?;
             if sync {
                 super::podman::sync_generation(&dir).context("syncing the overlay")?;
             }
             let synced = started.elapsed();
             let names = disks.into_iter().map(|(name, _)| name);
-            let files = files_of(std::iter::once(overlay::MEMORY_NAME.to_string()).chain(names));
-            let files = digests(&dir, files)?;
+            let memory = match ahead {
+                Some(_) => overlay::SINCE_NAME,
+                None => overlay::MEMORY_NAME,
+            };
+            let files = files_of(std::iter::once(memory.to_string()).chain(names));
+            let mut files = digests(&dir, files)?;
+            files.extend(ahead.into_iter().flatten());
             info!(
                 sync,
                 sync_ms = synced.as_millis() as u64,
@@ -583,9 +787,10 @@ fn put_files(
     base: &SnapshotConfig,
     link: bool,
 ) -> Result<()> {
-    let names: Vec<_> = std::iter::once(overlay::MEMORY_NAME.to_string())
-        .chain(disks_of(base)?.into_iter().map(|(name, _)| name))
-        .collect();
+    let saved = config.overlay_of.as_ref().context("checked before")?;
+    let of_memory = memory_names(&saved.files);
+    let disks = disks_of(base)?.into_iter().map(|(name, _)| name);
+    let names: Vec<_> = of_memory.iter().cloned().chain(disks).collect();
     let volumes = config.metadata.volumes.iter();
     let mut files = files_of(names.clone());
     files.extend(volumes.map(|volume| crate::volume::inode_table_file_name(volume.vsock_port)));
@@ -593,20 +798,11 @@ fn put_files(
         let (is, new) = (from.join(file), staging.join(file));
         if link {
             // A copy on btrfs shares the blocks, and first waits until they are written.
-            match std::fs::hard_link(&is, &new) {
-                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                    info!(file, from = %from.display(), "copying a file of the overlay: it is on \
-                        another filesystem or btrfs subvolume, and no link leads there");
-                }
-                linked => {
-                    linked.with_context(|| format!("linking the overlay's {file}"))?;
-                    continue;
-                }
-            }
+            link_or_copy(file, &is, &new)?;
+            continue;
         }
         std::fs::copy(is, new).with_context(|| format!("copying the overlay's {file}"))?;
     }
-    let saved = config.overlay_of.as_ref().context("checked before")?;
     for (file, digest) in digests(staging, files)? {
         ensure!(
             saved.files.get(&file) == Some(&digest),
@@ -626,7 +822,7 @@ fn put_files(
             hex::encode(id)
         );
         ensure!(
-            name != overlay::MEMORY_NAME
+            !of_memory.contains(&name)
                 || overlay.image_len() == u64::from(config.metadata.memory_mib) << 20,
             "the overlay's memory has {} bytes, and its VM has {} MiB",
             overlay.image_len(),
@@ -862,11 +1058,47 @@ mod tests {
         );
     }
 
+    /// The first part of the memory arrives while the VM runs on the other host, and the import takes both
+    /// or none: with one of them alone the VM would have old pages.
+    #[tokio::test]
+    async fn an_overlay_whose_memory_is_in_two_parts_is_installed_whole() {
+        let tmp = btrfs_tempdir();
+        let snapshots = tmp.path().join("snapshots");
+        let one = base(&snapshots, "one");
+        let from = tmp.path().join("from");
+        let mut config = saved(&one, &from);
+        for part in overlay::PARTS {
+            let memory = |name: &str| from.join(format!("{name}.{part}"));
+            std::fs::copy(memory("memory"), memory(overlay::SINCE_NAME)).unwrap();
+            std::fs::rename(memory("memory"), memory(overlay::AHEAD_NAME)).unwrap();
+        }
+        let names = [overlay::AHEAD_NAME, overlay::SINCE_NAME, "disk"].map(String::from);
+        put_on(&mut config, &one, digests(&from, files_of(names)).unwrap());
+        put(&from, &config);
+        let install = async || {
+            let how = Install::Linked;
+            let installed = install(tmp.path(), &snapshots, &from, "one", "new", how).await;
+            installed.map_err(|error| format!("{error:#}"))
+        };
+        for file in [
+            "memory-ahead.runs",
+            "memory-ahead.pack",
+            "memory-since.zero",
+        ] {
+            let aside = tmp.path().join("aside");
+            std::fs::rename(from.join(file), &aside).unwrap();
+            let refused = install().await.unwrap_err();
+            assert!(refused.contains(file), "{refused}");
+            std::fs::rename(&aside, from.join(file)).unwrap();
+        }
+        install().await.unwrap();
+        overlay::MemoryOverlay::open(&snapshots.join("new")).unwrap();
+    }
+
     /// A copy on btrfs waits until the blocks it shares are written, and that can be after all else
     /// that the disk still has to do. A machine that is thrown away gets the files themselves.
     #[tokio::test]
     async fn a_linked_import_links_the_files_and_still_checks_them() {
-        use std::os::unix::fs::MetadataExt;
         let tmp = btrfs_tempdir();
         let snapshots = tmp.path().join("snapshots");
         let one = base(&snapshots, "one");

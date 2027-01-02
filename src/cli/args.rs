@@ -2373,6 +2373,16 @@ pub enum SnapshotCommands {
     /// ones do first. Of a VM that was made from an overlay, the list goes to the snapshot that the
     /// overlay is on, and has the overlay's pages too. Prints one line of JSON that names the snapshot.
     PrefaultList(SnapshotPrefaultListArgs),
+    /// Write most of an overlay's memory while the VM runs, for a shorter pause later
+    ///
+    /// Writes to DIR what the VM has changed by now in the memory of the snapshot that it was made from
+    /// (`memory-ahead.runs`, `.zero` and `.pack`), and does not stop it. `snapshot create --overlay --ahead
+    /// DIR` then saves only what changed since, and the two together are the overlay. Send these files to
+    /// the other host first, and the rest of the overlay to the same directory there.
+    ///
+    /// A VM that `snapshot create --overlay` refuses is refused here too, and so is one whose memory
+    /// comes from a memory server (`snapshot run --pid`).
+    OverlayAhead(SnapshotOverlayAheadArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2494,6 +2504,21 @@ pub struct SnapshotPrefaultListArgs {
     /// The PID of the VM's fcvm
     #[arg(long)]
     pub pid: Option<u32>,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotOverlayAheadArgs {
+    /// The VM's name
+    #[arg(conflicts_with = "pid", required_unless_present = "pid")]
+    pub name: Option<String>,
+
+    /// The PID of the VM's fcvm
+    #[arg(long)]
+    pub pid: Option<u32>,
+
+    /// Where the files go. It is made if it is not there, and must not have such files yet.
+    #[arg(long, value_name = "DIR")]
+    pub dir: std::path::PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -2712,6 +2737,13 @@ pub struct SnapshotCreateArgs {
     /// disks any more (`snapshot import --throwaway`). Firecracker VMs only.
     #[arg(long, conflicts_with_all = ["disk_only", "full", "gpu_warm", "inherit_working_set", "memory_dir", "consume_parent"])]
     pub overlay: bool,
+
+    /// DIR has what `snapshot overlay-ahead` wrote while the VM ran: pack only what the VM's memory has
+    /// differently now. The new snapshot gets those files too, as links where it can, so it is whole
+    /// without DIR. They are read and checked before the VM is paused. They may be old, or of another VM
+    /// of the same snapshot: the save then has more to pack.
+    #[arg(long, value_name = "DIR", requires = "overlay")]
+    pub ahead: Option<std::path::PathBuf>,
 
     /// Nobody needs the overlay after a loss of power: do not flush its files to the disk. They are
     /// whole for every reader while this host runs, and after a crash of the host they can be empty.

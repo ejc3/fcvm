@@ -6,7 +6,7 @@
 //! the pages that it wants.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::memory_runs::PAGE;
 use super::overlay::{on_threads, Bytes};
-use super::write_set::Mapping;
+use super::write_set::{private_mappings, private_memory, Mapping};
 use crate::uffd::GuestRegionUffdMapping;
 
 /// The bits of an entry of /proc/PID/pagemap for a page in memory, for one swapped out, and for one
@@ -90,6 +90,29 @@ impl GuestMemory {
         })
     }
 
+    /// The memory of the VM that the Firecracker `pid` runs after a restore from the file at `image`,
+    /// which has `len` bytes. The kernel says where, so the VM may run.
+    pub fn of_file(vmm: VmmMemory, pid: u32, image: &Path, len: u64) -> Result<Self> {
+        let path = image
+            .canonicalize()
+            .with_context(|| format!("finding {}", image.display()))?;
+        let inode = std::fs::metadata(&path)?.ino();
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .with_context(|| format!("reading what {pid} maps"))?;
+        // Firecracker leaves a guest's fourth GiB to its devices on x86_64, and maps what is before it
+        // and what is after it each on its own.
+        let split = if cfg!(target_arch = "x86_64") {
+            3 << 30
+        } else {
+            len
+        };
+        let regions = regions_of_file(&maps, &path, inode, len, split)?;
+        Ok(Self {
+            memory: vmm.memory,
+            table: PageTable::of(vmm.pagemap, regions)?,
+        })
+    }
+
     pub fn len(&self) -> u64 {
         self.table.len()
     }
@@ -155,6 +178,66 @@ impl GuestMemory {
     }
 }
 
+/// Where a process with these `maps` has the two parts of a VM's memory, before and after `split`, that
+/// it restored from the file `path` (inode `inode`) of `len` bytes. Firecracker maps the file, and then
+/// other memory in the place of its holes, so the file's mappings say only where a part begins.
+fn regions_of_file(
+    maps: &str,
+    path: &Path,
+    inode: u64,
+    len: u64,
+    split: u64,
+) -> Result<Vec<GuestRegionUffdMapping>> {
+    let file = private_mappings(maps, path, inode);
+    let private = private_memory(maps);
+    let split = split.min(len);
+    let parts = [(0, split), (split, len)];
+    let parts = parts.into_iter().filter(|(from, to)| from < to);
+    parts
+        .map(|(from, to)| {
+            let of_part = file
+                .iter()
+                .filter(|it| it.offset < to && it.offset + it.len > from);
+            let mut begins = of_part.map(|it| (it.address + from).checked_sub(it.offset));
+            let begin = begins.next().flatten();
+            let begin = begin.with_context(|| {
+                format!(
+                    "the VMM maps nothing of {} from byte {from} on",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                begins.all(|it| it == Some(begin)),
+                "the VMM does not map {} in one piece from byte {from} on",
+                path.display()
+            );
+            let end = begin + (to - from);
+            let reached = private.iter().fold(
+                begin,
+                |at, (start, end)| {
+                    if *start <= at {
+                        at.max(*end)
+                    } else {
+                        at
+                    }
+                },
+            );
+            ensure!(
+                reached >= end,
+                "the VMM has no memory for byte {} of {}",
+                from + (reached - begin),
+                path.display()
+            );
+            Ok(GuestRegionUffdMapping {
+                base_host_virt_addr: begin,
+                size: (to - from) as usize,
+                offset: from,
+                page_size: PAGE as usize,
+            })
+        })
+        .collect()
+}
+
 impl PageTable {
     /// Of the VM that the Firecracker `vmm` runs, whose memory is where the file `map` says.
     pub fn open(vmm: u32, map: &Path) -> Result<Self> {
@@ -165,6 +248,10 @@ impl PageTable {
         let map = std::fs::read(map).with_context(|| format!("reading {}", map.display()))?;
         let regions: Vec<GuestRegionUffdMapping> =
             serde_json::from_slice(&map).context("parsing where the VM's memory is")?;
+        Self::of(pagemap, regions)
+    }
+
+    fn of(pagemap: File, regions: Vec<GuestRegionUffdMapping>) -> Result<Self> {
         let mut len = 0;
         for region in &regions {
             ensure!(
@@ -281,6 +368,45 @@ mod tests {
         ] {
             assert_eq!(is_own(entry), own, "{entry:#x}");
         }
+    }
+
+    /// Firecracker maps other memory in the place of a file's holes, which splits the file's mapping. The
+    /// memory goes on there, and is two parts where a guest's devices lie between them.
+    #[test]
+    fn a_vms_memory_is_found_where_its_file_has_holes() {
+        let path = Path::new("/store/memory.bin");
+        // 64 KiB from 0x100000: 8 of the file, a hole of 24, then 32 of the file, which for a VM with
+        // two parts begins elsewhere.
+        let maps = |second: u64, hole: &str| {
+            let file = "00:39 257    /store/memory.bin";
+            format!(
+                "000f0000-00100000 ---p 00000000 00:00 0 \n\
+                 00100000-00102000 rw-p 00000000 {file}\n\
+                 00102000-00108000 {hole} 00000000 00:00 0 \n\
+                 {second:08x}-{:08x} rw-p 00008000 {file}\n\
+                 00900000-00910000 rw-p 00000000 00:39 258    /store/other.bin\n",
+                second + 0x8000
+            )
+        };
+        let found = |maps: &str, len: u64, split: u64| {
+            let regions = regions_of_file(maps, path, 257, len, split)?;
+            let regions = regions
+                .iter()
+                .map(|it| (it.base_host_virt_addr, it.size, it.offset));
+            anyhow::Ok(regions.collect::<Vec<_>>())
+        };
+        let (one, two) = (maps(0x108000, "rw-p"), maps(0x208000, "rw-p"));
+        let whole = vec![(0x100000, 0x10000, 0)];
+        assert_eq!(found(&one, 0x10000, 0x10000).unwrap(), whole);
+        let parts = vec![(0x100000, 0x8000, 0), (0x208000, 0x8000, 0x8000)];
+        assert_eq!(found(&two, 0x10000, 0x8000).unwrap(), parts);
+        // Two parts where there should be one, memory that is not there, and a VM of no such file.
+        let refused = |maps: &str, len| found(maps, len, len).unwrap_err().to_string();
+        assert!(refused(&two, 0x10000).contains("not map /store/memory.bin in one piece"));
+        assert!(refused(&one, 0x11000).contains("no memory for byte 65536"));
+        let gap = maps(0x108000, "---p");
+        assert!(refused(&gap, 0x10000).contains("no memory for byte 8192"));
+        assert!(refused("", 0x10000).contains("maps nothing of /store/memory.bin"));
     }
 
     /// The memory is two regions of this process, wherever the kernel put them.

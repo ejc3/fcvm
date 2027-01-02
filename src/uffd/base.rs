@@ -44,7 +44,7 @@ use super::server::{
     GuestRegionUffdMapping, PeerVmm, HANDSHAKE_TIMEOUT, PRIVATE_SOCKET_NAME,
 };
 use crate::storage::memory_runs::{list_of, MemoryRuns, PAGE};
-use crate::storage::overlay::{on_threads, Overlay};
+use crate::storage::overlay::{on_threads, MemoryOverlay};
 use crate::storage::prefault_list::{self, MOST_WRITTEN};
 
 /// Stretches of an image, each with where it begins and how many bytes it has.
@@ -351,7 +351,7 @@ pub struct MemoryBase {
     data_dir: PathBuf,
     base: File,
     len: u64,
-    overlay: Option<Arc<Overlay>>,
+    overlay: Option<Arc<MemoryOverlay>>,
     /// The list of the pages that an earlier VM used.
     list: Option<PathBuf>,
     /// The path of the held memory, and its snapshot's generation.
@@ -369,7 +369,7 @@ impl MemoryBase {
         base: &Path,
         of: Uuid,
         len: u64,
-        overlay: Option<Overlay>,
+        overlay: Option<MemoryOverlay>,
     ) -> Result<Self> {
         let host_page = super::warmup::host_page_size();
         ensure!(
@@ -588,9 +588,8 @@ impl MemoryBase {
         let (uffd, regions) = filled.await.context("putting the memory in")??;
         info!(
             target: "uffd",
-            overlay_mib = self.overlay.as_ref().map_or(0, |it| it.runs.data_len() >> 20),
-            overlay_runs = self.overlay.as_ref().map_or(0, |it| it.runs.runs().len()),
-            overlay_zero_mib = self.overlay.as_ref().map_or(0, |it| it.zeros.data_len() >> 20),
+            overlay_mib = self.overlay.as_ref().map_or(0, |it| it.changed().data >> 20),
+            overlay_zero_mib = self.overlay.as_ref().map_or(0, |it| it.changed().zeros >> 20),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "the VM has its memory"
         );
@@ -648,7 +647,7 @@ impl MemoryBase {
 /// pages in, unpacked against `base`. The kernel answers a touch of a page that `base` has, so with an
 /// overlay nothing may touch the memory before this is done (`give_list`).
 fn fill(
-    overlay: Option<&Overlay>,
+    overlay: Option<&MemoryOverlay>,
     base: &File,
     uffd: &Uffd,
     regions: &[GuestRegionUffdMapping],
@@ -666,9 +665,8 @@ fn fill(
         overlay
             .unpack(base, |at, bytes| put(uffd, regions, Piece::Data(at, bytes)))
             .context("putting the overlay's pages in")?;
-        for (at, len) in overlay.zeros.runs() {
-            put(uffd, regions, Piece::Zeros(*at, *len))
-                .context("putting the overlay's zeros in")?;
+        for (at, len) in overlay.zeros() {
+            put(uffd, regions, Piece::Zeros(at, len)).context("putting the overlay's zeros in")?;
         }
     }
     Ok(())
@@ -991,7 +989,7 @@ fn answer_until(vm: &Vm, stopped: &OwnedFd) -> Result<()> {
 mod tests {
     use super::*;
     use crate::storage::memory_runs::overlay_list_of;
-    use crate::storage::overlay::{write, MEMORY_NAME};
+    use crate::storage::overlay::{write, Overlay, MEMORY_NAME};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
@@ -1390,7 +1388,7 @@ mod tests {
         base: &File,
         data: &[(usize, usize)],
         zeros: &[(usize, usize)],
-    ) -> Overlay {
+    ) -> MemoryOverlay {
         let mut image = vec![0; LEN as usize];
         base.read_exact_at(&mut image, 0).unwrap();
         for (list, is_zero) in [(data, false), (zeros, true)] {
@@ -1406,7 +1404,7 @@ mod tests {
         let overlay = Overlay::open(dir, MEMORY_NAME).unwrap();
         assert_eq!(overlay.runs.runs(), runs(data));
         assert_eq!(overlay.zeros.runs(), runs(zeros));
-        overlay
+        MemoryOverlay::open(dir).unwrap()
     }
 
     /// What a VM with the overlay reads, a second VM on the same memory, and the held memory
@@ -1426,7 +1424,7 @@ mod tests {
         let blocks = || base.metadata().unwrap().blocks();
         let before = blocks();
         let list = prefault_list::list_of(&runs(&[(2, 3)]));
-        let start = async |overlay: Option<Overlay>, list: Option<&[u8]>| {
+        let start = async |overlay: Option<MemoryOverlay>, list: Option<&[u8]>| {
             let dir = tempfile::tempdir().unwrap();
             let name = path_of(&base);
             let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, overlay).unwrap();
@@ -1452,7 +1450,7 @@ mod tests {
         unsafe { std::ptr::write_bytes(first as *mut u8, 0xee, PAGES * P) };
         let (_, seen, _serving) = start(None, None).await;
         assert_eq!(seen, whole);
-        let overlay = Overlay::open(dir.path(), MEMORY_NAME).unwrap();
+        let overlay = MemoryOverlay::open(dir.path()).unwrap();
         let (_, seen, _serving) = start(Some(overlay), Some(&list)).await;
         assert_eq!(seen, changed);
         assert_eq!(first_bytes(first, [0, 2, 15]), [0xee; 3]);

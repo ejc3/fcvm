@@ -989,6 +989,118 @@ async fn test_an_overlay_of_a_vm_of_an_overlay_is_on_the_same_base() -> Result<(
     Ok(())
 }
 
+/// An overlay whose memory is written in two parts, the first while the VM runs, is the whole VM: one
+/// that Firecracker restored from a file, and then one that runs on held memory. What the VM has is the
+/// second part's where both have a page. A first part that cannot be used is refused before the VM is
+/// touched, so `--stop` leaves it running.
+#[tokio::test]
+async fn test_an_overlay_begun_while_the_vm_runs_is_the_whole_vm() -> Result<()> {
+    let (baseline, clone, base, first) = common::unique_names("overlay-ahead");
+    let [second, refused] = ["second", "refused"].map(|end| format!("{first}-{end}"));
+    let _delete = Delete([&base, &first, &second, &refused]);
+    let work = tempfile::Builder::new()
+        .prefix("overlay-ahead-test-")
+        .tempdir_in(fcvm::paths::data_dir())?;
+    let start = async |args: &[&str], name: &str| -> Result<(tokio::process::Child, u32)> {
+        let started = common::spawn_fcvm_with_logs(args, name).await?;
+        common::poll_health_by_pid(started.1, 180).await?;
+        Ok(started)
+    };
+    let in_memory = async |pid: u32, script: &str| {
+        common::exec_in_vm(pid, &[&format!("cd /dev/shm && {script}")]).await
+    };
+    let ahead = async |pid: u32, dir: &Path| {
+        let (pid, dir) = (pid.to_string(), dir.to_str().context("a path in UTF-8")?);
+        fcvm(&["snapshot", "overlay-ahead", "--pid", &pid, "--dir", dir]).await
+    };
+    let save = async |pid: u32, tag: &str, dir: &Path| {
+        let (pid, dir) = (pid.to_string(), dir.to_str().context("a path in UTF-8")?);
+        let save = ["snapshot", "create", "--pid", &pid, "--tag", tag];
+        let overlay = ["--overlay", "--ahead", dir, "--stop", "--no-sync"];
+        fcvm(&[&save[..], &overlay].concat()).await
+    };
+    // The bytes of the pages in a part of the saved memory.
+    let part = |tag: &str, name: &str| -> Result<u64> {
+        let dir = fcvm::paths::snapshot_dir().join(tag);
+        let part = fcvm::storage::overlay::Overlay::open(&dir, name)?;
+        Ok(part.changed().data)
+    };
+
+    let run = ["podman", "run", "--name", &baseline, "--no-snapshot"];
+    let run = [&run[..], &[common::TEST_IMAGE]].concat();
+    let (_child, pid) = start(&run, &baseline).await?;
+    in_memory(pid, "head -c 40000000 /dev/urandom > big && cp big was").await?;
+    common::create_snapshot_by_pid(pid, &base).await?;
+    common::kill_process(pid).await;
+
+    let run = ["snapshot", "run", "--snapshot", &base, "--name", &clone];
+    let (_source, pid) = start(&run, &clone).await?;
+    let random = "dd if=/dev/urandom of=big conv=notrunc bs=1M 2> /dev/null";
+    in_memory(pid, &format!("{random} count=24")).await?;
+    let dir = work.path().join("first");
+    ahead(pid, &dir).await?;
+    // Over the first part, back to what the base has, to zeros, and where the base's were.
+    let change = format!(
+        "{random} count=2 && dd if=was of=big conv=notrunc bs=1M skip=4 seek=4 count=2 2> /dev/null \
+         && dd if=/dev/zero of=big conv=notrunc bs=1M seek=8 count=2 2> /dev/null \
+         && {random} seek=30 count=2 && sha256sum big was"
+    );
+    let sums = in_memory(pid, &change).await?;
+
+    let damaged = work.path().join("damaged");
+    std::fs::create_dir(&damaged)?;
+    for file in std::fs::read_dir(&dir)? {
+        let file = file?;
+        std::fs::copy(file.path(), damaged.join(file.file_name()))?;
+    }
+    let pack = damaged.join("memory-ahead.runs");
+    let mut bytes = std::fs::read(&pack)?;
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&pack, bytes)?;
+    for bad in [&damaged, &work.path().join("none")] {
+        let error = save(pid, &refused, bad).await.unwrap_err();
+        assert!(format!("{error:#}").contains("--ahead"), "{error:#}");
+        assert_eq!(in_memory(pid, "sha256sum big was").await?, sums);
+    }
+
+    save(pid, &first, &dir).await?;
+    // The snapshot has the first part itself.
+    std::fs::remove_dir_all(&dir)?;
+    let (ahead_has, since) = (part(&first, "memory-ahead")?, part(&first, "memory-since")?);
+    println!("the first part has {ahead_has} bytes and the second {since}");
+    assert!(ahead_has >= 24 << 20, "{ahead_has}");
+    assert!(
+        since < ahead_has,
+        "the second part has {since} of {ahead_has}"
+    );
+
+    let (mut hold, held) = hold_image(&base).await?;
+    let on_base = async |tag: &str| {
+        let name = format!("{tag}-vm");
+        let run = ["snapshot", "run", "--snapshot", tag, "--name", &name];
+        let on = ["--memory-base", &held, "--prefault-map"];
+        start(&[&run[..], &on].concat(), &name).await
+    };
+    let (_first, pid) = on_base(&first).await?;
+    assert_eq!(in_memory(pid, "sha256sum big was").await?, sums);
+
+    let dir = work.path().join("second");
+    ahead(pid, &dir).await?;
+    let change = format!("{random} seek=1 count=4 && sha256sum big was");
+    let sums = in_memory(pid, &change).await?;
+    save(pid, &second, &dir).await?;
+    // Nothing that is made of the VM needs the overlay that it ran from.
+    fcvm(&["snapshots", "delete", &first, "--force"]).await?;
+    let (_second, pid) = on_base(&second).await?;
+    assert_eq!(in_memory(pid, "sha256sum big was").await?, sums);
+
+    common::kill_process(pid).await;
+    common::kill_process(hold.id().context("the holder")?).await;
+    hold.wait().await?;
+    Ok(())
+}
+
 /// A VM on held memory gives memory back to the host, pages of the held memory and pages of its own. The
 /// guest keeps its data, and what it gets for new memory is its own.
 #[tokio::test]
