@@ -168,8 +168,7 @@ impl Bucket {
             // S3 says 200 before it has the list, which can then end anywhere.
             let truncated = aws::xml_tag(&body, "IsTruncated");
             let whole = body.trim_end().ends_with("</ListBucketResult>")
-                && ["<Contents", "</Contents>"].map(|tag| body.matches(tag).count())
-                    == [body.matches("<Contents>").count(); 2];
+                && body.matches("<Contents>").count() == body.matches("</Contents>").count();
             let more_follow = match truncated.as_deref() {
                 Some("true") if whole => true,
                 Some("false") if whole => false,
