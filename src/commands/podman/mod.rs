@@ -1341,6 +1341,7 @@ fn snapshot_restore_args(
         hugepages: Some(args.hugepages),
         non_blocking_output: args.non_blocking_output,
         on_restore: args.on_restore.clone(),
+        hold_wall_clock: false,
         // This run's own flags or nothing: the snapshot's recorded hook and huge page
         // mode may be another run's (neither is in the cache key). No mode is the
         // guest kernel's own, which the restore asks for by name.
@@ -2659,6 +2660,7 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.guest_thp = args.guest_thp.clone();
     // This boot's fc-agent is the one that ships with this fcvm, which applies the mode.
     vm_state.config.guest_thp_restore = true;
+    vm_state.config.clock_hold_restore = true;
     vm_state.config.dns_override = Some(args.dns.clone());
     vm_state.config.hugepages = args.hugepages;
     vm_state.config.balloon_mib = args.balloon;

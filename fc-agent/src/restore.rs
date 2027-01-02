@@ -410,6 +410,10 @@ pub(crate) fn nfs_remounts(shares: &[crate::types::NfsMount]) -> Vec<crate::type
 /// stalled long enough there to leave a clone 130 ms behind the host for 9 minutes
 /// (issue 1375).
 ///
+/// `hold_wall_clock`: the clock stays as the snapshot has it. Nothing steps it, here or when
+/// a snapshot of this clone is over, and no chronyd runs until a restore that does not ask
+/// for this.
+///
 /// `identity`: the restoring host's identity address and resolvers, which replace
 /// the preparing host's before egress opens.
 pub async fn handle_clone_restore(
@@ -424,6 +428,7 @@ pub async fn handle_clone_restore(
     let gpus = metadata.gpus.as_slice();
     let gpus_host_word = metadata.gpus_host_word();
     let identity = &metadata.identity;
+    let hold_wall_clock = metadata.hold_wall_clock;
     let restore_started = std::time::Instant::now();
     let mut phases = RestorePhases::default();
     eprintln!("[fc-agent] handling restore (epoch={})", restore_epoch);
@@ -440,10 +445,15 @@ pub async fn handle_clone_restore(
     .unwrap_or(0);
     eprintln!("[fc-agent] restore: dropped the cached attributes of {expired} mapped files");
 
+    // Before anything can take a snapshot of this clone, whose resume reads it.
+    crate::bootplan::record_wall_clock_hold(hold_wall_clock)
+        .await
+        .context("restore phase clock")?;
+
     // The chronyd inherited from the snapshot must have dropped its correction, or be
     // gone, before the clock step below, which it would not notice
     // (`agent::retire_chronyd_for_restore`). Started now so that overlaps the network phases; awaited at the step.
-    let chronyd_retired = tokio::spawn(crate::agent::retire_chronyd_for_restore());
+    let chronyd_retired = tokio::spawn(crate::agent::retire_chronyd_for_restore(hold_wall_clock));
 
     // GPUs the host attached before resuming: rescan, load the driver and
     // write the CDI spec. Started first and awaited before publication, so it
@@ -667,20 +677,27 @@ pub async fn handle_clone_restore(
     // before this function started (see `host_time` above).
     let clock_started = std::time::Instant::now();
     let chronyd_retired = chronyd_retired.await;
-    if let Err(error) = crate::bootplan::sync_clock_from_host().await {
-        eprintln!(
-            "[fc-agent] WARNING: reading the host's clock for the restore step failed: \
-             {error:#}; stepping to the restore document's"
-        );
-        crate::bootplan::set_system_clock(host_time, restore_started.elapsed());
-    }
-    let mut chronyd_retired = chronyd_retired;
-    if let Ok(retired) = &mut chronyd_retired {
-        retired.clock_stepped().await;
-    }
-    // A chronyd that measures is due from here and starts after the publication: see
-    // `FreshChronyd`.
-    let fresh_chronyd = FreshChronyd::after_the_clock_step(chronyd_retired, restore_epoch);
+    let fresh_chronyd = if hold_wall_clock {
+        chronyd_retired.context("ending the snapshot's chronyd, which would correct the clock")?;
+        eprintln!("[fc-agent] system clock held at the snapshot's time: not stepped, no chronyd");
+        None
+    } else {
+        if let Err(error) = crate::bootplan::sync_clock_from_host().await {
+            eprintln!(
+                "[fc-agent] WARNING: reading the host's clock for the restore step failed: \
+                 {error:#}; stepping to the restore document's"
+            );
+            crate::bootplan::set_system_clock(host_time, restore_started.elapsed());
+        }
+        let mut chronyd_retired = chronyd_retired;
+        if let Ok(retired) = &mut chronyd_retired {
+            retired.clock_stepped().await;
+        }
+        // A chronyd that measures is due from here and starts after the publication: see
+        // `FreshChronyd`.
+        let fresh = FreshChronyd::after_the_clock_step(chronyd_retired, restore_epoch);
+        Some(fresh)
+    };
     phases.clock_ms = elapsed_ms(clock_started);
 
     // journald is left as the snapshot holds it. Its journal is not corrupted by a
@@ -907,7 +924,9 @@ pub async fn handle_clone_restore(
     let boundary = restored.publish(restore_hook, reconcile_after_hook).await;
     // The hook has run and ingress is open (or the publication failed): nothing
     // left on the way to the ACK starts a process the daemon would compete with.
-    fresh_chronyd.start();
+    if let Some(fresh_chronyd) = fresh_chronyd {
+        fresh_chronyd.start();
+    }
     let boundary = boundary.context("restore phase publish")?;
     phases.record_boundary(&boundary);
     // And after publication, for as long as any translation remains.
@@ -1744,7 +1763,7 @@ mod tests {
     fn the_snapshots_chronyd_is_retired_before_the_clock_step_and_told_after() {
         let body = handle_clone_restore_source();
         let retire = body
-            .find("tokio::spawn(crate::agent::retire_chronyd_for_restore())")
+            .find("crate::agent::retire_chronyd_for_restore(hold_wall_clock)")
             .expect("the restore no longer retires the snapshot's chronyd");
         let retired = body
             .find("let chronyd_retired = chronyd_retired.await;")
@@ -1854,6 +1873,36 @@ mod tests {
              whose lease ran out in the jump reconnect into the gate, whose reset ServiceRouter \
              takes as a definitive refusal. boundary={boundary} clock={clock} publish={publish}"
         );
+
+        // A restore that holds the wall clock has ended the snapshot's chronyd by then, and
+        // neither steps the clock nor has a chronyd to start.
+        let retired = body
+            .find("let chronyd_retired = chronyd_retired.await;")
+            .expect("the restore no longer waits for the snapshot's chronyd to be retired");
+        let hold = body
+            .find("= if hold_wall_clock {")
+            .expect("the restore path steps the clock whatever hold_wall_clock says");
+        let step = hold
+            + body[hold..]
+                .find("} else {")
+                .expect("a restore that holds the clock also steps it");
+        assert!(
+            retired < hold && step < clock,
+            "retired={retired} hold={hold} step={step} clock={clock}"
+        );
+        assert!(
+            body[hold..step].trim_end().ends_with("None"),
+            "a restore that holds the clock has a chronyd to start: {}",
+            &body[hold..step]
+        );
+        for stepping in ["set_system_clock(", "FreshChronyd::after_the_clock_step("] {
+            let at = body.find(stepping).unwrap();
+            assert!(
+                step < at,
+                "{stepping} runs in a restore that holds the clock"
+            );
+            assert_eq!(body.matches(stepping).count(), 1, "{stepping}");
+        }
     }
 
     /// The restoring host's identity is in place before the boundary opens the

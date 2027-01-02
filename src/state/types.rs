@@ -236,6 +236,9 @@ pub struct VmConfig {
     /// inherited by a clone from its snapshot.
     #[serde(default)]
     pub guest_thp_restore: bool,
+    /// The same for `snapshot run --hold-wall-clock`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clock_hold_restore: bool,
     /// The `--dns` this VM's guest was booted with (`Some(None)`: none), recorded in
     /// its snapshots so a restore keeps it rather than giving the guest the restoring
     /// host's resolvers. `None` is a state written before this was recorded, and its
@@ -514,9 +517,10 @@ impl VmConfig {
     }
 
     /// Record that the VM's guest booted the fc-agent that ships with this fcvm: it applies a
-    /// restore's huge page mode, and speaks this fcvm's protocols.
+    /// restore's huge page mode, can hold the wall clock, and speaks this fcvm's protocols.
     pub fn booted_this_fcvms_agent(&mut self) {
         self.guest_thp_restore = true;
+        self.clock_hold_restore = true;
         self.guest_protocols = Some(crate::guest_protocols::ours());
     }
 
@@ -603,6 +607,7 @@ impl VmState {
                 restore_hook: None,
                 guest_thp: None,
                 guest_thp_restore: false,
+                clock_hold_restore: false,
                 dns_override: None,
                 snapshot_name: None,
                 snapshot_generation: None,

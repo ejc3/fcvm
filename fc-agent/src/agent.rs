@@ -1312,6 +1312,8 @@ struct LifecycleState {
     restores: u64,
     /// The chronyd that runs is the one fc-agent started, and the only one.
     ours: bool,
+    /// The last restore holds the wall clock, so nothing starts a chronyd.
+    clock_held: bool,
 }
 
 static CHRONYD_LIFECYCLE: std::sync::LazyLock<ChronydLifecycle> =
@@ -1395,18 +1397,34 @@ impl ChronydLifecycle {
             );
             return false;
         }
+        if state.clock_held {
+            eprintln!("[fc-agent] chronyd: not started, this clone's wall clock is held");
+            return false;
+        }
         state.ours = system.spawn_chronyd().await;
         state.ours
     }
 
     /// The restore's first half, before the clock step: our daemon drops what it knows of
-    /// the clock, or every chronyd is ended.
-    async fn retire_for_restore(&self, system: &impl ChronydSystem) -> RetiredChronyd {
+    /// the clock, or every chronyd is ended. A restore that holds the wall clock
+    /// (`hold_clock`) takes no step and ends every chronyd: one that was kept would measure
+    /// again and correct the clock.
+    async fn retire_for_restore(
+        &self,
+        system: &impl ChronydSystem,
+        hold_clock: bool,
+    ) -> RetiredChronyd {
         let mut state = self.state.clone().lock_owned().await;
         state.restores += 1;
+        state.clock_held = hold_clock;
         let restore = state.restores;
         let mut retired = RetiredChronyd { state, restore };
-        Self::forget_or_kill(system, &mut retired).await;
+        if hold_clock {
+            retired.state.ours = false;
+            system.kill_chronyds_for_restore().await;
+        } else {
+            Self::forget_or_kill(system, &mut retired).await;
+        }
         retired
     }
 
@@ -1498,8 +1516,12 @@ impl ChronydLifecycle {
 /// measurements the step invalidated. A killed daemon also leaves the kernel's
 /// frequency correction where its slew put it, so this zeroes it: the next
 /// daemon takes the drift file's frequency, or the kernel's when there is none.
-pub(crate) async fn retire_chronyd_for_restore() -> RetiredChronyd {
-    CHRONYD_LIFECYCLE.retire_for_restore(&GuestChronyd).await
+///
+/// With `hold_clock` (`snapshot run --hold-wall-clock`) it is always killed.
+pub(crate) async fn retire_chronyd_for_restore(hold_clock: bool) -> RetiredChronyd {
+    CHRONYD_LIFECYCLE
+        .retire_for_restore(&GuestChronyd, hold_clock)
+        .await
 }
 
 /// SIGKILL every running chronyd and zero the kernel's frequency correction
@@ -2494,7 +2516,7 @@ mod tests {
 
         let retired = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            lifecycle.retire_for_restore(&*system),
+            lifecycle.retire_for_restore(&*system, false),
         )
         .await
         .expect("the restore waited for the boot's stop of systemd's chronyd");
@@ -2551,7 +2573,7 @@ mod tests {
         let lifecycle = super::ChronydLifecycle::new();
         assert!(lifecycle.boot_swap(&system, "config", false).await);
         system.steps.lock().unwrap().clear();
-        let mut retired = lifecycle.retire_for_restore(&system).await;
+        let mut retired = lifecycle.retire_for_restore(&system, false).await;
         // The restore steps the clock here.
         lifecycle.clock_stepped(&system, &mut retired).await;
         let resumed = lifecycle
@@ -2572,6 +2594,47 @@ mod tests {
                 super::Resumed::Kept(4)
             )
         );
+    }
+
+    /// A restore that holds the wall clock ends the daemon without asking whether it can be
+    /// kept, and a boot that had yet to start one starts none. The next restore that holds
+    /// nothing starts one.
+    ///
+    /// RED BEFORE THE FIX: the daemon was asked to drop its measurements and kept, and the
+    /// boot started one.
+    #[tokio::test]
+    async fn a_restore_that_holds_the_clock_leaves_no_chronyd() {
+        use Step::{KillForRestore, Spawn, StopBegan, StopEnded, WriteConfig};
+        let system = FakeChronyd {
+            forgets: 9.into(),
+            sources: Some(4),
+            ..Default::default()
+        };
+        system.stop_released.notify_one();
+        let lifecycle = super::ChronydLifecycle::new();
+        assert!(lifecycle.boot_swap(&system, "config", false).await);
+        system.steps.lock().unwrap().clear();
+        drop(lifecycle.retire_for_restore(&system, true).await);
+        assert_eq!(system.steps(), [KillForRestore]);
+
+        // The snapshot was taken before its boot came to chronyd.
+        system.steps.lock().unwrap().clear();
+        system.stop_released.notify_one();
+        let lifecycle = super::ChronydLifecycle::new();
+        drop(lifecycle.retire_for_restore(&system, true).await);
+        assert!(!lifecycle.boot_swap(&system, "config", false).await);
+        assert_eq!(
+            system.steps(),
+            [KillForRestore, WriteConfig, StopBegan, StopEnded]
+        );
+
+        system.steps.lock().unwrap().clear();
+        let retired = lifecycle.retire_for_restore(&system, false).await;
+        let resumed = lifecycle
+            .resume_after_restore(&system, retired, "test")
+            .await;
+        assert_eq!(resumed, super::Resumed::Started);
+        assert_eq!(system.steps(), [KillForRestore, Spawn]);
     }
 
     /// A daemon that does not answer at any of the three points, or that has no source to
@@ -2608,7 +2671,7 @@ mod tests {
         for _ in 0..2 {
             let retired = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                lifecycle.retire_for_restore(&*system),
+                lifecycle.retire_for_restore(&*system, false),
             )
             .await
             .expect("the restore waited for the boot's stop of systemd's chronyd");
