@@ -633,14 +633,16 @@ table ip moves {{
         };
         // Wherever it is now, this is the way to find it, and to have it run again.
         let began = Instant::now();
-        while self.settle(to).await != Settled::Runs && began.elapsed() < BACK {
+        let mut settled = self.settle(to).await;
+        while settled != Settled::Runs && began.elapsed() < BACK {
             sleep(Duration::from_millis(20)).await;
+            settled = self.settle(to).await;
         }
         self.world.moving = false;
         saved?;
         sent?;
         ensure!(
-            self.world.at == to && self.world.waits.is_none() && self.world.address == address,
+            settled == Settled::Runs && self.world.at == to && self.world.address == address,
             "the VM did not move"
         );
         for host in &self.config.hosts {

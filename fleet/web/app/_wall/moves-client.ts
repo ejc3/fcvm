@@ -12,6 +12,8 @@ const CONNECT_MS = 8_000;
 /** Without the director for this long, the page asks whether the machines run, and then again. */
 const WAKE_AFTER_MS = 3_000;
 const WAKE_EVERY_MS = 10_000;
+/** For one answer to come whole. */
+const WAKE_PATIENCE_MS = 20_000;
 
 interface LinkEvents {
   open: () => void;
@@ -195,20 +197,29 @@ export class MovesClient {
   /** Has the machines started while the director does not answer; returns what ends it. */
   private waker(url: string | undefined): () => void {
     if (url === undefined) return () => {};
-    const end = new AbortController();
+    let ended = false;
+    let one = new AbortController();
     let timer = setTimeout(async function ask(this: MovesClient) {
       if (this.model.director !== "open" && document.visibilityState !== "hidden") {
+        one = new AbortController();
+        const patience = setTimeout(() => one.abort(), WAKE_PATIENCE_MS);
         try {
-          const answer = await fetch(url, { method: "POST", signal: end.signal });
+          const answer = await fetch(url, { method: "POST", signal: one.signal });
           if (answer.ok) this.model.woken(await answer.text());
           this.changed();
         } catch {
           // The page goes on trying the director.
+        } finally {
+          clearTimeout(patience);
         }
       }
-      if (!end.signal.aborted) timer = setTimeout(ask.bind(this), WAKE_EVERY_MS);
+      if (!ended) timer = setTimeout(ask.bind(this), WAKE_EVERY_MS);
     }.bind(this), WAKE_AFTER_MS);
-    return () => (end.abort(), clearTimeout(timer));
+    return () => {
+      ended = true;
+      one.abort();
+      clearTimeout(timer);
+    };
   }
 
   ask(kind: StepKind): void {

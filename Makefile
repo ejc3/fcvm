@@ -745,7 +745,7 @@ STARTS_IMAGE ?= localhost/fcvm-starts:dev
 .PHONY: starts-image
 starts-image: private SHELL := $(TARGET_LEASE_SHELL)
 starts-image: cargo-target-link
-	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-starts --bin starts-guest --target $(MUSL_TARGET)
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-starts --bin starts-guest --target $(MUSL_TARGET) && \
 	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
 	cp target/$(MUSL_TARGET)/release/starts-guest fleet/starts/Containerfile "$$ctx/" && \
 	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(STARTS_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
@@ -755,7 +755,7 @@ MOVES_IMAGE ?= localhost/fcvm-moves:dev
 .PHONY: moves-image
 moves-image: private SHELL := $(TARGET_LEASE_SHELL)
 moves-image: cargo-target-link
-	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves --bin moves-guest --target $(MUSL_TARGET)
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves --bin moves-guest --target $(MUSL_TARGET) && \
 	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
 	cp target/$(MUSL_TARGET)/release/moves-guest fleet/moves/Containerfile "$$ctx/" && \
 	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(MOVES_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
@@ -1296,7 +1296,7 @@ bench-computesdk: setup-default
 # The moves demo (docs/fleet/moves.md) on one machine. Needs bird2. Knobs: SECONDS, IDLE, BIRD.
 moves-lab: private SHELL := $(TARGET_LEASE_SHELL)
 moves-lab: setup-default moves-image
-	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves && \
 	sudo env PATH="$$PATH" BIRD="$(or $(BIRD),bird)" IDLE="$(or $(IDLE),0)" IMAGE="$(MOVES_IMAGE)" python3 fleet/moves/lab.py $(or $(SECONDS),60)
 
 # Real VMs moving between two hosts through two proxies, with BGP, on one machine. Needs bird2.

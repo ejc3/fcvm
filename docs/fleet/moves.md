@@ -132,7 +132,7 @@ fleet's wildcard key is not used here. The proxies' and hosts' certificates (`fc
 made once. Every machine reads its own file of keys in the bucket, and no other's.
 
 A visitor can send the VM only lines for it to return, of at most 128 bytes. The VM closes a
-connection that sends more than 40 lines a second on average or is 400 behind, and takes 500 at most.
+connection that sends more than 40 lines a second on average or is 700 behind, and takes 500 at most.
 The router takes eight connections from one address. The echo server takes connections only from the
 router. When the VM is full the page says so and shows the rest of the demo.
 
