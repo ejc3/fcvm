@@ -394,8 +394,8 @@ struct PruneCandidate {
 /// The snapshots under `manager` that `prune_reclaims` selects.
 ///
 /// The snapshot directory also holds a create's staging directories: `<key>.creating`,
-/// which holds the new generation's `config.json` until it is renamed to `<key>`, and
-/// `<key>.old`, the generation a replacement moved aside. Neither is a snapshot, and the
+/// which holds the new generation's `config.json` until it gets the name `<key>`, and then the
+/// one it replaced. An earlier fcvm moved that to `<key>.old`. Neither is a snapshot, and the
 /// creator holds `<key>.lock`, not their own lock, so a delete of one runs under the
 /// creator. A staging directory's config names the snapshot it belongs to, not the
 /// directory, so a directory is a snapshot only when its config names it.

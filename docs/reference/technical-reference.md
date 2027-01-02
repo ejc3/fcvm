@@ -651,7 +651,7 @@ separately.
   and a rejected load that the cache path follows with a delete and a cold boot keeps neither
   the mark nor the file open. A memory server keeps the descriptor it marked for its whole
   life, so its mark depends on no duplicate. A create works in `<tag>.creating` (the next
-  generation) and `<tag>.old` (the one it replaces) while it holds `<tag>.lock` exclusively,
+  generation, and after the exchange the one it replaces; an earlier fcvm moved that to `<tag>.old`) while it holds `<tag>.lock` exclusively,
   and a tag may itself end in `.creating` or `.old`, so a pass tells them apart by the lock,
   not the name: it holds `<tag>.lock` shared, without waiting, while it works on such a
   directory, and leaves the directory alone when a create holds it.

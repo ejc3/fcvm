@@ -375,7 +375,7 @@ pub async fn rewrite_memory_file(snapshot_dir: &Path) -> Result<Rewrite> {
     }
     // Both locks are held across the copy as well as the rename: a create that staged from the
     // snapshot, or replaced it, while the copy was written would carry the copy into its own
-    // directory or into `<tag>.old`, where the reclaim record no longer names it. A create
+    // directory or to `<tag>.creating`, where the reclaim record no longer names it. A create
     // that stages from this snapshot waits for the copy.
     let _generation = crate::commands::common::acquire_snapshot_dir_lock(snapshot_dir, false)
         .await
