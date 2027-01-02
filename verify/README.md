@@ -26,6 +26,7 @@ sweep looks at everything the modules it imports declare.
 | A vCPU's timer and interrupt state across a snapshot and a restore on arm64 (the vGIC, the timer, Cloud Hypervisor and the Firecracker fork) | `ResumeVerify`, `Resume` | `lake exe resume-breaks` | [`ResumeVerify/README.md`](ResumeVerify/README.md), [`ResumeVerify/BREAKS.md`](ResumeVerify/BREAKS.md), [`ResumeVerify/REPAIRS.md`](ResumeVerify/REPAIRS.md) |
 | The bookkeeping of the `fcvm netpool serve` pool (which namespace is free, lent or being reset) | `PoolVerify`, `Pool` | none: proofs, and a comparison with the Rust `Table` | [`PoolVerify/README.md`](PoolVerify/README.md) |
 | A VM that moves between hosts with its connections (`fcvm proxy`) | `MoveVerify`, `Move` | none: proofs, a broken run for each rule, and a comparison with the Rust `Document` | [`MoveVerify/README.md`](MoveVerify/README.md) |
+| The director of the moves demo (`fleet/moves`) | `DirectorVerify`, `Director` | none: proofs, a broken run for each rule, and a comparison with the Rust `decide` | [`DirectorVerify/README.md`](DirectorVerify/README.md) |
 
 The rest of this file is about the first.
 

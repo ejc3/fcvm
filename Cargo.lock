@@ -927,6 +927,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-moves"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "libc",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "uuid",
+]
+
+[[package]]
 name = "fleet-potato"
 version = "0.1.0"
 dependencies = [

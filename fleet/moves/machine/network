@@ -1,0 +1,54 @@
+#!/bin/bash
+# network ROLE CONF: the tunnels, routes and rules of one machine of the moves demo, and its BIRD
+# configuration in CONF. ROLE is router, proxy1 or proxy2. fleet/moves/lab.py runs it in a network
+# namespace, and a machine's moves-network.service at boot.
+#
+# ROUTER, PROXY1 and PROXY2 are the private addresses, and PREFIX is the VMs'.
+set -euo pipefail
+role=$1 conf=$2
+: "$ROUTER" "$PROXY1" "$PROXY2" "${PREFIX:=100.64.0.0/16}"
+
+tunnel() { # NAME LOCAL REMOTE ADDRESS
+  ip link show "$1" >/dev/null 2>&1 || ip link add "$1" type gre local "$2" remote "$3" ttl 64
+  ip addr replace "$4/24" dev "$1"
+  ip link set "$1" up
+}
+
+sysctl -qw net.ipv4.ip_forward=1
+case $role in
+  router)
+    tunnel gre-p1 "$ROUTER" "$PROXY1" 10.232.1.1
+    tunnel gre-p2 "$ROUTER" "$PROXY2" 10.232.2.1
+    # Without a proxy the VM's packets go nowhere, and nothing answers for it.
+    ip route replace blackhole "$PREFIX" metric 1000000
+    cat > "$conf" <<END
+router id $ROUTER;
+protocol device {}
+protocol bfd { interface "gre-*" { interval 100 ms; multiplier 3; }; }
+protocol kernel { ipv4 { export all; }; }
+template bgp proxy { local as 65000; bfd on; hold time 9; ipv4 { import where net ~ [ $PREFIX{32,32} ]; export none; }; }
+protocol bgp p1 from proxy { neighbor 10.232.1.2 as 65001; }
+protocol bgp p2 from proxy { neighbor 10.232.2.2 as 65001; }
+END
+    ;;
+  proxy1 | proxy2)
+    n=${role#proxy}
+    address=PROXY$n
+    tunnel gre-r "${!address}" "$ROUTER" "10.232.$n.2"
+    # What comes from a VM goes to the router.
+    ip route replace default via "10.232.$n.1" table 119
+    ip rule show priority 5500 | grep -q . || ip rule add from "$PREFIX" lookup 119 priority 5500
+    # The metric of a VM's route says which proxy has its host (docs/proxy.md).
+    cat > "$conf" <<END
+router id ${!address};
+ipv4 table vms;
+protocol device {}
+protocol bfd { interface "gre-r" { interval 100 ms; multiplier 3; }; }
+protocol kernel { kernel table 118; learn; scan time 5;
+  ipv4 { table vms; import where source = RTS_INHERIT && net.len = 32; export none; }; }
+protocol bgp { local as 65001; neighbor 10.232.$n.1 as 65000; bfd on; hold time 9;
+  ipv4 { table vms; import none; export filter { bgp_med = krt_metric; accept; }; next hop self; }; }
+END
+    ;;
+  *) echo "network: no role $role" >&2; exit 2 ;;
+esac

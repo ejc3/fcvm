@@ -327,7 +327,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
 	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu gpu-host setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
-	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore proxy-lab test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench test-playwright \
+	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore proxy-lab moves-lab test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench test-playwright \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
 	bench-chromium-request-build bench-webkit-request-build bench-webkit-request-golden bench-webkit-request-verify bench-webkit-request-run test-chromium bench-chromium-request-golden bench-chromium-request-verify \
@@ -419,6 +419,7 @@ help:
 	@echo "  bench-sni-front    GPU host IPv4 front: first-frame latency direct vs through it"
 	@echo "  bench-computesdk   ComputeSDK Burst TTI against fcvm serve (CONCURRENCY=, ITERATIONS=, BURSTS=)"
 	@echo "  bench-gpu-restore  Cache-hit GPU VM restore latency, N runs (needs vfio-pci bound GPUs)"
+	@echo "  moves-lab          The moves demo on one machine, with its faults (SECONDS=60, IDLE=0; needs bird2, sudo)"
 	@echo "  proxy-lab          VMs moving between hosts through two proxies with BGP (needs bird2, sudo)"
 	@echo "  bench-chromium     Chromium shared-nothing clone bench (egress x memory matrix)"
 	@echo "  bench-chromium-request-build   Build the request-bench container image"
@@ -748,6 +749,16 @@ starts-image: cargo-target-link
 	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
 	cp target/$(MUSL_TARGET)/release/starts-guest fleet/starts/Containerfile "$$ctx/" && \
 	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(STARTS_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
+
+# The moves demo's VM (fleet/moves, docs/fleet/moves.md): its program in a small image.
+MOVES_IMAGE ?= localhost/fcvm-moves:dev
+.PHONY: moves-image
+moves-image: private SHELL := $(TARGET_LEASE_SHELL)
+moves-image: cargo-target-link
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves --bin moves-guest --target $(MUSL_TARGET)
+	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
+	cp target/$(MUSL_TARGET)/release/moves-guest fleet/moves/Containerfile "$$ctx/" && \
+	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(MOVES_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
 
 # The Minecraft mode's tile (fleet/minecraft, docs/fleet/minecraft.md): Pumpkin built from
 # PUMPKIN_COMMIT of the ejc3/Pumpkin fork (upstream plus a login timeout), and mctile. Its own
@@ -1284,6 +1295,11 @@ bench-computesdk: setup-default
 
 # Real VMs moving between two hosts through two proxies, with BGP, on one machine. Needs bird2.
 # Knobs: SCENARIOS (default all: moves proxies faults routing loss many speed), BIRD.
+moves-lab: private SHELL := $(TARGET_LEASE_SHELL)
+moves-lab: setup-default moves-image
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-moves
+	sudo env PATH="$$PATH" BIRD="$(or $(BIRD),bird)" IDLE="$(or $(IDLE),0)" python3 fleet/moves/lab.py $(or $(SECONDS),60)
+
 proxy-lab: setup-default
 	@bash bench/proxy-lab/run.sh $(SCENARIOS)
 
@@ -2028,7 +2044,7 @@ setup-lint-tools: cargo-target-link
 	@which cargo-deny > /dev/null || (echo "Installing cargo-deny..." && $(CARGO) install cargo-deny@$(CARGO_DENY_VERSION) --locked)
 
 lint: setup-lint-tools
-	$(CARGO) fmt -p fcvm -p fuse-pipe -p fc-agent -p failpoint -p fleet-core -p fleet-potato -p start-pieces --check
+	$(CARGO) fmt -p fcvm -p fuse-pipe -p fc-agent -p failpoint -p fleet-core -p fleet-potato -p fleet-moves -p start-pieces --check
 	$(MAKE) clippy
 	$(CARGO) audit
 	$(CARGO) deny check
