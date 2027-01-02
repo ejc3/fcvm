@@ -594,52 +594,24 @@ impl<T: FilesystemHandler> RemapFs<T> {
         let old_path = Self::format_path(&parent_path, name);
         let new_path = Self::format_path(&newparent_path, newname);
 
-        // Find stable_ino of the source entry by scanning paths
-        let source_stable = self
+        // An exchange gives each the other's path. What is in a directory goes with it.
+        let mut moves = vec![(&old_path, &new_path)];
+        if flags & libc::RENAME_EXCHANGE != 0 {
+            moves.push((&new_path, &old_path));
+        }
+        let moved = |path: &[u8]| {
+            moves.iter().find_map(|(from, to)| {
+                let rest = path.strip_prefix(from.as_slice())?;
+                (rest.is_empty() || rest[0] == b'/').then(|| [to.as_slice(), rest].concat())
+            })
+        };
+        let updates: Vec<(u64, Vec<u8>)> = self
             .paths
             .iter()
-            .find(|e| *e.value() == old_path)
-            .map(|e| *e.key());
-
-        let is_exchange = flags & 2 != 0; // RENAME_EXCHANGE
-
-        if is_exchange {
-            // RENAME_EXCHANGE: swap both entries' paths
-            let dest_stable = self
-                .paths
-                .iter()
-                .find(|e| *e.value() == new_path)
-                .map(|e| *e.key());
-
-            if let Some(src) = source_stable {
-                self.paths.insert(src, new_path.clone());
-            }
-            if let Some(dst) = dest_stable {
-                self.paths.insert(dst, old_path.clone());
-            }
-        } else {
-            // Regular rename: update source path and all descendants
-            if let Some(src) = source_stable {
-                self.paths.insert(src, new_path.clone());
-
-                // Update descendant paths (for directory renames)
-                let old_prefix = [old_path.as_slice(), b"/"].concat();
-                let new_prefix = [new_path.as_slice(), b"/"].concat();
-                let updates: Vec<(u64, Vec<u8>)> = self
-                    .paths
-                    .iter()
-                    .filter(|e| e.value().starts_with(&old_prefix))
-                    .map(|e| {
-                        (
-                            *e.key(),
-                            [&new_prefix[..], &e.value()[old_prefix.len()..]].concat(),
-                        )
-                    })
-                    .collect();
-                for (ino, path) in updates {
-                    self.paths.insert(ino, path);
-                }
-            }
+            .filter_map(|e| Some((*e.key(), moved(e.value())?)))
+            .collect();
+        for (ino, path) in updates {
+            self.paths.insert(ino, path);
         }
     }
 
@@ -2623,6 +2595,44 @@ mod tests {
             1,
             "only root should be in paths (gone.txt skipped)"
         );
+    }
+
+    /// Two directories trade names (`renameat2(RENAME_EXCHANGE)`), and what is in each goes with it.
+    #[test]
+    fn an_exchange_of_directories_moves_what_is_in_them() {
+        let remap = RemapFs::new(MockFs::new());
+        let look_up = |parent: u64, name: &[u8], ino: u64| {
+            remap.inner.set_response(VolumeResponse::Entry {
+                attr: make_attr(ino),
+                generation: 0,
+                ttl_secs: 1,
+            });
+            let request = VolumeRequest::Lookup {
+                parent,
+                name: name.to_vec(),
+                uid: 0,
+                gid: 0,
+                pid: 0,
+            };
+            remap.handle_request_with_groups(&request, &[]);
+            remap.to_stable(ino).unwrap()
+        };
+        let (a, b) = (look_up(1, b"a", 10), look_up(1, b"ab", 20));
+        let (in_a, in_b) = (look_up(a, b"x", 11), look_up(b, b"y", 21));
+        remap.inner.set_response(VolumeResponse::Ok);
+        let exchange = VolumeRequest::Rename {
+            parent: 1,
+            name: b"a".to_vec(),
+            newparent: 1,
+            newname: b"ab".to_vec(),
+            flags: libc::RENAME_EXCHANGE,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        remap.handle_request_with_groups(&exchange, &[]);
+        let path = |ino| String::from_utf8(remap.paths.get(&ino).unwrap().value().clone()).unwrap();
+        assert_eq!([a, in_a, b, in_b].map(path), ["ab", "ab/x", "a", "a/y"]);
     }
 
     #[test]
