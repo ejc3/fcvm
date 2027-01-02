@@ -1,0 +1,73 @@
+/* Moves mode. A page of its own over the wall's ground, scrolling inside itself (the body does
+   not), with the wall's rules: text 14 px or more at 4.5:1, controls 44 px. Nothing here changes
+   size when its words do: each line that is written to has its room kept. */
+
+.moves-page {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--ground);
+}
+
+.moves-body { max-width: 1180px; margin: 0 auto; padding: 0 24px 40px; }
+.moves-body h1 { font-size: clamp(28px, 4.2vw, 46px); line-height: 1.08; font-weight: 600; max-width: 30ch; margin: 18px 0 10px; text-wrap: balance; }
+.moves-lead { color: var(--muted); max-width: 62ch; font-size: 16px; line-height: 1.5; }
+
+.moves-stage { display: block; width: 100%; max-width: 1132px; margin: 12px auto 0; }
+.moves-stage text { fill: var(--text); font: 500 17px var(--sans); }
+.moves-stage .small { fill: var(--muted); font-weight: 400; font-size: 15px; }
+.moves-stage .build { font-family: var(--mono); font-size: 14px; }
+/* Drawn 400 wide, and shown down to 312: a phone of 360. */
+.moves-stage.narrow { max-width: 560px; }
+.moves-stage.narrow text, .moves-stage.narrow .small, .moves-stage.narrow .build { font-size: 18px; }
+.moves-stage .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+.moves-stage .wire { fill: none; stroke: #3a424e; stroke-width: 2; }
+.moves-stage .flow { fill: none; stroke: var(--fcvm); stroke-width: 4; stroke-dasharray: 3 13; stroke-linecap: round; animation: moves-flow 0.5s linear infinite; }
+.moves-stage .flow.back { animation-direction: reverse; }
+.moves-stage .wait .flow { stroke: var(--ec2); animation: none; opacity: 0.75; }
+@keyframes moves-flow { to { stroke-dashoffset: -16px; } }
+.moves-vm { transition: transform 0.55s cubic-bezier(0.5, 0, 0.2, 1); }
+.moves-vm rect { fill: var(--fcvm); }
+.moves-stage .moves-vm text { fill: #06121d; font-weight: 600; font-size: 21px; }
+.moves-vm.moving rect { fill: var(--ec2); }
+.moves-stage .proxy.on .box { stroke: var(--fcvm); }
+.moves-stage .proxy.off .box { stroke: var(--refused); stroke-dasharray: 6 6; }
+.moves-stage .proxy.off text { fill: var(--refused); }
+
+.moves-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+.moves-bar button { min-height: 46px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--control); background: none; font-weight: 500; font-size: 16px; cursor: pointer; }
+.moves-bar button.go { background: var(--fcvm); border-color: var(--fcvm); color: #06121d; font-weight: 600; }
+.moves-bar button:disabled { opacity: 0.45; cursor: default; }
+.moves-next { flex: 1 1 320px; min-height: 3em; display: flex; align-items: center; color: var(--muted); font-size: 16px; font-variant-numeric: tabular-nums; }
+.moves-notes { min-height: 1.5em; margin: 4px 0 12px; font-size: 15px; line-height: 1.5; color: var(--ec2-soft); }
+
+.moves-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; border-top: 1px solid var(--line); padding-top: 22px; }
+.moves-facts > * { min-width: 0; }
+.moves-facts h2 { font-size: 16px; font-weight: 500; color: var(--muted); }
+.moves-facts .big { font: 600 clamp(26px, 3.4vw, 40px) / 1.2 var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.moves-facts .note { color: var(--muted); font-size: 15px; line-height: 1.5; min-height: 6em; font-variant-numeric: tabular-nums; }
+.moves-bars { display: flex; align-items: flex-end; gap: 5px; height: 48px; }
+.moves-bars i { flex: 1; max-width: 26px; background: var(--fcvm); border-radius: 3px 3px 0 0; min-height: 2px; }
+.moves-bars i.p { background: #8b95a3; }
+
+.moves-top { padding: 0 24px; }
+@media (max-width: 920px) { .moves-top { padding: 0 12px; } }
+@media (max-width: 759px) {
+  .moves-body { padding-inline: 16px; }
+  .moves-stage { max-width: 520px; }
+  .moves-facts { grid-template-columns: 1fr; gap: 20px; }
+  .moves-facts .note { min-height: 3em; }
+  .moves-facts [data-testid=moves-out] .note { min-height: 4.5em; }
+  .moves-next { flex-basis: 100%; min-height: 3em; }
+  .moves-notes { min-height: 3em; margin-bottom: 8px; }
+}
+@media (max-width: 700px) { .moves-top { padding: 4px 8px 0; } }
+
+.moves-page[data-hidden] .flow { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  .moves-stage .flow { animation: none; }
+  .moves-vm { transition: none; }
+}

@@ -44,3 +44,4 @@ export * from "./minecraft-sweep.ts";
 export * from "./starts-proto.ts";
 export * from "./starts-scenes.ts";
 export * from "./starts.ts";
+export * from "./moves.ts";

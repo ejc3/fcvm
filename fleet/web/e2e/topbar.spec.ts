@@ -31,7 +31,7 @@ async function modes(page: Page): Promise<string[]> {
 
 test("the views are linked in their order", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("nav.mode-switch a.mode-link")).toHaveText(["Wall", "Phones", "Starts", "Potato", "Windows", "Minecraft", "Pages"]);
+  await expect(page.locator("nav.mode-switch a.mode-link")).toHaveText(["Wall", "Phones", "Starts", "Potato", "Windows", "Minecraft", "Pages", "Moves"]);
 });
 
 for (const size of SIZES) {
@@ -248,7 +248,8 @@ test.describe("while the fleet wakes", () => {
           const shots = process.env.FLEET_TOPBAR_SHOTS;
           if (shots) mkdirSync(shots, { recursive: true });
           const faults: string[] = [];
-          for (const href of await modes(page)) {
+          // The moving VM has no fleet to wake.
+          for (const href of (await modes(page)).filter((h) => !h.includes("moves"))) {
             await page.goto(href);
             await expect(page.getByTestId("sleep-card")).toContainText("WAKING");
             if (!decodes && /phones|windows/.test(href)) await expect(page.getByTestId(/^(phones|win)-banner$/)).toBeVisible();

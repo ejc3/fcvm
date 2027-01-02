@@ -29,14 +29,17 @@
 //   PONG, teardown; Remember's GET, SET and snapshot per step; Paint launches a VM per painted
 //   flap) and the agent pausing launches with no viewer (`--starts-image`, src/cli/args.rs); the
 //   receipt hint is app/_wall/Starts.tsx's.
+// - moves: docs/fleet/moves.md (one VM, two hosts, `snapshot create --move --overlay`, two proxies,
+//   one connection in and one out) and docs/proxy.md (the VM's address does not change; a proxy
+//   can be restarted or upgraded while VMs run).
 //
 // core/test/explainer.test.ts holds every card to its bounds and the cookie to its format.
 
 import { EC2_COMPARISON } from "./flags.ts";
 import { SHARED_LINE } from "./landing.ts";
 
-/** The seven views of the page, as `?mode=` names them; anything else is the wall. */
-export const EXPLAINER_MODES = ["wall", "phones", "potato", "windows", "minecraft", "pages", "starts"] as const;
+/** The eight views of the page, as `?mode=` names them; anything else is the wall. */
+export const EXPLAINER_MODES = ["wall", "phones", "potato", "windows", "minecraft", "pages", "starts", "moves"] as const;
 export type ExplainerMode = (typeof EXPLAINER_MODES)[number];
 
 export function isExplainerMode(s: unknown): s is ExplainerMode {
@@ -157,6 +160,18 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
       "Ping: every flip is one such start. Tap a flap to see its VM's receipt.",
       "Remember: some flaps each follow a chain of VMs. Each VM restores the previous one's snapshot, checks the colour and hash in its memory, and writes the next.",
       "Show: animations in which every changed flap runs a VM. In Paint, each flap you click gets its own VM.",
+    ],
+  },
+  moves: {
+    title: "Moves",
+    body: [
+      "One fcvm VM runs on one of two machines. A move stops it, sends what changed since the last move and starts it on the other machine.",
+      "Your browser has a connection into the VM, and the VM has one out to a server on the internet. Both go through fcvm's proxy, which keeps the VM's address the same wherever it runs.",
+    ],
+    listTitle: TRY,
+    list: [
+      "Press Move it now and watch how long the lines stop.",
+      "Press Upgrade a proxy or Kill a proxy. A second proxy takes over the traffic.",
     ],
   },
 };

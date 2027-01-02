@@ -1,0 +1,6 @@
+# The VM's program of the moves demo (fleet/moves). Build: make moves-image
+# The binary is static (musl); alpine supplies the sh and timeout fcvm's restore path expects.
+FROM docker.io/library/alpine:3.20
+RUN mkdir /tls
+COPY moves-guest /usr/local/bin/moves-guest
+ENTRYPOINT ["/usr/local/bin/moves-guest"]

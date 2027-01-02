@@ -1,0 +1,209 @@
+// The moving VM (`?mode=moves`) against the mock director and VM: the counts this browser makes,
+// the silences it measures at a move and a proxy step, what the page says when a socket fails,
+// and that nothing shifts or overflows on a phone.
+
+import { expect, test, type Page } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import { admin } from "./helpers.ts";
+
+const moves = (body: unknown) => admin("/mock/moves", body);
+const count = async (page: Page, id: string) => Number((await page.getByTestId(id).innerText()).replaceAll(",", ""));
+
+/** A picture for review, only when FLEET_SCREENSHOT_DIR is set. */
+async function shot(page: Page, name: string): Promise<void> {
+  const dir = process.env.FLEET_SCREENSHOT_DIR;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  for (const [size, width, height] of [["wide", 1280, 900], ["phone", 390, 1000]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.screenshot({ path: `${dir}/moves-${name}-${size}.png` });
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+}
+
+async function open(page: Page): Promise<void> {
+  await page.goto("/?mode=moves");
+  await expect.poll(() => count(page, "moves-in-count")).toBeGreaterThan(5);
+  await expect(page.getByTestId("moves-move")).toBeEnabled();
+}
+
+test.beforeEach(async () => {
+  await moves({ reset: true });
+});
+
+test("it is linked in the nav, and counts this browser's lines and what the VM reports", async ({ page }) => {
+  await open(page);
+  await expect(page.getByTestId("mode-moves")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM keeps moving and its connections stay open.");
+  await expect(page.getByTestId("moves-in")).toContainText("0 lost");
+  await expect.poll(() => count(page, "moves-out-count")).toBeGreaterThan(48_000);
+  await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on machine A/);
+  await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");
+  await expect(page.getByTestId("moves-out").locator(".note")).toHaveText(/^lines there and back, 0 lost\. Open for 1:\d\d:\d\d\.$/);
+  await shot(page, "rest");
+});
+
+test("a move of a fraction of a second gets its bar", async ({ page }) => {
+  await open(page);
+  await moves({ move_ms: 100 });
+  await page.getByTestId("moves-move").click();
+  await expect(page.locator(".moves-bars i")).toHaveCount(1);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: 0\.[12]\d s of silence\. Nothing was lost\.$/);
+  // The picture is of a move of 0.3 s.
+  await moves({ move_ms: 300, do: "move" });
+  await expect(page.locator(".moves-bars i")).toHaveCount(2);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: 0\.[34]\d s of silence\./);
+  await shot(page, "moved");
+});
+
+test("a proxy that does not answer is drawn without a build", async ({ page }) => {
+  await open(page);
+  await moves({ gone: 2 });
+  await expect(page.getByTestId("moves-stage")).toContainText("gone");
+  await expect(page.getByTestId("moves-stage")).not.toContainText("build 5d6e7f8");
+  await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");
+});
+
+test("while a VM is starting none is drawn, and the reason is said", async ({ page }) => {
+  await open(page);
+  await moves({ refuse: { move: "Machine B cannot be reached" } });
+  await moves({ lose_vm: true, start_ms: 600_000 });
+  await expect(page.getByTestId("moves-notes")).toHaveText("Machine B cannot be reached.");
+  await expect(page.getByTestId("moves-vm")).toHaveCount(0);
+  await moves({ refuse: {} });
+  await expect(page.getByTestId("moves-notes")).toHaveText("The VM was lost. A new one is starting.");
+  await expect(page.getByTestId("moves-vm")).toHaveCount(0);
+});
+
+test("a tab hidden for a minute closes the director's socket and not the VM's", async ({ page }) => {
+  const sockets: { url: string; closed: boolean }[] = [];
+  page.on("websocket", (ws) => {
+    const entry = { url: ws.url(), closed: false };
+    sockets.push(entry);
+    ws.on("close", () => (entry.closed = true));
+  });
+  const director = () => sockets.filter((s) => s.url.endsWith("/moves/events"));
+  const vm = () => sockets.filter((s) => s.url.endsWith("/moves/vm"));
+  const show = (state: "hidden" | "visible") =>
+    page.evaluate((v) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  await page.clock.install();
+  await open(page);
+  await show("hidden");
+  await page.clock.runFor(59_000);
+  expect(director().map((s) => s.closed)).toEqual([false]);
+  await page.clock.runFor(2000);
+  await expect.poll(() => director()[0]!.closed).toBe(true);
+  await show("visible");
+  await expect.poll(() => director().length).toBe(2);
+  await expect(page.getByTestId("moves-move")).toBeEnabled();
+  expect(vm().map((s) => s.closed)).toEqual([false]);
+});
+
+test("a move silences the lines, loses none, and draws a bar", async ({ page }) => {
+  await open(page);
+  await moves({ move_ms: 4000 });
+  await page.getByTestId("moves-move").click();
+  await expect(page.getByTestId("moves-next")).toHaveText("The VM is moving from machine A to B.");
+  await expect(page.getByTestId("moves-vm")).toHaveAttribute("data-at", "b");
+  await expect(page.getByTestId("moves-move")).toBeDisabled();
+  await shot(page, "move");
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: [34]\.\d\d s of silence\. Nothing was lost\.$/);
+  await expect(page.locator(".moves-bars i")).toHaveCount(1);
+  await expect(page.getByTestId("moves-in")).toContainText("0 lost");
+});
+
+test("a proxy step names the builds, and the other proxy carries", async ({ page }) => {
+  await open(page);
+  await page.getByTestId("moves-upgrade").click();
+  await expect(page.getByTestId("moves-stage")).toContainText("new version starting");
+  await shot(page, "proxy");
+  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. Silent for 0\.\d\d s\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /Proxy 2 carries/);
+});
+
+test("a refused command and a reason that stands are said", async ({ page }) => {
+  await open(page);
+  await moves({ refuse: { upgrade: "Proxy 2 is being replaced" } });
+  await expect(page.getByTestId("moves-upgrade")).toBeDisabled();
+  await expect(page.getByTestId("moves-notes")).toContainText("Proxy 2 is being replaced.");
+  await moves({ refuse: {} });
+  await page.getByTestId("moves-move").click();
+  await expect(page.getByTestId("moves-move")).toBeEnabled();
+  // Within 2 s of a step the director refuses the next one.
+  await page.getByTestId("moves-move").click();
+  await expect(page.getByTestId("moves-next")).toHaveText("Something else is running.");
+});
+
+test("a director that cannot be reached, a full VM and a lost VM are said, and the page comes back", async ({ page }) => {
+  await open(page);
+  await moves({ director_down: true });
+  await expect(page.getByTestId("moves-next")).toHaveText("The director cannot be reached. Trying again.");
+  await expect(page.getByTestId("moves-move")).toBeDisabled();
+  await moves({ director_down: false });
+  await expect(page.getByTestId("moves-move")).toBeEnabled({ timeout: 30_000 });
+  await moves({ full: true });
+  await expect(page.getByTestId("moves-in")).toContainText("The VM is full. Trying again.");
+  await moves({ full: false });
+  await expect(page.getByTestId("moves-in")).toContainText("A new connection: the count started again.", { timeout: 30_000 });
+  await moves({ new_out: true });
+  await expect(page.getByTestId("moves-out")).toContainText("A new connection was opened");
+  await moves({ lose_vm: true });
+  await expect(page.getByTestId("moves-notes")).toContainText("The VM was lost and a new one started.");
+});
+
+test("on a narrow phone nothing overflows, the buttons are 44 px and texts change without moving", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await open(page);
+  const measure = () =>
+    page.evaluate(() => {
+      const top = (id: string) => Math.round(document.querySelector(`[data-testid=${id}]`)!.getBoundingClientRect().top);
+      const nav = document.querySelector("nav.mode-switch")!;
+      const main = document.querySelector(".moves-page")!;
+      return {
+        tops: ["moves-stage", "moves-move", "moves-notes", "moves-in", "moves-out", "moves-silences"].map(top),
+        wide: main.scrollWidth > main.clientWidth || nav.scrollWidth > nav.clientWidth + 1 || [...nav.querySelectorAll("a")].some((a) => a.getBoundingClientRect().right > window.innerWidth),
+        low: [...document.querySelectorAll(".moves-bar button, nav.mode-switch a")].filter((b) => b.getBoundingClientRect().height < 43.5).length,
+      };
+    });
+  const before = await measure();
+  expect(before.wide).toBe(false);
+  expect(before.low).toBe(0);
+  await moves({ refuse: { upgrade: "Proxy 2 is being replaced", kill: "Machine B cannot be reached, so nothing is killed" } });
+  await moves({ lose_vm: true });
+  await expect(page.getByTestId("moves-notes")).toContainText("lost");
+  expect((await measure()).tops).toEqual(before.tops);
+  await moves({ director_down: true });
+  await expect(page.getByTestId("moves-next")).toContainText("cannot be reached");
+  expect((await measure()).tops).toEqual(before.tops);
+});
+
+test("the drawing's text is 14 px or more and inside its box at every width", async ({ page }) => {
+  await open(page);
+  await moves({ gone: 2 });
+  await expect(page.getByTestId("moves-stage")).toContainText("gone");
+  for (const width of [360, 760, 1100, 1179, 1180, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    const bad = () =>
+      page.getByTestId("moves-stage").evaluate((svg: SVGSVGElement) => {
+        const scale = svg.getScreenCTM()!.a;
+        return [...svg.querySelectorAll("text")].flatMap((text) => {
+          const px = parseFloat(getComputedStyle(text).fontSize) * scale;
+          const box = text.parentElement!.querySelector("rect")?.getBoundingClientRect();
+          const own = text.getBoundingClientRect();
+          const out = box !== undefined && (own.left < box.left || own.right > box.right);
+          return px < 13.99 || out ? [`${text.textContent}: ${px.toFixed(1)} px${out ? ", outside" : ""}`] : [];
+        });
+      });
+    await expect.poll(bad, `at ${width}`).toEqual([]);
+  }
+});
+
+test("reduced motion stops the flow and the VM's slide", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await open(page);
+  const motion = await page.evaluate(() => [getComputedStyle(document.querySelector(".moves-stage .flow")!).animationName, getComputedStyle(document.querySelector(".moves-vm")!).transitionDuration]);
+  expect(motion).toEqual(["none", "0s"]);
+});
