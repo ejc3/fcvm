@@ -25,7 +25,7 @@ import { ExplainerProvider } from "./_wall/Explainer.tsx";
 export const dynamic = "force-dynamic";
 
 /** Each mode's tab title, in the server-rendered head: a title set only after hydration was replaced by the layout's. */
-const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: pagesText.TITLE, starts: "Starts", moves: "Moves" };
+const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: pagesText.TITLE, starts: "Starts", moves: "Migrate" };
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }): Promise<Metadata> {
   const { mode } = await searchParams;

@@ -1,8 +1,8 @@
-# Moves: the demo of a VM that changes machines
+# Moves: the demo of a VM that migrates between hosts
 
 A page of fcvm.dev where one VM migrates between two hosts while two TCP connections stay open: the
 visitor's own, into the VM, and one that the VM holds to a server on the internet. The visitor can
-move the VM, upgrade a proxy or kill one. When nobody does, the demo does it by itself: three moves,
+migrate the VM, upgrade a proxy or kill one. When nobody does, the demo does it by itself: three migrations,
 then an upgrade, one step every few seconds. The page says what comes next.
 
 What is shown is `fcvm proxy` ([docs/proxy.md](../proxy.md)) as anybody can run it. Nothing in the
@@ -148,7 +148,8 @@ the director cannot be reached the page says so and keeps trying.
 
 The drawing shows a migration in four steps, which a list beside it explains: the VM runs, it is stopped and
 saved, the changes go over, the other host starts it. The director says when a migration begins and ends. The
-page reckons the steps between from how long the last one took. A visitor can also play the steps slowly or
+page reckons the steps between from how long the last one took, and shows the VM on the other host as starting
+until the director says that it runs. A visitor can also play the steps slowly or
 look at one, while the VM goes on by itself.
 
 ## Messages

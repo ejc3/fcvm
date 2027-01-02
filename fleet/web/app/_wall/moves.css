@@ -28,7 +28,7 @@
 .moves-stage.narrow { max-width: 560px; }
 .moves-stage.narrow text, .moves-stage.narrow .small, .moves-stage.narrow .build { font-size: 18px; }
 .moves-stage .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
-.moves-stage .wire { fill: none; stroke: #3a424e; stroke-width: 2; }
+.moves-stage .wire { fill: none; stroke: #596574; stroke-width: 2; }
 .moves-stage .flow { fill: none; stroke: var(--fcvm); stroke-width: 4; stroke-dasharray: 3 13; stroke-linecap: round; animation: moves-flow 0.5s linear infinite; }
 .moves-stage .flow.back { animation-direction: reverse; }
 .moves-stage .wait .flow { stroke: var(--ec2); animation: none; opacity: 0.75; }
@@ -41,8 +41,9 @@
 .moves-s3.on path, .moves-stage .moves-s3.on .box { stroke: var(--fcvm); }
 .moves-base rect { fill: #232a34; }
 .moves-stage .moves-base text { fill: var(--muted); }
-.moves-changes { transition: transform 0.25s, opacity 0.25s; }
-.moves-stage.slow .moves-changes { transition: transform 1.4s cubic-bezier(0.5, 0, 0.2, 1), opacity 0.4s; }
+.moves-changes { transition: opacity 0.25s; }
+.moves-changes.sent { transition: transform 0.2s; }
+.moves-stage.slow .moves-changes.sent { transition: transform 1.4s cubic-bezier(0.5, 0, 0.2, 1); }
 .moves-changes.none { opacity: 0; }
 .moves-changes rect { fill: var(--ec2); }
 .moves-stage .moves-changes text { fill: #06121d; font-weight: 600; }
@@ -84,7 +85,11 @@
 .moves-how li button[aria-current]::after { transform: none; }
 .moves-how.slow li button[aria-current]::after { animation: moves-fill var(--slow) linear; }
 @keyframes moves-fill { from { transform: scaleY(0); } }
+.moves-router tspan { font-family: var(--mono); font-weight: 600; }
+.moves-stage.still .flow { animation: none; }
 .moves-how button:disabled { cursor: default; }
+.moves-how-head button:disabled { opacity: 0.45; }
+@media (hover: hover) { .moves-how li button:not(:disabled):hover { background: var(--panel); } }
 .moves-how li b { display: block; font-size: 17px; font-weight: 600; }
 .moves-how li span { display: block; margin-top: 3px; color: var(--muted); font-size: 15px; line-height: 1.45; }
 .moves-how p { color: var(--muted); font-size: 15px; line-height: 1.5; }
@@ -93,8 +98,15 @@
 .moves-cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 26px 44px; margin-top: 16px; }
 @media (min-width: 1180px) {
   .moves-cols { grid-template-columns: 640px minmax(0, 1fr); }
-  .moves-facts { grid-row: 2; grid-column: 1 / -1; }
-  .moves-how { grid-row: 1; grid-column: 2; }
+  .moves-facts { grid-column: 1 / -1; }
+  /* Its height before the page knows its width: nothing below it jumps. */
+  .moves-stage { height: 474px; }
+  .moves-body h1 { max-width: none; font-size: 36px; }
+  .moves-next { min-height: 1.5em; }
+  .moves-cols { row-gap: 6px; margin-top: 12px; }
+  .moves-lead { max-width: none; text-wrap: balance; }
+  .moves-facts { padding-top: 14px; }
+  .moves-facts .big { font-size: 34px; }
 }
 
 .moves-top { padding: 0 24px; }
@@ -114,6 +126,6 @@
 .moves-page[data-hidden] .flow { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) {
   .moves-stage .flow { animation: none; }
-  .moves-vm, .moves-changes { transition: none; animation: none; }
+  .moves-vm, .moves-changes, .moves-changes.sent, .moves-stage.slow .moves-changes.sent, .moves-s3 path, .moves-s3 .box { transition: none; animation: none; }
   .moves-how.slow li button[aria-current]::after { animation: none; }
 }

@@ -459,8 +459,8 @@ impl Director {
             Decision::Wait => {
                 let why = match &found {
                     [Some(a), Some(b)] if a.busy || b.busy => "The VM is starting",
-                    [Some(_), Some(_)] => "The machines are starting",
-                    _ => "A machine does not answer",
+                    [Some(_), Some(_)] => "The hosts are starting",
+                    _ => "A host does not answer",
                 };
                 self.gone(why);
                 return Settled::Waits;

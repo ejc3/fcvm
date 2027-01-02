@@ -372,7 +372,7 @@ export class MovesModel {
     const before = this.state;
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
-    if (s.last?.kind === "move" && s.last.ok) this.took = s.last.took_ms;
+    if (s.last?.kind === "move") this.took = s.last.ok ? s.last.took_ms : null;
     let open = this.windows.find((w) => w.to === null);
     if (open !== undefined && s.step !== null && s.step.since !== open.since) {
       // The end of that one was never heard, so it is not measured.
@@ -453,9 +453,9 @@ export class MovesModel {
                 : p.state === "gone"
                   ? "gone"
                   : mine === "kill"
-                    ? "killed, starting again"
+                    ? "restarting"
                     : mine === "upgrade"
-                      ? "new version starting"
+                      ? "upgrading"
                       : "starting",
         build: p && p.build !== null ? `build ${p.build}` : "",
         on: p?.state === "carries",
@@ -535,12 +535,16 @@ export class MovesModel {
   private play(at: number): Play | null {
     const s = this.state;
     if (s === null || s.vm.state === "starting") return null;
-    const move = s.step?.kind === "move" ? s.step : at - this.movedAt < LINGER_MS ? s.last : null;
-    if (move === null) return { step: s.vm.state === "moving" ? 2 : 0, from: s.vm.at, to: otherHost(s.vm.at) };
-    const to = move.to === "a" ? "a" : "b";
-    const began = s.step === null ? undefined : this.windows.find((w) => w.to === null)?.from;
-    const part = s.step === null ? 1 : (at - (began ?? at)) / (this.took ?? USUAL_MS);
-    return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(to), to };
+    const here = s.vm.at;
+    if (s.step?.kind === "move") {
+      // Without the director nobody knows how far it is.
+      if (this.stale) return null;
+      const began = this.windows.find((w) => w.to === null)?.from ?? at;
+      const part = (at - began) / (this.took ?? USUAL_MS);
+      return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(here), to: here, done: false };
+    }
+    const last = s.step === null && s.last?.kind === "move" && s.last.ok && s.last.to === here && at - this.movedAt < LINGER_MS;
+    return last ? { step: 3, from: otherHost(here), to: here, done: true } : { step: 0, from: here, to: otherHost(here), done: true };
   }
 
   private lastText(): string {
@@ -550,7 +554,7 @@ export class MovesModel {
     const last = seen?.told ?? (this.windows.length === 0 ? (this.state?.last ?? null) : null);
     const measured = seen?.whole ? seen.longest : null;
     const lost = seen?.lost ?? 0;
-    const kept = lost === 0 ? "Nothing was lost." : `${lost.toLocaleString("en-US")} lines were lost.`;
+    const kept = lost === 0 ? "No line was lost." : `${lost.toLocaleString("en-US")} lines were lost.`;
     const waiting = "Waiting for the first migration.";
     if (last === null || !last.ok) return waiting;
     const silence = measured === null ? "" : ` Silent for ${seconds(measured)}. ${kept}`;
@@ -573,13 +577,15 @@ export interface Play {
   step: 0 | 1 | 2 | 3;
   from: MovesHost;
   to: MovesHost;
+  /** Whether the director has said that the VM runs where this has it. */
+  done: boolean;
 }
 
 export const otherHost = (h: MovesHost): MovesHost => (h === "a" ? "b" : "a");
 
-/** The parts of a migration's time after which the VM is saved and the changes are sent, as fleet/moves/lab.py had them. */
+/** The parts of a migration's time after which the VM is saved and the changes are sent, timed in eight of fleet/moves/lab.py's. */
 const SAVED = 0.4;
-const SENT = 0.6;
+const SENT = 0.57;
 /** Until one has been timed. */
 const USUAL_MS = 950;
 /** The last step stays lit, to be read. */

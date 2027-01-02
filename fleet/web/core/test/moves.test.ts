@@ -208,12 +208,12 @@ describe("silences", () => {
   it("is the longest gap between two returned numbers at the time of a step", () => {
     const m = moved({ kind: "move", from: "a", to: "b" });
     expect(m.bars()).toEqual([{ kind: "move", ms: 2540 - 905 }]);
-    expect(m.view(5000).lastText).toBe("The last migration: 1.64 s of silence. Nothing was lost.");
+    expect(m.view(5000).lastText).toBe("The last migration: 1.64 s of silence. No line was lost.");
   });
 
   it("names the builds after a proxy step", () => {
     const m = moved({ kind: "upgrade", proxy: 2, from: "1a2b3c4", to: "5d6e7f8" });
-    expect(m.view(5000).lastText).toBe("Proxy 2: 1a2b3c4 to 5d6e7f8. Silent for 1.64 s. Nothing was lost.");
+    expect(m.view(5000).lastText).toBe("Proxy 2: 1a2b3c4 to 5d6e7f8. Silent for 1.64 s. No line was lost.");
   });
 
   /** A move the director reports from 1000 to 1300, with the VM silent for `ms` in it. */
@@ -231,7 +231,7 @@ describe("silences", () => {
 
   it("draws a bar for every finished step, however short its silence", () => {
     expect(quick(240).bars()).toEqual([{ kind: "move", ms: 240 }]);
-    expect(quick(240).view(5000).lastText).toBe("The last migration: 0.24 s of silence. Nothing was lost.");
+    expect(quick(240).view(5000).lastText).toBe("The last migration: 0.24 s of silence. No line was lost.");
     expect(quick(100).bars()).toEqual([{ kind: "move", ms: 100 }]);
   });
 
@@ -321,7 +321,7 @@ describe("silences", () => {
   it("puts a lost line down to the step that it was lost in, whatever comes later", () => {
     const m = moved({ kind: "move", from: "a", to: "b" });
     m.vmText(status(), 4300);
-    const said = "The last migration: 1.64 s of silence. Nothing was lost.";
+    const said = "The last migration: 1.64 s of silence. No line was lost.";
     expect(m.view(4300).lastText).toBe(said);
     m.tick(4400);
     const later = m.tick(4500)!;
@@ -346,7 +346,7 @@ describe("silences", () => {
     const m = moved({ kind: "move", from: "a", to: "b" });
     const last = { kind: "move", ok: true, from: "a", to: "b", took_ms: 1540 };
     m.directorText(director({ step: { kind: "upgrade", proxy: 1, from: "1a2b3c4", to: "5d6e7f8", since: 1_798_856_798_123 }, next: null, last }), 9000);
-    expect(m.view(9100).lastText).toBe("The last migration: 1.64 s of silence. Nothing was lost.");
+    expect(m.view(9100).lastText).toBe("The last migration: 1.64 s of silence. No line was lost.");
   });
 
   it("does not count a gap in which the page itself sent late", () => {
@@ -434,16 +434,33 @@ describe("the steps of a migration", () => {
     const since = 1_798_856_798_123;
     expect(m.view(0).play).toBeNull();
     m.directorText(director({ last: { ...move, from: "b", to: "a", ok: true, took_ms: 1000 } }), 0);
-    expect(m.view(10).play).toEqual({ step: 0, from: "a", to: "b" });
+    expect(m.view(10).play).toEqual({ step: 0, from: "a", to: "b", done: true });
     m.directorText(director({ now: since, vm: { at: "b", state: "moving", since }, step: { ...move, since }, next: null }), 1000);
     const step = (at: number) => m.view(at).play;
-    expect(step(1000)).toEqual({ step: 1, from: "a", to: "b" });
+    expect(step(1000)).toEqual({ step: 1, from: "a", to: "b", done: false });
     const seen = [1000, 1250, 1500, 1750, 1999, 9000].map((at) => step(at)!.step);
     expect(seen).toEqual([...seen].sort());
     expect(new Set(seen)).toEqual(new Set([1, 2, 3]));
     m.directorText(director({ vm: { at: "b", state: "running", since }, last: { ...move, ok: true, took_ms: 1000 } }), 9100);
-    expect(step(9200)).toEqual({ step: 3, from: "a", to: "b" });
-    expect(step(13_000)).toEqual({ step: 0, from: "b", to: "a" });
+    expect(step(9200)).toEqual({ step: 3, from: "a", to: "b", done: true });
+    expect(step(13_000)).toEqual({ step: 0, from: "b", to: "a", done: true });
+  });
+
+  it("do not show a migration that is over while a proxy is killed", () => {
+    const m = new MovesModel();
+    const last = { kind: "move", from: "b", to: "a", ok: true, took_ms: 900 };
+    m.directorText(director({ last: null }), 0);
+    m.directorText(director({ last }), 100);
+    expect(m.view(200).play).toMatchObject({ step: 3, to: "a" });
+    m.directorText(director({ last, next: null, step: { kind: "kill", proxy: 1, since: 1 } }), 2200);
+    expect(m.view(2300).play).toEqual({ step: 0, from: "a", to: "b", done: true });
+  });
+
+  it("are not known when the director goes away during one", () => {
+    const m = new MovesModel();
+    m.directorText(director({ vm: { at: "b", state: "moving", since: 1 }, step: { kind: "move", from: "a", to: "b", since: 1 }, next: null }), 0);
+    m.directorClosed();
+    expect(m.view(10).play).toBeNull();
   });
 
   it("are not known without the director, nor while a new VM starts", () => {
@@ -454,31 +471,37 @@ describe("the steps of a migration", () => {
 });
 
 describe("how long a migration took", () => {
-  it("is the last one's that worked, and stays after a proxy's step", () => {
+  it("is the last one's, stays after a proxy's step, and is not told of one that failed", () => {
     const m = new MovesModel();
     const said = (last: unknown, at: number) => (m.directorText(director({ last }), at), m.view(at).took);
     expect(m.view(0).took).toBeNull();
     expect(said({ kind: "upgrade", ok: true, proxy: 1, from: "a1", to: "b2", took_ms: 410 }, 10)).toBeNull();
     expect(said({ kind: "move", ok: true, from: "a", to: "b", took_ms: 936 }, 20)).toBe("0.94 s");
-    expect(said({ kind: "move", ok: false, from: "b", to: "a", took_ms: 5 }, 30)).toBe("0.94 s");
-    expect(said({ kind: "upgrade", ok: true, proxy: 1, from: "b2", to: "a1", took_ms: 410 }, 40)).toBe("0.94 s");
+    expect(said({ kind: "upgrade", ok: true, proxy: 1, from: "b2", to: "a1", took_ms: 410 }, 30)).toBe("0.94 s");
+    expect(said({ kind: "move", ok: false, from: "b", to: "a", took_ms: 5 }, 40)).toBeNull();
   });
 });
 
 describe("the VM's public address", () => {
-  const urls = { director: "wss://d.example.test/events", vm: "wss://vm.example.test/" };
+  const urls = (name: string) => ({ director: "wss://d.example.test/events", vm: `wss://${name}/` });
+  const nobody = () => Promise.reject(new Error("asked"));
 
-  it("is what the server's resolver says for the name", async () => {
-    expect(await vmAddress(urls, (name) => Promise.resolve(name === "vm.example.test" ? ["203.0.113.7", "203.0.113.8"] : []))).toBe("203.0.113.7");
+  it("is what the server's resolver says for the name, and is kept for five minutes", async () => {
+    const of = urls("vm1.example.test");
+    expect(await vmAddress(of, () => Promise.resolve(["203.0.113.7", "203.0.113.8"]), 0)).toBe("203.0.113.7");
+    expect(await vmAddress(of, nobody, 299_999)).toBe("203.0.113.7");
+    expect(await vmAddress(of, () => Promise.resolve(["203.0.113.9"]), 300_000)).toBe("203.0.113.9");
   });
 
-  it("is the name when nobody says, or not in time", async () => {
-    expect(await vmAddress(urls, () => Promise.reject(new Error("ENOTFOUND")))).toBe("vm.example.test");
-    expect(await vmAddress(urls, () => Promise.resolve([]))).toBe("vm.example.test");
-    expect(await vmAddress(urls, () => new Promise(() => {}))).toBe("vm.example.test");
+  it("is the name when nobody says, or not in time, and is asked for again", async () => {
+    const of = urls("vm2.example.test");
+    expect(await vmAddress(of, nobody)).toBe("vm2.example.test");
+    expect(await vmAddress(of, () => Promise.resolve([]))).toBe("vm2.example.test");
+    expect(await vmAddress(of, () => new Promise(() => {}))).toBe("vm2.example.test");
+    expect(await vmAddress(of, () => Promise.resolve(["203.0.113.7"]))).toBe("203.0.113.7");
   });
 
   it("asks nobody about an address", async () => {
-    expect(await vmAddress({ ...urls, vm: "ws://127.0.0.1:2/" }, () => Promise.reject(new Error("asked")))).toBe("127.0.0.1");
+    expect(await vmAddress({ ...urls("x"), vm: "ws://127.0.0.1:2/" }, nobody)).toBe("127.0.0.1");
   });
 });

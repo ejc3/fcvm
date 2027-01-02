@@ -26,6 +26,8 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
   const [client] = useState(() => new MovesClient());
   useEffect(() => client.start(urls), [client, urls.director, urls.vm]);
   const view = useSyncExternalStore(client.subscribe, client.snapshot, () => client.initial);
+  // The drawing's text has the size that moves.css gives it only at its full width.
+  const wide = useMedia("(min-width: 1180px)");
   const [held, hold] = useState<Held | null>(null);
   const hidden = useSyncExternalStore(subscribeHidden, () => document.visibilityState === "hidden", () => false);
   return (
@@ -36,30 +38,30 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
       <div className="moves-body">
         <h1>This VM migrates between two hosts and its connections stay open.</h1>
         <p className="moves-lead" data-testid="moves-lead">
-          You are connected to the VM at <b>{address}</b> through{" "}
+          Moving a VM to another host normally changes its address, which breaks its connections.{" "}
           <a href="https://github.com/ejc3/fcvm/blob/main/docs/proxy.md" target="_blank" rel="noreferrer">
             fcvm proxy
-          </a>
-          , which keeps the VM&rsquo;s address the same on either host. Each migration stops the VM, sends what changed and starts it on the other host.{" "}
+          </a>{" "}
+          keeps this VM&rsquo;s address fixed, so <b>{address}</b> reaches it on either host.{" "}
           {/* Its room is kept until a migration has been timed. */}
           <span className={view.took === null ? "untimed" : undefined}>
-            The last one took <b>{view.took ?? "0.00 s"}</b>.
+            The last migration took <b>{view.took ?? "0.00 s"}</b> from start to finish.
           </span>
         </p>
         <div className="moves-cols">
           <div className="moves-live">
-            <Stage view={view} held={held} />
+            <Stage view={view} held={held} address={address} wide={wide} />
             <div className="moves-bar">
               {view.actions.map((a) => (
-                <button key={a.kind} type="button" className={a.kind === "move" ? "go" : undefined} disabled={a.disabled} data-testid={`moves-${a.kind}`} onClick={() => client.ask(a.kind)}>
+                <button key={a.kind} type="button" className={a.kind === "move" ? "go" : undefined} disabled={a.disabled} data-testid={`moves-${a.kind}`} onClick={() => (hold(null), client.ask(a.kind))}>
                   {BUTTONS[a.kind]}
                 </button>
               ))}
-              <button type="button" className="moves-slowly" data-testid="moves-slowly" disabled={view.play === null} onClick={() => hold(held || view.play === null ? null : slowly(view.play))}>
+              <button type="button" className="moves-slowly" data-testid="moves-slowly" disabled={held === null && view.play === null} onClick={() => hold(held || view.play === null ? null : slowly(view.play))}>
                 {held ? "Back to live" : "Play slowly"}
               </button>
               <p className="moves-next" role="status" data-testid="moves-next">
-                {held ? `${held.step + 1}. ${stepsOf(held)[held.step]![0]}.` : view.next}
+                {held && !wide ? `${held.step + 1}. ${stepsOf(held)[held.step]![0]}.` : view.next}
               </p>
             </div>
             <div className="moves-notes" role="status" data-testid="moves-notes">
@@ -68,6 +70,7 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
               ))}
             </div>
           </div>
+          <How play={held ?? view.play} held={held !== null} hidden={hidden} hold={hold} />
           <div className="moves-facts">
             <div data-testid="moves-in">
               <h2>You to the VM</h2>
@@ -84,7 +87,7 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
               <p className="note">{view.outNote}</p>
             </div>
             <div data-testid="moves-silences">
-              <h2>Silence during each step</h2>
+              <h2>Silence at each migration, upgrade or kill</h2>
               <div className="moves-bars" role="img" aria-label={view.bars.length ? `Silences, oldest first: ${view.bars.map((b) => seconds(b.ms)).join(", ")}` : "No silence measured yet"}>
                 {view.bars.map((b, i) => (
                   // Bars are only added at the end and dropped from the front, and each is the same size wherever it stands.
@@ -96,7 +99,6 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
               </p>
             </div>
           </div>
-          <How play={held ?? view.play} held={held !== null} hold={hold} />
         </div>
       </div>
     </main>
@@ -109,50 +111,50 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
 type Held = Play & { slow: boolean };
 
 /** The same way, from its first step. */
-const slowly = ({ from, to }: Play): Held => ({ from, to, step: 0, slow: true });
+const slowly = ({ from, to }: Play): Held => ({ from, to, step: 0, done: true, slow: true });
 
 const SLOW_MS = 2800;
 const NAME = { a: "Host A", b: "Host B" } as const;
 
 function stepsOf({ from, to }: Pick<Play, "from" | "to">): readonly (readonly [title: string, text: string])[] {
   return [
-    [`${NAME[from]} runs the VM`, "It sends its packets to a proxy over mutual TLS, and they leave from the VM\u2019s own address."],
-    [`${NAME[from]} stops and saves it`, "Only what changed since a base snapshot, which both hosts hold."],
-    [`The changes go to ${NAME[to].toLowerCase().replace(/.$/, to.toUpperCase())}`, "Straight from host to host. Packets that arrive meanwhile are dropped, and TCP sends them again."],
-    [`${NAME[to]} starts it`, "The proxies record in S3 that it has the VM, and send its packets here. The open connections are in its memory."],
+    [`${NAME[from]} runs the VM`, "It tunnels the VM\u2019s packets to the proxies over mutual TLS."],
+    [`${NAME[from]} stops and saves it`, "Only the memory and disk that changed since a base snapshot, which both hosts hold. The VM\u2019s end of each connection is in its memory."],
+    [`The changes go to ${NAME[to]}`, "Straight from host to host. Packets for the VM can be lost meanwhile, and TCP sends their data again."],
+    [`${NAME[to]} starts it`, "First it claims the VM at a proxy, which records the claim in S3, so no other copy can start. Then the VM goes on where it stopped."],
   ];
 }
 
-function How({ play, held, hold }: { play: Play | null; held: boolean; hold: (h: Held | null) => void }) {
-  const way: Play = play ?? { step: 0, from: "a", to: "b" };
-  const slow = held && (play as Held).slow;
+function How({ play, held, hidden, hold }: { play: Play | null; held: boolean; hidden: boolean; hold: (h: Held | null) => void }) {
+  const way: Play = play ?? { step: 0, from: "a", to: "b", done: true };
+  const slow = held && !hidden && (play as Held).slow;
   useEffect(() => {
     if (!slow) return;
-    const next = setTimeout(() => hold(way.step === 3 ? null : { from: way.from, to: way.to, step: (way.step + 1) as Play["step"], slow: true }), SLOW_MS);
+    const next = setTimeout(() => hold(way.step === 3 ? null : { from: way.from, to: way.to, step: (way.step + 1) as Play["step"], done: true, slow: true }), SLOW_MS);
     return () => clearTimeout(next);
   }, [slow, way.step, way.from, way.to, hold]);
   return (
     <section className={`moves-how${slow ? " slow" : ""}`} data-testid="moves-how" style={{ "--slow": `${SLOW_MS}ms` } as CSSProperties}>
       <div className="moves-how-head">
         <h2>How a migration works</h2>
-        <button type="button" data-testid="moves-how-mode" disabled={play === null} onClick={() => hold(held || play === null ? null : slowly(play))}>
+        <button type="button" data-testid="moves-how-mode" disabled={play === null && !held} onClick={() => hold(held || play === null ? null : slowly(play))}>
           {held ? "Back to live" : "Play slowly"}
         </button>
       </div>
       <ol>
         {stepsOf(way).map(([title, text], i) => (
           <li key={i}>
-            <button type="button" aria-current={play !== null && i === way.step ? "step" : undefined} disabled={play === null} onClick={() => hold({ from: way.from, to: way.to, step: i as Play["step"], slow: false })}>
-              <b>
+            <button type="button" aria-current={play !== null && i === way.step ? "step" : undefined} aria-labelledby={`moves-step-${i}`} aria-describedby={`moves-step-${i}-text`} disabled={play === null} onClick={() => hold({ from: way.from, to: way.to, step: i as Play["step"], done: true, slow: false })}>
+              <b id={`moves-step-${i}`}>
                 {i + 1}. {title}
               </b>
-              <span>{text}</span>
+              <span id={`moves-step-${i}-text`}>{text}</span>
             </button>
           </li>
         ))}
       </ol>
       <p>
-        <b>HA</b>: each host keeps a tunnel to both proxies, and both read in S3 which host has the VM. When one is upgraded or killed, the router sends the packets through the other.
+<b>HA</b> is high availability. The router sends the packets through one proxy, and through the other when that one is upgraded or killed. Both keep their records in S3.
       </p>
     </section>
   );
@@ -166,6 +168,7 @@ interface Shape {
   h: number;
   you: Box;
   server: Box;
+  router: Box;
   proxy: readonly [Box, Box];
   /** Around both proxies and the store that they share, with its lines to them. */
   ha: Box;
@@ -177,41 +180,43 @@ interface Shape {
 }
 
 /** A host's parts, from its top: the VM, the changes and the base. */
-const PARTS = { vm: [46, 54], changes: [112, 38], base: [158, 38] } as const;
+const PARTS = { vm: [40, 46], changes: [94, 32], base: [134, 32] } as const;
 
 const WIDE: Shape = {
   w: 640,
-  h: 504,
-  you: [2, 4, 256, 60],
-  server: [382, 4, 256, 60],
+  h: 474,
+  you: [2, 2, 256, 56],
+  server: [382, 2, 256, 56],
+  router: [165, 82, 310, 38],
   proxy: [
-    [20, 138, 250, 86],
-    [370, 138, 250, 86],
+    [20, 160, 250, 82],
+    [370, 160, 250, 82],
   ],
-  ha: [2, 120, 636, 122],
-  s3: [290, 158, 60, 46],
-  toS3: ["M270,181 H290", "M370,181 H350"],
+  ha: [2, 144, 636, 112],
+  s3: [290, 180, 60, 42],
+  toS3: ["M270,201 H290", "M370,201 H350"],
   host: [
-    [2, 292, 296, 210],
-    [342, 292, 296, 210],
+    [2, 294, 296, 178],
+    [342, 294, 296, 178],
   ],
   inset: 16,
 };
 const NARROW: Shape = {
   w: 400,
-  h: 554,
-  you: [2, 4, 184, 60],
-  server: [214, 4, 184, 60],
+  h: 546,
+  you: [2, 2, 184, 58],
+  server: [214, 2, 184, 58],
+  router: [50, 86, 300, 40],
   proxy: [
-    [10, 146, 176, 82],
-    [214, 146, 176, 82],
+    [10, 172, 176, 82],
+    [214, 172, 176, 82],
   ],
-  ha: [1, 130, 398, 146],
-  s3: [168, 234, 64, 32],
-  toS3: ["M140,228 V250 H168", "M260,228 V250 H232"],
+  ha: [1, 154, 398, 148],
+  s3: [168, 262, 64, 30],
+  toS3: ["M140,254 V277 H168", "M260,254 V277 H232"],
   host: [
-    [2, 340, 184, 210],
-    [214, 340, 184, 210],
+    [2, 366, 184, 178],
+    [214, 366, 184, 178],
   ],
   inset: 12,
 };
@@ -238,19 +243,20 @@ function Named({ box, title, lines, kind }: { box: Box; title: string; lines: re
 
 const proxyKind = (p: ProxyView) => `proxy${p.off ? " off" : p.on ? " on" : ""}`;
 
-function Stage({ view, held }: { view: MovesView; held: Held | null }) {
-  // Its text has the size that moves.css gives it only at its full width.
-  const wide = useMedia("(min-width: 1180px)");
+function Stage({ view, held, address, wide }: { view: MovesView; held: Held | null; address: string; wide: boolean }) {
   const s = wide ? WIDE : NARROW;
   const play = held ?? view.play;
   const through = s.proxy[view.carrier]!;
   const hostAt = (h: "a" | "b") => s.host[h === "b" ? 1 : 0];
   const at = play === null ? null : play.step === 3 ? play.to : play.from;
-  const stopped = play !== null && (play.step === 1 || play.step === 2);
+  const stopped = play !== null && (play.step === 1 || play.step === 2 || !play.done);
+  const told = held ? stepsOf(held)[held.step]! : null;
   const slab = s.host[0][2] - 2 * s.inset;
   const wires = [
-    ...[s.you, s.server].flatMap((e) => s.proxy.map((p) => curve(mid(e), bottom(e), mid(p), p[1]))),
-    ...s.proxy.flatMap((p) => s.host.map((h) => curve(mid(p), bottom(p), mid(h), h[1]))),
+    ...[s.you, s.server].map((e) => curve(mid(e), bottom(e), mid(s.router), s.router[1])),
+    ...s.proxy.map((p) => curve(mid(s.router), bottom(s.router), mid(p), p[1])),
+    // Only the host that runs the VM has a tunnel to each proxy.
+    ...(at === null || stopped ? [] : s.proxy.map((p) => curve(mid(p), bottom(p), mid(hostAt(at)), hostAt(at)[1]))),
   ];
   const part = (name: string, kind: keyof typeof PARTS) => (
     <>
@@ -266,23 +272,18 @@ function Stage({ view, held }: { view: MovesView; held: Held | null }) {
     const x = mid(hostAt(at));
     return (
       <g className={waiting ? "wait" : undefined}>
-        <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(e) + side * 5, bottom(e), mid(through) + side * 7, through[1])} />
-        <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(through) + side * 7, bottom(through), x + side * 7, hostAt(at)[1] + PARTS.vm[0])} />
+        <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(e), bottom(e), mid(s.router) + side * 7, s.router[1])} />
+        <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(s.router) + side * 7, bottom(s.router), mid(through) + side * 7, through[1])} />
+        {stopped ? null : <path className={side === 1 ? "flow back" : "flow"} d={`${curve(mid(through) + side * 7, bottom(through), x + side * 7, hostAt(at)[1])} V${hostAt(at)[1] + PARTS.vm[0]}`} />}
       </g>
     );
   };
   return (
-    <svg className={`moves-stage${wide ? "" : " narrow"}${held?.slow ? " slow" : ""}`} viewBox={`0 0 ${s.w} ${s.h}`} role="img" aria-label={view.aria} data-testid="moves-stage" data-step={play === null ? undefined : play.step + 1}>
+    <svg className={`moves-stage${wide ? "" : " narrow"}${held ? (held.slow ? " slow" : " still") : ""}`} viewBox={`0 0 ${s.w} ${s.h}`} role="img" aria-label={held && told ? `Step ${held.step + 1} of 4. ${told[0]}. ${told[1]}` : view.aria} data-testid="moves-stage" data-step={play === null ? undefined : play.step + 1}>
       {wires.map((d) => (
         <path key={d} className="wire" d={d} />
       ))}
       <rect className="ha" x={s.ha[0]} y={s.ha[1]} width={s.ha[2]} height={s.ha[3]} rx={14} />
-      <g className="ha-name">
-        <rect x={mid(s.ha) - 24} y={s.ha[1] - 12} width={48} height={24} />
-        <text x={mid(s.ha)} y={s.ha[1] + 6} textAnchor="middle">
-          HA
-        </text>
-      </g>
       <g className={`moves-s3${play?.step === 3 ? " on" : ""}`}>
         {s.toS3.map((d) => (
           <path key={d} d={d} />
@@ -297,8 +298,20 @@ function Stage({ view, held }: { view: MovesView; held: Held | null }) {
       ))}
       {flow(held ? stopped : view.inWaiting, s.you, -1)}
       {flow(held ? stopped : view.outWaiting, s.server, 1)}
+      <g className="ha-name">
+        <rect x={mid(s.ha) - 24} y={s.ha[1] - 12} width={48} height={24} />
+        <text x={mid(s.ha)} y={s.ha[1] + 6} textAnchor="middle">
+          HA
+        </text>
+      </g>
       <Named box={s.you} title="You" lines={["this browser"]} />
       <Named box={s.server} title="A server" lines={["on the internet"]} />
+      <g className="moves-router">
+        <rect className="box" x={s.router[0]} y={s.router[1]} width={s.router[2]} height={s.router[3]} rx={10} />
+        <text x={mid(s.router)} y={s.router[1] + 27} textAnchor="middle">
+          Router<tspan dx={9}>{address}</tspan>
+        </text>
+      </g>
       {view.proxies.map((p, i) => (
         <Named key={p.label} box={s.proxy[i]!} title={p.label} lines={p.build ? [p.state, p.build] : [p.state]} kind={proxyKind(p)} />
       ))}
@@ -320,12 +333,12 @@ function Stage({ view, held }: { view: MovesView; held: Held | null }) {
       ))}
       {play !== null && at !== null ? (
         <>
-          <g key={`changes ${wide}`} className={`moves-changes${play.step === 0 ? " none" : ""}`} style={{ transform: place(play.step >= 2 ? play.to : play.from, "changes") }}>
+          <g key={`changes ${wide}`} className={`moves-changes${play.step === 0 ? " none" : play.step === 2 ? " sent" : ""}`} style={{ transform: place(play.step >= 2 ? play.to : play.from, "changes") }}>
             {part("changes", "changes")}
           </g>
           {/* It does not slide over: it stops on the one host and starts on the other. */}
           <g key={`vm ${at}`} className={`moves-vm${stopped ? " stopped" : ""}`} style={{ transform: place(at, "vm") }} data-testid="moves-vm" data-at={at}>
-            {part(stopped ? "stopped" : "VM", "vm")}
+            {part(play.step === 0 || play.done && !stopped ? "VM" : play.step === 3 ? "starting" : "stopped", "vm")}
           </g>
         </>
       ) : null}

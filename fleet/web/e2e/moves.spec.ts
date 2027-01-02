@@ -36,7 +36,7 @@ test("it is linked in the nav, and counts this browser's lines and what the VM r
   await expect(page.getByTestId("mode-moves")).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM migrates between two hosts and its connections stay open.");
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
-  await expect(page.getByTestId("moves-lead")).toContainText("You are connected to the VM at 127.0.0.1 through fcvm proxy, which keeps the VM’s address the same on either host.");
+  await expect(page.getByTestId("moves-lead")).toContainText("fcvm proxy keeps this VM’s address fixed, so 127.0.0.1 reaches it on either host.");
   await expect.poll(() => count(page, "moves-out-count")).toBeGreaterThan(48_000);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on host A/);
   await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");
@@ -49,8 +49,8 @@ test("a move of a fraction of a second gets its bar", async ({ page }) => {
   await moves({ move_ms: 100 });
   await page.getByTestId("moves-move").click();
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: 0\.[12]\d s of silence\. Nothing was lost\.$/);
-  await expect(page.getByTestId("moves-lead")).toContainText(/The last one took 0\.1\d s\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: 0\.[12]\d s of silence\. No line was lost\.$/);
+  await expect(page.getByTestId("moves-lead")).toContainText(/The last migration took 0\.1\d s from start to finish\.$/);
   // The picture is of a move of 0.3 s.
   await moves({ move_ms: 300, do: "move" });
   await expect(page.locator(".moves-bars i")).toHaveCount(2);
@@ -112,7 +112,7 @@ test("a move silences the lines, loses none, and draws a bar", async ({ page }) 
   await expect(page.getByTestId("moves-vm")).toHaveAttribute("data-at", "b");
   await expect(page.getByTestId("moves-move")).toBeDisabled();
   await shot(page, "move");
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: [34]\.\d\d s of silence\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: [34]\.\d\d s of silence\. No line was lost\.$/);
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
 });
@@ -120,9 +120,9 @@ test("a move silences the lines, loses none, and draws a bar", async ({ page }) 
 test("a proxy step names the builds, and the other proxy carries", async ({ page }) => {
   await open(page);
   await page.getByTestId("moves-upgrade").click();
-  await expect(page.getByTestId("moves-stage")).toContainText("new version starting");
+  await expect(page.getByTestId("moves-stage")).toContainText("upgrading");
   await shot(page, "proxy");
-  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. Silent for 0\.\d\d s\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. Silent for 0\.\d\d s\. No line was lost\.$/);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /Proxy 2 carries/);
 });
 
@@ -227,7 +227,7 @@ test("the steps follow a migration, and can be played slowly or held", async ({ 
   await expect(step).toContainText("4. Host B starts it");
   await expect(step).toContainText("1. Host B runs the VM", { timeout: 15_000 });
   await page.getByTestId("moves-how-mode").click();
-  await expect(step).toContainText("3. The changes go to host A", { timeout: 15_000 });
+  await expect(step).toContainText("3. The changes go to Host A", { timeout: 15_000 });
   await expect(stage).toHaveAttribute("data-step", "3");
   await shot(page, "slow");
   await page.getByRole("button", { name: /stops and saves it/ }).click();
@@ -240,6 +240,8 @@ test("the steps follow a migration, and can be played slowly or held", async ({ 
 test("reduced motion stops the flow and the VM's slide", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await open(page);
+  await page.getByTestId("moves-how-mode").click();
+  await expect(page.getByTestId("moves-stage")).toHaveAttribute("data-step", "3", { timeout: 15_000 });
   const motion = await page.evaluate(() => [getComputedStyle(document.querySelector(".moves-stage .flow")!).animationName, getComputedStyle(document.querySelector(".moves-vm")!).animationName, getComputedStyle(document.querySelector(".moves-changes")!).transitionDuration]);
   expect(motion).toEqual(["none", "none", "0s"]);
 });
