@@ -62,10 +62,12 @@ page: `move`, `upgrade`, `kill`.
   Everybody sees who asked only as "a visitor".
 - Without a page connected nothing moves. The VM and both its connections stay.
 - **Two days without a page end it.** The demo runs all the time after a deploy, and its machines stop
-  when no page has connected for 48 hours. The router reports the number of pages every minute as a
-  CloudWatch metric, so the 48 hours are counted outside the machines and a replaced router does not
-  start them again. The next visitor's page starts the machines, and says that it takes a minute or two.
-  That VM is a new one.
+  when no page has connected for 48 hours. The router tells CloudWatch every minute whether a page was
+  connected (`fleet/moves/machine/seen`), so the 48 hours are counted outside the machines. A function
+  reads that once an hour and stops them. A page that does not reach the director within 3 seconds
+  asks the same function (`FLEET_MOVES_WAKE_URL`), which starts them if they are stopped and answers
+  `{"v":1,"state":"starting"}`, or `running`. The page then says that it takes a minute or two. That VM is a
+  new one. Anyone can start them that way, and nothing else: it costs what a visit costs.
 - A **move** is the documented one for a VM that moves often. Each host has the base and a unit that
   runs `snapshot hold` on it. The VM starts on one of them with `snapshot run --snapshot base
   --memory-base PATH` and both proxies. Then, each time:

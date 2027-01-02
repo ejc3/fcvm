@@ -47,6 +47,9 @@ describe("the addresses", () => {
       director: "wss://moves.example.test/events",
       vm: "wss://vm.example.test/",
     });
+    const both = { FLEET_MOVES_URL: "wss://moves.example.test/events", FLEET_MOVES_VM_URL: "wss://vm.example.test/" };
+    expect(movesUrls({ ...both, FLEET_MOVES_WAKE_URL: "https://wake.example.test/" })?.wake).toBe("https://wake.example.test/");
+    expect(movesUrls({ ...both, FLEET_MOVES_WAKE_URL: "wake" })?.wake).toBeUndefined();
   });
 });
 
@@ -163,6 +166,27 @@ describe("the count", () => {
     const m = new MovesModel();
     m.vmClosed(1013);
     expect(m.view(0).inNote).toBe("The VM is full. Trying again.");
+  });
+});
+
+describe("machines that were stopped", () => {
+  it("says that they start until the director answers, and nothing when they run", () => {
+    const m = new MovesModel();
+    m.directorClosed();
+    expect(m.woken('{"v":1,"state":"running"}')).toBe(true);
+    expect(m.view(0).next).toBe("The director cannot be reached. Trying again.");
+    expect(m.woken('{"v":1,"state":"starting"}')).toBe(true);
+    expect(m.view(0).next).toContain("They are starting");
+    m.directorClosed();
+    expect(m.view(0).next).toContain("They are starting");
+    m.directorOpened();
+    m.directorText(director(), 0);
+    expect(m.view(0).next).not.toContain("starting");
+    // An answer that was on its way.
+    m.woken('{"v":1,"state":"starting"}');
+    m.directorClosed();
+    expect(m.view(0).next).toBe("The director cannot be reached. Trying again.");
+    expect(m.woken("no")).toBe(false);
   });
 });
 

@@ -60,7 +60,7 @@ const env = {
   // The mock serves its generated recording; a deployment serves the real one beside the page.
   FLEET_MEDIA_URL: process.env.FLEET_MEDIA_URL ?? `http://${host}:${ready.coord}/media`,
   ...(process.env.FLEET_MOCK_MOVES === "1"
-    ? { FLEET_MOVES_URL: `ws://${host}:${ready.coord}/moves/events`, FLEET_MOVES_VM_URL: `ws://${host}:${ready.coord}/moves/vm` }
+    ? { FLEET_MOVES_URL: `ws://${host}:${ready.coord}/moves/events`, FLEET_MOVES_VM_URL: `ws://${host}:${ready.coord}/moves/vm`, FLEET_MOVES_WAKE_URL: `http://${host}:${ready.coord}/moves/wake` }
     : {}),
 };
 console.log(`mock coordinator ws://${host}:${ready.coord}/live, renderers on ${ready.render}`);

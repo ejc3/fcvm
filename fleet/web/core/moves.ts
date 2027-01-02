@@ -42,6 +42,8 @@ export type VmMsg = { kind: "line"; n: number } | { kind: "status"; status: VmSt
 export interface MovesUrls {
   director: string;
   vm: string;
+  /** Starts the machines when two days without a visitor have stopped them. */
+  wake?: string;
 }
 
 export function movesUrls(env: Record<string, string | undefined>): MovesUrls | null {
@@ -51,7 +53,8 @@ export function movesUrls(env: Record<string, string | undefined>): MovesUrls | 
   };
   const director = url(env["FLEET_MOVES_URL"]);
   const vm = url(env["FLEET_MOVES_VM_URL"]);
-  return director !== null && vm !== null ? { director, vm } : null;
+  const wake = env["FLEET_MOVES_WAKE_URL"]?.trim() ?? "";
+  return director !== null && vm !== null ? { director, vm, ...(/^https?:\/\/[^\s/?#]+/i.test(wake) ? { wake } : {}) } : null;
 }
 
 // ---- parsing: anything that is not the whole message of docs/fleet/moves.md is null --------
@@ -240,6 +243,8 @@ export class MovesModel {
   out: VmStatus["out"] | null = null;
   /** A connection to the VM was opened again, or the VM opened its own again, and its count began again. */
   private reopenedIn = false;
+  /** The machines were stopped, and start for this page. */
+  private waking = false;
   private reopenedOut = false;
   /** The last connection out that the VM named. */
   private outConn: string | null = null;
@@ -316,6 +321,7 @@ export class MovesModel {
 
   directorOpened(): void {
     this.director = "open";
+    this.waking = false;
   }
 
   /** The director's socket closed (`down`), or was closed because the tab stayed hidden. */
@@ -325,6 +331,13 @@ export class MovesModel {
     this.stale = this.state !== null;
     // A step whose end will not be heard is not measured.
     this.windows = this.windows.filter((w) => w.to !== null);
+  }
+
+  /** What starts the machines answered. */
+  woken(raw: string): boolean {
+    const state = json(raw)?.["state"];
+    this.waking = state === "starting" && this.director !== "open";
+    return state === "starting" || state === "running";
   }
 
   /** A command was sent: an earlier refusal no longer answers it. */
@@ -422,7 +435,8 @@ export class MovesModel {
     }));
 
     let next: string;
-    if (this.director === "down") next = "The director cannot be reached. Trying again.";
+    if (this.waking) next = "Nobody was here for two days, so the machines were stopped. They are starting, which takes a minute or two.";
+    else if (this.director === "down") next = "The director cannot be reached. Trying again.";
     else if (s === null || this.stale) next = "Connecting to the director.";
     else if (this.refusal !== null) next = sentence(this.refusal);
     else if (running !== null) next = stepSentence(running);

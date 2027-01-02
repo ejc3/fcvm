@@ -7,6 +7,11 @@ import { HIDDEN_CLOSE_MS, MovesModel, type MovesUrls, type MovesView, type StepK
 const now = () => performance.now();
 const FIRST_PAUSE_MS = 500;
 const LONGEST_PAUSE_MS = 10_000;
+/** A machine that is stopped answers nothing, and a browser waits minutes for it. */
+const CONNECT_MS = 8_000;
+/** Without the director for this long, the page asks whether the machines run, and then again. */
+const WAKE_AFTER_MS = 3_000;
+const WAKE_EVERY_MS = 10_000;
 
 interface LinkEvents {
   open: () => void;
@@ -49,11 +54,16 @@ class Link {
       return;
     }
     this.ws = ws;
-    ws.onopen = () => this.on.open();
+    const late = setTimeout(() => ws.close(), CONNECT_MS);
+    ws.onopen = () => {
+      clearTimeout(late);
+      this.on.open();
+    };
     ws.onmessage = (e) => {
       if (typeof e.data === "string" && this.on.message(e.data)) this.pause = FIRST_PAUSE_MS;
     };
     ws.onclose = (e) => {
+      clearTimeout(late);
       this.ws = null;
       if (this.done) return;
       this.on.close(e.code);
@@ -147,6 +157,7 @@ export class MovesClient {
       true,
     );
     this.director = director;
+    const waker = this.waker(urls.wake);
     const ticker = new Worker(new URL("./moves-ticker.worker.ts", import.meta.url), { type: "module" });
     ticker.onmessage = () => {
       const line = m.tick(now());
@@ -174,10 +185,30 @@ export class MovesClient {
     return () => {
       document.removeEventListener("visibilitychange", visibility);
       if (parking !== null) clearTimeout(parking);
+      waker();
       ticker.terminate();
       director.close();
       vm.close();
     };
+  }
+
+  /** Has the machines started while the director does not answer; returns what ends it. */
+  private waker(url: string | undefined): () => void {
+    if (url === undefined) return () => {};
+    const end = new AbortController();
+    let timer = setTimeout(async function ask(this: MovesClient) {
+      if (this.model.director !== "open" && document.visibilityState !== "hidden") {
+        try {
+          const answer = await fetch(url, { method: "POST", signal: end.signal });
+          if (answer.ok) this.model.woken(await answer.text());
+          this.changed();
+        } catch {
+          // The page goes on trying the director.
+        }
+      }
+      if (!end.signal.aborted) timer = setTimeout(ask.bind(this), WAKE_EVERY_MS);
+    }.bind(this), WAKE_AFTER_MS);
+    return () => (end.abort(), clearTimeout(timer));
   }
 
   ask(kind: StepKind): void {

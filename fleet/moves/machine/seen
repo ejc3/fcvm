@@ -1,0 +1,18 @@
+#!/bin/bash
+# seen FILE: tell CloudWatch whether a page was connected in the last minute, which the time of FILE
+# says: FCVM/Moves, Seen, 1 or 0. moves-seen.timer runs it every minute on the router. Two days of 0
+# stop the machines (docs/fleet/moves.md).
+set -euo pipefail
+: "$AWS_REGION" "$NAME"
+at=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+seen=$(( $(date +%s) - at < 90 ? 1 : 0 ))
+imds=http://169.254.169.254/latest
+token=$(curl -fsS -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' $imds/api/token)
+get() { curl -fsS -m 5 -K - "$imds/meta-data/iam/security-credentials/$1" <<<"header = \"X-aws-ec2-metadata-token: $token\""; }
+# The keys go to curl on its input, where no list of processes shows them.
+get "$(get '')" | jq -r '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"\nheader = \"X-Amz-Security-Token: \(.Token)\""' |
+  curl -fsS -m 10 -o /dev/null -K - --aws-sigv4 "aws:amz:$AWS_REGION:monitoring" \
+    -d Action=PutMetricData -d Version=2010-08-01 -d Namespace=FCVM/Moves \
+    -d MetricData.member.1.MetricName=Seen -d "MetricData.member.1.Value=$seen" \
+    -d MetricData.member.1.Dimensions.member.1.Name=Demo --data-urlencode "MetricData.member.1.Dimensions.member.1.Value=$NAME" \
+    "https://monitoring.$AWS_REGION.amazonaws.com/"

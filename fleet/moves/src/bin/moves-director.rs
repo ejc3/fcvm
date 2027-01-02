@@ -39,6 +39,8 @@ struct Config {
     public: SocketAddr,
     /// The server the VM's connection goes to, the only thing it may reach.
     echo: SocketAddr,
+    /// A file whose time says when a page was last connected.
+    seen: Option<PathBuf>,
 }
 
 /// Where the VM's program listens. A user without privileges can publish it.
@@ -266,6 +268,9 @@ impl Director {
                 self.plan.watched(now());
             }
             self.world.viewers = viewers;
+            if let Some(seen) = self.config.seen.as_deref().filter(|_| viewers > 0) {
+                touch(seen);
+            }
             let often = Duration::from_secs(if viewers > 0 || self.world.waits.is_some() {
                 2
             } else {
@@ -722,12 +727,19 @@ impl Drop for Seat<'_> {
     }
 }
 
+fn touch(seen: &Path) {
+    if let Err(error) = std::fs::write(seen, "") {
+        eprintln!("{}: {error}", seen.display());
+    }
+}
+
 async fn page<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     who: IpAddr,
     mut told: watch::Receiver<String>,
     asks: mpsc::Sender<Asked>,
     viewers: &AtomicUsize,
+    seen: Option<&Path>,
 ) -> Result<()> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(256))
@@ -735,6 +747,10 @@ async fn page<S: AsyncRead + AsyncWrite + Unpin>(
     let socket = tokio_tungstenite::accept_async_with_config(stream, Some(limits));
     let mut socket = timeout(Duration::from_secs(10), socket).await??;
     viewers.fetch_add(1, Ordering::Relaxed);
+    if let Some(seen) = seen {
+        // One that leaves within the second was here too.
+        touch(seen);
+    }
     let _gone = scopeguard(|| {
         viewers.fetch_sub(1, Ordering::Relaxed);
     });
@@ -793,6 +809,8 @@ async fn main() -> Result<()> {
     let (told, heard) = watch::channel(String::from("{}"));
     let (asks, asked) = mpsc::channel(64);
     let viewers = Arc::new(AtomicUsize::new(0));
+    let seen: &'static Option<PathBuf> = Box::leak(Box::new(config.seen.clone()));
+    let seen = seen.as_deref();
     let director = Director::new(config, told, viewers.clone());
     let director = tokio::spawn(director.run(asked));
     let pages: &'static Pages = Box::leak(Box::default());
@@ -818,10 +836,10 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let (_seat, who) = (seat, from.ip());
                 let _ = match acceptor {
-                    None => page(stream, who, heard, asks, &viewers).await,
+                    None => page(stream, who, heard, asks, &viewers, seen).await,
                     Some(acceptor) => {
                         match timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                            Ok(Ok(stream)) => page(stream, who, heard, asks, &viewers).await,
+                            Ok(Ok(stream)) => page(stream, who, heard, asks, &viewers, seen).await,
                             _ => Ok(()),
                         }
                     }
@@ -904,6 +922,7 @@ mod tests {
                 devices: ["one".into(), "two".into()],
                 public: any,
                 echo: any,
+                seen: None,
             };
             let mut director =
                 Director::new(config, watch::channel(String::new()).0, Arc::default());

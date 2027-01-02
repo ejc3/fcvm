@@ -3,6 +3,7 @@
 # boot, from the bundle unpacked in /opt/moves, and may run again.
 #
 # /etc/moves/env says which machine it is, and where the others are:
+#   NAME             the demo's, for its metric
 #   ROLE             host-a, host-b, proxy1, proxy2, router or echo
 #   ROUTER PROXY1 PROXY2 HOST_A HOST_B   private addresses
 #   STORE            s3://BUCKET/PREFIX of the proxies' documents
@@ -136,9 +137,27 @@ END
     words=$(printf '%s\n' "${ssh[@]}" | jq -R . | jq -s .)
     jq -n --argjson ssh "$words" --arg a "$HOST_A" --arg b "$HOST_B" --arg p1 "$PROXY1" --arg p2 "$PROXY2" \
       --arg events "$EVENTS:443" --arg public "$PUBLIC:443" --arg echo "$ECHO" '{
-      listen: $events, tls: "/etc/moves/tls/events", vm_tls: "/etc/moves/tls/vm",
+      seen: "/run/moves-seen", listen: $events, tls: "/etc/moves/tls/events", vm_tls: "/etc/moves/tls/vm",
       hosts: [$ssh + [$a], $ssh + [$b]], proxies: [$ssh + [$p1], $ssh + [$p2]],
       devices: ["gre-p1", "gre-p2"], public: $public, echo: $echo}' > /etc/moves/director.json
+    unit moves-seen.service <<END
+[Unit]
+Description=Tell CloudWatch whether a page was here
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/moves/env
+ExecStart=/opt/moves/machine/seen /run/moves-seen
+END
+    unset 'units[-1]'  # its timer starts it
+    unit moves-seen.timer <<END
+[Timer]
+OnBootSec=1min
+OnCalendar=minutely
+
+[Install]
+WantedBy=timers.target
+END
     service moves-director "The moves demo's director" root "/opt/moves/bin/moves-director /etc/moves/director.json"
     ;;
   echo)
