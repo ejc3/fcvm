@@ -163,14 +163,14 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     ],
   },
   moves: {
-    title: "Moves",
+    title: "Migrate",
     body: [
-      "One fcvm VM runs on one of two machines. A move stops it, sends what changed since the last move and starts it on the other machine.",
+      "One fcvm VM runs on one of two hosts. A migration stops it, sends what changed since a snapshot that both hosts hold, and starts it on the other host.",
       "Your browser has a connection into the VM, and the VM has one out to a server on the internet. Both go through fcvm's proxy, which keeps the VM's address the same wherever it runs.",
     ],
     listTitle: TRY,
     list: [
-      "Press Move it now and watch how long the lines stop.",
+      "Press Migrate now and watch the gap between replies.",
       "Press Upgrade a proxy or Kill a proxy. A second proxy takes over the traffic.",
     ],
   },

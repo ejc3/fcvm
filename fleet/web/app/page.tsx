@@ -1,7 +1,9 @@
+import { resolve4 } from "node:dns/promises";
 import type { Metadata } from "next";
 import { cookies, headers } from "next/headers";
 import { NO_FLEET, pagesText } from "../core/index.ts";
 import { movesUrls } from "../core/moves.ts";
+import { vmAddress } from "./vm-address.ts";
 import { sceneNamed } from "../core/starts-scenes.ts";
 import { explainedFrom, explainerModeOf, explainerOpensItself } from "../core/explainer.ts";
 import { pageDirectLiveUrl, pageDirectStartsUrl, pageLiveUrl, pageStartsUrl, startsProxy } from "../core/live-proxy.ts";
@@ -23,7 +25,7 @@ import { ExplainerProvider } from "./_wall/Explainer.tsx";
 export const dynamic = "force-dynamic";
 
 /** Each mode's tab title, in the server-rendered head: a title set only after hydration was replaced by the layout's. */
-const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: pagesText.TITLE, starts: "Starts", moves: "Moves" };
+const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: pagesText.TITLE, starts: "Starts", moves: "Migrate" };
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }): Promise<Metadata> {
   const { mode } = await searchParams;
@@ -63,7 +65,7 @@ async function modeView(mode: string | string[] | undefined, scene: string | str
   // The moving VM talks to its own director and VM, not to the coordinator (FLEET_MOVES_URL,
   // FLEET_MOVES_VM_URL, read per request like the rest). Without both, `?mode=moves` is the wall.
   const moves = movesUrls(process.env);
-  if (mode === "moves" && moves !== null) return <Moves urls={moves} showStarts={showStarts} />;
+  if (mode === "moves" && moves !== null) return <Moves urls={moves} address={await vmAddress(moves, resolve4)} showStarts={showStarts} />;
   if (mode === "starts") {
     if (startsUrl === "" && coordUrl === "") return null;
     return (

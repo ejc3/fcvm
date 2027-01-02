@@ -104,6 +104,8 @@ struct World {
     carries: Option<usize>,
     step: Option<Value>,
     last: Option<Value>,
+    /// How long the last move that worked took.
+    moved_ms: Option<u64>,
     /// Why there is no VM, or what the director waits for.
     waits: Option<String>,
     /// An upgrade failed, and both proxies have not been well since.
@@ -136,7 +138,7 @@ impl World {
         if kind == Kind::Move {
             let other = 1 - self.at;
             return (!self.answers[other] || !self.able[other])
-                .then(|| format!("Machine {} is not ready", ["A", "B"][other]));
+                .then(|| format!("Host {} is not ready", ["A", "B"][other]));
         }
         let Some(carries) = self.carries else {
             return Some("No proxy has the way to the VM".into());
@@ -196,7 +198,7 @@ impl World {
             "hosts": {"a": {"up": self.answers[0]}, "b": {"up": self.answers[1]}},
             "proxies": proxies, "step": self.step,
             "next": next.map(|(kind, at)| json!({"kind": kind, "at": at})),
-            "last": self.last, "refused": refused,
+            "last": self.last, "moved_ms": self.moved_ms, "refused": refused,
         })
         .to_string()
     }
@@ -340,18 +342,34 @@ impl Director {
             std::future::pending::<()>().await
         };
         let done = tokio::select! {
-            done = async { match kind { Kind::Move => self.move_vm().await, _ => self.change_proxy(kind).await } } => done,
+            done = async { match kind { Kind::Move => self.move_vm().await.map(Some), _ => self.change_proxy(kind).await.map(|()| None) } } => done,
             () = refuse => unreachable!("it never ends"),
         };
         if let Err(error) = &done {
             eprintln!("{kind:?} failed: {error:#}");
         }
         step["ok"] = done.is_ok().into();
-        step["took_ms"] = (began.elapsed().as_millis() as u64).into();
+        let took = match &done {
+            Ok(Some((_, took))) => *took,
+            _ => began.elapsed(),
+        };
+        let took = took.as_millis() as u64;
+        step["took_ms"] = took.into();
+        if let Ok(Some(_)) = done {
+            self.world.moved_ms = Some(took);
+        }
         self.world.step = None;
         self.world.last = Some(step);
         self.plan.end(kind, now());
         self.tell();
+        // The VM runs, so nobody waits for this.
+        if let Ok(Some((tag, _))) = done {
+            for host in &self.config.hosts {
+                if let Err(error) = ask(host, &["drop-before", &tag], None).await {
+                    eprintln!("old snapshots stay: {error:#}");
+                }
+            }
+        }
     }
 
     /// Ask both hosts what they have. One thing at most may be done after it.
@@ -459,8 +477,8 @@ impl Director {
             Decision::Wait => {
                 let why = match &found {
                     [Some(a), Some(b)] if a.busy || b.busy => "The VM is starting",
-                    [Some(_), Some(_)] => "The machines are starting",
-                    _ => "A machine does not answer",
+                    [Some(_), Some(_)] => "The hosts are starting",
+                    _ => "A host does not answer",
                 };
                 self.gone(why);
                 return Settled::Waits;
@@ -612,7 +630,9 @@ table ip moves {{
         Ok(())
     }
 
-    async fn move_vm(&mut self) -> Result<()> {
+    /// Returns the name of the snapshot that it moved by, and the time from stopping the VM to
+    /// seeing it run.
+    async fn move_vm(&mut self) -> Result<(String, Duration)> {
         let (from, to) = (self.world.at, 1 - self.world.at);
         ensure!(
             self.settle(from).await == Settled::Runs && self.world.at == from,
@@ -625,6 +645,7 @@ table ip moves {{
         self.world.moving = true;
         self.world.at = to;
         self.tell();
+        let stopped = Instant::now();
         let host = &self.config.hosts[from];
         let saved = ask(host, &["save", &tag, &tag], None).await;
         let sent = match &saved {
@@ -638,6 +659,7 @@ table ip moves {{
             sleep(Duration::from_millis(20)).await;
             settled = self.settle(to).await;
         }
+        let took = stopped.elapsed();
         self.world.moving = false;
         saved?;
         sent?;
@@ -645,12 +667,7 @@ table ip moves {{
             settled == Settled::Runs && self.world.at == to && self.world.address == address,
             "the VM did not move"
         );
-        for host in &self.config.hosts {
-            if let Err(error) = ask(host, &["drop-before", &tag], None).await {
-                eprintln!("old snapshots stay: {error:#}");
-            }
-        }
-        Ok(())
+        Ok((tag, took))
     }
 
     /// Put the other build in the place of the proxy that carries the traffic, or kill it.

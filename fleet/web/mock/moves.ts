@@ -14,6 +14,8 @@ import type { DirectorState, MovesHost, ProxyState, StepKind } from "../core/mov
 const BUILDS = ["1a2b3c4", "5d6e7f8"] as const;
 /** No step starts this soon after one. */
 const QUIET_MS = 2000;
+/** From a step's first message to the next one. */
+const LOOK_MS = 80;
 
 interface VmClient {
   ws: WebSocket;
@@ -45,6 +47,7 @@ export class MockMoves {
   private step: DirectorState["step"] = null;
   private last: DirectorState["last"] = null;
   private next: DirectorState["next"] = null;
+  private movedMs: number | null = null;
   private endedAt = 0;
   private turns = 0;
 
@@ -118,6 +121,7 @@ export class MockMoves {
       hosts: { a: { up: true }, b: { up: true } },
       proxies: this.proxies,
       step: this.step,
+      moved_ms: this.movedMs,
       next: this.next,
       last: this.last,
       refused: Object.fromEntries(("move upgrade kill".split(" ") as StepKind[]).map((k) => [k, this.step === null ? this.no(k) : this.refused[k]])),
@@ -180,9 +184,10 @@ export class MockMoves {
     this.autoTimer = null;
     this.next = null;
     const since = Date.now();
-    const finish = (done: Omit<NonNullable<DirectorState["last"]>, "ok" | "took_ms">) => {
+    const finish = (done: Omit<NonNullable<DirectorState["last"]>, "ok" | "took_ms">, began = since) => {
       this.step = null;
-      this.last = { ...done, ok: true, took_ms: Date.now() - since, ...(by === null ? {} : { by }) };
+      this.last = { ...done, ok: true, took_ms: Date.now() - began, ...(by === null ? {} : { by }) };
+      if (kind === "move") this.movedMs = this.last.took_ms;
       this.endedAt = Date.now();
       this.schedule();
     };
@@ -190,13 +195,18 @@ export class MockMoves {
       const from = this.vm.at;
       const to: MovesHost = from === "a" ? "b" : "a";
       const done = { kind, proxy: null, from, to };
+      // As the director does: it says that a step is on, looks at both hosts, and then stops the VM.
       this.step = { ...done, since };
-      this.vm = { ...this.vm, at: to, state: "moving" };
-      this.silence(this.moveMs);
       this.tell();
-      this.later(this.moveMs, () => {
-        this.vm = { ...this.vm, state: "running" };
-        finish(done);
+      this.later(LOOK_MS, () => {
+        const began = Date.now();
+        this.vm = { ...this.vm, at: to, state: "moving" };
+        this.silence(this.moveMs);
+        this.tell();
+        this.later(this.moveMs, () => {
+          this.vm = { ...this.vm, state: "running" };
+          finish(done, began);
+        });
       });
       return;
     }
@@ -207,9 +217,13 @@ export class MockMoves {
     const done = { kind, proxy: (i + 1) as 1 | 2, from, to };
     this.step = { ...done, since };
     this.proxies[i] = { state: "starting", build: to };
-    this.proxies[j] = { ...this.proxies[j]!, state: "carries" };
     this.silence(this.proxyMs);
     this.tell();
+    // For a moment the router has no route that the director knows of.
+    this.later(LOOK_MS, () => {
+      this.proxies[j] = { ...this.proxies[j]!, state: "carries" };
+      this.tell();
+    });
     this.later(this.proxyMs + 1200, () => {
       this.proxies[i] = { state: "ready", build: to };
       finish(done);
@@ -231,7 +245,7 @@ export class MockMoves {
       this.full = this.directorDown = false;
       this.refused = {};
       this.silentUntil = 0;
-      this.step = this.last = null;
+      this.step = this.last = this.movedMs = null;
       this.endedAt = 0;
       this.turns = 0;
       this.autoMs = 0;

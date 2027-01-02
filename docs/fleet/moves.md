@@ -1,8 +1,8 @@
-# Moves: the demo of a VM that changes machines
+# Moves: the demo of a VM that migrates between hosts
 
-A page of fcvm.dev where one VM hops between two machines while two TCP connections stay open: the
+A page of fcvm.dev where one VM migrates between two hosts while two TCP connections stay open: the
 visitor's own, into the VM, and one that the VM holds to a server on the internet. The visitor can
-move the VM, upgrade a proxy or kill one. When nobody does, the demo does it by itself: three moves,
+migrate the VM, upgrade a proxy or kill one. When nobody does, the demo does it by itself: three migrations,
 then an upgrade, one step every few seconds. The page says what comes next.
 
 What is shown is `fcvm proxy` ([docs/proxy.md](../proxy.md)) as anybody can run it. Nothing in the
@@ -49,6 +49,9 @@ new bundle replaces the machines.
   router's source NAT, and does the same. The VM tells each browser the count and the age over the
   first connection. It has no name server. It knows the echo server by 192.0.2.7, which is in the base and
   which the router leads to the real one, so one bundle serves staging and production.
+
+The page shows the VM's public IPv4 address, which the site's server looks up by that name. If nobody answers
+it shows the last one it knew, or the name. It also shows how long the director's last migration took.
 
 Nothing that the page shows about a connection comes from the director: a number on the page was
 measured at an end of the connection. Each connection has an id, made by the VM. When one is opened
@@ -138,10 +141,17 @@ router. When the VM is full the page says so and shows the rest of the demo.
 
 ## The page
 
-Its title is "This VM keeps moving and its connections stay open."
+Its title is "This VM migrates between two hosts and its connections stay open."
 
 `fleet/web`: the mode `moves`, two WebSockets, and a drawing. It uses no part of the coordinator. If
 the director cannot be reached the page says so and keeps trying.
+
+The drawing shows a migration in four steps, which a list beside it explains: the VM runs, it is stopped and
+saved, the changes go over, the other host starts it. The director says when the VM is stopped and when it runs again. The
+page reckons the steps between from how long the last one took, and shows the VM on the other host as starting
+until the director says that it runs. A visitor can also play the steps slowly or
+look at one: the drawing then keeps what it showed, while the demo goes on. What it says of a proxy's BGP route
+comes from the router's own route to the VM and from the proxy's tunnel; no MED is read.
 
 ## Messages
 
@@ -174,6 +184,7 @@ and after every change:
  "step": null,
  "next": {"kind": "move", "at": 1798856802000},
  "last": {"kind": "upgrade", "ok": true, "by": "visitor", "proxy": 1, "from": "5d6e7f8", "to": "1a2b3c4", "took_ms": 410},
+ "moved_ms": 940,
  "refused": {"upgrade": "Proxy 2 is being replaced"}}
 ```
 
@@ -184,6 +195,9 @@ and after every change:
   not answer.
 - `step` has the shape of `last` without `ok` and `took_ms`, and `since`. A move has `from` and `to`, which
   are hosts, and no `proxy`.
+- A move's step begins with a look at both hosts, and `vm.state` is `moving` from when the VM is told to
+  stop. Its `took_ms` is from there until the director sees the VM run; that of a proxy's step is the whole
+  step. `moved_ms` is that of the last move that worked, whatever came after it.
 - `next` is null while a step runs, and while nothing will happen by itself.
 - `refused` has an entry for each of `move`, `upgrade` and `kill` that cannot be done now, for a reason
   other than a step that runs.

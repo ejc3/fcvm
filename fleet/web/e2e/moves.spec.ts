@@ -34,12 +34,13 @@ test.beforeEach(async () => {
 test("it is linked in the nav, and counts this browser's lines and what the VM reports", async ({ page }) => {
   await open(page);
   await expect(page.getByTestId("mode-moves")).toHaveAttribute("aria-current", "page");
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM keeps moving and its connections stay open.");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM migrates between two hosts and its connections stay open.");
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
+  await expect(page.getByTestId("moves-lead")).toContainText("fcvm proxy keeps the address fixed, so 127.0.0.1 reaches it on either host.");
   await expect.poll(() => count(page, "moves-out-count")).toBeGreaterThan(48_000);
-  await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on machine A/);
+  await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on host A/);
   await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");
-  await expect(page.getByTestId("moves-out").locator(".note")).toHaveText(/^lines there and back, 0 lost\. Open for 1:\d\d:\d\d\.$/);
+  await expect(page.getByTestId("moves-out").locator(".note")).toHaveText(/^lines echoed, 0 lost\. Open for 1:\d\d:\d\d\.$/);
   await shot(page, "rest");
 });
 
@@ -48,11 +49,12 @@ test("a move of a fraction of a second gets its bar", async ({ page }) => {
   await moves({ move_ms: 100 });
   await page.getByTestId("moves-move").click();
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: 0\.[12]\d s of silence\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of 0\.[12]\d s\. No line was lost\.$/);
+  await expect(page.getByTestId("moves-lead")).toContainText(/The last migration took 0\.1\d s, from stop to start\.$/);
   // The picture is of a move of 0.3 s.
   await moves({ move_ms: 300, do: "move" });
   await expect(page.locator(".moves-bars i")).toHaveCount(2);
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: 0\.[34]\d s of silence\./);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of 0\.[34]\d s\./);
   await shot(page, "moved");
 });
 
@@ -106,11 +108,11 @@ test("a move silences the lines, loses none, and draws a bar", async ({ page }) 
   await open(page);
   await moves({ move_ms: 4000 });
   await page.getByTestId("moves-move").click();
-  await expect(page.getByTestId("moves-next")).toHaveText("The VM is moving from machine A to B.");
+  await expect(page.getByTestId("moves-next")).toHaveText("The VM is migrating from host A to B.");
   await expect(page.getByTestId("moves-vm")).toHaveAttribute("data-at", "b");
   await expect(page.getByTestId("moves-move")).toBeDisabled();
   await shot(page, "move");
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last move: [34]\.\d\d s of silence\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of [34]\.\d\d s\. No line was lost\.$/);
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
 });
@@ -118,9 +120,9 @@ test("a move silences the lines, loses none, and draws a bar", async ({ page }) 
 test("a proxy step names the builds, and the other proxy carries", async ({ page }) => {
   await open(page);
   await page.getByTestId("moves-upgrade").click();
-  await expect(page.getByTestId("moves-stage")).toContainText("new version starting");
+  await expect(page.getByTestId("moves-stage")).toContainText("upgrading");
   await shot(page, "proxy");
-  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. Silent for 0\.\d\d s\. Nothing was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. A gap of 0\.\d\d s\. No line was lost\.$/);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /Proxy 2 carries/);
 });
 
@@ -202,11 +204,11 @@ test("the drawing's text is 14 px or more and inside its box at every width", as
   for (const width of [360, 760, 1100, 1179, 1180, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     const bad = () =>
-      page.getByTestId("moves-stage").evaluate((svg: SVGSVGElement) => {
-        const scale = svg.getScreenCTM()!.a;
-        return [...svg.querySelectorAll("text")].flatMap((text) => {
+      page.locator(".moves-body svg").evaluateAll((all) => {
+        return (all as SVGSVGElement[]).flatMap((svg) => [...svg.querySelectorAll("text")]).flatMap((text) => {
+          const scale = text.ownerSVGElement!.getScreenCTM()!.a;
           const px = parseFloat(getComputedStyle(text).fontSize) * scale;
-          const box = text.parentElement!.querySelector("rect")?.getBoundingClientRect();
+          const box = (text.parentElement === text.ownerSVGElement ? null : text.parentElement!.querySelector("rect"))?.getBoundingClientRect();
           const own = text.getBoundingClientRect();
           const out = box !== undefined && (own.left < box.left || own.right > box.right);
           return px < 13.99 || out ? [`${text.textContent}: ${px.toFixed(1)} px${out ? ", outside" : ""}`] : [];
@@ -216,9 +218,107 @@ test("the drawing's text is 14 px or more and inside its box at every width", as
   }
 });
 
+test("the steps follow a migration, and can be played slowly or held", async ({ page }) => {
+  await open(page);
+  const step = page.getByTestId("moves-how").locator("[aria-current=step]");
+  const stage = page.getByTestId("moves-stage");
+  await expect(step).toContainText("1. Host A runs the VM");
+  await moves({ move_ms: 4000, do: "move" });
+  await expect(step).toContainText("4. Host B starts it");
+  await expect(step).toContainText("1. Host B runs the VM", { timeout: 15_000 });
+  await page.getByTestId("moves-how-mode").click();
+  await expect(step).toContainText("3. The changes go to Host A", { timeout: 15_000 });
+  await expect(stage).toHaveAttribute("data-step", "3");
+  await shot(page, "slow");
+  await page.getByRole("button", { name: /stops and saves it/ }).click();
+  await expect(stage).toHaveAttribute("data-step", "2");
+  await expect(page.getByTestId("moves-vm")).toHaveText("stopped");
+  await page.getByTestId("moves-how-mode").click();
+  await expect(step).toContainText("1. Host B runs the VM");
+});
+
+test("a network term shows its own meaning under the mouse, the focus or a finger, inside the page", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await open(page);
+  const tip = page.getByRole("tooltip");
+  const terms = page.getByTestId("moves-ha").getByRole("button");
+  await expect(tip).toHaveCount(0);
+  for (let i = 0; i < (await terms.count()); i++) {
+    await terms.nth(i).hover();
+    await expect(tip).toHaveCount(1);
+    await expect(tip).toBeInViewport({ ratio: 1 });
+  }
+  const bfd = terms.filter({ hasText: "BFD" });
+  await bfd.hover();
+  await expect(tip).toContainText("Bidirectional Forwarding Detection");
+  await shot(page, "term");
+  await page.setViewportSize({ width: 390, height: 900 });
+  // Onto the tip, which stays, and away from both.
+  await bfd.hover();
+  await tip.hover();
+  await expect(tip).toContainText("Bidirectional");
+  await page.mouse.move(2, 2);
+  await expect(tip).toHaveCount(0);
+  // By the keyboard, with one meaning at a time; the word always names its meaning to a screen reader.
+  await terms.first().focus();
+  await page.keyboard.press("Tab");
+  await expect(tip).toHaveCount(1);
+  await expect(tip).toContainText("A route for exactly one");
+  await expect(bfd).toHaveAccessibleDescription(/Bidirectional Forwarding Detection/);
+  await page.keyboard.press("Escape");
+  await expect(tip).toHaveCount(0);
+  // Under the word where there is no room over it.
+  await bfd.evaluate((e) => e.scrollIntoView({ block: "start" }));
+  await bfd.hover();
+  await expect(tip).toBeInViewport({ ratio: 1 });
+});
+
+test.describe("with a finger", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test("a tap shows a term's meaning, and another tap or one elsewhere hides it", async ({ page }) => {
+    await open(page);
+    const tip = page.getByRole("tooltip");
+    const bfd = page.getByTestId("moves-ha").getByRole("button", { name: "BFD" });
+    await bfd.tap();
+    await expect(tip).toContainText("Bidirectional Forwarding Detection");
+    await bfd.tap();
+    await expect(tip).toHaveCount(0);
+    await bfd.tap();
+    await expect(tip).toHaveCount(1);
+    await page.getByRole("heading", { name: "You to the VM" }).tap();
+    await expect(tip).toHaveCount(0);
+  });
+
+  test("on a phone a step that is played or picked is told under the drawing, in view", async ({ page }) => {
+    await open(page);
+    const told = page.getByTestId("moves-next");
+    await page.getByTestId("moves-slowly").tap();
+    await expect(told).toContainText("1. Host A runs the VM.");
+    await expect(page.getByTestId("moves-vm")).toBeInViewport();
+    await expect(told).toBeInViewport({ ratio: 1 });
+    await page.getByTestId("moves-how").getByRole("button", { name: "3. The changes go to Host B" }).tap();
+    await expect(told).toContainText("Straight from host to host.");
+    await expect(page.getByTestId("moves-vm")).toBeInViewport();
+    await expect(told).toBeInViewport({ ratio: 1 });
+  });
+});
+
+test("the router's links say which BGP route it takes, also while a proxy is killed", async ({ page }) => {
+  await open(page);
+  const [one, two] = [page.getByTestId("moves-bgp-1"), page.getByTestId("moves-bgp-2")];
+  await expect(one).toHaveText("BGP, route in use");
+  await expect(two).toHaveText("BGP, standby route");
+  await page.getByTestId("moves-kill").click();
+  await expect(one).toHaveText("BGP, not in use");
+  await expect(two).toHaveText("BGP, route in use");
+  await shot(page, "bgp");
+});
+
 test("reduced motion stops the flow and the VM's slide", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await open(page);
-  const motion = await page.evaluate(() => [getComputedStyle(document.querySelector(".moves-stage .flow")!).animationName, getComputedStyle(document.querySelector(".moves-vm")!).transitionDuration]);
-  expect(motion).toEqual(["none", "0s"]);
+  await page.getByTestId("moves-how-mode").click();
+  await expect(page.getByTestId("moves-stage")).toHaveAttribute("data-step", "3", { timeout: 15_000 });
+  const motion = await page.evaluate(() => [getComputedStyle(document.querySelector(".moves-stage .flow")!).animationName, getComputedStyle(document.querySelector(".moves-vm")!).animationName, getComputedStyle(document.querySelector(".moves-changes")!).transitionDuration]);
+  expect(motion).toEqual(["none", "none", "0s"]);
 });

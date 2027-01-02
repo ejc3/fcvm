@@ -31,7 +31,7 @@ async function modes(page: Page): Promise<string[]> {
 
 test("the views are linked in their order", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("nav.mode-switch a.mode-link")).toHaveText(["Wall", "Phones", "Starts", "Potato", "Windows", "Minecraft", "Pages", "Moves"]);
+  await expect(page.locator("nav.mode-switch a.mode-link")).toHaveText(["Wall", "Phones", "Starts", "Potato", "Windows", "Minecraft", "Pages", "Migrate"]);
 });
 
 for (const size of SIZES) {

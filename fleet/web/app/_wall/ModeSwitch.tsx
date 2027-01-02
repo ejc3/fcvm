@@ -45,7 +45,7 @@ export function ModeSwitch({ current, showStarts = true, about = true }: { curre
         {item("windows", "Windows")}
         {item("minecraft", "Minecraft")}
         {item("pages", "Pages")}
-        {showMoves && item("moves", "Moves")}
+        {showMoves && item("moves", "Migrate")}
       </nav>
       {about ? <ExplainerButton /> : null}
     </div>
