@@ -214,7 +214,8 @@ pub struct FirecrackerConfig {
     /// (#821). Empty when --dns overrides it (the fallback is never emitted
     /// then, and hashing it would fragment keys between hosts whose guests
     /// boot identically). Empty (the default) is skip-serialized so existing
-    /// keys are unchanged.
+    /// keys are unchanged. The pre-start key holds neither these nor
+    /// `dns_search` where a restore sets both (`restore_sets_resolvers`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_dns: Vec<String>,
     /// Host-derived DNS search domains (resolv.conf `search` line), forwarded
@@ -525,9 +526,19 @@ impl FirecrackerConfig {
     /// pre-start snapshot (#2239). The startup snapshot keeps the host path, because its
     /// container already read the map's files. A read-write map keeps its host path in both:
     /// a restore cannot move it.
+    ///
+    /// Nor the host's name servers and search domains where a restore gives the guest its
+    /// own host's: a snapshot made in one region is found in another. The startup snapshot
+    /// keeps them, because its container already ran with them.
     pub fn snapshot_key(&self) -> String {
         let mut pre_start = self.keyed().into_owned();
         pre_start.health_check_url = None;
+        if self.restore_sets_resolvers() {
+            // Named, not emptied: a host with no name server at all is given none by a
+            // restore, and so must not find this snapshot.
+            pre_start.host_dns = vec!["set by the restore".to_string()];
+            pre_start.dns_search = Vec::new();
+        }
         for map in &mut pre_start.volume_mounts {
             if let Some(guest_side) = read_only_map_guest_side(map) {
                 *map = guest_side;
@@ -536,9 +547,25 @@ impl FirecrackerConfig {
         pre_start.key_of()
     }
 
+    /// Whether a restore on this host sets the guest's name servers and search domains, so
+    /// that a snapshot's own do not matter (`commands::snapshot::restore_resolvers`). It does
+    /// wherever the host names a server the mode can give: for a routed guest an IPv6 one,
+    /// or the AWS VPC resolver where the host's search domain names a VPC
+    /// (`GuestBootInputs::for_launch` leaves a routed guest without an IPv6 server no other).
+    fn restore_sets_resolvers(&self) -> bool {
+        let routed_server = || {
+            self.host_dns
+                .iter()
+                .any(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+                || !self.dns_search.is_empty()
+        };
+        !self.host_dns.is_empty()
+            && (!matches!(self.network_mode, NetworkMode::Routed) || routed_server())
+    }
+
     /// The base of the startup snapshot's name (`startup_snapshot_key`): the whole config,
-    /// health-check URL included. Without a URL it equals `snapshot_key()`, and with one it
-    /// is the key both snapshots had before the URL left the pre-start key, so every
+    /// health-check URL and resolvers included. With neither it equals `snapshot_key()`, and
+    /// with either it is the key both snapshots had before that left the pre-start key, so every
     /// startup snapshot, and every `podman prepare` content key, keeps its name.
     pub fn startup_snapshot_base_key(&self) -> String {
         self.keyed().key_of()
@@ -1402,25 +1429,34 @@ mod tests {
     }
 
     /// The host-derived DNS fallback is written into the guest's resolv.conf
-    /// at boot, so hosts whose resolv.conf differs must not share a snapshot,
-    /// and a host resolver change must be a cache miss (#821).
+    /// at boot, so hosts whose resolv.conf differs must not share a
+    /// startup snapshot (#821). The pre-start one is given its host's at restore.
     #[test]
-    fn test_snapshot_key_changes_with_host_dns() {
+    fn test_startup_key_changes_with_host_dns() {
         let config1 = test_config();
         let mut config2 = test_config();
         config2.host_dns = vec!["1.1.1.1".to_string()];
         let mut config3 = test_config();
         config3.host_dns = vec!["8.8.8.8".to_string()];
-        assert_ne!(config1.snapshot_key(), config2.snapshot_key());
-        assert_ne!(config2.snapshot_key(), config3.snapshot_key());
+        assert_ne!(
+            config1.startup_snapshot_base_key(),
+            config2.startup_snapshot_base_key()
+        );
+        assert_ne!(
+            config2.startup_snapshot_base_key(),
+            config3.startup_snapshot_base_key()
+        );
     }
 
     #[test]
-    fn test_snapshot_key_changes_with_dns_search() {
+    fn test_startup_key_changes_with_dns_search() {
         let config1 = test_config();
         let mut config2 = test_config();
         config2.dns_search = vec!["corp.example".to_string()];
-        assert_ne!(config1.snapshot_key(), config2.snapshot_key());
+        assert_ne!(
+            config1.startup_snapshot_base_key(),
+            config2.startup_snapshot_base_key()
+        );
     }
 
     #[test]

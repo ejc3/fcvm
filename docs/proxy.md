@@ -75,8 +75,9 @@ fcvm snapshot run --snapshot web-1 --name web \
     --proxy proxy.example:7443 --proxy-tls tls/b
 ```
 
-Host B needs the same type of CPU and the same fcvm as host A, and the snapshot. Either the hosts
-share their snapshot store, or you copy it:
+Host B needs the same type of CPU and the same fcvm as host A, and the snapshot. fcvm's data
+directory must be at the same path on both hosts (`fcvm paths` prints it). Either the hosts share
+their snapshot store, or you copy it:
 
 ```bash
 fcvm snapshot export web-1 --output web-1.tar.zst      # on A
@@ -228,7 +229,9 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
   published the snapshot, and if it dies during the restore, after it has claimed the VM: nobody can
   tell then whether the guest ran.
 - **A failed `--move` can end the VM.** Like `--stop`, it stops the VM also when the snapshot fails
-  after it has begun, and the connections are lost.
+  after it has begun, and the connections are lost. Ctrl-C while the VM is being saved does not:
+  the create makes no snapshot, and the VM and its connections go on. Once the VM is being
+  stopped, Ctrl-C is ignored.
 - **A `--move` snapshot needs the proxy.** Restoring it without `--proxy` is refused. `--move` works
   with Firecracker, not with Cloud Hypervisor.
 - **The published ports stay** those the VM was started with. `--publish` is refused when you
