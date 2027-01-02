@@ -2484,22 +2484,22 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
 
 /// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
 /// network again. Its connections are as they were, and their other ends have only waited.
-async fn let_it_run_on(state_manager: &StateManager, vm: &VmState) -> Result<()> {
+async fn let_it_run_on(state_manager: &StateManager, vm_state: &VmState) -> Result<()> {
     let _vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
-        &vm.vm_runtime_dir(),
+        &vm_state.vm_runtime_dir(),
         state_manager,
-        &vm.vm_id,
+        &vm_state.vm_id,
         super::common::RESTORE_PUBLICATION_LIMIT,
     )
     .await?;
-    let vsock_socket_path = super::common::recorded_vsock_socket_path(vm)?;
-    crate::firecracker::FirecrackerClient::new(vm.vm_runtime_dir().join("firecracker.sock"))?
+    let vsock_socket_path = super::common::recorded_vsock_socket_path(vm_state)?;
+    crate::firecracker::FirecrackerClient::new(vm_state.vm_runtime_dir().join("firecracker.sock"))?
         .patch_vm_state(crate::firecracker::api::VmState {
             state: "Resumed".to_string(),
         })
         .await
         .context("resuming the VM")?;
-    super::common::resume_paused_source(vsock_socket_path, &vm.vm_id).await
+    super::common::resume_paused_source(vsock_socket_path, &vm_state.vm_id).await
 }
 
 /// Create snapshot from running VM
