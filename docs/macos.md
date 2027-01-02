@@ -1,11 +1,13 @@
 # macOS VMs
 
 `mac/` is fcvm for Apple silicon Macs. It runs macOS VMs through Apple's Virtualization.framework, saves a prepared VM
-once, and restores copies of it. The use is iOS testing: a copy starts with Xcode, booted simulators and warm caches.
+once, and restores copies of it. It is meant for iOS testing: prepare a VM with Xcode and booted simulators, save it, and
+each copy starts in that state.
 
-Measured on a 12-core M2 Pro with 32 GB, macOS 27.2.1, with the test programs this was built from. The VMs had 10 GB,
-6 CPUs and two booted iPhone simulators each, and the save was 3.1 GB. The work was 16 UI tests of an open source app,
-chosen because each had passed in such a VM before. With two VMs, each ran eight of them. One run each:
+These figures come from the prototype that preceded `mac/`, and have not been measured again with this fcvm. They were
+taken on a 12-core M2 Pro with 32 GB and macOS 27.2.1, from the start of copying the disk. The VMs had 10 GB, 6 CPUs and
+two booted iPhone simulators each, and the save was 3.1 GB. The work was 16 UI tests of an open source app, chosen
+because each had passed in such a VM before. With two VMs, each ran eight of them. One run each:
 
 | | guest answers ssh | all 16 tests done | passed |
 |---|---|---|---|
@@ -17,50 +19,68 @@ The simulators in the last row were still busy after they booted, which slowed t
 
 ## Use
 
+You need macOS 15 or later and Xcode. No Apple account is needed.
+
 ```sh
-mac/build.sh                     # needs Xcode; signs ad hoc, no Apple account
-fcvm vm run --name base --disk BUNDLE --ssh-user USER --ssh-key FILE
-fcvm exec --pid PID -- COMMAND   # prepare it
-fcvm snapshot create --pid PID --tag ready --stop
-fcvm snapshot run --snapshot ready -- COMMAND
+FCVM=$(mac/build.sh | tail -1)
+$FCVM vm run --name base --disk BUNDLE --ssh-user USER --ssh-key FILE    # stays in the foreground
 ```
 
-`BUNDLE` is a directory with `disk.img`, `nvram.bin` and a `config.json` that holds `ecid` and `hardwareModel` as the
-framework writes them, in base64. A Tart VM's directory has this form. The guest needs Remote Login on, and the key in
-its `authorized_keys`. `snapshot run -- COMMAND` ends the copy when the command does and returns its exit status.
+It prints `fcvm: base is ready at ADDRESS (process PID)`. From a second terminal:
 
-The data directory is `~/Library/Application Support/fcvm`, or `FCVM_DATA_DIR`. It must be on the same APFS volume as
-the bundle.
+```sh
+$FCVM exec --pid PID -- COMMAND                      # prepare the VM
+$FCVM snapshot create --pid PID --tag ready --stop   # save it; the VM ends
+$FCVM snapshot run --snapshot ready -- COMMAND       # one copy, for one command
+```
+
+**A VM's disk goes when the VM does.** A VM works on a copy of the disk, and the bundle is never written. The copy is
+deleted when the command finishes, on Ctrl-C or another signal, and when the guest shuts down. `snapshot create` is the
+only way to keep a VM's disk, so copy results out before a `snapshot run` command returns.
+
+- `BUNDLE` is a directory with `disk.img`, `nvram.bin` and a `config.json` that holds `ecid` and `hardwareModel` as the
+  framework writes them, in base64. A Tart VM's directory has this form. Stop that VM first; its CPU, memory and network
+  settings are not used.
+- The guest needs Remote Login on, and the public half of `--ssh-key` in USER's `authorized_keys`. The key must work
+  without a passphrase. A snapshot records the key's path, so leave the file there.
+- `--cpu` (6) and `--mem` (10240 MiB) are set at `vm run` and stored with the snapshot.
+- Each word of COMMAND reaches the guest as one argument. For a pipe, use `sh -c '...'`. Input, output and the exit
+  status are the command's. ssh's own failure is 255.
+- `ls` prints the running VMs as JSON. `snapshot ls` and `snapshot rm TAG` list and remove snapshots.
+- The data directory is `~/Library/Application Support/fcvm`, or `FCVM_DATA_DIR`. It must be on the bundle's APFS volume.
 
 It is a Swift package of its own, outside the Cargo workspace. The Linux code is namespaces, KVM, btrfs and userfaultfd,
-none of which macOS has, so the two share the commands and no code.
+none of which macOS has. The two share the names of the main commands, and no code.
 
 ## Rules
 
-1. **One process owns one VM**, from its first file to its last, and does everything to it. Other commands ask it
-   through a Unix socket in the user's private temporary directory. A client that goes away changes nothing.
-2. **Two VMs.** macOS allows two macOS VMs at a time. fcvm takes slot 1 or 2 with `flock`. VMs of other programs count
-   against Apple's limit and hold no slot, so the framework's own error is reported then.
-3. **One network card per slot.** Every VM has two cards with fixed addresses. A VM made from a bundle has both plugged
-   in, and takes both slots for it. A copy has only its slot's card plugged in. Two copies of a save therefore never
-   share an address, and nothing in the guest changes. What does not work: another MAC address in the configuration
-   (the restore fails), and changing it in the guest (macOS ignores it).
+1. **One process owns one VM**, from its first file to its last. Other commands ask it through a Unix socket in the
+   user's private temporary directory. A save goes on when the client that asked for it goes away.
+2. **Two VMs.** macOS allows two macOS VMs at a time. fcvm takes slot 1 or 2 with `flock`, whatever the data directory.
+   VMs of other programs count against Apple's limit and hold no slot, so the framework's own error is reported then.
+3. **One network card per slot.** Every VM has two cards with fixed MAC addresses, and macOS gives each an IP address. A
+   VM made from a bundle has both plugged in, takes both slots for it, and can be saved once both have an address. A
+   copy has only its slot's card plugged in. Two copies of a save therefore never share an address, and nothing in the
+   guest changes. What does not work: another MAC address in the configuration (the restore fails), and changing it in
+   the guest (macOS ignores it).
 4. **The framework's helper process outlives its VM's owner for a moment.** It still counts against the limit and still
-   writes to the disk. An owner waits until nobody has the disk open. After an owner is killed, the next VM takes the
-   slot, waits for the same thing, and removes the directory.
+   writes to the disk. An owner waits until nobody has the disk open. A slot names its VM's disk, so after an owner is
+   killed the next VM in the slot waits for the same thing. It also removes the directory.
 5. **A snapshot is the memory, the disk, the firmware's storage and the configuration, taken together.** The disk is
    complete only after the helper has ended, so saving ends the VM: `--stop` is required. The files are gathered in a
-   directory named after the VM and published with one rename. An existing tag is refused.
-6. **A save is restored where it was made.** fcvm records the macOS build and the Mac's model and refuses a restore
-   anywhere else, before it takes a slot.
-7. **Commands go by ssh.** The guest answered about 0.25 s after it resumed. The host channel (vsock) refused
-   connections for about 4.5 s. A copy must show the host key its snapshot recorded. A command in flight ends with its
-   VM, because the address may go to another VM next.
+   directory named after the VM and published with one rename. An existing tag is refused. If the last steps fail, the
+   VM's files are kept and the error says where.
+6. **A save needs the same macOS build and Mac model.** fcvm records both and refuses a restore when either differs,
+   before it takes a slot. So a macOS update means making every snapshot again. Apple may also refuse a save on another
+   Mac of the same model.
+7. **Commands go by ssh.** In five restores the guest answered 0.2 to 0.3 s after it resumed. The host channel (vsock)
+   refused connections for 4.4 to 4.9 s in three. A copy must show the host key its snapshot recorded. A command in
+   flight ends with its VM, because the address may go to another VM next.
 
 Copies of one save have one machine identifier. Apple advises against running such VMs together. Two did run together
 here, without a fault seen in a few minutes of tests.
 
 ## Not done
 
-Saving a VM that keeps running, more than one copy per slot kept waiting, Linux guests, and installing macOS from Apple's
+Saving a VM that keeps running, saving a copy (so a snapshot cannot be built on another), Linux guests, and installing macOS from Apple's
 restore image.

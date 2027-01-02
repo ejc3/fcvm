@@ -7,7 +7,8 @@ struct StoreTests {
   let store: Store
 
   init() throws {
-    store = try Store(root: FileManager.default.temporaryDirectory.appending(path: "fcvm-test-\(UUID().uuidString)"))
+    let root = FileManager.default.temporaryDirectory.appending(path: "fcvm-test-\(UUID().uuidString)")
+    store = try Store(root: root, slots: root.appending(path: "slots"))
   }
 
   /// A VM's directory as `Owner` leaves it while it runs.
@@ -31,35 +32,56 @@ struct StoreTests {
     reader.release()
   }
 
-  @Test func reclaimRemovesAKilledVMAndItsHalfMadeSnapshotAndKeepsALiveOne() async throws {
+  @Test func reclaimRemovesAKilledVMAndItsHalfMadeSnapshotAndKeepsALiveOne() throws {
     let live = try vm("live", name: "a")
     try vm("dead", name: "b").release()
-    for name in [".live", ".dead", "kept"] {
+    for name in [".save-live", ".save-dead", ".rm-x", "kept"] {
       try FileManager.default.createDirectory(at: store.snapshot(name), withIntermediateDirectories: false)
     }
     #expect(try store.running().map(\.name) == ["a"])
-    try await store.reclaim()
+    try store.reclaim()
     #expect(exists(store.vms.appending(path: "live")) && !exists(store.vms.appending(path: "dead")))
-    #expect(exists(store.snapshot(".live")) && !exists(store.snapshot(".dead")) && exists(store.snapshot("kept")))
+    #expect(exists(store.snapshot(".save-live")) && !exists(store.snapshot(".save-dead")) && !exists(store.snapshot(".rm-x")) && exists(store.snapshot("kept")))
     live.release()
   }
 
-  @Test func reclaimWaitsForTheProcessThatStillHasTheDiskOpen() async throws {
+  @Test func aSlotAndADirectoryWaitForTheProcessThatStillHasTheDiskOpen() async throws {
     try vm("dead", name: "b").release()
     let disk = store.vms.appending(path: "dead/disk.img")
     try Data("disk".utf8).write(to: disk)
+    try store.use(1, for: disk)
     let helper = Process()
     helper.executableURL = URL(filePath: "/bin/cat")
     helper.standardInput = Pipe()
     helper.standardError = try FileHandle(forUpdating: disk)
     try helper.run()
-    #expect(users(of: disk) == [helper.processIdentifier])
-    await #expect(throws: Failure.self) { try await store.reclaim(patience: .milliseconds(200)) }
+    #expect(try users(of: disk) == [helper.processIdentifier])
+    await #expect(throws: Failure.self) { try await store.slot(1, patience: .milliseconds(200)) }
+    try store.reclaim()
     #expect(exists(disk))
     helper.terminate()
     helper.waitUntilExit()
-    try await store.reclaim()
+    #expect(try await store.slot(1) != nil)
+    try store.reclaim()
     #expect(!exists(disk))
+  }
+
+  @Test func twoDataDirectoriesShareTheSlots() async throws {
+    let other = try Store(root: store.root.appending(path: "other"), slots: store.slots)
+    let held = try #require(try await store.slot(1))
+    #expect(try await other.slot(1) == nil)
+    held.release()
+    #expect(try await other.slot(1) != nil)
+  }
+
+  @Test func aLinkedDiskIsRefused() throws {
+    let disk = store.root.appending(path: "disk"), link = store.root.appending(path: "link"), copy = store.root.appending(path: "copy")
+    try Data("disk".utf8).write(to: disk)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk)
+    #expect(throws: Failure.self) { try clone(link, copy) }
+    #expect(!exists(copy))
+    try clone(disk, copy)
+    #expect(exists(copy))
   }
 }
 

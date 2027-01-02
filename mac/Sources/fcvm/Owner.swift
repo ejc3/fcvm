@@ -7,12 +7,12 @@ import Foundation
   private var state: State
   private let dir: URL
   private var machine: Machine?
-  /// Held until this process ends, and by then the VM's helper is gone: see `finish`.
-  private let locks: [Lock]
+  /// Held until the VM's helper is gone: see `finish`. A save lets go of the slots when its snapshot is out.
+  private let locks: [Lock], slots: [Lock]
   private let finished: AsyncStream<Ending>
   private let end: AsyncStream<Ending>.Continuation
 
-  enum Ending { case stopped(String), signalled(Int32), saved, command(Int32), failed(String) }
+  enum Ending { case shutDown, signalled(Int32), command(Int32), failed(String), saved, notSaved }
 
   /// What a VM starts from.
   enum Origin {
@@ -20,14 +20,13 @@ import Foundation
     case snapshot(String)
   }
 
-  private init(_ store: Store, _ spec: Spec, _ state: State, _ dir: URL, _ locks: [Lock]) {
-    (self.store, self.spec, self.state, self.dir, self.locks) = (store, spec, state, dir, locks)
+  private init(_ store: Store, _ spec: Spec, _ state: State, _ dir: URL, _ locks: [Lock], _ slots: [Lock]) {
+    (self.store, self.spec, self.state, self.dir, self.locks, self.slots) = (store, spec, state, dir, locks, slots)
     (finished, end) = AsyncStream.makeStream()
   }
 
   /// Runs a VM to its end and returns the process's exit status.
   static func run(_ store: Store, name: String, from origin: Origin, command: [String], patience: Duration) async throws -> Int32 {
-    var locks: [Lock] = []
     var spec: Spec, source: URL, tag: String?, reading: Lock?
     switch origin {
     case .bundle(let bundle, let made):
@@ -43,16 +42,16 @@ import Foundation
     }
 
     // A VM that will be saved has both cards plugged in, so it takes both slots.
-    var slot: Int?
+    var slot: Int?, slots: [Lock] = []
     for n in 1...2 {
-      guard let lock = try store.lock("slot-\(n)") else { continue }
-      locks.append(lock)
+      guard let lock = try await store.slot(n) else { continue }
+      slots.append(lock)
       if tag != nil { slot = n; break }
     }
-    guard locks.count == (tag == nil ? 2 : 1) else {
+    guard slots.count == (tag == nil ? 2 : 1) else {
       throw Failure(tag == nil ? "a VM to be saved needs both slots, and another VM is running" : "two VMs are running, and macOS allows no more")
     }
-    try await store.reclaim()
+    try store.reclaim()
 
     let id = UUID().uuidString.prefix(8).lowercased()
     let dir = store.vms.appending(path: id), state = State(id: id, name: name, pid: getpid(), snapshot: tag, slot: slot)
@@ -60,10 +59,10 @@ import Foundation
     guard try !store.running().contains(where: { $0.name == name }) else { throw Failure("a VM named \(name) is running") }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     guard let mine = try Lock(dir.appending(path: "lock")) else { throw Failure("another fcvm took this VM's new directory: run it again") }
-    locks.append(mine)
+    for n in slot.map({ [$0] }) ?? [1, 2] { try store.use(n, for: dir.appending(path: "disk.img")) }
     try writeJSON(state, dir.appending(path: "state.json"))
     adding.release()
-    let owner = Owner(store, spec, state, dir, locks)
+    let owner = Owner(store, spec, state, dir, [mine], slots)
     let status: Int32
     do {
       status = try await owner.live(source, reading, command, patience)
@@ -90,25 +89,40 @@ import Foundation
     if state.snapshot != nil { try clone(source.appending(path: "known_hosts"), dir.appending(path: "known_hosts")) }
     let machine = try Machine(spec, dir: dir, slot: state.slot)
     self.machine = machine
-    machine.ended = { [end] in end.yield(.stopped($0)) }
+    machine.ended = { [end] why in end.yield(why.map { .failed("the VM failed: \($0)") } ?? .shutDown) }
     if state.snapshot != nil { try await machine.restore(source.appending(path: "memory")) } else { try await machine.start() }
     reading?.release()
 
     try Control.serve(Control.path(state.id)) { [weak self] request in
       await self?.answer(request) ?? Reply(error: "the VM has ended")
+    } sent: { [end] request, reply in
+      // The process goes only after the client has its answer.
+      if request.what == .save, reply.error == nil { end.yield(.saved) }
     }
     let work = Task { await self.work(command, patience) }
     defer { work.cancel() }
+    var held: Ending?
     for await ending in finished {
+      // A save has the VM to itself. What ends the VM meanwhile waits for it.
       switch ending {
-      case .stopped(let why):
-        if state.status == .saving { continue }
-        if command.isEmpty && state.status == .ready { return 0 }
-        throw Failure(why)
-      case .signalled(let number): return 128 + number
       case .saved: return 0
+      case .notSaved where held == nil: continue
+      case .notSaved: break
+      default:
+        if state.status == .saving {
+          held = held ?? ending
+          continue
+        }
+        held = ending
+      }
+      switch held! {
+      case .shutDown:
+        guard command.isEmpty, state.status == .ready else { throw Failure("the guest shut down") }
+        return 0
+      case .signalled(let number): return 128 + number
       case .command(let status): return status
       case .failed(let why): throw Failure(why)
+      case .saved, .notSaved: return 0
       }
     }
     return 0
@@ -122,7 +136,7 @@ import Foundation
       while ssh == nil {
         if Task.isCancelled { return }
         guard ContinuousClock.now - began < patience else { throw Failure("the guest did not answer ssh within \(patience)") }
-        if let candidate = find(), try await candidate.run(["true"], quiet: true) == 0 { ssh = candidate } else { try await Task.sleep(for: .milliseconds(20)) }
+        if let candidate = find(), try await candidate.run(["true"], quiet: true, limit: 10) == 0 { ssh = candidate } else { try await Task.sleep(for: .milliseconds(20)) }
       }
       state.status = .ready
       state.address = ssh!.address
@@ -168,14 +182,16 @@ import Foundation
     let leases = (try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)) ?? ""
     for card in Spec.cards where leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
     state.status = .saving
-    let staging = store.snapshots.appending(path: ".\(state.id)")
+    let staging = store.snapshots.appending(path: Store.saving + state.id)
     do {
-      guard let ssh = find(), try await ssh.run(["sync"], quiet: true) == 0 else { throw Failure("the guest does not answer ssh") }
+      guard let ssh = find(), try await ssh.run(["sync"], quiet: true, limit: 60) == 0 else { throw Failure("the guest does not answer ssh") }
       try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try writeJSON(spec, staging.appending(path: "config.json"))
       try await machine!.save(staging.appending(path: "memory"))
     } catch {
       try? FileManager.default.removeItem(at: staging)
       state.status = .ready
+      end.yield(machine!.isRunning ? .notSaved : .failed("the VM did not run on after a save that failed: \(error)"))
       throw Failure("saving: \(error)")
     }
     do {
@@ -183,18 +199,19 @@ import Foundation
       for file in ["disk.img", "nvram.bin", "known_hosts"] {
         try FileManager.default.moveItem(at: dir.appending(path: file), to: staging.appending(path: file))
       }
-      try writeJSON(spec, staging.appending(path: "config.json"))
       guard rename(staging.path, final.path) == 0 else { throw Failure("publishing \(tag): \(errnoText())") }
     } catch {
-      try? FileManager.default.removeItem(at: staging)
-      end.yield(.failed("the VM ended and its snapshot was not made: \(error)"))
-      throw error
+      // The VM has ended and these files are all there is of it, so they stay, out of `reclaim`'s reach.
+      let kept = store.root.appending(path: "failed-\(state.id)")
+      try? FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+      try? FileManager.default.moveItem(at: staging, to: kept.appending(path: "snapshot"))
+      try? FileManager.default.moveItem(at: dir, to: kept.appending(path: "vm"))
+      let why = "the VM ended and its snapshot was not made: \(error). Its files are in \(kept.path)"
+      state.status = .ready
+      end.yield(.failed(why))
+      throw Failure(why)
     }
-    // The answer goes out before the process does.
-    Task {
-      try? await Task.sleep(for: .milliseconds(200))
-      end.yield(.saved)
-    }
+    slots.forEach { $0.release() }
   }
 
   /// Ends the VM and removes its files. A helper that will not end keeps them, for the next VM's `reclaim` to wait on.

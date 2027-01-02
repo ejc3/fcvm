@@ -34,19 +34,37 @@ final class Lock {
   deinit { release() }
 }
 
-/// A copy-on-write copy. A volume that cannot make one is an error: a full copy of a Mac's disk takes minutes.
+/// A copy-on-write copy. A volume that cannot make one is an error: a full copy of a Mac's disk takes minutes. A link is
+/// refused, because a clone of it would still name the original, and the VM would write there.
 func clone(_ from: URL, _ to: URL) throws {
+  var info = stat()
+  guard lstat(from.path, &info) == 0 else { throw Failure("\(from.path): \(errnoText())") }
+  guard info.st_mode & S_IFMT == S_IFREG else { throw Failure("\(from.path) is not an ordinary file") }
   guard clonefile(from.path, to.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
     throw Failure("cloning \(from.path) to \(to.path): \(errnoText()) (both must be on one APFS volume)")
   }
 }
 
-/// The processes that have `path` open, this one left out.
-func users(of path: URL) -> [pid_t] {
+/// The processes that have `path` open, this one left out. A file that is gone has none.
+func users(of path: URL) throws -> [pid_t] {
   var pids = [pid_t](repeating: 0, count: 256)
-  let size = Int32(pids.count * MemoryLayout<pid_t>.size)
-  let bytes = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path.path, 0, &pids, size)
-  return pids.prefix(max(0, Int(bytes)) / MemoryLayout<pid_t>.size).filter { $0 > 0 && $0 != getpid() }
+  errno = 0
+  let bytes = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path.path, 0, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+  if bytes < 0 {
+    if errno == ENOENT { return [] }
+    throw Failure("finding who has \(path.path) open: \(errnoText())")
+  }
+  return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size).filter { $0 > 0 && $0 != getpid() }
+}
+
+/// Waits until nobody has `disk` open. The framework's helper process can outlive the process that made its VM. Until it
+/// ends it writes to the disk, has the VM's network card, and counts against Apple's limit.
+func closed(_ disk: URL, patience: Duration = .seconds(30)) async throws {
+  let deadline = ContinuousClock.now + patience
+  while case let pids = try users(of: disk), !pids.isEmpty {
+    guard ContinuousClock.now < deadline else { throw Failure("process \(pids) still has \(disk.path) open") }
+    try await Task.sleep(for: .milliseconds(10))
+  }
 }
 
 /// A name that is one path component and one word in a shell.
@@ -62,23 +80,39 @@ func checked(_ name: String, _ what: String) throws -> String {
 
 struct Store {
   let root: URL
+  /// The slots' locks. They are the account's, whatever the data directory, because the two network cards are.
+  let slots: URL
   var vms: URL { root.appending(path: "vms") }
   var snapshots: URL { root.appending(path: "snapshots") }
   var locks: URL { root.appending(path: "locks") }
 
-  init(root: URL) throws {
-    self.root = root
-    for dir in [vms, snapshots, locks] {
+  init(root: URL, slots: URL) throws {
+    (self.root, self.slots) = (root, slots)
+    for dir in [vms, snapshots, locks, slots] {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
   }
 
   static func standard() throws -> Store {
+    let own = URL.applicationSupportDirectory.appending(path: "fcvm"), slots = own.appending(path: "slots")
     if let dir = ProcessInfo.processInfo.environment["FCVM_DATA_DIR"], !dir.isEmpty {
-      return try Store(root: URL(filePath: dir, directoryHint: .isDirectory))
+      return try Store(root: URL(filePath: dir, directoryHint: .isDirectory), slots: slots)
     }
-    return try Store(root: .applicationSupportDirectory.appending(path: "fcvm"))
+    return try Store(root: own, slots: slots)
   }
+
+  /// Takes slot `n`, or returns nil when a VM has it. A slot names its VM's disk, so the next VM can wait for the helper
+  /// of one that was killed.
+  func slot(_ n: Int, patience: Duration = .seconds(30)) async throws -> Lock? {
+    guard let lock = try Lock(slots.appending(path: "\(n)")) else { return nil }
+    if let last = try? String(contentsOf: slots.appending(path: "\(n).disk"), encoding: .utf8) {
+      try await closed(URL(filePath: last), patience: patience)
+    }
+    return lock
+  }
+
+  /// Called with the slot taken and before its VM is made.
+  func use(_ n: Int, for disk: URL) throws { try Data(disk.path.utf8).write(to: slots.appending(path: "\(n).disk"), options: .atomic) }
 
   func lock(_ name: String, shared: Bool = false) throws -> Lock? {
     try Lock(locks.appending(path: name), shared: shared)
@@ -98,32 +132,28 @@ struct Store {
     }.sorted { $0.name < $1.name }
   }
 
-  /// Removes what killed VMs left. A VM's directory is abandoned when nobody holds its lock. The framework's helper can
-  /// outlive the process that made the VM, and it still counts against Apple's limit and writes to the disk, so this
-  /// waits for it. Call it with the slot already taken: the slot's last VM is then gone.
-  func reclaim(patience: Duration = .seconds(30)) async throws {
-    let deadline = ContinuousClock.now + patience
+  /// Removes what killed processes left: the directories of VMs that nobody holds and nobody has open, saves that were
+  /// cut short, and snapshots that were being removed.
+  func reclaim() throws {
     for dir in try FileManager.default.contentsOfDirectory(at: vms, includingPropertiesForKeys: nil) {
       let adding = try directory()
       let abandoned = FileManager.default.fileExists(atPath: dir.path) ? try Lock(dir.appending(path: "lock")) : nil
       adding.release()
       guard let abandoned else { continue }
-      while !users(of: dir.appending(path: "disk.img")).isEmpty {
-        guard ContinuousClock.now < deadline else {
-          throw Failure("a VM whose fcvm was killed is still running: process \(users(of: dir.appending(path: "disk.img")))")
-        }
-        try await Task.sleep(for: .milliseconds(50))
-      }
-      try? FileManager.default.removeItem(at: dir)
+      if try users(of: dir.appending(path: "disk.img")).isEmpty { try? FileManager.default.removeItem(at: dir) }
       abandoned.release()
     }
-    for dir in try FileManager.default.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil)
-    where dir.lastPathComponent.hasPrefix(".") {
-      // A save's staging directory is named after its VM, which is gone when its directory is.
-      let id = String(dir.lastPathComponent.dropFirst())
-      if !FileManager.default.fileExists(atPath: vms.appending(path: id).path) { try? FileManager.default.removeItem(at: dir) }
+    for dir in try FileManager.default.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil) {
+      let name = dir.lastPathComponent
+      let id = name.hasPrefix(Store.saving) ? String(name.dropFirst(Store.saving.count)) : nil
+      // A save works in a directory named after its VM, and the VM's directory is there until the save is done.
+      if name.hasPrefix(Store.removing) || id.map({ !FileManager.default.fileExists(atPath: vms.appending(path: $0).path) }) == true {
+        try? FileManager.default.removeItem(at: dir)
+      }
     }
   }
+
+  static let saving = ".save-", removing = ".rm-"
 }
 
 func writeJSON(_ value: some Encodable, _ to: URL) throws {

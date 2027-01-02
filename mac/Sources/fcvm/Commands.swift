@@ -70,7 +70,7 @@ func run(_ words: [String]) async throws -> Int32 {
     let spec = Spec(
       ecid: made.ecid, hardwareModel: made.hardwareModel, cpus: try a.number("cpu", 6, 2...64),
       memoryMiB: UInt64(try a.number("mem", 10240, 4096...1_048_576)), sshUser: try checked(try a.need("ssh-user"), "user"), sshKey: key)
-    guard users(of: bundle.appending(path: "disk.img")).isEmpty else { throw Failure("the image in \(bundle.path) is in use by another program") }
+    guard try users(of: bundle.appending(path: "disk.img")).isEmpty else { throw Failure("the image in \(bundle.path) is in use by another program") }
     return try await Owner.run(
       store, name: try checked(try a.need("name"), "name"), from: .bundle(bundle, spec), command: a.command, patience: .seconds(300))
   case ("snapshot", "create"):
@@ -94,9 +94,11 @@ func run(_ words: [String]) async throws -> Int32 {
     defer { lock.release() }
     guard FileManager.default.fileExists(atPath: store.snapshot(tag).path) else { throw Failure("there is no snapshot \(tag)") }
     // Renamed first, so that a remove cut short never leaves half a snapshot under its name.
-    let gone = store.snapshots.appending(path: ".rm-\(UUID().uuidString)")
+    let gone = store.snapshots.appending(path: Store.removing + UUID().uuidString)
     guard rename(store.snapshot(tag).path, gone.path) == 0 else { throw Failure("removing \(tag): \(errnoText())") }
-    try FileManager.default.removeItem(at: gone)
+    // A VM starting now may be removing it too.
+    try? FileManager.default.removeItem(at: gone)
+    guard !FileManager.default.fileExists(atPath: gone.path) else { throw Failure("\(tag) is removed, but its files could not be deleted: \(gone.path)") }
     return 0
   case ("snapshot", "ls"):
     for dir in try FileManager.default.contentsOfDirectory(atPath: store.snapshots.path).sorted() where !dir.hasPrefix(".") { print(dir) }

@@ -69,8 +69,11 @@ enum Control {
     }
   }
 
-  /// Answers until the process ends. Each connection has a thread, so a slow client holds up nobody.
-  static func serve(_ path: String, _ answer: @escaping @Sendable (Request) async -> Reply) throws {
+  /// Answers until the process ends. Each connection has a thread, so a slow client holds up nobody. `sent` runs once an
+  /// answer has been written, or could not be.
+  static func serve(
+    _ path: String, _ answer: @escaping @Sendable (Request) async -> Reply, sent: @escaping @Sendable (Request, Reply) -> Void
+  ) throws {
     let fd = try newSocket()
     unlink(path)
     let bound = try withAddress(path) { bind(fd, $0, $1) }
@@ -88,7 +91,9 @@ enum Control {
             guard let request = try? JSONDecoder().decode(Request.self, from: line) else { return }
             let done = DispatchSemaphore(value: 0)
             Task {
-              writeLine(client, await answer(request))
+              let reply = await answer(request)
+              writeLine(client, reply)
+              sent(request, reply)
               done.signal()
             }
             done.wait()

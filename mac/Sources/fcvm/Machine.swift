@@ -5,8 +5,9 @@ import Virtualization
 @MainActor final class Machine: NSObject, VZVirtualMachineDelegate {
   private var vm: VZVirtualMachine?
   private let disk: URL
-  /// Called once when the guest shuts down or the framework gives up on the VM.
-  var ended: ((String) -> Void)?
+  /// Called once, with nil when the guest shut down and with the reason when the framework gave up on the VM.
+  var ended: ((String?) -> Void)?
+  var isRunning: Bool { vm?.state == .running }
 
   /// `slot` 1 or 2 plugs in that card alone; nil plugs in both, for a VM that will be saved.
   init(_ spec: Spec, dir: URL, slot: Int?) throws {
@@ -61,11 +62,11 @@ import Virtualization
     try await live().resume()
   }
 
-  /// Pauses the VM and writes its memory and devices. A VM that could not be saved runs on.
+  /// Pauses the VM and writes its memory and devices. After a failure the VM runs on if it can: see `isRunning`.
   func save(_ memory: URL) async throws {
     try await live().pause()
     do { try await live().saveMachineStateTo(url: memory) } catch {
-      try await live().resume()
+      try? await live().resume()
       throw error
     }
   }
@@ -76,17 +77,13 @@ import Virtualization
     ended = nil
     if let vm, vm.canStop { try? await vm.stop() }
     vm = nil
-    let deadline = ContinuousClock.now + patience
-    while !users(of: disk).isEmpty {
-      guard ContinuousClock.now < deadline else { throw Failure("the VM's process \(users(of: disk)) has not ended") }
-      try await Task.sleep(for: .milliseconds(10))
-    }
+    try await closed(disk, patience: patience)
   }
 
-  nonisolated func guestDidStop(_ vm: VZVirtualMachine) { report("the guest shut down") }
-  nonisolated func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: any Error) { report("the VM failed: \(error)") }
+  nonisolated func guestDidStop(_ vm: VZVirtualMachine) { report(nil) }
+  nonisolated func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: any Error) { report("\(error)") }
 
-  nonisolated private func report(_ why: String) {
+  nonisolated private func report(_ why: String?) {
     Task { @MainActor in
       let told = ended
       ended = nil
