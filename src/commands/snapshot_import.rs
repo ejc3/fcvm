@@ -603,8 +603,7 @@ where
 /// Rename the staged directory `staging` to `dir`, both directly under `root`, and sync
 /// `root`. The rename replaces nothing: the tag did not exist when its lock was taken, and
 /// whatever has the name since was made without the lock and is not this import's to
-/// remove. `atomic_replace_dir`, which a create publishes with, would move it aside and
-/// delete it.
+/// remove. `atomic_replace_dir`, which a create publishes with, would replace it.
 pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
     put_in_place(root, staging, dir, tag)?
         .sync_all()

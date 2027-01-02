@@ -15,7 +15,6 @@
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -97,7 +96,7 @@ impl CachedDisk {
             return Err(error).context("locking the snapshot");
         }
         self.ensure_unchanged()?;
-        exchange(base, disk)?;
+        crate::utils::rename_exchange(base, disk)?;
         Ok(None)
     }
 
@@ -122,29 +121,6 @@ fn flock(file: &File, how: libc::c_int) -> std::io::Result<()> {
             return Err(error);
         }
     }
-}
-
-/// Swap what two paths name, in one step.
-fn exchange(one: &Path, other: &Path) -> Result<()> {
-    let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
-    let (a, b) = (c(one)?, c(other)?);
-    // SAFETY: two NUL-terminated paths that outlive the call.
-    let done = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if done == 0 {
-        return Ok(());
-    }
-    // EXDEV: btrfs renames no file from one subvolume to another.
-    Err(std::io::Error::last_os_error())
-        .with_context(|| format!("exchanging {} and {}", one.display(), other.display()))
 }
 
 #[cfg(test)]

@@ -540,14 +540,16 @@ pub(crate) fn remove_if_exists(path: &Path) -> std::io::Result<()> {
 
 use crate::utils::process_start_time;
 
-/// What a state file says its process has published: the two flags that only ever go from
-/// false to true, and the process they were written for.
+/// What a state file says that no later write of the same process may take back: the two flags
+/// that only ever go from false to true, `vsock_epoch`, which only grows, and the process they
+/// were written for.
 ///
 /// `snapshot create` admits a restored VM on `restore_acknowledged` (or, for a state from
 /// before that field, `lifecycle_ready`) without holding a lock against the VM's owner. It
 /// can do that only because a state that reads true never reads false again, so
 /// [`StateManager::save_state`] carries both flags over from the file it replaces when
-/// that file is the same process's.
+/// that file is the same process's. An exec that waits for output learns only from the epoch
+/// that a snapshot has cut its connection.
 #[derive(serde::Deserialize)]
 struct Published {
     #[serde(default)]
@@ -558,6 +560,8 @@ struct Published {
     lifecycle_ready: bool,
     #[serde(default)]
     restore_acknowledged: bool,
+    #[serde(default)]
+    vsock_epoch: u64,
 }
 
 impl Published {
@@ -573,6 +577,7 @@ impl Published {
             pid_start_time: state.pid_start_time,
             lifecycle_ready: state.lifecycle_ready,
             restore_acknowledged: state.restore_acknowledged,
+            vsock_epoch: state.vsock_epoch,
         }
     }
 
@@ -586,6 +591,7 @@ impl Published {
         if same_process {
             state.lifecycle_ready |= self.lifecycle_ready;
             state.restore_acknowledged |= self.restore_acknowledged;
+            state.vsock_epoch = state.vsock_epoch.max(self.vsock_epoch);
         }
     }
 }

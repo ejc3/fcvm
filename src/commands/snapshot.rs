@@ -2415,6 +2415,7 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         armed: true,
     };
     args.expect_vm_id = Some(vm_state.vm_id.clone());
+    let moves = args.moves;
     let created = cmd_snapshot_create(args).await;
     let created = match &consumed_parent {
         Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
@@ -2427,6 +2428,17 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         }
         _ => created,
     };
+    let unmoved = moves && crate::proxy::is_unsettled(&vm_state.vm_id);
+    if runs_on(&created, unmoved, consumed_parent.is_some()) {
+        match let_it_run_on(&state_manager, &vm_state).await {
+            Ok(()) => {
+                let mut guard = guard;
+                guard.armed = false;
+                return created.context("the VM did not move, and runs on here");
+            }
+            Err(error) => warn!(pid, error = %format!("{error:#}"), "the VM cannot run on"),
+        }
+    }
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
@@ -2464,6 +2476,35 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         println!("VM stopped in {stop_ms:.0} ms (fcvm process {pid} exited).");
     }
     created
+}
+
+/// Whether a VM of `--stop` runs on after `created`: when its `--move` failed and nothing has
+/// moved. Not with `--consume-parent`, whose save gives the memory file back that the VM maps. Its
+/// parent's directory cannot say afterwards how far that got, because the parent's lock is free by
+/// then and another command may have removed or replaced it.
+fn runs_on(created: &Result<()>, unmoved: bool, consumes_parent: bool) -> bool {
+    let gave_up = matches!(created, Err(error) if !error.is::<super::interrupt::StillRuns>());
+    gave_up && unmoved && !consumes_parent
+}
+
+/// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
+/// network again. Its connections are as they were, and their other ends have only waited.
+async fn let_it_run_on(state_manager: &StateManager, vm_state: &VmState) -> Result<()> {
+    let _vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
+        &vm_state.vm_runtime_dir(),
+        state_manager,
+        &vm_state.vm_id,
+        super::common::RESTORE_PUBLICATION_LIMIT,
+    )
+    .await?;
+    let vsock_socket_path = super::common::recorded_vsock_socket_path(vm_state)?;
+    crate::firecracker::FirecrackerClient::new(vm_state.vm_runtime_dir().join("firecracker.sock"))?
+        .patch_vm_state(crate::firecracker::api::VmState {
+            state: "Resumed".to_string(),
+        })
+        .await
+        .context("resuming the VM")?;
+    super::common::resume_paused_source(vsock_socket_path, &vm_state.vm_id).await
 }
 
 /// Create snapshot from running VM
@@ -4120,12 +4161,11 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     // Cleanup ordering: stop clones FIRST, then the UFFD server.
     //
-    // The per-VM page-fault handlers own the clones' userfaultfds. Cancelling the server
-    // before the clones have exited closes those uffds while the clones are still running,
-    // and the kernel then resolves their outstanding/future faults with zero pages instead
-    // of snapshot contents — silent guest memory corruption that can be flushed to host
-    // volumes. So: signal the clones, wait for them to exit (SIGKILL stragglers after a
-    // bounded timeout), and only then cancel the server and remove the socket/state.
+    // A clone whose server is gone freezes at its next fault, and its fcvm, which watches the
+    // server, then kills it (`serve_watch`). That also ends a clone that this listing misses.
+    // Stopping them first lets them end in order: signal the clones, wait for them to exit
+    // (SIGKILL stragglers after a bounded timeout), and only then cancel the server and remove
+    // the socket/state.
     info!("cleaning up clones connected to serve PID {}", my_pid);
     let my_clones: Vec<crate::state::VmState> = match state_manager.list_vms().await {
         Ok(all_vms) => all_vms
@@ -8994,6 +9034,28 @@ fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// RED BEFORE THE FIX: a VM whose create had used up its parent's memory ran on when the
+    /// parent's directory was gone by the time it was looked at.
+    #[test]
+    fn a_vm_runs_on_only_after_a_move_that_left_everything_as_it_was() {
+        let failed = || Err(anyhow::anyhow!("no space"));
+        assert!(runs_on(&failed(), true, false));
+        assert!(!runs_on(&failed(), true, true), "--consume-parent");
+        assert!(
+            !runs_on(&failed(), false, false),
+            "--stop, or the VM has moved"
+        );
+        assert!(!runs_on(&Ok(()), true, false));
+        let given_back = crate::commands::interrupt::StillRuns {
+            signal: "SIGINT",
+            vm_id: "vm-a".into(),
+        };
+        assert!(
+            !runs_on(&Err(given_back.into()), true, false),
+            "it runs already"
+        );
+    }
+
     #[test]
     fn a_serve_socket_the_server_already_removed_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -10046,10 +10108,8 @@ mod tests {
             let parent = read_parent_write_set(&tag, "potato-0");
             let creating = crate::commands::common::snapshot_sibling(&tag, "creating");
             write_set_generation(&creating, "potato-0", 2);
-            let old = crate::commands::common::snapshot_sibling(&tag, "old");
-            std::fs::rename(&tag, &old).unwrap();
-            std::fs::rename(&creating, &tag).unwrap();
-            std::fs::remove_dir_all(&old).unwrap();
+            crate::utils::rename_exchange(&creating, &tag).unwrap();
+            std::fs::remove_dir_all(&creating).unwrap();
             let inherited =
                 give_parent_write_set(parent.as_ref(), &tag, &tag.join("memory.bin"), "potato-0");
 

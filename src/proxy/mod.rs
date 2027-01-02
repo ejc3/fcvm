@@ -118,6 +118,11 @@ pub fn last_word(file: &Path, word: Word) -> std::io::Result<Word> {
         .ok_or_else(|| std::io::Error::other(format!("{} says {said:?}", file.display())))
 }
 
+/// Whether nothing is settled for the VM yet: it has not ended, and no `--move` has ended it.
+pub fn is_unsettled(vm_id: &str) -> bool {
+    matches!(std::fs::read_link(word_file(vm_id)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The file with [`last_word`] on a VM.
 pub fn word_file(vm_id: &str) -> std::path::PathBuf {
     crate::paths::vm_runtime_dir(vm_id).join("proxy-word")
@@ -307,9 +312,17 @@ mod tests {
     fn a_vm_is_dead_before_its_snapshot_is_there_and_claimed_before_it_runs() {
         let common = include_str!("../commands/common.rs");
         let create = body(common, "pub async fn create_snapshot_core(");
+        in_order(&create, &["publish_snapshot_dir(", "departure,)"]);
+        // The staged snapshot is all there is of the VM once it has ended, so nothing that can
+        // fail comes between that and the rename (`verify/TagVerify`).
         in_order(
-            &create,
-            &["departure.leave().await{", "publish_snapshot_dir("],
+            &body(common, "async fn publish_snapshot_dir("),
+            &[
+                "hand_memory_file_to_publication(",
+                "hand_over_staged(",
+                "departure.leave().await?",
+                "atomic_replace_dir(",
+            ],
         );
         let leave = body(include_str!("mod.rs"), "impl Departure {");
         in_order(
