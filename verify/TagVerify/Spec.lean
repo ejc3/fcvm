@@ -77,8 +77,8 @@ def next (r : Rules) (s : State) : Label → Option State
   | .endVM =>
     if s.here = .ready ∨ (s.here = .whole ∧ r.readies = false) then some { s with here := .ended, owed := true } else none
   | .publish =>
-    if (s.here = .ready ∨ s.here = .ended) ∧ s.staging = .whole then
-      if r.swaps then some { s with here := .published, tag := .whole, staging := s.tag, had := true, owed := false }
+    if s.here = .ready ∨ s.here = .ended then
+      if r.swaps then some { s with here := .published, tag := s.staging, staging := s.tag, had := true, owed := false }
       else some { s with here := .between, tag := .none, old := s.tag }
     else none
   | .settle =>
