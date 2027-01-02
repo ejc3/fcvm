@@ -8708,7 +8708,7 @@ async fn resume_args(
 /// killed container: on Firecracker a clone of it waits for a boot plan behind its closed
 /// gate until the host ends it. The host cannot tell when the agent died, so every such
 /// create fails, after the gate is open again, and its caller discards the image.
-async fn resume_paused_source(vsock_socket: &Path, vm_id: &str) -> Result<()> {
+pub(crate) async fn resume_paused_source(vsock_socket: &Path, vm_id: &str) -> Result<()> {
     if reopen_source_network(vsock_socket, vm_id, true).await? {
         bail!(
             "snapshot create of VM {vm_id} failed and its image is discarded: the VM's guest \

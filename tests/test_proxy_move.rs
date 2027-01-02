@@ -261,6 +261,23 @@ async fn move_twice(name: &str, tag: &str, image: &str) -> Result<()> {
         "a neighbour reached the VM's own address"
     );
 
+    // A move whose save fails: the VM runs on here, with its connections.
+    let (here, lost) = (pid.to_string(), format!("{tag}-lost"));
+    let create = [
+        "snapshot", "create", "--pid", &here, "--tag", &lost, "--move",
+    ];
+    let failing = [("FCVM_FAILPOINT", "snapshot.disk_copy:fail:no")];
+    let (mut create, _) = common::spawn_fcvm_with_env(&create, &failing).await?;
+    ensure!(!create.wait().await?.success(), "the save did not fail");
+    for (connection, what) in [
+        (&mut outgoing, "the guest's connection"),
+        (&mut incoming, "the published port"),
+    ] {
+        connection
+            .goes_on(&format!("{what} after a move that failed"))
+            .await?;
+    }
+
     let mut moved = Vec::new();
     for hop in 1..=2 {
         let tag = format!("{tag}-{hop}");

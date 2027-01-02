@@ -2413,6 +2413,7 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         armed: true,
     };
     args.expect_vm_id = Some(vm_state.vm_id.clone());
+    let moves = args.moves;
     let created = cmd_snapshot_create(args).await;
     let created = match &consumed_parent {
         Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
@@ -2425,6 +2426,20 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         }
         _ => created,
     };
+    let parent_is_whole = consumed_parent
+        .as_ref()
+        .is_none_or(|(name, dir)| crate::storage::consume::ensure_not_consumed(name, dir).is_ok());
+    let unmoved = moves && crate::proxy::is_unsettled(&vm_state.vm_id);
+    if created.is_err() && unmoved && parent_is_whole {
+        match let_it_run_on(&state_manager, &vm_state).await {
+            Ok(()) => {
+                let mut guard = guard;
+                guard.armed = false;
+                return created.context("the VM did not move, and runs on here");
+            }
+            Err(error) => warn!(pid, error = %format!("{error:#}"), "the VM cannot run on"),
+        }
+    }
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
@@ -2460,6 +2475,26 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         println!("VM stopped in {stop_ms:.0} ms (fcvm process {pid} exited).");
     }
     created
+}
+
+/// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
+/// network again. Its connections are as they were, and their other ends have only waited.
+async fn let_it_run_on(state_manager: &StateManager, vm: &VmState) -> Result<()> {
+    let _vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
+        &vm.vm_runtime_dir(),
+        state_manager,
+        &vm.vm_id,
+        super::common::RESTORE_PUBLICATION_LIMIT,
+    )
+    .await?;
+    let vsock_socket_path = super::common::recorded_vsock_socket_path(vm)?;
+    crate::firecracker::FirecrackerClient::new(vm.vm_runtime_dir().join("firecracker.sock"))?
+        .patch_vm_state(crate::firecracker::api::VmState {
+            state: "Resumed".to_string(),
+        })
+        .await
+        .context("resuming the VM")?;
+    super::common::resume_paused_source(vsock_socket_path, &vm.vm_id).await
 }
 
 /// Create snapshot from running VM

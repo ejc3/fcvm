@@ -227,8 +227,9 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
   is also so if the host dies during `--move`, after it has stopped the VM and before it has
   published the snapshot, and if it dies during the restore, after it has claimed the VM: nobody can
   tell then whether the guest ran.
-- **A failed `--move` can end the VM.** Like `--stop`, it stops the VM also when the snapshot fails
-  after it has begun, and the connections are lost.
+- **A `--move` whose snapshot fails leaves the VM running** where it is, with its connections. The VM
+  is stopped only when the snapshot is complete. If it cannot be resumed it is stopped, as with
+  `--stop`, and so it is when `--consume-parent` has used up its parent's memory file.
 - **A `--move` snapshot needs the proxy.** Restoring it without `--proxy` is refused. `--move` works
   with Firecracker, not with Cloud Hypervisor.
 - **The published ports stay** those the VM was started with. `--publish` is refused when you
