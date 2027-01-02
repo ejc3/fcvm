@@ -26,7 +26,7 @@ import Foundation
   }
 
   /// Runs a VM to its end and returns the process's exit status.
-  static func run(_ store: Store, name: String, from origin: Origin, command: [String], patience: Duration) async throws -> Int32 {
+  static func run(_ store: Store, name: String, from origin: Origin, attach: URL? = nil, command: [String], patience: Duration) async throws -> Int32 {
     var spec: Spec, source: URL, tag: String?, reading: Lock?
     switch origin {
     case .bundle(let bundle, let made):
@@ -59,7 +59,7 @@ import Foundation
     let owner = Owner(store, spec, state, dir, [mine], slots)
     let status: Int32
     do {
-      status = try await owner.live(source, reading, command, patience)
+      status = try await owner.live(source, reading, attach, command, patience)
     } catch {
       try await owner.finish()
       throw error
@@ -68,18 +68,21 @@ import Foundation
     return status
   }
 
-  private func live(_ source: URL, _ reading: Lock?, _ command: [String], _ patience: Duration) async throws -> Int32 {
+  private func live(_ source: URL, _ reading: Lock?, _ attach: URL?, _ command: [String], _ patience: Duration) async throws -> Int32 {
     let signals = onSignals { [end] in end.yield(.signalled($0)) }
     defer { signals.forEach { $0.cancel() } }
 
     try clone(source.appending(path: "disk.img"), dir.appending(path: "disk.img"))
     try clone(source.appending(path: "nvram.bin"), dir.appending(path: "nvram.bin"))
     if state.snapshot != nil { try clone(source.appending(path: "known_hosts"), dir.appending(path: "known_hosts")) }
+    let extra = dir.appending(path: "attached.img")
+    if let attach { try clone(attach, extra) }
     let machine = try Machine(spec, dir: dir, slot: state.slot)
     self.machine = machine
     machine.ended = { [end] why in end.yield(why.map { .failed("the VM failed: \($0)") } ?? .shutDown) }
     if state.snapshot != nil { try await machine.restore(source.appending(path: "memory")) } else { try await machine.start() }
     reading?.release()
+    if attach != nil { try await machine.attach(extra) }
 
     try Control.serve(Control.path(state.id)) { [weak self] request in
       await self?.answer(request) ?? Reply(error: "the VM has ended")
@@ -162,14 +165,17 @@ import Foundation
   /// Makes snapshot `tag` of this VM and ends the VM. This process does all of it, so a client that goes away changes
   /// nothing. The snapshot appears with one rename. Until the VM is paused and written, a failure leaves it running.
   private func save(_ tag: String) async throws {
-    guard state.slot == nil else { throw Failure("a copy of a snapshot has one network card plugged in: save a VM made by `fcvm vm run`") }
+    guard !FileManager.default.fileExists(atPath: dir.appending(path: "attached.img").path) else {
+      throw Failure("a VM with a disk from --attach cannot be saved: copy what it needs from there to its own disk in a VM without one")
+    }
     guard let saving = state.status.after(.save) else { throw Failure("\(state.name) is \(state.status.rawValue)") }
     guard let writing = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { writing.release() }
     let final = store.snapshot(tag)
     guard !FileManager.default.fileExists(atPath: final.path) else { throw Failure("snapshot \(tag) exists: remove it first") }
     let leases = (try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)) ?? ""
-    for card in Spec.cards where leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
+    // A copy has one card plugged in. Its snapshot's VM had both, and the guest asks again for each that is plugged in.
+    for card in Spec.cards where state.slot == nil && leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
     state.status = saving
     let why: String
     let outcome = await Save(store: store, dir: dir, final: final).run(machine!, spec, sync: { [self] in

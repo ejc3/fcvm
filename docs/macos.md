@@ -45,6 +45,12 @@ only way to keep a VM's disk, so copy results out before a `snapshot run` comman
 - The guest needs Remote Login on, and the public half of `--ssh-key` in USER's `authorized_keys`. The key must work
   without a passphrase. A snapshot records the key's path, so leave the file there.
 - `--cpu` (6) and `--mem` (10240 MiB) are set at `vm run` and stored with the snapshot.
+- A copy can be saved too, with `snapshot run --snapshot TAG --name NAME` and then `snapshot create`. So the next snapshot
+  starts from the last one: install the new build of an app in a copy and save that, and nothing is booted again.
+- `snapshot run --attach IMAGE` plugs in a disk image as a USB disk. The VM gets its own copy-on-write copy, and the image
+  is never written. An image with a volume `work` is at `/Volumes/work` when the VM is ready. Make one with
+  `hdiutil create -size 20g -fs APFS -volname work work.dmg`. Each copy of a snapshot can have another image, such as
+  the app that it is to test.
 - Each word of COMMAND reaches the guest as one argument. For a pipe, use `sh -c '...'`. Input, output and the exit
   status are the command's. ssh's own failure is 255.
 - `ls` prints the running VMs as JSON. `snapshots ls` and `snapshots delete TAG` list and remove snapshots.
@@ -90,5 +96,5 @@ holds the Swift to it.
 
 ## Not done
 
-Saving a VM that keeps running, saving a copy (so a snapshot cannot be built on another), Linux guests, and installing macOS from Apple's
+Saving a VM that keeps running, saving a VM with an attached disk, Linux guests, and installing macOS from Apple's
 restore image.

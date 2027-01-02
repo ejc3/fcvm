@@ -4,7 +4,7 @@ import Foundation
 let usage = """
   fcvm vm run --name NAME --disk BUNDLE --ssh-user USER --ssh-key FILE [--cpu N] [--mem MIB] [-- COMMAND...]
   fcvm snapshot create --pid PID --tag TAG --stop
-  fcvm snapshot run --snapshot TAG [--name NAME] [-- COMMAND...]
+  fcvm snapshot run --snapshot TAG [--name NAME] [--attach IMAGE] [-- COMMAND...]
   fcvm snapshots delete TAG
   fcvm snapshots ls
   fcvm exec --pid PID -- COMMAND...
@@ -83,10 +83,10 @@ func run(_ words: [String]) async throws -> Int32 {
     print(tag)
     return 0
   case ("snapshot", "run"):
-    let a = try Arguments(rest, flags: ["snapshot", "name"])
+    let a = try Arguments(rest, flags: ["snapshot", "name", "attach"])
     let tag = try checked(try a.need("snapshot"), "snapshot")
     return try await Owner.run(
-      store, name: try checked(a.values["name"] ?? "\(tag.prefix(50))-\(getpid())", "name"), from: .snapshot(tag), command: a.command, patience: .seconds(60))
+      store, name: try checked(a.values["name"] ?? "\(tag.prefix(50))-\(getpid())", "name"), from: .snapshot(tag), attach: a.values["attach"].map { URL(filePath: $0) }, command: a.command, patience: .seconds(60))
   case ("snapshots", "delete"):
     let a = try Arguments(rest, flags: [], plain: 1)
     let tag = try checked(a.plain[0], "snapshot")

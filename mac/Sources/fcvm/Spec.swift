@@ -8,7 +8,7 @@ struct Bundle: Codable {
 
 struct Spec: Codable, Equatable {
   /// Raised when `Machine` changes a device, which makes older saves unusable.
-  static let currentFormat = 1
+  static let currentFormat = 2
 
   var format = Spec.currentFormat
   var ecid, hardwareModel: String

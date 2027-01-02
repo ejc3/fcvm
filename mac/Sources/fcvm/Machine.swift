@@ -38,6 +38,8 @@ import Virtualization
       card.attachment = slot == nil || slot == i + 1 ? VZNATNetworkDeviceAttachment() : nil
       return card
     }
+    // For a disk that is plugged in after the start: see `attach`.
+    v.usbControllers = [VZXHCIControllerConfiguration()]
     disk = dir.appending(path: "disk.img")
     v.storageDevices = [
       VZVirtioBlockDeviceConfiguration(
@@ -60,6 +62,12 @@ import Virtualization
   func restore(_ memory: URL) async throws {
     try await live().restoreMachineStateFrom(url: memory)
     try await live().resume()
+  }
+
+  /// Plugs in the disk image `image`, as a USB disk that the guest mounts by itself.
+  func attach(_ image: URL) async throws {
+    let config = VZUSBMassStorageDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(url: image, readOnly: false))
+    try await live().usbControllers[0].attach(device: VZUSBMassStorageDevice(configuration: config))
   }
 
   /// Pauses the VM and writes its memory and devices. After a failure the VM runs on if it can: see `isRunning`.
