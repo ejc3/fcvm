@@ -4198,6 +4198,8 @@ pub struct RestoreParams<'a> {
     /// Host PCI devices (canonical SSSS:BB:DD.F) the snapshot load attaches to the
     /// paused VM before it resumes. Empty for a VM without passthrough devices.
     pub gpus: &'a [String],
+    /// Leave the guest's wall clock as the snapshot has it, mirrored into MMDS.
+    pub hold_wall_clock: bool,
     /// The restoring host's identity, mirrored into MMDS with the restore epoch.
     pub identity: &'a RestoreIdentity,
     /// The guest's resolvers when they were not known yet as `identity` was made.
@@ -4338,6 +4340,9 @@ pub struct RestoreDocument<'a> {
     /// Always sent: the snapshot's guest runs in whatever mode its source had, and a clone
     /// that asked for none gets the kernel's own back.
     pub transparent_hugepage: &'a str,
+    /// The guest leaves its wall clock as the snapshot has it and runs no chronyd
+    /// (`--hold-wall-clock`).
+    pub hold_wall_clock: bool,
     pub identity: &'a RestoreIdentity,
 }
 
@@ -4367,6 +4372,9 @@ impl RestoreDocument<'_> {
             if self.gpus_reset_confirmed {
                 document["gpus-reset-confirmed"] = serde_json::json!(true);
             }
+        }
+        if self.hold_wall_clock {
+            document["hold-wall-clock"] = serde_json::json!(true);
         }
         self.identity.write_into(&mut document);
         document
@@ -5478,6 +5486,7 @@ pub async fn restore_from_snapshot(
         firecracker_choice,
         balloon_target_mib,
         gpus,
+        hold_wall_clock,
         identity,
         late_dns,
         raw_ns_helper,
@@ -6017,6 +6026,10 @@ pub async fn restore_from_snapshot(
         mmds_latest["transparent-hugepage"] = serde_json::Value::String(
             crate::commands::snapshot::restore_thp_mode(&vm_state.config.guest_thp),
         );
+        // The same hold of the wall clock the restore-only vsock document carries.
+        if hold_wall_clock {
+            mmds_latest["hold-wall-clock"] = serde_json::json!(true);
+        }
         // The same restoring-host identity the restore-only vsock document carries.
         identity.write_into(&mut mmds_latest);
         if let Some(dns) = late_dns {
@@ -6365,8 +6378,9 @@ pub async fn restore_from_snapshot_ch(
         firecracker_choice: _, // CH restores run find_cloud_hypervisor's binary
         balloon_target_mib,
         gpus,
-        identity: _, // delivered by the caller's boot-plan vsock listener
-        late_dns: _, // the same
+        hold_wall_clock: _, // delivered by the caller's boot-plan vsock listener
+        identity: _,        // delivered by the caller's boot-plan vsock listener
+        late_dns: _,        // the same
         raw_ns_helper,
         record_disk_reads,
     } = params;
@@ -6995,6 +7009,7 @@ pub fn build_snapshot_config(
             restore_hook: vm_state.config.restore_hook.clone(),
             guest_thp: vm_state.config.guest_thp.clone(),
             guest_thp_restore: vm_state.config.guest_thp_restore,
+            clock_hold_restore: vm_state.config.clock_hold_restore,
             dns_override: vm_state.config.dns_override.clone(),
             hugepages: vm_state.config.hugepages,
             host_thp: vm_state.config.host_thp,
@@ -11981,6 +11996,7 @@ mod tests {
             gpus_host_scrubbed: true,
             gpus_reset_confirmed: true,
             transparent_hugepage: "madvise",
+            hold_wall_clock: true,
             identity: &identity,
         };
         let fixture: serde_json::Value = serde_json::from_str(include_str!(

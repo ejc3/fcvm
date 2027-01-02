@@ -3765,6 +3765,12 @@ fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
              restores a memory snapshot"
         );
     }
+    if args.hold_wall_clock {
+        bail!(
+            "--hold-wall-clock needs a snapshot with memory: a clone of a disk-only snapshot \
+             boots, and a boot sets the clock to the host's"
+        );
+    }
     Ok(())
 }
 
@@ -4757,6 +4763,11 @@ async fn cmd_snapshot_run_inner(
             snapshot_config.metadata.guest_thp_restore,
             &snapshot_name,
         )?;
+        holdable_clock(
+            args.hold_wall_clock,
+            snapshot_config.metadata.clock_hold_restore,
+            &snapshot_name,
+        )?;
     }
     crate::commands::proxy::apply_to_restore(&mut args, &mut snapshot_config.metadata)
         .with_context(|| format!("restoring snapshot '{snapshot_name}'"))?;
@@ -5622,6 +5633,7 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.guest_thp.as_deref(),
     );
     vm_state.config.guest_thp_restore = snapshot_config.metadata.guest_thp_restore;
+    vm_state.config.clock_hold_restore = snapshot_config.metadata.clock_hold_restore;
     vm_state.config.hugepages = args.hugepages.unwrap_or(snapshot_config.metadata.hugepages);
     // The source's --dns goes with the guest, so a snapshot of this clone keeps it.
     // When the snapshot cannot say, neither does the clone, and its network reports
@@ -6254,6 +6266,7 @@ async fn cmd_snapshot_run_inner(
         gpus_host_scrubbed,
         gpus_reset_confirmed: gpu_open.as_ref().is_some_and(|open| open.reset_confirmed),
         transparent_hugepage: &restore_thp_mode(&vm_state.config.guest_thp),
+        hold_wall_clock: args.hold_wall_clock,
         identity: &restore_identity,
     }
     .to_json();
@@ -6298,6 +6311,7 @@ async fn cmd_snapshot_run_inner(
         firecracker_choice,
         balloon_target_mib: args.balloon,
         gpus: &gpus,
+        hold_wall_clock: args.hold_wall_clock,
         identity: &restore_identity,
         late_dns,
         raw_ns_helper: None,
@@ -8329,6 +8343,7 @@ fn ensure_raw_restore_supported(
         (!args.gpu.is_empty(), "--gpu"),
         (args.on_restore.is_some(), "--on-restore"),
         (args.guest_thp.is_some(), "--guest-thp"),
+        (args.hold_wall_clock, "--hold-wall-clock"),
         (args.vsock_dir.is_some(), "--vsock-dir"),
         (args.ipv6_address.is_some(), "--ipv6-address"),
         (args.prepare.is_some(), "a prepare"),
@@ -8538,6 +8553,7 @@ async fn cmd_snapshot_run_raw(
             firecracker_choice: FirecrackerChoice::NotRecorded,
             balloon_target_mib: args.balloon,
             gpus: &[],
+            hold_wall_clock: false,
             identity: &super::common::RestoreIdentity::default(),
             late_dns: None,
             raw_ns_helper: Some(&mut ns_helper),
@@ -8786,6 +8802,16 @@ pub(crate) fn restorable_thp_mode(
              {mode}; recreate the snapshot with this fcvm to set the mode at restore"
         );
     }
+    Ok(())
+}
+
+/// Refuse `--hold-wall-clock` for a snapshot whose fc-agent would ignore it and step the clock.
+fn holdable_clock(hold: bool, held_by_guest: bool, snapshot: &str) -> Result<()> {
+    anyhow::ensure!(
+        !hold || held_by_guest,
+        "snapshot {snapshot} was made with an fc-agent that does not know --hold-wall-clock, so \
+         its clone's clock would be set to the host's; recreate the snapshot with this fcvm"
+    );
     Ok(())
 }
 
@@ -9748,6 +9774,43 @@ mod tests {
         restorable_thp_mode(&never, round.metadata.guest_thp_restore, "new").unwrap();
     }
 
+    /// A snapshot whose fc-agent predates `--hold-wall-clock` has no marker, and a restore
+    /// that asks for it is refused. A cold boot's marker reaches its snapshot.
+    #[test]
+    fn a_clock_hold_is_refused_for_a_snapshot_whose_agent_steps_it() {
+        let old: crate::storage::SnapshotMetadata =
+            serde_json::from_value(serde_json::to_value(metadata_fixture()).unwrap()).unwrap();
+        assert!(
+            !old.clock_hold_restore,
+            "an older config.json has no marker"
+        );
+        let error = holdable_clock(true, old.clock_hold_restore, "old").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not know --hold-wall-clock"),
+            "{error:#}"
+        );
+        holdable_clock(false, old.clock_hold_restore, "old").unwrap();
+
+        let mut vm_state =
+            crate::state::VmState::new("vm-clock".to_string(), "alpine".to_string(), 1, 512);
+        vm_state.config.booted_this_fcvms_agent();
+        vm_state.config.source_vsock_socket_path =
+            Some(std::path::PathBuf::from("/run/test-vsock/vsock.sock"));
+        let config = super::super::common::build_snapshot_config(
+            &vm_state,
+            "clock",
+            crate::storage::SnapshotType::User,
+            std::path::Path::new("/snapshots/clock"),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let round: crate::storage::SnapshotConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        holdable_clock(true, round.metadata.clock_hold_restore, "new").unwrap();
+    }
+
     /// A clone that reboots in place cold-boots this fcvm's fc-agent in the clone's own
     /// mode (its run's override, not the snapshot's recorded one), and a snapshot of it
     /// then records an fc-agent that applies the mode. Pinned at the source: the reboot
@@ -9772,6 +9835,7 @@ mod tests {
         // What a clone of an older snapshot without maps can hold.
         let mut state = crate::state::VmState::new("vm-1".into(), "alpine".into(), 1, 512);
         state.config.guest_thp_restore = false;
+        state.config.clock_hold_restore = false;
         state
             .config
             .guest_protocols
@@ -9779,7 +9843,7 @@ mod tests {
             .unwrap()
             .insert("volumes".to_string(), 1);
         state.config.booted_this_fcvms_agent();
-        assert!(state.config.guest_thp_restore);
+        assert!(state.config.guest_thp_restore && state.config.clock_hold_restore);
         assert_eq!(
             state.config.guest_protocols,
             Some(crate::guest_protocols::ours())
@@ -10694,6 +10758,7 @@ mod tests {
             restore_hook: None,
             guest_thp: None,
             guest_thp_restore: false,
+            clock_hold_restore: false,
             dns_override: Some(None),
             hugepages: false,
             host_thp: false,
@@ -11978,6 +12043,18 @@ mod tests {
         assert!(ensure_disk_only_run_supports(&args).is_ok());
     }
 
+    /// A disk-only clone boots, and the boot sets the clock.
+    #[test]
+    fn a_disk_only_run_refuses_to_hold_the_wall_clock() {
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.hold_wall_clock = true;
+        let message = format!("{:#}", ensure_disk_only_run_supports(&args).unwrap_err());
+        assert!(
+            message.contains("--hold-wall-clock needs a snapshot with memory"),
+            "{message}"
+        );
+    }
+
     /// A disk-only snapshot has no memory image to restore: it cold-boots on its
     /// kernel profile's Firecracker, so an explicit binary would be silently dropped.
     #[test]
@@ -12061,6 +12138,7 @@ mod tests {
             hugepages: None,
             non_blocking_output: false,
             on_restore: None,
+            hold_wall_clock: false,
             inherit_recorded_hook: true,
             write_set_probe: false,
             record_write_set: false,
@@ -12759,12 +12837,13 @@ mod tests {
         ensure_raw_restore_supported(&snapshot_runtime_args_without_overrides(), &meta)
             .expect("a plain raw restore");
         type Refusal = (&'static str, fn(&mut SnapshotRunArgs));
-        let refusals: [Refusal; 6] = [
+        let refusals: [Refusal; 7] = [
             ("--pid", |a| a.pid = Some(1)),
             ("--exec", |a| a.exec = Some("true".to_string())),
             ("--map", |a| a.map = vec!["/a:/b".to_string()]),
             ("--gpu", |a| a.gpu = vec!["0000:01:00.0".to_string()]),
             ("--on-restore", |a| a.on_restore = Some("true".to_string())),
+            ("--hold-wall-clock", |a| a.hold_wall_clock = true),
             ("--vsock-dir", |a| a.vsock_dir = Some("/tmp/v".to_string())),
         ];
         for (flag, set) in refusals {
@@ -12938,6 +13017,7 @@ mod tests {
             hugepages: None,
             non_blocking_output: false,
             on_restore: None,
+            hold_wall_clock: false,
             inherit_recorded_hook: true,
             write_set_probe: false,
             record_write_set: false,

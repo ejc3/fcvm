@@ -291,6 +291,28 @@ pub(crate) fn advance_system_clock(host_time: &str, since_read: std::time::Durat
     step_system_clock(host_time, since_read, ClockStep::ForwardOnly);
 }
 
+/// Exists while the guest's wall clock is held (`snapshot run --hold-wall-clock`). It is a
+/// file because the process that resumes a snapshot's source is not the one that restored it.
+const WALL_CLOCK_HELD: &str = "/run/fcvm-wall-clock-held";
+
+/// Record whether this restore holds the wall clock, in place of what the one before it said.
+pub(crate) async fn record_wall_clock_hold(hold: bool) -> Result<()> {
+    let result = if hold {
+        tokio::fs::write(WALL_CLOCK_HELD, "").await
+    } else {
+        match tokio::fs::remove_file(WALL_CLOCK_HELD).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    };
+    result.with_context(|| format!("recording hold={hold} at {WALL_CLOCK_HELD}"))
+}
+
+/// Whether the last restore holds the wall clock.
+pub(crate) fn wall_clock_is_held() -> bool {
+    std::path::Path::new(WALL_CLOCK_HELD).exists()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClockStep {
     Always,

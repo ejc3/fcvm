@@ -505,6 +505,123 @@ async fn test_clone_keeps_chronyd_and_none_of_its_correction() -> Result<()> {
     Ok(())
 }
 
+/// A clone run with `--hold-wall-clock` is behind the host by the age of its snapshot, and
+/// stays so: nothing steps or slews its clock at the restore, in the time a chronyd takes to
+/// step it, or when a snapshot of the clone is taken. A clone of that snapshot without the
+/// option has the host's time and a chronyd.
+///
+/// RED BEFORE THE FIX: with an fc-agent that ignores what the restore sends, the clone's clock
+/// is the host's.
+#[tokio::test]
+async fn test_clone_holds_its_wall_clock() -> Result<()> {
+    const AGE: Duration = Duration::from_secs(5);
+    let (golden_name, held_name, snapshot_name, _) = common::unique_names("heldclock");
+    let (again_name, _, second_snapshot, _) = common::unique_names("heldclock-2");
+    let chronyds = |pid: u32| async move {
+        common::exec_in_vm(pid, &["/usr/bin/grep -lx chronyd /proc/[0-9]*/comm; true"]).await
+    };
+    let (_golden_child, golden_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &golden_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &golden_name,
+    )
+    .await?;
+    let created: Result<()> = async {
+        common::poll_health_by_pid(golden_pid, 180).await?;
+        common::create_snapshot_by_pid(golden_pid, &snapshot_name).await
+    }
+    .await;
+    common::kill_process(golden_pid).await;
+    // The age of the snapshot is what the test measures.
+    tokio::time::sleep(AGE).await;
+
+    let held: Result<()> = async {
+        created?;
+        let (_child, pid) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot_name,
+                "--name",
+                &held_name,
+                "--hold-wall-clock",
+            ],
+            &held_name,
+        )
+        .await?;
+        let measured = async {
+            common::poll_health_by_pid(pid, 120).await?;
+            let (first, _) = clock_offset(pid).await?;
+            // A chronyd that measures steps an offset like this one within about 12 s.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let (later, _) = clock_offset(pid).await?;
+            common::create_snapshot_by_pid(pid, &second_snapshot).await?;
+            let (after_snapshot, _) = clock_offset(pid).await?;
+            println!("  behind the host by {first:+.3}, {later:+.3}, {after_snapshot:+.3} s");
+            anyhow::ensure!(
+                -first >= AGE.as_secs_f64(),
+                "the clone's clock is {first:+.3} s off the host's, and its snapshot is over \
+                 {AGE:?} old"
+            );
+            anyhow::ensure!(
+                (later - first).abs() <= CLOCK_TOLERANCE.as_secs_f64()
+                    && after_snapshot <= later + CLOCK_TOLERANCE.as_secs_f64(),
+                "the held clock moved: {first:+.3} s at first, {later:+.3} s after 20 s, \
+                 {after_snapshot:+.3} s after a snapshot"
+            );
+            let chronyds = chronyds(pid).await?;
+            anyhow::ensure!(chronyds.trim().is_empty(), "chronyd runs: {chronyds}");
+            Ok(())
+        }
+        .await;
+        common::kill_process(pid).await;
+        measured
+    }
+    .await;
+
+    let again: Result<()> = async {
+        held?;
+        let (_child, pid) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &second_snapshot,
+                "--name",
+                &again_name,
+            ],
+            &again_name,
+        )
+        .await?;
+        let measured = async {
+            common::poll_health_by_pid(pid, 120).await?;
+            let worst = worst_clock_offset(pid).await?;
+            anyhow::ensure!(
+                worst <= CLOCK_TOLERANCE.as_secs_f64(),
+                "a clone that holds nothing is {worst:.3} s off the host's clock"
+            );
+            let chronyds = chronyds(pid).await?;
+            anyhow::ensure!(!chronyds.trim().is_empty(), "no chronyd runs");
+            Ok(())
+        }
+        .await;
+        common::kill_process(pid).await;
+        measured
+    }
+    .await;
+    let _ = common::delete_snapshot(&second_snapshot).await;
+    let _ = common::delete_snapshot(&snapshot_name).await;
+    again
+}
+
 /// Wait for a line of the VM's log at `path` that holds one of `needles`, and return it.
 async fn log_line_with(path: &std::path::Path, needles: &[&str]) -> Result<String> {
     // fc-agent gives up on a new daemon's sources after 30 s (CHRONYD_READY_TIMEOUT).

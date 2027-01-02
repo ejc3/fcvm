@@ -3681,6 +3681,9 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 ///    makes after the pause is against the stepped clock and it keeps no correction
 ///    for the lag.
 ///
+/// A clone whose wall clock is held (`snapshot run --hold-wall-clock`) is not stepped and
+/// has no chronyd: its snapshot must not move the clock that its restore left alone.
+///
 /// The step is a restored clone's (`bootplan::set_system_clock`), forward only
 /// (`bootplan::advance_system_clock`), because the source's clock may not have stopped.
 /// A clone also has chronyd drop its measurements, because the daemon it inherits may
@@ -3693,6 +3696,7 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 /// has passed, and then says which VM is left gated.
 pub async fn resume_source_network(host_time: Option<&str>, token: Option<&str>) -> SourceResume {
     let marks = BoundaryMarks::system();
+    let host_time = host_time.filter(|_| !crate::bootplan::wall_clock_is_held());
     resume_source_network_in(&marks, Path::new(BOUNDARY_LOCK_PATH), token, || async {
         let gate = IptablesGate::new(SystemCommandRunner);
         let store = FileManifestStore::default();
@@ -3858,7 +3862,9 @@ async fn resume_source_network_with<G: FirewallGate, S: ManifestStore>(
     }
     // A poll the gate rejected would leave chronyd waiting its whole interval.
     // Awaited: a task spawned here dies with this one-shot's runtime when it returns.
-    chrony_burst().await;
+    if !crate::bootplan::wall_clock_is_held() {
+        chrony_burst().await;
+    }
     // The snapshot reset the vsock transport under the running agent's output writer,
     // which reconnects only when asked; nothing else asks a resumed source.
     if let Err(error) = crate::output::request_reconnect() {
