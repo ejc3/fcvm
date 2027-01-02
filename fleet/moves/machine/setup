@@ -63,7 +63,7 @@ network() { # ROLE
 Description=The moves demo's tunnels and routes
 After=network-online.target
 Wants=network-online.target
-Before=bird.service
+Before=moves-bird.service
 
 [Service]
 Type=oneshot
