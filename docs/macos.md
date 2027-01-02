@@ -7,12 +7,12 @@ each copy starts in that state.
 These figures come from the prototype that preceded `mac/`, and have not been measured again with this fcvm. They were
 taken on a 12-core M2 Pro with 32 GB and macOS 27.2.1, from the start of copying the disk. The VMs had 10 GB, 6 CPUs and
 two booted iPhone simulators each, and the save was 3.1 GB. The work was 16 UI tests of an open source app, chosen
-because each had passed in such a VM before. With two VMs, each ran eight of them. One run each:
+because each had passed in such a VM before. With two VMs, each ran eight of them, and the two copies were of two saves, each from a VM of its own. One run each:
 
 | | guest answers ssh | all 16 tests done | passed |
 |---|---|---|---|
 | one copy | 5.7 s | 296 s | 16 |
-| two copies at once | 10.1 s | 261 s | 16 |
+| two copies at once, of two saves | 10.1 s | 261 s | 16 |
 | two VMs started from nothing | 10.5 s, simulators booted at 75 s | 579 s | 13 |
 
 The simulators in the last row were still busy after they booted, which slowed the tests. Three of them failed.
@@ -61,7 +61,7 @@ none of which macOS has. The two share the names of the main commands, and no co
    VMs of other programs count against Apple's limit and hold no slot, so the framework's own error is reported then.
 3. **One network card per slot.** Every VM has two cards with fixed MAC addresses, and macOS gives each an IP address.
    A VM made from a bundle has both plugged in, takes both slots for it, and can be saved once both have an address. A
-   copy has only its slot's card plugged in. Two copies of a save therefore never share an address, and nothing in the
+   copy has only its slot's card plugged in. Two copies therefore never share an address, and nothing in the
    guest changes. The two cards are the account's: do not run copies from two accounts of one Mac at once. What does
    not work: another MAC address in the configuration (the restore fails), and changing it in the guest (macOS ignores
    it).
@@ -80,8 +80,13 @@ none of which macOS has. The two share the names of the main commands, and no co
    refused connections for 4.4 to 4.9 s in three. A copy must show the host key its snapshot recorded. A command in
    flight ends with its VM, because the address may go to another VM next.
 
-Copies of one save have one machine identifier. Apple advises against running such VMs together. Two did run together
-here, without a fault seen in a few minutes of tests.
+**One copy of a snapshot runs at a time.** macOS gives a VM an identity key when it is started from a bundle, the save holds
+it, and one VM at a time can use it: the restore of a second copy failed each time (3 of 3, "invalid argument"). fcvm
+refuses the second copy and says so. To run two at once, prepare two snapshots, each from its own `vm run`. They can be of
+one bundle.
+
+[`verify/SlotVerify`](../verify/SlotVerify/README.md) has a proof of the rules about slots, records and files, and a test
+holds the Swift to it.
 
 ## Not done
 
