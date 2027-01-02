@@ -1,5 +1,5 @@
 name = "WakeVerify"
-defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks", "PoolVerify", "MoveVerify", "DirectorVerify", "TagVerify"]
+defaultTargets = ["WakeVerify", "breaks", "hostops", "GateVerify", "gate-breaks", "gate-seq", "ResumeVerify", "resume-breaks", "PoolVerify", "MoveVerify", "DirectorVerify", "SlotVerify", "TagVerify"]
 
 # A warning fails the build: `sorry` is a warning, and so is a `#guard_msgs` that Lean could
 # only partly check.
@@ -63,6 +63,11 @@ globs = ["MoveVerify.*"]
 [[lean_lib]]
 name = "DirectorVerify"
 globs = ["DirectorVerify.*"]
+
+# The two VM slots of fcvm for macOS (namespace `Slot`).
+[[lean_lib]]
+name = "SlotVerify"
+globs = ["SlotVerify.*"]
 
 # What a snapshot's tag names while snapshots are made under it (namespace `Tag`).
 [[lean_lib]]

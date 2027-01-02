@@ -274,6 +274,14 @@ class PrScope(Harness):
         self.assertEqual(self.changed('README.md', 'src/main.rs'),
                          dict(run='true', code='true', bench='false', fleet='true', web='false', docs='true'))
 
+    def test_fcvm_for_macos_runs_no_linux_job(self):
+        none = dict(run='true', code='false', bench='false', fleet='false', web='false', docs='false')
+        self.assertEqual(self.changed('mac/Sources/fcvm/Owner.swift', 'mac/build.sh', 'sdk/xctest/run.py'), none)
+        self.assertEqual(self.changed('mac/Package.swift', 'docs/macos.md'), dict(none, docs='true'))
+        # One Linux file beside them still runs the matrix, and sdk/playwright is not this kit.
+        for name in ('src/main.rs', 'sdk/playwright/js/index.js'):
+            self.assertEqual(self.changed('mac/build.sh', name)['code'], 'true', name)
+
     def test_what_the_document_tests_read_runs_them(self):
         # tests/test_documented_make_targets.rs, through cargo and make (the job's traced step).
         for name in ('DESIGN.md', 'docs/fleet/minecraft.md', '.claude/CLAUDE.md', 'Makefile', 'fuse-pipe/Cargo.toml',
