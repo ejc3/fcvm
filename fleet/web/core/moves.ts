@@ -457,6 +457,8 @@ export class MovesModel {
                     : mine === "upgrade"
                       ? "upgrading"
                       : "starting",
+        // One that was killed has withdrawn its route, and one without a tunnel has the worst MED there is.
+        bgp: p === undefined ? "BGP" : p.state === "carries" ? "BGP, lower MED" : p.state === "ready" ? "BGP, higher MED" : "BGP, not used",
         build: p && p.build !== null ? `build ${p.build}` : "",
         on: p?.state === "carries",
         off: p?.state === "starting" || p?.state === "gone",
@@ -567,6 +569,8 @@ export class MovesModel {
 export interface ProxyView {
   label: string;
   state: string;
+  /** Its BGP route to the VM, as the router that chooses between the two sees it. */
+  bgp: string;
   build: string;
   on: boolean;
   off: boolean;

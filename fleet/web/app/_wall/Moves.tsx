@@ -6,10 +6,12 @@
 
 import { Fragment, useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { MovesUrls, MovesView, Play, ProxyView, StepKind } from "../../core/moves.ts";
+import type { MovesTerm } from "../../core/moves-terms.ts";
 import { seconds } from "../../core/moves.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { MovesClient } from "./moves-client.ts";
 import { useMedia } from "./hooks.ts";
+import { Term } from "./MovesTerms.tsx";
 import "./moves.css";
 
 const BUTTONS: Readonly<Record<StepKind, string>> = { move: "Migrate now", upgrade: "Upgrade a proxy", kill: "Kill a proxy" };
@@ -29,6 +31,7 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
   // The drawing's text has the size that moves.css gives it only at its full width.
   const wide = useMedia("(min-width: 1180px)");
   const [held, hold] = useState<Held | null>(null);
+  const term = (id: MovesTerm, word: string) => <Term id={id}>{word}</Term>;
   const hidden = useSyncExternalStore(subscribeHidden, () => document.visibilityState === "hidden", () => false);
   return (
     <main className="moves-page" data-testid="moves" data-hidden={hidden ? "true" : undefined}>
@@ -101,8 +104,9 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
           </div>
         </div>
         <p className="moves-ha" data-testid="moves-ha">
-          <b>HA</b>: both proxies announce the VM&rsquo;s /32 to the router over BGP, and the lower MED carries the traffic. BFD probes each proxy every 100 ms, and after three misses the router drops its route. The VM&rsquo;s host keeps an mTLS tunnel to each
-          proxy and switches after 1 s of silence. The proxies hold no connection state. Who owns the VM is one S3 object, written only by compare-and-swap (<code>If-Match</code>).
+          {term("ha", "HA")}: either proxy can carry the VM&rsquo;s traffic. Both announce its {term("slash32", "/32")} to the router over {term("bgp", "BGP")}, and the lower {term("med", "MED")} wins. A proxy that stops withdraws its route. If its machine
+          dies, {term("bfd", "BFD")} notices in about 300 ms, and the router takes the other route. The VM&rsquo;s host keeps an {term("mtls", "mTLS")} {term("tunnel", "tunnel")} to each proxy and switches after 1 s of silence. The proxies hold no{" "}
+          {term("state", "connection state")}. Who owns the VM is one S3 object, written only by {term("cas", "compare-and-swap")} ({term("ifmatch", "If-Match")}).
         </p>
       </div>
     </main>
@@ -180,44 +184,45 @@ interface Shape {
   inset: number;
 }
 
-/** A host's parts, from its top: the VM, the changes and the base. */
-const PARTS = { vm: [40, 46], changes: [94, 32], base: [134, 32] } as const;
+/** A host's parts: the VM and the changes side by side, over the base. From its top, and high. */
+const PARTS = { vm: [42, 34], changes: [42, 34], base: [84, 28] } as const;
+const GAP = 8;
 
 const WIDE: Shape = {
   w: 640,
-  h: 474,
+  h: 444,
   you: [2, 2, 256, 56],
   server: [382, 2, 256, 56],
-  router: [165, 82, 310, 38],
+  router: [125, 82, 390, 38],
   proxy: [
-    [20, 160, 250, 82],
-    [370, 160, 250, 82],
+    [20, 184, 250, 82],
+    [370, 184, 250, 82],
   ],
-  ha: [2, 144, 636, 112],
-  s3: [290, 180, 60, 42],
-  toS3: ["M270,201 H290", "M370,201 H350"],
+  ha: [2, 168, 636, 112],
+  s3: [290, 204, 60, 42],
+  toS3: ["M270,225 H290", "M370,225 H350"],
   host: [
-    [2, 294, 296, 178],
-    [342, 294, 296, 178],
+    [2, 318, 296, 124],
+    [342, 318, 296, 124],
   ],
   inset: 16,
 };
 const NARROW: Shape = {
   w: 400,
-  h: 546,
+  h: 520,
   you: [2, 2, 184, 58],
   server: [214, 2, 184, 58],
   router: [50, 86, 300, 40],
   proxy: [
-    [10, 172, 176, 82],
-    [214, 172, 176, 82],
+    [10, 200, 176, 82],
+    [214, 200, 176, 82],
   ],
-  ha: [1, 154, 398, 148],
-  s3: [168, 262, 64, 30],
-  toS3: ["M140,254 V277 H168", "M260,254 V277 H232"],
+  ha: [1, 182, 398, 148],
+  s3: [168, 290, 64, 30],
+  toS3: ["M140,282 V305 H168", "M260,282 V305 H232"],
   host: [
-    [2, 366, 184, 178],
-    [214, 366, 184, 178],
+    [2, 394, 184, 124],
+    [214, 394, 184, 124],
   ],
   inset: 12,
 };
@@ -252,29 +257,31 @@ function Stage({ view, held, address, wide }: { view: MovesView; held: Held | nu
   const at = play === null ? null : play.step === 3 ? play.to : play.from;
   const stopped = play !== null && (play.step === 1 || play.step === 2 || !play.done);
   const told = held ? stepsOf(held)[held.step]! : null;
-  const slab = s.host[0][2] - 2 * s.inset;
+  const whole = s.host[0][2] - 2 * s.inset;
+  const widths = { vm: (whole - GAP) / 2, changes: (whole - GAP) / 2, base: whole };
+  const overVm = (h: "a" | "b") => hostAt(h)[0] + s.inset + widths.vm / 2;
   const wires = [
     ...[s.you, s.server].map((e) => curve(mid(e), bottom(e), mid(s.router), s.router[1])),
-    ...s.proxy.map((p) => curve(mid(s.router), bottom(s.router), mid(p), p[1])),
-    // Only the host that runs the VM has a tunnel to each proxy.
-    ...(at === null || stopped ? [] : s.proxy.map((p) => curve(mid(p), bottom(p), mid(hostAt(at)), hostAt(at)[1]))),
+    ...s.proxy.map((p) => `M${mid(p)},${bottom(s.router)} V${p[1]}`),
+    // Only the host that runs the VM has tunnels, one to each proxy that runs.
+    ...(at === null || stopped ? [] : s.proxy.filter((_, i) => !view.proxies[i]?.off).map((p) => curve(mid(p), bottom(p), overVm(at), hostAt(at)[1]))),
   ];
   const part = (name: string, kind: keyof typeof PARTS) => (
     <>
-      <rect width={slab} height={PARTS[kind][1]} rx={8} />
-      <text x={slab / 2} y={PARTS[kind][1] / 2 + 6} textAnchor="middle">
+      <rect width={widths[kind]} height={PARTS[kind][1]} rx={8} />
+      <text x={widths[kind] / 2} y={PARTS[kind][1] / 2 + 6} textAnchor="middle">
         {name}
       </text>
     </>
   );
-  const place = (h: "a" | "b", kind: keyof typeof PARTS) => `translate(${hostAt(h)[0] + s.inset}px, ${hostAt(h)[1] + PARTS[kind][0]}px)`;
+  const place = (h: "a" | "b", kind: keyof typeof PARTS) => `translate(${hostAt(h)[0] + s.inset + (kind === "changes" ? widths.vm + GAP : 0)}px, ${hostAt(h)[1] + PARTS[kind][0]}px)`;
   const flow = (waiting: boolean, e: Box, side: -1 | 1) => {
     if (at === null) return null;
-    const x = mid(hostAt(at));
+    const x = overVm(at);
     return (
       <g className={waiting ? "wait" : undefined}>
         <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(e), bottom(e), mid(s.router) + side * 7, s.router[1])} />
-        <path className={side === 1 ? "flow back" : "flow"} d={curve(mid(s.router) + side * 7, bottom(s.router), mid(through) + side * 7, through[1])} />
+        <path className={side === 1 ? "flow back" : "flow"} d={`M${mid(through) + side * 7},${bottom(s.router)} V${through[1]}`} />
         {stopped ? null : <path className={side === 1 ? "flow back" : "flow"} d={`${curve(mid(through) + side * 7, bottom(through), x + side * 7, hostAt(at)[1])} V${hostAt(at)[1] + PARTS.vm[0]}`} />}
       </g>
     );
@@ -305,6 +312,14 @@ function Stage({ view, held, address, wide }: { view: MovesView; held: Held | nu
           HA
         </text>
       </g>
+      {view.proxies.map((p, i) => (
+        <g key={p.label} className={`moves-bgp${p.on ? " on" : p.off ? " off" : ""}`} data-testid={`moves-bgp-${i + 1}`}>
+          <rect x={mid(s.proxy[i]!) - 74} y={bottom(s.router) + 10} width={148} height={26} />
+          <text className="small" x={mid(s.proxy[i]!)} y={bottom(s.router) + 29} textAnchor="middle">
+            {p.bgp}
+          </text>
+        </g>
+      ))}
       <Named box={s.you} title="You" lines={["this browser"]} />
       <Named box={s.server} title="A server" lines={["on the internet"]} />
       <g className="moves-router">
@@ -318,7 +333,7 @@ function Stage({ view, held, address, wide }: { view: MovesView; held: Held | nu
       ))}
       {(["a", "b"] as const).map((h) => (
         <Fragment key={h}>
-          <text x={hostAt(h)[0] + s.inset} y={hostAt(h)[1] + 30}>
+          <text x={hostAt(h)[0] + hostAt(h)[2] - s.inset} y={hostAt(h)[1] + 29} textAnchor="end">
             {NAME[h]}
           </text>
           {view.hosts?.[h] ? (

@@ -48,10 +48,12 @@
 .moves-changes rect { fill: var(--ec2); }
 .moves-stage .moves-changes text { fill: #06121d; font-weight: 600; }
 .moves-vm rect { fill: var(--fcvm); }
-.moves-stage .moves-vm text { fill: #06121d; font-weight: 600; font-size: 21px; }
+.moves-stage .moves-vm text { fill: #06121d; font-weight: 600; }
 .moves-stage .moves-vm.stopped text { fill: var(--muted); font-weight: 500; }
 .moves-stage .ha { fill: none; stroke: #7d8896; stroke-width: 1.5; stroke-dasharray: 2 6; stroke-linecap: round; }
-.moves-stage .ha-name rect { fill: var(--ground); }
+.moves-stage .ha-name rect, .moves-stage .moves-bgp rect { fill: var(--ground); }
+.moves-stage .moves-bgp.on text { fill: var(--fcvm); }
+.moves-stage .moves-bgp.off text { fill: var(--refused); }
 .moves-stage .ha-name text { fill: var(--muted); font-weight: 600; }
 .moves-stage .proxy.on .box { stroke: var(--fcvm); }
 .moves-stage .proxy.off .box { stroke: var(--refused); stroke-dasharray: 6 6; }
@@ -92,16 +94,18 @@
 @media (hover: hover) { .moves-how li button:not(:disabled):hover { background: var(--panel); } }
 .moves-how li b { display: block; font-size: 17px; font-weight: 600; }
 .moves-how li span { display: block; margin-top: 3px; color: var(--muted); font-size: 15px; line-height: 1.45; }
-.moves-ha { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; color: var(--muted); font-size: 15px; line-height: 1.55; }
-.moves-ha b { color: var(--text); }
-.moves-ha code { font-family: var(--mono); font-size: 14px; }
+.moves-ha { position: relative; border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; color: var(--muted); font-size: 15px; line-height: 1.55; }
+.moves-term { display: inline; padding: 0; border: 0; background: none; color: var(--text); font: inherit; cursor: help; text-decoration: underline dotted; text-decoration-color: var(--muted); text-underline-offset: 4px; }
+/* It touches its word, so the mouse can go onto it. */
+.moves-tip { position: absolute; z-index: 2; width: min(340px, 100%); padding-bottom: 6px; }
+.moves-tip > span { display: block; padding: 10px 14px; border: 1px solid var(--control); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 15px; line-height: 1.45; }
 
 .moves-cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 26px 44px; margin-top: 16px; }
 @media (min-width: 1180px) {
   .moves-cols { grid-template-columns: 640px minmax(0, 1fr); }
   .moves-facts { grid-column: 1 / -1; }
   /* Its height before the page knows its width: nothing below it jumps. */
-  .moves-stage { height: 474px; }
+  .moves-stage { height: 444px; }
   .moves-body h1 { max-width: none; font-size: 36px; }
   .moves-next { min-height: 1.5em; }
   .moves-cols { row-gap: 6px; margin-top: 12px; }

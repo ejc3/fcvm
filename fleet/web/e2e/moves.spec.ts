@@ -237,6 +237,45 @@ test("the steps follow a migration, and can be played slowly or held", async ({ 
   await expect(step).toContainText("1. Host B runs the VM");
 });
 
+test("a network term shows its own meaning under the mouse, the focus or a finger, inside the page", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await open(page);
+  const tip = page.getByRole("tooltip");
+  const terms = page.getByTestId("moves-ha").getByRole("button");
+  await expect(tip).toHaveCount(0);
+  for (let i = 0; i < (await terms.count()); i++) {
+    await terms.nth(i).hover();
+    await expect(tip).toHaveCount(1);
+    await expect(tip).toBeInViewport({ ratio: 1 });
+  }
+  const bfd = terms.filter({ hasText: "BFD" });
+  await bfd.hover();
+  await expect(tip).toContainText("Bidirectional Forwarding Detection");
+  await shot(page, "term");
+  await page.setViewportSize({ width: 390, height: 900 });
+  // Onto the tip, which stays, and away from both.
+  await bfd.hover();
+  await tip.hover();
+  await expect(tip).toContainText("Bidirectional");
+  await page.mouse.move(2, 2);
+  await expect(tip).toHaveCount(0);
+  await bfd.focus();
+  await expect(tip).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(tip).toHaveCount(0);
+});
+
+test("the router's links say which BGP route it takes, also while a proxy is killed", async ({ page }) => {
+  await open(page);
+  const [one, two] = [page.getByTestId("moves-bgp-1"), page.getByTestId("moves-bgp-2")];
+  await expect(one).toHaveText("BGP, lower MED");
+  await expect(two).toHaveText("BGP, higher MED");
+  await page.getByTestId("moves-kill").click();
+  await expect(one).toHaveText("BGP, not used");
+  await expect(two).toHaveText("BGP, lower MED");
+  await shot(page, "bgp");
+});
+
 test("reduced motion stops the flow and the VM's slide", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await open(page);
