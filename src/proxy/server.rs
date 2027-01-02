@@ -525,6 +525,7 @@ impl Proxy {
             address,
             store: self.store.identity().to_string(),
             mtu: self.config.mtu,
+            resolver: Some(self.config.resolver),
         };
         let heard = AtomicBool::new(true);
         let carried = async {

@@ -245,8 +245,12 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
 - **IPv4 only.** The guest has IPv6 inside its host, and it goes nowhere else.
 - **Name lookups** go to `--resolver`. Without it they go to the first IPv4 name server of the
   proxy's machine that is not on loopback (`/run/systemd/resolve/resolv.conf`, then
-  `/etc/resolv.conf`). The guest knows it as 10.0.2.3, and only by that address: a guest that asks
-  the same server by its own address (`--dns`) gets answers that seem to come from 10.0.2.3.
+  `/etc/resolv.conf`). The guest knows it as 10.0.2.3, and can ask it by its own address too
+  (`--dns`). The proxy has every answer of that server come from 10.0.2.3, and the VM's host puts
+  the other address back for a guest that asked by it. The host learns who was asked from the
+  question, so an answer that is on its way during a move is not taken, and the guest asks again.
+  An answer too long for one packet reaches only a guest that asked 10.0.2.3. A host or a proxy
+  of an older fcvm answers only there too.
 - **Packets longer than `--mtu`** (1500 by default) are refused the way a router refuses them, and
   the guest sends shorter ones.
 
