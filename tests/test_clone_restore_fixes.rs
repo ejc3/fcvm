@@ -274,9 +274,10 @@ impl Offset {
 /// more than that ahead of `later` (a snapshot's pause may leave it further behind).
 fn stayed_held(first: Offset, later: Offset, after_snapshot: Offset) -> bool {
     let tolerance = CLOCK_TOLERANCE.as_secs_f64();
-    later.low - first.high <= tolerance
-        && first.low - later.high <= tolerance
-        && after_snapshot.low - later.high <= tolerance
+    // What `later` can have been, given `first`. The last comparison is with that.
+    let low = later.low.max(first.low - tolerance);
+    let high = later.high.min(first.high + tolerance);
+    low <= high && after_snapshot.low - high <= tolerance
 }
 
 #[test]
@@ -296,6 +297,10 @@ fn a_held_clock_is_judged_by_every_offset_a_sample_allows() {
     // Further behind after a snapshot is allowed, ahead is not.
     assert!(stayed_held(quick, quick, sample(11.0, 0.010, 0.005)));
     assert!(!stayed_held(quick, quick, sample(9.0, 0.010, 0.005)));
+    // The middle sample is wide enough for both steps on their own, but no one offset in it
+    // is within the tolerance of the first and of the last.
+    let wide = sample(10.0, 0.300, 0.290);
+    assert!(!stayed_held(quick, wide, sample(9.65, 0.010, 0.005)));
     // A clock that was set, and one that moved by less than a second.
     for behind in [0.0, 9.5, 10.5] {
         assert!(!stayed_held(quick, sample(behind, 0.010, 0.005), quick));
