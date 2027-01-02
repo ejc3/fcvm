@@ -2736,7 +2736,10 @@ pub struct SnapshotCreateArgs {
     /// is never resumed, and its fcvm process is sent SIGTERM (SIGKILL after 30 s); the
     /// command returns once that process has exited. A VM put to sleep this way does nothing
     /// after its snapshot, so nothing it does is lost when it is restored. The VM is stopped
-    /// also when the snapshot fails, since a failed snapshot can leave it paused. A clone
+    /// also when the snapshot fails, since a failed snapshot can leave it paused. Ctrl-C,
+    /// SIGTERM or SIGHUP before the snapshot is saved discards it and resumes the VM; later
+    /// ones are ignored. With `--consume-parent` and no `--memory-dir` they are ignored from
+    /// the pause on. A clone
     /// refused because its restore is not acknowledged (see `--await-restore`), or a VM that
     /// `--overlay` cannot save, was not touched and is left running. Firecracker VMs only.
     #[arg(long, conflicts_with_all = ["disk_only", "gpu_warm"])]

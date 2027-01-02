@@ -336,10 +336,17 @@ async fn a_plain_run_takes_no_startup_snapshot() -> Result<()> {
         !recorded.ends_with("-startup"),
         "a plain run took a startup snapshot: it records {recorded}"
     );
-    // What it records is its pre-start snapshot; nothing was taken beside it.
+    // What it records is its pre-start snapshot, and none was taken over it. That
+    // `snapshots_over` finds a startup snapshot is checked in
+    // `a_plain_run_does_not_restore_a_startup_snapshot_another_run_took`.
     assert!(
-        !common::snapshot_exists(&format!("{recorded}-startup")),
-        "a plain run left a startup snapshot {recorded}-startup"
+        common::snapshot_exists(&recorded),
+        "control: the run's pre-start snapshot {recorded} is not in the store"
+    );
+    let over = common::snapshots_over(&recorded)?;
+    assert!(
+        over.is_empty(),
+        "a plain run left a startup snapshot over {recorded}: {over:?}"
     );
     Ok(())
 }
@@ -356,12 +363,14 @@ async fn a_plain_run_does_not_restore_a_startup_snapshot_another_run_took() -> R
         false,
     )
     .await?;
-    let pre_start = startup_key
-        .strip_suffix("-startup")
-        .with_context(|| {
-            format!("control: the flagged run took no startup snapshot ({startup_key})")
-        })?
-        .to_string();
+    anyhow::ensure!(
+        startup_key.ends_with("-startup"),
+        "control: the flagged run took no startup snapshot ({startup_key})"
+    );
+    let pre_start = common::snapshot_parent(&startup_key)?.with_context(|| {
+        format!("control: the startup snapshot {startup_key} names no pre-start one as its parent")
+    })?;
+    assert_eq!(common::snapshots_over(&pre_start)?, [startup_key.as_str()]);
 
     let second_began = now_secs()?;
     let (restored_from, started_at) =
