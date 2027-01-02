@@ -1,0 +1,3 @@
+#!/bin/bash
+# What the director's ssh key may have a proxy's machine do, as root.
+exec /opt/moves/bin/moves-host /etc/moves/host.json
