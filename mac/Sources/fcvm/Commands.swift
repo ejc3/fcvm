@@ -92,33 +92,30 @@ func run(_ words: [String]) async throws -> Int32 {
     let tag = try checked(a.plain[0], "snapshot")
     guard let lock = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { lock.release() }
-    guard FileManager.default.fileExists(atPath: store.snapshot(tag).path) else { throw Failure("there is no snapshot \(tag)") }
-    // Renamed first, so that a remove cut short never leaves half a snapshot under its name.
-    let gone = store.snapshots.appending(path: ".rm-\(tag)")
-    try? FileManager.default.removeItem(at: gone)
-    guard rename(store.snapshot(tag).path, gone.path) == 0 else { throw Failure("removing \(tag): \(errnoText())") }
-    try FileManager.default.removeItem(at: gone)
+    try store.remove(tag: tag)
     return 0
   case ("snapshots", "ls"):
+    _ = try Arguments(rest, flags: [])
     for dir in try FileManager.default.contentsOfDirectory(atPath: store.snapshots.path).sorted() where !dir.hasPrefix(".") { print(dir) }
     return 0
   case ("exec", _):
     let a = try Arguments(Array(words.dropFirst()), flags: ["pid"])
     guard !a.command.isEmpty else { throw Failure("no command\n\(usage)") }
     let (reply, connection) = try Control.ask(try socket(store, try a.need("pid")), Request(what: .address))
-    let work = Task {
-      try await reply.ssh!.run(a.command) { ssh in
-        // The VM's end closes the connection. The address may then belong to another VM, so the command goes with it.
-        Thread.detachNewThread {
-          _ = Control.readLine(connection)
-          ssh.terminate()
-        }
-      }
-    }
-    let signals = onSignals { _ in work.cancel() }
+    // A signal ends the command in the guest too. So does the VM's end, which closes the connection: the address may then
+    // belong to another VM. Both are watched before ssh is started.
+    let stop = Stop()
+    let signals = onSignals { _ in stop.now() }
     defer { signals.forEach { $0.cancel() } }
+    Thread.detachNewThread {
+      _ = Control.readLine(connection)
+      stop.now()
+    }
+    let work = Task { try await reply.ssh!.run(a.command) }
+    stop.then { work.cancel() }
     return try await work.value
   case ("ls", _):
+    _ = try Arguments(Array(words.dropFirst()), flags: [])
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     print(String(decoding: try encoder.encode(try store.running()), as: UTF8.self))
