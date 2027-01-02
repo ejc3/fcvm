@@ -538,5 +538,9 @@ describe("the VM's public address", () => {
     const m = new MovesModel();
     m.directorText(director({ last: { kind: "kill", ok: true, proxy: 1, from: null, to: null, took_ms: 400 }, moved_ms: 940 }), 0);
     expect(m.view(10).took).toBe("0.94 s");
+    // Others kept the demo going while this page was away.
+    m.directorClosed("hidden");
+    m.directorText(director({ last: { kind: "kill", ok: true, proxy: 2, from: null, to: null, took_ms: 400 }, moved_ms: 2500 }), 90_000);
+    expect(m.view(90_010).took).toBe("2.50 s");
   });
 });

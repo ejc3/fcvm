@@ -375,8 +375,9 @@ export class MovesModel {
     const before = this.state;
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
-    if (s.last?.kind === "move") this.took = s.last.ok ? s.last.took_ms : null;
-    else this.took ??= s.moved_ms;
+    // A director of an older bundle sends no moved_ms.
+    if (s.moved_ms !== null) this.took = s.moved_ms;
+    else if (s.last?.kind === "move") this.took = s.last.ok ? s.last.took_ms : null;
     let open = this.windows.find((w) => w.to === null);
     if (open !== undefined && s.step !== null && s.step.since !== open.since) {
       // The end of that one was never heard, so it is not measured.
