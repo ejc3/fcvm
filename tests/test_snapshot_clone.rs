@@ -1999,6 +1999,9 @@ async fn test_route_replacement_on_clone_bridged() -> Result<()> {
             "run",
             "--name",
             &baseline_name,
+            // A guest address of its own: every clone of a cached snapshot has the address in it,
+            // and the newest clone takes the host's route, another test's too.
+            "--no-snapshot",
             "--network",
             "bridged",
             "--health-check",
@@ -7449,6 +7452,7 @@ async fn a_clone_refused_at_the_cap_names_the_cap() -> Result<()> {
             .context("the clone over the cap did not exit within 120 s")??;
         refused = None;
         anyhow::ensure!(!status.success(), "the clone over the cap exited 0");
+        common::wait_for_log_eof(&refused_log, Duration::from_secs(120)).await?;
         let log = tokio::fs::read_to_string(&refused_log).await?;
         anyhow::ensure!(
             log.contains("concurrent-clone cap of 1") && log.contains("FCVM_UFFD_MAX_CLONES"),
@@ -7519,6 +7523,7 @@ async fn a_clone_refused_at_the_cap_names_the_cap() -> Result<()> {
                 .await
                 .with_context(|| format!("refused clone {index} did not exit within 120 s"))??;
             anyhow::ensure!(!status.success(), "refused clone {index} exited 0");
+            common::wait_for_log_eof(log, Duration::from_secs(120)).await?;
             let text = tokio::fs::read_to_string(log).await?;
             if !(text.contains("concurrent-clone cap of 1")
                 && text.contains("FCVM_UFFD_MAX_CLONES"))
