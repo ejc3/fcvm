@@ -5735,7 +5735,7 @@ class ProdLaneWorkflowTests(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout.splitlines()
 
     def test_a_manual_rollback_passes_the_lane_the_current_step_chose(self):
-        today = ["-B", "fleet/coord/publish.py", "--stack", "prod", "--force",
+        today = ["-B", "fleet/coord/publish.py", "--stack", "prod", "--force", "--await-handover",
                  "--commit", "a" * 40, "--digest", "sha256:" + "a" * 64]
         self.assertEqual(self.run_coordinator_step(""), today)
         self.assertEqual(self.run_coordinator_step("none"), today + ["--lambda-digest", "none"])
@@ -7290,6 +7290,79 @@ class StartsSmokeWorkflowTests(unittest.TestCase):
         self.assertNotIn("PROD_", self.text)
         self.assertNotIn("ffmpeg", self.text)
         self.assertEqual(self.text.count("STAGING_API_URL: ${{ vars.STAGING_API_URL }}"), 2)
+
+
+class HandoverTests(unittest.TestCase):
+    """A release with a standby coordinator is reported done before the new coordinator takes the lease, so the
+    release command waits until /version names the released commit (publish.py --await-handover, #3342)."""
+
+    OLD, NEW = "e" * 40, "a" * 40
+    ENV = {"STAGING_API_URL": "https://api.example", "STAGING_ORIGIN": "https://page.example",
+           "CF_ACCESS_CLIENT_ID": "id", "CF_ACCESS_CLIENT_SECRET": "secret", "GITHUB_SHA": NEW}
+
+    def coordinator(self, answers, events):
+        """A fake GET for the smoke's: each answer is a commit or an exception, and the last one repeats."""
+        def get(url, headers=None):
+            events.append((url, headers.get("CF-Access-Client-Id")))
+            answer = answers.pop(0) if len(answers) > 1 else answers[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return 200, {}, json.dumps({"commit": answer}).encode()
+        return patch.object(publish.smoke(), "get", get)
+
+    def wait(self, answers):
+        events, now = [], [0]
+        def sleep(seconds):
+            now[0] += seconds
+        with patch.dict(os.environ, self.ENV), self.coordinator(answers, events), \
+                contextlib.redirect_stdout(io.StringIO()):
+            publish.await_handover(self.NEW, publish.coordinator_answer("stage", self.NEW),
+                                   clock=lambda: now[0], sleep=sleep)
+        return events, now[0]
+
+    def test_the_wait_returns_only_when_the_released_commit_answers(self):
+        events, waited = self.wait([self.OLD, ConnectionResetError(), self.OLD, self.NEW])
+        self.assertEqual(events, [("https://api.example/version", "id")] * 4)
+        self.assertEqual(waited, 6)
+        # The command releases first and asks after.
+        order = []
+        with patch.dict(os.environ, self.ENV), self.coordinator([self.NEW], order), \
+                patch.object(publish, "main", lambda: order.append("release")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            publish.run(["--await-handover"])
+        self.assertEqual(order, ["release", ("https://api.example/version", "id")])
+
+    def test_a_handover_that_never_comes_fails_and_names_both_commits(self):
+        # The last answer is a failed request: the message still names the commit that answered.
+        with self.assertRaises(publish.Failure) as raised:
+            self.wait([self.OLD] * 90 + [ConnectionResetError()])
+        self.assertIn(self.NEW, str(raised.exception))
+        self.assertIn(self.OLD, str(raised.exception))
+        self.assertIn("180 seconds", str(raised.exception))
+
+    def test_each_workflow_waits_for_the_handover_after_its_release_and_before_its_smoke(self):
+        workflows = HERE.parent.parent / ".github/workflows"
+        for name, job, step, prefix in (
+                ("fleet-coordinator-deploy.yml", "deploy", "Publish and release the staging coordinator", "STAGING"),
+                ("fleet-prod-promote.yml", "release", "Coordinator", "PROD"),
+                ("fleet-prod-rollback.yml", "rollback", "Coordinator", "PROD")):
+            with self.subTest(workflow=name):
+                text = (workflows / name).read_text()
+                released = text.split(f"\n  {job}:\n", 1)[1].split("\n  smoke:\n", 1)
+                self.assertEqual(len(released), 2, "the smoke job follows the releasing job")
+                self.assertRegex(released[1], rf"(?m)^    needs: (?:{job}|\[[^]]*\b{job}\b[^]]*\])$")
+                # In the release's own step: prod_release.released() takes that step's conclusion for what staging runs.
+                body = released[0].split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+                commands = body.replace("\\\n", " ")
+                calls = [line for line in commands.splitlines()
+                         if "python3 -B" in line and "fleet/coord/publish.py" in line and "--order" not in line]
+                self.assertEqual(len(calls), 1)
+                self.assertIn("--await-handover", calls[0])
+                for setting in (f"{prefix}_API_URL: ${{{{ vars.{prefix}_API_URL }}}}",
+                                f"{prefix}_ORIGIN: ${{{{ vars.{prefix}_ORIGIN }}}}",
+                                "CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}",
+                                "CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}"):
+                    self.assertIn(setting, body)
 
 
 if __name__ == "__main__":
