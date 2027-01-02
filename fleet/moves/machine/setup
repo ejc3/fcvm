@@ -73,7 +73,7 @@ ExecStart=/opt/moves/machine/network $1 /etc/bird/bird.conf
 [Install]
 WantedBy=multi-user.target
 END
-  service moves-bird "BGP and BFD" root "/opt/moves/bird/bird -f -c /etc/bird/bird.conf -s /run/moves-bird.ctl" "ExecReload=/opt/moves/bird/birdc -s /run/moves-bird.ctl configure"
+  service moves-bird "BGP and BFD" root "/opt/moves/bird/bird -f -c /etc/bird/bird.conf -s /run/moves-bird.ctl" "Environment=LD_LIBRARY_PATH=/opt/moves/bird"
   mkdir -p /etc/bird
 }
 
@@ -88,16 +88,27 @@ case $ROLE in
     data=/mnt/fcvm-btrfs
     mountpoint -q $data || { echo "setup: $data is not mounted" >&2; exit 1; }
     install -d -o $user -g $user $data $data/work
-    sysctl -qw kernel.unprivileged_userns_clone=1 kernel.apparmor_restrict_unprivileged_userns=0 vm.unprivileged_userfaultfd=1
+    # A file, so that they hold after the machine was stopped.
+    printf '%s = %s\n' kernel.unprivileged_userns_clone 1 kernel.apparmor_restrict_unprivileged_userns 0 \
+      vm.unprivileged_userfaultfd 1 > /etc/sysctl.d/90-moves.conf
+    sysctl -qp /etc/sysctl.d/90-moves.conf
+    # Firecracker opens it for a VM whose memory arrives while it runs.
+    echo 'KERNEL=="userfaultfd", GROUP="kvm", MODE="0660"' > /etc/udev/rules.d/90-moves.rules
+    udevadm control --reload
+    udevadm trigger --settle --name-match=userfaultfd
     install -d -o $user -g $user "/home/$user/.config/fcvm"
     install -m 644 -o $user -g $user rootfs-config.toml "/home/$user/.config/fcvm/"
     cp -r --reflink=auto --no-preserve=ownership assets/. $data/
     chown -R $user:$user $data
     run=(runuser -u "$user" -- env "HOME=/home/$user" "FCVM_DATA_DIR=$data" /opt/moves/bin/fcvm)
+    FCVM_DATA_DIR=$data bin/fcvm setup --runtime-dir
+    # Only its owner may read it: it is a guest's memory.
+    chown $user base.tar
     [ -d $data/snapshots/base ] || "${run[@]}" snapshot import --input /opt/moves/base.tar
     service moves-base "The memory that every VM starts from" $user "/opt/moves/bin/fcvm snapshot hold base" \
       "Environment=FCVM_DATA_DIR=$data
-StandardOutput=truncate:$data/work/held"
+StandardOutput=truncate:$data/work/held
+StandardError=journal"
     other=HOST_B; [ "$x" = a ] || other=HOST_A
     jq -n --arg data $data --arg p1 "$PROXY1:7443" --arg p2 "$PROXY2:7443" --arg peer "${!other}" '{host: {
       fcvm: "/opt/moves/bin/fcvm", data: $data, base: "base", held: ($data + "/work/held"), work: ($data + "/work"),

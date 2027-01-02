@@ -1,5 +1,5 @@
 #!/bin/bash
-# bundle OUT.tar.zst BIRD_DEB OLD_FCVM: everything a machine of the moves demo runs, for
+# bundle OUT.tar.zst OLD_FCVM BIRD_DEB LIBSSH_GCRYPT_DEB: everything a machine of the moves demo runs, for
 # /opt/moves (fleet/moves/machine/setup reads it there). Runs in a checkout with release builds, on
 # a machine with the hosts' CPU: the VMs start from a memory image made here, and a snapshot
 # restores only on a CPU like the one it was made on.
@@ -7,7 +7,7 @@
 # ECHO is the echo server's ADDRESS:PORT, which the VM in the image already knows. OLD_FCVM is the
 # other build that the proxies are upgraded from and to.
 set -euo pipefail
-out=$(realpath -m "$1") deb=$(realpath "$2") old=$(realpath "$3")
+out=$(realpath -m "$1") old=$(realpath "$2") bird=$(realpath "$3") libssh=$(realpath "$4")
 cd "$(dirname "$0")/../../.."
 release=${RELEASE:-target/release}
 fcvm=$(realpath "$release/fcvm")
@@ -25,14 +25,17 @@ end() {
 }
 trap end EXIT
 
+chmod 755 "$dir"
 mkdir -p "$dir"/{bin,bird,builds/old,builds/new,assets/firecracker}
 cp "$fcvm" "$release"/moves-{host,director,echo} "$dir/bin/"
 cp "$old" "$dir/builds/old/fcvm"
 cp "$fcvm" "$dir/builds/new/fcvm"
 cp -r fleet/moves/machine "$dir/"
 cp rootfs-config.toml "$dir/"
-dpkg-deb -x "$deb" "$dir/deb"
-mv "$dir"/deb/usr/sbin/{bird,birdc} "$dir/bird/"
+# The one library of BIRD that a stock Ubuntu does not have.
+dpkg-deb -x "$bird" "$dir/deb"
+dpkg-deb -x "$libssh" "$dir/deb"
+mv "$dir"/deb/usr/sbin/{bird,birdc} "$dir"/deb/usr/lib/*/libssh-gcrypt.so.* "$dir/bird/"
 rm -r "$dir/deb"
 
 # The base: the VM's program before its first visitor.
