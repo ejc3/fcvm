@@ -211,6 +211,7 @@ async fn interrupt_a_move(pid: u32, tag: &str) -> Result<()> {
         )
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    common::set_test_pdeathsig(&mut command);
     let mut create = command.spawn()?;
     let mut lines = BufReader::new(create.stderr.take().unwrap()).lines();
     let mut said = String::new();
