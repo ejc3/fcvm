@@ -2713,6 +2713,11 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with_all = ["disk_only", "full", "gpu_warm", "inherit_working_set", "memory_dir", "consume_parent"])]
     pub overlay: bool,
 
+    /// Nobody needs the overlay after a loss of power: do not flush its files to the disk. They are
+    /// whole for every reader while this host runs, and after a crash of the host they can be empty.
+    #[arg(long, requires = "overlay")]
+    pub no_sync: bool,
+
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
     ///
@@ -3764,6 +3769,8 @@ mod tests {
             "--memory-dir",
             "/dev/shm"
         ]));
+        assert!(accepts(&["create", "--pid", "1", "--overlay", "--no-sync"]));
+        assert!(!accepts(&["create", "--pid", "1", "--no-sync"]));
         let import = ["import", "--overlay", "/d", "--on", "base", "--tag", "t"];
         assert!(accepts(&import));
         assert!(!accepts(&import[..5]), "without a tag");

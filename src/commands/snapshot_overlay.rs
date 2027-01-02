@@ -326,77 +326,131 @@ impl OverlaySave {
 
     /// Write the memory's part of the overlay to `staging`. The VM is paused, and its state is
     /// saved: saving a device can write to guest memory.
-    pub async fn memory(self, staging: &Path) -> Result<OverlayDisks> {
+    ///
+    /// `own` are the VM's own disks when it never runs again. Nothing writes to them any more, so
+    /// what changed on them is read there, beside the memory, and no copy of them is needed.
+    pub async fn memory(
+        self,
+        staging: &Path,
+        own: Option<Vec<(String, PathBuf)>>,
+    ) -> Result<OverlayDisks> {
         let staging = staging.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let memory = GuestMemory::open(self.vmm, &self.map)?;
-            std::fs::remove_file(&self.map).context("removing the map of the VM's memory")?;
-            let changed = overlay::write_memory(&self.memory, &memory, &self.id, &staging)
-                .context("writing what changed in the VM's memory")?;
-            info!(
-                base = %self.base.name,
-                ?changed,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "wrote what changed in the VM's memory"
-            );
-            Ok(OverlayDisks {
-                base: self.base,
-                id: self.id,
+            let Self {
+                base,
+                id,
+                memory: was,
+                vmm,
+                map,
+            } = self;
+            std::thread::scope(|scope| {
+                let disks = own.map(|own| {
+                    let (base, staging) = (&base, &staging);
+                    scope.spawn(move || write_disks(base, &own, &id, staging))
+                });
+                let started = Instant::now();
+                let memory = GuestMemory::open(vmm, &map)?;
+                std::fs::remove_file(&map).context("removing the map of the VM's memory")?;
+                let changed = overlay::write_memory(&was, &memory, &id, &staging)
+                    .context("writing what changed in the VM's memory")?;
+                info!(
+                    base = %base.name,
+                    ?changed,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "wrote what changed in the VM's memory"
+                );
+                let written = disks.is_some();
+                if let Some(disks) = disks {
+                    disks.join().map_err(|_| {
+                        anyhow::anyhow!("the thread that compares the disks ended")
+                    })??;
+                }
+                anyhow::Ok(written)
             })
+            .map(|written| OverlayDisks { base, id, written })
         })
         .await
         .context("the thread that saves the VM's memory ended")?
     }
 }
 
+/// Write to `staging` what changed on each of the disks `now`, which are those of `base`.
+fn write_disks(
+    base: &SnapshotConfig,
+    now: &[(String, PathBuf)],
+    id: &BaseId,
+    staging: &Path,
+) -> Result<()> {
+    for (name, was) in disks_of(base)? {
+        let is = now.iter().find(|(of, _)| *of == name);
+        let (_, is) = is.with_context(|| format!("the VM has no disk {name}"))?;
+        let started = Instant::now();
+        let changed = overlay::write_disk(&was, is, id, staging, &name)
+            .with_context(|| format!("writing what changed on the disk {name}"))?;
+        info!(disk = %name, ?changed, elapsed_ms = started.elapsed().as_millis() as u64,
+            "wrote what changed on the VM's disk");
+    }
+    Ok(())
+}
+
 /// What is left of the save once the VM may run again.
 pub(crate) struct OverlayDisks {
     base: SnapshotConfig,
     id: BaseId,
+    /// Whether the disks' part is written. It is when they were read where the VM has them.
+    written: bool,
 }
 
 impl OverlayDisks {
-    /// Write the disks' part of the overlay to `staging`, where the VM's disks are, remove them,
-    /// and make `config` that of an overlay. `tables` are the files that the caller adds to those
-    /// in `staging`.
+    /// Write the disks' part of the overlay to `staging`, unless it is there, from the copies of the
+    /// VM's disks in it, and remove those. Then make `config` that of an overlay. `tables` are the
+    /// files that the caller adds to those in `staging`. Without `sync` nothing is flushed.
     pub async fn finish(
         self,
         staging: &Path,
         config: &mut SnapshotConfig,
         tables: &[(String, Vec<u8>)],
+        sync: bool,
     ) -> Result<()> {
         let of_vm = snapshot_disk_dir(staging);
-        let pairs: Vec<_> = disks_of(&self.base)?
-            .into_iter()
-            .map(|(name, was)| {
-                let file = was.file_name().context("a disk has a name")?;
-                Ok((name, of_vm.join(file), was))
-            })
-            .collect::<Result<_>>()?;
-        let (dir, id) = (staging.to_path_buf(), self.id);
-        let mut files = tokio::task::spawn_blocking(move || {
-            let names = pairs.iter().map(|(name, ..)| name.clone());
-            let files = files_of(std::iter::once(overlay::MEMORY_NAME.to_string()).chain(names));
-            for (name, is, was) in pairs {
-                let started = Instant::now();
-                let changed = overlay::write_disk(&was, &is, &id, &dir, &name)
-                    .with_context(|| format!("writing what changed on the disk {name}"))?;
-                info!(disk = %name, ?changed, elapsed_ms = started.elapsed().as_millis() as u64,
-                    "wrote what changed on the VM's disk");
+        let Self { base, id, written } = self;
+        let (dir, copies) = (staging.to_path_buf(), of_vm.clone());
+        let (base, mut files) = tokio::task::spawn_blocking(move || {
+            let disks = disks_of(&base)?;
+            if !written {
+                let copies = disks.iter().map(|(name, was)| {
+                    let file = was.file_name().context("a disk has a name")?;
+                    Ok((name.clone(), copies.join(file)))
+                });
+                write_disks(&base, &copies.collect::<Result<Vec<_>>>()?, &id, &dir)?;
             }
-            super::podman::sync_generation(&dir).context("syncing the overlay")?;
-            digests(&dir, files)
+            let started = Instant::now();
+            if sync {
+                super::podman::sync_generation(&dir).context("syncing the overlay")?;
+            }
+            let synced = started.elapsed();
+            let names = disks.into_iter().map(|(name, _)| name);
+            let files = files_of(std::iter::once(overlay::MEMORY_NAME.to_string()).chain(names));
+            let files = digests(&dir, files)?;
+            info!(
+                sync,
+                sync_ms = synced.as_millis() as u64,
+                digest_ms = (started.elapsed() - synced).as_millis() as u64,
+                "flushed and digested the overlay"
+            );
+            anyhow::Ok((base, files))
         })
         .await
         .context("the thread that compares the disks ended")??;
         for (name, bytes) in tables {
             files.insert(name.clone(), overlay::digest(bytes)?);
         }
-        crate::storage::disk::remove_snapshot_dir(&of_vm)
-            .await
-            .context("removing the copy of the VM's disks")?;
-        put_on(config, &self.base, files);
+        if !written {
+            crate::storage::disk::remove_snapshot_dir(&of_vm)
+                .await
+                .context("removing the copy of the VM's disks")?;
+        }
+        put_on(config, &base, files);
         Ok(())
     }
 }
