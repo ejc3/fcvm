@@ -5303,6 +5303,8 @@ process, its `firecracker` child, the namespace holder and `pasta`, 4 processes 
 10 s after all 4 clones were healthy, working-set replay on, plus the serve process read at the
 same time. File's PSS counts the reclaimable page cache its clones map; compare backends on the
 unreclaimable column of the table under [Clone Memory Sharing](#clone-memory-sharing).
+[PERFORMANCE.md](PERFORMANCE.md#memory-per-idle-vm) has a separate measurement of host memory per VM
+with 4 and 100 idle VMs under `fcvm serve`.
 
 | Config | PSS, all 4 clones | RSS, all 4 clones | `Private_Dirty` per clone | Serve-process PSS | Shmem |
 |--------|------------|------------|-------------|---------------------------|-------------------|
