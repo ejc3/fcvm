@@ -173,6 +173,10 @@ struct SnapshotNetworkManifest {
     /// carry them across itself.
     #[serde(default)]
     routes: Vec<CapturedRoute>,
+    /// The guest moves to another host with its connections (`--keep-connections`): a proxy
+    /// holds their other ends, and the restore retires none. No gate was closed either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    connections_kept: bool,
 }
 
 /// One route to reinstate after the boundary, with the family that owns it.
@@ -189,6 +193,27 @@ trait ManifestStore {
     fn save(&self, manifest: &SnapshotNetworkManifest) -> Result<()>;
     fn load(&self) -> Result<SnapshotNetworkManifest>;
     fn remove(&self) -> Result<()>;
+    /// Whether the snapshot was made for a move. A manifest that cannot be read says no, and
+    /// the restore then reports it where it needs the manifest's sockets, behind the gate.
+    fn keeps_connections(&self) -> bool {
+        false
+    }
+}
+
+/// The option of `--prepare-snapshot-network` for a guest that moves with its connections.
+pub const KEEP_CONNECTIONS_ARG: &str = "--keep-connections";
+
+/// The source side of a move: record that the connections are kept, and change nothing else.
+/// There is no generation of sockets to tell apart, because the source never runs again and
+/// one guest at most goes on with them (the proxy sees to it). A gate would do harm: it
+/// answers a connection that is being opened with a reset.
+fn keep_connections_with<S: ManifestStore>(store: &S) -> Result<()> {
+    store.save(&SnapshotNetworkManifest {
+        version: MANIFEST_VERSION,
+        sockets: Vec::new(),
+        routes: Vec::new(),
+        connections_kept: true,
+    })
 }
 
 struct FileManifestStore {
@@ -1029,6 +1054,10 @@ impl ManifestStore for FileManifestStore {
             Err(error) => Err(error)
                 .with_context(|| format!("removing snapshot manifest {}", self.path.display())),
         }
+    }
+
+    fn keeps_connections(&self) -> bool {
+        self.load().is_ok_and(|manifest| manifest.connections_kept)
     }
 }
 
@@ -2449,7 +2478,7 @@ pub(crate) struct CleanupTally {
 /// What one restore-side boundary transaction did, surfaced to the restore
 /// orchestrator so the host-visible ACK telemetry can attribute the path
 /// taken (verified fast path versus full re-assert).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct RestoreNetworkReport {
     /// True when the snapshot's armed boundary verified intact and the
     /// re-close/link-down/receive-barrier re-assert was skipped.
@@ -2497,6 +2526,16 @@ pub struct RestoreNetworkReport {
     pub(crate) tally: CleanupTally,
     /// Per-operation gate timings, refreshed at the end of each phase.
     pub gate: GateTimings,
+}
+
+impl RestoreNetworkReport {
+    /// A restore that kept the guest's connections: of the boundary it ran `before_egress`.
+    fn kept(before_egress_ms: f64) -> Self {
+        Self {
+            before_egress_ms,
+            ..Self::default()
+        }
+    }
 }
 
 /// The guest's TCP sockets less the connections inside the guest that `may_stay` allows:
@@ -3177,6 +3216,7 @@ async fn prepare_with<
         // there is nothing to put back. The field stays so the manifest format
         // does not fork; reinstating an empty list is a no-op.
         routes: Vec::new(),
+        connections_kept: false,
     };
     if let Err(error) = store.save(&manifest) {
         return Err(rollback_preparation(error, gate).await);
@@ -3237,6 +3277,18 @@ async fn restore_boundary_with<
     budget: std::time::Duration,
     before_egress: F,
 ) -> Result<RestoreNetworkReport> {
+    if store.keeps_connections() {
+        let started = std::time::Instant::now();
+        before_egress()
+            .await
+            .context("the restore step before egress opens")?;
+        store
+            .remove()
+            .context("retiring the record of a move's kept connections")?;
+        return Ok(RestoreNetworkReport::kept(
+            started.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
     // The gate chains are VERIFIED rather than reinstalled; the link-down and
     // the receive barrier are always re-asserted.
     //
@@ -3508,8 +3560,11 @@ pub struct PrepareFailure {
 /// 4. The container is frozen, so it opens no socket and faults no page while the
 ///    boundary closes, and a restored clone starts with it frozen.
 /// 5. The gate, the barrier, the manifest (`prepare_with`), then the console hold.
+///
+/// With `keep_connections` the last step is only `keep_connections_with` and the hold.
 pub async fn prepare_snapshot_network(
     token: Option<&str>,
+    keep_connections: bool,
     freeze: impl FnOnce(),
 ) -> std::result::Result<(), PrepareFailure> {
     crate::snapshot_flush::flush_dirty_page_cache(crate::snapshot_flush::FLUSH_BUDGET).await;
@@ -3521,16 +3576,16 @@ pub async fn prepare_snapshot_network(
         freeze,
         || gate_is_installed_with(&SystemCommandRunner),
         || async {
-            let gate = IptablesGate::new(SystemCommandRunner);
-            let receive_barrier = SystemPacketReceiveBarrier::new();
-            let mut diagnostic = SystemSocketDiagnostic::new();
-            let captured = prepare_with(
-                &gate,
-                &receive_barrier,
-                &mut diagnostic,
-                &FileManifestStore::default(),
-            )
-            .await?;
+            let store = FileManifestStore::default();
+            let captured = if keep_connections {
+                keep_connections_with(&store)?;
+                None
+            } else {
+                let gate = IptablesGate::new(SystemCommandRunner);
+                let receive_barrier = SystemPacketReceiveBarrier::new();
+                let mut diagnostic = SystemSocketDiagnostic::new();
+                Some(prepare_with(&gate, &receive_barrier, &mut diagnostic, &store).await?)
+            };
             // Last, so nothing the agent logs about the boundary is still in the UART
             // when the host pauses the VM. A failure here fails the prepare, and the
             // host's recovery reopens the network gate.
@@ -3539,10 +3594,17 @@ pub async fn prepare_snapshot_network(
                 .context("holding the console quiet for the snapshot pause")?;
             crate::prepare_steps::done("console");
             crate::prepare_steps::log();
-            eprintln!(
-                "[fc-agent] snapshot network boundary prepared: gate=closed link=UNTOUCHED \
-                 console=held external_socket_cookies={captured}"
-            );
+            match captured {
+                Some(captured) => eprintln!(
+                    "[fc-agent] snapshot network boundary prepared: gate=closed link=UNTOUCHED \
+                     console=held external_socket_cookies={captured}"
+                ),
+                // The host looks for the last word (`SourceGuest::Moving`).
+                None => eprintln!(
+                    "[fc-agent] snapshot network boundary prepared: gate=NONE link=UNTOUCHED \
+                     console=held connections=kept"
+                ),
+            }
             Ok(())
         },
     )
@@ -3619,6 +3681,9 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 ///    makes after the pause is against the stepped clock and it keeps no correction
 ///    for the lag.
 ///
+/// A clone whose wall clock is held (`snapshot run --hold-wall-clock`) is not stepped and
+/// has no chronyd: its snapshot must not move the clock that its restore left alone.
+///
 /// The step is a restored clone's (`bootplan::set_system_clock`), forward only
 /// (`bootplan::advance_system_clock`), because the source's clock may not have stopped.
 /// A clone also has chronyd drop its measurements, because the daemon it inherits may
@@ -3631,6 +3696,7 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 /// has passed, and then says which VM is left gated.
 pub async fn resume_source_network(host_time: Option<&str>, token: Option<&str>) -> SourceResume {
     let marks = BoundaryMarks::system();
+    let host_time = host_time.filter(|_| !crate::bootplan::wall_clock_is_held());
     resume_source_network_in(&marks, Path::new(BOUNDARY_LOCK_PATH), token, || async {
         let gate = IptablesGate::new(SystemCommandRunner);
         let store = FileManifestStore::default();
@@ -3796,7 +3862,9 @@ async fn resume_source_network_with<G: FirewallGate, S: ManifestStore>(
     }
     // A poll the gate rejected would leave chronyd waiting its whole interval.
     // Awaited: a task spawned here dies with this one-shot's runtime when it returns.
-    chrony_burst().await;
+    if !crate::bootplan::wall_clock_is_held() {
+        chrony_burst().await;
+    }
     // The snapshot reset the vsock transport under the running agent's output writer,
     // which reconnects only when asked; nothing else asks a resumed source.
     if let Err(error) = crate::output::request_reconnect() {
@@ -5049,6 +5117,7 @@ mod tests {
         let p1 = *crate::network::LOOPBACK_CLIENT_PORTS.start();
         let p2 = p1 + 1;
         let empty = SnapshotNetworkManifest {
+            connections_kept: false,
             version: MANIFEST_VERSION,
             routes: Vec::new(),
             sockets: Vec::new(),
@@ -5266,6 +5335,7 @@ mod tests {
         // The restore's list: a socket the manifest names leaves anyway, and one it does
         // not name is looked for again whatever its addresses.
         let manifest = SnapshotNetworkManifest {
+            connections_kept: false,
             version: MANIFEST_VERSION,
             routes: Vec::new(),
             sockets: vec![outside],
@@ -5303,6 +5373,7 @@ mod tests {
     fn a_lone_loopback_end_is_named_and_retired_whatever_its_state() {
         const TCP_SYN_SENT: u8 = 2;
         let empty = SnapshotNetworkManifest {
+            connections_kept: false,
             version: MANIFEST_VERSION,
             routes: Vec::new(),
             sockets: Vec::new(),
@@ -7687,6 +7758,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: Vec::new(),
@@ -7739,6 +7811,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -7828,6 +7901,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: vec![listed],
@@ -7934,6 +8008,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: Vec::new(),
@@ -7975,6 +8050,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: vec![gone[1]],
@@ -8019,6 +8095,7 @@ mod tests {
         let proxy: (IpAddr, u16) = (IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
         let redirected = [end_at(55, from, asked), end_at(56, proxy, from)];
         let manifest = SnapshotNetworkManifest {
+            connections_kept: false,
             version: MANIFEST_VERSION,
             routes: Vec::new(),
             sockets: vec![listed],
@@ -8183,6 +8260,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: vec![listed],
@@ -8233,6 +8311,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -8286,6 +8365,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -8342,6 +8422,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -8397,6 +8478,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -8449,6 +8531,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -8505,6 +8588,7 @@ mod tests {
         let store = RejectingRemoveStore(MemoryStore::default());
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -9394,6 +9478,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -9489,6 +9574,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -9540,6 +9626,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -9587,6 +9674,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: model_routes(),
                 sockets: vec![stale],
@@ -9715,6 +9803,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: sockets.clone(),
@@ -9855,6 +9944,7 @@ mod tests {
                 let store = MemoryStore::default();
                 store
                     .save(&SnapshotNetworkManifest {
+                        connections_kept: false,
                         version: MANIFEST_VERSION,
                         routes: Vec::new(),
                         sockets: Vec::new(),
@@ -9936,6 +10026,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: sockets.clone(),
@@ -10213,6 +10304,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: Vec::new(),
@@ -10937,6 +11029,7 @@ mod tests {
         let store = MemoryStore::default();
         store
             .save(&SnapshotNetworkManifest {
+                connections_kept: false,
                 version: MANIFEST_VERSION,
                 routes: Vec::new(),
                 sockets: Vec::new(),

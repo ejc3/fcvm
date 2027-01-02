@@ -223,7 +223,10 @@ async fn main() {
                         udev::wait_for_the_frees().await;
                         prepare_steps::done("rcu_callbacks");
                     }
-                    snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
+                    let keep = args
+                        .iter()
+                        .any(|arg| arg == snapshot_network::KEEP_CONNECTIONS_ARG);
+                    snapshot_network::prepare_snapshot_network(token, keep, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {
                             if failure.thaw {
@@ -426,7 +429,7 @@ mod tests {
             .find("Some(\"--prepare-snapshot-network\")=>{")
             .expect("no prepare one-shot");
         let freeze = squeezed[prepare..].contains(
-            "snapshot_network::prepare_snapshot_network(token,payload_freeze::freeze).await\
+            "snapshot_network::prepare_snapshot_network(token,keep,payload_freeze::freeze).await\
              .map_err(|failure|{iffailure.thaw{payload_freeze::thaw();}failure.error})",
         );
         assert!(

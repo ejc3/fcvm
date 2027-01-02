@@ -40,12 +40,17 @@ pub struct HostReach {
     pub loopback_ports: Option<HostLoopbackPorts>,
     /// `--allow-host-metadata`.
     pub metadata: bool,
+    /// `--proxy`: the VM's traffic leaves from its proxy, and nothing is dialed here.
+    pub elsewhere: bool,
 }
 
 impl HostReach {
     /// Whether a connection to `dest`, the address about to be dialed, may be opened. The guest
     /// has resolved any name by now, so a name that stands for a refused address is refused.
     pub fn check(&self, dest: IpAddr, port: u16) -> Result<()> {
+        if self.elsewhere {
+            bail!("this VM's connections are made by its proxy, not by its host");
+        }
         // A socket connected to ::ffff:a.b.c.d sends IPv4 to a.b.c.d.
         if !self.metadata && HOST_METADATA.contains(&dest.to_canonical()) {
             bail!("the host's instance metadata service is refused without --allow-host-metadata");

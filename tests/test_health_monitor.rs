@@ -91,6 +91,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             restore_hook: None,
             guest_thp: None,
             guest_thp_restore: false,
+            clock_hold_restore: false,
             dns_override: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
@@ -145,6 +146,7 @@ async fn test_health_monitor_behaviors() {
             guest_mtu: None,
             gateway_through_egress_proxy: None,
             guest_tcp_direct: Default::default(),
+            proxy: None,
         },
         "http://localhost/health",
     );

@@ -325,6 +325,11 @@ pub struct SnapshotMetadata {
     /// mode cannot be asked of such a snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_thp_restore: bool,
+    /// Whether the snapshot's fc-agent can hold the wall clock (`snapshot run
+    /// --hold-wall-clock`). One from before the option ignores what the restore sends and
+    /// steps the clock.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clock_hold_restore: bool,
     /// The source VM's `--dns`, which names the guest's resolver whatever host runs
     /// it: `Some(None)` when it had none, and a restore gives the guest the restoring
     /// host's resolvers. `None` is a snapshot made before this was recorded; read it
@@ -1409,6 +1414,7 @@ mod tests {
                     guest_mtu: None,
                     gateway_through_egress_proxy: None,
                     guest_tcp_direct: Default::default(),
+                    proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1416,6 +1422,7 @@ mod tests {
                 restore_hook: None,
                 guest_thp: None,
                 guest_thp_restore: false,
+                clock_hold_restore: false,
                 dns_override: None,
                 hugepages: false,
                 host_thp: false,
@@ -1641,6 +1648,7 @@ mod tests {
                     guest_mtu: None,
                     gateway_through_egress_proxy: None,
                     guest_tcp_direct: Default::default(),
+                    proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1648,6 +1656,7 @@ mod tests {
                 restore_hook: None,
                 guest_thp: None,
                 guest_thp_restore: false,
+                clock_hold_restore: false,
                 dns_override: None,
                 hugepages: false,
                 host_thp: false,
@@ -1756,6 +1765,7 @@ mod tests {
                         guest_mtu: None,
                         gateway_through_egress_proxy: None,
                         guest_tcp_direct: Default::default(),
+                        proxy: None,
                     },
                     volumes: vec![],
                     health_check_url: None,
@@ -1763,6 +1773,7 @@ mod tests {
                     restore_hook: None,
                     guest_thp: None,
                     guest_thp_restore: false,
+                    clock_hold_restore: false,
                     dns_override: None,
                     hugepages: false,
                     host_thp: false,
@@ -1858,6 +1869,7 @@ mod tests {
                     guest_mtu: None,
                     gateway_through_egress_proxy: None,
                     guest_tcp_direct: Default::default(),
+                    proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1865,6 +1877,7 @@ mod tests {
                 restore_hook: None,
                 guest_thp: None,
                 guest_thp_restore: false,
+                clock_hold_restore: false,
                 dns_override: None,
                 hugepages: false,
                 host_thp: false,
@@ -2085,6 +2098,7 @@ mod tests {
                     guest_mtu: None,
                     gateway_through_egress_proxy: None,
                     guest_tcp_direct: Default::default(),
+                    proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -2092,6 +2106,7 @@ mod tests {
                 restore_hook: None,
                 guest_thp: None,
                 guest_thp_restore: false,
+                clock_hold_restore: false,
                 dns_override: None,
                 hugepages: false,
                 host_thp: false,
@@ -2298,6 +2313,7 @@ mod tests {
             restore_hook: None,
             guest_thp: None,
             guest_thp_restore: false,
+            clock_hold_restore: false,
             dns_override: None,
             hugepages: false,
             host_thp: false,

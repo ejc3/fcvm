@@ -771,6 +771,7 @@ fcvm/
 |----------|---------|
 | [DESIGN.md](DESIGN.md) | Architecture, internals, configuration reference |
 | [Durable remote workloads](docs/durable-workloads.md) | Proposed persistent, cell-based remote execution architecture |
+| [Moving a VM with its connections](docs/proxy.md) | `fcvm proxy`: a VM changes hosts while its TCP connections stay open |
 | [Pooled CI](docs/ci-pool.md) | Pools read from pull request bases, and what CI costs and why it fails |
 | [PERFORMANCE.md](PERFORMANCE.md) | Benchmarks, tuning, tracing |
 | [PATCHES.md](PATCHES.md) | What we patch in Linux and Firecracker, and why |

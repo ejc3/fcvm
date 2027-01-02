@@ -15,6 +15,7 @@ pub mod kvm_trace;
 pub mod netpool;
 pub mod network;
 pub mod paths;
+pub mod proxy;
 pub mod ready_notice;
 pub mod reclaim;
 pub mod remote;

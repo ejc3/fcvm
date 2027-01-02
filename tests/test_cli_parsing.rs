@@ -849,3 +849,22 @@ fn errors_cut_url_queries_and_a_taken_tag_says_what_to_do() {
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The proxy's machine has no VMs and none of their configuration.
+#[test]
+fn the_proxy_needs_no_rootfs_config() {
+    let empty = tempfile::tempdir().unwrap();
+    let fcvm = common::find_fcvm_binary().expect("fcvm binary not found");
+    // A config next to the binary would be found.
+    let alone = empty.path().join("fcvm");
+    std::fs::copy(fcvm, &alone).unwrap();
+    let output = Command::new(&alone)
+        .args(["proxy", "certs", "tls", "--host", "a"])
+        .current_dir(empty.path())
+        .env_clear()
+        .env("HOME", empty.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(empty.path().join("tls/a").is_dir());
+}

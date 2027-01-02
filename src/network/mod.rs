@@ -147,6 +147,11 @@ pub trait NetworkManager: Send + Sync {
         Ok(())
     }
 
+    /// The last step before a restored guest runs. After an error it must not.
+    async fn before_resume(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// SIGKILL any long-lived helper process this network owns, WITHOUT waiting for it.
     ///
     /// Lets teardown signal the network helper in the same instant as the VMM and the

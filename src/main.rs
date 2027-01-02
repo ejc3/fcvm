@@ -178,9 +178,11 @@ async fn run(cli: cli::Cli) -> Result<()> {
         })
         | Commands::Vm(cli::VmArgs {
             cmd: cli::VmCommands::NsHelper(_),
-        }) => {
+        })
+        | Commands::Proxy(_) => {
             // Shell completions, the rest of the fleet, the GPU pool commands, the check of a
-            // snapshot's config and the raw VM's namespace helper don't need config
+            // snapshot's config, the raw VM's namespace helper and the proxy, whose machine has
+            // no VMs, don't need config
             paths::init_with_defaults();
         }
         _ => {
@@ -244,6 +246,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
             }
             cli::NetpoolCommands::Stats => fcvm::netpool::client::print_stats().await,
         },
+        Commands::Proxy(args) => commands::cmd_proxy(args).await,
     };
 
     if let Some(scope) = scope {

@@ -298,7 +298,7 @@ fn setup_failure_error(
 /// Main dispatcher for snapshot commands
 pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
     match args.cmd {
-        SnapshotCommands::Create(create_args) if create_args.stop => {
+        SnapshotCommands::Create(create_args) if create_args.stop || create_args.moves => {
             cmd_snapshot_create_and_stop(create_args).await
         }
         SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args).await,
@@ -2349,7 +2349,8 @@ fn refuse_a_whole_file_over_the_parents(args: &SnapshotCreateArgs) -> Result<()>
 /// `snapshot create --stop`: the snapshot with the source left paused, then the source's
 /// fcvm stopped, also when the snapshot failed. The fcvm process is pinned with a pidfd
 /// before the snapshot, so the signals reach that process and never one that reused its PID.
-async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
+async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()> {
+    args.stop = true;
     refuse_a_whole_file_over_the_parents(&args)?;
     let state_manager = StateManager::new(paths::state_dir());
     let vm_state = load_snapshot_create_target(&state_manager, &args)
@@ -2362,6 +2363,10 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         crate::state::owner_is_live(&vm_state),
         "the VM's fcvm process {pid} is not running"
     );
+    if args.moves {
+        // Asked before anything touches the VM, which is then left running.
+        crate::commands::proxy::require_movable(&vm_state.config)?;
+    }
     let mut watch = crate::utils::ProcessWatch::open(pid)?
         .with_context(|| format!("the VM's fcvm process {pid} exited"))?;
     anyhow::ensure!(
@@ -2407,7 +2412,6 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         watch: &watch,
         armed: true,
     };
-    let mut args = args;
     args.expect_vm_id = Some(vm_state.vm_id.clone());
     let created = cmd_snapshot_create(args).await;
     let created = match &consumed_parent {
@@ -2633,6 +2637,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     )?;
     if args.disk_only {
         snapshot_config.kind = crate::storage::SnapshotKind::DiskOnly;
+    }
+    if args.moves {
+        snapshot_config.metadata.network_config.proxy = vm_state.config.network.proxy.clone();
     }
     if args.gpu_warm {
         snapshot_config.metadata.parked_gpus = vm_state.config.gpus.len();
@@ -2870,6 +2877,19 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 use crate::firecracker::FirecrackerClient;
                 let vsock_socket_path = fc_agent_vsock(&vsock_socket_path)?;
                 let client = FirecrackerClient::new(socket_path.clone())?;
+                let departure = match args.moves {
+                    true => {
+                        let vmm = super::common::api_socket_peer_pid(&socket_path).await;
+                        Some(crate::proxy::Departure::prepare(
+                            &vm_state.vm_id,
+                            vm_state
+                                .pid
+                                .context("the VM's state names no fcvm process")?,
+                            vmm.context("finding the VM's Firecracker")?,
+                        )?)
+                    }
+                    false => None,
+                };
                 let core = |lent_guard: Option<super::snapshot_guard::SourceGuard>| {
                     super::common::create_snapshot_core(
                         &client,
@@ -2888,7 +2908,11 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         args.copy_ahead,
                         &_vm_lock,
                         lent_guard,
-                        super::common::SourceGuest::InUse,
+                        match args.moves {
+                            true => super::common::SourceGuest::Moving,
+                            false => super::common::SourceGuest::InUse,
+                        },
+                        departure,
                     )
                 };
                 if args.gpu_warm {
@@ -3183,7 +3207,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         snapshot_config.metadata.tty,
         args.gpu_warm,
         gpu_recovery_failure.is_some(),
-        args.no_probe,
+        // A probe of a `--move` snapshot would be a copy of a VM whose connections are live.
+        args.no_probe || args.moves,
     ) {
         record_write_set_by_probe(
             &snapshot_name,
@@ -3738,6 +3763,12 @@ fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
         bail!(
             "--gpu is not supported for disk-only clones: fcvm attaches GPUs only while it \
              restores a memory snapshot"
+        );
+    }
+    if args.hold_wall_clock {
+        bail!(
+            "--hold-wall-clock needs a snapshot with memory: a clone of a disk-only snapshot \
+             boots, and a boot sets the clock to the host's"
         );
     }
     Ok(())
@@ -4732,7 +4763,14 @@ async fn cmd_snapshot_run_inner(
             snapshot_config.metadata.guest_thp_restore,
             &snapshot_name,
         )?;
+        holdable_clock(
+            args.hold_wall_clock,
+            snapshot_config.metadata.clock_hold_restore,
+            &snapshot_name,
+        )?;
     }
+    crate::commands::proxy::apply_to_restore(&mut args, &mut snapshot_config.metadata)
+        .with_context(|| format!("restoring snapshot '{snapshot_name}'"))?;
     // The clone's own limit from here on, for every path below that reads the arguments.
     args.host_loopback_ports = clone_host_loopback_ports(&args, &snapshot_config.metadata)?;
     let recorded_volumes = snapshot_config.metadata.volumes.clone();
@@ -4762,6 +4800,11 @@ async fn cmd_snapshot_run_inner(
         &args.publish,
         snapshot_config.kind == crate::storage::SnapshotKind::DiskOnly,
     )?;
+    if !args.proxy.is_empty() {
+        crate::commands::proxy::require_publishable(&crate::network::GuestPort::of(
+            &port_mappings,
+        ))?;
+    }
     crate::network::require_routed_for_address(
         snapshot_config.metadata.network_mode,
         args.ipv6_address,
@@ -5386,6 +5429,7 @@ async fn cmd_snapshot_run_inner(
         let reach = crate::network::HostReach {
             loopback_ports: args.host_loopback_ports.clone(),
             metadata: args.allow_host_metadata,
+            elsewhere: !args.proxy.is_empty(),
         };
         setup.egress_proxy_handle =
             Some(crate::companion::spawn_task("egress proxy", async move {
@@ -5521,9 +5565,14 @@ async fn cmd_snapshot_run_inner(
                     vm_state.confinement.is_some(),
                     args.write_set_probe,
                 ));
-            let net = match args.rootless_stack {
-                crate::cli::RootlessStack::Pasta => net,
-                crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+            let proxies = setup_try!(crate::commands::proxy::proxies(
+                &args.proxy,
+                &args.proxy_tls
+            ));
+            let net = match (proxies, args.rootless_stack) {
+                (Some(proxies), _) => net.with_proxies(proxies, saved_network.proxy.as_ref()),
+                (None, crate::cli::RootlessStack::Pasta) => net,
+                (None, crate::cli::RootlessStack::Tun) => net.with_tun_stack(),
             };
             Box::new(net)
         }
@@ -5584,6 +5633,7 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.guest_thp.as_deref(),
     );
     vm_state.config.guest_thp_restore = snapshot_config.metadata.guest_thp_restore;
+    vm_state.config.clock_hold_restore = snapshot_config.metadata.clock_hold_restore;
     vm_state.config.hugepages = args.hugepages.unwrap_or(snapshot_config.metadata.hugepages);
     // The source's --dns goes with the guest, so a snapshot of this clone keeps it.
     // When the snapshot cannot say, neither does the clone, and its network reports
@@ -6216,6 +6266,7 @@ async fn cmd_snapshot_run_inner(
         gpus_host_scrubbed,
         gpus_reset_confirmed: gpu_open.as_ref().is_some_and(|open| open.reset_confirmed),
         transparent_hugepage: &restore_thp_mode(&vm_state.config.guest_thp),
+        hold_wall_clock: args.hold_wall_clock,
         identity: &restore_identity,
     }
     .to_json();
@@ -6260,6 +6311,7 @@ async fn cmd_snapshot_run_inner(
         firecracker_choice,
         balloon_target_mib: args.balloon,
         gpus: &gpus,
+        hold_wall_clock: args.hold_wall_clock,
         identity: &restore_identity,
         late_dns,
         raw_ns_helper: None,
@@ -8128,6 +8180,8 @@ fn run_args_from_snapshot_metadata(
         drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
         network,
         rootless_stack: crate::cli::RootlessStack::Pasta,
+        proxy: Vec::new(),
+        proxy_tls: None,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
         // a CH disk-only/reboot clone must not be launched under Firecracker (and would
         // fail outright on a CH-only host). meta.hypervisor is recorded at snapshot create.
@@ -8289,6 +8343,7 @@ fn ensure_raw_restore_supported(
         (!args.gpu.is_empty(), "--gpu"),
         (args.on_restore.is_some(), "--on-restore"),
         (args.guest_thp.is_some(), "--guest-thp"),
+        (args.hold_wall_clock, "--hold-wall-clock"),
         (args.vsock_dir.is_some(), "--vsock-dir"),
         (args.ipv6_address.is_some(), "--ipv6-address"),
         (args.prepare.is_some(), "a prepare"),
@@ -8498,6 +8553,7 @@ async fn cmd_snapshot_run_raw(
             firecracker_choice: FirecrackerChoice::NotRecorded,
             balloon_target_mib: args.balloon,
             gpus: &[],
+            hold_wall_clock: false,
             identity: &super::common::RestoreIdentity::default(),
             late_dns: None,
             raw_ns_helper: Some(&mut ns_helper),
@@ -8625,6 +8681,8 @@ async fn cmd_snapshot_run_disk_only(
         rootless_stack: args.rootless_stack,
         host_loopback_ports: args.host_loopback_ports.clone(),
         allow_host_metadata: args.allow_host_metadata,
+        proxy: args.proxy.clone(),
+        proxy_tls: args.proxy_tls.clone(),
         ..run_args
     };
 
@@ -8744,6 +8802,16 @@ pub(crate) fn restorable_thp_mode(
              {mode}; recreate the snapshot with this fcvm to set the mode at restore"
         );
     }
+    Ok(())
+}
+
+/// Refuse `--hold-wall-clock` for a snapshot whose fc-agent would ignore it and step the clock.
+fn holdable_clock(hold: bool, held_by_guest: bool, snapshot: &str) -> Result<()> {
+    anyhow::ensure!(
+        !hold || held_by_guest,
+        "snapshot {snapshot} was made with an fc-agent that does not know --hold-wall-clock, so \
+         its clone's clock would be set to the host's; recreate the snapshot with this fcvm"
+    );
     Ok(())
 }
 
@@ -9706,6 +9774,43 @@ mod tests {
         restorable_thp_mode(&never, round.metadata.guest_thp_restore, "new").unwrap();
     }
 
+    /// A snapshot whose fc-agent predates `--hold-wall-clock` has no marker, and a restore
+    /// that asks for it is refused. A cold boot's marker reaches its snapshot.
+    #[test]
+    fn a_clock_hold_is_refused_for_a_snapshot_whose_agent_steps_it() {
+        let old: crate::storage::SnapshotMetadata =
+            serde_json::from_value(serde_json::to_value(metadata_fixture()).unwrap()).unwrap();
+        assert!(
+            !old.clock_hold_restore,
+            "an older config.json has no marker"
+        );
+        let error = holdable_clock(true, old.clock_hold_restore, "old").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not know --hold-wall-clock"),
+            "{error:#}"
+        );
+        holdable_clock(false, old.clock_hold_restore, "old").unwrap();
+
+        let mut vm_state =
+            crate::state::VmState::new("vm-clock".to_string(), "alpine".to_string(), 1, 512);
+        vm_state.config.booted_this_fcvms_agent();
+        vm_state.config.source_vsock_socket_path =
+            Some(std::path::PathBuf::from("/run/test-vsock/vsock.sock"));
+        let config = super::super::common::build_snapshot_config(
+            &vm_state,
+            "clock",
+            crate::storage::SnapshotType::User,
+            std::path::Path::new("/snapshots/clock"),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let round: crate::storage::SnapshotConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        holdable_clock(true, round.metadata.clock_hold_restore, "new").unwrap();
+    }
+
     /// A clone that reboots in place cold-boots this fcvm's fc-agent in the clone's own
     /// mode (its run's override, not the snapshot's recorded one), and a snapshot of it
     /// then records an fc-agent that applies the mode. Pinned at the source: the reboot
@@ -9730,6 +9835,7 @@ mod tests {
         // What a clone of an older snapshot without maps can hold.
         let mut state = crate::state::VmState::new("vm-1".into(), "alpine".into(), 1, 512);
         state.config.guest_thp_restore = false;
+        state.config.clock_hold_restore = false;
         state
             .config
             .guest_protocols
@@ -9737,7 +9843,7 @@ mod tests {
             .unwrap()
             .insert("volumes".to_string(), 1);
         state.config.booted_this_fcvms_agent();
-        assert!(state.config.guest_thp_restore);
+        assert!(state.config.guest_thp_restore && state.config.clock_hold_restore);
         assert_eq!(
             state.config.guest_protocols,
             Some(crate::guest_protocols::ours())
@@ -10652,6 +10758,7 @@ mod tests {
             restore_hook: None,
             guest_thp: None,
             guest_thp_restore: false,
+            clock_hold_restore: false,
             dns_override: Some(None),
             hugepages: false,
             host_thp: false,
@@ -10979,6 +11086,33 @@ mod tests {
     }
 
     /// A rootless snapshot that published `specs`.
+    /// The guest shows the clients of such a port to its programs as local ones.
+    #[test]
+    fn a_loopback_port_is_not_restored_to_a_proxy() {
+        let restore = |spec: &str, proxy: &[&str]| {
+            let mut args = snapshot_runtime_args_without_overrides();
+            args.proxy = proxy.iter().map(|proxy| proxy.to_string()).collect();
+            let mut meta = publishing(&[spec]);
+            meta.network_mode = FcNetworkMode::Rootless;
+            crate::commands::proxy::apply_to_restore(&mut args, &mut meta)
+        };
+        restore("8080:80", &["proxy:7443"]).unwrap();
+        restore("8080:80/loopback", &[]).unwrap();
+        let refused = restore("8080:80/loopback", &["proxy:7443"]).unwrap_err();
+        assert!(refused.to_string().contains("/loopback"), "{refused}");
+
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.proxy = vec!["proxy:7443".to_string()];
+        let mut meta = publishing(&[]);
+        meta.network_mode = FcNetworkMode::Rootless;
+        meta.forward_localhost = vec![9099];
+        let refused = crate::commands::proxy::apply_to_restore(&mut args, &mut meta).unwrap_err();
+        assert!(
+            refused.to_string().contains("--forward-localhost"),
+            "{refused}"
+        );
+    }
+
     fn publishing(specs: &[&str]) -> crate::storage::SnapshotMetadata {
         let mut meta = metadata_fixture();
         meta.port_mappings = published(specs);
@@ -11909,6 +12043,18 @@ mod tests {
         assert!(ensure_disk_only_run_supports(&args).is_ok());
     }
 
+    /// A disk-only clone boots, and the boot sets the clock.
+    #[test]
+    fn a_disk_only_run_refuses_to_hold_the_wall_clock() {
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.hold_wall_clock = true;
+        let message = format!("{:#}", ensure_disk_only_run_supports(&args).unwrap_err());
+        assert!(
+            message.contains("--hold-wall-clock needs a snapshot with memory"),
+            "{message}"
+        );
+    }
+
     /// A disk-only snapshot has no memory image to restore: it cold-boots on its
     /// kernel profile's Firecracker, so an explicit binary would be silently dropped.
     #[test]
@@ -11977,6 +12123,8 @@ mod tests {
             fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            proxy: Vec::new(),
+            proxy_tls: None,
             host_loopback_ports: None,
             allow_host_metadata: false,
             exec: None,
@@ -11990,6 +12138,7 @@ mod tests {
             hugepages: None,
             non_blocking_output: false,
             on_restore: None,
+            hold_wall_clock: false,
             inherit_recorded_hook: true,
             write_set_probe: false,
             record_write_set: false,
@@ -12688,12 +12837,13 @@ mod tests {
         ensure_raw_restore_supported(&snapshot_runtime_args_without_overrides(), &meta)
             .expect("a plain raw restore");
         type Refusal = (&'static str, fn(&mut SnapshotRunArgs));
-        let refusals: [Refusal; 6] = [
+        let refusals: [Refusal; 7] = [
             ("--pid", |a| a.pid = Some(1)),
             ("--exec", |a| a.exec = Some("true".to_string())),
             ("--map", |a| a.map = vec!["/a:/b".to_string()]),
             ("--gpu", |a| a.gpu = vec!["0000:01:00.0".to_string()]),
             ("--on-restore", |a| a.on_restore = Some("true".to_string())),
+            ("--hold-wall-clock", |a| a.hold_wall_clock = true),
             ("--vsock-dir", |a| a.vsock_dir = Some("/tmp/v".to_string())),
         ];
         for (flag, set) in refusals {
@@ -12807,6 +12957,7 @@ mod tests {
             full: false,
             consume_parent: false,
             gpu_warm: false,
+            moves: false,
             stop: false,
             expect_vm_id: None,
             await_restore: 0,
@@ -12851,6 +13002,8 @@ mod tests {
             fetch_connections: 64,
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            proxy: Vec::new(),
+            proxy_tls: None,
             host_loopback_ports: None,
             allow_host_metadata: false,
             exec: None,
@@ -12864,6 +13017,7 @@ mod tests {
             hugepages: None,
             non_blocking_output: false,
             on_restore: None,
+            hold_wall_clock: false,
             inherit_recorded_hook: true,
             write_set_probe: false,
             record_write_set: false,

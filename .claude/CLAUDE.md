@@ -567,6 +567,8 @@ reset: a www clone of a 9.5-hour-old snapshot was not healthy 10m38s in, when th
 SMC tiers, configerator fell back), and the same snapshot restored with its clock held back was
 healthy in 2m05s and 2m15s (2026-10-25). So the clock steps after the boundary opens egress and
 before publication; `the_clock_steps_after_the_egress_gate_opens_and_before_publication` pins it.
+`snapshot run --hold-wall-clock` takes no step at all and ends the snapshot's chronyd, and the same
+test pins that.
 chronyd can step the clock too (fc-agent configures `makestep 1 -1`), so the gate's OUTPUT chain
 also rejects the guest's NTP requests (UDP to port 123, and no other UDP), from the snapshot until
 egress opens; `the_egress_gate_rejects_ntp_and_no_other_udp` pins it. The rejected send fails with EPERM,

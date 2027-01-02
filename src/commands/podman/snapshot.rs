@@ -488,6 +488,7 @@ pub async fn create_podman_snapshot(
                 &_vm_lock,
                 None,
                 balloon.source(),
+                None,
             )
             .await?
         }
