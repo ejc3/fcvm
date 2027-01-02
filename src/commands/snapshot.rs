@@ -2428,12 +2428,8 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         }
         _ => created,
     };
-    let parent_is_whole = consumed_parent
-        .as_ref()
-        .is_none_or(|(name, dir)| crate::storage::consume::ensure_not_consumed(name, dir).is_ok());
     let unmoved = moves && crate::proxy::is_unsettled(&vm_state.vm_id);
-    let gave_up = matches!(&created, Err(error) if !error.is::<super::interrupt::StillRuns>());
-    if gave_up && unmoved && parent_is_whole {
+    if runs_on(&created, unmoved, consumed_parent.is_some()) {
         match let_it_run_on(&state_manager, &vm_state).await {
             Ok(()) => {
                 let mut guard = guard;
@@ -2480,6 +2476,15 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         println!("VM stopped in {stop_ms:.0} ms (fcvm process {pid} exited).");
     }
     created
+}
+
+/// Whether a VM of `--stop` runs on after `created`: when its `--move` failed and nothing has
+/// moved. Not with `--consume-parent`, whose save gives the memory file back that the VM maps. Its
+/// parent's directory cannot say afterwards how far that got, because the parent's lock is free by
+/// then and another command may have removed or replaced it.
+fn runs_on(created: &Result<()>, unmoved: bool, consumes_parent: bool) -> bool {
+    let gave_up = matches!(created, Err(error) if !error.is::<super::interrupt::StillRuns>());
+    gave_up && unmoved && !consumes_parent
 }
 
 /// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
@@ -9029,6 +9034,28 @@ fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// RED BEFORE THE FIX: a VM whose create had used up its parent's memory ran on when the
+    /// parent's directory was gone by the time it was looked at.
+    #[test]
+    fn a_vm_runs_on_only_after_a_move_that_left_everything_as_it_was() {
+        let failed = || Err(anyhow::anyhow!("no space"));
+        assert!(runs_on(&failed(), true, false));
+        assert!(!runs_on(&failed(), true, true), "--consume-parent");
+        assert!(
+            !runs_on(&failed(), false, false),
+            "--stop, or the VM has moved"
+        );
+        assert!(!runs_on(&Ok(()), true, false));
+        let given_back = crate::commands::interrupt::StillRuns {
+            signal: "SIGINT",
+            vm_id: "vm-a".into(),
+        };
+        assert!(
+            !runs_on(&Err(given_back.into()), true, false),
+            "it runs already"
+        );
+    }
+
     #[test]
     fn a_serve_socket_the_server_already_removed_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();

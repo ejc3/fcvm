@@ -2522,8 +2522,12 @@ pub fn snapshots_over(parent: &str) -> anyhow::Result<Vec<String>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        // A lock file beside the snapshots is not a directory.
-        if entry.path().is_dir() && snapshot_parent(&name)?.as_deref() == Some(parent) {
+        // A create's own directory is no snapshot, though it can hold a whole one: the one that
+        // it has just replaced. A lock file beside the snapshots is not a directory.
+        if !name.ends_with(".creating")
+            && entry.path().is_dir()
+            && snapshot_parent(&name)?.as_deref() == Some(parent)
+        {
             over.push(name);
         }
     }
