@@ -107,7 +107,9 @@ without the family, or (for the IPv4 run) a runner that also reaches IPv6, since
 pass says nothing about IPv4-only viewers. Its output names tiles by id with fixed error text,
 never a URL, host name or token. It runs after every coordinator and web deploy to staging
 and daily; a failure fails the job on main and opens or updates the `fleet-viewer-smoke`
-issue.
+issue. A coordinator release ends only when the coordinator's `/version` names the released
+commit (`publish.py --await-handover`, 180 s at most), because with a standby the release
+function returns before the new coordinator takes the lease.
 
 The image release gate uses the same smoke, and holds the staging queue (the concurrency group
 `fleet-viewer-smoke`) from the placement it reads first to its decision. A failed smoke does
