@@ -90,15 +90,14 @@ func run(_ words: [String]) async throws -> Int32 {
     let a = try Arguments(rest, flags: [])
     guard a.plain.count == 1 else { throw Failure("fcvm snapshot rm TAG") }
     let tag = try checked(a.plain[0], "snapshot")
-    guard let lock = try store.lock("tag-\(tag)") else { throw Failure("snapshot \(tag) is in use") }
+    guard let lock = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { lock.release() }
     guard FileManager.default.fileExists(atPath: store.snapshot(tag).path) else { throw Failure("there is no snapshot \(tag)") }
     // Renamed first, so that a remove cut short never leaves half a snapshot under its name.
-    let gone = store.snapshots.appending(path: Store.removing + UUID().uuidString)
-    guard rename(store.snapshot(tag).path, gone.path) == 0 else { throw Failure("removing \(tag): \(errnoText())") }
-    // A VM starting now may be removing it too.
+    let gone = store.snapshots.appending(path: ".rm-\(tag)")
     try? FileManager.default.removeItem(at: gone)
-    guard !FileManager.default.fileExists(atPath: gone.path) else { throw Failure("\(tag) is removed, but its files could not be deleted: \(gone.path)") }
+    guard rename(store.snapshot(tag).path, gone.path) == 0 else { throw Failure("removing \(tag): \(errnoText())") }
+    try FileManager.default.removeItem(at: gone)
     return 0
   case ("snapshot", "ls"):
     for dir in try FileManager.default.contentsOfDirectory(atPath: store.snapshots.path).sorted() where !dir.hasPrefix(".") { print(dir) }

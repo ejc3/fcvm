@@ -11,67 +11,76 @@ struct StoreTests {
     store = try Store(root: root, slots: root.appending(path: "slots"))
   }
 
-  /// A VM's directory as `Owner` leaves it while it runs.
-  func vm(_ id: String, name: String) throws -> Lock {
-    let dir = store.vms.appending(path: id)
+  /// A VM in slot `n`, with files as `Owner` leaves them while it runs. Its process ends when the lock is released.
+  func vm(_ n: Int, name: String, in other: Store? = nil) throws -> (dir: URL, lock: Lock) {
+    let dir = (other ?? store).vms.appending(path: name)
+    try store.use(n, for: dir)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-    try writeJSON(State(id: id, name: name, pid: getpid(), snapshot: nil, slot: nil), dir.appending(path: "state.json"))
-    return try #require(try Lock(dir.appending(path: "lock")))
+    try writeJSON(State(id: name, name: name, pid: getpid(), snapshot: nil, slot: n), dir.appending(path: "state.json"))
+    try Data("disk".utf8).write(to: dir.appending(path: "disk.img"))
+    return (dir, try #require(try Lock(dir.appending(path: "lock"))))
   }
 
   func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
 
   @Test func aLockExcludesUntilItIsReleased() throws {
-    let first = try #require(try store.lock("slot-1"))
-    #expect(try store.lock("slot-1") == nil)
-    #expect(try store.lock("slot-1", shared: true) == nil)
+    let first = try #require(try store.lock(tag: "t"))
+    #expect(try store.lock(tag: "t") == nil)
+    #expect(try store.lock(tag: "t", shared: true) == nil)
     first.release()
-    let reader = try #require(try store.lock("slot-1", shared: true))
-    #expect(try store.lock("slot-1", shared: true) != nil)
-    #expect(try store.lock("slot-1") == nil)
+    let reader = try #require(try store.lock(tag: "t", shared: true))
+    #expect(try store.lock(tag: "t", shared: true) != nil)
+    #expect(try store.lock(tag: "t") == nil)
     reader.release()
   }
 
-  @Test func reclaimRemovesAKilledVMAndItsHalfMadeSnapshotAndKeepsALiveOne() throws {
-    let live = try vm("live", name: "a")
-    try vm("dead", name: "b").release()
-    for name in [".save-live", ".save-dead", ".rm-x", "kept"] {
-      try FileManager.default.createDirectory(at: store.snapshot(name), withIntermediateDirectories: false)
-    }
+  @Test func onlyVMsWhoseProcessIsThereAreRunning() throws {
+    let a = try vm(1, name: "a"), b = try vm(2, name: "b")
+    #expect(try store.running().map(\.name) == ["a", "b"])
+    b.lock.release()
     #expect(try store.running().map(\.name) == ["a"])
-    try store.reclaim()
-    #expect(exists(store.vms.appending(path: "live")) && !exists(store.vms.appending(path: "dead")))
-    #expect(exists(store.snapshot(".save-live")) && !exists(store.snapshot(".save-dead")) && !exists(store.snapshot(".rm-x")) && exists(store.snapshot("kept")))
-    live.release()
+    try FileManager.default.removeItem(at: a.dir)
+    #expect(try store.running().isEmpty)
+    a.lock.release()
   }
 
-  @Test func aSlotAndADirectoryWaitForTheProcessThatStillHasTheDiskOpen() async throws {
-    try vm("dead", name: "b").release()
-    let disk = store.vms.appending(path: "dead/disk.img")
-    try Data("disk".utf8).write(to: disk)
-    try store.use(1, for: disk)
-    let helper = Process()
+  @Test func aVMThatTakesBothSlotsIsListedOnce() throws {
+    let base = try vm(1, name: "base")
+    try store.use(2, for: base.dir)
+    #expect(try store.running().map(\.name) == ["base"])
+    base.lock.release()
+  }
+
+  @Test func theNextVMInASlotRemovesWhatAKilledOneLeftInAnyDataDirectory() async throws {
+    let other = try Store(root: store.root.appending(path: "other"), slots: store.slots)
+    let dead = try vm(1, name: "dead", in: other), live = try vm(2, name: "live")
+    dead.lock.release()
+    for dir in [store.staging(dead.dir), store.staging(live.dir), other.snapshot("kept")] {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    }
+    let slot = try #require(try await store.slot(1))
+    #expect(!exists(dead.dir) && !exists(store.staging(dead.dir)) && exists(other.snapshot("kept")))
+    #expect(exists(live.dir) && exists(store.staging(live.dir)))
+    #expect(try await other.slot(1) == nil)
+    slot.release()
+    live.lock.release()
+  }
+
+  @Test func aSlotWaitsForTheProcessThatStillHasTheDiskOpen() async throws {
+    let dead = try vm(1, name: "dead")
+    dead.lock.release()
+    let disk = dead.dir.appending(path: "disk.img"), helper = Process()
     helper.executableURL = URL(filePath: "/bin/cat")
     helper.standardInput = Pipe()
     helper.standardError = try FileHandle(forUpdating: disk)
     try helper.run()
     #expect(try users(of: disk) == [helper.processIdentifier])
     await #expect(throws: Failure.self) { try await store.slot(1, patience: .milliseconds(200)) }
-    try store.reclaim()
     #expect(exists(disk))
     helper.terminate()
     helper.waitUntilExit()
     #expect(try await store.slot(1) != nil)
-    try store.reclaim()
     #expect(!exists(disk))
-  }
-
-  @Test func twoDataDirectoriesShareTheSlots() async throws {
-    let other = try Store(root: store.root.appending(path: "other"), slots: store.slots)
-    let held = try #require(try await store.slot(1))
-    #expect(try await other.slot(1) == nil)
-    held.release()
-    #expect(try await other.slot(1) != nil)
   }
 
   @Test func aLinkedDiskIsRefused() throws {

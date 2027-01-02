@@ -64,8 +64,9 @@ none of which macOS has. The two share the names of the main commands, and no co
    guest changes. What does not work: another MAC address in the configuration (the restore fails), and changing it in
    the guest (macOS ignores it).
 4. **The framework's helper process outlives its VM's owner for a moment.** It still counts against the limit and still
-   writes to the disk. An owner waits until nobody has the disk open. A slot names its VM's disk, so after an owner is
-   killed the next VM in the slot waits for the same thing. It also removes the directory.
+   writes to the disk, so an owner waits until nobody has the disk open. A slot records its VM's directory. After an
+   owner is killed, the next VM in the slot waits for the helper too, and then removes that directory and any snapshot
+   it had begun, whichever data directory they are in. Nothing searches for VMs.
 5. **A snapshot is the memory, the disk, the firmware's storage and the configuration, taken together.** The disk is
    complete only after the helper has ended, so saving ends the VM: `--stop` is required. The files are gathered in a
    directory named after the VM and published with one rename. An existing tag is refused. If the last steps fail, the

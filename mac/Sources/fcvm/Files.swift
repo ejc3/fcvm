@@ -80,7 +80,8 @@ func checked(_ name: String, _ what: String) throws -> String {
 
 struct Store {
   let root: URL
-  /// The slots' locks. They are the account's, whatever the data directory, because the two network cards are.
+  /// The account's two slots, whatever the data directory, because the two network cards are the account's. Each has a
+  /// lock its VM holds and a record of that VM's directory, so nothing ever searches for VMs.
   let slots: URL
   var vms: URL { root.appending(path: "vms") }
   var snapshots: URL { root.appending(path: "snapshots") }
@@ -101,59 +102,50 @@ struct Store {
     return try Store(root: own, slots: slots)
   }
 
-  /// Takes slot `n`, or returns nil when a VM has it. A slot names its VM's disk, so the next VM can wait for the helper
-  /// of one that was killed.
+  func snapshot(_ tag: String) -> URL { snapshots.appending(path: tag) }
+
+  /// Held while a snapshot is read (shared), made or removed.
+  func lock(tag: String, shared: Bool = false) throws -> Lock? { try Lock(locks.appending(path: "tag-\(tag)"), shared: shared) }
+
+  private func last(_ n: Int) -> URL? {
+    (try? String(contentsOf: slots.appending(path: "\(n).vm"), encoding: .utf8)).map { URL(filePath: $0, directoryHint: .isDirectory) }
+  }
+
+  /// Takes slot `n`, or returns nil when a VM has it. What the slot's last VM left is removed first, if it was killed:
+  /// its directory, and a snapshot it had begun. Its helper process may still be running, and this waits for it.
   func slot(_ n: Int, patience: Duration = .seconds(30)) async throws -> Lock? {
     guard let lock = try Lock(slots.appending(path: "\(n)")) else { return nil }
-    if let last = try? String(contentsOf: slots.appending(path: "\(n).disk"), encoding: .utf8) {
-      try await closed(URL(filePath: last), patience: patience)
-    }
+    guard let dir = last(n), dir.deletingLastPathComponent().lastPathComponent == "vms" else { return lock }
+    try await closed(dir.appending(path: "disk.img"), patience: patience)
+    try? FileManager.default.removeItem(at: staging(dir))
+    try? FileManager.default.removeItem(at: dir)
     return lock
   }
 
-  /// Called with the slot taken and before its VM is made.
-  func use(_ n: Int, for disk: URL) throws { try Data(disk.path.utf8).write(to: slots.appending(path: "\(n).disk"), options: .atomic) }
+  /// Records the VM about to be made in slot `n`, before its directory is, so that a kill at any later point leaves a
+  /// way to find it.
+  func use(_ n: Int, for dir: URL) throws { try Data(dir.path.utf8).write(to: slots.appending(path: "\(n).vm"), options: .atomic) }
 
-  func lock(_ name: String, shared: Bool = false) throws -> Lock? {
-    try Lock(locks.appending(path: name), shared: shared)
+  /// Where the VM in `dir` gathers a snapshot before it is published.
+  func staging(_ dir: URL) -> URL {
+    dir.deletingLastPathComponent().deletingLastPathComponent().appending(path: "snapshots/.save-\(dir.lastPathComponent)")
   }
 
-  /// Held for the moment it takes to add a VM's directory or to find an abandoned one, never while waiting.
-  func directory() throws -> Lock { try Lock(locks.appending(path: "directory"), wait: true)! }
-
-  func snapshot(_ tag: String) -> URL { snapshots.appending(path: tag) }
-
-  /// The running VMs, each with its directory. One whose process was killed is not listed: nobody holds its lock.
+  /// The running VMs: those in the slots whose process still holds its directory's lock.
   func running() throws -> [State] {
-    try FileManager.default.contentsOfDirectory(at: vms, includingPropertiesForKeys: nil).compactMap { dir in
-      guard FileManager.default.fileExists(atPath: dir.appending(path: "lock").path), try Lock(dir.appending(path: "lock"), shared: true) == nil
-      else { return nil }
-      return try? readJSON(State.self, dir.appending(path: "state.json"))
-    }.sorted { $0.name < $1.name }
+    var found: [State] = []
+    for dir in (1...2).compactMap(last) {
+      // The directory can go at any moment, and then the VM has ended.
+      guard let state = try? readJSON(State.self, dir.appending(path: "state.json")), !found.contains(where: { $0.id == state.id }) else { continue }
+      do {
+        if try Lock(dir.appending(path: "lock"), shared: true) == nil { found.append(state) }
+      } catch where !FileManager.default.fileExists(atPath: dir.path) { continue }
+    }
+    return found
   }
 
-  /// Removes what killed processes left: the directories of VMs that nobody holds and nobody has open, saves that were
-  /// cut short, and snapshots that were being removed.
-  func reclaim() throws {
-    for dir in try FileManager.default.contentsOfDirectory(at: vms, includingPropertiesForKeys: nil) {
-      let adding = try directory()
-      let abandoned = FileManager.default.fileExists(atPath: dir.path) ? try Lock(dir.appending(path: "lock")) : nil
-      adding.release()
-      guard let abandoned else { continue }
-      if try users(of: dir.appending(path: "disk.img")).isEmpty { try? FileManager.default.removeItem(at: dir) }
-      abandoned.release()
-    }
-    for dir in try FileManager.default.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil) {
-      let name = dir.lastPathComponent
-      let id = name.hasPrefix(Store.saving) ? String(name.dropFirst(Store.saving.count)) : nil
-      // A save works in a directory named after its VM, and the VM's directory is there until the save is done.
-      if name.hasPrefix(Store.removing) || id.map({ !FileManager.default.fileExists(atPath: vms.appending(path: $0).path) }) == true {
-        try? FileManager.default.removeItem(at: dir)
-      }
-    }
-  }
-
-  static let saving = ".save-", removing = ".rm-"
+  /// Held between looking for a name among the running VMs and adding a VM of that name.
+  func names() throws -> Lock { try Lock(slots.appending(path: "names"), wait: true)! }
 }
 
 func writeJSON(_ value: some Encodable, _ to: URL) throws {

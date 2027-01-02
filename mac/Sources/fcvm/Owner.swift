@@ -34,7 +34,7 @@ import Foundation
     case .snapshot(let t):
       tag = t
       guard FileManager.default.fileExists(atPath: store.snapshot(t).path) else { throw Failure("there is no snapshot \(t)") }
-      guard let shared = try store.lock("tag-\(t)", shared: true) else { throw Failure("snapshot \(t) is being made or removed") }
+      guard let shared = try store.lock(tag: t, shared: true) else { throw Failure("snapshot \(t) is being made or removed") }
       (reading, source) = (shared, store.snapshot(t))
       guard FileManager.default.fileExists(atPath: source.path) else { throw Failure("there is no snapshot \(t)") }
       spec = try readJSON(Spec.self, source.appending(path: "config.json"))
@@ -51,17 +51,16 @@ import Foundation
     guard slots.count == (tag == nil ? 2 : 1) else {
       throw Failure(tag == nil ? "a VM to be saved needs both slots, and another VM is running" : "two VMs are running, and macOS allows no more")
     }
-    try store.reclaim()
 
     let id = UUID().uuidString.prefix(8).lowercased()
     let dir = store.vms.appending(path: id), state = State(id: id, name: name, pid: getpid(), snapshot: tag, slot: slot)
-    let adding = try store.directory()
+    let naming = try store.names()
     guard try !store.running().contains(where: { $0.name == name }) else { throw Failure("a VM named \(name) is running") }
+    for n in slot.map({ [$0] }) ?? [1, 2] { try store.use(n, for: dir) }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    guard let mine = try Lock(dir.appending(path: "lock")) else { throw Failure("another fcvm took this VM's new directory: run it again") }
-    for n in slot.map({ [$0] }) ?? [1, 2] { try store.use(n, for: dir.appending(path: "disk.img")) }
+    let mine = try Lock(dir.appending(path: "lock"), wait: true)!
     try writeJSON(state, dir.appending(path: "state.json"))
-    adding.release()
+    naming.release()
     let owner = Owner(store, spec, state, dir, [mine], slots)
     let status: Int32
     do {
@@ -175,14 +174,14 @@ import Foundation
   private func save(_ tag: String) async throws {
     guard state.slot == nil else { throw Failure("a copy of a snapshot has one network card plugged in: save a VM made by `fcvm vm run`") }
     guard state.status == .ready else { throw Failure("\(state.name) is \(state.status.rawValue)") }
-    guard let writing = try store.lock("tag-\(tag)") else { throw Failure("snapshot \(tag) is in use") }
+    guard let writing = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { writing.release() }
     let final = store.snapshot(tag)
     guard !FileManager.default.fileExists(atPath: final.path) else { throw Failure("snapshot \(tag) exists: remove it first") }
     let leases = (try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)) ?? ""
     for card in Spec.cards where leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
     state.status = .saving
-    let staging = store.snapshots.appending(path: Store.saving + state.id)
+    let staging = store.staging(dir)
     do {
       guard let ssh = find(), try await ssh.run(["sync"], quiet: true, limit: 60) == 0 else { throw Failure("the guest does not answer ssh") }
       try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -201,7 +200,7 @@ import Foundation
       }
       guard rename(staging.path, final.path) == 0 else { throw Failure("publishing \(tag): \(errnoText())") }
     } catch {
-      // The VM has ended and these files are all there is of it, so they stay, out of `reclaim`'s reach.
+      // The VM has ended and these files are all there is of it, so they stay, where no later VM removes them.
       let kept = store.root.appending(path: "failed-\(state.id)")
       try? FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
       try? FileManager.default.moveItem(at: staging, to: kept.appending(path: "snapshot"))
@@ -214,7 +213,7 @@ import Foundation
     slots.forEach { $0.release() }
   }
 
-  /// Ends the VM and removes its files. A helper that will not end keeps them, for the next VM's `reclaim` to wait on.
+  /// Ends the VM and removes its files. A helper that will not end keeps them, for the slot's next VM to wait on.
   private func finish() async throws {
     if let path = try? Control.path(state.id) { unlink(path) }
     try await machine?.end()
