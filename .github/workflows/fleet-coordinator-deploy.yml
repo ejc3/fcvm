@@ -176,7 +176,15 @@ jobs:
           LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
           # The lane build the order step paired with this commit (empty with the lane off).
           PAIRED_LANE_DIGEST: ${{ steps.order.outputs.lane_digest }}
-        run: python3 -B fleet/coord/publish.py
+          # --await-handover asks the coordinator's /version, as the smoke does.
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        # Then wait until the released coordinator answers: with a standby, the release returns before it
+        # takes over, and the smoke would test the one that is leaving. In this step, so that a release
+        # with no handover is not offered to prod (prod_release.py released reads this step's conclusion).
+        run: python3 -B fleet/coord/publish.py --await-handover
 
   # The viewer-path smoke against the new coordinator: every mode's tiles from an IPv4-only
   # viewer and an IPv6 one, the relaunch and fresh launch names. A failure fails this run and
