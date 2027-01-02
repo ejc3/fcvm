@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Context, Result};
 
-use crate::cli::{NetworkMode, ProxyArgs, ProxyCommands, RootlessStack, RunArgs, SnapshotRunArgs};
+use crate::cli::{
+    NetworkMode, ProxyArgs, ProxyCommands, ProxyForgetArgs, RootlessStack, RunArgs, SnapshotRunArgs,
+};
 use crate::firecracker::FcNetworkMode;
 use crate::network::GuestPort;
 use crate::proxy::client::Proxies;
@@ -54,29 +56,7 @@ pub async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
             let ready = || println!("listening on {address}");
             crate::proxy::server::serve(listener, config, cancel, ready).await
         }
-        ProxyCommands::Forget(forget) => {
-            let store = Store::open(&forget.store)?;
-            let addresses = match forget.ended {
-                true => store.addresses()?,
-                false => forget.addresses,
-            };
-            for address in addresses {
-                let Some((document, version)) = store.read(address)? else {
-                    bail!("no VM has the address {address}");
-                };
-                if document.ended || forget.force {
-                    if !store.forget(address, &version)? {
-                        bail!("the VM at {address} has changed meanwhile");
-                    }
-                    println!("{address}");
-                } else if !forget.ended {
-                    bail!(
-                        "the VM at {address} has not ended, as far as its proxies know (--force)"
-                    );
-                }
-            }
-            Ok(())
-        }
+        ProxyCommands::Forget(args) => tokio::task::spawn_blocking(move || forget(args)).await?,
         ProxyCommands::Certs(certs) => {
             for made in crate::proxy::tls::make(&certs.dir, &certs.hosts)? {
                 println!("{}", made.display());
@@ -84,6 +64,28 @@ pub async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn forget(args: ProxyForgetArgs) -> Result<()> {
+    let store = Store::open(&args.store)?;
+    let addresses = match args.ended {
+        true => store.addresses()?,
+        false => args.addresses,
+    };
+    for address in addresses {
+        let Some((document, version)) = store.read(address)? else {
+            bail!("no VM has the address {address}");
+        };
+        if document.ended || args.force {
+            if !store.forget(address, &version)? {
+                bail!("the VM at {address} has changed meanwhile");
+            }
+            println!("{address}");
+        } else if !args.ended {
+            bail!("the VM at {address} has not ended, as far as its proxies know (--force)");
+        }
+    }
+    Ok(())
 }
 
 /// The proxies of `--proxy` and `--proxy-tls`.

@@ -22,6 +22,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+mod bucket;
 pub mod client;
 pub mod document;
 pub mod kernel;

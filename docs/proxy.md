@@ -144,15 +144,20 @@ that is alone. Without it, each VM has an address from `--network` (100.64.0.0/1
 is routed on your network:
 
 ```bash
-fcvm proxy serve --proxy-tls tls/proxy --store /shared/fcvm-proxy --network 100.64.0.0/16
+fcvm proxy serve --proxy-tls tls/proxy --store s3://BUCKET/fcvm-proxy --network 100.64.0.0/16
 ```
 
-- **Give both proxies the same `--store`**, on a file system that both machines mount and that
-  supports file locks between them, such as NFSv4 without `nolock` or `local_lock`. Never give one
-  of them a copy, and never put an old copy back: two hosts could then run the same VM. A host
-  refuses a proxy whose store is another one, but it cannot tell a copy. While a proxy cannot reach
-  the store, the tunnels it has go on, but no host can connect to it again and no VM can move
-  through it.
+- **Give both proxies the same `--store`.** An S3 bucket is the simplest: `--store
+  s3://BUCKET/PREFIX`, with the region in `AWS_REGION` on a machine outside EC2, and credentials
+  from the machine's role or the environment that allow `s3:GetObject`, `s3:PutObject`,
+  `s3:DeleteObject` and `s3:ListBucket`. Another service that speaks S3 can be named in
+  `AWS_ENDPOINT_URL_S3`. It must honour `If-Match` and `If-None-Match` on writes, and the proxy does
+  not start if it finds that it does not. A directory works too, on a file system that both machines
+  mount and that supports file locks between them, such as NFSv4 without `nolock` or `local_lock`.
+- **Never give one proxy a copy of the store, and never put an old copy back**: two hosts could then
+  run the same VM. A host refuses a proxy whose store is another one, but it cannot tell a copy.
+  While a proxy cannot reach the store, the tunnels it has go on, but no host can connect to it
+  again and no VM can move through it.
 - **Give every VM both proxies**: `--proxy one.example:7443 --proxy two.example:7443`. Its host
   keeps a tunnel to each, and turns to the other when one has been silent for about a second.
 - **Announce the VMs' addresses to your routers.** Each proxy keeps a route for every VM in routing

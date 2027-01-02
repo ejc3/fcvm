@@ -56,7 +56,7 @@ announcing a tunnel without its age (`breaks_stale`) or a host's choice without 
 
 ## What is assumed
 
-- A store does not forget a write it has answered. `Store` syncs the file and its directory first.
+- A store does not forget a write it has answered. `Store` syncs the file and its directory first, or has S3's answer. An old copy that is put back breaks this.
 - Hosts are honest: the epoch and nonce a host sends are those of its snapshot and its VMM.
 - Nonces are random and never repeat, and no two processes have one at the same time.
 - The mark that a VM moves or is over is set in one step, by whichever comes first

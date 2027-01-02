@@ -118,7 +118,9 @@ impl Machine {
         let Self { name, here, there } = &machine;
         for command in [
             format!("ip netns add {name}"),
-            format!("ip link add {name} type veth peer name eth0 netns {name}"),
+            // With an address of its own: udev gives one that has none another, a moment after the
+            // other end has learned the first.
+            format!("ip link add {name} address 02:00:00:00:00:01 type veth peer name eth0 netns {name}"),
             format!("ip addr add {here}/30 dev {name}"),
             format!("ip link set {name} up"),
             format!("ip -n {name} addr add {there}/30 dev eth0"),

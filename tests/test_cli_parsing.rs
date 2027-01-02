@@ -862,6 +862,8 @@ fn the_proxy_needs_no_rootfs_config() {
         .args(["proxy", "certs", "tls", "--host", "a"])
         .current_dir(empty.path())
         .env_clear()
+        // Refused by whoever looks for one, or the host's own in /etc/fcvm would be found.
+        .env("FCVM_CONFIG_DIR", "relative")
         .env("HOME", empty.path())
         .output()
         .unwrap();

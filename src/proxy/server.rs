@@ -90,7 +90,8 @@ pub async fn serve(
     ready: impl FnOnce(),
 ) -> Result<()> {
     let acceptor = super::tls::server(&config.tls)?;
-    let store = Store::open(&config.store)?;
+    let place = config.store.clone();
+    let store = on_disk(move || Store::open(&place)).await?;
     let settings = config.kernel.clone();
     let (kernel, tun) = tokio::task::spawn_blocking(move || Kernel::take(settings)).await??;
     let proxy = Arc::new(Proxy {
@@ -410,24 +411,18 @@ impl Proxy {
             before.extend(tunnels.keys());
         }
         let store = self.store.clone();
-        let found = on_disk(move || {
-            let read = |address| (address, store.read(address));
-            let addresses = store.addresses()?.into_iter();
-            Ok(addresses.map(read).collect::<Vec<_>>())
-        });
-        let mut found: Found = found.await?.into_iter().collect();
+        let mut found = on_disk(move || store.survey()).await?;
         // One that was opened meanwhile was not there before, and is left alone.
         for address in gone(before, &found) {
             self.close(address);
         }
-        found.retain(|_, document| !matches!(document, Ok(Some((document, _))) if document.ended));
+        found.retain(|_, document| !matches!(document, Ok(document) if document.ended));
         for (address, document) in found {
             match document {
-                Ok(Some((document, _))) => {
+                Ok(document) => {
                     self.ways().open.insert(address, document.published);
                     self.announce(address);
                 }
-                Ok(None) => {}
                 // One bad document must not hide the others.
                 Err(error) => warn!(error = %format!("{error:#}"), "a VM's document"),
             }
@@ -635,14 +630,12 @@ fn servable(published: &[PortMapping], nat: bool) -> Result<(), String> {
     Ok(())
 }
 
-type Found = BTreeMap<Ipv4Addr, Result<Option<(Document, super::document::Version)>>>;
-
 /// The VMs of `before` that have ended or are forgotten. Whether one has a tunnel does not count:
 /// its host may be connecting again just now.
-fn gone(before: Vec<Ipv4Addr>, found: &Found) -> Vec<Ipv4Addr> {
+fn gone(before: Vec<Ipv4Addr>, found: &BTreeMap<Ipv4Addr, Result<Document>>) -> Vec<Ipv4Addr> {
     let is_gone = |address: &Ipv4Addr| match found.get(address) {
-        Some(Ok(Some((document, _)))) => document.ended,
-        Some(Ok(None)) | None => true,
+        Some(Ok(document)) => document.ended,
+        None => true,
         Some(Err(_)) => false,
     };
     before.into_iter().filter(is_gone).collect()
@@ -707,12 +700,7 @@ mod tests {
             store.write(address(n), None, &document).unwrap();
         }
         std::fs::write(directory.path().join("100.64.0.3.json"), "{").unwrap();
-        let found: Found = store
-            .addresses()
-            .unwrap()
-            .into_iter()
-            .map(|address| (address, store.read(address)))
-            .collect();
+        let found = store.survey().unwrap();
         let before = (1..=4).map(address).collect();
         assert_eq!(gone(before, &found), [address(2), address(4)]);
     }
