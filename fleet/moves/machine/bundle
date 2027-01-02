@@ -4,11 +4,15 @@
 # a machine with the hosts' CPU: the VMs start from a memory image made here, and a snapshot
 # restores only on a CPU like the one it was made on.
 #
-# OLD_FCVM is the other build that the proxies are upgraded from and to. LEGO is the ACME client.
+# OLD_FCVM is the other build that the proxies are upgraded from and to, in a file named fcvm-COMMIT:
+# the page shows both builds' commits. COMMIT is this build's. LEGO is the ACME client.
 set -euo pipefail
 out=$(realpath -m "$1") old=$(realpath "$2") lego=$(realpath "$3") bird=$(realpath "$4") libssh=$(realpath "$5")
 cd "$(dirname "$0")/../../.."
 release=${RELEASE:-target/release}
+commit=${COMMIT:-$(git rev-parse --short=7 HEAD)} before=${old##*/fcvm-}
+[[ $commit =~ ^[0-9a-f]{7}$ && $before =~ ^[0-9a-f]{7}$ && $commit != "$before" ]] ||
+  { echo "bundle: $commit and $before are not two builds' commits" >&2; exit 1; }
 fcvm=$(realpath "$release/fcvm")
 image=${IMAGE:-localhost/fcvm-moves:dev}
 data=${FCVM_DATA_DIR:-/mnt/fcvm-btrfs}
@@ -24,11 +28,12 @@ end() {
 trap end EXIT
 
 chmod 755 "$dir"
-mkdir -p "$dir"/{bin,bird,builds/old,builds/new,assets/firecracker}
+mkdir -p "$dir"/{bin,bird,"builds/$before","builds/$commit",assets/firecracker}
 cp "$fcvm" "$release"/moves-{host,director,echo} "$dir/bin/"
 cp "$lego" "$dir/bin/lego"
-cp "$old" "$dir/builds/old/fcvm"
-cp "$fcvm" "$dir/builds/new/fcvm"
+cp "$old" "$dir/builds/$before/fcvm"
+cp "$fcvm" "$dir/builds/$commit/fcvm"
+ln -s "builds/$commit" "$dir/current"
 cp -r fleet/moves/machine "$dir/"
 cp rootfs-config.toml "$dir/"
 # The one library of BIRD that a stock Ubuntu does not have.

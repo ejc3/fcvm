@@ -128,10 +128,10 @@ StandardError=journal"
   proxy?)
     user moves
     network "$ROLE"
-    [ -e current ] || ln -s /opt/moves/builds/new current
     service moves-proxy "fcvm proxy" root "/opt/moves/current/fcvm proxy serve --listen 0.0.0.0:7443 --network $PREFIX --proxy-tls /etc/moves/tls --store $STORE"
-    jq -n --arg store "$STORE" '{proxy: {
-      builds: ["/opt/moves/builds/old", "/opt/moves/builds/new"], current: "/opt/moves/current", store: $store,
+    builds=$(printf '%s\n' /opt/moves/builds/* | jq -R . | jq -s .)
+    jq -n --arg store "$STORE" --argjson builds "$builds" '{proxy: {
+      builds: $builds, current: "/opt/moves/current", store: $store,
       restart: ["systemctl", "restart", "moves-proxy"], kill: ["systemctl", "kill", "-s", "KILL", "moves-proxy"]}}' > /etc/moves/host.json
     cat > /etc/sudoers.d/moves <<END
 Defaults!/opt/moves/machine/as-root env_keep += "SSH_ORIGINAL_COMMAND"
