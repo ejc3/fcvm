@@ -2,12 +2,13 @@ import Lean
 import SlotVerify.Spec
 import SlotVerify.Proofs
 import SlotVerify.Breaks
+import SlotVerify.Table
 
 /-!
 # What each theorem rests on
 
 The same sweep as `DirectorVerify/Axioms.lean`: Lean's three axioms and nothing else, and for every rule a run that ends
-badly without it.
+badly without it. Then the check that `table.txt`, which the Swift test compares the real owner with, is this model's.
 -/
 
 open Lean Elab Command in
@@ -41,7 +42,7 @@ elab "#check_slot_axioms" : command => do
       let extra := axioms.toList.filter (!allowed.contains ·)
       if !extra.isEmpty then bad := bad.push s!"{name} depends on {extra}"
     | _ => pure ()
-  let must : List Name := [`Slot.good, `Slot.starts_again]
+  let must : List Name := [`Slot.good, `Slot.follows, `Slot.starts_again]
   if must.any (!theorems.contains ·) then
     throwError "the axiom sweep found {theorems.size} theorems in {lib} and not the ones it must"
   -- and for every rule there is, a run that ends badly without that rule
@@ -52,4 +53,7 @@ elab "#check_slot_axioms" : command => do
     throwError "declarations resting on more than Lean's three axioms:\n{"\n".intercalate bad.toList}"
 
 -- The sweep, last: everything above is looked at. Nothing goes below this line.
+
+#guard Slot.Table.text == include_str "table.txt"
+
 #check_slot_axioms

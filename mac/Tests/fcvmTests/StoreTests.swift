@@ -12,11 +12,11 @@ struct StoreTests {
   }
 
   /// A VM in slot `n`, with files as `Owner` leaves them while it runs. Its process ends when the lock is released.
-  func vm(_ n: Int, name: String, in other: Store? = nil) throws -> (dir: URL, lock: Lock) {
+  func vm(_ n: Int, name: String, in other: Store? = nil, of tag: String? = nil) throws -> (dir: URL, lock: Lock) {
     let dir = (other ?? store).vms.appending(path: name)
     try store.use(n, for: dir)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-    try writeJSON(State(id: name, name: name, pid: getpid(), snapshot: nil, slot: n), dir.appending(path: "state.json"))
+    try writeJSON(State(id: name, name: name, pid: getpid(), snapshot: tag, slot: n), dir.appending(path: "state.json"))
     try Data("disk".utf8).write(to: dir.appending(path: "disk.img"))
     return (dir, try #require(try Lock(dir.appending(path: "lock"))))
   }
@@ -213,6 +213,35 @@ struct StoreTests {
     #expect(taken?.1 == 2)
     await #expect(throws: Failure.self) { try await store.slots(both: false) }
     _ = taken
+  }
+
+  /// `verify/SlotVerify/Table.lean` writes the same lines from the model that is proved.
+  @Test func theOwnerDecidesAsTheModelDoes() throws {
+    let all = [false, true]
+    func yes(_ what: String, _ b: Bool) -> String { b ? what : "no \(what)" }
+    var lines: [String] = []
+    for s in State.Status.allCases { for e in Event.allCases { lines.append("\(s), \(e): \(s.after(e).map { "\($0)" } ?? "refused")") } }
+    for h in all { for m in all { for f in all { lines.append("left: \(yes("helper", h)), \(yes("mark", m)), \(yes("files", f)): \(Left(helper: h, mark: m, files: f))") } } }
+    for s in all { for a in all { for h in all { lines.append("other: \(yes("same snapshot", s)), \(yes("alive", a)), \(yes("helper", h)): \(Turn(sameSnapshot: s, alive: a, helper: h))") } } }
+    let table = URL(filePath: #filePath).appending(path: "../../../../verify/SlotVerify/table.txt").standardizedFileURL
+    #expect(try String(contentsOf: table, encoding: .utf8) == lines.map { $0 + "\n" }.joined())
+  }
+
+  @Test func oneCopyOfASnapshotRunsAtATime() async throws {
+    let copy = try vm(1, name: "copy", of: "t")
+    await #expect(throws: Failure.self) { try await store.alone("t") }
+    try await store.alone("other")
+    copy.lock.release()
+    // Killed, and its helper has the disk open.
+    let helper = Process()
+    helper.executableURL = URL(filePath: "/usr/bin/tail")
+    helper.arguments = ["-f", copy.dir.appending(path: "disk.img").path]
+    helper.standardOutput = FileHandle.nullDevice
+    try helper.run()
+    while try users(of: copy.dir.appending(path: "disk.img")).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+    await #expect(throws: Failure.self) { try await store.alone("t", patience: .milliseconds(50)) }
+    helper.terminate()
+    try await store.alone("t")
   }
 
   @Test func aMarkLeftAfterASnapshotWasPublishedKeepsNothing() async throws {

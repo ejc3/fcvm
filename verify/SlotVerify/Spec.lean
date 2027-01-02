@@ -1,10 +1,11 @@
 /-!
 # The two VM slots of fcvm for macOS
 
-`mac/Sources/fcvm`: `Owner.swift` (a VM's process, from its start to its end) and `Files.swift` (`Store`: the slots and
-their records). macOS allows two macOS VMs, and each of the two slots has a network card that a saved VM knows. Every VM
-runs in a process of its own. A helper process of Apple's framework has the disk open and can outlive it. Any process can
-be killed between any two steps, and then nothing of its code runs.
+`mac/Sources/fcvm`: `Owner.swift` (a VM's process, from its start to its end), `Save.swift` and `Files.swift` (`Store`: the
+slots and their records). macOS allows two macOS VMs, and each of the two slots has a network card that a saved VM knows. A
+snapshot also holds its VM's identity key, which one VM at a time can use. Every VM runs in a process of its own. A helper
+process of Apple's framework has the disk open and can outlive it. Any process can be killed between any two steps, and
+then nothing of its code runs. Every call to the system can fail.
 
 VMs are numbered by the order nobody knows in advance: there is no limit to how many there have been.
 -/
@@ -22,16 +23,26 @@ structure Rules where
   waits : Bool := true
   /-- It removes what that VM left, before it writes its own record. -/
   cleans : Bool := true
+  /-- It does not go on in a slot when that fails. -/
+  insists : Bool := true
+  /-- A copy starts only when no other copy of its snapshot runs, or has left a helper. -/
+  oneCopy : Bool := true
   /-- A VM writes its record before it makes its directory. -/
   recordsFirst : Bool := true
   /-- A process waits for its own VM's helper before it moves or removes the disk. -/
   ends : Bool := true
   /-- A save marks the VM's directory before it ends the VM. -/
   marksFirst : Bool := true
+  /-- When the memory cannot be written, the mark goes only if the VM runs on. -/
+  asksFirst : Bool := true
+  /-- A VM that has ended takes no other save. -/
+  once : Bool := true
   /-- Nobody removes what is marked. -/
   heeds : Bool := true
   /-- The mark goes only when the snapshot is there. -/
   unmarksLast : Bool := true
+  /-- A lock that is given back is free at once. Closing its file is not enough: a program being started has a copy. -/
+  unlocks : Bool := true
   deriving DecidableEq
 
 def asDesigned : Rules := {}
@@ -78,7 +89,7 @@ structure VM where
   disk : Disk := .none
   /-- The file `keep` is in its directory. -/
   mark : Bool := false
-  /-- A save ended this VM: its files are all there is of it. -/
+  /-- It ended while it was being saved: its files are all there is of it. -/
   owed : Bool := false
 
 structure State where
@@ -87,12 +98,6 @@ structure State where
   lock : Slot → Option Nat := fun _ => none
   /-- The slot's record: the VM that was last made in it. -/
   last : Slot → Option Nat := fun _ => none
-  /-- What has happened so far: a VM gave up because a slot was taken, -/
-  refused : Bool := false
-  /-- some VM had the slots that it needs, -/
-  served : Bool := false
-  /-- a process was killed, or waited for a helper in vain. -/
-  trouble : Bool := false
 
 def init : State := {}
 
@@ -103,25 +108,94 @@ def State.set (s : State) (v : Nat) (to : VM) : State :=
 def State.free (s : State) (v : Nat) : State :=
   { s with lock := fun x => if s.lock x = some v then none else s.lock x }
 
+/-- `v` gives its slots back. -/
+def State.give (r : Rules) (s : State) (v : Nat) : State := if r.unlocks then s.free v else s
+
 /-- `v` writes itself into the record of every slot that it has. -/
 def State.record (s : State) (v : Nat) : State :=
   { s with last := fun x => if s.lock x = some v then some v else s.last x }
 
-/-- A VM's directory and its unfinished snapshot are removed, unless they are marked. -/
+/-! ## The decisions, which `Table.lean` writes out for the Swift to be compared with -/
+
+inductive Left | wait | keep | remove
+  deriving DecidableEq, Repr
+
+/-- What to do with what a slot's last VM left. `files`: its disk or an unfinished snapshot is there. -/
+def dealWith (r : Rules) (helper mark files : Bool) : Left :=
+  if r.waits && helper then .wait else if r.heeds && mark && files then .keep else .remove
+
+inductive Turn | go | wait | refuse
+  deriving DecidableEq, Repr
+
+/-- Whether a copy may start, by another VM that a record names. -/
+def mayStart (r : Rules) (sameSnapshot runs helper : Bool) : Turn :=
+  if !(r.oneCopy && sameSnapshot) then .go else if runs then .refuse else if helper then .wait else .go
+
+/-- What a VM's process says of it. -/
+inductive Status | starting | ready | saving | ended
+  deriving DecidableEq, Repr
+
+inductive Event
+  /-- The guest takes commands, a save is asked for, -/
+  | answers | save
+  /-- the snapshot is made, there is none and the VM runs on, there is none and the VM has ended. -/
+  | made | runsOn | lost
+  deriving DecidableEq, Repr
+
+def Status.after : Status → Event → Option Status
+  | .starting, .answers => some .ready
+  | .ready, .save => some .saving
+  | .saving, .made => some .ended
+  | .saving, .runsOn => some .ready
+  | .saving, .lost => some .ended
+  | _, _ => none
+
+def At.status : At → Status
+  | .runs => .ready
+  | .saving | .ended | .moved | .published => .saving
+  | .stopping | .gone => .ended
+  | _ => .starting
+
+/-! ## The steps -/
+
+/-- From its record until it stops. -/
+def At.owns : At → Bool
+  | .recorded | .made | .runs | .saving | .ended | .moved | .published => true
+  | _ => false
+
+def VM.files (vm : VM) : Bool := vm.disk = .dir || vm.disk = .staging
+
+/-- A VM's directory and its unfinished snapshot are removed, unless they are to be kept. -/
 def VM.removed (r : Rules) (vm : VM) : VM :=
-  if r.heeds && vm.mark then vm
+  if dealWith r false vm.mark vm.files = .keep then vm
   else { vm with disk := if vm.disk = .snapshot then .snapshot else .none, mark := false }
 
+/-- It uses its snapshot's key, or is about to. -/
+def VM.active (vm : VM) : Bool := vm.here.owns || vm.helper
+
+/-- Every record lets the copy `v` start. -/
+def State.lets (s : State) (r : Rules) (of : Nat → Option Nat) (v : Nat) : Bool :=
+  [false, true].all fun x => match s.last x with
+    | none => true
+    | some u => mayStart r (u != v && (of v).isSome && of u == of v) (s.vms u).here.owns (s.vms u).helper = .go
+
 inductive Label
-  | take (v : Nat) | busy (v : Nat) | clean (v : Nat) | tired (v : Nat) | short (v : Nat)
+  | take (v : Nat) | busy (v : Nat) | clean (v : Nat) | cleanFails (v : Nat) | tired (v : Nat) | short (v : Nat)
   | record (v : Nat) | make (v : Nat) | start (v : Nat)
-  | save (v : Nat) | resume (v : Nat) | endForSave (v : Nat) | unmarkEarly (v : Nat) | move (v : Nat)
-  | publish (v : Nat) | unmark (v : Nat) | fail (v : Nat)
+  | save (v : Nat) | resume (v : Nat) | saveFails (v : Nat) | endForSave (v : Nat) | unmarkEarly (v : Nat) | move (v : Nat)
+  | publish (v : Nat) | unmark (v : Nat) | fail (v : Nat) | saveAgain (v : Nat)
   | stop (v : Nat) | leave (v : Nat) | kill (v : Nat) | helperEnds (v : Nat)
   deriving DecidableEq, Repr
 
-/-- One step. `both v`: `v` is made from an image, to be saved, and needs both slots. A copy of a snapshot needs one. -/
-def next (r : Rules) (both : Nat → Bool) (s : State) : Label → Option State
+/-- It is made from an image, to be saved, and has both cards plugged in. -/
+def both (of : Nat → Option Nat) (v : Nat) : Bool := (of v).isNone
+
+/-- Where a VM goes from a slot that is dealt with. -/
+def onward (of : Nat → Option Nat) (s : State) (v : Nat) (slot : Slot) : At :=
+  if both of v then (if slot = false then .second else if s.lock false = some v then .ready else .short) else .ready
+
+/-- One step. `of v`: the snapshot that `v` is a copy of. -/
+def next (r : Rules) (of : Nat → Option Nat) (s : State) : Label → Option State
   /- The slot it tries is free. -/
   | .take v =>
     let vm := s.vms v
@@ -134,34 +208,35 @@ def next (r : Rules) (both : Nat → Bool) (s : State) : Label → Option State
   | .busy v =>
     let vm := s.vms v
     if vm.here = .new ∧ s.lock false ≠ none then
-      if both v && r.inOrder then some { s.set v { vm with here := .gone } with refused := true }
+      if both of v && r.inOrder then some (s.set v { vm with here := .gone })
       else some (s.set v { vm with here := .second })
     else if vm.here = .second ∧ s.lock true ≠ none then
-      some { (s.set v { vm with here := .gone }).free v with refused := true }
+      some ((s.set v { vm with here := .gone }).free v)
     else none
   | .clean v =>
-    let vm := s.vms v
-    match vm.here with
+    match (s.vms v).here with
     | .given slot =>
-      let to : At := if both v then
-          (if slot = false then .second else if s.lock false = some v then .ready else .short) else .ready
-      let done := { s with served := s.served || to = At.ready }
       match s.last slot with
-      | none => some (done.set v { vm with here := to })
+      | none => some (s.set v { s.vms v with here := onward of s v slot })
       | some u =>
-        if r.waits && (s.vms u).helper then none
-        else some ((if r.cleans then done.set u ((s.vms u).removed r) else done).set v { vm with here := to })
+        if dealWith r (s.vms u).helper (s.vms u).mark (s.vms u).files = .wait then none
+        else some ((if r.cleans then s.set u ((s.vms u).removed r) else s).set v { s.vms v with here := onward of s v slot })
     | _ => none
-  /- The helper of the slot's last VM did not end in time. -/
+  /- What is there cannot be removed, and it goes on. -/
+  | .cleanFails v =>
+    match (s.vms v).here with
+    | .given slot => if r.insists then none else some (s.set v { s.vms v with here := onward of s v slot })
+    | _ => none
+  /- The helper of the slot's last VM did not end in time, or what that VM left cannot be read or removed. A copy tries
+  the other slot. -/
   | .tired v =>
     match (s.vms v).here with
-    | .given _ => some { (s.set v { s.vms v with here := .gone }).free v with trouble := true }
+    | .given slot => some ((s.set v { s.vms v with here := if !both of v && slot = false then .second else .gone }).free v)
     | _ => none
-  | .short v =>
-    if (s.vms v).here = .short then some { (s.set v { s.vms v with here := .gone }).free v with refused := true }
-    else none
+  | .short v => if (s.vms v).here = .short then some ((s.set v { s.vms v with here := .gone }).free v) else none
+  /- Under a lock that every VM takes for this. -/
   | .record v =>
-    if (s.vms v).here = .ready then
+    if (s.vms v).here = .ready ∧ s.lets r of v then
       let t := s.set v { s.vms v with here := .recorded }
       some (if r.recordsFirst then t.record v else t)
     else none
@@ -173,12 +248,17 @@ def next (r : Rules) (both : Nat → Bool) (s : State) : Label → Option State
       some (if r.recordsFirst then t else t.record v)
     else none
   | .save v =>
-    if (s.vms v).here = .runs ∧ both v then
+    if (s.vms v).here = .runs ∧ both of v then
       some (s.set v { s.vms v with here := .saving, mark := r.marksFirst })
     else none
-  /- The save failed before the VM had ended, and the VM runs on. -/
+  /- The memory was not written, and the VM runs on. -/
   | .resume v =>
     if (s.vms v).here = .saving then some (s.set v { s.vms v with here := .runs, mark := false }) else none
+  /- The memory was not written, and the VM does not run on. -/
+  | .saveFails v =>
+    if (s.vms v).here = .saving then
+      some (s.set v { s.vms v with here := .stopping, owed := true, mark := (s.vms v).mark && r.asksFirst })
+    else none
   | .endForSave v =>
     if (s.vms v).here = .saving ∧ (r.ends → (s.vms v).helper = false) then
       some (s.set v { s.vms v with here := .ended, owed := true })
@@ -192,32 +272,35 @@ def next (r : Rules) (both : Nat → Bool) (s : State) : Label → Option State
   /- It also gives the slots back, which a VM that leaves does later. -/
   | .unmark v =>
     if (s.vms v).here = .published then
-      some ((s.set v { s.vms v with here := .stopping, mark := false }).free v)
+      some ((s.set v { s.vms v with here := .stopping, mark := false }).give r v)
     else none
   /- The save failed after the VM had ended. -/
   | .fail v =>
     if (s.vms v).here = .ended ∨ (s.vms v).here = .moved then
-      some (s.set v { s.vms v with here := .stopping, mark := (s.vms v).mark || !r.marksFirst })
+      some (s.set v { s.vms v with here := .stopping })
     else none
+  /- Another save of a VM that has ended fails, and removes what it takes for its own. -/
+  | .saveAgain v =>
+    if (s.vms v).here = .stopping ∧ (s.vms v).owed ∧ r.once = false then some (s.set v { s.vms v with mark := false }) else none
   /- Its command is done, its guest shut down, it was told to stop, or a step before this failed. -/
   | .stop v =>
     if (s.vms v).here = .ready ∨ (s.vms v).here = .recorded ∨ (s.vms v).here = .made ∨ (s.vms v).here = .runs then
       some (s.set v { s.vms v with here := .stopping })
     else none
+  /- When its files cannot be removed it is as if it was killed here. -/
   | .leave v =>
     if (s.vms v).here = .stopping ∧ (r.ends → (s.vms v).helper = false) then
-      some ((s.set v { (s.vms v).removed r with here := .gone }).free v)
+      some ((s.set v { (s.vms v).removed r with here := .gone }).give r v)
     else none
   | .kill v =>
-    if (s.vms v).here = .new ∨ (s.vms v).here = .gone then none
-    else some { (s.set v { s.vms v with here := .gone }).free v with trouble := true }
+    if (s.vms v).here = .new ∨ (s.vms v).here = .gone then none else some ((s.set v { s.vms v with here := .gone }).free v)
   | .helperEnds v => if (s.vms v).helper then some (s.set v { s.vms v with helper := false }) else none
 
-def run (r : Rules) (both : Nat → Bool) : List Label → State → Option State
+def run (r : Rules) (of : Nat → Option Nat) : List Label → State → Option State
   | [], s => some s
-  | l :: ls, s => (next r both s l).bind (run r both ls)
+  | l :: ls, s => (next r of s l).bind (run r of ls)
 
-def Reachable (r : Rules) (both : Nat → Bool) (s : State) : Prop := ∃ ls, run r both ls init = some s
+def Reachable (r : Rules) (of : Nat → Option Nat) (s : State) : Prop := ∃ ls, run r of ls init = some s
 
 /-! ## What must hold -/
 
@@ -225,10 +308,14 @@ def Reachable (r : Rules) (both : Nat → Bool) (s : State) : Prop := ∃ ls, ru
 def OneEach (s : State) : Prop :=
   ∀ u v x, (s.vms u).helper → (s.vms v).helper → (s.vms u).cards x → (s.vms v).cards x → u = v
 
+/-- No two VMs use one snapshot's key. -/
+def OneKey (of : Nat → Option Nat) (s : State) : Prop :=
+  ∀ u v, (s.vms u).helper → (s.vms v).helper → (of u).isSome → of u = of v → u = v
+
 /-- Nobody moves or removes a disk that is in use. -/
 def DiskStays (s : State) : Prop := ∀ v, (s.vms v).helper → (s.vms v).disk = .dir
 
-/-- A VM that was ended to be saved is a snapshot, or its files are there. -/
+/-- A VM that ended while it was saved is a snapshot, or its files are there. -/
 def NothingLost (s : State) : Prop := ∀ v, (s.vms v).owed → (s.vms v).disk ≠ .none
 
 /-- The files of a VM whose process is gone were kept on purpose, or a slot's record leads to them. -/
@@ -236,11 +323,14 @@ def NothingLeaks (s : State) : Prop :=
   ∀ v, (s.vms v).here = .gone → (s.vms v).disk = .dir ∨ (s.vms v).disk = .staging →
     (s.vms v).mark ∨ ∃ x, s.last x = some v
 
-/-- VMs do not turn each other away with nobody served. -/
-def SomeoneServed (s : State) : Prop :=
-  s.refused → (∀ x, s.lock x = none) → s.served ∨ s.trouble
+/-- Of two VMs that need both slots, neither has the slot that the other one waits for. -/
+def NoStandoff (of : Nat → Option Nat) (s : State) : Prop :=
+  ∀ u v, both of u → both of v → s.lock false = some u → s.lock true = some v → u = v
 
-def Good (s : State) : Prop :=
-  OneEach s ∧ DiskStays s ∧ NothingLost s ∧ NothingLeaks s ∧ SomeoneServed s
+/-- Nobody is turned away by a VM that is gone. -/
+def NoGhost (s : State) : Prop := ∀ v x, s.lock x = some v → (s.vms v).here ≠ .gone
+
+def Good (of : Nat → Option Nat) (s : State) : Prop :=
+  OneEach s ∧ OneKey of s ∧ DiskStays s ∧ NothingLost s ∧ NothingLeaks s ∧ NoStandoff of s ∧ NoGhost s
 
 end Slot

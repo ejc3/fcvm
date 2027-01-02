@@ -147,16 +147,16 @@ struct Store {
   func slot(_ n: Int, patience: Duration = .seconds(30)) async throws -> Lock? {
     guard let lock = try Lock(slots.appending(path: "\(n)")) else { return nil }
     guard let dir = try last(n) else { return lock }
-    try await closed(dir.appending(path: "disk.img"), patience: patience)
+    let disk = dir.appending(path: "disk.img"), files = FileManager.default
+    if Left(helper: try !users(of: disk).isEmpty, mark: false, files: false) == .wait { try await closed(disk, patience: patience) }
     if let path = try? Control.path(dir.lastPathComponent) { unlink(path) }
     // A mark on a directory without the disk is from a kill after the snapshot was published.
-    let files = FileManager.default, left = [dir.appending(path: "disk.img"), staging(dir)]
-    if try isKept(dir), left.contains(where: { files.fileExists(atPath: $0.path) }) {
+    if Left(helper: false, mark: try isKept(dir), files: [disk, staging(dir)].contains { files.fileExists(atPath: $0.path) }) == .keep {
       FileHandle.standardError.write(Data("fcvm: a save did not finish, and the VM's files are kept in \(dir.path) and \(staging(dir).path)\n".utf8))
       return lock
     }
     // The record is all that leads to these, so the slot is not given out until they are gone.
-    for left in [staging(dir), dir] { try unlessAbsent { try FileManager.default.removeItem(at: left) } }
+    for left in [staging(dir), dir] { try unlessAbsent { try files.removeItem(at: left) } }
     return lock
   }
 
@@ -206,6 +206,21 @@ struct Store {
       } catch where !FileManager.default.fileExists(atPath: dir.path) { continue }
     }
     return found
+  }
+
+  /// Returns when a copy of `tag` may start, or throws when another one runs. A copy whose process was killed has a slot's
+  /// record until the next VM there, and its helper may still use the snapshot's key. The caller holds `names`.
+  func alone(_ tag: String, patience: Duration = .seconds(30)) async throws {
+    for dir in try (1...2).compactMap(last) {
+      guard let state = try? readJSON(State.self, dir.appending(path: "state.json")) else { continue }
+      let disk = dir.appending(path: "disk.img"), alive = try running().contains { $0.id == state.id }
+      switch Turn(sameSnapshot: state.snapshot == tag, alive: alive, helper: try !users(of: disk).isEmpty) {
+      case .go: continue
+      case .wait: try await closed(disk, patience: patience)
+      case .refuse:
+        throw Failure("a copy of \(tag) is running (\(state.name)), and macOS runs one copy of a snapshot at a time: for two VMs at once, make two snapshots")
+      }
+    }
   }
 
   /// Held between looking for a name among the running VMs and adding a VM of that name.

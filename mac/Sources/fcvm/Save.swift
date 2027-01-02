@@ -24,6 +24,14 @@ extension Machine: Saveable {
     case runsOn(String)
     /// The VM has ended and there is no snapshot. What is left of it is kept.
     case ended(String)
+
+    var event: Event {
+      switch self {
+      case .made: .made
+      case .runsOn: .runsOn
+      case .ended: .lost
+      }
+    }
   }
 
   /// The caller holds the snapshot's lock.

@@ -1,0 +1,36 @@
+starting, answers: ready
+starting, save: refused
+starting, made: refused
+starting, runsOn: refused
+starting, lost: refused
+ready, answers: refused
+ready, save: saving
+ready, made: refused
+ready, runsOn: refused
+ready, lost: refused
+saving, answers: refused
+saving, save: refused
+saving, made: ended
+saving, runsOn: ready
+saving, lost: ended
+ended, answers: refused
+ended, save: refused
+ended, made: refused
+ended, runsOn: refused
+ended, lost: refused
+left: no helper, no mark, no files: remove
+left: no helper, no mark, files: remove
+left: no helper, mark, no files: remove
+left: no helper, mark, files: keep
+left: helper, no mark, no files: wait
+left: helper, no mark, files: wait
+left: helper, mark, no files: wait
+left: helper, mark, files: wait
+other: no same snapshot, no alive, no helper: go
+other: no same snapshot, no alive, helper: go
+other: no same snapshot, alive, no helper: go
+other: no same snapshot, alive, helper: go
+other: same snapshot, no alive, no helper: go
+other: same snapshot, no alive, helper: wait
+other: same snapshot, alive, no helper: refuse
+other: same snapshot, alive, helper: refuse

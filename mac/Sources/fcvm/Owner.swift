@@ -50,6 +50,7 @@ import Foundation
     let dir = store.vms.appending(path: id), state = State(id: id, name: name, pid: getpid(), snapshot: tag, slot: slot)
     let naming = try store.names()
     guard try !store.running().contains(where: { $0.name == name }) else { throw Failure("a VM named \(name) is running") }
+    if let tag { try await store.alone(tag) }
     for n in slot.map({ [$0] }) ?? [1, 2] { try store.use(n, for: dir) }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     let mine = try Lock(dir.appending(path: "lock"), wait: true)!
@@ -125,7 +126,8 @@ import Foundation
         guard ContinuousClock.now - began < patience else { throw Failure("the guest did not answer ssh within \(patience)") }
         if let candidate = find(), try await candidate.run(["true"], quiet: true, limit: 10) == 0 { ssh = candidate } else { try await Task.sleep(for: .milliseconds(20)) }
       }
-      state.status = .ready
+      guard let ready = state.status.after(.answers) else { return }
+      state.status = ready
       state.address = ssh!.address
       try writeJSON(state, dir.appending(path: "state.json"))
       FileHandle.standardError.write(Data("fcvm: \(state.name) is ready at \(ssh!.address) (process \(getpid()))\n".utf8))
@@ -161,28 +163,27 @@ import Foundation
   /// nothing. The snapshot appears with one rename. Until the VM is paused and written, a failure leaves it running.
   private func save(_ tag: String) async throws {
     guard state.slot == nil else { throw Failure("a copy of a snapshot has one network card plugged in: save a VM made by `fcvm vm run`") }
-    guard state.status == .ready else { throw Failure("\(state.name) is \(state.status.rawValue)") }
+    guard let saving = state.status.after(.save) else { throw Failure("\(state.name) is \(state.status.rawValue)") }
     guard let writing = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { writing.release() }
     let final = store.snapshot(tag)
     guard !FileManager.default.fileExists(atPath: final.path) else { throw Failure("snapshot \(tag) exists: remove it first") }
     let leases = (try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)) ?? ""
     for card in Spec.cards where leasedAddress(card, in: leases) == nil { throw Failure("the guest has no address on card \(card) yet") }
-    state.status = .saving
+    state.status = saving
     let why: String
-    switch await Save(store: store, dir: dir, final: final).run(machine!, spec, sync: { [self] in
+    let outcome = await Save(store: store, dir: dir, final: final).run(machine!, spec, sync: { [self] in
       guard let ssh = find(), try await ssh.run(["sync"], quiet: true, limit: 60) == 0 else { throw Failure("the guest does not answer ssh") }
-    }) {
+    })
+    state.status = state.status.after(outcome.event)!
+    switch outcome {
     case .made:
       slots.forEach { $0.release() }
       return
     case .runsOn(let error):
-      state.status = .ready
       end.yield(.notSaved)
       why = error
     case .ended(let error):
-      // Not ready: another save would take the files that this one left.
-      state.status = .ended
       end.yield(.failed(error))
       why = error
     }

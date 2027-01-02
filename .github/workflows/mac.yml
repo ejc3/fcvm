@@ -3,10 +3,10 @@ name: mac
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["mac/**", ".github/workflows/mac.yml"]
+    paths: ["mac/**", "verify/SlotVerify/table.txt", ".github/workflows/mac.yml"]
   push:
     branches: [main]
-    paths: ["mac/**", ".github/workflows/mac.yml"]
+    paths: ["mac/**", "verify/SlotVerify/table.txt", ".github/workflows/mac.yml"]
 permissions:
   contents: read
 concurrency:

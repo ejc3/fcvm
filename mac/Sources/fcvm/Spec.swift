@@ -40,7 +40,7 @@ struct Spec: Codable, Equatable {
 }
 
 struct State: Codable {
-  enum Status: String, Codable { case starting, ready, saving, ended }
+  enum Status: String, Codable, CaseIterable { case starting, ready, saving, ended }
   let id, name: String
   let pid: pid_t
   let snapshot: String?
