@@ -3549,6 +3549,25 @@ async fn test_lifecycle_interleave_snapshot_create_waits_behind_an_export_of_the
 /// RED BEFORE THE FIX: nothing resumed the source; the exec and the port stayed dead, and
 /// the next create failed to reach fc-agent.
 async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &str) -> Result<()> {
+    stopped_create_resumes_its_source(prefix, hypervisor, libc::SIGKILL).await
+}
+
+/// Pins #3337: Ctrl-C during `snapshot create --stop`, held at the same failpoint, gives the
+/// source back: the create fails and says so, publishes nothing, and the source runs on.
+///
+/// RED BEFORE THE FIX: SIGINT killed the create and its source stayed paused.
+async fn interrupted_stop_create_resumes_its_source(prefix: &str, hypervisor: &str) -> Result<()> {
+    stopped_create_resumes_its_source(prefix, hypervisor, libc::SIGINT).await
+}
+
+/// A create that gets `signal` while it holds its source paused. With SIGINT it is a
+/// `--stop` one, and goes on from the failpoint once it has heard the signal.
+async fn stopped_create_resumes_its_source(
+    prefix: &str,
+    hypervisor: &str,
+    signal: i32,
+) -> Result<()> {
+    let interrupted = signal == libc::SIGINT;
     let (vm_name, _, snapshot, second_snapshot) = common::unique_names(prefix);
     let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish = format!("{host_port}:80");
@@ -3591,19 +3610,18 @@ async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &st
         }
 
         let scratch = tempfile::tempdir().context("creating the hold directory")?;
+        let release = scratch.path().join("release");
         let hold = format!(
             "snapshot.post_save_pre_resume:block_until_file:{}",
-            scratch.path().join("never").display()
+            release.display()
         );
+        let vm = vm_pid.to_string();
+        let mut args = vec!["snapshot", "create", "--pid", &vm, "--tag", &snapshot];
+        if interrupted {
+            args.push("--stop");
+        }
         let (create, create_pid, create_log) = common::spawn_fcvm_with_env_and_log_path(
-            &[
-                "snapshot",
-                "create",
-                "--pid",
-                &vm_pid.to_string(),
-                "--tag",
-                &snapshot,
-            ],
+            &args,
             &[("FCVM_FAILPOINT", &hold)],
         )
         .await?;
@@ -3629,17 +3647,26 @@ async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &st
                 Ok(at)
             } else {
                 Err(format!(
-                    "{what} answered {at:?} after the SIGKILL, past {deadline:?}"
+                    "{what} answered {at:?} after signal {signal}, past {deadline:?}"
                 ))
             }
         };
         let killed_at = Instant::now();
         // SAFETY: kill(2) on the create's pid, which this test spawned and has not reaped.
         anyhow::ensure!(
-            unsafe { libc::kill(create_pid as libc::pid_t, libc::SIGKILL) } == 0,
-            "SIGKILL of the create: {}",
+            unsafe { libc::kill(create_pid as libc::pid_t, signal) } == 0,
+            "signal {signal} to the create: {}",
             std::io::Error::last_os_error()
         );
+        if interrupted {
+            let heard = "SIGINT: no snapshot will be made";
+            let heard = wait_for_marker(&create_log, heard, 0, Duration::from_secs(10));
+            tokio::select! {
+                heard = heard => heard.map(drop)?,
+                _ = create.wait() => {}
+            }
+            std::fs::write(&release, "")?;
+        }
         let status = wait_exit(create, Duration::from_secs(10)).await?;
         anyhow::ensure!(
             !status.success(),
@@ -3670,13 +3697,21 @@ async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &st
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        println!("after the SIGKILL: guest exec {exec:?}, published port {port:?}");
+        println!("after signal {signal}: guest exec {exec:?}, published port {port:?}");
         anyhow::ensure!(
             exec.is_ok() && port.is_ok(),
-            "the source did not answer within 15 s of the create's SIGKILL: exec {exec:?}, \
+            "the source did not answer within 15 s of signal {signal} to the create: exec {exec:?}, \
              port {port:?}; create log tail:\n{}",
             log_tail(&create_log, 40)
         );
+
+        anyhow::ensure!(
+            !fcvm::paths::snapshot_dir().join(&snapshot).exists(),
+            "the create that was stopped published its snapshot"
+        );
+        if interrupted {
+            wait_for_marker(&create_log, "still runs", 0, Duration::from_secs(5)).await?;
+        }
 
         tokio::time::timeout(
             Duration::from_secs(300),
@@ -3876,6 +3911,11 @@ async fn test_lifecycle_interleave_killed_snapshot_create_resumes_its_source() -
     killed_snapshot_create_resumes_its_source("ilv-killed-create", "firecracker").await
 }
 
+#[tokio::test]
+async fn test_lifecycle_interleave_interrupted_stop_create_resumes_its_source() -> Result<()> {
+    interrupted_stop_create_resumes_its_source("ilv-int-create", "firecracker").await
+}
+
 /// The same on Cloud Hypervisor, whose create pauses its VMM the same way.
 // Host-Root CI provisions Cloud Hypervisor; container-test-all does not.
 #[cfg(feature = "privileged-tests")]
@@ -3885,4 +3925,14 @@ async fn test_lifecycle_interleave_cloud_hypervisor_killed_snapshot_create_resum
     fcvm::commands::common::find_cloud_hypervisor()
         .context("this test requires the Cloud Hypervisor backend")?;
     killed_snapshot_create_resumes_its_source("ilv-ch-killed-create", "cloud-hypervisor").await
+}
+
+/// Ctrl-C during `--stop` on Cloud Hypervisor.
+#[cfg(feature = "privileged-tests")]
+#[tokio::test]
+async fn test_lifecycle_interleave_cloud_hypervisor_interrupted_stop_create_resumes_its_source(
+) -> Result<()> {
+    fcvm::commands::common::find_cloud_hypervisor()
+        .context("this test requires the Cloud Hypervisor backend")?;
+    interrupted_stop_create_resumes_its_source("ilv-ch-int-create", "cloud-hypervisor").await
 }

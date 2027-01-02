@@ -118,6 +118,11 @@ pub fn last_word(file: &Path, word: Word) -> std::io::Result<Word> {
         .ok_or_else(|| std::io::Error::other(format!("{} says {said:?}", file.display())))
 }
 
+/// Whether nothing is settled for the VM yet: it has not ended, and no `--move` has ended it.
+pub fn is_unsettled(vm_id: &str) -> bool {
+    matches!(std::fs::read_link(word_file(vm_id)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The file with [`last_word`] on a VM.
 pub fn word_file(vm_id: &str) -> std::path::PathBuf {
     crate::paths::vm_runtime_dir(vm_id).join("proxy-word")

@@ -524,8 +524,10 @@ in the image:
   create's token (`--gpu-park <token>`, `--gpu-unpark <token>`): an unpark that finds
   nothing parked writes `/run/fcvm-gpu/park-cancel.<token>`, and a park that finds its
   token's mark refuses, so a park exec that lands after the guard's recovery parks nothing.
-  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create killed with `--stop` is not guarded, by design: its source
-  stays paused. The guard's order is tested over a
+  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create SIGKILLed with `--stop` is not guarded, by design: its source
+  stays paused. SIGINT, SIGTERM and SIGHUP it takes itself (`src/commands/interrupt.rs`): before
+  the VM's end begins it resumes and reopens the source and publishes nothing, and after that it
+  ignores them (#3337). The guard's order is tested over a
   fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
   a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
@@ -3372,7 +3374,9 @@ ip addr add 172.16.29.1/24 dev tap-vm-c93e8   # Guest is 172.16.29.2
   first server on every lookup. podman's pasta puts 169.254.1.1 first in a container and forwards it only to
   an IPv4 server of the host, so on a host with IPv6 servers alone nothing answers there. A silent server
   costs a launch 0.1 s once a minute: what was found silent is remembered for 60 s in the store's runtime
-  directory, and a launch in that time asks it and does not wait. The snapshot key keeps the whole list.
+  directory, and a launch in that time asks it and does not wait. The startup snapshot's key keeps the whole
+  list. The pre-start key holds none of it where a restore gives the guest its own host's
+  (`FirecrackerConfig::restore_sets_resolvers`), so an image warmed in one region hits in another.
   When none answers the guest gets them all
 - Traffic flows: Guest → NAT → Host's DNS servers
 - No dnsmasq required

@@ -38,7 +38,7 @@ Whatever an earlier create left, the next one can go through (`Tag.goes_on`).
   lost (`MoveVerify`). A filesystem without `RENAME_EXCHANGE`, such as NFS, refuses it where the tag has a snapshot.
 - Nobody uses `<tag>.creating` as a tag of its own. New tags with that ending are refused.
 
-Left out: what becomes of the VM when a save fails (`--stop` ends it); the memory file in `--memory-dir` and its two records;
+Left out: what becomes of the VM when a save fails (`--stop` ends it, `--move` lets it run on); the memory file in `--memory-dir` and its two records;
 a delete that is cut short leaves a part of the snapshot under its tag, which a restore refuses; a base that other
 snapshots are overlays on; and a memory file that a create writes over its parent's (`src/storage/in_place.rs`), where a kill
 costs both, as `--consume-parent` says.
