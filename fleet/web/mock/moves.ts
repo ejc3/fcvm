@@ -5,7 +5,7 @@
 //   FLEET_MOCK_MOVES_AUTO_MS  a step starts by itself this long after the last (4000; 0: never)
 //
 // POST /mock/moves drives it from a test: {do}, {auto_ms}, {move_ms}, {full}, {director_down},
-// {lose_vm, start_ms}, {gone: 1|2}, {new_out}, {refuse: {kind: why}}, {reset}.
+// {lose_vm, start_ms}, {gone: 1|2}, {new_out}, {hold_out}, {refuse: {kind: why}}, {reset}.
 
 import { randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
@@ -36,6 +36,7 @@ export class MockMoves {
   private directorDown = false;
   private refused: Partial<Record<StepKind, string>> = {};
   private out = { conn: randomUUID(), from: Date.now() - 4_821_000, lines: 48_210 };
+  private outHeld = false;
   private vm: DirectorState["vm"] = { at: "a", state: "running", since: Date.now() - 5 * 3600_000 };
   private proxies: { state: ProxyState; build: string | null }[] = [
     { state: "carries", build: BUILDS[0] },
@@ -54,7 +55,7 @@ export class MockMoves {
   start(): void {
     this.statusTimer = setInterval(() => {
       if (Date.now() < this.silentUntil) return;
-      this.out.lines += 10;
+      if (!this.outHeld) this.out.lines += 10;
       for (const c of this.vms) this.status(c);
     }, 1000);
   }
@@ -254,6 +255,7 @@ export class MockMoves {
     if (typeof b["refuse"] === "object" && b["refuse"] !== null) this.refused = b["refuse"] as Partial<Record<StepKind, string>>;
     // A proxy whose machine does not answer.
     if (b["gone"] === 1 || b["gone"] === 2) this.proxies[b["gone"] - 1] = { state: "gone", build: null };
+    if (b["hold_out"] !== undefined) this.outHeld = b["hold_out"] === true;
     if (b["new_out"]) this.out = { conn: randomUUID(), from: Date.now(), lines: 0 };
     if (b["lose_vm"]) {
       this.vm = { at: this.vm.at, state: "starting", since: Date.now() };

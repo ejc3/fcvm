@@ -18,9 +18,19 @@ const STEPS_MS = 3 * 60_000;
 const CONNECT_MS = 8_000;
 const WAKE_EVERY_MS = 10_000;
 
+/** The data that Next.js puts into a page for the browser: the strings of its scripts, in order. */
+function payload(html: string): string {
+  const parts = [...html.matchAll(/<script[^>]*>self\.__next_f\.push\((\[.*?\])\)<\/script>/gs)].map((m): unknown => JSON.parse(m[1]!));
+  return parts.map((part) => (Array.isArray(part) && typeof part[1] === "string" ? part[1] : "")).join("");
+}
+
 /** The addresses in the page that the visitor's browser gets. */
 export function urlsIn(html: string): MovesUrls {
-  const found = (name: string) => new RegExp(`\\\\?"${name}\\\\?":\\\\?"([^"\\\\]+)`).exec(html)?.[1];
+  const data = payload(html);
+  const found = (name: string): string | undefined => {
+    const value = new RegExp(`"${name}":("(?:[^"\\\\]|\\\\.)*")`).exec(data)?.[1];
+    return value === undefined ? undefined : (JSON.parse(value) as string);
+  };
   const director = found("director");
   const vm = found("vm");
   const wake = found("wake");
@@ -114,6 +124,7 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
   let heard = performance.now();
   let longest = 0;
   let conns: string | null = null;
+  let out = 0;
   vm.on = (text) => {
     const said = parseVm(text);
     if (said === null) return void failed.push(`the VM said ${text.slice(0, 200)}`);
@@ -124,20 +135,25 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
       heard = performance.now();
       return;
     }
-    const { conn, out } = said.status;
+    const { conn, out: own } = said.status;
     // Before its own connection is open the VM has no id for it.
-    if (out.conn === "") return;
-    conns ??= `${conn} ${out.conn}`;
-    if (conns !== `${conn} ${out.conn}`) failed.push("a connection was opened again");
-    if (!out.up || out.lost > 0) failed.push(`the VM's own connection: ${JSON.stringify(out)}`);
+    if (own.conn === "") return;
+    conns ??= `${conn} ${own.conn}`;
+    if (conns !== `${conn} ${own.conn}`) failed.push("a connection was opened again");
+    if (!own.up || own.lost > 0) failed.push(`the VM's own connection: ${JSON.stringify(own)}`);
+    out = own.lines;
   };
 
   const from = performance.now();
   steps.length = 0;
   const both = () => steps.includes("move") && steps.includes("upgrade");
-  // Once a move and an upgrade are seen, what is still on its way has to come back.
-  while (failed.length === 0 && !(both() && back === sent)) {
+  // Once a move and an upgrade are seen, what is still on its way has to come back, and the VM's own
+  // connection has to bring more lines: one that stands still is not closed, and has lost none.
+  let after: number | null = null;
+  while (failed.length === 0 && !(both() && back === sent && after !== null && out > after)) {
+    if (both()) after ??= out;
     if (vm.closed ?? director.closed) failed.push((vm.closed ?? director.closed)!);
+    else if (late(limits.steps, from) && both() && back === sent) failed.push("the VM's own connection brought no line after the steps");
     else if (late(limits.steps, from)) failed.push(`in ${limits.steps} ms: steps [${steps.join(" ")}], ${back} of ${sent} lines back`);
     else if (!both()) vm.send(String(sent++));
     await sleep(SEND_EVERY_MS);

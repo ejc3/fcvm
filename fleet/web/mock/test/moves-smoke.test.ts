@@ -17,6 +17,7 @@ describe("the smoke of the moves demo", () => {
   let stopped = false;
   beforeEach(async () => {
     mock = new MockMoves(50);
+    mock.start();
     mock.admin({ move_ms: 50 });
     sockets = new WebSocketServer({ noServer: true });
     server = createServer((_req, res) => {
@@ -64,9 +65,18 @@ describe("the smoke of the moves demo", () => {
     await closed;
   });
 
+  it("fails when the VM's own connection stands still", async () => {
+    mock.admin({ hold_out: true });
+    await expect(smoke(urls, { start: 60_000, steps: 8_000 })).rejects.toThrow("the VM's own connection brought no line after the steps");
+  });
+
   it("finds the addresses in the page that a visitor gets", () => {
-    const urls = { director: "wss://moves.example/events", vm: "wss://vm.moves.example/", wake: "https://wake.example/" };
-    expect(urlsIn(`<script>self.__next_f.push([1,${JSON.stringify(JSON.stringify({ moves: urls }))}])</script>`)).toEqual(urls);
+    const urls = { director: "wss://moves.example/events", vm: "wss://vm.moves.example/", wake: "https://wake.example/?a=1&b=2" };
+    // As Next.js writes it: a string in a script, in parts, with what could end the script escaped.
+    const payload = `7:${JSON.stringify(["$", "$L8", null, { moves: urls }])}\n`;
+    const part = (text: string) => `<script>self.__next_f.push([1,${JSON.stringify(text).replaceAll("&", "\\u0026")}])</script>`;
+    const cut = payload.indexOf("wake.example");
+    expect(urlsIn(`<script>self.__next_f.push([0])</script>${part(payload.slice(0, cut))}${part(payload.slice(cut))}`)).toEqual(urls);
     expect(() => urlsIn("<p>The wall</p>")).toThrow("does not offer the demo");
   });
 });
