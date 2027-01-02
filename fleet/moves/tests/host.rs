@@ -95,3 +95,28 @@ fn only_a_restore_that_fcvm_began_has_failed() {
     std::fs::remove_file(host.at("held")).unwrap();
     assert!(host.ask(&["run", "5", "3"]).is_none());
 }
+
+#[test]
+fn what_old_moves_left_goes() {
+    let host = Host::new();
+    let at = |name: &str| host.at("data/snapshots").join(name);
+    for name in ["base", "m-7", "m-8", "m-9"] {
+        std::fs::create_dir(at(name)).unwrap();
+        for suffix in ["lock", "stage-lock"] {
+            File::create(at(&format!("{name}.{suffix}"))).unwrap();
+        }
+    }
+    host.ask(&["drop-before", "9"]).unwrap();
+    let left = std::fs::read_dir(at("")).unwrap();
+    let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    left.sort();
+    let all = [
+        "base",
+        "base.lock",
+        "base.stage-lock",
+        "m-9",
+        "m-9.lock",
+        "m-9.stage-lock",
+    ];
+    assert_eq!(left, all);
+}

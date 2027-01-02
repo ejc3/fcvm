@@ -303,6 +303,19 @@ impl Host {
         for old in self.saved()?.into_iter().filter(|old| *old < tag) {
             remove(&self.snapshots().join(name(old)))?;
         }
+        // What fcvm locks each of them with stays when they go. A number is not used again.
+        for entry in std::fs::read_dir(self.snapshots())? {
+            let path = entry?.path();
+            let file = path.file_name().and_then(|file| file.to_str());
+            let of = file.and_then(|file| {
+                file.strip_suffix(".lock")
+                    .or(file.strip_suffix(".stage-lock"))
+            });
+            let of = of.and_then(|of| of.strip_prefix("m-")?.parse::<u64>().ok());
+            if of.is_some_and(|of| of < tag) {
+                std::fs::remove_file(path)?;
+            }
+        }
         Ok(json!({}))
     }
 
