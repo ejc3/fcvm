@@ -8,10 +8,11 @@ The FUSE, nested disk and filesystem, clone timing and disk snapshot numbers com
 c8gd.metal-24xl (bare-metal ARM64) with nothing else running, at commit `23959310f`; its
 readings are in
 [ejc3/fcvm-bench-records](https://github.com/ejc3/fcvm-bench-records/tree/e71f295d01d7abd7f62582f32d053d8e913af895/bench/performance/results/performance-20261226).
-The nested network table and the clone memory section come from a second session: the same
+The nested network table and [Memory Shared Between Clones](#memory-shared-between-clones) come
+from a second session: the same
 instance type and host kernel, one boot, fcvm `6f36db822` plus the commit that adds
 `FCVM_NET_BENCH_SECS`, which sets the iperf3 transfer length. Their [readings and driver scripts](https://github.com/ejc3/fcvm-bench-records/tree/3b1e512378408d00a1fd5ba37e3013de8a6e0645/bench/performance/results/performance-20261226-memory-network) are in the same repository. The clock
-offset and many-working-clones sections name their own hosts.
+offset, idle VM memory and many-working-clones sections name their own hosts.
 
 | Component | Specification |
 |-----------|--------------|
@@ -298,7 +299,39 @@ guest's step, from the ACK's phases) was 0.58 ms median. The integration test
 
 ## Memory Efficiency
 
+### Memory per Idle VM
+
+Measured on one machine in one boot (AMD EPYC 9R45, 96 cores, 375 GiB, kernel 7.3.8) with
+`fcvm serve --pull host` and 1 vCPU per VM. The figures are medians of three rounds, with ranges. The
+[readings and scripts](https://github.com/ejc3/fcvm-bench-records/tree/42e64f68f87d11310b4bd612620a15be367c981b/bench/performance/results/idle-memory-20270102)
+are in ejc3/fcvm-bench-records (fcvm `d36c57968`).
+
+| Workload | Guest memory | Host memory per VM, 100 VMs | Firecracker `Private_Dirty` per VM |
+|---|---|---|---|
+| `alpine:3.22`, the default sleep loop | 512 MiB | **22.2 MiB** (21.3 to 22.5) | 13.9 MiB |
+| `nginx:1.29-alpine` | 512 MiB | **25.1 MiB** (23.5 to 25.3) | 15.4 MiB |
+| `nginx:1.29-alpine` | 2048 MiB | **23.1 MiB** (22.5 to 24.8) | 15.4 MiB |
+| `python:3.13-alpine`, `python3 -m http.server` | 512 MiB | **26.2 MiB** (25.3 to 26.3) | 17.4 MiB |
+
+- **One round:** two VMs started under a server prepare a fresh snapshot and its write set, and
+  that server exits. A new server starts, with its 128 ready network namespaces, and the baseline
+  is read. Then 4 VMs are created over the HTTP API and measured, and 96 more are added and
+  measured. Each new VM runs a command and, for the web servers, fetches its own page; the reading
+  follows 10 s later.
+- **Host memory per VM** is the drop in `MemAvailable` since the baseline, divided by the number of
+  VMs. The page cache is dropped before every reading. It covers every process and the host
+  kernel's memory, and leaves out cached pages of the snapshot that the kernel can reclaim. The drop
+  in `MemFree`, which counts those pages too, is 0.5 to 0.7 MiB more per VM.
+- **Firecracker `Private_Dirty`** includes the guest's pages that only this VM holds. By the same
+  count `fcvm` adds 2.9 MiB per VM, and `fcvm-netns`, the process that holds the VM's network
+  namespace, 1.5 MiB.
+- With 4 VMs the medians were 43 to 55 MiB per VM (single rounds 30 to 59), while the processes'
+  `Private_Dirty` per VM was about the same as with 100.
+
 ### Memory Shared Between Clones
+
+This section compares the restore backends with each other, on four clones. For the cost of a VM
+with 100 running under `fcvm serve`, see [Memory per Idle VM](#memory-per-idle-vm).
 
 How much memory clones of one snapshot share depends on the restore backend
 ([DESIGN.md](DESIGN.md#clone-memory-sharing) explains the three). Four idle clones of one
@@ -506,7 +539,7 @@ make bench-start-rate-run PREP=/mnt/fcvm-btrfs/sr/prep/prep.json \
 make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
 ```
 
-The memory tables measure four `fcvm snapshot run` clones per backend (served by `fcvm snapshot
+The tables under [Memory Shared Between Clones](#memory-shared-between-clones) measure four `fcvm snapshot run` clones per backend (served by `fcvm snapshot
 serve` for the two UFFD modes), driven by the scripts linked under
 [Test Environment](#test-environment). The disk table times the three commands it names.
 

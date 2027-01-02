@@ -15,7 +15,8 @@ commit=${COMMIT:-$(git rev-parse --short=7 HEAD)} before=${old##*/fcvm-}
   { echo "bundle: $commit and $before are not two builds' commits" >&2; exit 1; }
 fcvm=$(realpath "$release/fcvm")
 image=${IMAGE:-localhost/fcvm-moves:dev}
-data=${FCVM_DATA_DIR:-/mnt/fcvm-btrfs}
+# A snapshot is good only under the path it was made at, and setup gives the hosts this one.
+data=/mnt/fcvm-btrfs
 export FCVM_DATA_DIR=$data
 name=moves-base-$$
 [ ! -e "$data/snapshots/base" ] || { echo "bundle: $data has a snapshot named base" >&2; exit 1; }

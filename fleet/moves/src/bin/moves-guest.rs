@@ -26,7 +26,9 @@ use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
 const MESSAGE_MAX: usize = 128;
 const RATE: u32 = 40;
-const BURST: u32 = 400;
+/// The VM's clock stands still while it moves, so what a browser sent meanwhile earns nothing: room
+/// for all that a page sends in two long moves in a row (MAX_OUTSTANDING in fleet/web/core/moves.ts).
+const BURST: u32 = 700;
 /// Echoes waiting for a browser that does not read. A whole burst fits, with room to spare, so
 /// only a browser that is behind fills it.
 const BEHIND: usize = BURST as usize + 8;
@@ -295,5 +297,23 @@ async fn main() -> anyhow::Result<()> {
                 browser(&vm, stream, handshake, by).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_long_moves_in_a_row_cost_a_page_nothing() {
+        const MAX_OUTSTANDING: u32 = 300;
+        let page = include_str!("../../../web/core/moves.ts");
+        assert!(page.contains(&format!("MAX_OUTSTANDING = {MAX_OUTSTANDING};")));
+        let mut allowance = Allowance::new(RATE, BURST, Duration::ZERO);
+        for at in [0, 2] {
+            for line in 0..MAX_OUTSTANDING {
+                assert!(allowance.take(Duration::from_secs(at)), "{line} at {at} s");
+            }
+        }
     }
 }

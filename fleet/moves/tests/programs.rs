@@ -89,11 +89,14 @@ async fn outward(ws: &mut Socket, what: &str, ok: impl Fn(&Out) -> bool) -> Out 
 }
 
 async fn close_code(ws: &mut Socket) -> CloseCode {
-    loop {
-        if let Message::Close(frame) = next(ws).await {
-            return frame.expect("a close code").code;
+    hang("the VM to close", async {
+        loop {
+            if let Message::Close(frame) = next(ws).await {
+                return frame.expect("a close code").code;
+            }
         }
-    }
+    })
+    .await
 }
 
 #[tokio::test]
@@ -139,7 +142,7 @@ async fn numbers_come_back_in_order_and_bad_ones_close() {
     assert_eq!(close_code(&mut ws).await, CloseCode::Policy);
 
     let mut ws = connect(&address).await;
-    for n in 0..500 {
+    for n in 0..1000 {
         if ws.feed(Message::text(n.to_string())).await.is_err() {
             break;
         }
