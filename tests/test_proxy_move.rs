@@ -175,6 +175,9 @@ impl Drop for Machine {
 /// silent all outlast two moves and a proxy that is killed, with every line in its place. Then
 /// what must be refused is: the snapshot that was moved from already, and a restore of one
 /// without the proxy. The VM's end frees its address.
+///
+/// Before the moves, Ctrl-C ends a `--move` that holds the VM paused, and the VM and its
+/// connections go on (#3337). Before that was fixed the VM stayed paused.
 #[tokio::test]
 async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
     let (name, _, tag, _) = common::unique_names("proxy-move");
@@ -188,6 +191,50 @@ async fn a_vms_connections_outlast_its_moves_and_its_proxy() -> Result<()> {
     }
     let _ = common::podman_remove(&["untag", &image]).await;
     done
+}
+
+/// SIGINT for a `--move` that is held between the save of its VM and the VM's end.
+async fn interrupt_a_move(pid: u32, tag: &str) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let release = directory.path().join("release");
+    let tag = format!("{tag}-interrupted");
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
+    command
+        .args(["snapshot", "create", "--pid", &pid.to_string()])
+        .args(["--tag", &tag, "--move"])
+        .env(
+            "FCVM_FAILPOINT",
+            format!(
+                "snapshot.post_save_pre_resume:block_until_file:{}",
+                release.display()
+            ),
+        )
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut create = command.spawn()?;
+    let mut lines = BufReader::new(create.stderr.take().unwrap()).lines();
+    let mut said = String::new();
+    let ended = async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("FAILPOINT snapshot.post_save_pre_resume reached") {
+                // SAFETY: kill(2) on a child that has not been waited for.
+                unsafe { libc::kill(create.id().unwrap() as libc::pid_t, libc::SIGINT) };
+            }
+            if line.contains("SIGINT: no snapshot will be made") {
+                std::fs::write(&release, "")?;
+            }
+            said += &line;
+            said.push('\n');
+        }
+        anyhow::Ok(create.wait().await?)
+    };
+    let status = tokio::time::timeout(Duration::from_secs(120), ended)
+        .await
+        .context("the interrupted move did not end")??;
+    ensure!(!status.success(), "the interrupted move succeeded: {said}");
+    let snapshot = fcvm::paths::snapshot_dir().join(&tag);
+    ensure!(!snapshot.exists(), "the interrupted move left a snapshot");
+    Ok(())
 }
 
 async fn move_twice(name: &str, tag: &str, image: &str) -> Result<()> {
@@ -260,6 +307,15 @@ async fn move_twice(name: &str, tag: &str, image: &str) -> Result<()> {
         !matches!(past, Ok(Ok(_))),
         "a neighbour reached the VM's own address"
     );
+
+    interrupt_a_move(pid, tag).await?;
+    for (connection, what) in [
+        (&mut outgoing, "the guest's connection"),
+        (&mut incoming, "the published port"),
+    ] {
+        let what = format!("{what} after an interrupted move");
+        connection.goes_on(&what).await?;
+    }
 
     let mut moved = Vec::new();
     for hop in 1..=2 {
