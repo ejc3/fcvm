@@ -91,6 +91,10 @@ pub struct Terms {
     pub store: String,
     /// The longest packet that the proxies carry.
     pub mtu: u32,
+    /// The name server the proxy asks for its VMs, so that a host can tell the questions that
+    /// were put to it by its own address ([`super::packet::Questions`]). A proxy that does not
+    /// say it leaves those unanswered, and a host that does not know of it does too.
+    pub resolver: Option<Ipv4Addr>,
 }
 
 fn invalid(what: String) -> io::Error {

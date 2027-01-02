@@ -243,10 +243,16 @@ proxy carries it. Put it between the routers and the peers, not next to one prox
 - **It costs throughput.** Every packet passes through fcvm and TLS on the host and again at the
   proxy. Measure it for a VM that moves a lot of data.
 - **IPv4 only.** The guest has IPv6 inside its host, and it goes nowhere else.
-- **Name lookups** go to `--resolver`. Without it they go to the first IPv4 name server of the
-  proxy's machine that is not on loopback (`/run/systemd/resolve/resolv.conf`, then
-  `/etc/resolv.conf`). The guest knows it as 10.0.2.3, and only by that address: a guest that asks
-  the same server by its own address (`--dns`) gets answers that seem to come from 10.0.2.3.
+- **Name lookups** of a guest go to 10.0.2.3, and the proxy sends them on to the server of its
+  `--resolver` option. Without it, that is the first IPv4 name server of the proxy's machine that is
+  not on loopback (`/run/systemd/resolve/resolv.conf`, then `/etc/resolv.conf`). A guest can also
+  ask that server by the server's real address (`--dns` on `fcvm podman run`). The proxy gives every
+  answer from the server the source address 10.0.2.3, and the VM's host changes it back for a guest
+  that asked the real address. What the host knows of the questions does not move with the VM. A UDP
+  answer on its way during a move therefore reaches such a guest from 10.0.2.3, which it does not
+  take, and a DNS connection over TCP to the real address can be reset. A UDP answer that comes in
+  IP fragments reaches only a guest that asked 10.0.2.3. So does every answer if the host or the
+  proxy is of an fcvm without this.
 - **Packets longer than `--mtu`** (1500 by default) are refused the way a router refuses them, and
   the guest sends shorter ones.
 

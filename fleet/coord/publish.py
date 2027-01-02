@@ -7,6 +7,7 @@
     publish.py --stack prod --commit C --digest D [--force]
                                                 prod: release an image staging already published
                                                 (exit 3: held for viewers, nothing changed)
+    publish.py ... --await-handover             then wait until the stack's coordinator is the released commit
 
 The prod releaser (ejc3/aws fcvm-fleet-prod-ci.tf) goes ahead only while the prod fleet has had no
 active viewer for 5 minutes; `--force` skips that, for a rollback to an image prod ran before.
@@ -25,6 +26,8 @@ from pathlib import Path
 TOKEN = re.compile(r"[A-Za-z0-9.:_-]{1,64}")
 FUNCTIONS = {"stage": "fcvm-coordinator-release", "prod": "fcvm-coordinator-release-prod"}
 HELD = 3
+# How long --await-handover waits for the released coordinator to answer, and how often it asks.
+HANDOVER_SECONDS, HANDOVER_POLL_SECONDS = 180, 2
 
 
 # The AWS CLI's "An error occurred (<code>) when calling ...": the code is a fixed token AWS defines;
@@ -106,6 +109,40 @@ def lane_release():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@functools.cache
+def smoke():
+    """stage-smoke.py, which owns how the stack's coordinator is reached and asked for its commit (loaded once)."""
+    spec = importlib.util.spec_from_file_location("stage_smoke", Path(__file__).resolve().parent / "stage-smoke.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def coordinator_answer(stack, commit):
+    """How to ask the stack's coordinator which commit it is: a function that returns the commit GET /version
+    names now, or None when the request fails or names none. The URL and Access settings are the stack's
+    smoke's; they are read here, so a missing one fails before any release."""
+    (api, _), _, headers = smoke().live_target(stack)
+    return lambda: smoke().commit_attribution(api, headers, commit)["tested_commit"]
+
+
+def await_handover(commit, answer, *, seconds=HANDOVER_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """Wait until the coordinator answers with `commit`. The release function returns once ECS is steady, and
+    with a standby coordinator that is before the new one takes the lease: until then the old one answers,
+    and a smoke would test it."""
+    deadline, answered = clock() + seconds, None
+    while True:
+        now = answer()
+        if now == commit:
+            print(json.dumps({"handover": "done", "commit": commit}), flush=True)
+            return
+        answered = now or answered
+        if clock() >= deadline:
+            raise Failure(f"the coordinator did not hand over to {commit} in {seconds} seconds: "
+                          f"/version answers {answered or 'no commit'}")
+        sleep(HANDOVER_POLL_SECONDS)
 
 
 def lane_setting(name="FLEET_LAMBDA_LANE"):
@@ -406,6 +443,8 @@ def arguments(argv=None):
     parser.add_argument("--force", action="store_true", help="prod rollback: skip the viewer hold")
     parser.add_argument("--lambda-digest", help="prod: the lane image of the set prod takes or returns to, or none "
                         "to return to running no lane image")
+    parser.add_argument("--await-handover", action="store_true", help="after the release, wait until the "
+                        "coordinator's /version names the released commit")
     args = parser.parse_args(argv)
     if args.stack == "stage" and (args.commit or args.digest or args.force or args.lambda_digest):
         parser.error("staging publishes GITHUB_SHA's image; --commit, --digest, --force and --lambda-digest are for prod")
@@ -417,6 +456,10 @@ def arguments(argv=None):
 def run(argv=None):
     args = arguments(argv)
     try:
+        answer = None
+        if args.await_handover and not args.order:
+            commit = args.commit if args.stack == "prod" else os.environ["GITHUB_SHA"]
+            answer = coordinator_answer(args.stack, commit)
         if args.order:
             if args.stack != "stage":
                 raise ValueError("--order is for the staging release")
@@ -425,6 +468,8 @@ def run(argv=None):
             main_prod(args.commit, args.digest, args.force, args.lambda_digest)
         else:
             main()
+        if answer:
+            await_handover(commit, answer)
     except Held:
         raise SystemExit(HELD)
     except Exception as error:

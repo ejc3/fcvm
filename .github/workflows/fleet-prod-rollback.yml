@@ -92,8 +92,13 @@ jobs:
           PREVIOUS: ${{ steps.current.outputs.previous }}
           LANE: ${{ steps.current.outputs.lane }}
           LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        # --await-handover: the release ends when the released coordinator answers /version, before the smoke.
         run: |
-          python3 -B fleet/coord/publish.py --stack prod --force \
+          python3 -B fleet/coord/publish.py --stack prod --force --await-handover \
             --commit "$(jq -r .coordinator.commit <<<"$PREVIOUS")" --digest "$(jq -r .coordinator.digest <<<"$PREVIOUS")" \
             ${LANE:+--lambda-digest "$LANE"}
       - name: Host and tile images
