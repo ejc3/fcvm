@@ -524,8 +524,10 @@ in the image:
   create's token (`--gpu-park <token>`, `--gpu-unpark <token>`): an unpark that finds
   nothing parked writes `/run/fcvm-gpu/park-cancel.<token>`, and a park that finds its
   token's mark refuses, so a park exec that lands after the guard's recovery parks nothing.
-  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create killed with `--stop` is not guarded, by design: its source
-  stays paused. The guard's order is tested over a
+  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create SIGKILLed with `--stop` is not guarded, by design: its source
+  stays paused. SIGINT, SIGTERM and SIGHUP it takes itself (`src/commands/interrupt.rs`): before
+  the VM's end begins it resumes and reopens the source and publishes nothing, and after that it
+  ignores them (#3337). The guard's order is tested over a
   fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
   a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the

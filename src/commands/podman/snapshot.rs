@@ -489,6 +489,7 @@ pub async fn create_podman_snapshot(
                 None,
                 balloon.source(),
                 None,
+                None,
             )
             .await?
         }
@@ -509,6 +510,7 @@ pub async fn create_podman_snapshot(
                 // As before: a Cloud Hypervisor source resumes even for a prepare.
                 crate::commands::common::SnapshotSourceDisposition::Resume,
                 &_vm_lock,
+                None,
             )
             .await?;
             None

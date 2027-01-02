@@ -2347,8 +2347,9 @@ fn refuse_a_whole_file_over_the_parents(args: &SnapshotCreateArgs) -> Result<()>
 }
 
 /// `snapshot create --stop`: the snapshot with the source left paused, then the source's
-/// fcvm stopped, also when the snapshot failed. The fcvm process is pinned with a pidfd
-/// before the snapshot, so the signals reach that process and never one that reused its PID.
+/// fcvm stopped, also when the snapshot failed, unless a signal interrupted it in time
+/// (`super::interrupt`). The fcvm process is pinned with a pidfd before the snapshot, so the
+/// signals reach that process and never one that reused its PID.
 async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()> {
     args.stop = true;
     refuse_a_whole_file_over_the_parents(&args)?;
@@ -2406,7 +2407,8 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         ensure_sole_reader(pid, &dir).await?;
         consumed_parent = Some((parent.to_string(), dir));
     }
-    // From here the VM may be paused, so it is stopped on every way out, a panic included
+    // From here the VM may be paused, so it is stopped on every way out but an interrupt that
+    // gave it back (`super::interrupt`), a panic included
     // (a print to a closed stdout panics while the source is still paused).
     let guard = StopOnDrop {
         watch: &watch,
@@ -2428,7 +2430,9 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
-    if matches!(&created, Err(error) if error.is::<super::snapshot_overlay::Untouched>()) {
+    if matches!(&created, Err(error) if error.is::<super::snapshot_overlay::Untouched>()
+        || error.is::<super::interrupt::StillRuns>())
+    {
         return created;
     }
     let started = std::time::Instant::now();
@@ -2870,6 +2874,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         {
             warn!(vm_id = %vm_state.vm_id, "VM state file no longer exists; diff parent not cleared");
         }
+        let interrupt = args.stop.then(super::interrupt::Interrupt::default);
         // Memory snapshot: drive the VM's actual control plane. Both backends listen on
         // the same `firecracker.sock` path; the client type + snapshot mechanism differ.
         match vm_state.config.hypervisor {
@@ -2913,6 +2918,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             false => super::common::SourceGuest::InUse,
                         },
                         departure,
+                        interrupt.as_ref(),
                     )
                 };
                 if args.gpu_warm {
@@ -3009,17 +3015,36 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                                 "could not cancel the copy of the VM's memory; the next create does");
                         }
                     }
-                    created?
+                    match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
+                        Some(signal) if created.is_err() => {
+                            return Err(super::common::run_on_after_interrupt(
+                                signal,
+                                &vm_state.vm_id,
+                                client.socket_path(),
+                                client.patch_vm_state(crate::firecracker::api::VmState {
+                                    state: "Resumed".to_string(),
+                                }),
+                                super::common::ChSnapshotGuest::FcAgent {
+                                    vsock_socket_path,
+                                    source: super::common::SourceGuest::InUse,
+                                },
+                            )
+                            .await)
+                        }
+                        _ => created?,
+                    }
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
                 let client =
                     crate::hypervisor::cloud_hypervisor::api::ChClient::new(socket_path.clone());
-                super::common::create_snapshot_ch(
+                let guest =
+                    super::common::ChSnapshotGuest::of(&vm_state, vsock_socket_path.as_deref())?;
+                let created = super::common::create_snapshot_ch(
                     &client,
                     snapshot_config.clone(),
                     &vm_disk_path,
-                    super::common::ChSnapshotGuest::of(&vm_state, vsock_socket_path.as_deref())?,
+                    guest,
                     inode_tables,
                     if args.stop {
                         super::common::SnapshotSourceDisposition::LeavePaused
@@ -3027,8 +3052,22 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         super::common::SnapshotSourceDisposition::Resume
                     },
                     &_vm_lock,
+                    interrupt.as_ref(),
                 )
-                .await?;
+                .await;
+                match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
+                    Some(signal) if created.is_err() => {
+                        return Err(super::common::run_on_after_interrupt(
+                            signal,
+                            &vm_state.vm_id,
+                            client.socket_path(),
+                            client.resume_vm(),
+                            guest,
+                        )
+                        .await)
+                    }
+                    _ => created?,
+                }
                 None
             }
         }
