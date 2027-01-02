@@ -100,6 +100,10 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
             </div>
           </div>
         </div>
+        <p className="moves-ha" data-testid="moves-ha">
+          <b>HA</b>: both proxies announce the VM&rsquo;s /32 to the router over BGP, and the lower MED carries the traffic. BFD probes each proxy every 100 ms, and after three misses the router drops its route. The VM&rsquo;s host keeps an mTLS tunnel to each
+          proxy and switches after 1 s of silence. The proxies hold no connection state. Who owns the VM is one S3 object, written only by compare-and-swap (<code>If-Match</code>).
+        </p>
       </div>
     </main>
   );
@@ -153,9 +157,6 @@ function How({ play, held, hidden, hold }: { play: Play | null; held: boolean; h
           </li>
         ))}
       </ol>
-      <p>
-<b>HA</b> is high availability. The router sends the packets through one proxy, and through the other when that one is upgraded or killed. Both keep their records in S3.
-      </p>
     </section>
   );
 }

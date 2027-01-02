@@ -92,8 +92,9 @@
 @media (hover: hover) { .moves-how li button:not(:disabled):hover { background: var(--panel); } }
 .moves-how li b { display: block; font-size: 17px; font-weight: 600; }
 .moves-how li span { display: block; margin-top: 3px; color: var(--muted); font-size: 15px; line-height: 1.45; }
-.moves-how p { color: var(--muted); font-size: 15px; line-height: 1.5; }
-.moves-how p b { color: var(--text); }
+.moves-ha { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; color: var(--muted); font-size: 15px; line-height: 1.55; }
+.moves-ha b { color: var(--text); }
+.moves-ha code { font-family: var(--mono); font-size: 14px; }
 
 .moves-cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 26px 44px; margin-top: 16px; }
 @media (min-width: 1180px) {
