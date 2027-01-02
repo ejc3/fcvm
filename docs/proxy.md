@@ -75,8 +75,9 @@ fcvm snapshot run --snapshot web-1 --name web \
     --proxy proxy.example:7443 --proxy-tls tls/b
 ```
 
-Host B needs the same type of CPU and the same fcvm as host A, and the snapshot. Either the hosts
-share their snapshot store, or you copy it:
+Host B needs the same type of CPU and the same fcvm as host A, and the snapshot. fcvm's data
+directory must be at the same path on both hosts (`fcvm paths` prints it). Either the hosts share
+their snapshot store, or you copy it:
 
 ```bash
 fcvm snapshot export web-1 --output web-1.tar.zst      # on A
