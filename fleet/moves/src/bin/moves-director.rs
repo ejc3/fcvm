@@ -110,6 +110,18 @@ struct World {
 }
 
 impl World {
+    /// The VM with this address runs. `lost` was the last one's, if none was known to run. Returns the
+    /// address of a VM that is gone for good.
+    fn found(&mut self, address: Ipv4Addr, lost: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        let before = self.address.replace(address).or(lost);
+        if before == Some(address) {
+            // It ran all the time, and its host did not answer.
+            return None;
+        }
+        self.since = now();
+        before
+    }
+
     /// Why this cannot be done now.
     fn refuses(&self, kind: Kind) -> Option<String> {
         if self.address.is_none() {
@@ -486,8 +498,7 @@ impl Director {
             self.certified = Some(pair);
         }
         if self.world.address != Some(address) {
-            self.lost = self.world.address.replace(address).or(self.lost);
-            self.world.since = now();
+            self.lost = self.world.found(address, self.lost);
         }
         // A new VM has an address of its own. What is left of the one before is of no more use.
         if let Some(lost) = self.lost.filter(|lost| *lost != address) {
@@ -798,4 +809,27 @@ async fn main() -> Result<()> {
     });
     director.await?;
     bail!("the director ended")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vm_whose_host_did_not_answer_for_a_while_is_no_new_one() {
+        let [one, two] = [1, 2].map(|n| Ipv4Addr::new(100, 64, 0, n));
+        let mut world = World::default();
+        assert_eq!(world.found(one, None), None);
+        assert!(world.since > 0);
+        world.since = 7;
+        // Out of sight, and back.
+        let lost = world.address.take();
+        assert_eq!(world.found(one, lost), None);
+        assert_eq!((world.address, world.since), (Some(one), 7));
+        // Replaced, seen to be gone or not.
+        let lost = world.address.take();
+        assert_eq!(world.found(two, lost), Some(one));
+        assert!(world.since > 7);
+        assert_eq!(world.found(one, None), Some(two));
+    }
 }
