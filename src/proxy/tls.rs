@@ -119,6 +119,25 @@ pub fn make(dir: &Path, hosts: &[String]) -> Result<Vec<std::path::PathBuf>> {
         Ok(params)
     };
     let fresh = !dir.join(CA_KEY).exists();
+    // Looked at before anything is written, so that a refusal leaves the directory as it was.
+    if fresh && dir.join(CA).exists() {
+        anyhow::bail!(
+            "{} is there and {} is not, so no new certificate can be signed; nothing was changed. \
+             Put the authority's key back, or give another directory",
+            dir.join(CA).display(),
+            dir.join(CA_KEY).display()
+        );
+    }
+    let proxy = fresh.then_some("proxy");
+    for end in proxy.into_iter().chain(hosts.iter().map(String::as_str)) {
+        let end = dir.join(end);
+        anyhow::ensure!(
+            !end.exists(),
+            "{} is there already; nothing was changed. Run it again with only the new names in \
+             --host",
+            end.display()
+        );
+    }
     if fresh {
         let key = KeyPair::generate()?;
         let mut params = named("fcvm-proxy-authority")?;
@@ -163,6 +182,38 @@ pub fn make(dir: &Path, hosts: &[String]) -> Result<Vec<std::path::PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second run names what is in the way, and leaves the directory as it was.
+    #[test]
+    fn certificates_are_not_made_over_ones_that_are_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let hosts = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let listed = || {
+            let entries = std::fs::read_dir(dir).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        make(dir, &hosts(&["a"])).unwrap();
+        let before = listed();
+        // A new host before the one that is there.
+        let error = format!("{:#}", make(dir, &hosts(&["c", "a"])).unwrap_err());
+        let there = format!("{} is there already", dir.join("a").display());
+        assert!(error.contains(&there), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(error.contains("only the new names"), "{error}");
+        assert_eq!(listed(), before);
+
+        // The authority's key has been put away.
+        std::fs::remove_file(dir.join(CA_KEY)).unwrap();
+        let before = listed();
+        let error = format!("{:#}", make(dir, &hosts(&["d"])).unwrap_err());
+        let missing = format!("{} is not", dir.join(CA_KEY).display());
+        assert!(error.contains(&missing), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert_eq!(listed(), before);
+    }
 
     async fn handshake(server_dir: &Path, client_dir: &Path) -> (bool, bool) {
         let (near, far) = tokio::io::duplex(1 << 16);
