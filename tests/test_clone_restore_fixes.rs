@@ -236,6 +236,82 @@ async fn test_clone_clock_matches_the_host_after_a_stalled_restore() -> Result<(
 /// (`worst_clock_offset`).
 const CLOCK_TOLERANCE: Duration = Duration::from_millis(100);
 
+/// How far a guest's CLOCK_REALTIME is ahead of the host's, in seconds, as far as one sample
+/// can tell. The guest read its clock at some moment between the host's two reads, so the
+/// offset is anywhere from `low` to `high`, and a slow exec makes that range wide.
+#[derive(Clone, Copy)]
+struct Offset {
+    low: f64,
+    high: f64,
+}
+
+impl Offset {
+    fn of(before: f64, guest: f64, after: f64) -> Self {
+        Self {
+            low: guest - after,
+            high: guest - before,
+        }
+    }
+
+    /// The offset nearest to zero that the sample allows.
+    fn nearest(self) -> f64 {
+        if self.low > 0.0 {
+            self.low
+        } else if self.high < 0.0 {
+            self.high
+        } else {
+            0.0
+        }
+    }
+
+    fn width(self) -> f64 {
+        self.high - self.low
+    }
+}
+
+/// Whether a held clock can have stayed put: `later` allows an offset within
+/// `CLOCK_TOLERANCE` of one that `first` allows, and `after_snapshot` allows one that is no
+/// more than that ahead of `later` (a snapshot's pause may leave it further behind).
+fn stayed_held(first: Offset, later: Offset, after_snapshot: Offset) -> bool {
+    let tolerance = CLOCK_TOLERANCE.as_secs_f64();
+    // What `later` can have been, given `first`. The last comparison is with that.
+    let low = later.low.max(first.low - tolerance);
+    let high = later.high.min(first.high + tolerance);
+    low <= high && after_snapshot.low - high <= tolerance
+}
+
+#[test]
+fn a_held_clock_is_judged_by_every_offset_a_sample_allows() {
+    // A clock `behind` seconds behind, read `read` seconds into an exec of `exec` seconds.
+    let sample = |behind: f64, exec: f64, read: f64| {
+        let before = 1000.0;
+        Offset::of(before, before + read - behind, before + exec)
+    };
+    let quick = sample(10.0, 0.010, 0.005);
+    // One exec of 300 ms, its clock read at either end of it.
+    for slow in [sample(10.0, 0.300, 0.290), sample(10.0, 0.300, 0.010)] {
+        assert!(stayed_held(slow, quick, quick));
+        assert!(stayed_held(quick, slow, quick));
+        assert!(stayed_held(quick, quick, slow));
+    }
+    // Further behind after a snapshot is allowed, ahead is not.
+    assert!(stayed_held(quick, quick, sample(11.0, 0.010, 0.005)));
+    assert!(!stayed_held(quick, quick, sample(9.0, 0.010, 0.005)));
+    // The middle sample is wide enough for both steps on their own, but no one offset in it
+    // is within the tolerance of the first and of the last.
+    let wide = sample(10.0, 0.300, 0.290);
+    assert!(!stayed_held(quick, wide, sample(9.65, 0.010, 0.005)));
+    // A clock that was set, and one that moved by less than a second.
+    for behind in [0.0, 9.5, 10.5] {
+        assert!(!stayed_held(quick, sample(behind, 0.010, 0.005), quick));
+        assert!(!stayed_held(
+            sample(10.0, 0.300, 0.150),
+            sample(behind, 0.010, 0.005),
+            quick
+        ));
+    }
+}
+
 /// Sample the guest's CLOCK_REALTIME 20 times, 100 ms apart, each read bracketed
 /// between two host reads, and return the largest distance in seconds by which the
 /// guest's value fell outside its bracket (zero inside it). The bracket keeps the
@@ -247,35 +323,26 @@ async fn worst_clock_offset(pid: u32) -> Result<f64> {
         samples.push(clock_offset(pid).await?);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    for (index, (offset, bracket)) in samples.iter().enumerate() {
+    for (index, offset) in samples.iter().enumerate() {
         println!(
             "  sample {index:2}: guest outside the host bracket by {:+8.1} ms (bracket {:.1} ms)",
-            offset * 1000.0,
-            bracket * 1000.0
+            offset.nearest() * 1000.0,
+            offset.width() * 1000.0
         );
     }
     Ok(samples
         .iter()
-        .map(|(offset, _)| offset.abs())
+        .map(|offset| offset.nearest().abs())
         .fold(0.0, f64::max))
 }
 
-/// One bracketed sample: the signed distance in seconds by which the guest's
-/// CLOCK_REALTIME fell outside two host reads around it (zero inside them), and the
-/// bracket's width.
-async fn clock_offset(pid: u32) -> Result<(f64, f64)> {
+/// One read of the guest's CLOCK_REALTIME between two of the host's.
+async fn clock_offset(pid: u32) -> Result<Offset> {
     let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let guest = common::exec_in_vm(pid, &["date", "+%s.%N"]).await?;
     let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let guest: f64 = guest.trim().parse().context("parsing the guest's clock")?;
-    let offset = if guest < before.as_secs_f64() {
-        guest - before.as_secs_f64()
-    } else if guest > after.as_secs_f64() {
-        guest - after.as_secs_f64()
-    } else {
-        0.0
-    };
-    Ok((offset, (after - before).as_secs_f64()))
+    Ok(Offset::of(before.as_secs_f64(), guest, after.as_secs_f64()))
 }
 
 /// A cold-booted Firecracker VM agrees with the host's clock from the moment it is
@@ -559,12 +626,15 @@ async fn test_clone_holds_its_wall_clock() -> Result<()> {
         .await?;
         let measured = async {
             common::poll_health_by_pid(pid, 120).await?;
-            let (first, _) = clock_offset(pid).await?;
+            let first = clock_offset(pid).await?;
             // A chronyd that measures steps an offset like this one within about 12 s.
             tokio::time::sleep(Duration::from_secs(20)).await;
-            let (later, _) = clock_offset(pid).await?;
+            let later = clock_offset(pid).await?;
             common::create_snapshot_by_pid(pid, &second_snapshot).await?;
-            let (after_snapshot, _) = clock_offset(pid).await?;
+            let after_snapshot = clock_offset(pid).await?;
+            let held = stayed_held(first, later, after_snapshot);
+            let [first, later, after_snapshot] =
+                [first, later, after_snapshot].map(Offset::nearest);
             println!("  behind the host by {first:+.3}, {later:+.3}, {after_snapshot:+.3} s");
             anyhow::ensure!(
                 -first >= AGE.as_secs_f64(),
@@ -572,8 +642,7 @@ async fn test_clone_holds_its_wall_clock() -> Result<()> {
                  {AGE:?} old"
             );
             anyhow::ensure!(
-                (later - first).abs() <= CLOCK_TOLERANCE.as_secs_f64()
-                    && after_snapshot <= later + CLOCK_TOLERANCE.as_secs_f64(),
+                held,
                 "the held clock moved: {first:+.3} s at first, {later:+.3} s after 20 s, \
                  {after_snapshot:+.3} s after a snapshot"
             );

@@ -4,8 +4,11 @@
 //! proxy puts the one in the place of the other. It changes nothing else, so it has nothing to
 //! remember: any proxy does the same to any packet, and one that was just started does too.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use super::RESOLVER;
 use crate::network::{PortMapping, Protocol};
 
 const TCP: u8 = libc::IPPROTO_TCP as u8;
@@ -181,6 +184,49 @@ impl<'a> Packet<'a> {
     }
 }
 
+/// Whom the guest asked last at port 53, from each of its ports, which only the VM's host knows.
+///
+/// A proxy has every answer of its name server come from [`RESOLVER`], also one to a guest that
+/// asked that server by its own address, which would not take it. The host sees the questions and
+/// puts the address back. None of this moves with the VM: a guest that asks again is known again.
+/// It has at most one entry for each port of TCP and of UDP.
+#[derive(Default)]
+pub struct Questions(Mutex<HashMap<(u8, u16), Ipv4Addr>>);
+
+impl Questions {
+    fn asked(&self) -> MutexGuard<'_, HashMap<(u8, u16), Ipv4Addr>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The guest sends this.
+    pub fn sent(&self, bytes: &mut [u8]) {
+        let Some(packet) = Packet::parse(bytes) else {
+            return;
+        };
+        let protocol = packet.bytes[9];
+        if protocol != ICMP && packet.begins() && packet.word(packet.payload + 2) == 53 {
+            let port = packet.word(packet.payload);
+            self.asked().insert((protocol, port), packet.destination());
+        }
+    }
+
+    /// This is for the guest, from a proxy whose name server is `server`. Only the part of a
+    /// datagram that has the ports is changed, so a fragmented answer stays as it was.
+    pub fn received(&self, bytes: &mut [u8], server: Ipv4Addr) {
+        let Some(mut packet) = Packet::parse(bytes) else {
+            return;
+        };
+        let protocol = packet.bytes[9];
+        if packet.source() != RESOLVER || protocol == ICMP || !packet.begins() {
+            return;
+        }
+        let port = packet.word(packet.payload + 2);
+        if self.asked().get(&(protocol, port)) == Some(&server) {
+            packet.answer(RESOLVER, server);
+        }
+    }
+}
+
 /// What the sender of `packet`, which is longer than the way out can carry, has to hear: an error
 /// that names `mtu`. A guest that was saved elsewhere may know of a wider way.
 pub fn too_long(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
@@ -291,6 +337,33 @@ mod tests {
             Packet::parse(&mut back).unwrap().enter(OWN, GUEST);
             assert_eq!(back, packet(protocol, PEER, GUEST, &payload));
         }
+    }
+
+    #[test]
+    fn only_an_answer_to_a_question_put_to_the_server_itself_comes_from_the_server() {
+        const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+        const OTHER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 54);
+        let questions = Questions::default();
+        let question = |port, to| packet(UDP, GUEST, to, &udp(port, 53, b"q"));
+        let answer = |port, from| packet(UDP, from, GUEST, &udp(53, port, b"a"));
+        let received = |port| {
+            let mut received = answer(port, RESOLVER);
+            questions.received(&mut received, SERVER);
+            received
+        };
+        // The last question from a port says how its answer is addressed.
+        for (to, from) in [(SERVER, SERVER), (RESOLVER, RESOLVER), (OTHER, RESOLVER)] {
+            questions.sent(&mut question(40000, to));
+            assert_eq!(received(40000), answer(40000, from), "asked {to}");
+        }
+        // Nothing is known of a port that did not ask, as after a move.
+        assert_eq!(received(40001), answer(40001, RESOLVER));
+        // TCP has ports of its own.
+        questions.sent(&mut packet(TCP, GUEST, SERVER, &tcp(40001, 53, 0x02)));
+        assert_eq!(received(40001), answer(40001, RESOLVER));
+        let mut syn_ack = packet(TCP, RESOLVER, GUEST, &tcp(53, 40001, 0x12));
+        questions.received(&mut syn_ack, SERVER);
+        assert_eq!(syn_ack, packet(TCP, SERVER, GUEST, &tcp(53, 40001, 0x12)));
     }
 
     #[test]

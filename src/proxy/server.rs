@@ -64,11 +64,26 @@ struct Tunnel {
     over: CancellationToken,
 }
 
+/// A VM that has not ended.
+struct Open {
+    /// The `id` of its document.
+    session: String,
+    published: Vec<PortMapping>,
+}
+
+impl From<Document> for Open {
+    fn from(document: Document) -> Self {
+        Self {
+            session: document.id,
+            published: document.published,
+        }
+    }
+}
+
 /// What the kernel was last told.
 struct Ways {
     kernel: Kernel,
-    /// The VMs that have not ended, with their published ports.
-    open: BTreeMap<Ipv4Addr, Vec<PortMapping>>,
+    open: BTreeMap<Ipv4Addr, Open>,
     announced: HashMap<Ipv4Addr, u32>,
 }
 
@@ -292,7 +307,7 @@ impl Proxy {
                     move |document: &Document| document.finish(&asked.id, asked.epoch, &nonce);
                 on_disk(move || store.change(place.address, finish)).await??;
                 info!(address = %place.address, "the VM has ended");
-                self.close(place.address, Some(&place.id));
+                self.close(place.address, &place.id);
                 self.publish().await?;
                 return Ok(None);
             }
@@ -321,15 +336,9 @@ impl Proxy {
             let hash = sha2::Sha256::digest(format!("{}/{number}", document.id));
             let number = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes"));
             let address = self.config.network.pick(number);
-            let taken = {
-                let ways = self.ways();
-                let mut others = ways.open.iter().filter(|(other, _)| **other != address);
-                others.find_map(|(_, theirs)| both(&document.published, theirs))
-            };
-            if let Some(port) = taken.filter(|_| self.config.nat) {
-                return Err(No::Refused(format!(
-                    "another VM has port {port} of the proxy's"
-                )));
+            let taken = port_taken(&self.ways().open, address, &document.published);
+            if let Some(why) = taken.filter(|_| self.config.nat) {
+                return Err(No::Refused(why));
             }
             let (store, new) = (self.store.clone(), document.clone());
             let made = on_disk(move || {
@@ -342,7 +351,7 @@ impl Proxy {
             });
             if made.await? {
                 info!(%address, "a new VM");
-                self.ways().open.insert(address, document.published.clone());
+                self.ways().open.insert(address, document.clone().into());
                 self.publish().await?;
                 return Ok((address, document));
             }
@@ -361,7 +370,11 @@ impl Proxy {
         // The rules are loaded by another program, for which this thread waits.
         tokio::task::block_in_place(|| {
             let mut ways = self.ways();
-            let vms: Vec<_> = ways.open.clone().into_iter().collect();
+            let vms: Vec<_> = ways
+                .open
+                .iter()
+                .map(|(address, open)| (*address, open.published.clone()))
+                .collect();
             ways.kernel.publish(&vms)
         })
     }
@@ -385,16 +398,12 @@ impl Proxy {
     }
 
     /// A VM has ended, or its session is forgotten.
-    /// The tunnel of another session, which has the address now, stays.
-    fn close(&self, address: Ipv4Addr, session: Option<&str>) {
+    fn close(&self, address: Ipv4Addr, session: &str) {
+        // In the order of `announce`, which reads the tunnels with the ways held.
+        let mut ways = self.ways();
         let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
-        let other = |tunnel: &Arc<Tunnel>| session.is_some_and(|session| session != tunnel.session);
-        if tunnels.get(&address).is_some_and(other) {
-            return;
-        }
-        let tunnel = tunnels.remove(&address);
-        drop(tunnels);
-        self.ways().open.remove(&address);
+        let tunnel = take_session(&mut ways.open, &mut tunnels, address, session);
+        drop((tunnels, ways));
         if let Some(tunnel) = tunnel {
             tunnel.over.cancel();
         }
@@ -412,27 +421,31 @@ impl Proxy {
 
     /// Learn from the documents which VMs there are.
     async fn look(&self) -> Result<()> {
-        let open: Vec<_> = self.ways().open.keys().map(|at| (*at, None)).collect();
-        let mut before = Before::from_iter(open);
+        let mut before: Before = self
+            .ways()
+            .open
+            .iter()
+            .map(|(at, open)| (*at, open.session.clone()))
+            .collect();
         {
             let tunnels = self.tunnels.read().unwrap_or_else(PoisonError::into_inner);
             before.extend(
                 tunnels
                     .iter()
-                    .map(|(at, tunnel)| (*at, Some(tunnel.session.clone()))),
+                    .map(|(at, tunnel)| (*at, tunnel.session.clone())),
             );
         }
         let store = self.store.clone();
         let mut found = on_disk(move || store.survey()).await?;
         // One that was opened meanwhile was not there before, and is left alone.
         for (address, session) in gone(before, &found) {
-            self.close(address, session.as_deref());
+            self.close(address, &session);
         }
         found.retain(|_, document| !matches!(document, Ok(document) if document.ended));
         for (address, document) in found {
             match document {
                 Ok(document) => {
-                    self.ways().open.insert(address, document.published);
+                    self.ways().open.insert(address, document.into());
                     self.announce(address);
                 }
                 // One bad document must not hide the others.
@@ -479,14 +492,14 @@ impl Proxy {
         let (to_guest, packets) = mpsc::channel(QUEUE);
         let tunnel = Arc::new(Tunnel {
             address,
-            session: document.id,
+            session: document.id.clone(),
             epoch: document.epoch,
             turn: AtomicU32::new(0),
             published: document.published.clone(),
             to_guest,
             over: CancellationToken::new(),
         });
-        self.ways().open.insert(address, document.published);
+        self.ways().open.insert(address, document.into());
         {
             let mut tunnels = self.tunnels.write().unwrap_or_else(PoisonError::into_inner);
             let old = tunnels.get(&address);
@@ -506,6 +519,7 @@ impl Proxy {
             address,
             store: self.store.identity().to_string(),
             mtu: self.config.mtu,
+            resolver: Some(self.config.resolver),
         };
         let heard = AtomicBool::new(true);
         let carried = async {
@@ -583,6 +597,41 @@ impl Proxy {
     }
 }
 
+/// Take what is at `address` of the session `session`, and return its tunnel. What another session,
+/// which has the address now, has there stays.
+fn take_session(
+    open: &mut BTreeMap<Ipv4Addr, Open>,
+    tunnels: &mut HashMap<Ipv4Addr, Arc<Tunnel>>,
+    address: Ipv4Addr,
+    session: &str,
+) -> Option<Arc<Tunnel>> {
+    if open
+        .get(&address)
+        .is_some_and(|open| open.session == session)
+    {
+        open.remove(&address);
+    }
+    let its = tunnels.get(&address)?.session == session;
+    its.then(|| tunnels.remove(&address)).flatten()
+}
+
+/// Why a VM at `address` cannot publish `published` beside the others, if it cannot.
+fn port_taken(
+    open: &BTreeMap<Ipv4Addr, Open>,
+    address: Ipv4Addr,
+    published: &[PortMapping],
+) -> Option<String> {
+    let mut others = open.iter().filter(|(other, _)| **other != address);
+    let (at, port) =
+        others.find_map(|(at, theirs)| Some((at, both(published, &theirs.published)?)))?;
+    // The address gives a host no hold on that VM: whatever is asked of a session takes its id.
+    Some(format!(
+        "another VM, at {at}, has port {port} of the proxy's. One that has ended has given up its \
+         ports. If it is lost and its proxy was never told, `fcvm proxy forget --store STORE \
+         --force {at}` on the proxy frees them"
+    ))
+}
+
 /// The first port that two VMs want of the same address.
 fn both(ours: &[PortMapping], theirs: &[PortMapping]) -> Option<u16> {
     let on = |mapping: &PortMapping| {
@@ -652,22 +701,14 @@ fn replaces(old: (&str, u64), new: (&str, u64)) -> bool {
     old.0 != new.0 || old.1 <= new.1
 }
 
-/// The VMs that a proxy knew of before it read the documents, with the session of a tunnel.
-type Before = BTreeMap<Ipv4Addr, Option<String>>;
+/// The VMs that a proxy knew of before it read the documents, with their sessions.
+type Before = BTreeMap<Ipv4Addr, String>;
 
 /// The VMs of `before` that have ended or are forgotten, or whose address is another's. Whether one
 /// has a tunnel does not count: its host may be connecting again just now.
-fn gone(
-    before: Before,
-    found: &BTreeMap<Ipv4Addr, Result<Document>>,
-) -> Vec<(Ipv4Addr, Option<String>)> {
-    let is_gone = |(address, session): &(Ipv4Addr, Option<String>)| match found.get(address) {
-        Some(Ok(document)) => {
-            document.ended
-                || session
-                    .as_ref()
-                    .is_some_and(|session| *session != document.id)
-        }
+fn gone(before: Before, found: &BTreeMap<Ipv4Addr, Result<Document>>) -> Vec<(Ipv4Addr, String)> {
+    let is_gone = |(address, session): &(Ipv4Addr, String)| match found.get(address) {
+        Some(Ok(document)) => document.ended || *session != document.id,
         None => true,
         Some(Err(_)) => false,
     };
@@ -734,15 +775,71 @@ mod tests {
         }
         std::fs::write(directory.path().join("100.64.0.3.json"), "{").unwrap();
         let found = store.survey().unwrap();
-        let before: Before = (1..=4).map(|n| (address(n), None)).collect();
+        let before: Before = (1..=4).map(|n| (address(n), n.to_string())).collect();
         let gone_of = |before| gone(before, &found).into_iter().map(|(at, _)| at);
         assert!(gone_of(before).eq([address(2), address(4)]));
         // The address of the first has gone to another VM.
         let id = found[&address(1)].as_ref().unwrap().id.clone();
         for (session, is_gone) in [(id, false), ("another".to_string(), true)] {
-            let before = Before::from([(address(1), Some(session))]);
+            let before = Before::from([(address(1), session)]);
             assert_eq!(gone_of(before).count(), usize::from(is_gone));
         }
+    }
+
+    /// An ended VM that is forgotten while the documents are read has no tunnel, and its address
+    /// may be a new VM's by the time it is closed.
+    #[test]
+    fn closing_a_vm_leaves_the_next_one_at_its_address_alone() {
+        let address = Ipv4Addr::new(100, 64, 0, 9);
+        let open_as = |session: &str| {
+            let session = session.to_string();
+            let published = Vec::new();
+            BTreeMap::from([(address, Open { session, published })])
+        };
+        let tunnel_of = |session: &str| {
+            let tunnel = Tunnel {
+                address,
+                session: session.to_string(),
+                epoch: Document::FIRST,
+                turn: AtomicU32::new(0),
+                published: Vec::new(),
+                to_guest: mpsc::channel(1).0,
+                over: CancellationToken::new(),
+            };
+            HashMap::from([(address, Arc::new(tunnel))])
+        };
+        // The old one was known without a tunnel, and its document is gone.
+        let before = Before::from([(address, "old".to_string())]);
+        let closed = gone(before, &BTreeMap::new());
+        assert_eq!(closed, [(address, "old".to_string())]);
+        let (mut open, mut tunnels) = (open_as("new"), tunnel_of("new"));
+        for (address, session) in closed {
+            assert!(take_session(&mut open, &mut tunnels, address, &session).is_none());
+        }
+        assert!(open.contains_key(&address) && tunnels.contains_key(&address));
+        assert!(take_session(&mut open, &mut tunnels, address, "new").is_some());
+        assert!(open.is_empty() && tunnels.is_empty());
+    }
+
+    /// The one who reads it has to find that VM, and may have to free its address.
+    #[test]
+    fn a_port_that_is_taken_is_refused_with_who_has_it_and_how_to_free_it() {
+        let published = vec![PortMapping::parse("8080:80").unwrap()];
+        let (theirs, ours) = (Ipv4Addr::new(100, 64, 0, 7), Ipv4Addr::new(100, 64, 0, 9));
+        let open = Open {
+            session: "theirs".to_string(),
+            published: published.clone(),
+        };
+        let open = BTreeMap::from([(theirs, open)]);
+        let why = port_taken(&open, ours, &published).unwrap();
+        assert!(why.contains("port 8080"), "{why}");
+        assert!(why.contains("at 100.64.0.7"), "{why}");
+        assert!(
+            why.contains("`fcvm proxy forget --store STORE --force 100.64.0.7`"),
+            "{why}"
+        );
+        // Its own, which it asks for again when it did not hear the answer.
+        assert_eq!(port_taken(&open, theirs, &published), None);
     }
 
     #[test]
