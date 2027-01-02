@@ -29,7 +29,13 @@
   // Keeps what worker.ts logs (a coordinator answer that is late or refused). Not a record per request.
   "observability": { "logs": { "enabled": true, "invocation_logs": false }, "traces": { "enabled": false } },
   "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
-  "vars": { "FLEET_COORD_URL": "wss://fleet-api-stage.fcvm.dev/live", "FLEET_DIRECT_COORD_URL": "wss://fleet-api-direct-stage.fcvm.dev/live" },
+  // FLEET_MOVES_*: the moves demo's own machines. The deploy adds FLEET_MOVES_WAKE_URL, which starts them when they have stopped.
+  "vars": {
+    "FLEET_COORD_URL": "wss://fleet-api-stage.fcvm.dev/live",
+    "FLEET_DIRECT_COORD_URL": "wss://fleet-api-direct-stage.fcvm.dev/live",
+    "FLEET_MOVES_URL": "wss://moves-stage.fcvm.dev/events",
+    "FLEET_MOVES_VM_URL": "wss://vm.moves-stage.fcvm.dev/"
+  },
   "env": {
     "production": {
       "name": "fcvm-fleet",
