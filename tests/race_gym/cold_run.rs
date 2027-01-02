@@ -376,7 +376,18 @@ impl Scenario for ColdRun {
                         }
                     }
                     let manager = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir());
-                    for name in [key.clone(), format!("{key}-startup")] {
+                    // A startup snapshot (RACE_GYM_ARGS can ask for one) is not named from
+                    // the pre-start key; the pre-start one is its parent.
+                    let mut made = Vec::new();
+                    for name in manager.list_snapshots().await.unwrap_or_default() {
+                        if let Ok(config) = manager.load_snapshot(&name).await {
+                            if config.parent_snapshot.as_ref() == Some(&key) {
+                                made.push(name);
+                            }
+                        }
+                    }
+                    made.push(key.clone());
+                    for name in made {
                         let _ = manager.delete_snapshot(&name).await;
                     }
                 }
