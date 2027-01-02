@@ -86,7 +86,8 @@ export class MockMoves {
       if (no !== null) ws.send(JSON.stringify({ v: 1, no }));
       else this.run(what, "visitor");
     });
-    this.schedule();
+    if (this.directors.size === 1) this.schedule();
+    else this.tell();
   }
 
   connectVm(ws: WebSocket): void {
@@ -97,7 +98,7 @@ export class MockMoves {
     ws.on("close", () => this.vms.delete(c));
     ws.on("message", (data) => {
       const text = String(data);
-      if (Date.now() < this.silentUntil) c.held.push(text);
+      if (Date.now() < this.silentUntil || c.held.length > 0) c.held.push(text);
       else ws.send(text);
     });
     this.status(c);
@@ -124,6 +125,7 @@ export class MockMoves {
 
   /** Why this cannot be done now, as the director says it. */
   private no(kind: StepKind): string | undefined {
+    if (this.vm.state === "starting") return this.refused[kind] ?? "A new VM is starting";
     if (this.refused[kind] !== undefined || kind === "move") return this.refused[kind];
     const i = this.proxies.findIndex((p) => p.state === "carries");
     if (i < 0) return "No proxy has the way to the VM";
@@ -149,7 +151,9 @@ export class MockMoves {
     this.autoTimer = null;
     this.next = null;
     if (this.autoMs > 0 && this.directors.size > 0 && this.step === null) {
-      const kind: StepKind = this.turns % 4 === 3 && this.no("upgrade") === undefined ? "upgrade" : "move";
+      const kinds: StepKind[] = this.turns % 4 === 3 ? ["upgrade", "move"] : ["move", "upgrade"];
+      const kind = kinds.find((k) => this.no(k) === undefined);
+      if (kind === undefined) return this.tell();
       this.next = { kind, at: Date.now() + this.autoMs };
       this.autoTimer = setTimeout(() => {
         this.turns++;
@@ -211,6 +215,13 @@ export class MockMoves {
     });
   }
 
+  /** What starts the stopped machines: the director answers again. */
+  wake(): string {
+    const state = this.directorDown ? "starting" : "running";
+    this.directorDown = false;
+    return JSON.stringify({ v: 1, state });
+  }
+
   admin(b: Record<string, unknown>): void {
     if (b["reset"]) {
       for (const c of this.vms) for (const line of c.held.splice(0)) c.ws.send(line);
@@ -250,7 +261,7 @@ export class MockMoves {
       this.out = { conn: randomUUID(), from: Date.now(), lines: 0 };
       this.later(typeof b["start_ms"] === "number" ? b["start_ms"] : 1000, () => {
         this.vm = { ...this.vm, state: "running" };
-        this.tell();
+        this.schedule();
       });
     }
     if (b["do"] === "move" || b["do"] === "upgrade" || b["do"] === "kill") this.run(b["do"], "visitor");

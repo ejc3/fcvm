@@ -42,6 +42,8 @@ export type VmMsg = { kind: "line"; n: number } | { kind: "status"; status: VmSt
 export interface MovesUrls {
   director: string;
   vm: string;
+  /** Starts the machines when two days without a visitor have stopped them. */
+  wake?: string;
 }
 
 export function movesUrls(env: Record<string, string | undefined>): MovesUrls | null {
@@ -51,7 +53,8 @@ export function movesUrls(env: Record<string, string | undefined>): MovesUrls | 
   };
   const director = url(env["FLEET_MOVES_URL"]);
   const vm = url(env["FLEET_MOVES_VM_URL"]);
-  return director !== null && vm !== null ? { director, vm } : null;
+  const wake = env["FLEET_MOVES_WAKE_URL"]?.trim() ?? "";
+  return director !== null && vm !== null ? { director, vm, ...(/^https?:\/\/[^\s/?#]+/i.test(wake) ? { wake } : {}) } : null;
 }
 
 // ---- parsing: anything that is not the whole message of docs/fleet/moves.md is null --------
@@ -202,6 +205,8 @@ interface Line {
 /** One step as this browser saw it: when, and the longest gap between returned lines around it. */
 interface StepWindow {
   kind: StepKind;
+  /** The director's time of its beginning, by which it is told from the next one. */
+  since: number;
   from: number;
   to: number | null;
   /** How the director said it ended. */
@@ -211,6 +216,11 @@ interface StepWindow {
   whole: boolean;
   /** No later gap can change `longest`. */
   settled: boolean;
+  /** The lines lost before it, and during it. */
+  before: number;
+  lost: number;
+  /** The VM has reported since it settled, so `lost` is all of it. */
+  counted: boolean;
 }
 
 interface Gap {
@@ -240,6 +250,8 @@ export class MovesModel {
   out: VmStatus["out"] | null = null;
   /** A connection to the VM was opened again, or the VM opened its own again, and its count began again. */
   private reopenedIn = false;
+  /** The machines were stopped, and start for this page. */
+  private waking = false;
   private reopenedOut = false;
   /** The last connection out that the VM named. */
   private outConn: string | null = null;
@@ -261,6 +273,8 @@ export class MovesModel {
     this.reopenedIn ||= this.line !== null && this.line.back > 0;
     this.vm = "open";
     this.vmCode = null;
+    // The silences of another connection.
+    this.gaps = [];
     this.line = { openedAt: at, sent: 0, next: 0, back: 0, lost: 0, firstBackAt: null, lastBackAt: null, status: null };
   }
 
@@ -288,6 +302,7 @@ export class MovesModel {
       // A number that was never sent, or came back before, counts for nothing.
       if (m.n < l.next || m.n >= l.sent) return false;
       l.lost += m.n - l.next;
+      this.count();
       l.next = m.n + 1;
       l.back++;
       // The page's late tick may come after this line.
@@ -302,6 +317,7 @@ export class MovesModel {
     if (l.status !== null && l.status.conn !== s.conn) {
       // The VM calls this a new connection: its count starts again.
       this.line = { openedAt: at, sent: l.sent, next: l.sent, back: 0, lost: 0, firstBackAt: null, lastBackAt: null, status: s };
+      this.gaps = [];
       this.reopenedIn = true;
     } else {
       l.status = s;
@@ -311,11 +327,14 @@ export class MovesModel {
       this.outConn = s.out.conn;
     }
     this.out = s.out;
+    this.count();
+    for (const w of this.windows) if (w.settled) w.counted = true;
     return true;
   }
 
   directorOpened(): void {
     this.director = "open";
+    this.waking = false;
   }
 
   /** The director's socket closed (`down`), or was closed because the tab stayed hidden. */
@@ -325,6 +344,13 @@ export class MovesModel {
     this.stale = this.state !== null;
     // A step whose end will not be heard is not measured.
     this.windows = this.windows.filter((w) => w.to !== null);
+  }
+
+  /** What starts the machines answered. */
+  woken(raw: string): boolean {
+    const state = json(raw)?.["state"];
+    this.waking = state === "starting" && this.director !== "open";
+    return state === "starting" || state === "running";
   }
 
   /** A command was sent: an earlier refusal no longer answers it. */
@@ -343,23 +369,29 @@ export class MovesModel {
     const before = this.state;
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
-    const open = this.windows.find((w) => w.to === null);
+    let open = this.windows.find((w) => w.to === null);
+    if (open !== undefined && s.step !== null && s.step.since !== open.since) {
+      // The end of that one was never heard, so it is not measured.
+      this.windows = this.windows.filter((w) => w !== open);
+      open = undefined;
+    }
     const changed = before !== null && JSON.stringify(before.last) !== JSON.stringify(s.last);
     if (s.step !== null) {
-      if (open === undefined) this.addWindow(s.step.kind, at - Math.max(0, s.now - s.step.since), null, null);
+      if (open === undefined) this.addWindow(s.step.kind, s.step.since, at - Math.max(0, s.now - s.step.since), null, null);
       this.refusal = null;
     } else if (open !== undefined) {
       open.to = at;
       open.told = s.last;
     } else if (followed && changed && s.last !== null) {
       // The step began and ended between two messages.
-      this.addWindow(s.last.kind, at - s.last.took_ms, at, s.last);
+      this.addWindow(s.last.kind, 0, at - s.last.took_ms, at, s.last);
     }
     if (changed) {
       this.refusal = null;
       this.vmLost = false;
     }
-    if (before !== null && before.vm.since !== s.vm.since) this.vmLost = true;
+    // A director that started again knows a VM only from when it found it.
+    if (followed && before.vm.since !== 0 && before.vm.since !== s.vm.since) this.vmLost = true;
     const carries = s.proxies.findIndex((p) => p.state === "carries");
     if (carries >= 0) this.carrier = carries;
     this.state = s;
@@ -373,9 +405,18 @@ export class MovesModel {
     for (const w of this.windows) if (!w.settled && near(g, w)) w.longest = widest(w.longest, g);
   }
 
-  private addWindow(kind: StepKind, from: number, to: number | null, told: DirectorState["last"]): void {
+  private lostNow(): number {
+    return (this.line?.lost ?? 0) + (this.out?.lost ?? 0);
+  }
+
+  /** Puts the lines lost by now down to the steps that they can be from. */
+  private count(): void {
+    for (const w of this.windows) if (!w.counted) w.lost = Math.max(w.lost, this.lostNow() - w.before);
+  }
+
+  private addWindow(kind: StepKind, since: number, from: number, to: number | null, told: DirectorState["last"]): void {
     const first = this.line?.firstBackAt ?? null;
-    const w: StepWindow = { kind, from, to, told, longest: null, whole: this.vm === "open" && first !== null && first <= from, settled: false };
+    const w: StepWindow = { kind, since, from, to, told, longest: null, whole: this.vm === "open" && first !== null && first <= from, settled: false, before: this.lostNow(), lost: 0, counted: false };
     for (const g of this.gaps) if (near(g, w)) w.longest = widest(w.longest, g);
     this.windows = [...this.windows, w].slice(-BARS * 2);
   }
@@ -422,7 +463,8 @@ export class MovesModel {
     }));
 
     let next: string;
-    if (this.director === "down") next = "The director cannot be reached. Trying again.";
+    if (this.waking) next = "Nobody was here for two days, so the machines were stopped. They are starting, which takes a minute or two.";
+    else if (this.director === "down") next = "The director cannot be reached. Trying again.";
     else if (s === null || this.stale) next = "Connecting to the director.";
     else if (this.refusal !== null) next = sentence(this.refusal);
     else if (running !== null) next = stepSentence(running);
@@ -488,7 +530,7 @@ export class MovesModel {
     // Before any step was watched, the director's word for a proxy step.
     const last = seen?.told ?? (this.windows.length === 0 ? (this.state?.last ?? null) : null);
     const measured = seen?.whole ? seen.longest : null;
-    const lost = (this.line?.lost ?? 0) + (this.out?.lost ?? 0);
+    const lost = seen?.lost ?? 0;
     const kept = lost === 0 ? "Nothing was lost." : `${lost.toLocaleString("en-US")} lines were lost.`;
     const waiting = "Waiting for the first move.";
     if (last === null || !last.ok) return waiting;

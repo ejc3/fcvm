@@ -3,13 +3,16 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
-import { parseDirector, type DirectorState } from "../../core/moves.ts";
+import { MovesModel, parseDirector, type DirectorState } from "../../core/moves.ts";
 import { MockMoves } from "../moves.ts";
 
 class Peer extends EventEmitter {
   readonly got: string[] = [];
   send(text: string): void {
     this.got.push(text);
+  }
+  close(): void {
+    this.emit("close");
   }
   say(text: string): void {
     this.emit("message", Buffer.from(text));
@@ -70,5 +73,58 @@ describe("the mock moves demo", () => {
     mock.admin({ reset: true });
     visitor.say("1");
     expect(visitor.got.filter((text) => /^\d+$/.test(text))).toEqual(["0", "1"]);
+  });
+
+  it("keeps the next step's time when somebody else comes to watch", () => {
+    mock.admin({ auto_ms: 4000 });
+    const { at } = page.state().next!;
+    vi.advanceTimersByTime(1000);
+    const other = new Peer();
+    mock.connectDirector(other as unknown as WebSocket);
+    expect(other.state()).toMatchObject({ next: { at } });
+    vi.advanceTimersByTime(3000);
+    expect(page.state().step).toMatchObject({ kind: "move" });
+  });
+
+  it("lets no line pass the ones it holds", () => {
+    const visitor = new Peer();
+    mock.connectVm(visitor as unknown as WebSocket);
+    mock.admin({ do: "move" });
+    visitor.say("0");
+    // The silence is over, and what was held is not out yet.
+    vi.setSystemTime(Date.now() + 1500);
+    visitor.say("1");
+    vi.advanceTimersByTime(1500);
+    expect(visitor.got.filter((text) => /^\d+$/.test(text))).toEqual(["0", "1"]);
+  });
+
+  it("does nothing with a VM that starts, and goes on when it runs", () => {
+    mock.admin({ auto_ms: 1000 });
+    mock.admin({ lose_vm: true, start_ms: 60_000 });
+    expect(page.state()).toMatchObject({ next: null, refused: { move: "A new VM is starting" } });
+    page.say(JSON.stringify({ do: "move" }));
+    expect(page.got.at(-1)).toBe(JSON.stringify({ v: 1, no: "A new VM is starting" }));
+    vi.advanceTimersByTime(59_000);
+    expect(page.state().vm.state).toBe("starting");
+    vi.advanceTimersByTime(1000);
+    expect(page.state()).toMatchObject({ vm: { state: "running" }, next: { kind: "move" } });
+  });
+
+  it("takes the step that it may when the other is refused", () => {
+    mock.admin({ auto_ms: 1000, refuse: { move: "Machine B is not ready" } });
+    expect(page.state().next).toMatchObject({ kind: "upgrade" });
+    mock.admin({ refuse: { move: "Machine B is not ready", upgrade: "Proxy 2 is not ready" } });
+    expect(page.state().next).toBeNull();
+  });
+
+  it("has the director answer again once the machines are started", () => {
+    mock.admin({ director_down: true });
+    const model = new MovesModel();
+    expect(model.woken(mock.wake())).toBe(true);
+    expect(model.view(0).next).toContain("They are starting");
+    const other = new Peer();
+    mock.connectDirector(other as unknown as WebSocket);
+    expect(other.state().vm.state).toBe("running");
+    expect(JSON.parse(mock.wake())).toEqual({ v: 1, state: "running" });
   });
 });

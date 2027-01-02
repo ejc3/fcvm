@@ -1,0 +1,65 @@
+#!/bin/bash
+# bundle OUT.tar.zst OLD_FCVM LEGO BIRD_DEB LIBSSH_GCRYPT_DEB: everything a machine of the moves demo runs, for
+# /opt/moves (fleet/moves/machine/setup reads it there). Runs in a checkout with release builds, on
+# a machine with the hosts' CPU: the VMs start from a memory image made here, and a snapshot
+# restores only on a CPU like the one it was made on.
+#
+# OLD_FCVM is the other build that the proxies are upgraded from and to, in a file named fcvm-COMMIT:
+# the page shows both builds' commits. COMMIT is this build's. LEGO is the ACME client.
+set -euo pipefail
+out=$(realpath -m "$1") old=$(realpath "$2") lego=$(realpath "$3") bird=$(realpath "$4") libssh=$(realpath "$5")
+cd "$(dirname "$0")/../../.."
+release=${RELEASE:-target/release}
+commit=${COMMIT:-$(git rev-parse --short=7 HEAD)} before=${old##*/fcvm-}
+[[ $commit =~ ^[0-9a-f]{7}$ && $before =~ ^[0-9a-f]{7}$ && $commit != "$before" ]] ||
+  { echo "bundle: $commit and $before are not two builds' commits" >&2; exit 1; }
+fcvm=$(realpath "$release/fcvm")
+image=${IMAGE:-localhost/fcvm-moves:dev}
+# A snapshot is good only under the path it was made at, and setup gives the hosts this one.
+data=/mnt/fcvm-btrfs
+export FCVM_DATA_DIR=$data
+name=moves-base-$$
+[ ! -e "$data/snapshots/base" ] || { echo "bundle: $data has a snapshot named base" >&2; exit 1; }
+dir=$(mktemp -d "$data/moves-bundle.XXXXXX")
+vm=
+end() {
+  [ -z "$vm" ] || { kill "$vm" 2>/dev/null; wait "$vm" 2>/dev/null; } || true
+  rm -rf "$dir" "$data/snapshots/base"
+}
+trap end EXIT
+
+chmod 755 "$dir"
+mkdir -p "$dir"/{bin,bird,"builds/$before","builds/$commit",assets/firecracker}
+cp "$fcvm" "$release"/moves-{host,director,echo} "$dir/bin/"
+cp "$lego" "$dir/bin/lego"
+cp "$old" "$dir/builds/$before/fcvm"
+cp "$fcvm" "$dir/builds/$commit/fcvm"
+ln -s "builds/$commit" "$dir/current"
+cp -r fleet/moves/machine "$dir/"
+cp rootfs-config.toml "$dir/"
+# The one library of BIRD that a stock Ubuntu does not have.
+dpkg-deb -x "$bird" "$dir/deb"
+dpkg-deb -x "$libssh" "$dir/deb"
+mv "$dir"/deb/usr/sbin/{bird,birdc} "$dir"/deb/usr/lib/*/libssh-gcrypt.so.* "$dir/bird/"
+rm -r "$dir/deb"
+
+# The base: the VM's program before its first visitor.
+"$fcvm" podman run --name "$name" --publish 8443:8443 --mem 256 --cpu 1 "$image" \
+  --listen 0.0.0.0:8443 --echo 192.0.2.7:7007 --tls /tls > "$dir/base.log" 2>&1 &
+vm=$!
+for _ in $(seq 240); do
+  [ "$("$fcvm" ls --json | jq -r --arg n "$name" '.[] | select(.name == $n) | .health_status')" != healthy ] || break
+  kill -0 "$vm" || { cat "$dir/base.log" >&2; exit 1; }
+  sleep 0.5
+done
+"$fcvm" snapshot create "$name" --tag base
+kill "$vm"; wait "$vm" || true; vm=
+"$fcvm" snapshot export base --output "$dir/base.tar"
+firecracker=$(tar -xOf "$dir/base.tar" manifest.json | jq -er .firecracker.path)
+case $firecracker in
+  "$data"/*) install -D "$firecracker" "$dir/assets/${firecracker#"$data"/}" ;;
+  *) echo "bundle: $firecracker is not below $data" >&2; exit 1 ;;
+esac
+rm "$dir/base.log"
+tar -C "$dir" -c . | zstd -q -T0 -f -o "$out"
+ls -l "$out"

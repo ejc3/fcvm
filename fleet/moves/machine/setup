@@ -1,0 +1,205 @@
+#!/bin/bash
+# setup: make this machine one of the moves demo's (docs/fleet/moves.md). Runs as root at the first
+# boot, from the bundle unpacked in /opt/moves, and may run again.
+#
+# /etc/moves/env says which machine it is, and where the others are:
+#   NAME             the demo's, for its metric
+#   ROLE             host-a, host-b, proxy1, proxy2, router or echo
+#   ROUTER PROXY1 PROXY2 HOST_A HOST_B   private addresses
+#   STORE            s3://BUCKET/PREFIX of the proxies' documents
+#   AWS_REGION       its region
+#   EVENTS PUBLIC    the router's own addresses behind the director's name and the VM's
+#   EVENTS_NAME PUBLIC_NAME   those names
+#   ECHO             the echo server, ADDRESS:PORT
+# /etc/moves/tls has the role's certificates, and /etc/moves/ssh the director's key pair: both halves
+# on the router, the public one elsewhere.
+set -euo pipefail
+cd /opt/moves
+set -a; . /etc/moves/env; set +a
+: "${ROLE:?}"
+PREFIX=${PREFIX:-100.64.0.0/16}
+
+unit() { # NAME, the unit on stdin
+  cat > "/etc/systemd/system/$1"
+  units+=("$1")
+}
+units=()
+service() { # NAME DESCRIPTION USER COMMAND [LINES]
+  unit "$1.service" <<END
+[Unit]
+Description=$2
+After=network-online.target moves-network.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$3
+EnvironmentFile=/etc/moves/env
+ExecStart=$4
+Restart=always
+RestartSec=100ms
+${5-}
+
+[Install]
+WantedBy=multi-user.target
+END
+}
+
+# The director's key starts one program, whatever the client asks for.
+commands() { # USER COMMAND
+  local home
+  home=$(getent passwd "$1" | cut -d: -f6)
+  install -d -m 700 -o "$1" -g "$1" "$home/.ssh"
+  echo "restrict,from=\"$ROUTER\",command=\"$2\" $(cat /etc/moves/ssh/director.pub)" > "$home/.ssh/authorized_keys"
+  chown "$1:$1" "$home/.ssh/authorized_keys"
+  chmod 600 "$home/.ssh/authorized_keys"
+}
+
+user() { id "$1" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$1"; }
+
+network() { # ROLE
+  unit moves-network.service <<END
+[Unit]
+Description=The moves demo's tunnels and routes
+After=network-online.target
+Wants=network-online.target
+Before=moves-bird.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/moves/env
+ExecStart=/opt/moves/machine/network $1 /etc/bird/bird.conf
+
+[Install]
+WantedBy=multi-user.target
+END
+  service moves-bird "BGP and BFD" root "/opt/moves/bird/bird -f -c /etc/bird/bird.conf -s /run/moves-bird.ctl" "Environment=LD_LIBRARY_PATH=/opt/moves/bird"
+  mkdir -p /etc/bird
+}
+
+case $ROLE in
+  host-?)
+    x=${ROLE#host-} user=moves
+    user $user
+    usermod -aG kvm $user
+    loginctl enable-linger $user
+    uid=$(id -u $user)
+    # Where the base was made, and so where its files have to be.
+    data=/mnt/fcvm-btrfs
+    mountpoint -q $data || { echo "setup: $data is not mounted" >&2; exit 1; }
+    install -d -o $user -g $user $data $data/work
+    # A file, so that they hold after the machine was stopped.
+    printf '%s = %s\n' kernel.unprivileged_userns_clone 1 kernel.apparmor_restrict_unprivileged_userns 0 \
+      vm.unprivileged_userfaultfd 1 > /etc/sysctl.d/90-moves.conf
+    sysctl -qp /etc/sysctl.d/90-moves.conf
+    # Firecracker opens it for a VM whose memory arrives while it runs.
+    echo 'KERNEL=="userfaultfd", GROUP="kvm", MODE="0660"' > /etc/udev/rules.d/90-moves.rules
+    udevadm control --reload
+    udevadm trigger --settle --name-match=userfaultfd
+    install -d -o $user -g $user "/home/$user/.config/fcvm"
+    install -m 644 -o $user -g $user rootfs-config.toml "/home/$user/.config/fcvm/"
+    machine/assets assets $data $user
+    chown -R $user:$user $data
+    run=(runuser -u "$user" -- env "HOME=/home/$user" "FCVM_DATA_DIR=$data" /opt/moves/bin/fcvm)
+    FCVM_DATA_DIR=$data bin/fcvm setup --runtime-dir
+    # Only its owner may read it: it is a guest's memory.
+    chown $user base.tar
+    [ -d $data/snapshots/base ] || "${run[@]}" snapshot import --input /opt/moves/base.tar
+    service moves-base "The memory that every VM starts from" $user "/opt/moves/bin/fcvm snapshot hold base" \
+      "Environment=FCVM_DATA_DIR=$data
+StandardOutput=truncate:$data/work/held
+StandardError=journal"
+    other=HOST_B; [ "$x" = a ] || other=HOST_A
+    jq -n --arg data $data --arg p1 "$PROXY1:7443" --arg p2 "$PROXY2:7443" --arg peer "${!other}" '{host: {
+      fcvm: "/opt/moves/bin/fcvm", data: $data, base: "base", held: ($data + "/work/held"), work: ($data + "/work"),
+      proxy: ["--proxy", $p1, "--proxy", $p2, "--proxy-tls", "/etc/moves/tls"],
+      peer: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", $peer]}}' > /etc/moves/host.json
+    commands $user "/opt/moves/bin/moves-host /etc/moves/host.json"
+    # The other host may send it a snapshot, with a key of its own.
+    echo "restrict,from=\"${!other}\",command=\"/opt/moves/bin/moves-host /etc/moves/host.json\" $(cat /etc/moves/ssh/host.pub)" >> "/home/$user/.ssh/authorized_keys"
+    install -m 600 -o $user -g $user /etc/moves/ssh/host "/home/$user/.ssh/id_ed25519"
+    install -m 644 -o $user -g $user /etc/moves/ssh/known_hosts "/home/$user/.ssh/known_hosts"
+    chown -R $user:$user /etc/moves/tls
+    install -d -m 700 -o $user -g $user "/run/user/$uid"
+    # Each VM leaves a log there.
+    echo 'e /tmp - - - 1d' > /etc/tmpfiles.d/moves.conf
+    ;;
+  proxy?)
+    user moves
+    network "$ROLE"
+    service moves-proxy "fcvm proxy" root "/opt/moves/current/fcvm proxy serve --listen 0.0.0.0:7443 --network $PREFIX --proxy-tls /etc/moves/tls --store $STORE"
+    builds=$(printf '%s\n' /opt/moves/builds/* | jq -R . | jq -s .)
+    jq -n --arg store "$STORE" --argjson builds "$builds" '{proxy: {
+      builds: $builds, current: "/opt/moves/current", store: $store,
+      restart: ["systemctl", "restart", "moves-proxy"], kill: ["systemctl", "kill", "-s", "KILL", "moves-proxy"]}}' > /etc/moves/host.json
+    cat > /etc/sudoers.d/moves <<END
+Defaults!/opt/moves/machine/as-root env_keep += "SSH_ORIGINAL_COMMAND"
+moves ALL=(root) NOPASSWD: /opt/moves/machine/as-root ""
+END
+    chmod 440 /etc/sudoers.d/moves
+    commands moves "sudo -n /opt/moves/machine/as-root"
+    visudo -cqf /etc/sudoers.d/moves
+    ;;
+  router)
+    network router
+    ssh=(ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=2 -o ServerAliveCountMax=3
+      -o ControlMaster=auto -o ControlPath=/run/moves-%h -o ControlPersist=60
+      -o UserKnownHostsFile=/etc/moves/ssh/known_hosts -i /etc/moves/ssh/director -l moves)
+    words=$(printf '%s\n' "${ssh[@]}" | jq -R . | jq -s .)
+    jq -n --argjson ssh "$words" --arg a "$HOST_A" --arg b "$HOST_B" --arg p1 "$PROXY1" --arg p2 "$PROXY2" \
+      --arg events "$EVENTS:443" --arg public "$PUBLIC:443" --arg echo "$ECHO" '{
+      seen: "/run/moves-seen", listen: $events, tls: "/etc/moves/tls/events", vm_tls: "/etc/moves/tls/vm",
+      hosts: [$ssh + [$a], $ssh + [$b]], proxies: [$ssh + [$p1], $ssh + [$p2]],
+      devices: ["gre-p1", "gre-p2"], public: $public, echo: $echo}' > /etc/moves/director.json
+    unit moves-certificates.service <<END
+[Unit]
+Description=Get and renew the public certificates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/moves/env
+ExecStart=/opt/moves/machine/certificates
+Restart=on-failure
+RestartSec=5min
+END
+    unset 'units[-1]'  # as for the one below, its timer starts it
+    unit moves-certificates.timer <<END
+[Timer]
+OnBootSec=5s
+OnCalendar=*-*-* 03,15:17:00
+
+[Install]
+WantedBy=timers.target
+END
+    unit moves-seen.service <<END
+[Unit]
+Description=Tell CloudWatch whether a page was here
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/moves/env
+ExecStart=/opt/moves/machine/seen /run/moves-seen
+END
+    unset 'units[-1]'
+    unit moves-seen.timer <<END
+[Timer]
+OnBootSec=1min
+OnCalendar=minutely
+
+[Install]
+WantedBy=timers.target
+END
+    service moves-director "The moves demo's director" root "/opt/moves/bin/moves-director /etc/moves/director.json"
+    ;;
+  echo)
+    user moves
+    service moves-echo "What the VM talks to" moves "/opt/moves/bin/moves-echo --listen 0.0.0.0:7007"
+    ;;
+  *) echo "setup: no role $ROLE" >&2; exit 2 ;;
+esac
+
+systemctl daemon-reload
+systemctl enable --now "${units[@]}"

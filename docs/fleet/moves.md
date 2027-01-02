@@ -17,10 +17,11 @@ One VPC, one availability zone, x86_64, stock Ubuntu 24.04 images.
 | host A, host B | c8i.large (nested KVM) | `fcvm`, and the VM on one of them |
 | proxy 1, proxy 2 | t3a.micro | `fcvm proxy serve --store s3://...`, BIRD |
 | router | t3a.micro | BIRD, nftables, `moves-director` |
-| echo | t3a.nano, another region | `moves-echo` |
+| echo | t3a.nano | `moves-echo` |
 
 Only the router and the echo server have public IPv4 addresses. The router has two: one for the
-director and one that is the VM's. The others reach S3 through a gateway endpoint and nothing else.
+director and one that is the VM's. The others reach S3 through a gateway endpoint and nothing else. The
+router reaches the echo server by its public address, through the internet gateway.
 
 The router and each proxy are joined by a GRE tunnel between their private addresses, and BIRD and BFD
 run over it. So VPC routing never sees the VM's 100.64 address, and source/destination checks stay on.
@@ -28,11 +29,14 @@ A proxy sends what comes from that prefix into its tunnel, by a rule and a defau
 The router has a route that drops the prefix, takes only /32 routes from the proxies, prefers by MED,
 and does all address translation and connection tracking. The proxies run without `--nat`.
 
-Each machine's first boot fetches one bundle from S3, named by its digest, and starts the units of its
-role, which is a tag. The bundle has `fcvm`, the `fcvm` of the bundle before it, Firecracker, BIRD,
-the demo's programs and the base: an ordinary rootless snapshot of the VM with port 8443 published, which the router's port 443 leads to, made
-on the same CPU type, of a guest with 256 MB. So a host needs a btrfs volume and no kernel, root file
-system or container tool. A new bundle replaces the machines.
+Each machine's first boot fetches one bundle from S3, named by its SHA-256, and a file with its own
+keys and settings, which say its role. It runs the bundle's `fleet/moves/machine/setup`, which starts the
+role's units. `fleet/moves/machine/bundle` makes the bundle: `fcvm`, an older `fcvm` to upgrade the
+proxies from and to, Firecracker, BIRD, the ACME client, the demo's programs and the base. The base is an
+ordinary rootless snapshot of the VM, a guest with 256 MB, with port 8443 published, which the router's
+port 443 leads to. It is made on the hosts' CPU type, because a snapshot restores only on a CPU like the
+one it was made on. So a host needs a btrfs volume and no kernel, root file system or container tool. A
+new bundle replaces the machines.
 
 ## The two connections
 
@@ -43,8 +47,8 @@ system or container tool. A new bundle replaces the machines.
   The browser counts what came back in order, and measures each silence itself.
 - **Out.** The VM opens one plain TCP connection to the echo server, through the proxy and the
   router's source NAT, and does the same. The VM tells each browser the count and the age over the
-  first connection. It has no name server: the echo server's address is given
-  to it.
+  first connection. It has no name server. It knows the echo server by 192.0.2.7, which is in the base and
+  which the router leads to the real one, so one bundle serves staging and production.
 
 Nothing that the page shows about a connection comes from the director: a number on the page was
 measured at an end of the connection. Each connection has an id, made by the VM. When one is opened
@@ -62,10 +66,12 @@ page: `move`, `upgrade`, `kill`.
   Everybody sees who asked only as "a visitor".
 - Without a page connected nothing moves. The VM and both its connections stay.
 - **Two days without a page end it.** The demo runs all the time after a deploy, and its machines stop
-  when no page has connected for 48 hours. The router reports the number of pages every minute as a
-  CloudWatch metric, so the 48 hours are counted outside the machines and a replaced router does not
-  start them again. The next visitor's page starts the machines, and says that it takes a minute or two.
-  That VM is a new one.
+  when no page has connected for 48 hours. The router tells CloudWatch every minute whether a page was
+  connected (`fleet/moves/machine/seen`), so the 48 hours are counted outside the machines. A function
+  reads that once an hour and stops them. A page that does not reach the director within 3 seconds
+  asks the same function (`FLEET_MOVES_WAKE_URL`), which starts them if they are stopped and answers
+  `{"v":1,"state":"starting"}`, or `running`. The page then says that it takes a minute or two. That VM is a
+  new one. Anyone can start them that way, and nothing else: it costs what a visit costs.
 - A **move** is the documented one for a VM that moves often. Each host has the base and a unit that
   runs `snapshot hold` on it. The VM starts on one of them with `snapshot run --snapshot base
   --memory-base PATH` and both proxies. Then, each time:
@@ -119,14 +125,14 @@ not count. If a new VM does not start on one host, the other is asked next.
 
 ## Certificates and secrets
 
-The router asks Let's Encrypt for two certificates, one per name, by DNS, and keeps them in S3 so that a
-replaced router does not ask again. The VM gets only its own name's. It is not in the base: the host
+The router asks Let's Encrypt for two certificates, one per name, over HTTP on port 80, and keeps them on
+its disk. A replaced router asks again, which Let's Encrypt allows five times a week for a name. The VM gets only its own name's. It is not in the base: the host
 gives it to the guest through `fcvm exec` after a new VM starts, and again when it is renewed. The
 fleet's wildcard key is not used here. The proxies' and hosts' certificates (`fcvm proxy certs`) are
-made once. Every role reads its own prefix of a bucket, and no role another's.
+made once. Every machine reads its own file of keys in the bucket, and no other's.
 
 A visitor can send the VM only lines for it to return, of at most 128 bytes. The VM closes a
-connection that sends more than 40 lines a second on average or is 400 behind, and takes 500 at most.
+connection that sends more than 40 lines a second on average or is 700 behind, and takes 500 at most.
 The router takes eight connections from one address. The echo server takes connections only from the
 router. When the VM is full the page says so and shows the rest of the demo.
 

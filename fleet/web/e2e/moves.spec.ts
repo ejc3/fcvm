@@ -71,7 +71,7 @@ test("while a VM is starting none is drawn, and the reason is said", async ({ pa
   await expect(page.getByTestId("moves-notes")).toHaveText("Machine B cannot be reached.");
   await expect(page.getByTestId("moves-vm")).toHaveCount(0);
   await moves({ refuse: {} });
-  await expect(page.getByTestId("moves-notes")).toHaveText("The VM was lost. A new one is starting.");
+  await expect(page.getByTestId("moves-notes")).toHaveText("A new VM is starting.");
   await expect(page.getByTestId("moves-vm")).toHaveCount(0);
 });
 
@@ -178,6 +178,21 @@ test("on a narrow phone nothing overflows, the buttons are 44 px and texts chang
   await moves({ director_down: true });
   await expect(page.getByTestId("moves-next")).toContainText("cannot be reached");
   expect((await measure()).tops).toEqual(before.tops);
+});
+
+test("a page that finds the machines stopped has them started, and says so", async ({ page }) => {
+  let asked = 0;
+  await page.route("**/moves/wake", (route) => {
+    asked++;
+    return route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { v: 1, state: "starting" } });
+  });
+  await moves({ director_down: true });
+  await page.goto("/?mode=moves");
+  await expect(page.getByTestId("moves-next")).toContainText("They are starting, which takes a minute or two.");
+  expect(asked).toBe(1);
+  await moves({ director_down: false });
+  await expect(page.getByTestId("moves-move")).toBeEnabled({ timeout: 30_000 });
+  await expect(page.getByTestId("moves-next")).not.toContainText("starting");
 });
 
 test("the drawing's text is 14 px or more and inside its box at every width", async ({ page }) => {

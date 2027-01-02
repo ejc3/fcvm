@@ -52,13 +52,13 @@ max-threads = 1
 [test-groups.hugepage-tests]
 max-threads = 1
 
-# Snapshot tests limited to 8 concurrent. Each snapshot takes up to ~5.6GB on disk,
-# so 8 fit in the 60G loopback `fcvm setup` makes on a host without btrfs
-# (paths.btrfs_size). The cap was 3 when that loopback was 20G; at 3 this group was
-# most of a CI suite run (122 tests, 2,112 s of test time, 704 s minimum at 3 wide,
-# in an 860 s run on Host-Root-x64-SnapshotEnabled).
+# Each snapshot takes up to ~5.6GB on disk, so this is a limit for the store and not for the
+# processors. At 8 wide this group was most of a CI run while the runner stood idle: 12% of 96
+# cores on Host-Root-x64-SnapshotEnabled and 1% of its memory, with 3.3T free. A host with the
+# 60G loopback that `fcvm setup` makes without btrfs (paths.btrfs_size) has room for 8: run the
+# suite there with NEXTEST_TEST_THREADS=8.
 [test-groups.snapshot-tests]
-max-threads = 8
+max-threads = 32
 
 # Nested (NV2) tests are the heaviest in the suite: each chain is an L1 (4GB) plus an L2 VM,
 # and the L2 boots a 10GB disk copy INSIDE the L1 where there is no reflink. They run only on
@@ -155,6 +155,9 @@ retries = 0
 filter = "package(fcvm) & test(/8000_concurrent/)"
 test-group = "stress-tests"
 threads-required = "num-test-threads"
+# First, when nothing runs yet: a test that needs every thread starts once all others have ended,
+# and holds back those behind it until then.
+priority = 100
 slow-timeout = { period = "600s", terminate-after = 1 }
 
 [[profile.default.overrides]]
@@ -188,7 +191,7 @@ filter = "package(fcvm) & test(/hugepage/)"
 test-group = "hugepage-tests"
 slow-timeout = { period = "600s", terminate-after = 1 }
 
-# Snapshot tests: limited to 8 concurrent (see test-groups.snapshot-tests)
+# Snapshot tests: limited by the store's size (see test-groups.snapshot-tests)
 # A test goes by its name, and every test of a binary that starts VMs goes by its binary, so
 # that one with another name is not left with the default timeout
 # (tests/test_ci_workflow_coverage.rs fails for a binary that starts VMs and is in no group).
@@ -234,6 +237,8 @@ filter = "package(fcvm) & test(=test_a_container_flooding_conmon_leaves_the_vm_r
 test-group = "vm-tests"
 # Alone, so that its 3 s ceiling measures the guest and not the other tests' load.
 threads-required = "num-test-threads"
+# First, as the 8000-connection bench is and for its reason.
+priority = 100
 slow-timeout = { period = "600s", terminate-after = 1 }
 retries = 0
 

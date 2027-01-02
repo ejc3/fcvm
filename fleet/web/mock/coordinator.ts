@@ -1902,6 +1902,10 @@ export class MockCoordinator {
       return;
     }
     switch (url.pathname) {
+      case "/moves/wake":
+        // The page asks from its own origin.
+        res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" }).end(this.moves.wake());
+        return;
       case "/mock/moves":
         body((b) => {
           this.moves.admin(b);

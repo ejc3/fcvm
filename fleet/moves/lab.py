@@ -99,7 +99,7 @@ def network():
     for node, role in (('r', 'router'), ('p1', 'proxy1'), ('p2', 'proxy2')):
         path = f'{DIR}/bird-{node}.conf'
         sh(*inside(node, 'fleet/moves/machine/network', role, path,
-                   env={'ROUTER': ADDRESS['r'], 'PROXY1': ADDRESS['p1'], 'PROXY2': ADDRESS['p2'], 'PREFIX': PREFIX}))
+                   env={'ROUTER': ADDRESS['r'], 'PROXY1': ADDRESS['p1'], 'PROXY2': ADDRESS['p2'], 'PREFIX': PREFIX, 'ECHO': ECHO + ':7007'}))
         start('bird-' + node, inside(node, BIRD, '-f', '-c', path, '-s', f'{DIR}/{node}.ctl'))
 
 
@@ -143,7 +143,7 @@ def base():
     for host in HOSTS:
         machine(host)
     vm = start('base', fcvm('a', 'podman', 'run', '--name', 'base', '--publish', '8443:8443', '--mem', '256', '--cpu', '1', IMAGE,
-                            '--listen', '0.0.0.0:8443', '--echo', ECHO + ':7007', '--tls', '/tls'))
+                            '--listen', '0.0.0.0:8443', '--echo', '192.0.2.7:7007', '--tls', '/tls'))
     listed = lambda: [v for v in json.loads(sh(*fcvm('a', 'ls', '--json'))) if v['name'] == 'base' and v['health_status'] == 'healthy']
     until('base VM', lambda: vm.poll() is not None or listed(), 120)
     assert vm.poll() is None, 'the base VM ended'
@@ -219,7 +219,7 @@ class Visitor:
         self.sent = self.back = self.out_lines = 0
         self.conn = self.out = None
         self.gap = self.longest = 0
-        self.last, self.over = T(), False
+        self.last, self.over, self.quiet = T(), False, False
         threading.Thread(target=self.guard, args=(self.watch,), daemon=True).start()
 
     def guard(self, f):
@@ -244,10 +244,11 @@ class Visitor:
         vm = Socket(443, tls=True)
         self.last = T()
         def speak():
-            while not self.over:
+            while not self.quiet:
                 vm.say(str(self.sent)); self.sent += 1
                 time.sleep(.1)
-        threading.Thread(target=self.guard, args=(speak,), daemon=True).start()
+        self.speaker = threading.Thread(target=self.guard, args=(speak,), daemon=True)
+        self.speaker.start()
         while text := vm.hear():
             now = T()
             self.gap = max(self.gap, now - self.last); self.longest = max(self.longest, self.gap); self.last = now
@@ -324,8 +325,11 @@ def main(seconds):
 
 def finish(visitor):
     assert not visitor.errors, visitor.errors
+    visitor.quiet = True
+    visitor.speaker.join()
+    until('last line', lambda: visitor.errors or visitor.back == visitor.sent)
+    assert not visitor.errors, visitor.errors
     visitor.over = True
-    until('last line', lambda: visitor.back >= visitor.sent - 1)
     print(f'in: {visitor.back} lines, none lost, longest silence {visitor.longest:.2f} s; '
           f'out: {visitor.out_lines} lines, none lost; '
           f'{len(visitor.refused)} commands refused')

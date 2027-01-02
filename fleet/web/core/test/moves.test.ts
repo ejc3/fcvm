@@ -47,6 +47,9 @@ describe("the addresses", () => {
       director: "wss://moves.example.test/events",
       vm: "wss://vm.example.test/",
     });
+    const both = { FLEET_MOVES_URL: "wss://moves.example.test/events", FLEET_MOVES_VM_URL: "wss://vm.example.test/" };
+    expect(movesUrls({ ...both, FLEET_MOVES_WAKE_URL: "https://wake.example.test/" })?.wake).toBe("https://wake.example.test/");
+    expect(movesUrls({ ...both, FLEET_MOVES_WAKE_URL: "wake" })?.wake).toBeUndefined();
   });
 });
 
@@ -166,6 +169,27 @@ describe("the count", () => {
   });
 });
 
+describe("machines that were stopped", () => {
+  it("says that they start until the director answers, and nothing when they run", () => {
+    const m = new MovesModel();
+    m.directorClosed();
+    expect(m.woken('{"v":1,"state":"running"}')).toBe(true);
+    expect(m.view(0).next).toBe("The director cannot be reached. Trying again.");
+    expect(m.woken('{"v":1,"state":"starting"}')).toBe(true);
+    expect(m.view(0).next).toContain("They are starting");
+    m.directorClosed();
+    expect(m.view(0).next).toContain("They are starting");
+    m.directorOpened();
+    m.directorText(director(), 0);
+    expect(m.view(0).next).not.toContain("starting");
+    // An answer that was on its way.
+    m.woken('{"v":1,"state":"starting"}');
+    m.directorClosed();
+    expect(m.view(0).next).toBe("The director cannot be reached. Trying again.");
+    expect(m.woken("no")).toBe(false);
+  });
+});
+
 describe("silences", () => {
   /** Ten lines, a step from 1000, lines held until 2540, then flowing. */
   function moved(step: Record<string, unknown>): MovesModel {
@@ -264,6 +288,59 @@ describe("silences", () => {
     expect(m.view(4000).next).toMatch(/^Next: /);
   });
 
+  it("does not take another step's end for that of a step whose end was never heard", () => {
+    const m = flowing(10);
+    const step = { kind: "move", from: "a", to: "b" };
+    m.directorText(director({ step: { ...step, since: 1_798_856_798_123 }, next: null }), 1000);
+    for (let at = 1000; at < 5000; at += 100) send(m, at);
+    const kill = { kind: "kill", proxy: 1, from: "1a2b3c4", to: "1a2b3c4" };
+    m.directorText(director({ now: 1_798_856_802_123, step: { ...kill, since: 1_798_856_802_123 }, next: null }), 5000);
+    for (let at = 5000; at < 5500; at += 100) send(m, at);
+    m.directorText(director({ now: 1_798_856_802_623, next: null, last: { ...kill, ok: true, took_ms: 500 } }), 5500);
+    for (let at = 5500; at < 8000; at += 100) send(m, at);
+    expect(m.bars().map((bar) => bar.kind)).toEqual(["kill"]);
+  });
+
+  it("does not count a silence of the connection before", () => {
+    const m = flowing(10);
+    m.tick(1000);
+    for (let at = 1100; at <= 9900; at += 100) m.tick(at);
+    m.vmText("10", 9950);
+    m.vmClosed(1006);
+    m.vmOpened(10_000);
+    for (let at = 10_000; at < 10_200; at += 100) send(m, at);
+    const step = { kind: "move", from: "a", to: "b" };
+    m.directorText(director({ step: { ...step, since: 1_798_856_798_123 }, next: null }), 10_200);
+    for (let at = 10_200; at < 10_500; at += 100) send(m, at);
+    m.directorText(director({ next: null, last: { ...step, ok: true, took_ms: 300 } }), 10_500);
+    for (let at = 10_500; at < 13_000; at += 100) send(m, at);
+    expect(m.bars()).toEqual([{ kind: "move", ms: 100 }]);
+  });
+
+  it("puts a lost line down to the step that it was lost in, whatever comes later", () => {
+    const m = moved({ kind: "move", from: "a", to: "b" });
+    m.vmText(status(), 4300);
+    const said = "The last move: 1.64 s of silence. Nothing was lost.";
+    expect(m.view(4300).lastText).toBe(said);
+    m.tick(4400);
+    const later = m.tick(4500)!;
+    m.vmText(later, 4505);
+    expect(m.view(4600).inNote).toContain("1 lost");
+    expect(m.view(4600).lastText).toBe(said);
+    const lossy = flowing(10);
+    const step = { kind: "move", from: "a", to: "b" };
+    lossy.directorText(director({ step: { ...step, since: 1_798_856_798_123 }, next: null }), 1000);
+    lossy.tick(1000);
+    send(lossy, 1100);
+    lossy.directorText(director({ next: null, last: { ...step, ok: true, took_ms: 300 } }), 1300);
+    for (let at = 1300; at < 4000; at += 100) send(lossy, at);
+    lossy.vmText(status(), 4000);
+    expect(lossy.view(4000).lastText).toContain("1 lines were lost.");
+    lossy.vmClosed(1006);
+    lossy.vmOpened(4100);
+    expect(lossy.view(4200).lastText).toContain("1 lines were lost.");
+  });
+
   it("keeps saying the last finished step while the next one runs", () => {
     const m = moved({ kind: "move", from: "a", to: "b" });
     const last = { kind: "move", ok: true, from: "a", to: "b", took_ms: 1540 };
@@ -306,6 +383,19 @@ describe("the sentences", () => {
     expect(m.view(10).aria).toContain("The VM is starting.");
     m.directorText(director({ vm: { at: "b", state: "starting", since: 5 }, refused: { move: "Machine B cannot be reached" } }), 20);
     expect(m.view(20)).toMatchObject({ vmAt: null, notes: ["Machine B cannot be reached."] });
+  });
+
+  it("does not call a VM lost because the director started again", () => {
+    const m = flowing(1);
+    m.directorClosed();
+    m.directorOpened();
+    m.directorText(director({ vm: { at: "a", state: "starting", since: 0 } }), 10);
+    m.directorText(director({ vm: { at: "a", state: "running", since: 1_798_856_798_000 } }), 20);
+    expect(m.view(20).notes).toEqual([]);
+    m.directorClosed();
+    m.directorOpened();
+    m.directorText(director({ vm: { at: "a", state: "running", since: 1_798_856_799_000 } }), 30);
+    expect(m.view(30).notes).toEqual([]);
   });
 
   it("counts down to the next step by the director's clock", () => {
