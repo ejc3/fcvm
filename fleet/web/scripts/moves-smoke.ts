@@ -70,6 +70,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 export interface Result {
   lines: number;
+  lines_after: number;
   longest_silence_ms: number;
   steps: string[];
   started_after_ms: number;
@@ -84,6 +85,9 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
   const failed: string[] = [];
   let director: Socket;
   let woken = -Infinity;
+  // Both connections are watched, and the step that is under way began after that.
+  let watching = false;
+  let counts = false;
   for (;;) {
     director = new Socket(urls.director);
     director.on = (text) => {
@@ -91,9 +95,9 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
       if (told?.kind !== "state") return void failed.push(`the director said ${text.slice(0, 200)}`);
       const before = state;
       state = told.state;
-      // A step counts when it was seen from its start.
+      if (state.step !== null && before?.step === null) counts = watching;
       if (before?.step && state.step === null && state.last) {
-        steps.push(state.last.kind);
+        if (counts) steps.push(state.last.kind);
         if (!state.last.ok) failed.push(`a step failed: ${JSON.stringify(state.last)}`);
       }
     };
@@ -142,16 +146,19 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
     if (conns !== `${conn} ${own.conn}`) failed.push("a connection was opened again");
     if (!own.up || own.lost > 0) failed.push(`the VM's own connection: ${JSON.stringify(own)}`);
     out = own.lines;
+    watching = true;
   };
 
   const from = performance.now();
-  steps.length = 0;
   const both = () => steps.includes("move") && steps.includes("upgrade");
-  // Once a move and an upgrade are seen, what is still on its way has to come back, and the VM's own
-  // connection has to bring more lines: one that stands still is not closed, and has lost none.
-  let after: number | null = null;
-  while (failed.length === 0 && !(both() && back === sent && after !== null && out > after)) {
-    if (both()) after ??= out;
+  // Once a move and an upgrade are seen, one more line has to go in and come back, and the VM's own
+  // connection has to bring more: a connection that stands still is not closed, and has lost none.
+  let after: { sent: number; out: number } | null = null;
+  while (failed.length === 0 && !(after !== null && back === sent && out > after.out)) {
+    if (both() && after === null) {
+      after = { sent, out };
+      vm.send(String(sent++));
+    }
     if (vm.closed ?? director.closed) failed.push((vm.closed ?? director.closed)!);
     else if (late(limits.steps, from) && both() && back === sent) failed.push("the VM's own connection brought no line after the steps");
     else if (late(limits.steps, from)) failed.push(`in ${limits.steps} ms: steps [${steps.join(" ")}], ${back} of ${sent} lines back`);
@@ -162,7 +169,7 @@ export async function smoke(urls: MovesUrls, limits = { start: START_MS, steps: 
   vm.close();
   director.close();
   if (failed.length > 0) throw new Error(failed.join("\n"));
-  return { lines: back, longest_silence_ms: Math.round(longest), steps, started_after_ms: Math.round(started) };
+  return { lines: back, lines_after: back - after!.sent, longest_silence_ms: Math.round(longest), steps, started_after_ms: Math.round(started) };
 }
 
 async function main(origin: string): Promise<void> {

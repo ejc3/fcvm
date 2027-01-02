@@ -45,6 +45,27 @@ describe("the smoke of the moves demo", () => {
     expect(got.lines).toBeGreaterThan(0);
   });
 
+  it("counts a move only when it was watched from its start", async () => {
+    mock.admin({ auto_ms: 0 });
+    mock.admin({ move_ms: 3_000, do: "move" });
+    const said = expect(smoke(urls, { start: 60_000, steps: 8_000 })).rejects.toThrow("steps [upgrade]");
+    await expect.poll(() => sockets.clients.size, { timeout: 60_000 }).toBe(2);
+    const ended = new WebSocket(urls.director);
+    await new Promise<void>((done) => {
+      ended.onmessage = (e) => {
+        if ((JSON.parse(String(e.data)) as { last: unknown }).last !== null) done();
+      };
+    });
+    ended.close();
+    mock.admin({ do: "upgrade" });
+    await said;
+  });
+
+  it("sends a line after the last step", async () => {
+    const got = await run();
+    expect(got.lines_after).toBeGreaterThan(0);
+  });
+
   it("starts machines that are stopped", async () => {
     stopped = true;
     await run();
