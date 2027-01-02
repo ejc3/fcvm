@@ -403,20 +403,21 @@ impl std::error::Error for ExecOrphanedBySnapshotPause {}
 /// after a read has been idle for `EXEC_EPOCH_POLL_INTERVAL` — never per byte.
 pub struct SnapshotOrphanGuard {
     state_file: Option<PathBuf>,
-    /// Epoch at capture time. `None` if the state file was missing or
-    /// unreadable at capture (VM without persisted state — e.g. library-API
-    /// tests against fc-mock); the guard then never fires.
+    /// Epoch at capture time. `None` if there was no state file (a VM without
+    /// persisted state, such as the library API against fc-mock); the guard
+    /// then never fires.
     baseline: Option<u64>,
 }
 
 impl SnapshotOrphanGuard {
-    /// Capture the current epoch of the VM whose state file is `state_file`.
-    fn capture(state_file: PathBuf) -> Self {
-        let baseline = read_vsock_epoch(&state_file);
-        Self {
+    /// Capture the current epoch of the VM whose state file is `state_file`. A file that is there
+    /// and cannot be read is an error: with no baseline the guard would never fire.
+    fn capture(state_file: PathBuf) -> Result<Self> {
+        let baseline = read_vsock_epoch(&state_file)?;
+        Ok(Self {
             state_file: Some(state_file),
             baseline,
-        }
+        })
     }
 
     /// A guard that never fires — for TTY sessions that are not exec sessions
@@ -438,28 +439,31 @@ impl SnapshotOrphanGuard {
             return Ok(());
         };
         match read_vsock_epoch(state_file) {
-            Some(current) if current != baseline => Err(ExecOrphanedBySnapshotPause),
+            Ok(Some(current)) if current != baseline => Err(ExecOrphanedBySnapshotPause),
             _ => Ok(()),
         }
     }
 }
 
 /// Read `vsock_epoch` from a VM state file. A state file written before the
-/// field existed reads as 0; a missing/unparseable file reads as `None`.
+/// field existed reads as 0; `None` when there is no file.
 ///
 /// Deliberately lock-free: state writers write a temp file and atomically
 /// rename it into place, so a plain read can never observe a torn write.
 /// Taking the per-VM flock here would also recreate lock files that
 /// `delete_state` just removed.
-fn read_vsock_epoch(state_file: &Path) -> Option<u64> {
-    let json = std::fs::read_to_string(state_file).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-    Some(
-        value
-            .get("vsock_epoch")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-    )
+fn read_vsock_epoch(state_file: &Path) -> Result<Option<u64>> {
+    let json = match std::fs::read_to_string(state_file) {
+        Ok(json) => json,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", state_file.display()))
+        }
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&json).with_context(|| format!("parsing {}", state_file.display()))?;
+    let epoch = value.get("vsock_epoch").and_then(|v| v.as_u64());
+    Ok(Some(epoch.unwrap_or(0)))
 }
 
 /// Read adapter for post-GO exec streams.
@@ -568,7 +572,7 @@ fn connect_and_start_exec_until(
         //   - a session connected after the resume reads the already-bumped
         //     value → no false abort.
         // Re-captured on every retry so a resend starts from the current epoch.
-        let guard = SnapshotOrphanGuard::capture(state_file.clone());
+        let guard = SnapshotOrphanGuard::capture(state_file.clone())?;
         // Read timeouts are armed by read_ack_line (handshake) and below (post-GO).
         stream.set_write_timeout(Some(EXEC_WRITE_TIMEOUT))?;
 
@@ -598,7 +602,7 @@ fn connect_and_start_exec_until(
             AckOutcome::Acked => {
                 // Unsent GO runs nothing, so a caller that has stopped waiting sends none.
                 if passed(until) {
-                    bail!("the guest took the command past the time its caller allowed");
+                    bail!("the time the command's caller allowed has passed; the command was not started");
                 }
                 debug!(attempt, "exec handshake: ACK received, sending GO");
                 // Phase 3: authorize execution. From here on the request must
@@ -1612,7 +1616,7 @@ mod tests {
     fn snapshot_orphan_guard_unchanged_epoch_keeps_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = write_state_with_epoch(dir.path(), "vm-guard-same", 3);
-        let guard = SnapshotOrphanGuard::capture(state_file);
+        let guard = SnapshotOrphanGuard::capture(state_file).unwrap();
         assert!(guard.check().is_ok());
         assert!(guard.check().is_ok(), "repeated checks must stay quiet");
     }
@@ -1624,7 +1628,7 @@ mod tests {
     fn snapshot_orphan_guard_bumped_epoch_aborts_loudly() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = write_state_with_epoch(dir.path(), "vm-guard-bump", 3);
-        let guard = SnapshotOrphanGuard::capture(state_file);
+        let guard = SnapshotOrphanGuard::capture(state_file).unwrap();
 
         write_state_with_epoch(dir.path(), "vm-guard-bump", 4);
         let err = guard.check().unwrap_err();
@@ -1642,7 +1646,7 @@ mod tests {
         let path = dir.path().join("vm-guard-old.json");
         std::fs::write(&path, r#"{"vm_id":"vm-guard-old"}"#).unwrap();
 
-        let guard = SnapshotOrphanGuard::capture(path);
+        let guard = SnapshotOrphanGuard::capture(path).unwrap();
         assert!(guard.check().is_ok());
 
         write_state_with_epoch(dir.path(), "vm-guard-old", 1);
@@ -1656,7 +1660,7 @@ mod tests {
     fn snapshot_orphan_guard_missing_state_file_is_no_signal() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = write_state_with_epoch(dir.path(), "vm-guard-gone", 2);
-        let guard = SnapshotOrphanGuard::capture(state_file.clone());
+        let guard = SnapshotOrphanGuard::capture(state_file.clone()).unwrap();
 
         std::fs::remove_file(&state_file).unwrap();
         assert!(guard.check().is_ok());
@@ -1667,7 +1671,7 @@ mod tests {
     #[test]
     fn snapshot_orphan_guard_without_baseline_never_fires() {
         let dir = tempfile::tempdir().unwrap();
-        let guard = SnapshotOrphanGuard::capture(dir.path().join("vm-guard-none.json"));
+        let guard = SnapshotOrphanGuard::capture(dir.path().join("vm-guard-none.json")).unwrap();
         assert!(guard.check().is_ok());
 
         write_state_with_epoch(dir.path(), "vm-guard-none", 7);
@@ -1675,6 +1679,65 @@ mod tests {
 
         let disabled = SnapshotOrphanGuard::disabled();
         assert!(disabled.check().is_ok());
+    }
+
+    /// An exec whose state file is there and cannot be read could not tell that a snapshot cut
+    /// its connection, and would wait for ever. It fails before it has sent anything.
+    #[test]
+    fn a_state_file_that_cannot_be_read_ends_the_exec_before_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable = dir.path().join("vm-guard-dir.json");
+        std::fs::create_dir(&unreadable).unwrap();
+        assert!(SnapshotOrphanGuard::capture(unreadable).is_err());
+        let torn = dir.path().join("vm-guard-torn.json");
+        std::fs::write(&torn, "{\"vsock_epoch\":").unwrap();
+        assert!(SnapshotOrphanGuard::capture(torn).is_err());
+    }
+
+    /// The order that lets a client see every snapshot after which it waits for output, as
+    /// `verify/ExecVerify/Epoch.lean` has it: the epoch is read before the request goes out, and
+    /// every pause of a VM raises it before the VM goes on.
+    #[test]
+    fn the_epoch_is_read_before_the_request_and_raised_before_the_resume() {
+        fn in_order(source: &str, function: &str, steps: &[&str]) {
+            let body = &source[source.find(function).unwrap()..];
+            let body = &body[..body.find("\n    }\n}\n").or(body.find("\n}\n")).unwrap()];
+            let mut from = 0;
+            for step in steps {
+                let at = body[from..].find(step);
+                from +=
+                    at.unwrap_or_else(|| panic!("{function}: no `{step}` after the one before"));
+            }
+        }
+        in_order(
+            include_str!("exec.rs"),
+            "fn connect_and_start_exec_until(",
+            &[
+                "connect_to_exec_server_with_retry(",
+                "SnapshotOrphanGuard::capture(",
+                "writeln!(stream, \"{}\", request_json)",
+                "read_ack_line(",
+                "exec_proto::HANDSHAKE_GO",
+                "return Ok((stream, guard))",
+            ],
+        );
+        in_order(
+            include_str!("common.rs"),
+            "pub async fn create_snapshot_core(",
+            &[
+                "\"Paused\"",
+                "record_vsock_reset_for_snapshot(",
+                "\"Resumed\"",
+                "SnapshotCreate {",
+                "record_vsock_reset_for_snapshot(",
+                "\"Resumed\"",
+            ],
+        );
+        in_order(
+            include_str!("snapshot_guard.rs"),
+            "async fn resume_vmm(",
+            &["record_vsock_reset_for_snapshot(", "\"Resumed\""],
+        );
     }
 
     /// The post-GO read loop: an idle read timeout is only a polling tick
@@ -1691,7 +1754,7 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_millis(30)))
             .unwrap();
-        let guard = SnapshotOrphanGuard::capture(state_file);
+        let guard = SnapshotOrphanGuard::capture(state_file).unwrap();
         let mut reader = EpochGuardedReader::new(client, guard);
 
         // Data flows through even though several poll ticks elapse first.

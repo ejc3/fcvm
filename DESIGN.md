@@ -708,6 +708,10 @@ the two it fixed three defects in arm64 snapshot and restore that fcvm hit on th
   its value at the pause, so the guest fell behind by every pause; upstream sets it with
   the wall time that passed. On arm64 the counter ran through the pause on both; fcvm's build carries a patch that sets it back to its value at the pause (#2173).
   Measured in docs/fleet/windows-sandboxes.md, "The fork against upstream".
+- **A command that runs when the snapshot is taken runs on in every clone,** as anything in the VM's memory does. So does
+  one that `fcvm exec` has sent and the guest has not started yet: the VM starts it once, and each clone starts it too.
+  For a command that must run once, take the snapshot before or after it
+  ([`verify/ExecVerify`](verify/ExecVerify/README.md)).
 - **A snapshot of a clone** is written by cloning the extents of the memory file the clone
   maps (FICLONERANGE) and then writing the pages the clone changed. The result holds every
   page: `test_cloud_hypervisor_snapshot_of_a_clone_outlives_its_parent_snapshot` deletes the
@@ -2244,7 +2248,10 @@ carries it. The guest's resolv.conf is rewritten with the resolvers and search d
 boot on the restoring host would give it, unless the snapshot was made with `--dns`; a
 restore that cannot write it fails. A running container that has the guest's list gets the
 new one too. A container with a resolv.conf of its own, or with other name servers in it,
-keeps what it has.
+keeps what it has. So the pre-start snapshot key does not hold the host's resolvers, and
+hosts in two regions share one. It does hold them on a host for which a restore chooses
+none: a routed one with no IPv6 name server and no AWS VPC search domain, where a boot
+probes the AWS resolver and a restore does not. The startup snapshot's name holds them always.
 
 #### A server's write sets (`fcvm serve`)
 
