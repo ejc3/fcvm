@@ -58,6 +58,11 @@ impl Bucket {
             !bucket.is_empty() && place.bytes().all(plain),
             "s3://{place}: a bucket and a prefix of letters, digits, - _ . and / are needed"
         );
+        // An HTTP client takes them out of a path, after it was signed.
+        ensure!(
+            !place.split('/').any(|part| part == "." || part == ".."),
+            "s3://{place}: a prefix cannot have . or .. in it"
+        );
         Ok(Self {
             base: base.to_string(),
             root: format!("/{bucket}/"),
@@ -409,7 +414,7 @@ pub(super) mod tests {
         assert_eq!(at("b").unwrap().path("x"), "/b/x");
         assert_eq!(at("b/").unwrap().path("x"), "/b/x");
         assert_eq!(at("b/c/d/").unwrap().path("x"), "/b/c/d/x");
-        for wrong in ["", "/c", "b/c d", "b/?c"] {
+        for wrong in ["", "/c", "b/c d", "b/?c", "b/a/../c", "b/./c"] {
             at(wrong).unwrap_err();
         }
     }
