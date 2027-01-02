@@ -1,0 +1,24 @@
+# fcvm for macOS (mac/). GitHub's Macs cannot run a macOS VM, so this builds, signs and runs the unit tests.
+name: mac
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+  push:
+    branches: [main]
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: mac/build.sh
+      - run: swift test --package-path mac
