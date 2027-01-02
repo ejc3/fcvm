@@ -140,7 +140,7 @@ def lines(s, k):
         try:
             while not stop.is_set():
                 s.sendall(b'%d %s\n' % (d['sent'], b'x' * 100)); d['sent'] += 1; time.sleep(.01)
-            s.shutdown(1)
+            s.shutdown(1); d['done'] = True
         except OSError as e:
             d['err'] = repr(e)
     threading.Thread(target=write, daemon=True).start()
@@ -437,7 +437,7 @@ try:
     assert s.recv(99) == b'hello\n'
     print('the connection that was idle all the time answers in', round((T() - t) * 1000, 1), 'ms')
     stop.set()
-    until('the ends', lambda: answers and all(streams[k]['got'] == streams[k]['sent'] for k in ('out', 'in')), 60)
+    until('the ends', lambda: answers and all(streams[k].get('done') and streams[k]['got'] == streams[k]['sent'] for k in ('out', 'in')), 60)
     for k in ('out', 'in'):
         print(k, {a: x for a, x in streams[k].items() if a not in ('last', 'gap')})
     assert not any(streams[k]['bad'] or streams[k]['err'] for k in ('out', 'in'))

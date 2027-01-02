@@ -22,6 +22,7 @@ the number of moves, hosts, proxies, packets or bytes (`Proofs.lean`):
 | `settles` | While the VM runs there is a way for each end to get everything the other wrote |
 | `Route.reached` | A router's settled choice has a tunnel from the VM's host if any proxy has one, though others still believe in older tunnels |
 | `Route.symmetric` | What comes back takes the way the VM's host last turned to, for a host that has turned fewer than 4096 times at one epoch. The Rust metric tells epochs apart up to 2^20 |
+| `Depart.good`, `Depart.gets_there` | `snapshot create --move` gives up only on a VM whose session its host ends. Once it has marked the VM as moving, whatever its calls answer and whoever interrupts it, it gets to a snapshot |
 | `lost_for_good` | A VM whose holder died and left no image never runs again, anywhere |
 
 `move_works`, `answer_again` and `settles` say that a way exists, not that it is taken: that needs
@@ -49,6 +50,9 @@ without its run does not build. Most are faults that reviewers found in earlier 
 | `heedsOver` | The VM's host marks it as over just before the move does, and the move goes on |
 | `once` | A host starts a second VMM with the nonce of its first |
 
+`Depart.lean` has the same for a kill that finds the VMM gone and is taken for a failure
+(`breaks_goneIsKilled`), and for a Ctrl-C between the VM's end and its snapshot (`breaks_deaf`).
+
 `Route.lean` has the same for announcing alike with and without a tunnel (`breaks_alike`),
 announcing a tunnel without its age (`breaks_stale`) or a host's choice without its age
 (`breaks_switched`), and one address for several VMs
@@ -70,7 +74,8 @@ announcing a tunnel without its age (`breaks_stale`) or a host's choice without 
 - An end that gives up because the other was silent for too long.
 - **A VM can be lost.** If a host asks for a VM and dies, and a proxy gets the request, the VM was
   that host's (`a_claim_can_be_wasted`): nobody else can tell whether it ran there. The same goes for
-  a host that dies between ending the VM and publishing its snapshot.
+  a host that dies, or a `snapshot create` that gets SIGKILL or a disk error, between ending the VM and
+  publishing its snapshot.
 - A session can be left open: a VM that was marked as moving and let run on does not end its
   session when it ends. `fcvm proxy forget` does.
 - The first document of a VM, which is made only if its address has none, and an address given to

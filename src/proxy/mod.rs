@@ -147,7 +147,10 @@ impl Departure {
     /// Once the VM is saved, and before anybody can restore what was saved: have it never run
     /// here again. An error before it is stopped leaves its snapshot worthless, for its session
     /// ends.
+    ///
+    /// `verify/MoveVerify/Depart.lean` has these steps, with what each can come to.
     pub async fn leave(mut self) -> anyhow::Result<()> {
+        keep_going().context("not to be interrupted while the VM is nowhere")?;
         let word = last_word(&self.word, Word::Moves)
             .with_context(|| format!("marking in {} that the VM moves", self.word.display()))?;
         anyhow::ensure!(
@@ -161,12 +164,33 @@ impl Departure {
             .is_err()
         {
             tracing::warn!("the VM's fcvm did not stop it; killing it");
-            self.vmm
-                .signal(libc::SIGKILL)
-                .context("killing the VM, which may have run on")?;
+            kill(&self.vmm).context("killing the VM, which may have run on")?;
             self.vmm.exited().await;
         }
         Ok(())
+    }
+}
+
+/// Have no signal but SIGKILL end this process any more: between the VM's end and its snapshot's
+/// publication that would lose the VM.
+fn keep_going() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    // The handler stays when what it is heard with is dropped.
+    for kind in [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+    ] {
+        drop(signal(kind)?);
+    }
+    Ok(())
+}
+
+/// One that has ended meanwhile is as good as killed.
+fn kill(process: &crate::utils::ProcessWatch) -> std::io::Result<()> {
+    match process.signal(libc::SIGKILL) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        sent => sent,
     }
 }
 
@@ -234,6 +258,31 @@ mod tests {
         }
     }
 
+    /// In a process of its own, as nextest runs each test.
+    #[tokio::test]
+    async fn no_signal_but_sigkill_ends_a_create_that_is_moving_a_vm() {
+        keep_going().unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: a signal to this very process.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vmm_that_has_just_ended_needs_no_killing() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let watch = crate::utils::ProcessWatch::open(child.id())
+            .unwrap()
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(watch.signal(libc::SIGKILL).is_err());
+        kill(&watch).unwrap();
+    }
+
     /// The function in `source` that begins with `start`, without its white space.
     fn body(source: &str, start: &str) -> String {
         let from = source
@@ -266,10 +315,11 @@ mod tests {
         in_order(
             &leave,
             &[
+                "keep_going()",
                 "last_word(&self.word,Word::Moves)",
                 "self.fcvm.signal(libc::SIGTERM)",
                 "timeout(LEAVES_WITHIN,self.vmm.exited())",
-                "self.vmm.signal(libc::SIGKILL)",
+                "kill(&self.vmm)",
                 "self.vmm.exited().await;",
             ],
         );

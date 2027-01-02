@@ -3,6 +3,7 @@ import MoveVerify.Spec
 import MoveVerify.Proofs
 import MoveVerify.Breaks
 import MoveVerify.Route
+import MoveVerify.Depart
 import MoveVerify.Table
 
 /-!
@@ -47,13 +48,17 @@ elab "#check_move_axioms" : command => do
     | _ => pure ()
   let must : List Name := [`Move.good, `Move.keeps, `Move.move_works, `Move.answer_again,
     `Move.settles, `Move.lost_for_good, `Move.a_claim_can_be_wasted, `Route.reached, `Route.symmetric,
-    `Route.breaks_alike, `Route.breaks_stale, `Route.breaks_switched, `Route.breaks_shared]
+    `Route.breaks_alike, `Route.breaks_stale, `Route.breaks_switched, `Route.breaks_shared, `Depart.good,
+    `Depart.gets_there]
   if must.any (!theorems.contains ·) then
     throwError "the axiom sweep found {theorems.size} theorems in {lib} and not the ones it must"
   -- and for every rule there is, a run that ends badly without that rule
   for field in getStructureFields env `Move.Rules do
     let proof := mkIdent (`Move ++ Name.mkSimple s!"breaks_{field}")
     elabCommand (← `(example : Move.Broken { $(mkIdent field):ident := false } := $proof))
+  for field in getStructureFields env `Depart.Rules do
+    let proof := mkIdent (`Depart ++ Name.mkSimple s!"breaks_{field}")
+    elabCommand (← `(example : Depart.Broken { $(mkIdent field):ident := false } := $proof))
   if !bad.isEmpty then
     throwError "declarations resting on more than Lean's three axioms:\n{"\n".intercalate bad.toList}"
 

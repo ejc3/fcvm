@@ -453,7 +453,14 @@ pub async fn handle_clone_restore(
     // The chronyd inherited from the snapshot must have dropped its correction, or be
     // gone, before the clock step below, which it would not notice
     // (`agent::retire_chronyd_for_restore`). Started now so that overlaps the network phases; awaited at the step.
-    let chronyd_retired = tokio::spawn(crate::agent::retire_chronyd_for_restore(hold_wall_clock));
+    let mut chronyd_retired =
+        tokio::spawn(crate::agent::retire_chronyd_for_restore(hold_wall_clock));
+    // A clock that is held must not be corrected at all, and the boundary lets the snapshot's
+    // chronyd reach its sources again.
+    if hold_wall_clock {
+        let retired = (&mut chronyd_retired).await;
+        retired.context("ending the snapshot's chronyd, which would correct the clock")?;
+    }
 
     // GPUs the host attached before resuming: rescan, load the driver and
     // write the CDI spec. Started first and awaited before publication, so it
@@ -676,12 +683,11 @@ pub async fn handle_clone_restore(
     // right before the step, not taken from the restore document the watcher read
     // before this function started (see `host_time` above).
     let clock_started = std::time::Instant::now();
-    let chronyd_retired = chronyd_retired.await;
     let fresh_chronyd = if hold_wall_clock {
-        chronyd_retired.context("ending the snapshot's chronyd, which would correct the clock")?;
         eprintln!("[fc-agent] system clock held at the snapshot's time: not stepped, no chronyd");
         None
     } else {
+        let chronyd_retired = chronyd_retired.await;
         if let Err(error) = crate::bootplan::sync_clock_from_host().await {
             eprintln!(
                 "[fc-agent] WARNING: reading the host's clock for the restore step failed: \
@@ -1784,6 +1790,17 @@ mod tests {
                 .contains("crate::agent::resume_chronyd_after_restore(retired, "),
             "the held chronyd is never started"
         );
+        // With a held clock it is over before the boundary lets any chronyd reach its sources.
+        let held = body
+            .find("let retired = (&mut chronyd_retired).await;")
+            .expect("a restore that holds the clock no longer waits for the snapshot's chronyd");
+        let boundary = body
+            .find("crate::snapshot_network::restore_snapshot_network(")
+            .expect("the restore no longer crosses the boundary");
+        assert!(
+            retire < held && held < boundary,
+            "held={held} boundary={boundary}"
+        );
         assert!(
             retire < retired && retired < clock && clock < told && told < restart,
             "retire={retire} retired={retired} clock={clock} told={told} restart={restart}"
@@ -1877,8 +1894,8 @@ mod tests {
         // A restore that holds the wall clock has ended the snapshot's chronyd by then, and
         // neither steps the clock nor has a chronyd to start.
         let retired = body
-            .find("let chronyd_retired = chronyd_retired.await;")
-            .expect("the restore no longer waits for the snapshot's chronyd to be retired");
+            .find("let retired = (&mut chronyd_retired).await;")
+            .expect("a restore that holds the clock no longer waits for the snapshot's chronyd");
         let hold = body
             .find("= if hold_wall_clock {")
             .expect("the restore path steps the clock whatever hold_wall_clock says");
@@ -1887,7 +1904,7 @@ mod tests {
                 .find("} else {")
                 .expect("a restore that holds the clock also steps it");
         assert!(
-            retired < hold && step < clock,
+            retired < boundary && boundary < hold && step < clock,
             "retired={retired} hold={hold} step={step} clock={clock}"
         );
         assert!(
