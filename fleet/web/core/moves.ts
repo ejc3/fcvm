@@ -263,7 +263,6 @@ export class MovesModel {
   private stoppedAt = 0;
   /** When the state in hand arrived, by the browser's clock. */
   private stateAt = 0;
-  private took: number | null = null;
   /** When the page heard that the VM had moved. */
   private movedAt = -Infinity;
   private windows: StepWindow[] = [];
@@ -375,9 +374,6 @@ export class MovesModel {
     const before = this.state;
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
-    // A director of an older bundle sends no moved_ms.
-    if (s.moved_ms !== null) this.took = s.moved_ms;
-    else if (s.last?.kind === "move") this.took = s.last.ok ? s.last.took_ms : null;
     let open = this.windows.find((w) => w.to === null);
     if (open !== undefined && s.step !== null && s.step.since !== open.since) {
       // The end of that one was never heard, so it is not measured.
@@ -533,7 +529,7 @@ export class MovesModel {
       outNote,
       bars: this.bars(),
       lastText: this.lastText(),
-      took: this.took === null ? null : seconds(this.took),
+      took: s === null || s.moved_ms === null ? null : seconds(s.moved_ms),
       play: this.play(at),
       aria: describe(s, carrier),
     };
@@ -550,7 +546,7 @@ export class MovesModel {
       const to: MovesHost = s.step.to === "b" ? "b" : "a";
       // It looks at both hosts first, and the VM runs on.
       if (s.vm.state !== "moving") return { step: 0, from: otherHost(to), to, done: true };
-      const part = (at - this.stoppedAt) / (this.took ?? USUAL_MS);
+      const part = (at - this.stoppedAt) / (s.moved_ms ?? USUAL_MS);
       return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(to), to, done: false };
     }
     const last = s.step === null && s.last?.kind === "move" && s.last.ok && s.last.to === here && at - this.movedAt < LINGER_MS;
@@ -622,7 +618,7 @@ export interface MovesView {
   outNote: string;
   bars: Bar[];
   lastText: string;
-  /** How long the last migration took, from stopping the VM to seeing it run, once one is known. */
+  /** How long the last migration that worked took, from stopping the VM to seeing it run, once one is known. */
   took: string | null;
   play: Play | null;
   aria: string;

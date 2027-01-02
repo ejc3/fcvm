@@ -474,14 +474,13 @@ describe("the steps of a migration", () => {
 });
 
 describe("how long a migration took", () => {
-  it("is the last one's, stays after a proxy's step, and is not told of one that failed", () => {
+  it("is what the director timed from stop to start, and not the whole step", () => {
     const m = new MovesModel();
-    const said = (last: unknown, at: number) => (m.directorText(director({ last }), at), m.view(at).took);
+    const last = { kind: "move", ok: true, from: "a", to: "b", took_ms: 1210 };
+    const said = (more: object, at: number) => (m.directorText(director({ last, ...more }), at), m.view(at).took);
     expect(m.view(0).took).toBeNull();
-    expect(said({ kind: "upgrade", ok: true, proxy: 1, from: "a1", to: "b2", took_ms: 410 }, 10)).toBeNull();
-    expect(said({ kind: "move", ok: true, from: "a", to: "b", took_ms: 936 }, 20)).toBe("0.94 s");
-    expect(said({ kind: "upgrade", ok: true, proxy: 1, from: "b2", to: "a1", took_ms: 410 }, 30)).toBe("0.94 s");
-    expect(said({ kind: "move", ok: false, from: "b", to: "a", took_ms: 5 }, 40)).toBeNull();
+    expect(said({}, 10)).toBeNull();
+    expect(said({ moved_ms: 936 }, 20)).toBe("0.94 s");
   });
 });
 
