@@ -1,0 +1,27 @@
+#!/bin/bash
+# certificates: get or renew the public certificates of the router's two names from Let's Encrypt, and
+# put them where the director reads them. moves-certificates.timer runs it at boot and twice a day.
+# Each name is shown to be this machine's over HTTP, on port 80 of its own address.
+#
+# EVENTS and PUBLIC are the router's addresses, EVENTS_NAME and PUBLIC_NAME the names that lead there.
+set -euo pipefail
+: "$EVENTS" "$PUBLIC" "$EVENTS_NAME" "$PUBLIC_NAME"
+etc=${MOVES_ETC:-/etc/moves}
+ask=(--accept-tos --path "$etc/acme" --key-type EC256)
+[ -z "${ACME_SERVER-}" ] || ask+=(--server "$ACME_SERVER")
+
+certificate() { # NAME ADDRESS DIRECTORY
+  "${LEGO:-/opt/moves/bin/lego}" run "${ask[@]}" --http --http.address "$2" --domains "$1" || return
+  local got=$etc/acme/certificates/$1
+  cmp -s "$got.crt" "$3/cert.pem" && return
+  install -d -m 700 "$3"
+  # The director takes a pair only when both halves fit, and keeps the one before until then.
+  install -m 600 "$got.key" "$3/.key" && mv "$3/.key" "$3/key.pem"
+  install -m 600 "$got.crt" "$3/.cert" && mv "$3/.cert" "$3/cert.pem"
+}
+
+# One that fails does not keep the other from being renewed.
+failed=0
+certificate "$EVENTS_NAME" "$EVENTS:${ACME_PORT:-80}" "$etc/tls/events" || failed=1
+certificate "$PUBLIC_NAME" "$PUBLIC:${ACME_PORT:-80}" "$etc/tls/vm" || failed=1
+exit $failed

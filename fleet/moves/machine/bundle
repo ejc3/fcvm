@@ -1,18 +1,16 @@
 #!/bin/bash
-# bundle OUT.tar.zst OLD_FCVM BIRD_DEB LIBSSH_GCRYPT_DEB: everything a machine of the moves demo runs, for
+# bundle OUT.tar.zst OLD_FCVM LEGO BIRD_DEB LIBSSH_GCRYPT_DEB: everything a machine of the moves demo runs, for
 # /opt/moves (fleet/moves/machine/setup reads it there). Runs in a checkout with release builds, on
 # a machine with the hosts' CPU: the VMs start from a memory image made here, and a snapshot
 # restores only on a CPU like the one it was made on.
 #
-# ECHO is the echo server's ADDRESS:PORT, which the VM in the image already knows. OLD_FCVM is the
-# other build that the proxies are upgraded from and to.
+# OLD_FCVM is the other build that the proxies are upgraded from and to. LEGO is the ACME client.
 set -euo pipefail
-out=$(realpath -m "$1") old=$(realpath "$2") bird=$(realpath "$3") libssh=$(realpath "$4")
+out=$(realpath -m "$1") old=$(realpath "$2") lego=$(realpath "$3") bird=$(realpath "$4") libssh=$(realpath "$5")
 cd "$(dirname "$0")/../../.."
 release=${RELEASE:-target/release}
 fcvm=$(realpath "$release/fcvm")
 image=${IMAGE:-localhost/fcvm-moves:dev}
-echo=${ECHO:?}
 data=${FCVM_DATA_DIR:-/mnt/fcvm-btrfs}
 export FCVM_DATA_DIR=$data
 name=moves-base-$$
@@ -28,6 +26,7 @@ trap end EXIT
 chmod 755 "$dir"
 mkdir -p "$dir"/{bin,bird,builds/old,builds/new,assets/firecracker}
 cp "$fcvm" "$release"/moves-{host,director,echo} "$dir/bin/"
+cp "$lego" "$dir/bin/lego"
 cp "$old" "$dir/builds/old/fcvm"
 cp "$fcvm" "$dir/builds/new/fcvm"
 cp -r fleet/moves/machine "$dir/"
@@ -40,7 +39,7 @@ rm -r "$dir/deb"
 
 # The base: the VM's program before its first visitor.
 "$fcvm" podman run --name "$name" --publish 8443:8443 --mem 256 --cpu 1 "$image" \
-  --listen 0.0.0.0:8443 --echo "$echo" --tls /tls > "$dir/base.log" 2>&1 &
+  --listen 0.0.0.0:8443 --echo 192.0.2.7:7007 --tls /tls > "$dir/base.log" 2>&1 &
 vm=$!
 for _ in $(seq 240); do
   [ "$("$fcvm" ls --json | jq -r --arg n "$name" '.[] | select(.name == $n) | .health_status')" != healthy ] || break

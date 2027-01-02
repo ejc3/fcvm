@@ -99,7 +99,7 @@ def network():
     for node, role in (('r', 'router'), ('p1', 'proxy1'), ('p2', 'proxy2')):
         path = f'{DIR}/bird-{node}.conf'
         sh(*inside(node, 'fleet/moves/machine/network', role, path,
-                   env={'ROUTER': ADDRESS['r'], 'PROXY1': ADDRESS['p1'], 'PROXY2': ADDRESS['p2'], 'PREFIX': PREFIX}))
+                   env={'ROUTER': ADDRESS['r'], 'PROXY1': ADDRESS['p1'], 'PROXY2': ADDRESS['p2'], 'PREFIX': PREFIX, 'ECHO': ECHO + ':7007'}))
         start('bird-' + node, inside(node, BIRD, '-f', '-c', path, '-s', f'{DIR}/{node}.ctl'))
 
 
@@ -143,7 +143,7 @@ def base():
     for host in HOSTS:
         machine(host)
     vm = start('base', fcvm('a', 'podman', 'run', '--name', 'base', '--publish', '8443:8443', '--mem', '256', '--cpu', '1', IMAGE,
-                            '--listen', '0.0.0.0:8443', '--echo', ECHO + ':7007', '--tls', '/tls'))
+                            '--listen', '0.0.0.0:8443', '--echo', '192.0.2.7:7007', '--tls', '/tls'))
     listed = lambda: [v for v in json.loads(sh(*fcvm('a', 'ls', '--json'))) if v['name'] == 'base' and v['health_status'] == 'healthy']
     until('base VM', lambda: vm.poll() is not None or listed(), 120)
     assert vm.poll() is None, 'the base VM ended'

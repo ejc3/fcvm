@@ -3,7 +3,9 @@
 # configuration in CONF. ROLE is router, proxy1 or proxy2. fleet/moves/lab.py runs it in a network
 # namespace, and a machine's moves-network.service at boot.
 #
-# ROUTER, PROXY1 and PROXY2 are the private addresses, and PREFIX is the VMs'.
+# ROUTER, PROXY1 and PROXY2 are the private addresses, and PREFIX is the VMs'. ECHO is the echo server,
+# ADDRESS:PORT, which the VMs know by an address that is the same everywhere: it is in the memory that
+# they start from.
 set -euo pipefail
 role=$1 conf=$2
 : "$ROUTER" "$PROXY1" "$PROXY2" "${PREFIX:=100.64.0.0/16}"
@@ -21,6 +23,16 @@ case $role in
     tunnel gre-p2 "$ROUTER" "$PROXY2" 10.232.2.1
     # Without a proxy the VM's packets go nowhere, and nothing answers for it.
     ip route replace blackhole "$PREFIX" metric 1000000
+    nft -f - <<END
+add table ip moves-echo
+delete table ip moves-echo
+table ip moves-echo {
+  chain in {
+    type nat hook prerouting priority dstnat;
+    ip saddr $PREFIX ip daddr 192.0.2.7 tcp dport 7007 dnat to $ECHO
+  }
+}
+END
     cat > "$conf" <<END
 router id $ROUTER;
 protocol device {}

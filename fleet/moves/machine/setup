@@ -9,6 +9,7 @@
 #   STORE            s3://BUCKET/PREFIX of the proxies' documents
 #   AWS_REGION       its region
 #   EVENTS PUBLIC    the router's own addresses behind the director's name and the VM's
+#   EVENTS_NAME PUBLIC_NAME   those names
 #   ECHO             the echo server, ADDRESS:PORT
 # /etc/moves/tls has the role's certificates, and /etc/moves/ssh the director's key pair: both halves
 # on the router, the public one elsewhere.
@@ -151,6 +152,28 @@ END
       seen: "/run/moves-seen", listen: $events, tls: "/etc/moves/tls/events", vm_tls: "/etc/moves/tls/vm",
       hosts: [$ssh + [$a], $ssh + [$b]], proxies: [$ssh + [$p1], $ssh + [$p2]],
       devices: ["gre-p1", "gre-p2"], public: $public, echo: $echo}' > /etc/moves/director.json
+    unit moves-certificates.service <<END
+[Unit]
+Description=Get and renew the public certificates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/moves/env
+ExecStart=/opt/moves/machine/certificates
+Restart=on-failure
+RestartSec=5min
+END
+    unset 'units[-1]'  # as for the one below, its timer starts it
+    unit moves-certificates.timer <<END
+[Timer]
+OnBootSec=5s
+OnCalendar=*-*-* 03,15:17:00
+
+[Install]
+WantedBy=timers.target
+END
     unit moves-seen.service <<END
 [Unit]
 Description=Tell CloudWatch whether a page was here
@@ -160,7 +183,7 @@ Type=oneshot
 EnvironmentFile=/etc/moves/env
 ExecStart=/opt/moves/machine/seen /run/moves-seen
 END
-    unset 'units[-1]'  # its timer starts it
+    unset 'units[-1]'
     unit moves-seen.timer <<END
 [Timer]
 OnBootSec=1min
