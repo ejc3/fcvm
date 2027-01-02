@@ -301,7 +301,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Create(create_args) if create_args.stop || create_args.moves => {
             cmd_snapshot_create_and_stop(create_args).await
         }
-        SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args).await,
+        SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args, None).await,
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
@@ -2416,7 +2416,8 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
     };
     args.expect_vm_id = Some(vm_state.vm_id.clone());
     let moves = args.moves;
-    let created = cmd_snapshot_create(args).await;
+    let interrupt = super::interrupt::Interrupt::default();
+    let created = cmd_snapshot_create(args, Some(&interrupt)).await;
     let created = match &consumed_parent {
         Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
             created.with_context(|| {
@@ -2428,9 +2429,12 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
         }
         _ => created,
     };
+    // `whole` says that this create has taken nothing from the VM, and the word file that the VM has
+    // not ended by itself, nor moved.
+    let gave_up = matches!(&created, Err(error) if !error.is::<super::interrupt::StillRuns>());
     let unmoved = moves && crate::proxy::is_unsettled(&vm_state.vm_id);
-    if runs_on(&created, unmoved, consumed_parent.is_some()) {
-        match let_it_run_on(&state_manager, &vm_state).await {
+    if let (true, Some(whole)) = (gave_up && unmoved, interrupt.whole()) {
+        match let_it_run_on(whole, &state_manager, &vm_state).await {
             Ok(()) => {
                 let mut guard = guard;
                 guard.armed = false;
@@ -2478,18 +2482,13 @@ async fn cmd_snapshot_create_and_stop(mut args: SnapshotCreateArgs) -> Result<()
     created
 }
 
-/// Whether a VM of `--stop` runs on after `created`: when its `--move` failed and nothing has
-/// moved. Not with `--consume-parent`, whose save gives the memory file back that the VM maps. Its
-/// parent's directory cannot say afterwards how far that got, because the parent's lock is free by
-/// then and another command may have removed or replaced it.
-fn runs_on(created: &Result<()>, unmoved: bool, consumes_parent: bool) -> bool {
-    let gave_up = matches!(created, Err(error) if !error.is::<super::interrupt::StillRuns>());
-    gave_up && unmoved && !consumes_parent
-}
-
 /// After a `--move` whose snapshot was not made: resume the VM, which may be paused, and open its
 /// network again. Its connections are as they were, and their other ends have only waited.
-async fn let_it_run_on(state_manager: &StateManager, vm_state: &VmState) -> Result<()> {
+async fn let_it_run_on(
+    _whole: super::interrupt::Whole,
+    state_manager: &StateManager,
+    vm_state: &VmState,
+) -> Result<()> {
     let _vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
         &vm_state.vm_runtime_dir(),
         state_manager,
@@ -2508,7 +2507,12 @@ async fn let_it_run_on(state_manager: &StateManager, vm_state: &VmState) -> Resu
 }
 
 /// Create snapshot from running VM
-async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
+///
+/// `interrupt` is the one of a VM that is stopped afterwards (`--stop`), and there only then.
+async fn cmd_snapshot_create(
+    args: SnapshotCreateArgs,
+    interrupt: Option<&super::interrupt::Interrupt>,
+) -> Result<()> {
     use super::common::VSOCK_VOLUME_PORT_BASE;
     use crate::storage::snapshot::{SnapshotType, SnapshotVolumeConfig};
 
@@ -2915,7 +2919,6 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         {
             warn!(vm_id = %vm_state.vm_id, "VM state file no longer exists; diff parent not cleared");
         }
-        let interrupt = args.stop.then(super::interrupt::Interrupt::default);
         // Memory snapshot: drive the VM's actual control plane. Both backends listen on
         // the same `firecracker.sock` path; the client type + snapshot mechanism differ.
         match vm_state.config.hypervisor {
@@ -2925,8 +2928,10 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 let client = FirecrackerClient::new(socket_path.clone())?;
                 let departure = match args.moves {
                     true => {
+                        let vm = interrupt.context("--move without --stop")?;
                         let vmm = super::common::api_socket_peer_pid(&socket_path).await;
                         Some(crate::proxy::Departure::prepare(
+                            vm,
                             &vm_state.vm_id,
                             vm_state
                                 .pid
@@ -2959,7 +2964,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             false => super::common::SourceGuest::InUse,
                         },
                         departure,
-                        interrupt.as_ref(),
+                        interrupt,
                     )
                 };
                 if args.gpu_warm {
@@ -3056,10 +3061,11 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                                 "could not cancel the copy of the VM's memory; the next create does");
                         }
                     }
-                    match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
-                        Some(signal) if created.is_err() => {
+                    match interrupt.and_then(|vm| Some((vm.came()?, vm.whole()?))) {
+                        Some((signal, whole)) if created.is_err() => {
                             return Err(super::common::run_on_after_interrupt(
                                 signal,
+                                whole,
                                 &vm_state.vm_id,
                                 client.socket_path(),
                                 client.patch_vm_state(crate::firecracker::api::VmState {
@@ -3093,13 +3099,14 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         super::common::SnapshotSourceDisposition::Resume
                     },
                     &_vm_lock,
-                    interrupt.as_ref(),
+                    interrupt,
                 )
                 .await;
-                match interrupt.as_ref().and_then(|interrupt| interrupt.came()) {
-                    Some(signal) if created.is_err() => {
+                match interrupt.and_then(|vm| Some((vm.came()?, vm.whole()?))) {
+                    Some((signal, whole)) if created.is_err() => {
                         return Err(super::common::run_on_after_interrupt(
                             signal,
+                            whole,
                             &vm_state.vm_id,
                             client.socket_path(),
                             client.resume_vm(),
@@ -9034,28 +9041,6 @@ fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// RED BEFORE THE FIX: a VM whose create had used up its parent's memory ran on when the
-    /// parent's directory was gone by the time it was looked at.
-    #[test]
-    fn a_vm_runs_on_only_after_a_move_that_left_everything_as_it_was() {
-        let failed = || Err(anyhow::anyhow!("no space"));
-        assert!(runs_on(&failed(), true, false));
-        assert!(!runs_on(&failed(), true, true), "--consume-parent");
-        assert!(
-            !runs_on(&failed(), false, false),
-            "--stop, or the VM has moved"
-        );
-        assert!(!runs_on(&Ok(()), true, false));
-        let given_back = crate::commands::interrupt::StillRuns {
-            signal: "SIGINT",
-            vm_id: "vm-a".into(),
-        };
-        assert!(
-            !runs_on(&Err(given_back.into()), true, false),
-            "it runs already"
-        );
-    }
-
     #[test]
     fn a_serve_socket_the_server_already_removed_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -9214,7 +9199,12 @@ mod tests {
         let pinned = wrapper
             .find("args.expect_vm_id = Some(vm_state.vm_id.clone());")
             .expect("the wrapper hands the create the VM it pinned");
-        assert!(pinned < wrapper.find("cmd_snapshot_create(args).await").unwrap());
+        assert!(
+            pinned
+                < wrapper
+                    .find("cmd_snapshot_create(args, Some(&interrupt)).await")
+                    .unwrap()
+        );
         let create = body("async fn cmd_snapshot_create(");
         let checked = create
             .find("if let Some(pinned) = &args.expect_vm_id {")

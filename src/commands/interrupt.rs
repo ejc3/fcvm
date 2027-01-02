@@ -6,7 +6,7 @@
 //! begun ([`Interrupt::too_late`]) gives the VM back, running and with no snapshot published, and
 //! a later one is ignored. SIGKILL still leaves the VM paused.
 
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,9 +18,20 @@ const NONE: i32 = 0;
 /// The VM's end has begun.
 const TOO_LATE: i32 = -1;
 
-/// Whether a signal or the VM's end came first. Whichever did is not changed by the other.
+/// Nothing has taken from the paused VM what it needs to run on. What resumes the VM of a create
+/// that stops it asks for this, and only [`Interrupt::whole`] makes one.
+#[must_use]
+pub struct Whole(());
+
+/// The VM never runs again. What gives its memory away or has it go on elsewhere asks for this,
+/// and only [`Interrupt::end`] makes one, after which there is no [`Whole`] for the VM any more.
+pub struct Ended(());
+
+/// Whether a signal or the VM's end came first, which the other does not change, and whether
+/// the VM can still run on. Both are kept here and never read back from the store, which other
+/// commands change as soon as this one has given up its locks.
 #[derive(Default)]
-pub struct Interrupt(Arc<AtomicI32>);
+pub struct Interrupt(Arc<AtomicI32>, AtomicBool);
 
 impl Interrupt {
     /// Take the signals, for the rest of this process. One that the process was started to
@@ -53,6 +64,17 @@ impl Interrupt {
             Err(number) if number != TOO_LATE => anyhow::bail!("{} came", name(number)),
             _ => Ok(()),
         }
+    }
+
+    /// From here the VM cannot run on.
+    pub(crate) fn end(&self) -> Ended {
+        self.1.store(true, SeqCst);
+        Ended(())
+    }
+
+    /// Leave to resume the VM, unless it has ended.
+    pub(crate) fn whole(&self) -> Option<Whole> {
+        (!self.1.load(SeqCst)).then_some(Whole(()))
     }
 
     /// The signal that came before the VM's end began.
@@ -97,3 +119,25 @@ impl std::fmt::Display for StillRuns {
 }
 
 impl std::error::Error for StillRuns {}
+
+#[cfg(test)]
+impl Ended {
+    /// For a test of what uses a VM up, where there is no VM.
+    pub(crate) fn of_no_vm() -> Self {
+        Self(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vm_that_has_ended_cannot_be_resumed() {
+        let vm = Interrupt::default();
+        vm.too_late().unwrap();
+        assert!(vm.whole().is_some(), "only signals are too late");
+        let _ended = vm.end();
+        assert!(vm.whole().is_none());
+    }
+}

@@ -235,7 +235,11 @@ pub struct ConsumeParent {
 impl ConsumeParent {
     /// Begin to give back `parent`, the memory file of a parent snapshot, behind the save that
     /// writes `fresh`. `fresh` exists and is empty.
-    pub fn start(parent: PathBuf, fresh: &Path) -> Result<Self> {
+    pub fn start(
+        parent: PathBuf,
+        fresh: &Path,
+        _vm: crate::commands::interrupt::Ended,
+    ) -> Result<Self> {
         let open = |path: &Path, write: bool| {
             std::fs::OpenOptions::new()
                 .read(true)
@@ -523,7 +527,12 @@ mod tests {
         let (dir, parent, fresh) = files();
         let old = File::open(&parent).unwrap();
         let chunks = WINDOW / CHUNK;
-        let consume = ConsumeParent::start(parent.clone(), &fresh).unwrap();
+        let consume = ConsumeParent::start(
+            parent.clone(),
+            &fresh,
+            crate::commands::interrupt::Ended::of_no_vm(),
+        )
+        .unwrap();
         std::thread::sleep(POLL * 3);
         assert!(parent.exists(), "consumed before anything was written");
         // Data that begins further on says nothing about the start of the file.
@@ -548,7 +557,12 @@ mod tests {
     fn finished_chunks_between_empty_ones_are_given_back_while_the_save_runs() {
         let (_dir, parent, fresh) = files();
         let old = File::open(&parent).unwrap();
-        let consume = ConsumeParent::start(parent.clone(), &fresh).unwrap();
+        let consume = ConsumeParent::start(
+            parent.clone(),
+            &fresh,
+            crate::commands::interrupt::Ended::of_no_vm(),
+        )
+        .unwrap();
         let every = WINDOW / CHUNK;
         let empty = |chunk: &u64| chunk.is_multiple_of(every);
         for chunk in (0..LEN / CHUNK).filter(|chunk| !empty(chunk)) {
@@ -568,13 +582,23 @@ mod tests {
     fn a_failed_save_keeps_the_parent_and_a_saved_one_takes_all_of_it() {
         let (_dir, parent, fresh) = files();
         let before = data_bytes(&File::open(&parent).unwrap(), 0..LEN).unwrap();
-        let consume = ConsumeParent::start(parent.clone(), &fresh).unwrap();
+        let consume = ConsumeParent::start(
+            parent.clone(),
+            &fresh,
+            crate::commands::interrupt::Ended::of_no_vm(),
+        )
+        .unwrap();
         assert_eq!(consume.finish(false).unwrap(), Consumed::default());
         assert!(parent.exists());
         ensure_not_consumed("p", parent.parent().unwrap()).unwrap();
 
         let old = File::open(&parent).unwrap();
-        let consume = ConsumeParent::start(parent.clone(), &fresh).unwrap();
+        let consume = ConsumeParent::start(
+            parent.clone(),
+            &fresh,
+            crate::commands::interrupt::Ended::of_no_vm(),
+        )
+        .unwrap();
         let done = consume.finish(true).unwrap();
         assert_eq!((done.during, done.after), (0, before));
         assert_eq!(data_bytes(&old, 0..LEN).unwrap(), 0);
