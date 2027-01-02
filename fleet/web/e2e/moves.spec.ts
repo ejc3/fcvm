@@ -36,11 +36,11 @@ test("it is linked in the nav, and counts this browser's lines and what the VM r
   await expect(page.getByTestId("mode-moves")).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM migrates between two hosts and its connections stay open.");
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
-  await expect(page.getByTestId("moves-lead")).toContainText("fcvm proxy keeps this VM’s address fixed, so 127.0.0.1 reaches it on either host.");
+  await expect(page.getByTestId("moves-lead")).toContainText("fcvm proxy keeps the address fixed, so 127.0.0.1 reaches it on either host.");
   await expect.poll(() => count(page, "moves-out-count")).toBeGreaterThan(48_000);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on host A/);
   await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");
-  await expect(page.getByTestId("moves-out").locator(".note")).toHaveText(/^lines there and back, 0 lost\. Open for 1:\d\d:\d\d\.$/);
+  await expect(page.getByTestId("moves-out").locator(".note")).toHaveText(/^lines echoed, 0 lost\. Open for 1:\d\d:\d\d\.$/);
   await shot(page, "rest");
 });
 
@@ -49,12 +49,12 @@ test("a move of a fraction of a second gets its bar", async ({ page }) => {
   await moves({ move_ms: 100 });
   await page.getByTestId("moves-move").click();
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: 0\.[12]\d s of silence\. No line was lost\.$/);
-  await expect(page.getByTestId("moves-lead")).toContainText(/The last migration took 0\.1\d s from start to finish\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of 0\.[12]\d s\. No line was lost\.$/);
+  await expect(page.getByTestId("moves-lead")).toContainText(/The last migration took 0\.1\d s, from stop to start\.$/);
   // The picture is of a move of 0.3 s.
   await moves({ move_ms: 300, do: "move" });
   await expect(page.locator(".moves-bars i")).toHaveCount(2);
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: 0\.[34]\d s of silence\./);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of 0\.[34]\d s\./);
   await shot(page, "moved");
 });
 
@@ -112,7 +112,7 @@ test("a move silences the lines, loses none, and draws a bar", async ({ page }) 
   await expect(page.getByTestId("moves-vm")).toHaveAttribute("data-at", "b");
   await expect(page.getByTestId("moves-move")).toBeDisabled();
   await shot(page, "move");
-  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: [34]\.\d\d s of silence\. No line was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^The last migration: a gap of [34]\.\d\d s\. No line was lost\.$/);
   await expect(page.locator(".moves-bars i")).toHaveCount(1);
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
 });
@@ -122,7 +122,7 @@ test("a proxy step names the builds, and the other proxy carries", async ({ page
   await page.getByTestId("moves-upgrade").click();
   await expect(page.getByTestId("moves-stage")).toContainText("upgrading");
   await shot(page, "proxy");
-  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. Silent for 0\.\d\d s\. No line was lost\.$/);
+  await expect(page.getByTestId("moves-last")).toContainText(/^Proxy 1: 1a2b3c4 to 5d6e7f8\. A gap of 0\.\d\d s\. No line was lost\.$/);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /Proxy 2 carries/);
 });
 
@@ -259,20 +259,58 @@ test("a network term shows its own meaning under the mouse, the focus or a finge
   await expect(tip).toContainText("Bidirectional");
   await page.mouse.move(2, 2);
   await expect(tip).toHaveCount(0);
-  await bfd.focus();
+  // By the keyboard, with one meaning at a time; the word always names its meaning to a screen reader.
+  await terms.first().focus();
+  await page.keyboard.press("Tab");
   await expect(tip).toHaveCount(1);
+  await expect(tip).toContainText("A route for exactly one");
+  await expect(bfd).toHaveAccessibleDescription(/Bidirectional Forwarding Detection/);
   await page.keyboard.press("Escape");
   await expect(tip).toHaveCount(0);
+  // Under the word where there is no room over it.
+  await bfd.evaluate((e) => e.scrollIntoView({ block: "start" }));
+  await bfd.hover();
+  await expect(tip).toBeInViewport({ ratio: 1 });
+});
+
+test.describe("with a finger", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test("a tap shows a term's meaning, and another tap or one elsewhere hides it", async ({ page }) => {
+    await open(page);
+    const tip = page.getByRole("tooltip");
+    const bfd = page.getByTestId("moves-ha").getByRole("button", { name: "BFD" });
+    await bfd.tap();
+    await expect(tip).toContainText("Bidirectional Forwarding Detection");
+    await bfd.tap();
+    await expect(tip).toHaveCount(0);
+    await bfd.tap();
+    await expect(tip).toHaveCount(1);
+    await page.getByRole("heading", { name: "You to the VM" }).tap();
+    await expect(tip).toHaveCount(0);
+  });
+
+  test("on a phone a step that is played or picked is told under the drawing, in view", async ({ page }) => {
+    await open(page);
+    const told = page.getByTestId("moves-next");
+    await page.getByTestId("moves-slowly").tap();
+    await expect(told).toContainText("1. Host A runs the VM.");
+    await expect(page.getByTestId("moves-vm")).toBeInViewport();
+    await expect(told).toBeInViewport({ ratio: 1 });
+    await page.getByTestId("moves-how").getByRole("button", { name: "3. The changes go to Host B" }).tap();
+    await expect(told).toContainText("Straight from host to host.");
+    await expect(page.getByTestId("moves-vm")).toBeInViewport();
+    await expect(told).toBeInViewport({ ratio: 1 });
+  });
 });
 
 test("the router's links say which BGP route it takes, also while a proxy is killed", async ({ page }) => {
   await open(page);
   const [one, two] = [page.getByTestId("moves-bgp-1"), page.getByTestId("moves-bgp-2")];
-  await expect(one).toHaveText("BGP, lower MED");
-  await expect(two).toHaveText("BGP, higher MED");
+  await expect(one).toHaveText("BGP, route in use");
+  await expect(two).toHaveText("BGP, standby route");
   await page.getByTestId("moves-kill").click();
-  await expect(one).toHaveText("BGP, not used");
-  await expect(two).toHaveText("BGP, lower MED");
+  await expect(one).toHaveText("BGP, not in use");
+  await expect(two).toHaveText("BGP, route in use");
   await shot(page, "bgp");
 });
 

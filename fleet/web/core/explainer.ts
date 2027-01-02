@@ -170,7 +170,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     ],
     listTitle: TRY,
     list: [
-      "Press Migrate now and see how long the connections are silent.",
+      "Press Migrate now and watch the gap between replies.",
       "Press Upgrade a proxy or Kill a proxy. A second proxy takes over the traffic.",
     ],
   },

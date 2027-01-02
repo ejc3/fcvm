@@ -22,6 +22,8 @@ export interface DirectorState {
   vm: { at: MovesHost; state: VmState; since: number };
   hosts: Record<MovesHost, { up: boolean }>;
   /** `build` is null while the proxy's machine does not answer. */
+  /** How long the last migration that worked took, also when something else came after it. */
+  moved_ms: number | null;
   proxies: readonly { state: ProxyState; build: string | null }[];
   step: (Step & { since: number }) | null;
   next: { kind: StepKind; at: number } | null;
@@ -150,7 +152,7 @@ export function parseDirector(raw: string): DirectorMsg | null {
   }
   return {
     kind: "state",
-    state: { now, vm: { at, state, since }, hosts: { a: { up: upA }, b: { up: upB } }, proxies: parsed, step: stepNow, next, last, refused: no },
+    state: { now, vm: { at, state, since }, hosts: { a: { up: upA }, b: { up: upB } }, proxies: parsed, step: stepNow, next, last, moved_ms: count(m["moved_ms"]), refused: no },
   };
 }
 
@@ -257,7 +259,8 @@ export class MovesModel {
   private outConn: string | null = null;
   private vmLost = false;
   private refusal: string | null = null;
-  private carrier = 0;
+  /** When the page heard that the VM was stopped for the migration that is on. */
+  private stoppedAt = 0;
   /** When the state in hand arrived, by the browser's clock. */
   private stateAt = 0;
   private took: number | null = null;
@@ -373,6 +376,7 @@ export class MovesModel {
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
     if (s.last?.kind === "move") this.took = s.last.ok ? s.last.took_ms : null;
+    else this.took ??= s.moved_ms;
     let open = this.windows.find((w) => w.to === null);
     if (open !== undefined && s.step !== null && s.step.since !== open.since) {
       // The end of that one was never heard, so it is not measured.
@@ -397,8 +401,7 @@ export class MovesModel {
     }
     // A director that started again knows a VM only from when it found it.
     if (followed && before.vm.since !== 0 && before.vm.since !== s.vm.since) this.vmLost = true;
-    const carries = s.proxies.findIndex((p) => p.state === "carries");
-    if (carries >= 0) this.carrier = carries;
+    if (s.vm.state === "moving" && before?.vm.state !== "moving") this.stoppedAt = before === null && s.step !== null ? at - Math.max(0, s.now - s.step.since) : at;
     this.state = s;
     this.stale = false;
     this.stateAt = at;
@@ -457,13 +460,15 @@ export class MovesModel {
                     : mine === "upgrade"
                       ? "upgrading"
                       : "starting",
-        // One that was killed has withdrawn its route, and one without a tunnel has the worst MED there is.
-        bgp: p === undefined ? "BGP" : p.state === "carries" ? "BGP, lower MED" : p.state === "ready" ? "BGP, higher MED" : "BGP, not used",
+        // By the route that the router uses. The director reads no MED, so the page names none.
+        bgp: p === undefined ? "BGP" : p.state === "carries" ? "BGP, route in use" : p.state === "ready" ? "BGP, standby route" : "BGP, not in use",
         build: p && p.build !== null ? `build ${p.build}` : "",
         on: p?.state === "carries",
         off: p?.state === "starting" || p?.state === "gone",
       };
     });
+    const carries = s === null ? -1 : s.proxies.findIndex((p) => p.state === "carries");
+    const carrier = carries < 0 ? null : carries;
     const actions = (["move", "upgrade", "kill"] as const).map((kind) => ({
       kind,
       disabled: this.director !== "open" || s === null || running !== null || s.refused[kind] !== undefined,
@@ -498,19 +503,19 @@ export class MovesModel {
           : this.vm === "down"
             ? "The connection to the VM closed. Opening another."
             : "Connecting to the VM."
-      : `lines there and back, ${l!.lost.toLocaleString("en-US")} lost. Open for ${clock(at - l!.openedAt)}.${this.reopenedIn ? " A new connection: the count started again." : ""}`;
+      : `lines echoed, ${l!.lost.toLocaleString("en-US")} lost. Open for ${clock(at - l!.openedAt)}.${this.reopenedIn ? " A new connection: the count started again." : ""}`;
 
     const o = this.out;
     const outNote =
       o === null
         ? "Nothing from the VM yet."
-        : `${o.up ? "" : "The connection to the server is down. "}lines there and back, ${o.lost.toLocaleString("en-US")} lost. ${
+        : `${o.up ? "" : "The connection to the server is down. "}lines echoed, ${o.lost.toLocaleString("en-US")} lost. ${
             open ? `Open for ${clock(o.age_ms)}.` : "As last reported."
           }${this.reopenedOut ? " A new connection was opened: the count started again." : ""}`;
 
     return {
       proxies,
-      carrier: this.carrier,
+      carrier,
       // A VM that is starting is on neither machine yet.
       vmAt: s === null || s.vm.state === "starting" ? null : s.vm.at,
       moving,
@@ -529,7 +534,7 @@ export class MovesModel {
       lastText: this.lastText(),
       took: this.took === null ? null : seconds(this.took),
       play: this.play(at),
-      aria: describe(s, this.carrier),
+      aria: describe(s, carrier),
     };
   }
 
@@ -541,9 +546,11 @@ export class MovesModel {
     if (s.step?.kind === "move") {
       // Without the director nobody knows how far it is.
       if (this.stale) return null;
-      const began = this.windows.find((w) => w.to === null)?.from ?? at;
-      const part = (at - began) / (this.took ?? USUAL_MS);
-      return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(here), to: here, done: false };
+      const to: MovesHost = s.step.to === "b" ? "b" : "a";
+      // It looks at both hosts first, and the VM runs on.
+      if (s.vm.state !== "moving") return { step: 0, from: otherHost(to), to, done: true };
+      const part = (at - this.stoppedAt) / (this.took ?? USUAL_MS);
+      return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(to), to, done: false };
     }
     const last = s.step === null && s.last?.kind === "move" && s.last.ok && s.last.to === here && at - this.movedAt < LINGER_MS;
     return last ? { step: 3, from: otherHost(here), to: here, done: true } : { step: 0, from: here, to: otherHost(here), done: true };
@@ -557,12 +564,12 @@ export class MovesModel {
     const measured = seen?.whole ? seen.longest : null;
     const lost = seen?.lost ?? 0;
     const kept = lost === 0 ? "No line was lost." : `${lost.toLocaleString("en-US")} lines were lost.`;
-    const waiting = "Waiting for the first migration.";
+    const waiting = "Waiting to see a migration.";
     if (last === null || !last.ok) return waiting;
-    const silence = measured === null ? "" : ` Silent for ${seconds(measured)}. ${kept}`;
+    const silence = measured === null ? "" : ` A gap of ${seconds(measured)}. ${kept}`;
     if (last.kind === "upgrade") return `Proxy ${last.proxy}: ${last.from} to ${last.to}.${silence}`;
     if (last.kind === "kill") return `Proxy ${last.proxy}: killed and started again.${silence}`;
-    return measured === null ? waiting : `The last migration: ${seconds(measured)} of silence. ${kept}`;
+    return measured === null ? waiting : `The last migration: a gap of ${seconds(measured)}. ${kept}`;
   }
 }
 
@@ -597,7 +604,8 @@ const LINGER_MS = 2500;
 
 export interface MovesView {
   proxies: ProxyView[];
-  carrier: number;
+  /** The proxy that the router sends to, as its index, or null while it has none. */
+  carrier: number | null;
   vmAt: MovesHost | null;
   moving: boolean;
   hosts: Record<MovesHost, boolean> | null;
@@ -613,7 +621,7 @@ export interface MovesView {
   outNote: string;
   bars: Bar[];
   lastText: string;
-  /** How long the last migration took from beginning to end, once one is known. */
+  /** How long the last migration took, from stopping the VM to seeing it run, once one is known. */
   took: string | null;
   play: Play | null;
   aria: string;
@@ -640,9 +648,12 @@ export function clock(ms: number): string {
   return q < 3600 ? `${Math.floor(q / 60)}:${two(q % 60)}` : `${Math.floor(q / 3600)}:${two(Math.floor(q / 60) % 60)}:${two(q % 60)}`;
 }
 
-function describe(s: DirectorState | null, carrier: number): string {
+function describe(s: DirectorState | null, carrier: number | null): string {
   const what = "Your browser and a server on the internet, each connected through a proxy to the VM, which is on one of two hosts.";
   if (s === null) return what;
   const where = s.vm.state === "starting" ? "starting" : s.vm.state === "moving" ? `migrating to host ${hostName(s.vm.at)}` : `on host ${hostName(s.vm.at)}`;
-  return `${what} Proxy ${carrier + 1} carries the traffic. The VM is ${where}.`;
+  return `${what} ${carrier === null ? "The router has no route to the VM yet." : `Proxy ${carrier + 1} carries the traffic.`} The VM is ${where}.`;
 }
+
+/** Whether this is an IPv4 address and not a name. */
+export const isAddress = (s: string): boolean => /^[\d.]+$/.test(s);

@@ -51,7 +51,7 @@ describe("the mock moves demo", () => {
     const kinds: string[] = [];
     for (let i = 0; i < 5; i++) {
       kinds.push(page.state().next!.kind);
-      vi.advanceTimersByTime(1000 + 1500);
+      vi.advanceTimersByTime(1000 + 80 + 1500);
     }
     expect(kinds).toEqual(Array(5).fill("move"));
   });

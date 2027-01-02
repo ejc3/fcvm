@@ -50,8 +50,8 @@ new bundle replaces the machines.
   first connection. It has no name server. It knows the echo server by 192.0.2.7, which is in the base and
   which the router leads to the real one, so one bundle serves staging and production.
 
-The page shows the VM's public IPv4 address, which the site's server looks up by that name, and how long the
-director's last migration took.
+The page shows the VM's public IPv4 address, which the site's server looks up by that name. If nobody answers
+it shows the last one it knew, or the name. It also shows how long the director's last migration took.
 
 Nothing that the page shows about a connection comes from the director: a number on the page was
 measured at an end of the connection. Each connection has an id, made by the VM. When one is opened
@@ -147,10 +147,11 @@ Its title is "This VM migrates between two hosts and its connections stay open."
 the director cannot be reached the page says so and keeps trying.
 
 The drawing shows a migration in four steps, which a list beside it explains: the VM runs, it is stopped and
-saved, the changes go over, the other host starts it. The director says when a migration begins and ends. The
+saved, the changes go over, the other host starts it. The director says when the VM is stopped and when it runs again. The
 page reckons the steps between from how long the last one took, and shows the VM on the other host as starting
 until the director says that it runs. A visitor can also play the steps slowly or
-look at one, while the VM goes on by itself.
+look at one: the drawing then keeps what it showed, while the demo goes on. What it says of a proxy's BGP route
+comes from the router's own route to the VM and from the proxy's tunnel; no MED is read.
 
 ## Messages
 
@@ -183,6 +184,7 @@ and after every change:
  "step": null,
  "next": {"kind": "move", "at": 1798856802000},
  "last": {"kind": "upgrade", "ok": true, "by": "visitor", "proxy": 1, "from": "5d6e7f8", "to": "1a2b3c4", "took_ms": 410},
+ "moved_ms": 940,
  "refused": {"upgrade": "Proxy 2 is being replaced"}}
 ```
 
@@ -193,6 +195,9 @@ and after every change:
   not answer.
 - `step` has the shape of `last` without `ok` and `took_ms`, and `since`. A move has `from` and `to`, which
   are hosts, and no `proxy`.
+- A move's step begins with a look at both hosts, and `vm.state` is `moving` from when the VM is told to
+  stop. Its `took_ms` is from there until the director sees the VM run; that of a proxy's step is the whole
+  step. `moved_ms` is that of the last move that worked, whatever came after it.
 - `next` is null while a step runs, and while nothing will happen by itself.
 - `refused` has an entry for each of `move`, `upgrade` and `kill` that cannot be done now, for a reason
   other than a step that runs.

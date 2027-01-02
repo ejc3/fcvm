@@ -1,54 +1,78 @@
 "use client";
 
-// A word with its meaning, shown over it while the mouse or the keyboard's focus is on it, or after a tap.
+// Words with their meanings. One meaning at a time is shown, over its word, or under it where there is no
+// room: while the mouse or the keyboard's focus is on the word, or after a tap, until the next one.
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { MOVES_TERMS, type MovesTerm } from "../../core/moves-terms.ts";
 
-/** The nearest positioned ancestor bounds the tip: it stays within that one's width. */
+const Open = createContext<readonly [MovesTerm | null, Dispatch<SetStateAction<MovesTerm | null>>]>([null, () => undefined]);
+
+/** The paragraph, which bounds the meanings' width. */
+export function MovesTerms({ className, testId, children }: { className: string; testId: string; children: ReactNode }) {
+  const [open, setOpen] = useState<MovesTerm | null>(null);
+  const value = useMemo(() => [open, setOpen] as const, [open]);
+  const all = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open === null) return;
+    const close = () => setOpen(null);
+    const key = (e: KeyboardEvent) => e.key === "Escape" && close();
+    const press = (e: Event) => !(e.target instanceof Element && all.current?.contains(e.target) && e.target.closest("[data-term]")) && close();
+    document.addEventListener("keydown", key);
+    document.addEventListener("pointerdown", press);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("keydown", key);
+      document.removeEventListener("pointerdown", press);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+  return (
+    <div ref={all} className={className} data-testid={testId}>
+      <Open.Provider value={value}>{children}</Open.Provider>
+    </div>
+  );
+}
+
 export function Term({ id, children }: { id: MovesTerm; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
+  const [now, setOpen] = useContext(Open);
+  const open = now === id;
   const word = useRef<HTMLButtonElement>(null);
-  const whole = useRef<HTMLSpanElement>(null);
   const tip = useRef<HTMLSpanElement>(null);
+  const finger = useRef(false);
   const tipId = useId();
   const { name, text } = MOVES_TERMS[id];
 
   useLayoutEffect(() => {
     const t = tip.current;
     const frame = t?.offsetParent?.getBoundingClientRect();
-    const at = word.current?.getClientRects()[0];
+    const at = word.current?.getBoundingClientRect();
     if (!open || !t || !frame || !at) return;
     t.style.left = `${Math.max(0, Math.min(at.left - frame.left, frame.width - t.offsetWidth))}px`;
-    t.style.bottom = `${frame.bottom - at.top}px`;
+    t.style.top = `${(at.top < t.offsetHeight ? at.bottom : at.top - t.offsetHeight) - frame.top}px`;
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const key = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    const press = (e: Event) => !whole.current?.contains(e.target as Node) && setOpen(false);
-    document.addEventListener("keydown", key);
-    document.addEventListener("pointerdown", press);
-    return () => {
-      document.removeEventListener("keydown", key);
-      document.removeEventListener("pointerdown", press);
-    };
-  }, [open]);
-
-  // A finger enters and leaves with each tap; its click opens the tip.
-  const mouse = (to: boolean) => (e: PointerEvent) => e.pointerType === "mouse" && setOpen(to);
+  const focused = () => word.current?.matches(":focus-visible") === true;
+  const leave = () => setOpen((was) => (was === id && !focused() ? null : was));
   return (
-    <span ref={whole} onPointerEnter={mouse(true)} onPointerLeave={mouse(false)}>
-      <button ref={word} type="button" className="moves-term" aria-describedby={open ? tipId : undefined} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(true)}>
+    // A finger enters and leaves with each tap: its click is what counts.
+    <span data-term={id} onPointerEnter={(e) => e.pointerType === "mouse" && setOpen(id)} onPointerLeave={(e) => e.pointerType === "mouse" && leave()} onPointerDown={(e) => (finger.current = e.pointerType !== "mouse")}>
+      <button
+        ref={word}
+        type="button"
+        className="moves-term"
+        aria-describedby={tipId}
+        onFocus={() => focused() && setOpen(id)}
+        onBlur={() => setOpen((was) => (was === id ? null : was))}
+        onClick={() => setOpen((was) => (was === id && finger.current ? null : id))}
+      >
         {children}
       </button>
-      {open ? (
-        <span ref={tip} id={tipId} role="tooltip" className="moves-tip">
-          <span>
-            <b>{name}</b> {text}
-          </span>
+      <span ref={tip} id={tipId} role="tooltip" className="moves-tip" hidden={!open}>
+        <span>
+          <b>{name}</b> {text}
         </span>
-      ) : null}
+      </span>
     </span>
   );
 }
