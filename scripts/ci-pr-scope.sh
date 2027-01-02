@@ -214,6 +214,9 @@ while IFS= read -r f; do
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
     .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;
+    # fcvm for macOS and its iOS testing kit have a workflow of their own (mac.yml), and
+    # nothing built or run on Linux reads them.
+    mac/*|sdk/xctest/*) echo "macOS path, mac.yml runs it: $f" ;;
     # Everything under tests/ is read by tests, the markdown fixtures included.
     tests/*) code=true; echo "code path: $f" ;;
     docs/*|*.md) ;;

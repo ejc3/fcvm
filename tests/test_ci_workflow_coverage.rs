@@ -628,7 +628,12 @@ const NO_RUNNER_KERNEL_CHECK: &[(&str, &str, &str)] = &[
 /// The `runs-on` labels of GitHub's own runners that the workflows use. A job on any of
 /// them never needs the check. Anything else is taken to run on a runner of ours: a label
 /// list, an expression, or a label that is not here yet (which then costs one line here).
-const GITHUB_HOSTED: &[&str] = &["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"];
+const GITHUB_HOSTED: &[&str] = &[
+    "ubuntu-latest",
+    "ubuntu-24.04",
+    "ubuntu-24.04-arm",
+    "macos-26",
+];
 
 enum Runner {
     /// One of GITHUB_HOSTED.
