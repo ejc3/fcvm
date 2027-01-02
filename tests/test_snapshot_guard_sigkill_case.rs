@@ -18,11 +18,15 @@ fn the_sigkill_case_reaps_its_create_and_rejects_a_late_recovery() {
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let start = source
-        .find("async fn killed_snapshot_create_resumes_its_source(")
+        .find("async fn stopped_create_resumes_its_source(")
         .expect("the SIGKILL case is gone from test_lifecycle_interleave.rs");
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+    assert!(
+        source.contains("stopped_create_resumes_its_source(prefix, hypervisor, libc::SIGKILL)"),
+        "the SIGKILL case no longer runs the body this reads"
+    );
     let killed_at = body.find("let killed_at = Instant::now();").unwrap();
-    let kill = body.find("libc::SIGKILL").unwrap();
+    let kill = body.find("libc::kill(create_pid").unwrap();
     assert!(killed_at < kill, "the kill's time is taken after the kill");
     assert!(body.contains("break in_time(\"exec\""));
     assert!(body.contains("break in_time(\"port\""));

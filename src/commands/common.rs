@@ -8716,6 +8716,43 @@ async fn resume_paused_source(vsock_socket: &Path, vm_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Have the VM of an interrupted create that was to stop it run on, and return the create's
+/// error. It is a [`StillRuns`](super::interrupt::StillRuns) unless the VM did not resume or has
+/// ended.
+pub(crate) async fn run_on_after_interrupt(
+    signal: &'static str,
+    vm_id: &str,
+    api_socket: &Path,
+    resume: impl std::future::Future<Output = Result<()>>,
+    guest: ChSnapshotGuest<'_>,
+) -> anyhow::Error {
+    let vmm = api_socket_peer_pid(api_socket).await;
+    if let Err(error) = resume.await {
+        return error.context(format!("resuming VM {vm_id} after {signal}"));
+    }
+    // What ends the create often ends the VM too, and a guest that is gone would be asked for
+    // the whole bound.
+    let ended = async {
+        match vmm.map(crate::utils::ProcessWatch::open) {
+            Some(Ok(Some(mut vmm))) => vmm.exited().await,
+            Some(Ok(None)) => {}
+            _ => std::future::pending().await,
+        }
+    };
+    let reopened = tokio::select! {
+        reopened = guest.resume(vm_id) => reopened,
+        () = ended => return anyhow::anyhow!("{signal} came, and VM {vm_id} has ended"),
+    };
+    let still_runs = super::interrupt::StillRuns {
+        signal,
+        vm_id: vm_id.to_string(),
+    };
+    match reopened {
+        Ok(()) => still_runs.into(),
+        Err(error) => error.context(still_runs),
+    }
+}
+
 /// Reopen the source's network after a prepare that failed, whose failure does not prove
 /// it did not run. No pause preceded it, so the guest's clock is left alone.
 ///
@@ -9883,6 +9920,7 @@ pub async fn create_snapshot_core(
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
     source: SourceGuest,
     departure: Option<crate::proxy::Departure>,
+    interrupt: Option<&super::interrupt::Interrupt>,
 ) -> Result<Option<PublishedMemoryFile>> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -10284,6 +10322,18 @@ pub async fn create_snapshot_core(
     // failpoint: widen the window before preparation — never sleep after the
     // gate closes and before the pause.
     failpoint::hit_async("snapshot.pre_pause").await;
+    if let Some(interrupt) = interrupt {
+        // Until here a signal ends this process, and the VM has not been touched.
+        let listening = interrupt.listen().and_then(|()| match consumes_parent {
+            // The VM cannot run on once the save has begun to give its parent's memory back.
+            true => interrupt.too_late(),
+            false => Ok(()),
+        });
+        if let Err(error) = listening {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     if let Some(guard) = source_guard.as_mut() {
         if let Err(error) = guard.arm().await {
             let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
@@ -10886,6 +10936,11 @@ pub async fn create_snapshot_core(
     )
     .await?;
     let config_ms = staged.elapsed().as_secs_f64() * 1000.0;
+    // The VM's end begins here: after this a signal is ignored until the snapshot is published.
+    if let Some(Err(error)) = interrupt.map(|interrupt| interrupt.too_late()) {
+        let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+        return Err(error);
+    }
     // Last, because from its first page on the parent is lost: a failure of anything above
     // leaves the parent whole, and the VM can be made from it again. The VM is still paused, as
     // only a create that stops it saves over the parent.
@@ -11098,6 +11153,7 @@ impl<'a> ChSnapshotGuest<'a> {
 /// After the save the VM is resumed whether it succeeded or not, mirroring the Firecracker
 /// path, unless `source_disposition` is [`SnapshotSourceDisposition::LeavePaused`]
 /// (`snapshot create --stop`), whose source stays paused until its fcvm is stopped.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_snapshot_ch(
     client: &crate::hypervisor::cloud_hypervisor::api::ChClient,
     mut snapshot_config: crate::storage::snapshot::SnapshotConfig,
@@ -11106,6 +11162,7 @@ pub async fn create_snapshot_ch(
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     vm_lock: &std::fs::File,
+    interrupt: Option<&super::interrupt::Interrupt>,
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
@@ -11195,6 +11252,10 @@ pub async fn create_snapshot_ch(
         .await
         .context("creating temp CH snapshot directory")?;
 
+    if let Some(Err(error)) = interrupt.map(|interrupt| interrupt.listen()) {
+        let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+        return Err(error);
+    }
     // As on Firecracker, no fallible or blocking work may separate successful
     // guest preparation from the pause that captures its manifest.
     if let Some(guard) = source_guard.as_mut() {
@@ -11378,6 +11439,10 @@ pub async fn create_snapshot_ch(
         false,
     )
     .await?;
+    if let Some(Err(error)) = interrupt.map(|interrupt| interrupt.too_late()) {
+        let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+        return Err(error);
+    }
     publish_snapshot_dir(&temp_snapshot_dir, snapshot_dir, None).await?;
 
     info!(

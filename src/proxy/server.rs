@@ -336,15 +336,9 @@ impl Proxy {
             let hash = sha2::Sha256::digest(format!("{}/{number}", document.id));
             let number = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes"));
             let address = self.config.network.pick(number);
-            let taken = {
-                let ways = self.ways();
-                let mut others = ways.open.iter().filter(|(other, _)| **other != address);
-                others.find_map(|(_, theirs)| both(&document.published, &theirs.published))
-            };
-            if let Some(port) = taken.filter(|_| self.config.nat) {
-                return Err(No::Refused(format!(
-                    "another VM has port {port} of the proxy's"
-                )));
+            let taken = port_taken(&self.ways().open, address, &document.published);
+            if let Some(why) = taken.filter(|_| self.config.nat) {
+                return Err(No::Refused(why));
             }
             let (store, new) = (self.store.clone(), document.clone());
             let made = on_disk(move || {
@@ -621,6 +615,23 @@ fn take_session(
     its.then(|| tunnels.remove(&address)).flatten()
 }
 
+/// Why a VM at `address` cannot publish `published` beside the others, if it cannot.
+fn port_taken(
+    open: &BTreeMap<Ipv4Addr, Open>,
+    address: Ipv4Addr,
+    published: &[PortMapping],
+) -> Option<String> {
+    let mut others = open.iter().filter(|(other, _)| **other != address);
+    let (at, port) =
+        others.find_map(|(at, theirs)| Some((at, both(published, &theirs.published)?)))?;
+    // The address gives a host no hold on that VM: whatever is asked of a session takes its id.
+    Some(format!(
+        "another VM, at {at}, has port {port} of the proxy's. One that has ended has given up its \
+         ports. If it is lost and its proxy was never told, `fcvm proxy forget --store STORE \
+         --force {at}` on the proxy frees them"
+    ))
+}
+
 /// The first port that two VMs want of the same address.
 fn both(ours: &[PortMapping], theirs: &[PortMapping]) -> Option<u16> {
     let on = |mapping: &PortMapping| {
@@ -808,6 +819,27 @@ mod tests {
         assert!(open.contains_key(&address) && tunnels.contains_key(&address));
         assert!(take_session(&mut open, &mut tunnels, address, "new").is_some());
         assert!(open.is_empty() && tunnels.is_empty());
+    }
+
+    /// The one who reads it has to find that VM, and may have to free its address.
+    #[test]
+    fn a_port_that_is_taken_is_refused_with_who_has_it_and_how_to_free_it() {
+        let published = vec![PortMapping::parse("8080:80").unwrap()];
+        let (theirs, ours) = (Ipv4Addr::new(100, 64, 0, 7), Ipv4Addr::new(100, 64, 0, 9));
+        let open = Open {
+            session: "theirs".to_string(),
+            published: published.clone(),
+        };
+        let open = BTreeMap::from([(theirs, open)]);
+        let why = port_taken(&open, ours, &published).unwrap();
+        assert!(why.contains("port 8080"), "{why}");
+        assert!(why.contains("at 100.64.0.7"), "{why}");
+        assert!(
+            why.contains("`fcvm proxy forget --store STORE --force 100.64.0.7`"),
+            "{why}"
+        );
+        // Its own, which it asks for again when it did not hear the answer.
+        assert_eq!(port_taken(&open, theirs, &published), None);
     }
 
     #[test]
