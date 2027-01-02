@@ -133,7 +133,7 @@ export function Moves({ urls, address, showStarts }: { urls: MovesUrls; address:
         <MovesTerms className="moves-ha" testId="moves-ha">
           {term("ha", "HA")}: either proxy can carry the VM&rsquo;s traffic. Both announce its {term("slash32", "/32")} to the router over {term("bgp", "BGP")} from one {term("as", "AS")}, and the router takes the route with the lower {term("med", "MED")}. A proxy that
           stops withdraws its route. If its machine is lost, {term("bfd", "BFD")} detects that in about 300 ms, and the router takes the other route. The VM&rsquo;s host keeps an {term("mtls", "mTLS")} {term("tunnel", "tunnel")} to each proxy, and switches when one
-          closes or is silent for about 1 s. The proxies hold no {term("state", "connection state")}. One S3 object names the host that has the VM, and is updated only by {term("cas", "compare-and-swap")} ({term("ifmatch", "If-Match")}).
+          closes or is silent for about 1 s. The proxies hold no {term("state", "connection state")}. One S3 object names the host that has the VM (nothing of the VM itself is in S3), and is updated only by {term("cas", "compare-and-swap")} ({term("ifmatch", "If-Match")}).
         </MovesTerms>
       </div>
     </main>
@@ -227,8 +227,8 @@ const WIDE: Shape = {
     [370, 184, 250, 82],
   ],
   ha: [2, 168, 636, 112],
-  s3: [290, 204, 60, 42],
-  toS3: ["M270,225 H290", "M370,225 H350"],
+  s3: [284, 198, 72, 54],
+  toS3: ["M270,225 H284", "M370,225 H356"],
   host: [
     [2, 318, 296, 124],
     [342, 318, 296, 124],
@@ -246,8 +246,8 @@ const NARROW: Shape = {
     [214, 200, 176, 82],
   ],
   ha: [1, 182, 398, 148],
-  s3: [168, 290, 64, 30],
-  toS3: ["M140,282 V305 H168", "M260,282 V305 H232"],
+  s3: [148, 290, 104, 30],
+  toS3: ["M130,282 V305 H148", "M270,282 V305 H252"],
   host: [
     [2, 394, 184, 124],
     [214, 394, 184, 124],
@@ -325,8 +325,16 @@ function Stage({ view, held, address, wide }: { view: MovesView; held: Held | nu
           <path key={d} d={d} />
         ))}
         <rect className="box" x={s.s3[0]} y={s.s3[1]} width={s.s3[2]} height={s.s3[3]} rx={8} />
-        <text x={mid(s.s3)} y={s.s3[1] + s.s3[3] / 2 + 6} textAnchor="middle">
+        {/* It holds who has the VM, and nothing of the VM itself. */}
+        <text x={mid(s.s3)} y={s.s3[1] + (wide ? 23 : 21)} textAnchor="middle">
           S3
+          {wide ? (
+            <tspan className="small" x={mid(s.s3)} dy={20}>
+              claims
+            </tspan>
+          ) : (
+            <tspan className="small"> claims</tspan>
+          )}
         </text>
       </g>
       {s.host.map((h) => (
