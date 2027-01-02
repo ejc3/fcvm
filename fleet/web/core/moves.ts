@@ -597,3 +597,19 @@ function describe(s: DirectorState | null, carrier: number): string {
   const where = s.vm.state === "starting" ? "starting" : s.vm.state === "moving" ? `moving to machine ${machine(s.vm.at)}` : `on machine ${machine(s.vm.at)}`;
   return `${what} Proxy ${carrier + 1} carries the traffic. The VM is ${where}.`;
 }
+
+// ---- the VM's public address ---------------------------------------------------------------
+
+const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+/** The name of the VM's address, which the page shows until it knows the address. movesUrls checked that there is one. */
+export const vmName = (urls: MovesUrls): string => /^wss?:\/\/([^\s/?#:]+)/i.exec(urls.vm)?.[1] ?? "";
+
+export const isAddress = (s: string): boolean => IPV4.test(s);
+
+/** The first IPv4 address in the answer of a DNS resolver over HTTPS (application/dns-json), or null. */
+export function addressIn(answer: unknown): string | null {
+  const records = obj(answer)?.["Answer"];
+  const found = (Array.isArray(records) ? records : []).map(obj).find((r) => r?.["type"] === 1)?.["data"];
+  return typeof found === "string" && isAddress(found) ? found : null;
+}

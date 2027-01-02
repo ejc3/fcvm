@@ -50,6 +50,8 @@ new bundle replaces the machines.
   first connection. It has no name server. It knows the echo server by 192.0.2.7, which is in the base and
   which the router leads to the real one, so one bundle serves staging and production.
 
+The page shows the VM's public IPv4 address, which it looks up by that name over HTTPS.
+
 Nothing that the page shows about a connection comes from the director: a number on the page was
 measured at an end of the connection. Each connection has an id, made by the VM. When one is opened
 again, its id changes, its counts start at 0 and the page says so.

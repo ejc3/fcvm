@@ -32,10 +32,12 @@ test.beforeEach(async () => {
 });
 
 test("it is linked in the nav, and counts this browser's lines and what the VM reports", async ({ page }) => {
+  await page.route("https://cloudflare-dns.com/**", (r) => r.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { Answer: [{ type: 1, data: "203.0.113.7" }] } }));
   await open(page);
   await expect(page.getByTestId("mode-moves")).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("This VM keeps moving and its connections stay open.");
   await expect(page.getByTestId("moves-in")).toContainText("0 lost");
+  await expect(page.getByTestId("moves-address")).toHaveText(/public address, on either machine: 203\.0\.113\.7$/);
   await expect.poll(() => count(page, "moves-out-count")).toBeGreaterThan(48_000);
   await expect(page.getByTestId("moves-stage")).toHaveAttribute("aria-label", /on machine A/);
   await expect(page.getByTestId("moves-stage")).toContainText("build 1a2b3c4");

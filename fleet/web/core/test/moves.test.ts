@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_OUTSTANDING, MovesModel, STEP_SLACK_MS, clock, movesUrls, parseDirector, parseVm } from "../moves.ts";
+import { clock, MAX_OUTSTANDING, MovesModel, movesUrls, parseDirector, parseVm, addressIn, vmName, STEP_SLACK_MS } from "../moves.ts";
 
 const director = (over: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -423,5 +423,24 @@ describe("the sentences", () => {
   it("writes an age", () => {
     expect(clock(4000)).toBe("0:04");
     expect(clock(4_821_000)).toBe("1:20:21");
+  });
+});
+
+describe("the VM's public address", () => {
+  it("is the first IPv4 address of the name's answer", () => {
+    const Answer = [
+      { name: "vm.example.test", type: 5, data: "other.example.test." },
+      { name: "other.example.test", type: 1, data: "203.0.113.7" },
+    ];
+    expect(addressIn({ Answer })).toBe("203.0.113.7");
+  });
+
+  it("is not known when the answer has none", () => {
+    for (const answer of [null, {}, { Status: 3 }, { Answer: "no" }, { Answer: [{ type: 1, data: "<b>" }] }]) expect(addressIn(answer)).toBeNull();
+  });
+
+  it("is shown by its name until then", () => {
+    expect(vmName({ director: "wss://d.example.test/events", vm: "wss://vm.example.test/" })).toBe("vm.example.test");
+    expect(vmName({ director: "ws://127.0.0.1:1/events", vm: "ws://127.0.0.1:2/" })).toBe("127.0.0.1");
   });
 });

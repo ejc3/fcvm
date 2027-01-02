@@ -6,7 +6,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { MovesUrls, MovesView, ProxyView, StepKind } from "../../core/moves.ts";
-import { seconds } from "../../core/moves.ts";
+import { addressIn, isAddress, seconds, vmName } from "../../core/moves.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { MovesClient } from "./moves-client.ts";
 import { useMedia } from "./hooks.ts";
@@ -17,6 +17,20 @@ const BUTTONS: Readonly<Record<StepKind, string>> = { move: "Move it now", upgra
 /** The bar that is as tall as the chart. */
 const TALLEST_MS = 2000;
 
+/**
+ * The public IPv4 address that `name` leads to, or null when nobody says. A page cannot ask the browser's own resolver,
+ * so this asks Cloudflare's over HTTPS, which answers any origin.
+ */
+async function publicAddress(name: string): Promise<string | null> {
+  if (isAddress(name)) return name;
+  try {
+    const answer = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=A`, { headers: { accept: "application/dns-json" } });
+    return answer.ok ? addressIn(await answer.json()) : null;
+  } catch {
+    return null;
+  }
+}
+
 const subscribeHidden = (fn: () => void) => {
   document.addEventListener("visibilitychange", fn);
   return () => document.removeEventListener("visibilitychange", fn);
@@ -25,6 +39,12 @@ const subscribeHidden = (fn: () => void) => {
 export function Moves({ urls, showStarts }: { urls: MovesUrls; showStarts: boolean }) {
   const [client] = useState(() => new MovesClient());
   useEffect(() => client.start(urls), [client, urls.director, urls.vm]);
+  const [address, setAddress] = useState(() => vmName(urls));
+  useEffect(() => {
+    let here = true;
+    void publicAddress(vmName(urls)).then((found) => here && found !== null && setAddress(found));
+    return () => void (here = false);
+  }, [urls.vm]);
   const view = useSyncExternalStore(client.subscribe, client.snapshot, () => client.initial);
   const hidden = useSyncExternalStore(subscribeHidden, () => document.visibilityState === "hidden", () => false);
   return (
@@ -35,6 +55,9 @@ export function Moves({ urls, showStarts }: { urls: MovesUrls; showStarts: boole
       <div className="moves-body">
         <h1>This VM keeps moving and its connections stay open.</h1>
         <p className="moves-lead">Your browser is connected to a VM that hops between two machines. Each hop stops it, sends what changed and starts it on the other one.</p>
+        <p className="moves-address" data-testid="moves-address">
+          The VM&rsquo;s public address, on either machine: <b>{address}</b>
+        </p>
         <Stage view={view} />
         <div className="moves-bar">
           {view.actions.map((a) => (

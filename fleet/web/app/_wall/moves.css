@@ -16,6 +16,9 @@
 .moves-body h1 { font-size: clamp(28px, 4.2vw, 46px); line-height: 1.08; font-weight: 600; max-width: 30ch; margin: 18px 0 10px; text-wrap: balance; }
 .moves-lead { color: var(--muted); max-width: 62ch; font-size: 16px; line-height: 1.5; }
 
+.moves-address { margin-top: 8px; color: var(--muted); font-size: 16px; line-height: 1.5; }
+.moves-address b { font: 600 16px var(--mono); color: var(--text); overflow-wrap: anywhere; }
+
 .moves-stage { display: block; width: 100%; max-width: 1132px; margin: 12px auto 0; }
 .moves-stage text { fill: var(--text); font: 500 17px var(--sans); }
 .moves-stage .small { fill: var(--muted); font-weight: 400; font-size: 15px; }
