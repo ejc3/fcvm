@@ -34,6 +34,7 @@ export default defineConfig({
     env: {
       ...mockServer.env,
       FLEET_EXPLAINERS: "",
+      FLEET_MOCK_MOVES: "1",
       FLEET_MOCK_PHONES: "4",
       FLEET_MOCK_WINDOWS: "4",
       FLEET_MOCK_POTATO_PLAYERS: "8",

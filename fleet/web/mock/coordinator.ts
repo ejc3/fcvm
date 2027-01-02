@@ -20,6 +20,7 @@ import { mockLayout } from "./layout.ts";
 import { patchOf } from "./patch.ts";
 import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
+import { MockMoves } from "./moves.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
 import { MockMinecraft, type MockMinecraftOptions } from "./minecraft.ts";
 import { MockRenders, type MockRendersOptions } from "./renders.ts";
@@ -313,6 +314,7 @@ export class MockCoordinator {
   /** The Starts machine as `/mock/starts-hosts` last said: the class, its boot, its rate, a shortage. */
   private startsMachine: Record<string, unknown> = { starts_class: false };
   private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
+  private moves = new MockMoves();
   private camera: CameraKey[] = [{ t: 0, x: 0, y: 0, zoom: 1 }];
   private timeOfDay = 0.42;
   private words: { text: string; t: number; pos: { x: number; y: number }; text_style: string }[] = [];
@@ -466,6 +468,10 @@ export class MockCoordinator {
         this.wss.handleUpgrade(req, socket, head, (ws) => this.starts.connect(ws));
         return;
       }
+      if (url.pathname === "/moves/events" || url.pathname === "/moves/vm") {
+        this.wss.handleUpgrade(req, socket, head, (ws) => (url.pathname === "/moves/vm" ? this.moves.connectVm(ws) : this.moves.connectDirector(ws)));
+        return;
+      }
       if (url.pathname !== "/live") {
         socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
         return;
@@ -491,6 +497,7 @@ export class MockCoordinator {
         this.tickTimer = setInterval(() => this.tick(), 250);
         this.gpuTimer = setInterval(() => this.gpuTick(), 2000);
         this.starts.start();
+        this.moves.start();
         this.machineTimer = setInterval(() => {
           this.machineStep++;
           const msg = this.machinesMsg();
@@ -1895,6 +1902,11 @@ export class MockCoordinator {
       return;
     }
     switch (url.pathname) {
+      case "/mock/moves":
+        body((b) => {
+          this.moves.admin(b);
+        });
+        return;
       case "/mock/phones":
         body((b) => {
           if (!this.phones) throw new Error("the mock runs no phones (FLEET_MOCK_PHONES)");
@@ -2169,6 +2181,7 @@ export class MockCoordinator {
     await this.minecraft?.close();
     await this.renders?.close();
     this.starts.stop();
+    this.moves.stop();
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
     await new Promise<void>((r) => this.server.close(() => r()));

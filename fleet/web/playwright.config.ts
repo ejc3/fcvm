@@ -69,7 +69,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only|moves)\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport, deviceScaleFactor: 1 },
     },
     // WebKit (Playwright's Linux build, not Apple's Safari) runs the tests tagged
@@ -77,7 +77,7 @@ export default defineConfig({
     {
       name: "webkit",
       grep: /@engines/,
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts(-[a-z]+)?|pages|explainer|machine|fcvm-only|moves)\.spec\.ts/,
       dependencies: ["chromium"],
       use: {
         ...devices["Desktop Safari"],

@@ -20,7 +20,7 @@ const words = (s: string) => s.split(/\s+/).filter((w) => w !== "").length;
 describe("the explainer cards", () => {
   it("every mode of the page has a card, and only those", () => {
     expect(Object.keys(EXPLAINERS).sort()).toEqual([...EXPLAINER_MODES].sort());
-    expect(EXPLAINER_MODES).toEqual(["wall", "phones", "potato", "windows", "minecraft", "pages", "starts"]);
+    expect(EXPLAINER_MODES).toEqual(["wall", "phones", "potato", "windows", "minecraft", "pages", "starts", "moves"]);
   });
 
   it("each card is short: a title, two or three paragraphs, two or three items, and at most 120 words", () => {

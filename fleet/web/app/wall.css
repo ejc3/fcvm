@@ -112,6 +112,12 @@ a, button { touch-action: manipulation; }
 @media (max-width: 940px) {
   .hud-top a.icon-btn { display: none; }
 }
+/* With the link to Moves the views are one longer, and the wall's row gives up its words sooner. */
+@media (max-width: 1400px) { .hud-top:has([data-moves]) .viewers { display: none; } }
+/* The name and the links' spacing go on every page alike, so the links stay in one place. */
+@media (min-width: 701px) and (max-width: 1240px) { [data-moves] .site { display: none; } }
+@media (max-width: 1010px) { .hud-top:has([data-moves]) a.icon-btn { display: none; } }
+@media (min-width: 701px) and (max-width: 760px) { [data-moves] .mode-link { padding: 0 2px; } }
 /* The dot stands for Live before the row meets the views. */
 @media (max-width: 920px) {
   .hud-top .live { font-size: 0; gap: 0; }
@@ -140,6 +146,8 @@ a, button { touch-action: manipulation; }
   .phone > .views { margin: -8px 6px -6px; }
 }
 @media (max-width: 460px) {
+  /* A deployment with every view has more links than a narrow phone's line: the last wraps. */
+  .mode-switch { flex-wrap: wrap; }
   .mode-link { padding: 0 3px; font-size: 14px; letter-spacing: -0.025em; }
   .mode-link[aria-current="page"]::after { left: 3px; right: 3px; }
 }

@@ -17,6 +17,7 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |
 | Pages | `/?mode=pages` | "One VM per page": the same pages rendered by fcvm and by Kitesurf, side by side |
+| Moves | `/?mode=moves` | one VM hopping between two machines while a connection into it and one out of it stay open; only where `FLEET_MOVES_URL` and `FLEET_MOVES_VM_URL` are set |
 
 The EC2 comparison is switched off. It takes both `EC2_COMPARISON` in `core/flags.ts` (the text
 written into the page, `/boot-race`, and the asleep view) and a coordinator with EC2 tiles
@@ -61,6 +62,7 @@ app/       Next.js (App Router). page.tsx picks the view; the views draw view mo
            _wall/Minecraft.tsx      Minecraft view; minecraft-stage.ts draws the 3D world
            _wall/Pages.tsx          pages view; pages-client.ts is its frame socket
            _wall/Starts.tsx         Starts view; starts-client.ts is its stream (one state for the page's life, moving between the hosts the state lists), starts-gl.ts the board
+           _wall/Moves.tsx          moves view; moves-client.ts holds its two sockets
            _wall/ModeSwitch.tsx     the top row's links to every view
            _wall/frames.worker.ts   frame sockets, WebCodecs decoders, one OffscreenCanvas
            _wall/wall-client.ts     the coordinator socket and the store
@@ -109,7 +111,7 @@ pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 `pnpm test:e2e` runs three scripts, one per CI shard: `test:e2e:wall` (`playwright.config.ts`:
 the wall in Chromium, the `@engines` tests in WebKit, then the screenshots),
 `test:e2e:phones-windows` (phones, windows, windows8 and topbar) and
-`test:e2e:minecraft-potato-mirror` (minecraft, potato, mirror, starts, the Starts page's moves between hosts, and pages). Each config
+`test:e2e:minecraft-potato-mirror` (minecraft, potato, mirror, starts, the Starts page's moves between hosts, pages, the machine line and moves). Each config
 starts its own mock with the view's knobs. `playwright.topbar.config.ts` checks every view's
 top row on phone and desktop widths; `playwright.mirror.config.ts` replays a phone's captured
 GLES stream on WebGL2 and needs no server.
@@ -242,6 +244,13 @@ backend's address from the coordinator's state (`starts.url`, `starts.v4_url`);
 demo's own listener on loopback, or a proxy to it, and not a fleet host's name. The link is hidden when there is neither a
 coordinator nor that variable (`app/page.tsx`). The mock always runs a simulated feed, at
 `FLEET_MOCK_STARTS_RATE` starts a second (1000, `mock/coordinator.ts`).
+
+**Moves.** The page opens two WebSockets from the browser (docs/fleet/moves.md, "Messages"): the
+director's (`FLEET_MOVES_URL`, state and commands) and the VM's (`FLEET_MOVES_VM_URL`, numbered
+lines that the browser counts and times itself). Neither goes through the coordinator or the
+Worker, and `app/page.tsx` reads both per request. Without both, the row has no link and
+`?mode=moves` is the wall. `FLEET_MOCK_MOVES=1 pnpm dev:mock` runs it against `mock/moves.ts`;
+`POST /mock/moves` drives the mock's states.
 
 ## How it ships
 
