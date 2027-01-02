@@ -26,16 +26,19 @@ clones.
 | `nothing_without_go` | until the client writes `GO`, no spawn in the source or any clone |
 | `source_once` | the source spawns at most once |
 | `at_most_once` | with no snapshot while the source holds an unacted `GO` (`quiet`), at most one spawn in all |
-| `done_ran` | a result means the source spawned |
-| `never_stuck` | a client with no verdict can always end its attempt, when every snapshot changes `vsock_epoch` |
+| `done_ran` | a result means that the source tried to start the command (status 127 is a result) |
+| `cut_is_marked` | when every snapshot changes `vsock_epoch`, a client whose connection one has cut can see it |
 | `snapshot_runs_twice`, `queued_go_runs_twice` | without `quiet`, which is the code, two spawns |
 | `resend_runs_twice` | a client that sends its request again after `GO`: the source runs it twice |
-| `unmarked_cuts`, `unmarked_waits_forever` | a snapshot that does not change the epoch: a client that has sent `GO` waits for ever |
+| `unmarked_cuts`, `unmarked_waits_forever` | a snapshot that does not change the epoch: a client that has sent `GO` waits until a later one does |
+| `runs_after_the_report` | `GO` can arrive, and run, after the client has reported that the command may have run |
 | `onePhase_runs_twice`, `onePhase_cannot_tell` | if the request itself authorizes the run: resending runs it twice, and not resending leaves a lost request and a lost reply the same to the client |
 | `Epoch.read_late_hides_the_snapshot`, `Epoch.read_first_sees_every_death` | with the request sent along with `CONNECT`, the epoch must be read before the write |
 
 The code can break the epoch's rule. `record_vsock_reset_for_snapshot` only logs a state file that it cannot write, on a
-full disk for one, and resumes the VM. An exec that waits for its output then never ends.
+full disk for one, and resumes the VM. An exec that waits for output then waits until a later snapshot, its caller's
+limit or the VM's end. The reader's side is closed: a state file that is there and cannot be read ends the exec before its
+request goes out, and no later write of the state takes the epoch back.
 
 `GO` queued in the socket (`queued_go_runs_twice`) rests on the guest kernel: the transport reset
 is handled by a work item after the guest resumes, and until it is, a read returns what was queued.
@@ -65,10 +68,18 @@ It would need, in `src/commands/exec.rs`:
 3. It reads the `OK` line a byte at a time, as `read_ack_line` does. Today one `read` of up to 32
    bytes takes the answer, and would take `ACK2` with it.
 
-## Not modelled
+## Not modelled, and assumed
 
-The `CONNECT` exchange, output and input after `GO`, detached and terminal sessions, `resume`'s
-own exec, more than one request, and time. That a connection which no snapshot cut ends when
-the guest's side does is assumed. Cloud Hypervisor's
-snapshot was not read for whether it resets the transport; the model lets a guest handle a reset
-or not.
+- **Left out:** the `CONNECT` exchange, output and input after `GO`, detached and terminal sessions, `resume`'s own exec,
+  more than one request, and time.
+- **A clone is made when the snapshot is.** One restored later, or from a snapshot of a clone, has the same memory.
+- **A connection that no snapshot cut ends** when the guest's side does.
+- **A `GO` written to a connection that the guest has dropped is answered with a reset.** So a snapshot between the
+  `CONNECT` answer and the epoch's reading, which today's order cannot see, ends in an error and not in a wait.
+- **crun exits with 255 and a log only when nothing of the command ran.** The direct container exec then starts the
+  command again with podman, as part of the one `spawn`.
+- **An epoch that changes with no reset** is not in the model. It happens when a create is killed after it has resumed the VM
+  and before it has told its guard so. An exec that began in between reports that its command may have run, which is true,
+  though its connection still works.
+- **Cloud Hypervisor's snapshot** was not read for whether it resets the transport. A guest in the model may handle a
+  reset or not.

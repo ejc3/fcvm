@@ -708,6 +708,10 @@ the two it fixed three defects in arm64 snapshot and restore that fcvm hit on th
   its value at the pause, so the guest fell behind by every pause; upstream sets it with
   the wall time that passed. On arm64 the counter ran through the pause on both; fcvm's build carries a patch that sets it back to its value at the pause (#2173).
   Measured in docs/fleet/windows-sandboxes.md, "The fork against upstream".
+- **A command that runs when the snapshot is taken runs on in every clone,** as anything in the VM's memory does. So does
+  one that `fcvm exec` has sent and the guest has not started yet: the VM starts it once, and each clone starts it too.
+  For a command that must run once, take the snapshot before or after it
+  ([`verify/ExecVerify`](verify/ExecVerify/README.md)).
 - **A snapshot of a clone** is written by cloning the extents of the memory file the clone
   maps (FICLONERANGE) and then writing the pages the clone changed. The result holds every
   page: `test_cloud_hypervisor_snapshot_of_a_clone_outlives_its_parent_snapshot` deletes the

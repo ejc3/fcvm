@@ -25,9 +25,10 @@ inductive Conn where
   | goQ
   /-- `GO` is read; the command has not been spawned (podman takes about 90 ms here) -/
   | go
-  /-- the command has been spawned -/
+  /-- the agent has tried to start the command. Status 127 is an answer like any other -/
   | started
-  /-- the connection was reset or closed before the guest read `GO` -/
+  /-- the connection was reset or closed before the guest read `GO`, or the agent refused or died
+  after it -/
   | closed
   deriving DecidableEq, Repr
 
@@ -58,8 +59,10 @@ structure State where
   /-- commands spawned by the source, and by all clones together -/
   srcStarts : Nat := 0
   cloneStarts : Nat := 0
-  /-- a snapshot reset the transport under the client's current connection: nothing arrives on it
-  any more, and it does not end either -/
+  /-- a snapshot reset the transport under the client's current connection: no answer that the guest
+  writes later arrives on it, and it does not end either. What had reached the host before can be
+  read after: that leads to the same states as reading it first, so `ack` and `finish` come first
+  here -/
   dead : Bool := false
   /-- the client can see that (`vsock_epoch` has changed) -/
   marked : Bool := false
@@ -68,7 +71,8 @@ structure Rules where
   /-- The guest may spawn only after a `GO` that the client sends after `ACK2`. Off: the request
   is itself the authorization (no `ACK2`/`GO` round trip). -/
   twoPhase : Bool := true
-  /-- A snapshot is taken only while the source holds no `GO` it has not acted on. The code has
+  /-- A snapshot is taken only while the source holds no `GO` it has not acted on (with `once`, only
+  the attempt in `goOn` can have one). The code has
   nothing that does this. -/
   quiet : Bool := false
   /-- A client that has sent `GO` never sends its request again. -/
@@ -79,7 +83,7 @@ structure Rules where
 
 def asWritten : Rules := {}
 
-/-- A step one guest takes by itself. A reset does not stop an agent that has already read `GO`,
+/-- A step one guest takes by itself. A reset need not stop an agent that has already read `GO`,
 and until the guest has handled the reset, queued bytes can still be read. -/
 inductive Own where
   | read (n : Nat)
@@ -93,16 +97,16 @@ def own (r : Rules) (g : Guest) : Own → Option (Guest × Bool)
   | .read n => if g n = .reqQ then some (g.set n (if r.twoPhase then .acked else .go), false) else none
   | .readGo n => if g n = .goQ then some (g.set n .go, false) else none
   | .spawn n => if g n = .go then some (g.set n .started, true) else none
-  | .reset n => if g n = .go ∨ g n = .started then none else some (g.set n .closed, false)
+  | .reset n => if g n = .started then none else some (g.set n .closed, false)
 
 inductive Event where
   | source (e : Own)
   | clone (i : Nat) (e : Own)
-  /-- the request of the client's current attempt reaches the source -/
-  | deliver
+  /-- the request of attempt `n` reaches the source, whatever the client has gone on to since -/
+  | deliver (n : Nat)
   /-- `ACK2` reaches the client, which writes `GO` -/
   | ack
-  /-- `GO` reaches the source -/
+  /-- `GO` reaches the source, whatever the client has gone on to since -/
   | deliverGo
   /-- the result reaches the client -/
   | finish
@@ -118,14 +122,12 @@ def step (r : Rules) (s : State) : Event → Option State
       { s with src := g, srcStarts := s.srcStarts + ran.toNat }
   | .clone i e => s.clones[i]?.bind fun c => (own r c e).map fun (g, ran) =>
       { s with clones := s.clones.set i g, cloneStarts := s.cloneStarts + ran.toNat }
-  | .deliver => match s.client with
-      | .waiting n => if s.src n = .none then some { s with src := s.src.set n .reqQ } else none
-      | _ => none
+  | .deliver n => if s.src n = .none then some { s with src := s.src.set n .reqQ } else none
   | .ack => match s.client with
       | .waiting n => if s.src n = .acked ∧ s.dead = false then some { s with client := .sent n, goOn := some n } else none
       | _ => none
-  | .deliverGo => match s.client with
-      | .sent n => if s.src n = .acked then some { s with src := s.src.set n .goQ } else none
+  | .deliverGo => match s.goOn with
+      | some n => if s.src n = .acked then some { s with src := s.src.set n .goQ } else none
       | _ => none
   | .finish => match s.client with
       -- without two phases the client is still waiting when the result comes

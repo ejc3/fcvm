@@ -51,7 +51,7 @@ theorem own_step {r : Rules} (h2 : r.twoPhase = true) {g g' : Guest} {e : Own} {
     ∃ n c, g' = g.set n c ∧
       ((ran = false ∧ g n = .reqQ ∧ c = .acked) ∨ (ran = false ∧ g n = .goQ ∧ c = .go) ∨
        (ran = true ∧ g n = .go ∧ c = .started) ∨
-       (ran = false ∧ c = .closed ∧ g n ≠ .go ∧ g n ≠ .started)) := by
+       (ran = false ∧ c = .closed ∧ g n ≠ .started)) := by
   cases e with
   | read n =>
     simp only [own, h2, ite_true] at h
@@ -70,7 +70,7 @@ theorem own_step {r : Rules} (h2 : r.twoPhase = true) {g g' : Guest} {e : Own} {
     split at h <;> simp at h
     rename_i hn
     exact ⟨n, .closed, h.1.symm,
-      .inr (.inr (.inr ⟨h.2, rfl, fun e => hn (.inl e), fun e => hn (.inr e)⟩))⟩
+      .inr (.inr (.inr ⟨h.2, rfl, hn⟩))⟩
 
 /-- A guest's own step keeps `Only`: it takes no `GO` it did not hold. -/
 theorem only_own {r : Rules} (h2 : r.twoPhase = true) {g g' : Guest} {e : Own} {ran : Bool}
@@ -99,7 +99,7 @@ theorem inv_step {r : Rules} (h2 : r.twoPhase = true) (h1 : r.once = true) {s t 
     have once : s.srcStarts + ran.toNat = spawned { s with src := s.src.set n c } := by
       have old := v.once
       unfold spawned at old ⊢
-      rcases hc with ⟨rfl, hn, rfl⟩ | ⟨rfl, hn, rfl⟩ | ⟨rfl, hn, rfl⟩ | ⟨rfl, rfl, hn, hn'⟩
+      rcases hc with ⟨rfl, hn, rfl⟩ | ⟨rfl, hn, rfl⟩ | ⟨rfl, hn, rfl⟩ | ⟨rfl, rfl, hn⟩
       case inr.inr.inl =>
         have hg := v.src n (.inr (.inl hn))
         simp [hg, hn, Guest.set] at old ⊢
@@ -147,20 +147,25 @@ theorem inv_step {r : Rules} (h2 : r.twoPhase = true) (h1 : r.once = true) {s t 
           · by_cases hmn : m = n
             · simp [Guest.set, hmn]
             · simpa [Guest.set, hmn] using hcl c hc m }
-  | deliver =>
+  | deliver n =>
     simp only [step] at h
-    split at h <;> try contradiction
-    rename_i n hcl
     split at h <;> simp at h
     rename_i hn
     subst h
-    have hg := (v.before.1 n hcl)
     exact { v with
       src := fun m hm => by
         by_cases hmn : m = n
         · simp [Guest.set, Holds, hmn] at hm
         · exact v.src m (by simpa [Guest.set, hmn] using hm)
-      once := by simpa [spawned, hg] using v.once }
+      once := by
+        have old := v.once
+        unfold spawned at old ⊢
+        cases hg : s.goOn with
+        | none => simpa [hg] using old
+        | some m =>
+          by_cases hmn : m = n
+          · subst hmn; simp_all [Guest.set]
+          · simp_all [Guest.set] }
   | ack =>
     simp only [step] at h
     split at h <;> try contradiction
@@ -186,11 +191,10 @@ theorem inv_step {r : Rules} (h2 : r.twoPhase = true) (h1 : r.once = true) {s t 
   | deliverGo =>
     simp only [step] at h
     split at h <;> try contradiction
-    rename_i n hcl
+    rename_i n hg
     split at h <;> simp at h
     rename_i hn
     subst h
-    have hg := v.during n hcl
     exact { v with
       src := fun m hm => by
         by_cases hmn : m = n
@@ -292,8 +296,8 @@ theorem done_ran (h2 : r.twoPhase = true) (h1 : r.once = true) (h : Reachable r 
     s.srcStarts = 1 :=
   (reachable_inv h2 h1 h).finished hd
 
-/-- A connection that a snapshot cut is marked. -/
-theorem reachable_marked {r : Rules} (hm : r.marks = true) {s : State} (h : Reachable r s) :
+/-- A client whose connection a snapshot has cut can see it. -/
+theorem cut_is_marked {r : Rules} (hm : r.marks = true) {s : State} (h : Reachable r s) :
     s.dead = true → s.marked = true := by
   induction h with
   | init => simp
@@ -302,13 +306,5 @@ theorem reachable_marked {r : Rules} (hm : r.marks = true) {s : State} (h : Reac
     cases e <;> simp only [step] at hs <;> (repeat' split at hs) <;>
       simp_all [Option.map_eq_some_iff, Option.bind_eq_some_iff]
     all_goals grind
-
-/-- A client with no verdict can always end its attempt. -/
-theorem never_stuck (hm : r.marks = true) (h : Reachable r s)
-    (hc : (∃ n, s.client = .waiting n) ∨ ∃ n, s.client = .sent n) :
-    (step r s .lose).isSome = true := by
-  have := reachable_marked hm h
-  rcases hc with ⟨n, hc⟩ | ⟨n, hc⟩ <;> simp [step, hc]
-  cases hd : s.dead <;> cases ho : r.once <;> simp_all
 
 end Exec

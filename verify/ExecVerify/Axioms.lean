@@ -44,7 +44,7 @@ elab "#check_exec_axioms" : command => do
       if !extra.isEmpty then bad := bad.push s!"{name} depends on {extra}"
     | _ => pure ()
   let must : List Name := [`Exec.reachable_inv, `Exec.nothing_without_go, `Exec.source_once,
-    `Exec.at_most_once, `Exec.done_ran, `Exec.never_stuck, `Exec.resend_runs_twice,
+    `Exec.at_most_once, `Exec.done_ran, `Exec.cut_is_marked, `Exec.runs_after_the_report, `Exec.resend_runs_twice,
     `Exec.unmarked_waits_forever, `Exec.unmarked_cuts, `Exec.snapshot_runs_twice,
     `Exec.queued_go_runs_twice, `Exec.quiet_refuses_that_snapshot, `Exec.onePhase_runs_twice,
     `Exec.onePhase_cannot_tell, `Exec.Epoch.read_late_hides_the_snapshot,

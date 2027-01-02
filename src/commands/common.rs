@@ -13576,6 +13576,14 @@ mod tests {
                 .restore_acknowledged
         );
 
+        // Another save of that copy, which has the epoch of before the snapshot.
+        manager.save_state(&before).await.unwrap();
+        assert_eq!(
+            manager.load_state(vm_id).await.unwrap().vsock_epoch,
+            1,
+            "a save of a stale copy took a snapshot's mark back"
+        );
+
         // A closure that clears it.
         manager
             .update_state(vm_id, |state| state.restore_acknowledged = false)
