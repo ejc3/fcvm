@@ -219,7 +219,7 @@ export class MockMoves {
   wake(): string {
     const state = this.directorDown ? "starting" : "running";
     this.directorDown = false;
-    return JSON.stringify({ state });
+    return JSON.stringify({ v: 1, state });
   }
 
   admin(b: Record<string, unknown>): void {

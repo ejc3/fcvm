@@ -1,0 +1,14 @@
+#!/bin/bash
+# assets FROM TO USER: gives USER the files of FROM under TO. Each file is whole at its name at all
+# times: a VM may run from the one that is there, and another may start meanwhile.
+set -euo pipefail
+from=$1 to=$2 user=$3
+cd "$from"
+find . -mindepth 1 -type d -printf '%P\0' | while IFS= read -r -d '' dir; do
+  install -d -o "$user" "$to/$dir"
+done
+find . ! -type d -printf '%P\0' | while IFS= read -r -d '' file; do
+  cp -d --reflink=auto "$file" "$to/$file.new"
+  chown -h "$user:" "$to/$file.new"
+  mv -fT "$to/$file.new" "$to/$file"
+done

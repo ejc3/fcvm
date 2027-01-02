@@ -3,7 +3,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
-import { parseDirector, type DirectorState } from "../../core/moves.ts";
+import { MovesModel, parseDirector, type DirectorState } from "../../core/moves.ts";
 import { MockMoves } from "../moves.ts";
 
 class Peer extends EventEmitter {
@@ -119,10 +119,12 @@ describe("the mock moves demo", () => {
 
   it("has the director answer again once the machines are started", () => {
     mock.admin({ director_down: true });
-    expect(JSON.parse(mock.wake())).toEqual({ state: "starting" });
+    const model = new MovesModel();
+    expect(model.woken(mock.wake())).toBe(true);
+    expect(model.view(0).next).toContain("They are starting");
     const other = new Peer();
     mock.connectDirector(other as unknown as WebSocket);
     expect(other.state().vm.state).toBe("running");
-    expect(JSON.parse(mock.wake())).toEqual({ state: "running" });
+    expect(JSON.parse(mock.wake())).toEqual({ v: 1, state: "running" });
   });
 });

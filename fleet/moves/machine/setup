@@ -99,8 +99,7 @@ case $ROLE in
     udevadm trigger --settle --name-match=userfaultfd
     install -d -o $user -g $user "/home/$user/.config/fcvm"
     install -m 644 -o $user -g $user rootfs-config.toml "/home/$user/.config/fcvm/"
-    # Not into the files that are there: a VM may be running from them.
-    cp -r --remove-destination --reflink=auto --no-preserve=ownership assets/. $data/
+    machine/assets assets $data $user
     chown -R $user:$user $data
     run=(runuser -u "$user" -- env "HOME=/home/$user" "FCVM_DATA_DIR=$data" /opt/moves/bin/fcvm)
     FCVM_DATA_DIR=$data bin/fcvm setup --runtime-dir
