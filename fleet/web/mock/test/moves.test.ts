@@ -101,9 +101,9 @@ describe("the mock moves demo", () => {
   it("does nothing with a VM that starts, and goes on when it runs", () => {
     mock.admin({ auto_ms: 1000 });
     mock.admin({ lose_vm: true, start_ms: 60_000 });
-    expect(page.state()).toMatchObject({ next: null, refused: { move: "The VM is starting" } });
+    expect(page.state()).toMatchObject({ next: null, refused: { move: "A new VM is starting" } });
     page.say(JSON.stringify({ do: "move" }));
-    expect(page.got.at(-1)).toBe(JSON.stringify({ v: 1, no: "The VM is starting" }));
+    expect(page.got.at(-1)).toBe(JSON.stringify({ v: 1, no: "A new VM is starting" }));
     vi.advanceTimersByTime(59_000);
     expect(page.state().vm.state).toBe("starting");
     vi.advanceTimersByTime(1000);

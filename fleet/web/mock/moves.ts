@@ -125,7 +125,7 @@ export class MockMoves {
 
   /** Why this cannot be done now, as the director says it. */
   private no(kind: StepKind): string | undefined {
-    if (this.vm.state === "starting") return "The VM is starting";
+    if (this.vm.state === "starting") return this.refused[kind] ?? "A new VM is starting";
     if (this.refused[kind] !== undefined || kind === "move") return this.refused[kind];
     const i = this.proxies.findIndex((p) => p.state === "carries");
     if (i < 0) return "No proxy has the way to the VM";

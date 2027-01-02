@@ -71,7 +71,7 @@ test("while a VM is starting none is drawn, and the reason is said", async ({ pa
   await expect(page.getByTestId("moves-notes")).toHaveText("Machine B cannot be reached.");
   await expect(page.getByTestId("moves-vm")).toHaveCount(0);
   await moves({ refuse: {} });
-  await expect(page.getByTestId("moves-notes")).toHaveText("The VM was lost. A new one is starting.");
+  await expect(page.getByTestId("moves-notes")).toHaveText("A new VM is starting.");
   await expect(page.getByTestId("moves-vm")).toHaveCount(0);
 });
 
