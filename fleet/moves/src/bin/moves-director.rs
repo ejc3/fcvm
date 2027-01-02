@@ -136,7 +136,7 @@ impl World {
         if kind == Kind::Move {
             let other = 1 - self.at;
             return (!self.answers[other] || !self.able[other])
-                .then(|| format!("Machine {} is not ready", ["A", "B"][other]));
+                .then(|| format!("Host {} is not ready", ["A", "B"][other]));
         }
         let Some(carries) = self.carries else {
             return Some("No proxy has the way to the VM".into());

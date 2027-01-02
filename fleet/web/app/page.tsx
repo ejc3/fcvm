@@ -1,7 +1,9 @@
+import { resolve4 } from "node:dns/promises";
 import type { Metadata } from "next";
 import { cookies, headers } from "next/headers";
 import { NO_FLEET, pagesText } from "../core/index.ts";
 import { movesUrls } from "../core/moves.ts";
+import { vmAddress } from "./vm-address.ts";
 import { sceneNamed } from "../core/starts-scenes.ts";
 import { explainedFrom, explainerModeOf, explainerOpensItself } from "../core/explainer.ts";
 import { pageDirectLiveUrl, pageDirectStartsUrl, pageLiveUrl, pageStartsUrl, startsProxy } from "../core/live-proxy.ts";
@@ -63,7 +65,7 @@ async function modeView(mode: string | string[] | undefined, scene: string | str
   // The moving VM talks to its own director and VM, not to the coordinator (FLEET_MOVES_URL,
   // FLEET_MOVES_VM_URL, read per request like the rest). Without both, `?mode=moves` is the wall.
   const moves = movesUrls(process.env);
-  if (mode === "moves" && moves !== null) return <Moves urls={moves} showStarts={showStarts} />;
+  if (mode === "moves" && moves !== null) return <Moves urls={moves} address={await vmAddress(moves, resolve4)} showStarts={showStarts} />;
   if (mode === "starts") {
     if (startsUrl === "" && coordUrl === "") return null;
     return (

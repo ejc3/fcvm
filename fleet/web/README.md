@@ -17,7 +17,7 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |
 | Pages | `/?mode=pages` | "One VM per page": the same pages rendered by fcvm and by Kitesurf, side by side |
-| Moves | `/?mode=moves` | one VM hopping between two machines while a connection into it and one out of it stay open; only where `FLEET_MOVES_URL` and `FLEET_MOVES_VM_URL` are set |
+| Moves | `/?mode=moves` | one VM migrating between two hosts while a connection into it and one out of it stay open, with the steps of a migration; only where `FLEET_MOVES_URL` and `FLEET_MOVES_VM_URL` are set |
 
 The EC2 comparison is switched off. It takes both `EC2_COMPARISON` in `core/flags.ts` (the text
 written into the page, `/boot-race`, and the asleep view) and a coordinator with EC2 tiles
@@ -62,7 +62,7 @@ app/       Next.js (App Router). page.tsx picks the view; the views draw view mo
            _wall/Minecraft.tsx      Minecraft view; minecraft-stage.ts draws the 3D world
            _wall/Pages.tsx          pages view; pages-client.ts is its frame socket
            _wall/Starts.tsx         Starts view; starts-client.ts is its stream (one state for the page's life, moving between the hosts the state lists), starts-gl.ts the board
-           _wall/Moves.tsx          moves view; moves-client.ts holds its two sockets
+           _wall/Moves.tsx          moves view; moves-client.ts holds its two sockets, vm-address.ts looks up the VM's address
            _wall/ModeSwitch.tsx     the top row's links to every view
            _wall/frames.worker.ts   frame sockets, WebCodecs decoders, one OffscreenCanvas
            _wall/wall-client.ts     the coordinator socket and the store

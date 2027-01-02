@@ -1,6 +1,6 @@
 # Moves: the demo of a VM that changes machines
 
-A page of fcvm.dev where one VM hops between two machines while two TCP connections stay open: the
+A page of fcvm.dev where one VM migrates between two hosts while two TCP connections stay open: the
 visitor's own, into the VM, and one that the VM holds to a server on the internet. The visitor can
 move the VM, upgrade a proxy or kill one. When nobody does, the demo does it by itself: three moves,
 then an upgrade, one step every few seconds. The page says what comes next.
@@ -50,7 +50,8 @@ new bundle replaces the machines.
   first connection. It has no name server. It knows the echo server by 192.0.2.7, which is in the base and
   which the router leads to the real one, so one bundle serves staging and production.
 
-The page shows the VM's public IPv4 address, which it looks up by that name over HTTPS.
+The page shows the VM's public IPv4 address, which the site's server looks up by that name, and how long the
+director's last migration took.
 
 Nothing that the page shows about a connection comes from the director: a number on the page was
 measured at an end of the connection. Each connection has an id, made by the VM. When one is opened
@@ -140,10 +141,15 @@ router. When the VM is full the page says so and shows the rest of the demo.
 
 ## The page
 
-Its title is "This VM keeps moving and its connections stay open."
+Its title is "This VM migrates between two hosts and its connections stay open."
 
 `fleet/web`: the mode `moves`, two WebSockets, and a drawing. It uses no part of the coordinator. If
 the director cannot be reached the page says so and keeps trying.
+
+The drawing shows a migration in four steps, which a list beside it explains: the VM runs, it is stopped and
+saved, the changes go over, the other host starts it. The director says when a migration begins and ends. The
+page reckons the steps between from how long the last one took. A visitor can also play the steps slowly or
+look at one, while the VM goes on by itself.
 
 ## Messages
 

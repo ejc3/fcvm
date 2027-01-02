@@ -260,6 +260,9 @@ export class MovesModel {
   private carrier = 0;
   /** When the state in hand arrived, by the browser's clock. */
   private stateAt = 0;
+  private took: number | null = null;
+  /** When the page heard that the VM had moved. */
+  private movedAt = -Infinity;
   private windows: StepWindow[] = [];
   private gaps: Gap[] = [];
   /** The state in hand is from before the director's socket closed. */
@@ -369,6 +372,7 @@ export class MovesModel {
     const before = this.state;
     // After a gap in the director's messages, what ended meanwhile was not watched.
     const followed = before !== null && !this.stale;
+    if (s.last?.kind === "move" && s.last.ok) this.took = s.last.took_ms;
     let open = this.windows.find((w) => w.to === null);
     if (open !== undefined && s.step !== null && s.step.since !== open.since) {
       // The end of that one was never heard, so it is not measured.
@@ -387,6 +391,7 @@ export class MovesModel {
       this.addWindow(s.last.kind, 0, at - s.last.took_ms, at, s.last);
     }
     if (changed) {
+      if (s.last?.kind === "move" && s.last.ok) this.movedAt = at;
       this.refusal = null;
       this.vmLost = false;
     }
@@ -463,7 +468,7 @@ export class MovesModel {
     }));
 
     let next: string;
-    if (this.waking) next = "Nobody was here for two days, so the machines were stopped. They are starting, which takes a minute or two.";
+    if (this.waking) next = "Nobody was here for two days, so the hosts were stopped. They are starting, which takes a minute or two.";
     else if (this.director === "down") next = "The director cannot be reached. Trying again.";
     else if (s === null || this.stale) next = "Connecting to the director.";
     else if (this.refusal !== null) next = sentence(this.refusal);
@@ -472,7 +477,7 @@ export class MovesModel {
       // The director's clock, read against this browser's at the message that carried it.
       const left = Math.max(1, Math.ceil((s.next.at - s.now - (at - this.stateAt)) / 1000));
       next = `Next: ${NEXT[s.next.kind]} in ${left} s`;
-    } else next = "Nothing moves by itself now.";
+    } else next = "Nothing migrates by itself now.";
 
     const notes: string[] = [];
     if (s?.vm.state === "starting" && s.refused.move !== undefined) notes.push(sentence(s.refused.move));
@@ -520,8 +525,22 @@ export class MovesModel {
       outNote,
       bars: this.bars(),
       lastText: this.lastText(),
+      took: this.took === null ? null : seconds(this.took),
+      play: this.play(at),
       aria: describe(s, this.carrier),
     };
+  }
+
+  /** Which step of a migration is on. The director says when one begins and ends; between, its parts are reckoned. */
+  private play(at: number): Play | null {
+    const s = this.state;
+    if (s === null || s.vm.state === "starting") return null;
+    const move = s.step?.kind === "move" ? s.step : at - this.movedAt < LINGER_MS ? s.last : null;
+    if (move === null) return { step: s.vm.state === "moving" ? 2 : 0, from: s.vm.at, to: otherHost(s.vm.at) };
+    const to = move.to === "a" ? "a" : "b";
+    const began = s.step === null ? undefined : this.windows.find((w) => w.to === null)?.from;
+    const part = s.step === null ? 1 : (at - (began ?? at)) / (this.took ?? USUAL_MS);
+    return { step: part < SAVED ? 1 : part < SENT ? 2 : 3, from: otherHost(to), to };
   }
 
   private lastText(): string {
@@ -532,12 +551,12 @@ export class MovesModel {
     const measured = seen?.whole ? seen.longest : null;
     const lost = seen?.lost ?? 0;
     const kept = lost === 0 ? "Nothing was lost." : `${lost.toLocaleString("en-US")} lines were lost.`;
-    const waiting = "Waiting for the first move.";
+    const waiting = "Waiting for the first migration.";
     if (last === null || !last.ok) return waiting;
     const silence = measured === null ? "" : ` Silent for ${seconds(measured)}. ${kept}`;
     if (last.kind === "upgrade") return `Proxy ${last.proxy}: ${last.from} to ${last.to}.${silence}`;
     if (last.kind === "kill") return `Proxy ${last.proxy}: killed and started again.${silence}`;
-    return measured === null ? waiting : `The last move: ${seconds(measured)} of silence. ${kept}`;
+    return measured === null ? waiting : `The last migration: ${seconds(measured)} of silence. ${kept}`;
   }
 }
 
@@ -548,6 +567,23 @@ export interface ProxyView {
   on: boolean;
   off: boolean;
 }
+
+/** A migration's step as the page tells it: it runs, it is stopped and saved, the changes go over, it starts there. */
+export interface Play {
+  step: 0 | 1 | 2 | 3;
+  from: MovesHost;
+  to: MovesHost;
+}
+
+export const otherHost = (h: MovesHost): MovesHost => (h === "a" ? "b" : "a");
+
+/** The parts of a migration's time after which the VM is saved and the changes are sent, as fleet/moves/lab.py had them. */
+const SAVED = 0.4;
+const SENT = 0.6;
+/** Until one has been timed. */
+const USUAL_MS = 950;
+/** The last step stays lit, to be read. */
+const LINGER_MS = 2500;
 
 export interface MovesView {
   proxies: ProxyView[];
@@ -567,16 +603,19 @@ export interface MovesView {
   outNote: string;
   bars: Bar[];
   lastText: string;
+  /** How long the last migration took from beginning to end, once one is known. */
+  took: string | null;
+  play: Play | null;
   aria: string;
 }
 
-const NEXT: Record<StepKind, string> = { move: "the VM moves", upgrade: "a proxy gets a new version", kill: "a proxy is killed" };
-const NOUN: Record<StepKind, string> = { move: "move", upgrade: "upgrade", kill: "kill" };
+const NEXT: Record<StepKind, string> = { move: "the VM migrates", upgrade: "a proxy gets a new version", kill: "a proxy is killed" };
+const NOUN: Record<StepKind, string> = { move: "migration", upgrade: "upgrade", kill: "kill" };
 
-const machine = (h: string | null) => (h ?? "").toUpperCase();
+const hostName = (h: string | null) => (h ?? "").toUpperCase();
 
 function stepSentence(s: Step): string {
-  if (s.kind === "move") return `The VM is moving from machine ${machine(s.from)} to ${machine(s.to)}.`;
+  if (s.kind === "move") return `The VM is migrating from host ${hostName(s.from)} to ${hostName(s.to)}.`;
   if (s.kind === "kill") return `Proxy ${s.proxy} was killed and is starting again.`;
   return `Proxy ${s.proxy} is getting a new version.`;
 }
@@ -592,24 +631,8 @@ export function clock(ms: number): string {
 }
 
 function describe(s: DirectorState | null, carrier: number): string {
-  const what = "Your browser and a server on the internet, each connected through a proxy to the VM, which is on one of two machines.";
+  const what = "Your browser and a server on the internet, each connected through a proxy to the VM, which is on one of two hosts.";
   if (s === null) return what;
-  const where = s.vm.state === "starting" ? "starting" : s.vm.state === "moving" ? `moving to machine ${machine(s.vm.at)}` : `on machine ${machine(s.vm.at)}`;
+  const where = s.vm.state === "starting" ? "starting" : s.vm.state === "moving" ? `migrating to host ${hostName(s.vm.at)}` : `on host ${hostName(s.vm.at)}`;
   return `${what} Proxy ${carrier + 1} carries the traffic. The VM is ${where}.`;
-}
-
-// ---- the VM's public address ---------------------------------------------------------------
-
-const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-
-/** The name of the VM's address, which the page shows until it knows the address. movesUrls checked that there is one. */
-export const vmName = (urls: MovesUrls): string => /^wss?:\/\/([^\s/?#:]+)/i.exec(urls.vm)?.[1] ?? "";
-
-export const isAddress = (s: string): boolean => IPV4.test(s);
-
-/** The first IPv4 address in the answer of a DNS resolver over HTTPS (application/dns-json), or null. */
-export function addressIn(answer: unknown): string | null {
-  const records = obj(answer)?.["Answer"];
-  const found = (Array.isArray(records) ? records : []).map(obj).find((r) => r?.["type"] === 1)?.["data"];
-  return typeof found === "string" && isAddress(found) ? found : null;
 }
