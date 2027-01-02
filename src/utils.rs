@@ -471,6 +471,24 @@ fn create_lock_file_staged(
     }
 }
 
+/// Swap what two paths name, in one step: each exists before and after, whenever this is killed.
+/// EXDEV when they are in two btrfs subvolumes, unless each is a subvolume.
+pub(crate) fn rename_exchange(
+    one: &std::path::Path,
+    other: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let cwd = nix::fcntl::AT_FDCWD;
+    nix::fcntl::renameat2(
+        cwd,
+        one,
+        cwd,
+        other,
+        nix::fcntl::RenameFlags::RENAME_EXCHANGE,
+    )
+    .with_context(|| format!("exchanging {} and {}", one.display(), other.display()))
+}
+
 fn rename_noreplace(
     dir: &impl std::os::fd::AsFd,
     from: &std::path::Path,
