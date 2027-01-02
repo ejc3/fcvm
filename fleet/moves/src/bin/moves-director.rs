@@ -139,7 +139,20 @@ impl World {
         let Some(carries) = self.carries else {
             return Some("No proxy has the way to the VM".into());
         };
-        if let Some(n) = (0..2).find(|n| *n != carries && !self.proxies[*n].tunnel) {
+        let ready = |n: usize| {
+            let Proxy {
+                build,
+                other,
+                tunnel,
+            } = &self.proxies[n];
+            let known = build.is_some() && (kind == Kind::Kill || other.is_some());
+            if n == carries {
+                known
+            } else {
+                *tunnel
+            }
+        };
+        if let Some(n) = (0..2).find(|n| !ready(*n)) {
             return Some(format!("Proxy {} is not ready", n + 1));
         }
         (kind == Kind::Upgrade && self.no_upgrades)
@@ -222,6 +235,20 @@ struct Director {
 }
 
 impl Director {
+    fn new(config: Config, told: watch::Sender<String>, viewers: Arc<AtomicUsize>) -> Self {
+        Self {
+            config,
+            world: World::default(),
+            plan: Plan::default(),
+            told,
+            viewers,
+            looks: 0,
+            spent: Vec::new(),
+            certified: None,
+            lost: None,
+        }
+    }
+
     async fn run(mut self, mut asked: mpsc::Receiver<Asked>) {
         // A VM that starts before it has an address here must not be let through as it is. One that was
         // here before this director keeps its way.
@@ -348,13 +375,11 @@ impl Director {
         found
     }
 
-    async fn proxies(&mut self) {
+    async fn proxy(&self, n: usize) -> Proxy {
         let address = self.world.address.map(|address| address.to_string());
         let mut words = vec!["status"];
         words.extend(address.as_deref());
-        let [a, b] = &self.config.proxies;
-        let (a, b) = tokio::join!(ask(a, &words, None), ask(b, &words, None));
-        self.world.proxies = [a, b].map(|answer| match answer {
+        match ask(&self.config.proxies[n], &words, None).await {
             Ok(answer) => Proxy {
                 build: answer["build"].as_str().map(str::to_string),
                 other: answer["other"].as_str().map(str::to_string),
@@ -364,7 +389,12 @@ impl Director {
                 eprintln!("a proxy's machine does not answer: {error:#}");
                 Proxy::default()
             }
-        });
+        }
+    }
+
+    async fn proxies(&mut self) {
+        let (a, b) = tokio::join!(self.proxy(0), self.proxy(1));
+        self.world.proxies = [a, b];
         if self.world.proxies.iter().all(|proxy| proxy.tunnel) {
             self.world.no_upgrades = false;
         }
@@ -647,8 +677,10 @@ table ip moves {{
     /// Wait until the VM's host has a tunnel to proxy `n`, and tell what happens meanwhile.
     async fn back(&mut self, n: usize) -> bool {
         let began = Instant::now();
-        while began.elapsed() < BACK {
-            self.proxies().await;
+        // Only this one is asked: the other may not answer, and is not waited for.
+        while let Ok(proxy) = timeout(BACK.saturating_sub(began.elapsed()), self.proxy(n)).await {
+            self.world.proxies[n] = proxy;
+            self.route().await;
             self.tell();
             if self.world.proxies[n].tunnel {
                 return true;
@@ -761,17 +793,7 @@ async fn main() -> Result<()> {
     let (told, heard) = watch::channel(String::from("{}"));
     let (asks, asked) = mpsc::channel(64);
     let viewers = Arc::new(AtomicUsize::new(0));
-    let director = Director {
-        config,
-        world: World::default(),
-        plan: Plan::default(),
-        told,
-        viewers: viewers.clone(),
-        looks: 0,
-        spent: Vec::new(),
-        certified: None,
-        lost: None,
-    };
+    let director = Director::new(config, told, viewers.clone());
     let director = tokio::spawn(director.run(asked));
     let pages: &'static Pages = Box::leak(Box::default());
     tokio::spawn(async move {
@@ -831,5 +853,67 @@ mod tests {
         assert_eq!(world.found(two, lost), Some(one));
         assert!(world.since > 7);
         assert_eq!(world.found(one, None), Some(two));
+    }
+
+    fn answering(build: &str) -> Proxy {
+        Proxy {
+            build: Some(build.into()),
+            other: Some("other".into()),
+            tunnel: true,
+        }
+    }
+
+    #[test]
+    fn a_proxy_whose_builds_are_not_known_is_not_changed() {
+        let refused = |proxies: [Proxy; 2], kind| {
+            let world = World {
+                address: Some(Ipv4Addr::new(100, 64, 0, 1)),
+                carries: Some(0),
+                proxies,
+                ..World::default()
+            };
+            world.refuses(kind)
+        };
+        let both = || [answering("one"), answering("two")];
+        assert_eq!(refused(both(), Kind::Upgrade), None);
+        assert_eq!(refused(both(), Kind::Kill), None);
+        let [_, two] = both();
+        let gone = [Proxy::default(), two];
+        let why = Some("Proxy 1 is not ready".to_string());
+        assert_eq!(refused(gone.clone(), Kind::Upgrade), why);
+        assert_eq!(refused(gone, Kind::Kill), why);
+        let mut one_build = both();
+        one_build[0].other = None;
+        assert_eq!(refused(one_build.clone(), Kind::Upgrade), why);
+        assert_eq!(refused(one_build, Kind::Kill), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_that_does_not_answer_is_waited_for_no_longer_than_it_may_take() {
+        let machine = |says: &str| ["sh", "-c", says].map(str::to_string).to_vec();
+        let silent = || machine("exec sleep 1000");
+        let here = machine(r#"echo '{"build": "one", "other": "two", "tunnel": true}'"#);
+        for (proxies, back) in [([silent(), silent()], false), ([here, silent()], true)] {
+            let any = SocketAddr::from(([127, 0, 0, 1], 0));
+            let config = Config {
+                listen: any,
+                tls: None,
+                vm_tls: None,
+                hosts: [silent(), silent()],
+                proxies,
+                devices: ["one".into(), "two".into()],
+                public: any,
+                echo: any,
+            };
+            let mut director =
+                Director::new(config, watch::channel(String::new()).0, Arc::default());
+            if back {
+                // A program that answers needs time that passes.
+                tokio::time::resume();
+            }
+            let began = Instant::now();
+            assert_eq!(director.back(0).await, back);
+            assert!(began.elapsed() <= BACK + Duration::from_millis(200));
+        }
     }
 }

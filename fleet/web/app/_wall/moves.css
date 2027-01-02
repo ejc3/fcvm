@@ -20,6 +20,9 @@
 .moves-stage text { fill: var(--text); font: 500 17px var(--sans); }
 .moves-stage .small { fill: var(--muted); font-weight: 400; font-size: 15px; }
 .moves-stage .build { font-family: var(--mono); font-size: 14px; }
+/* Drawn 400 wide, and shown down to 312: a phone of 360. */
+.moves-stage.narrow { max-width: 560px; }
+.moves-stage.narrow text, .moves-stage.narrow .small, .moves-stage.narrow .build { font-size: 18px; }
 .moves-stage .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
 .moves-stage .wire { fill: none; stroke: #3a424e; stroke-width: 2; }
 .moves-stage .flow { fill: none; stroke: var(--fcvm); stroke-width: 4; stroke-dasharray: 3 13; stroke-linecap: round; animation: moves-flow 0.5s linear infinite; }
