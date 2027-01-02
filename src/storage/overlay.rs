@@ -16,6 +16,11 @@
 //! each, and the SHA-256 of its unpacked bytes. Then the chunks follow, each a zstd frame. The
 //! prefix of a frame is what the base has at the places of the same bytes, so a chunk unpacks on
 //! its own, and only against its base.
+//!
+//! The memory can be in two overlays on the one base instead. `memory-ahead` was written while the VM
+//! ran (`snapshot overlay-ahead`), and `memory-since` has each page that is not as the first says, also
+//! one that is the base's again. They have names of their own, so that a reader that knows of one
+//! overlay finds none, and not half of the memory.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -41,6 +46,9 @@ use crate::commands::common::{punch_hole, MERGE_MIN_PUNCH};
 
 /// The name of the memory in an overlay.
 pub const MEMORY_NAME: &str = "memory";
+/// The names of the memory's two overlays, where the first was written while the VM ran.
+pub const AHEAD_NAME: &str = "memory-ahead";
+pub const SINCE_NAME: &str = "memory-since";
 /// The endings of an overlay's files.
 pub const PARTS: [&str; 3] = ["runs", "zero", "pack"];
 
@@ -139,6 +147,14 @@ impl Places {
             before,
             len,
         }
+    }
+
+    /// How many bytes lie before the one at `at` of the file, if a run has it.
+    fn before(&self, at: u64) -> Option<u64> {
+        let run = self.runs.partition_point(|(start, _)| *start <= at);
+        let run = run.checked_sub(1)?;
+        let into = at - self.runs[run].0;
+        (into < self.runs[run].1).then(|| self.before[run] + into)
     }
 
     fn chunks(&self) -> usize {
@@ -352,6 +368,179 @@ impl Overlay {
     }
 }
 
+/// An overlay of a VM's memory that was written while the VM ran, with what it has in each page: a
+/// later save leaves out the pages that are still so.
+///
+/// Nothing else is asked of it. It may have a page as it was for no moment, half of it from before a
+/// write and half from after, and it may be of another VM of the same base: a page that is not as it
+/// says is saved again.
+#[derive(Debug)]
+pub struct Ahead {
+    overlay: Overlay,
+    /// The SHA-256 of each page of its runs, in order.
+    pages: Vec<[u8; 32]>,
+}
+
+impl Ahead {
+    /// The one in `dir`, all of which is unpacked against `base` to see that it is whole. `id` is of
+    /// the base's snapshot.
+    pub fn open(dir: &Path, base: &File, id: &BaseId) -> Result<Self> {
+        let overlay = Overlay::open(dir, AHEAD_NAME)?;
+        ensure!(
+            overlay.base == *id,
+            "{} was made on another snapshot",
+            part(dir, AHEAD_NAME, "pack").display()
+        );
+        let len = base.metadata().context("reading the base's size")?.len();
+        ensure!(
+            overlay.image_len() == len && len.is_multiple_of(PAGE),
+            "{} is of a memory of {} bytes, and the snapshot has {len}",
+            part(dir, AHEAD_NAME, "runs").display(),
+            overlay.image_len()
+        );
+        let pages = Mutex::new(vec![[0; 32]; (overlay.places.len / PAGE) as usize]);
+        overlay.unpack(base, |at, bytes| {
+            let digests = bytes.chunks(PAGE as usize).map(Sha256::digest);
+            let digests: Vec<[u8; 32]> = digests.map(Into::into).collect();
+            let before = overlay.places.before(at).context("a place in no run")?;
+            let first = (before / PAGE) as usize;
+            let mut pages = pages.lock().expect("no thread panicked with the list");
+            pages[first..first + digests.len()].copy_from_slice(&digests);
+            Ok(())
+        })?;
+        let pages = pages
+            .into_inner()
+            .expect("no thread panicked with the list");
+        Ok(Self { overlay, pages })
+    }
+
+    pub fn changed(&self) -> Changed {
+        self.overlay.changed()
+    }
+
+    /// Whether it has the page at `at` as `is`, or nothing when it does not have that page.
+    fn has(&self, at: u64, is: &[u8]) -> Option<bool> {
+        if let Some(before) = self.overlay.places.before(at) {
+            let digest = Sha256::digest(is);
+            return Some(self.pages[(before / PAGE) as usize] == digest.as_slice());
+        }
+        let zeros = self.overlay.zeros.covers(at, PAGE);
+        zeros.then(|| is.iter().all(|byte| *byte == 0))
+    }
+
+    /// The pages that it has or that are in `ranges`, in order.
+    fn and(&self, ranges: &[(u64, u64)]) -> Runs {
+        let (runs, zeros) = (self.overlay.runs.runs(), self.overlay.zeros.runs());
+        union([ranges, runs, zeros])
+    }
+}
+
+/// All that is in one of `lists`, each in order, as runs in order that do not touch.
+fn union<const N: usize>(lists: [&[(u64, u64)]; N]) -> Runs {
+    let mut all = lists.concat();
+    all.sort_unstable();
+    let mut runs = Runs::with_capacity(all.len());
+    for (at, len) in all {
+        match runs.last_mut() {
+            Some((start, had)) if *start + *had >= at => *had = (*had).max(at + len - *start),
+            _ => runs.push((at, len)),
+        }
+    }
+    runs
+}
+
+/// The parts of the `len` bytes at `at` that `taken`, which is in order, does not have.
+fn outside(taken: &[(u64, u64)], at: u64, len: u64) -> Runs {
+    let (mut from, end) = (at, at + len);
+    let mut rest = Runs::new();
+    let first = taken.partition_point(|(start, len)| start + len <= at);
+    for (start, len) in &taken[first..] {
+        if *start >= end {
+            break;
+        }
+        if *start > from {
+            rest.push((from, start - from));
+        }
+        from = end.min(start + len);
+    }
+    if from < end {
+        rest.push((from, end - from));
+    }
+    rest
+}
+
+/// What a snapshot changed in the memory of its base, in one overlay or in two.
+#[derive(Debug)]
+pub struct MemoryOverlay {
+    /// The one that was written while the VM ran.
+    ahead: Option<Overlay>,
+    /// The one of the paused VM. Where both have a page, this one has it as it was last.
+    last: Overlay,
+    /// The pages of `last`.
+    taken: Runs,
+}
+
+impl MemoryOverlay {
+    /// That of the snapshot in `dir`.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let in_two = [AHEAD_NAME, SINCE_NAME]
+            .iter()
+            .any(|name| part(dir, name, "runs").exists());
+        let (ahead, last) = match in_two {
+            false => (None, Overlay::open(dir, MEMORY_NAME)?),
+            true => (
+                Some(Overlay::open(dir, AHEAD_NAME)?),
+                Overlay::open(dir, SINCE_NAME)?,
+            ),
+        };
+        if let Some(ahead) = &ahead {
+            ensure!(
+                ahead.base == last.base && ahead.image_len() == last.image_len(),
+                "the two overlays of the memory in {} are not on one snapshot",
+                dir.display()
+            );
+        }
+        let taken = union([last.runs.runs(), last.zeros.runs()]);
+        Ok(Self { ahead, last, taken })
+    }
+
+    pub fn image_len(&self) -> u64 {
+        self.last.image_len()
+    }
+
+    /// How many bytes its packs unpack to, and how many it has in lists of zeros.
+    pub fn changed(&self) -> Changed {
+        let Changed { data, zeros } = self.last.changed();
+        let ahead = self.ahead.as_ref().map(Overlay::changed);
+        Changed {
+            data: data + ahead.map_or(0, |it| it.data),
+            zeros: zeros + ahead.map_or(0, |it| it.zeros),
+        }
+    }
+
+    /// Unpack every changed page against `base`, as [`Overlay::unpack`] does. `put` gets each page once.
+    pub fn unpack(&self, base: &File, put: impl Fn(u64, &[u8]) -> Result<()> + Sync) -> Result<()> {
+        if let Some(ahead) = &self.ahead {
+            ahead.unpack(base, |at, bytes| {
+                for (from, len) in outside(&self.taken, at, bytes.len() as u64) {
+                    put(from, &bytes[(from - at) as usize..][..len as usize])?;
+                }
+                Ok(())
+            })?;
+        }
+        self.last.unpack(base, put)
+    }
+
+    /// The pages that became zeros, as runs. They are in order within each overlay.
+    pub fn zeros(&self) -> Runs {
+        let ahead = self.ahead.iter().flat_map(|it| it.zeros.runs());
+        ahead
+            .flat_map(|(at, len)| outside(&self.taken, *at, *len))
+            .chain(self.last.zeros.runs().iter().copied())
+            .collect()
+    }
+}
+
 /// The base and the chunks of a pack of a file of `image_len` bytes, whose changed bytes are at
 /// `places`.
 fn read_table(pack: &[u8], image_len: u64, places: &Places) -> Result<(BaseId, Vec<Chunk>)> {
@@ -491,9 +680,17 @@ pub fn write_disk(
     write(&base_file, &disk_file, len, &ranges, id, dir, name)
 }
 
-/// Write to `dir` how the memory of a paused VM differs from `base`, the memory image that the VM
-/// was restored from. `id` is of the base's snapshot.
-pub fn write_memory(base: &File, memory: &GuestMemory, id: &BaseId, dir: &Path) -> Result<Changed> {
+/// Write to `dir` how the memory of a VM differs from `base`, the memory image that the VM was
+/// restored from, as the overlay `name`. `id` is of the base's snapshot. The VM is paused, unless
+/// that is [`AHEAD_NAME`]. With `ahead` only what is not as that one says is written.
+pub fn write_memory(
+    base: &File,
+    memory: &GuestMemory,
+    id: &BaseId,
+    dir: &Path,
+    name: &str,
+    ahead: Option<&Ahead>,
+) -> Result<Changed> {
     let base_len = base.metadata().context("reading the base's size")?.len();
     ensure!(
         memory.len() == base_len,
@@ -506,7 +703,7 @@ pub fn write_memory(base: &File, memory: &GuestMemory, id: &BaseId, dir: &Path) 
         scan_ms = started.elapsed().as_millis() as u64,
         "found the VM's pages"
     );
-    write(base, memory, base_len, &present, id, dir, MEMORY_NAME)
+    write_since(base, ahead, memory, base_len, &present, id, dir, name)
 }
 
 /// Write the overlay `name` of a file of `len` bytes: the pages of `ranges`, which are whole pages
@@ -520,8 +717,27 @@ pub(crate) fn write(
     dir: &Path,
     name: &str,
 ) -> Result<Changed> {
+    write_since(base, None, changed, len, ranges, id, dir, name)
+}
+
+/// [`write`], of the pages that are not as `ahead` says, and where that says nothing as `base` has
+/// them.
+#[allow(clippy::too_many_arguments)]
+fn write_since(
+    base: &File,
+    ahead: Option<&Ahead>,
+    changed: &dyn Bytes,
+    len: u64,
+    ranges: &[(u64, u64)],
+    id: &BaseId,
+    dir: &Path,
+    name: &str,
+) -> Result<Changed> {
     let started = Instant::now();
-    let (runs, zeros) = differences(base, changed, ranges)?;
+    // A page that the VM has not is as in the base, and that may not be what `ahead` says.
+    let more = ahead.map(|ahead| ahead.and(ranges));
+    let ranges = more.as_deref().unwrap_or(ranges);
+    let (runs, zeros) = differences(base, ahead, changed, ranges)?;
     let compared = started.elapsed();
     let new = |of: &str| {
         let path = part(dir, name, of);
@@ -574,10 +790,11 @@ fn compare_jobs(ranges: &[(u64, u64)]) -> Vec<Runs> {
     jobs
 }
 
-/// The pages of `ranges` in which `changed` differs from `base`: those with data, and those that
-/// are zeros now.
+/// The pages of `ranges` in which `changed` differs from `base`, or from `ahead` where that has the
+/// page: those with data, and those that are zeros now.
 pub(super) fn differences(
     base: &File,
+    ahead: Option<&Ahead>,
     changed: &dyn Bytes,
     ranges: &[(u64, u64)],
 ) -> Result<(Runs, Runs)> {
@@ -598,12 +815,14 @@ pub(super) fn differences(
                 let pages = before[..have].chunks(PAGE as usize);
                 let pages = pages.zip(now[..have].chunks(PAGE as usize));
                 for (number, (was, is)) in pages.enumerate() {
-                    if was == is {
+                    let page = at + number as u64 * PAGE;
+                    let known = ahead.and_then(|ahead| ahead.has(page, is));
+                    if known.unwrap_or_else(|| was == is) {
                         continue;
                     }
                     let zero = is.iter().all(|byte| *byte == 0);
                     let list = if zero { &mut zeros } else { &mut runs };
-                    add(list, at + number as u64 * PAGE, is.len() as u64);
+                    add(list, page, is.len() as u64);
                 }
             }
         }
@@ -844,7 +1063,7 @@ mod tests {
 
         let jobs = compare_jobs(&[(0, len)]);
         assert_eq!(jobs.len(), 5, "{jobs:?}");
-        let (runs, zeros) = differences(&base, &changed, &[(0, len)]).unwrap();
+        let (runs, zeros) = differences(&base, None, &changed, &[(0, len)]).unwrap();
         assert_eq!(runs, [over_the_cut, (len - PAGE, PAGE)]);
         assert!(zeros.is_empty(), "{zeros:?}");
 
@@ -899,6 +1118,85 @@ mod tests {
         // A place that the filesystem does not know is no place two files share.
         let unknown = [extent(0, 0, 8, false)];
         assert_eq!(pages(&unknown, &unknown), [(0, 8)]);
+    }
+
+    /// A page of each kind, of what a VM had when the first part of its memory's overlay was written,
+    /// and of what it has when it is paused. The second part has those that changed between the two and
+    /// no other, and the two parts make the memory of the paused VM out of the base's.
+    #[test]
+    fn two_parts_of_the_memory_make_what_the_vm_had_last() {
+        let dir = tempfile::tempdir().unwrap();
+        // In the base, then, last. 0 is a page of zeros.
+        let kinds: [[u8; 3]; 12] = [
+            [1, 1, 1], // never changed
+            [1, 2, 2], // still as in the first part
+            [1, 2, 3],
+            [1, 2, 1], // the base's again
+            [1, 2, 0],
+            [1, 0, 0],
+            [1, 0, 3],
+            [1, 0, 1],
+            [1, 1, 2], // new since the first part
+            [1, 1, 0],
+            [0, 2, 0], // the base's again, which is zeros
+            [0, 0, 2],
+        ];
+        let changed: Vec<u64> = vec![2, 3, 4, 6, 7, 8, 9, 10, 11];
+        // Each kind three times, for runs that are longer than a page and for two that touch.
+        let image = |when: usize| {
+            let file = tempfile::tempfile().unwrap();
+            let kinds = kinds.iter().flat_map(|kind| [kind[when]; 3]);
+            let bytes: Vec<u8> = kinds.flat_map(|byte| [byte; P as usize]).collect();
+            file.write_all_at(&bytes, 0).unwrap();
+            (file, bytes)
+        };
+        let ((base, was), (then, _), (last, is)) = (image(0), image(1), image(2));
+        let len = was.len() as u64;
+        // The VM does not say that it has the pages which are as in the base now.
+        let all = [(0, len)];
+        let has: Runs = (0..36)
+            .filter(|page| !matches!(page / 3, 3 | 7 | 10))
+            .map(|page| (page * P, P))
+            .collect();
+
+        write(&base, &then, len, &all, &ID, dir.path(), AHEAD_NAME).unwrap();
+        let ahead = Ahead::open(dir.path(), &base, &ID).unwrap();
+        let (to, known) = (dir.path(), Some(&ahead));
+        write_since(&base, known, &last, len, &has, &ID, to, SINCE_NAME).unwrap();
+
+        let since = Overlay::open(dir.path(), SINCE_NAME).unwrap();
+        let pages = union([since.runs.runs(), since.zeros.runs()]);
+        let expected: Vec<_> = changed.iter().map(|kind| (kind * 3 * P, 3 * P)).collect();
+        assert_eq!(pages, union([&expected]));
+
+        let mine = Mutex::new((was, vec![0; 36]));
+        let put = |at: u64, bytes: &[u8]| {
+            let mut mine = mine.lock().unwrap();
+            mine.0[at as usize..][..bytes.len()].copy_from_slice(bytes);
+            for page in at / P..(at + bytes.len() as u64) / P {
+                mine.1[page as usize] += 1;
+            }
+            Ok(())
+        };
+        let memory = MemoryOverlay::open(dir.path()).unwrap();
+        memory.unpack(&base, put).unwrap();
+        for (at, len) in memory.zeros() {
+            put(at, &vec![0; len as usize]).unwrap();
+        }
+        let (mine, puts) = mine.into_inner().unwrap();
+        assert!(mine == is, "the memory is not the paused VM's");
+        // The kernel refuses to put a page in where there is one.
+        assert!(puts.iter().all(|puts| *puts <= 1), "{puts:?}");
+
+        // One part is not the memory, and a first part of another snapshot is not one.
+        let refused = Ahead::open(dir.path(), &base, &[8; 32]).unwrap_err();
+        assert!(refused.to_string().contains("on another snapshot"));
+        for name in [AHEAD_NAME, SINCE_NAME] {
+            let (list, aside) = (part(dir.path(), name, "runs"), dir.path().join("aside"));
+            std::fs::rename(&list, &aside).unwrap();
+            MemoryOverlay::open(dir.path()).unwrap_err();
+            std::fs::rename(&aside, &list).unwrap();
+        }
     }
 
     /// A base disk of 64 pages with a hole in the middle, and a copy of it that shares its blocks.

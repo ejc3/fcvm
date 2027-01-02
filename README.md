@@ -599,6 +599,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot create` | Snapshot a running VM, or with `--overlay` only what a clone changed |
 | `fcvm snapshot serve` | Start a memory server (userfaultfd) that clones restore through, with working-set replay |
 | `fcvm snapshot hold` | Keep the memory of a snapshot on this host, with no VM running, for `snapshot run --memory-base` |
+| `fcvm snapshot overlay-ahead` | Write most of an overlay's memory while the VM runs. `snapshot create --overlay --ahead` then saves only the rest, in a shorter pause |
 | `fcvm snapshot prefault-list` | Record which pages of its snapshot a VM on held memory used. The next VMs on held memory get their copies of the written ones before they run, and with `snapshot run --prefault-map` the others are mapped too |
 | `fcvm snapshot run` | Clone a VM from a snapshot, through a memory server or from its memory file |
 | `fcvm snapshot export` | Write a Firecracker snapshot and the disk images it reads as one archive |
