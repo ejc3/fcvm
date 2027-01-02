@@ -2660,6 +2660,11 @@ pages in the VM, and files of two saves on one base would put a VM's state on an
 pack is read, a chunk that does not unpack to the bytes with its digest is an error before any of it
 is put anywhere.
 
+With `--stop` the VM never runs again once it is paused, so the create reads what changed on its disks
+from the VM's own files, beside its memory. Without it the VM goes on, and the create compares a
+reflink copy of the disks that it made during the pause. The create flushes the overlay before it
+is published. `--no-sync` leaves that out, for an overlay that nobody needs after a loss of power.
+
 The import copies the files and syncs them, so an installed overlay is whole after a loss of power.
 With `--link` it links the files and syncs nothing. That is for a machine that nobody starts again,
 such as a container: on btrfs a copy and a sync both wait until the disk has written what it was

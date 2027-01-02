@@ -208,6 +208,7 @@
         "--pid", "{PID}",
         "--tag", "{TAG}",
         "--overlay",
+        "--no-sync",
         "--stop"
       ]
     },
@@ -218,6 +219,7 @@
       "args": [
         "snapshot", "import",
         "--overlay", "{DIR}",
+        "--link",
         "--on", "{BASE}",
         "--tag", "{TAG}"
       ]
