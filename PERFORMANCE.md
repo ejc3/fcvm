@@ -308,10 +308,10 @@ are in ejc3/fcvm-bench-records (fcvm `d36c57968`).
 
 | Workload | Guest memory | Host memory per VM, 100 VMs | Firecracker `Private_Dirty` per VM |
 |---|---|---|---|
-| alpine, the default sleep loop | 512 MiB | **22.2 MiB** (21.3 to 22.5) | 13.9 MiB |
-| nginx | 512 MiB | **25.1 MiB** (23.5 to 25.3) | 15.4 MiB |
-| nginx | 2048 MiB | **23.1 MiB** (22.5 to 24.8) | 15.4 MiB |
-| `python3 -m http.server` | 512 MiB | **26.2 MiB** (25.3 to 26.3) | 17.4 MiB |
+| `alpine:3.22`, the default sleep loop | 512 MiB | **22.2 MiB** (21.3 to 22.5) | 13.9 MiB |
+| `nginx:1.29-alpine` | 512 MiB | **25.1 MiB** (23.5 to 25.3) | 15.4 MiB |
+| `nginx:1.29-alpine` | 2048 MiB | **23.1 MiB** (22.5 to 24.8) | 15.4 MiB |
+| `python:3.13-alpine`, `python3 -m http.server` | 512 MiB | **26.2 MiB** (25.3 to 26.3) | 17.4 MiB |
 
 - **One round:** two VMs started under a server prepare a fresh snapshot and its write set, and
   that server exits. A new server starts, with its 128 ready network namespaces, and the baseline
@@ -321,10 +321,12 @@ are in ejc3/fcvm-bench-records (fcvm `d36c57968`).
 - **Host memory per VM** is the drop in `MemAvailable` since the baseline, divided by the number of
   VMs. The page cache is dropped before every reading. It covers every process and the host
   kernel's memory, and leaves out cached pages of the snapshot that the kernel can reclaim. The drop
-  in `MemFree`, which leaves nothing out, is 0.5 to 0.7 MiB more per VM.
+  in `MemFree`, which counts those pages too, is 0.5 to 0.7 MiB more per VM.
 - **Firecracker `Private_Dirty`** includes the guest's pages that only this VM holds. By the same
-  count `fcvm` adds 2.9 MiB per VM and `fcvm-netns` 1.5 MiB.
-- With 4 VMs the medians were 43 to 55 MiB per VM, so the cost per VM falls as more run.
+  count `fcvm` adds 2.9 MiB per VM, and `fcvm-netns`, the process that holds the VM's network
+  namespace, 1.5 MiB.
+- With 4 VMs the medians were 43 to 55 MiB per VM (single rounds 30 to 59), while the processes'
+  `Private_Dirty` per VM was about the same as with 100.
 
 ### Memory Shared Between Clones
 
@@ -537,7 +539,7 @@ make bench-start-rate-run PREP=/mnt/fcvm-btrfs/sr/prep/prep.json \
 make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
 ```
 
-The memory tables measure four `fcvm snapshot run` clones per backend (served by `fcvm snapshot
+The tables under [Memory Shared Between Clones](#memory-shared-between-clones) measure four `fcvm snapshot run` clones per backend (served by `fcvm snapshot
 serve` for the two UFFD modes), driven by the scripts linked under
 [Test Environment](#test-environment). The disk table times the three commands it names.
 
