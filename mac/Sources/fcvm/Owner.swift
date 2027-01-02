@@ -42,13 +42,7 @@ import Foundation
     }
 
     // A VM that will be saved has both cards plugged in, so it takes both slots.
-    var slot: Int?, slots: [Lock] = []
-    for n in 1...2 {
-      guard let lock = try await store.slot(n) else { continue }
-      slots.append(lock)
-      if tag != nil { slot = n; break }
-    }
-    guard slots.count == (tag == nil ? 2 : 1) else {
+    guard let (slots, slot) = try await store.slots(both: tag == nil) else {
       throw Failure(tag == nil ? "a VM to be saved needs both slots, and another VM is running" : "two VMs are running, and macOS allows no more")
     }
 
@@ -74,13 +68,7 @@ import Foundation
   }
 
   private func live(_ source: URL, _ reading: Lock?, _ command: [String], _ patience: Duration) async throws -> Int32 {
-    let signals = [SIGTERM, SIGINT, SIGHUP].map { number in
-      signal(number, SIG_IGN)
-      let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-      source.setEventHandler { [end] in end.yield(.signalled(number)) }
-      source.resume()
-      return source
-    }
+    let signals = onSignals { [end] in end.yield(.signalled($0)) }
     defer { signals.forEach { $0.cancel() } }
 
     try clone(source.appending(path: "disk.img"), dir.appending(path: "disk.img"))
@@ -186,9 +174,12 @@ import Foundation
       guard let ssh = find(), try await ssh.run(["sync"], quiet: true, limit: 60) == 0 else { throw Failure("the guest does not answer ssh") }
       try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       try writeJSON(spec, staging.appending(path: "config.json"))
+      // From here these files may be all there is of the VM. Written first, because a full disk may take no more later.
+      try store.keep(dir)
       try await machine!.save(staging.appending(path: "memory"))
     } catch {
       try? FileManager.default.removeItem(at: staging)
+      store.release(dir)
       state.status = .ready
       end.yield(machine!.isRunning ? .notSaved : .failed("the VM did not run on after a save that failed: \(error)"))
       throw Failure("saving: \(error)")
@@ -200,24 +191,20 @@ import Foundation
       }
       guard rename(staging.path, final.path) == 0 else { throw Failure("publishing \(tag): \(errnoText())") }
     } catch {
-      // The VM has ended and these files are all there is of it, so they stay, where no later VM removes them.
-      let kept = store.root.appending(path: "failed-\(state.id)")
-      try? FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
-      try? FileManager.default.moveItem(at: staging, to: kept.appending(path: "snapshot"))
-      try? FileManager.default.moveItem(at: dir, to: kept.appending(path: "vm"))
-      let why = "the VM ended and its snapshot was not made: \(error). Its files are in \(kept.path)"
+      let why = "the VM ended and its snapshot was not made: \(error). Its files are in \(dir.path) and \(staging.path)"
       state.status = .ready
       end.yield(.failed(why))
       throw Failure(why)
     }
+    store.release(dir)
     slots.forEach { $0.release() }
   }
 
-  /// Ends the VM and removes its files. A helper that will not end keeps them, for the slot's next VM to wait on.
+  /// Ends the VM and removes its files, unless a save failed that needs them. A helper that will not end keeps them, for the slot's next VM to wait on.
   private func finish() async throws {
     if let path = try? Control.path(state.id) { unlink(path) }
     try await machine?.end()
     machine = nil
-    try? FileManager.default.removeItem(at: dir)
+    if !store.isKept(dir) { try? FileManager.default.removeItem(at: dir) }
   }
 }

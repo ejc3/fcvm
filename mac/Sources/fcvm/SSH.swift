@@ -18,31 +18,10 @@ struct SSH: Codable, Equatable {
   /// Runs `words` in the guest with this process's stdin, stdout and stderr, and returns the exit status (255 when ssh
   /// itself failed, 128 and the signal's number when it was killed). The ssh process ends with the task, and after
   /// `limit` when there is one: a guest can take a connection and never run the command.
-  func run(_ words: [String], quiet: Bool = false, limit: TimeInterval? = nil, started: (@Sendable (Process) -> Void)? = nil) async throws -> Int32 {
-    let ssh = Process()
-    ssh.executableURL = URL(filePath: "/usr/bin/ssh")
-    ssh.arguments = arguments + ["--"] + [words.map(quoted).joined(separator: " ")]
-    if quiet {
-      ssh.standardInput = FileHandle.nullDevice
-      ssh.standardOutput = FileHandle.nullDevice
-      ssh.standardError = FileHandle.nullDevice
-    }
-    return try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { done in
-        ssh.terminationHandler = { p in
-          done.resume(returning: p.terminationReason == .exit ? p.terminationStatus : 128 + p.terminationStatus)
-        }
-        do { try ssh.run() } catch {
-          ssh.terminationHandler = nil
-          done.resume(throwing: error)
-          return
-        }
-        if Task.isCancelled { ssh.terminate() }
-        if let limit { DispatchQueue.global().asyncAfter(deadline: .now() + limit) { if ssh.isRunning { ssh.terminate() } } }
-        started?(ssh)
-      }
-    } onCancel: {
-      if ssh.isRunning { ssh.terminate() }
-    }
+  func run(_ words: [String], quiet: Bool = false, limit: TimeInterval? = nil, started: ((Child) -> Void)? = nil) async throws -> Int32 {
+    let ssh = try Child(["/usr/bin/ssh"] + arguments + ["--", words.map(quoted).joined(separator: " ")], quiet: quiet)
+    if let limit { DispatchQueue.global().asyncAfter(deadline: .now() + limit) { ssh.terminate() } }
+    started?(ssh)
+    return await withTaskCancellationHandler { await ssh.wait() } onCancel: { ssh.terminate() }
   }
 }

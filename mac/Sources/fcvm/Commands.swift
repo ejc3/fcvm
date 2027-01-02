@@ -5,24 +5,24 @@ let usage = """
   fcvm vm run --name NAME --disk BUNDLE --ssh-user USER --ssh-key FILE [--cpu N] [--mem MIB] [-- COMMAND...]
   fcvm snapshot create --pid PID --tag TAG --stop
   fcvm snapshot run --snapshot TAG [--name NAME] [-- COMMAND...]
-  fcvm snapshot rm TAG
-  fcvm snapshot ls
+  fcvm snapshots delete TAG
+  fcvm snapshots ls
   fcvm exec --pid PID -- COMMAND...
   fcvm ls
   """
 
-/// `--flag value`, `--flag=value` and bare `switches`, then the words after `--`.
+/// `--flag value`, `--flag=value`, bare `switches` and `wanted` plain words, then the command after `--`.
 struct Arguments {
   var values: [String: String] = [:]
   var plain: [String] = []
   var command: [String] = []
 
-  init(_ words: [String], flags: Set<String>, switches: Set<String> = []) throws {
+  init(_ words: [String], flags: Set<String>, switches: Set<String> = [], plain wanted: Int = 0) throws {
     var rest = words[...]
     while let word = rest.popFirst() {
       if word == "--" {
         command = Array(rest)
-        return
+        break
       }
       guard word.hasPrefix("--") else {
         plain.append(word)
@@ -38,6 +38,7 @@ struct Arguments {
         throw Failure("\(word) is not a flag of this command, or has no value\n\(usage)")
       }
     }
+    guard plain.count == wanted else { throw Failure("\(plain.count) plain words where this command takes \(wanted)\n\(usage)") }
   }
 
   func need(_ flag: String) throws -> String {
@@ -85,10 +86,9 @@ func run(_ words: [String]) async throws -> Int32 {
     let a = try Arguments(rest, flags: ["snapshot", "name"])
     let tag = try checked(try a.need("snapshot"), "snapshot")
     return try await Owner.run(
-      store, name: try checked(a.values["name"] ?? "\(tag)-\(getpid())", "name"), from: .snapshot(tag), command: a.command, patience: .seconds(60))
-  case ("snapshot", "rm"):
-    let a = try Arguments(rest, flags: [])
-    guard a.plain.count == 1 else { throw Failure("fcvm snapshot rm TAG") }
+      store, name: try checked(a.values["name"] ?? "\(tag.prefix(50))-\(getpid())", "name"), from: .snapshot(tag), command: a.command, patience: .seconds(60))
+  case ("snapshots", "delete"):
+    let a = try Arguments(rest, flags: [], plain: 1)
     let tag = try checked(a.plain[0], "snapshot")
     guard let lock = try store.lock(tag: tag) else { throw Failure("snapshot \(tag) is in use") }
     defer { lock.release() }
@@ -99,20 +99,25 @@ func run(_ words: [String]) async throws -> Int32 {
     guard rename(store.snapshot(tag).path, gone.path) == 0 else { throw Failure("removing \(tag): \(errnoText())") }
     try FileManager.default.removeItem(at: gone)
     return 0
-  case ("snapshot", "ls"):
+  case ("snapshots", "ls"):
     for dir in try FileManager.default.contentsOfDirectory(atPath: store.snapshots.path).sorted() where !dir.hasPrefix(".") { print(dir) }
     return 0
   case ("exec", _):
     let a = try Arguments(Array(words.dropFirst()), flags: ["pid"])
     guard !a.command.isEmpty else { throw Failure("no command\n\(usage)") }
     let (reply, connection) = try Control.ask(try socket(store, try a.need("pid")), Request(what: .address))
-    return try await reply.ssh!.run(a.command) { ssh in
-      // The VM's end closes the connection. The address may then belong to another VM, so the command goes with it.
-      Thread.detachNewThread {
-        _ = Control.readLine(connection)
-        ssh.terminate()
+    let work = Task {
+      try await reply.ssh!.run(a.command) { ssh in
+        // The VM's end closes the connection. The address may then belong to another VM, so the command goes with it.
+        Thread.detachNewThread {
+          _ = Control.readLine(connection)
+          ssh.terminate()
+        }
       }
     }
+    let signals = onSignals { _ in work.cancel() }
+    defer { signals.forEach { $0.cancel() } }
+    return try await work.value
   case ("ls", _):
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

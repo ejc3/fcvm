@@ -29,6 +29,7 @@ $FCVM vm run --name base --disk BUNDLE --ssh-user USER --ssh-key FILE    # stays
 It prints `fcvm: base is ready at ADDRESS (process PID)`. From a second terminal:
 
 ```sh
+FCVM=mac/.build/release/fcvm
 $FCVM exec --pid PID -- COMMAND                      # prepare the VM
 $FCVM snapshot create --pid PID --tag ready --stop   # save it; the VM ends
 $FCVM snapshot run --snapshot ready -- COMMAND       # one copy, for one command
@@ -46,7 +47,7 @@ only way to keep a VM's disk, so copy results out before a `snapshot run` comman
 - `--cpu` (6) and `--mem` (10240 MiB) are set at `vm run` and stored with the snapshot.
 - Each word of COMMAND reaches the guest as one argument. For a pipe, use `sh -c '...'`. Input, output and the exit
   status are the command's. ssh's own failure is 255.
-- `ls` prints the running VMs as JSON. `snapshot ls` and `snapshot rm TAG` list and remove snapshots.
+- `ls` prints the running VMs as JSON. `snapshots ls` and `snapshots delete TAG` list and remove snapshots.
 - The data directory is `~/Library/Application Support/fcvm`, or `FCVM_DATA_DIR`. It must be on the bundle's APFS volume.
 
 It is a Swift package of its own, outside the Cargo workspace. The Linux code is namespaces, KVM, btrfs and userfaultfd,

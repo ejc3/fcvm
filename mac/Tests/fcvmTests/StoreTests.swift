@@ -83,6 +83,25 @@ struct StoreTests {
     #expect(!exists(disk))
   }
 
+  @Test func aVMWhoseSaveDidNotFinishKeepsItsFiles() async throws {
+    let dead = try vm(1, name: "dead")
+    try store.keep(dead.dir)
+    try FileManager.default.createDirectory(at: store.staging(dead.dir), withIntermediateDirectories: false)
+    dead.lock.release()
+    #expect(try await store.slot(1) != nil)
+    #expect(exists(dead.dir.appending(path: "disk.img")) && exists(store.staging(dead.dir)))
+  }
+
+  @Test func ofTwoVMsThatNeedBothSlotsOneStarts() async throws {
+    let store = store
+    for _ in 1...300 {
+      async let a = store.slots(both: true) != nil
+      async let b = store.slots(both: true) != nil
+      let won = try await [a, b]
+      #expect(won.contains(true))
+    }
+  }
+
   @Test func aLinkedDiskIsRefused() throws {
     let disk = store.root.appending(path: "disk"), link = store.root.appending(path: "link"), copy = store.root.appending(path: "copy")
     try Data("disk".utf8).write(to: disk)
@@ -132,12 +151,25 @@ struct SpecTests {
   func anOrdinaryNameIsTaken(_ name: String) throws { #expect(try checked(name, "name") == name) }
 
   @Test func flagsValuesAndTheCommandAreSplit() throws {
-    let a = try Arguments(["--name", "n", "--mem=8", "tag", "--stop", "--", "--name", "x"], flags: ["name", "mem"], switches: ["stop"])
+    let a = try Arguments(["--name", "n", "--mem=8", "tag", "--stop", "--", "--name", "x"], flags: ["name", "mem"], switches: ["stop"], plain: 1)
     #expect(a.values == ["name": "n", "mem": "8", "stop": ""] && a.plain == ["tag"] && a.command == ["--name", "x"])
-    for bad in [["--other", "1"], ["--name"], ["--name", "a", "--name", "b"], ["--stop=1"]] {
+    for bad in [["--other", "1"], ["--name"], ["--name", "a", "--name", "b"], ["--stop=1"], ["echo", "hello"]] {
       #expect(throws: Failure.self) { try Arguments(bad, flags: ["name"], switches: ["stop"]) }
     }
     #expect(throws: Failure.self) { try a.number("mem", 1, 10...20) }
+  }
+
+  @Test func aCommandSharesTheTerminalsGroupAndAQuietOneDoesNot() async throws {
+    let before = signal(SIGTERM, SIG_IGN)
+    defer { signal(SIGTERM, before) }
+    for quiet in [false, true] {
+      let child = try Child(["/bin/sleep", "60"], quiet: quiet)
+      #expect(getpgid(child.pid) == (quiet ? child.pid : getpgrp()))
+      child.terminate()
+      #expect(await child.wait() == 128 + SIGTERM)
+      child.terminate()
+    }
+    #expect(await (try Child(["/bin/sh", "-c", "exit 7"], quiet: true)).wait() == 7)
   }
 
   @Test func aWordReachesTheGuestsShellWhole() throws {

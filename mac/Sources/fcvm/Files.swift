@@ -117,10 +117,30 @@ struct Store {
     guard let lock = try Lock(slots.appending(path: "\(n)")) else { return nil }
     guard let dir = last(n), dir.deletingLastPathComponent().lastPathComponent == "vms" else { return lock }
     try await closed(dir.appending(path: "disk.img"), patience: patience)
+    if isKept(dir) {
+      FileHandle.standardError.write(Data("fcvm: a save did not finish, and the VM's files are kept in \(dir.path) and \(staging(dir).path)\n".utf8))
+      return lock
+    }
     try? FileManager.default.removeItem(at: staging(dir))
     try? FileManager.default.removeItem(at: dir)
     return lock
   }
+
+  /// Both slots, or the first free one and its number. Nil when they are taken. A VM that needs both takes slot 1 first
+  /// and stops when it is taken, so that of two such VMs one always starts.
+  func slots(both: Bool) async throws -> ([Lock], Int?)? {
+    guard both else {
+      for n in 1...2 { if let lock = try await slot(n) { return ([lock], n) } }
+      return nil
+    }
+    guard let first = try await slot(1), let second = try await slot(2) else { return nil }
+    return ([first, second], nil)
+  }
+
+  /// Nothing removes the files of a VM marked this way, or the snapshot it had begun.
+  func keep(_ dir: URL) throws { try Data().write(to: dir.appending(path: "keep")) }
+  func release(_ dir: URL) { try? FileManager.default.removeItem(at: dir.appending(path: "keep")) }
+  func isKept(_ dir: URL) -> Bool { FileManager.default.fileExists(atPath: dir.appending(path: "keep").path) }
 
   /// Records the VM about to be made in slot `n`, before its directory is, so that a kill at any later point leaves a
   /// way to find it.
