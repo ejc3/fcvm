@@ -738,17 +738,21 @@ mod tests {
     #[test]
     fn every_maker_under_a_snapshots_directory_hands_what_it_makes() {
         let common = production("src/commands/common.rs");
+        for publisher in [
+            "async fn publish_snapshot_dir(",
+            "pub async fn create_disk_only_snapshot_core(",
+        ] {
+            let body = body_of(&common, publisher);
+            let handed = body.find("hand_over_staged(");
+            let renamed = body.find("replace_dir(");
+            assert!(
+                handed.is_some() && handed < renamed,
+                "{publisher} hands the staging before its rename"
+            );
+        }
+        // The rename comes when a VM that moves has ended: nothing else there may fail.
         let replace = body_of(&common, "async fn replace_dir(");
-        let handed = replace
-            .find("hand_staged_dir(")
-            .expect("replace_dir hands its staging");
-        let renamed = replace
-            .find("rename_exchange(")
-            .expect("replace_dir renames");
-        assert!(
-            handed < renamed,
-            "replace_dir hands the staging before its rename"
-        );
+        assert!(replace.contains("rename_exchange(") && !replace.contains("hand_"));
         let disk_only = body_of(&common, "pub async fn create_disk_only_snapshot_core(");
         assert!(
             disk_only.contains("replace_dir(&temp_snapshot_dir, &snapshot_dir)")
@@ -941,6 +945,9 @@ mod tests {
             );
         }
         let staging = stage("created");
+        crate::commands::common::hand_over_staged(&staging, &created)
+            .await
+            .unwrap();
         crate::commands::common::atomic_replace_dir(&staging, &created)
             .await
             .unwrap();
@@ -1019,6 +1026,9 @@ mod tests {
         crate::storage::disk::create_linked_memory_file(&linked, &staging.join("memory.bin"))
             .unwrap();
         let created = snapshots.join("created");
+        crate::commands::common::hand_over_staged(&staging, &created)
+            .await
+            .unwrap();
         crate::commands::common::atomic_replace_dir(&staging, &created)
             .await
             .unwrap();

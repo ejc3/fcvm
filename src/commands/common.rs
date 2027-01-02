@@ -6812,27 +6812,33 @@ async fn reflink_disks_to_snapshot(
 /// at most a staging directory that the next sweep removes.
 pub(crate) async fn atomic_replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
     failpoint::hit_async("snapshot.install.pre_rename").await;
-    let result = replace_dir(temp_dir, final_dir).await;
-    if result.is_ok() {
-        failpoint::hit_async("snapshot.install.post_rename").await;
-    }
-    result
+    replace_dir(temp_dir, final_dir).await
 }
 
+/// Whether the snapshot directory `dir` is an incomplete one. One whose config cannot be looked
+/// up is not: a create would remove a whole snapshot.
+fn has_no_config(dir: &Path) -> bool {
+    matches!(dir.join("config.json").try_exists(), Ok(false))
+}
+
+/// Root's snapshot in a store another user owns is that user's before it has its name
+/// (#2839, `storage::handover`).
+pub(crate) async fn hand_over_staged(temp_dir: &Path, final_dir: &Path) -> Result<()> {
+    let (temp_dir, final_dir) = (temp_dir.to_path_buf(), final_dir.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        crate::storage::handover::hand_staged_dir(&temp_dir, &final_dir)
+    })
+    .await
+    .context("the snapshot hand-over task panicked")?
+}
+
+/// The rename, and nothing else that can fail: a VM that moves has ended. Whoever calls it has
+/// called [`hand_over_staged`].
 async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
-    // Root's snapshot in a store another user owns is that user's before it has its name
-    // (#2839, `storage::handover`).
-    {
-        let (temp_dir, final_dir) = (temp_dir.to_path_buf(), final_dir.to_path_buf());
-        tokio::task::spawn_blocking(move || {
-            crate::storage::handover::hand_staged_dir(&temp_dir, &final_dir)
-        })
-        .await
-        .context("the snapshot hand-over task panicked")??;
-    }
     if final_dir.exists() {
         crate::utils::rename_exchange(temp_dir, final_dir)
             .context("putting the snapshot in the place of the one before it")?;
+        failpoint::hit_async("snapshot.install.post_rename").await;
         if let Err(error) = crate::storage::disk::remove_snapshot_dir(temp_dir).await {
             warn!(path = %temp_dir.display(), %error, "the replaced snapshot was not removed; the next launch removes it");
         }
@@ -6840,6 +6846,7 @@ async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
         tokio::fs::rename(temp_dir, final_dir)
             .await
             .context("renaming temp snapshot to final location")?;
+        failpoint::hit_async("snapshot.install.post_rename").await;
     }
     Ok(())
 }
@@ -7979,13 +7986,8 @@ async fn publish_snapshot_dir(
             hand_memory_file_to_publication(owner, target, &snapshot_dir.join("memory.bin"))
                 .context("recording the memory file for publication")?;
         }
+        hand_over_staged(temp_snapshot_dir, snapshot_dir).await?;
         if let Some(departure) = departure {
-            let (staged, dir) = (temp_snapshot_dir.to_path_buf(), snapshot_dir.to_path_buf());
-            tokio::task::spawn_blocking(move || {
-                crate::storage::handover::hand_staged_dir(&staged, &dir)
-            })
-            .await
-            .context("the snapshot hand-over task panicked")??;
             departure.leave().await?;
         }
         anyhow::Ok(())
@@ -8465,7 +8467,7 @@ pub async fn create_disk_only_snapshot_core(
         .await
         .context("writing disk-only snapshot config")?;
 
-    // Atomic replace into the final location.
+    hand_over_staged(&temp_snapshot_dir, &snapshot_dir).await?;
     replace_dir(&temp_snapshot_dir, &snapshot_dir)
         .await
         .context("finalizing snapshot")?;
@@ -10042,7 +10044,7 @@ pub async fn create_snapshot_core(
     // Clean up stale snapshot directory (e.g., from a previous aborted attempt).
     // A directory with memory.bin but no config.json is incomplete — remove it
     // to prevent confusion and reclaim disk space.
-    if snapshot_dir.exists() && !snapshot_dir.join("config.json").exists() {
+    if snapshot_dir.exists() && has_no_config(snapshot_dir) {
         info!(snapshot = %snapshot_config.name, "cleaning up stale snapshot directory");
         let _ = crate::storage::disk::remove_snapshot_dir(snapshot_dir).await;
     }
@@ -11154,7 +11156,7 @@ pub async fn create_snapshot_ch(
     let _create_in_flight = mark_create_in_flight(snapshot_dir);
 
     // Clean up a stale (incomplete) snapshot dir — one with no config.json.
-    if snapshot_dir.exists() && !snapshot_dir.join("config.json").exists() {
+    if snapshot_dir.exists() && has_no_config(snapshot_dir) {
         info!(snapshot = %snapshot_config.name, "cleaning up stale snapshot directory");
         let _ = crate::storage::disk::remove_snapshot_dir(snapshot_dir).await;
     }
@@ -13214,8 +13216,6 @@ mod tests {
         );
     }
 
-    /// `with_extension` would map "app.v1" onto "app.creating", colliding with an
-    /// unrelated tag's files — snapshot_sibling must APPEND instead.
     /// A tag always names a whole snapshot while its next generation is put in place, and one
     /// that cannot be put in place leaves the tag as it was.
     #[tokio::test]
@@ -13242,6 +13242,21 @@ mod tests {
         assert_eq!(entries(), 1, "the first generation is gone");
     }
 
+    /// A snapshot whose config cannot be looked up is not taken for an incomplete one.
+    #[test]
+    fn a_snapshot_that_cannot_be_read_is_not_incomplete() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::has_no_config(root.path()));
+        // The lookup fails (ELOOP).
+        let it = root.path().join("loop");
+        std::os::unix::fs::symlink(&it, &it).unwrap();
+        assert!(!super::has_no_config(&it));
+        std::fs::write(root.path().join("config.json"), "{}").unwrap();
+        assert!(!super::has_no_config(root.path()));
+    }
+
+    /// `with_extension` would map "app.v1" onto "app.creating", colliding with an
+    /// unrelated tag's files — snapshot_sibling must APPEND instead.
     #[test]
     fn snapshot_sibling_appends_suffix_even_with_dotted_tags() {
         assert_eq!(

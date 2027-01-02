@@ -314,7 +314,7 @@ mod tests {
             &body(common, "async fn publish_snapshot_dir("),
             &[
                 "hand_memory_file_to_publication(",
-                "hand_staged_dir(",
+                "hand_over_staged(",
                 "departure.leave().await?",
                 "atomic_replace_dir(",
             ],

@@ -49,8 +49,10 @@ structure State where
   tag : Dir := .none
   staging : Dir := .none
   old : Dir := .none
-  /-- A record names the staging directory for the sweep. -/
+  /-- The create at work has recorded the staging directory. No sweep takes the record of a live process. -/
   record : Bool := false
+  /-- So had one that ended and left the directory, or may have: that record is the sweep's. -/
+  left : Bool := false
   here : At := .idle
   /-- A snapshot was made under the tag and not deleted. -/
   had : Bool := false
@@ -66,8 +68,8 @@ inductive Label
 
 /-- One step. -/
 def next (r : Rules) (s : State) : Label → Option State
-  | .lock => if s.here = .idle then some { s with here := .locked, record := s.record || r.recordsFirst } else none
-  /- What an earlier create left there is removed first. -/
+  | .lock => if s.here = .idle then some { s with here := .locked, record := r.recordsFirst } else none
+  /- What an earlier create left there is removed first. Without `swaps` so is `<tag>.old`. -/
   | .make => if s.here = .locked then some { s with here := .staging, staging := .part, old := .none } else none
   | .finish => if s.here = .staging then some { s with here := .whole, staging := .whole } else none
   | .tell => if s.here = .whole ∨ (s.here = .ended ∧ r.readies = false) then some { s with here := .ready } else none
@@ -94,16 +96,16 @@ def next (r : Rules) (s : State) : Label → Option State
     else none
   | .leave =>
     if s.here = .leaving then
-      some { s with here := .idle, record := s.record && r.forgetsLast && s.staging != .none }
+      some { s with here := .idle, record := false, left := s.left || (s.record && r.forgetsLast && s.staging != .none) }
     else none
   /- A VM that moves is lost when this comes between its end and the publication: `MoveVerify` has that. -/
-  | .kill => if s.here = .idle then none else some { s with here := .idle, owed := false }
+  | .kill => if s.here = .idle then none else some { s with here := .idle, record := false, left := s.left || s.record, owed := false }
   /- The next launch removes what a record names. -/
   | .sweep =>
-    if s.record ∧ (r.locks → s.here = .idle) then some { s with staging := .none, record := s.here ≠ .idle } else none
+    if s.left ∧ (r.locks → s.here = .idle) then some { s with staging := .none, left := false } else none
   /- The same, killed or failed on the way. -/
   | .sweepCut =>
-    if s.record ∧ (r.locks → s.here = .idle) ∧ s.staging ≠ .none then some { s with staging := .part } else none
+    if s.left ∧ (r.locks → s.here = .idle) ∧ s.staging ≠ .none then some { s with staging := .part } else none
   | .delete => if s.here = .idle then some { s with tag := .none, had := false } else none
 
 def run (r : Rules) : List Label → State → Option State
@@ -121,9 +123,9 @@ def Kept (s : State) : Prop := s.had = true → s.tag = .whole
 def Whole (s : State) : Prop := s.tag ≠ .part
 
 /-- With no create at work, what is left beside the tag is in a record. -/
-def NothingLeaks (s : State) : Prop := s.here = .idle → s.staging ≠ .none ∨ s.old ≠ .none → s.record = true
+def NothingLeaks (s : State) : Prop := s.here = .idle → s.staging ≠ .none ∨ s.old ≠ .none → s.left = true
 
-/-- While the create of a VM that has ended goes on, the whole snapshot is there. -/
+/-- While the create of a VM that has ended goes on, the whole snapshot is there. Killed then, it loses the VM. -/
 def NothingLost (s : State) : Prop := s.owed = true → s.staging = .whole
 
 def Good (s : State) : Prop := Kept s ∧ Whole s ∧ NothingLeaks s ∧ NothingLost s

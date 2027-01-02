@@ -4081,12 +4081,11 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     // Cleanup ordering: stop clones FIRST, then the UFFD server.
     //
-    // The per-VM page-fault handlers own the clones' userfaultfds. Cancelling the server
-    // before the clones have exited closes those uffds while the clones are still running,
-    // and the kernel then resolves their outstanding/future faults with zero pages instead
-    // of snapshot contents — silent guest memory corruption that can be flushed to host
-    // volumes. So: signal the clones, wait for them to exit (SIGKILL stragglers after a
-    // bounded timeout), and only then cancel the server and remove the socket/state.
+    // A clone whose server is gone freezes at its next fault, and its fcvm, which watches the
+    // server, then kills it (`serve_watch`). That also ends a clone that this listing misses.
+    // Stopping them first lets them end in order: signal the clones, wait for them to exit
+    // (SIGKILL stragglers after a bounded timeout), and only then cancel the server and remove
+    // the socket/state.
     info!("cleaning up clones connected to serve PID {}", my_pid);
     let my_clones: Vec<crate::state::VmState> = match state_manager.list_vms().await {
         Ok(all_vms) => all_vms

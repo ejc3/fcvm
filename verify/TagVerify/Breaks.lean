@@ -16,15 +16,16 @@ def made : List Label := [.lock, .make, .finish, .tell, .publish, .clean, .leave
 nothing looks for it, and the next create removes it. -/
 theorem breaks_swaps : Broken { swaps := false } :=
   broken (ls := [.lock, .make, .finish, .tell, .publish, .settle, .clean, .leave, .lock, .make, .finish, .tell, .publish, .kill])
-    (s := { old := .whole, staging := .whole, record := true, had := true }) (by decide) (by simp [Good, Kept])
+    (s := { old := .whole, staging := .whole, left := true, had := true }) (by decide) (by simp [Good, Kept])
 
 /-- A killed create leaves a directory that no record names. -/
 theorem breaks_recordsFirst : Broken { recordsFirst := false } :=
   broken (ls := [.lock, .make, .kill]) (s := { staging := .part }) (by decide) (by simp [Good, NothingLeaks])
 
-/-- The sweep removes a snapshot that is about to be published, and its VM has ended. -/
+/-- One create is killed. The sweep takes its record while the next one is about to publish from the same directory, and
+the VM of that one has ended. -/
 theorem breaks_locks : Broken { locks := false } :=
-  broken (ls := [.lock, .make, .finish, .tell, .endVM, .sweep]) (s := { record := true, here := .ended, owed := true })
+  broken (ls := [.lock, .make, .kill, .lock, .make, .finish, .tell, .endVM, .sweep]) (s := { record := true, here := .ended, owed := true })
     (by decide) (by simp [Good, NothingLost])
 
 /-- The old snapshot cannot be removed, and nobody knows of it any more. -/
